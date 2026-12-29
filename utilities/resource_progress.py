@@ -181,6 +181,35 @@ def _reverse_namespace_path(path, mapping):
     return (matches[0], True) if len(matches) == 1 else (candidate, False)
 
 
+def observer_namespace(run):
+    """The run's `path_namespace` (host path: its source) as it holds on this machine.
+
+    A source not mounted here says nothing about the host path itself: when the shared run root
+    lies below that host path and opens here as written, the shared storage has the same path here."""
+    namespace, run_root = run.get("path_namespace"), run.get("run_root")
+    if not isinstance(namespace, dict) or not isinstance(run_root, str) or not run_root:
+        return namespace
+    try:
+        opens = Path(run_root).is_dir()
+    except (OSError, ValueError):
+        opens = False
+    return {target: (target if opens and Path(run_root).is_relative_to(target)
+                     and _namespace_source_missing(target, {target: source}) else source)
+            for target, source in namespace.items()}
+
+
+def on_shared_mount(path, run_root):
+    """Whether a path another host wrote names the same place here: it is in the shared run root,
+    or on the mount that holds it. A host's own disk (its home, its scratch) is neither."""
+    path, run_root = Path(path), Path(run_root)
+    if path.is_relative_to(run_root):
+        return True
+    if ".." in path.parts or not run_root.is_dir():
+        return False
+    mount = next(folder for folder in (run_root, *run_root.parents) if os.path.ismount(folder))
+    return mount != Path(mount.anchor) and path.is_relative_to(mount)
+
+
 def _json_safe(value):
     if isinstance(value, float) and not math.isfinite(value):
         return {"$hearting_float": "nan" if math.isnan(value) else "inf" if value > 0 else "-inf"}
@@ -308,8 +337,11 @@ def evaluate_observation(*, now, started_at, planned_seconds=None, progress=None
         if planned_seconds and predicted_total is not None \
                 and predicted_total >= ETA_ATTENTION_RATIO * float(planned_seconds):
             attention.append({"kind": "eta-over-plan", "predicted_total_seconds": predicted_total})
-        elif not planned_seconds and predicted_total is not None \
+        elif not planned_seconds and predicted_total is not None and step is not None \
                 and predicted_total > ETA_ATTENTION_UNPLANNED_SECONDS:
+            # Only a learned step (two increases) may raise this: before it, the
+            # look-to-look fallback estimate swings with poll/step alignment and
+            # double-counts a normal run (11-30 review). The estimate still shows.
             attention.append({"kind": "eta-over-six-hours", "predicted_total_seconds": predicted_total})
     elif planned_seconds and elapsed >= ETA_ATTENTION_RATIO * float(planned_seconds):
         attention.append({"kind": "elapsed-over-plan", "elapsed_seconds": elapsed})
@@ -495,6 +527,19 @@ def _public_metric_point(point):
 
 
 _TRAINING_OUTPUTS = {"experiment-artifact", "logs/**", "checkpoints/**"}
+
+
+# The place a printed start command leaves for `--output-dir`; left as it is, no folder is declared.
+OUTPUT_FOLDER_PLACE = "<output folder>"
+
+
+def declares_training_output(node):
+    """Whether a route node's sealed `outputs` name what a training writes."""
+    outputs = node.get("outputs")
+    return isinstance(outputs, list) and not _TRAINING_OUTPUTS.isdisjoint(
+        item for item in outputs if isinstance(item, str))
+
+
 _ROW_DETAIL_KEYS = ("admission", "stagnation", "observed_counters", "eta", "clock_scope")
 _ROW_KEYS = ("row_id", "started_at", "ended_at", "clock_scope", "output_dir",
              "last_checkpoint", "metric_summary", "elapsed_seconds", "planned_seconds",
@@ -522,10 +567,8 @@ def _public_output_state(run, output_dir, *, binding_given, discovered_reason=No
                     nodes = json.loads(source.read(MAX_ROUTE_FILE_BYTES + 1)).get("nodes")
                 for node in nodes if isinstance(nodes, list) else []:
                     if isinstance(node, dict) and node.get("id") == node_id:
-                        outputs = node.get("outputs")
-                        if (node.get("kind") == "resource-runner" and isinstance(outputs, list)
-                                and not _TRAINING_OUTPUTS.intersection(
-                                    item for item in outputs if isinstance(item, str))):
+                        if (node.get("kind") == "resource-runner" and isinstance(node.get("outputs"), list)
+                                and not declares_training_output(node)):
                             return "none", "node-declares-no-training-output"
                         break
     except (OSError, ValueError, TypeError, AttributeError):
@@ -2244,8 +2287,19 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             progress_tracker["active_episode_id"] = None
             tracker_result["stagnation"] = None
         evaluation_progress = dict(progress_signal) if progress_signal else None
+        carried_progress = False
+        if evaluation_progress is None and progress is None and not should_read_sources:
+            carried = previous.get("progress_sample")
+            if isinstance(carried, dict) and type(carried.get("completed")) is int:
+                # Display only: this look read no metrics, so it shows the last
+                # read progress and when it was read. The tracker above already
+                # judged without a signal; feeding the carried value to it as a
+                # new sample was the reverted carry that moved the increase time.
+                evaluation_progress = {**carried, "updated_at": previous.get("progress_at")}
+                carried_progress = True
         if evaluation_progress is not None:
-            evaluation_progress["_comparison_valid"] = tracker_result["comparison_valid"]
+            evaluation_progress["_comparison_valid"] = (False if carried_progress
+                                                        else tracker_result["comparison_valid"])
         progress_identity_matches = bool(progress_signal and isinstance(old_tracker, dict)
             and old_tracker.get("stream_id") == progress_signal.get("stream_id")
             and old_tracker.get("generation") == progress_signal.get("generation")
@@ -2269,6 +2323,23 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             baseline=run.get("baseline_value", declared.get("baseline_value")), final=final,
             optional_rules=run.get("rules", declared.get("rules")),
             last_checkpoint_at=previous.get("last_checkpoint_at"))
+        if carried_progress:
+            # A carried (stale) value shows, but it neither raises nor drops ETA
+            # attention: the previous real read's eta-* items stand verbatim, so
+            # the public record and the notice digest do not flicker on a round
+            # that read nothing, and a boundary crossed only because time passed
+            # over an unread value is judged at the next real read.
+            previous_eta = [item for item in (previous.get("observation") or {}).get("attention") or []
+                            if isinstance(item, dict) and str(item.get("kind", "")).startswith("eta-")]
+            kept = [item for item in observation["attention"]
+                    if not str(item.get("kind", "")).startswith("eta-")]
+            at = next((i for i, item in enumerate(kept) if item.get("kind") == "declared-rule"),
+                      len(kept))
+            observation["attention"] = kept[:at] + previous_eta + kept[at:]
+            observation["early_eta_attention"] = bool(
+                observation.get("rate_per_second") is not None
+                and isinstance(observation.get("elapsed_seconds"), (int, float))
+                and observation["elapsed_seconds"] <= 600 and previous_eta)
         eta_episode = eta_attention_episode(observation, previous.get("eta_attention"), now)
         stagnation = tracker_result.get("stagnation")
         if stagnation is None and isinstance(progress_tracker, dict) and not progress_lost:
@@ -2314,7 +2385,8 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             observation["predicted_total_seconds"] = None
             observation["eta_seconds"] = None
             observation["eta_vs_plan"] = None
-        observation["source_updated_at"] = _latest_source_update(samples, progress, now)
+        observation["source_updated_at"] = _latest_source_update(
+            samples, evaluation_progress if carried_progress else progress, now)
         # Why there is nothing to read, when there is no folder and no progress value was ever read
         # (the public record's reason). A progress file read at any age is a declaration, and so
         # is one named but not there or not readable yet (the launch note's own judgment).
@@ -3060,7 +3132,8 @@ def discover_output_binding(run):
     if not isinstance(run, dict):
         return None, "not-declared"
     override = run.get("observation")
-    namespace = run.get("path_namespace")
+    namespace = observer_namespace(run)
+    run = {**run, "path_namespace": namespace}
     raw_run_root = run.get("run_root")
     override_unmapped = False
     if isinstance(override, dict) and isinstance(override.get("path"), str):

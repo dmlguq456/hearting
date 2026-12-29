@@ -2,7 +2,7 @@
 """Acceptance suite for the portable tracked-workflow continuation contract.
 
 Every test here maps to one clause of `core/WORKFLOW.md §0.6` / `OPERATIONS §5.12`,
-and the KWS_Net_tf cases are the regression pilot: a run that finished training
+and the resource continuation cases exercise a run that finished training
 while nothing owned evaluation must now either be refused at compile or carried
 forward by the supervisor.
 """
@@ -311,7 +311,7 @@ class WorkflowFixture(unittest.TestCase):
 
     def arm_external(self, route_path, registry, *, node="run", extra=()):
         """Arm a supervised watch with no way to start the successor -- the exact
-        KWS_Net_tf shape: another checked surface is declared to own the start, and
+        detached resource shape: another checked surface is declared to own the start, and
         nothing actually starts it."""
         SUP.main([
             "arm", "--route", str(route_path), "--node", node,
@@ -1747,6 +1747,125 @@ class TestStatusProjection(WorkflowFixture):
                          (attempt, "pending", "sess-bef"))
         self.assertEqual(reads, [str(jobs)])
 
+    def test_status_text_notes_a_live_owner_closes_its_own_stage(self):
+        # note2: a parent reading status while the owner is live still sees the
+        # owner's own executable close line; the text adds one advisory line
+        # saying the owner closes that stage. It is not a gate and it never
+        # reaches the JSON payload.
+        note = "owner is live — the owner closes its own stage"
+
+        def build(route_id, *, running_parallel, extra_ready=False):
+            nodes = [
+                {"id": "prep", "kind": "dispatch-stage", "depends_on": [],
+                 "outputs": ["prep.json"], "write_scope": ["prep.json"]},
+                {"id": "execute", "kind": "capability-owner", "unit": "_kernel/owner",
+                 "dispatch_depth": 1, "depends_on": ["prep"],
+                 "outputs": ["execute.json"], "write_scope": ["execute.json"]},
+                {"id": "parallel", "kind": "dispatch-stage", "depends_on": [],
+                 "outputs": ["parallel.json"], "write_scope": ["parallel.json"]},
+            ]
+            if extra_ready:
+                nodes.append({"id": "other", "kind": "dispatch-stage",
+                              "depends_on": ["prep"], "outputs": ["other.json"],
+                              "write_scope": ["other.json"]})
+            route, path = self.write_route(nodes, route_id=route_id)
+            canonical = ROUTE.canonical_route_path(self.artifact_root, route["route_id"])
+            canonical.parent.mkdir(parents=True, exist_ok=True)
+            path = path.rename(canonical)
+            jobs = self.base / f"{route_id}-dispatch" / "jobs.log"
+            jobs.parent.mkdir(parents=True, exist_ok=True)
+            jobs.touch()
+            ledger = SUP.ledger_for(route, str(jobs))
+            with ledger.lock():
+                ledger.set_workflow_state("READY")
+                if running_parallel:
+                    ledger.set_workflow_state("RUNNING")
+                    ledger.record("parallel", "RUNNING")
+                ledger.record("prep", "STAGE_SUCCEEDED")
+            return route, path, jobs
+
+        def write_owner(jobs, route_id, *, stage, status="open"):
+            metadata = ",".join([
+                "attempt_id=att-note2owner00001", "parent_sid=sess-note2",
+                "dispatch_depth=1", "worker_type=owner",
+                f"owner_route_id={route_id}", f"route_node={stage}",
+                "harness=claude", "registered_worker=1",
+                "execution_surface=registered-headless",
+            ])
+            jobs.write_text(
+                "\t".join(["2026-09-03T00:00:00Z", status, str(self.base),
+                           str(self.base), "fixture-owner", metadata]) + "\n",
+                encoding="utf-8")
+
+        def status_output(path, jobs, *, quiescence, as_json=False, steps=None):
+            out = io.StringIO()
+            patches = [patch_split(DC, "attempt_process_quiescence",
+                                   return_value=DC.ProcessQuiescence(quiescence, "fixture"))]
+            if steps is not None:
+                patches.append(mock.patch(
+                    "worker_bootstrap.human_run_step",
+                    side_effect=lambda route, route_file, node, jobs=None, **kw:
+                        steps.get(node.get("id"), "")))
+            for patch in patches:
+                patch.start()
+            try:
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(SUP.cmd_status(SimpleNamespace(
+                        route=str(path), jobs=str(jobs), json=as_json)), 0)
+            finally:
+                for patch in reversed(patches):
+                    patch.stop()
+            return out.getvalue()
+
+        route, path, jobs = build("rt-note2-running", running_parallel=True)
+        write_owner(jobs, route["route_id"], stage="execute")
+        # Live owner, its row open, its stage still next with an executable
+        # line: the advisory appears in text only.
+        text = status_output(path, jobs, quiescence="live")
+        self.assertIn("next step  ", text)
+        self.assertIn(note, text)
+        payload = json.loads(status_output(path, jobs, quiescence="live", as_json=True))
+        self.assertEqual(payload["owner"]["liveness"], "live")
+        self.assertIn("execute", payload["next_stage"])
+        self.assertTrue(payload["next_steps"])
+        self.assertNotIn(note, json.dumps(payload))
+        # Ended or unverifiable owner: the close line stands alone, no note.
+        for quiescence in ("quiescent", "unverifiable"):
+            with self.subTest(quiescence=quiescence):
+                text = status_output(path, jobs, quiescence=quiescence)
+                self.assertIn("next step  ", text)
+                self.assertNotIn(note, text)
+        # Live owner whose row is already done: no note.
+        write_owner(jobs, route["route_id"], stage="execute", status="done")
+        self.assertNotIn(note, status_output(path, jobs, quiescence="live"))
+        # Live owner on a stage that is not the next stage: no note, even
+        # though another node's executable line is printed.
+        write_owner(jobs, route["route_id"], stage="parallel")
+        text = status_output(path, jobs, quiescence="live")
+        self.assertIn("next step  ", text)
+        self.assertNotIn(note, text)
+
+        # Owner stage still next, but its own executable line is empty while
+        # another next node's line is printed: no note (the advisory belongs
+        # to the owner's own close line, not to any next_steps line).
+        route, path, jobs = build("rt-note2-other-line", running_parallel=True,
+                                   extra_ready=True)
+        write_owner(jobs, route["route_id"], stage="execute")
+        text = status_output(path, jobs, quiescence="live",
+                             steps={"other": "complete other yourself: `fixture-other`"})
+        self.assertIn("next step  ", text)
+        self.assertIn("fixture-other", text)
+        self.assertNotIn(note, text)
+
+        # The live-owner projection itself: when it moves the owner stage to
+        # running and out of next_stage, no advisory is added.
+        route, path, jobs = build("rt-note2-ready", running_parallel=False)
+        write_owner(jobs, route["route_id"], stage="execute")
+        payload = json.loads(status_output(path, jobs, quiescence="live", as_json=True))
+        self.assertEqual(payload["current_stage"], ["execute"])
+        self.assertNotIn("execute", payload["next_stage"])
+        self.assertNotIn(note, status_output(path, jobs, quiescence="live"))
+
     def test_resource_child_is_listed_even_when_the_global_index_misses_it(self):
         route, path = self.two_stage_route()
         registry = self.resource_registry(exit_code=0)
@@ -1907,7 +2026,7 @@ class TestResourceLifecycle(WorkflowFixture):
             SUP.inherit_resource_watch(conflict_route, conflict_ledger, armed, holder)
 
 # ---------------------------------------------------------------------------
-# F. the graph contract itself, and the KWS_Net_tf regression
+# F. the graph contract itself, and the detached-resource regression
 # ---------------------------------------------------------------------------
 class TestGraphContract(unittest.TestCase):
     def setUp(self):
@@ -1934,7 +2053,7 @@ class TestGraphContract(unittest.TestCase):
                                   self.registry["continuation_kinds"],
                                   (recipe["capability"], node["id"]))
 
-    def test_kws_net_shape_is_refused_at_registry_validation(self):
+    def test_detached_resource_shape_is_refused_at_registry_validation(self):
         """The original lab-setup graph — training as the last node — no longer compiles."""
         broken = copy.deepcopy(self.registry)
         recipe = next(r for r in broken["recipes"]
@@ -2163,10 +2282,9 @@ class TestCapabilityIntegration(WorkflowFixture):
 
 
     def test_lab_setup_run_advances_to_verification_exactly_once(self):
-        """KWS_Net_tf pilot: the finished training run now carries itself forward.
+        """A finished training run carries itself forward.
 
-        The 2026-08-04 failure was that training and its hard-negative loop finished and
-        nothing owned what came next. On the real `autopilot-lab --mode setup` graph the
+        When training finishes, the `autopilot-lab --mode setup` graph's
         supervisor must now advance `full-run` into `run-verify` — once, and only on
         genuine terminal evidence.
         """
@@ -2486,7 +2604,7 @@ class TestSurveyLedgerRoot(unittest.TestCase):
 
 class TestSurvey(WorkflowFixture):
     def test_survey_ranks_exited_unclaimed_external_watch_as_abandoned(self):
-        # The exact KWS_Net_tf shape: a fresh supervised watch, exact exited resource
+        # The exact detached resource shape: a fresh supervised watch, exact exited resource
         # predecessor, `successor_external: true`, no claim, no successor progress, and
         # an unproven terminal gate.
         route, path = self.two_stage_route()

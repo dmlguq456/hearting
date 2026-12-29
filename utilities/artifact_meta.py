@@ -27,7 +27,7 @@ import sys
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import artifact_admission as admission  # noqa: E402
@@ -35,6 +35,7 @@ import artifact_history as H  # noqa: E402
 import artifact_identity as identity  # noqa: E402
 import artifact_lifecycle as lifecycle  # noqa: E402
 import artifact_locator  # noqa: E402
+import artifact_manifest  # noqa: E402
 import artifact_producer as producer  # noqa: E402
 import artifact_workflow_groups as W  # noqa: E402
 
@@ -63,6 +64,7 @@ SUMMARY_MAX = 400
 LABEL_MAX = 40
 NOTE_MAX = 120
 SIZE_CAP = 8 * 1024 * 1024
+STATE_CAP = 64 * 1024 * 1024  # the internal state only: it must stay readable to be compacted
 RFC3339 = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z")
 BRANCH_CODE = re.compile(r"[A-Z]{2,5}\Z")
 CAMPAIGN_SHORT = re.compile(r"([A-Z]{2,5})-(\d{2,})\Z")
@@ -75,6 +77,11 @@ class MetaError(Exception):
         super().__init__(f"{code}:{detail}" if detail else code)
         self.code = code
         self.detail = detail
+
+    @property
+    def reason(self) -> str:
+        """What a record should say: an unreadable path names why it could not be read."""
+        return self.detail if self.code == "path-unsafe" and self.detail else self.code
 
 
 def title_auto_disabled(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -217,7 +224,7 @@ def _root_ids(root: Path) -> Tuple[str, str]:
 def _read_raw(root: Path, rel: str) -> Optional[bytes]:
     try:
         W._no_symlink(root, Path(rel))
-        return W._regular(root / rel, missing=True, cap=SIZE_CAP)
+        return W._regular(root / rel, missing=True, cap=STATE_CAP if rel == STATE_REL else SIZE_CAP)
     except W.WorkflowGroupError as exc:
         raise MetaError("path-unsafe", exc.code) from exc
 
@@ -229,8 +236,8 @@ def _parse(raw: bytes) -> Dict[str, Any]:
         raise MetaError("json-invalid", exc.code) from exc
 
 
-def _membership(root: Path) -> Dict[str, Dict[str, Any]]:
-    return {row["cycle_id"]: row for row in producer.list_cycle_records(root)
+def _membership(root: Path, prior: Optional[Mapping[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
+    return {row["cycle_id"]: row for row in producer.list_cycle_records(root, prior=prior)
             if isinstance(row.get("cycle_id"), str)}
 
 
@@ -264,6 +271,59 @@ def _validate_meta_doc(doc: Mapping[str, Any], root_id: str, campaign_id: str,
         if (members.get(cycle_id) or {}).get("campaign_id") != campaign_id:
             foreign.append(cycle_id)
     return foreign
+
+
+def _numbers(campaign_id: str, doc: Mapping[str, Any]) -> List[Tuple[str, str]]:
+    """(number, owner) of every short ID and alias one meta document carries."""
+    entries = [(campaign_id, doc.get("campaign") or {}), *(doc.get("cycles") or {}).items()]
+    return [(number, owner) for owner, entry in entries
+            for number in [entry.get("short_id"), *entry.get("aliases", [])] if number]
+
+
+def _moves(root: Path, campaign_id: str, members: Mapping[str, Mapping[str, Any]]) -> Iterator[Dict[str, Any]]:
+    """The moves from another root that brought the campaign's present cycles here: what each cycle's record
+    says, then its own manifest.  One that is unreadable, malformed, or another cycle's is passed over."""
+    for cycle_id, record in members.items():
+        moved = record.get("relocation") or {}
+        if record.get("campaign_id") != campaign_id or record.get("deleted_at") or not moved.get("original_root"):
+            continue
+        origin = moved.get("original_artifact_root_id")
+        yield {"historical_root_ids": [origin], "source_artifact_root_id": origin,
+               "source_repository_id": moved.get("original_repository_id"), "source_root": moved["original_root"]}
+        try:
+            folder = artifact_locator.find_path_by_id(root, cycle_id, heal=False)
+            told = folder and W._manifest(root, {"campaign_id": campaign_id}, cycle_id, folder).get("relocation")
+        except (artifact_locator.LocatorError, W.WorkflowGroupError, OSError):
+            continue
+        wrong: List[Any] = []
+        artifact_manifest._v_manifest_relocation(told, "relocation", wrong)
+        if not wrong and told["operation_id"] == moved.get("operation_id"):
+            yield told
+
+
+def _as_moved_here(root: Path, doc: Dict[str, Any], root_id: str, repo_id: str, campaign_id: str,
+                   members: Optional[Mapping[str, Mapping[str, Any]]] = None
+                   ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """(document, proof): a meta.json that came here inside its campaign's folder, read as this root's.
+
+    The proof is a move from the root the file still names.  Without one, or when the file's own numbers do
+    not fit together, the document is returned as it is and stays refused.  Nothing is looked up while the
+    root matches."""
+    old, mark = doc.get("artifact_root_id"), doc.get("repository_id")
+    if old == root_id or not isinstance(old, str) or doc.get("campaign_id") != campaign_id:
+        return doc, None
+    proof = next((move for move in _moves(root, campaign_id, _membership(root) if members is None else members)
+                  if old in move["historical_root_ids"] and mark in (None, repo_id, move["source_repository_id"])), None)
+    if proof is None:
+        return doc, None
+    here = {**doc, "artifact_root_id": root_id, **({"repository_id": repo_id} if mark else {})}
+    _validate_meta_doc(here, root_id, campaign_id, {}, repository_id=repo_id)
+    numbers = set(_numbers(campaign_id, here))
+    short = (here.get("campaign") or {}).get("short_id")
+    if len(dict(numbers)) < len(numbers) or any(
+            entry.get("short_id", f"{short}.").rsplit(".", 1)[0] != str(short) for entry in here.get("cycles", {}).values()):
+        return doc, None  # one number with two owners, or a cycle not numbered under its campaign
+    return here, proof
 
 
 def presentation_view(raw: Optional[bytes], *, root_id: str, repository_id: str, campaign_id: str,
@@ -316,7 +376,7 @@ def read_campaign_meta(root: Path, campaign_id: str, *,
     if raw is None:
         return FileRead("missing", rel)
     try:
-        doc = _parse(raw)
+        doc = _as_moved_here(root, _parse(raw), root_id, repo_id, campaign_id, members)[0]
         foreign = _validate_meta_doc(doc, root_id, campaign_id, members if members is not None else _membership(root),
                                      repository_id=repo_id)
     except MetaError as exc:
@@ -383,6 +443,56 @@ def _validate_state(doc: Mapping[str, Any], root_id: str) -> None:
         if (not isinstance(key, str) or not isinstance(row, dict) or row.get("kind") not in ("campaign", "cycle")
                 or not isinstance(row.get("id"), str)):
             raise MetaError("state-invalid", "issued")
+
+
+def _read_state(root: Path, root_id: str) -> Tuple[Optional[bytes], Dict[str, Any]]:
+    """(bytes on disk, state); a missing file is a new state, a damaged one a typed failure."""
+    raw = _read_raw(root, STATE_REL)
+    if raw is None:
+        return None, new_state(root_id)
+    state = _parse(raw)
+    _validate_state(state, root_id)
+    return raw, state
+
+
+# A campaign number is never given to another campaign, and a cycle keeps its suffix when its
+# campaign is renumbered.  So `<campaign number>.<suffix>` is read from the campaign's own row and
+# one cycle row for that suffix; further rows with the same answer are not stored.
+
+
+def _number_slot(issued: Mapping[str, Any], short_id: str) -> Optional[Tuple[str, str]]:
+    """(campaign, suffix) a cycle ID stands for, when its prefix is a recorded campaign number."""
+    if not CYCLE_SHORT.fullmatch(short_id):
+        return None
+    prefix, suffix = short_id.rsplit(".", 1)
+    row = issued.get(prefix)
+    return (row["id"], suffix) if row is not None and row["kind"] == "campaign" else None
+
+
+def _slot_owners(issued: Mapping[str, Any]) -> Dict[Tuple[str, str], str]:
+    """(campaign, suffix) -> the cycle that took it first."""
+    owners: Dict[Tuple[str, str], str] = {}
+    for short_id, row in issued.items():
+        slot = _number_slot(issued, short_id) if row["kind"] == "cycle" else None
+        if slot is not None:
+            owners.setdefault(slot, row["id"])
+    return owners
+
+
+def compact_issued(issued: Mapping[str, Any]) -> Dict[str, Any]:
+    """The rows the state file keeps: every campaign number, one cycle row per (campaign, suffix),
+    and every row that cannot be read from those two."""
+    owners = _slot_owners(issued)
+    kept: Dict[str, Any] = {}
+    held = set()
+    for short_id, row in issued.items():
+        slot = _number_slot(issued, short_id) if row["kind"] == "cycle" else None
+        if slot is not None and owners[slot] == row["id"]:
+            if slot in held:
+                continue
+            held.add(slot)
+        kept[short_id] = row
+    return kept
 
 
 def effective_title(root: Path, campaign_id: str, *, locator: str = "") -> str:
@@ -491,7 +601,7 @@ class MetaDoc:
 
 class Workspace:
     def __init__(self, root: Path, *, now: Optional[float], actor_by: str, session: Optional[str],
-                 reason: str, locked: bool) -> None:
+                 reason: str, locked: bool, prior: Optional[Mapping[str, Any]] = None) -> None:
         self.root = Path(root).resolve()
         self.now = now
         self.actor_by = actor_by
@@ -501,14 +611,16 @@ class Workspace:
         self.root_id, self.repo_id = _root_ids(self.root)
         self.txn = H.new_transaction_id()
         self.stamp = producer._rfc3339(now)
-        self.members = _membership(self.root)
+        self.members = _membership(self.root, prior)
         self.events: List[Dict[str, Any]] = []
         self.warnings: List[str] = []
         self.metas: Dict[str, MetaDoc] = {}
         self.invalid: Dict[str, str] = {}
+        self.moved_here: Dict[str, Dict[str, Any]] = {}  # campaign -> proof that its meta.json came from another root
         self.load_project()
         self.load_state()
         self.load_metas()
+        self.settle_moved_here()
         self.reconcile_membership()
         self.reconcile_state()
 
@@ -534,15 +646,9 @@ class Workspace:
             return "project"
 
     def load_state(self) -> None:
-        raw = _read_raw(self.root, STATE_REL)
-        self.state_raw = raw
-        self.state_missing = raw is None
-        if raw is None:
-            self.state = new_state(self.root_id)
-        else:
-            self.state = _parse(raw)
-            _validate_state(self.state, self.root_id)
-            self.state = json.loads(json.dumps(self.state))
+        self.state_raw, self.state = _read_state(self.root, self.root_id)
+        self.state_missing = self.state_raw is None
+        self._slot_cache: Optional[Dict[Tuple[str, str], str]] = None
 
     def load_metas(self) -> None:
         self.campaign_dirs: Dict[str, Path] = {}
@@ -568,15 +674,22 @@ class Workspace:
         if raw is None:
             return None
         try:
-            doc = _parse(raw)
+            found = _parse(raw)
+            doc, proof = _as_moved_here(self.root, found, self.root_id, self.repo_id, campaign_id, self.members)
             foreign = _validate_meta_doc(doc, self.root_id, campaign_id, self.members,
                                          repository_id=self.repo_id)
         except MetaError as exc:
             self.warnings.append(f"{rel}: {exc.code}")
             self.invalid[campaign_id] = exc.code
             return None
-        meta = MetaDoc(campaign_id, rel, json.loads(json.dumps(doc)), raw, foreign=foreign)
+        meta = MetaDoc(campaign_id, rel, json.loads(json.dumps(doc)), raw, changed=bool(proof), foreign=foreign)
         self.metas[campaign_id] = meta
+        if proof:
+            self.moved_here[campaign_id] = proof
+            self.event(kind="meta", target_type="campaign", target_id=campaign_id, target_path=rel, operation="update",
+                       field_path="artifact_root_id", before=H.value_ref(found["artifact_root_id"]),
+                       after=H.value_ref(self.root_id), reason="다른 프로젝트에서 옮겨 온 캠페인의 메타데이터를 이 프로젝트의 것으로 적음",
+                       actor_by="rule")
         return meta
 
     def campaign_location(self, campaign_id: str) -> str:
@@ -639,6 +752,22 @@ class Workspace:
                    before=H.value_ref(before), after=H.value_ref(value), reason=reason, actor_by=event_by)
         return True
 
+    def drop(self, meta: MetaDoc, name: str) -> None:
+        """Take one campaign field and its source away; nothing happens when it is not there."""
+        entry = self.entry(meta, None, create=True)
+        assert entry is not None
+        if name not in entry:
+            return
+        before = entry.pop(name)
+        source = entry.get("source") or {}
+        source.pop(name, None)
+        if not source:
+            entry.pop("source", None)
+        meta.changed = True
+        self.event(kind="meta", target_type="campaign", target_id=meta.campaign_id, target_path=meta.rel,
+                   operation="delete", field_path="campaign." + name,
+                   before=H.value_ref(before), after=H.value_ref(None))
+
     def put_source_only(self, meta: MetaDoc, cycle_id: Optional[str], name: str, by: str,
                         reason: Optional[str] = None) -> bool:
         entry = self.entry(meta, cycle_id, create=False)
@@ -681,7 +810,8 @@ class Workspace:
     def mark_project_source(self, key: str, by: str) -> None:
         self.state["project_source"][key] = {"by": by, "at": self.stamp}
 
-    def add_branch(self, item: Mapping[str, str], *, by: str, reason: Optional[str] = None) -> bool:
+    def add_branch(self, item: Mapping[str, str], *, by: str, reason: Optional[str] = None,
+                   event_by: Optional[str] = None) -> bool:
         """Add a vocabulary entry; the same code with the same label is a no-op, another label a conflict."""
         item = check_branch_def(dict(item))
         existing = self.branch(item["code"])
@@ -694,7 +824,7 @@ class Workspace:
         self.branches.append(item)
         self.project_changed = True
         self.mark_project_source("branches." + item["code"], by)
-        self.project_event("add", "branches." + item["code"], None, item, reason)
+        self.project_event("add", "branches." + item["code"], None, item, reason, event_by)
         return True
 
     def ensure_etc(self) -> None:
@@ -703,12 +833,38 @@ class Workspace:
                             reason="어휘 상한 또는 맞는 갈래 없음에 따른 예약 갈래")
 
     # -- ID numbers ------------------------------------------------------
+    def _slots(self) -> Dict[Tuple[str, str], str]:
+        if self._slot_cache is None:
+            self._slot_cache = _slot_owners(self.state["issued"])
+        return self._slot_cache
+
+    def owner_of(self, short_id: str) -> Optional[Dict[str, str]]:
+        """The one lookup of a spent ID: its own row, else the cycle holding that suffix in the
+        campaign its prefix names."""
+        issued = self.state["issued"]
+        row = issued.get(short_id)
+        if row is None:
+            slot = _number_slot(issued, short_id)
+            owner = None if slot is None else self._slots().get(slot)
+            if owner is not None:
+                row = {"kind": "cycle", "id": owner}
+        return row
+
+    def _record(self, short_id: str, kind: str, owner: str) -> None:
+        self.state["issued"][short_id] = {"kind": kind, "id": owner}
+        if kind == "campaign":
+            self._slot_cache = None  # a new prefix can name rows that are already there
+        elif self._slot_cache is not None:
+            slot = _number_slot(self.state["issued"], short_id)
+            if slot is not None:
+                self._slot_cache.setdefault(slot, owner)
+
     def issue(self, short_id: str, kind: str, owner: str, campaign_id: str) -> None:
         """Record an ID as spent for good; another owner's ID is refused."""
-        row = self.state["issued"].get(short_id)
+        row = self.owner_of(short_id)
         if row is not None and (row["kind"], row["id"]) != (kind, owner):
             raise MetaError("id-reserved", short_id)
-        self.state["issued"][short_id] = {"kind": kind, "id": owner}
+        self._record(short_id, kind, owner)
         self._raise_water(short_id, kind, campaign_id)
 
     def _raise_water(self, short_id: str, kind: str, campaign_id: Optional[str]) -> None:
@@ -728,7 +884,10 @@ class Workspace:
         return number
 
     def next_cycle_number(self, campaign_id: str) -> int:
-        return self.state["cycle_high_water"].get(campaign_id, 0) + 1
+        number = self.state["cycle_high_water"].get(campaign_id, 0) + 1
+        while (campaign_id, str(number)) in self._slots():
+            number += 1
+        return number
 
     # -- reconciliation (idempotent convergence) -------------------------
     def reconcile_membership(self) -> None:
@@ -737,6 +896,8 @@ class Workspace:
         for campaign_id, meta in list(self.metas.items()):
             for cycle_id in list(meta.foreign):
                 current = (self.members.get(cycle_id) or {}).get("campaign_id")
+                if current in self.invalid:
+                    continue  # that campaign's file cannot be read: the entry waits here and stops nothing else
                 entry = (meta.doc.get("cycles") or {}).pop(cycle_id)
                 meta.changed = True
                 if current in self.campaign_dirs and current != campaign_id:
@@ -765,7 +926,64 @@ class Workspace:
                    reason="사이클 소속이 바뀌어 메타데이터 항목을 옮김", actor_by="rule")
         self.normalize_ids(campaign_id)
 
-    def reconcile_state(self) -> None:
+    def settle_moved_here(self) -> None:
+        """A meta.json from another root gives way to what this root already uses.
+
+        When a number it carries has another owner here, the campaign takes the next number that is free for
+        it and its cycles, which keep their suffixes; an old number is an alias only when nobody here uses it,
+        and the history names it either way.  A branch this project does not list brings its definition along."""
+        def taken(number: str, owner: str, campaign_id: str) -> bool:
+            doc = self.metas[campaign_id].doc
+            if owner == campaign_id and number != (doc.get("campaign") or {}).get("short_id") and any(
+                    item.startswith(number + ".") and row["id"] not in doc.get("cycles", {})
+                    for item, row in self.state["issued"].items()):
+                return True  # as the campaign's alias it would claim the cycle numbers others have under it
+            return any(row is not None and row["id"] != holder for row, holder in (
+                (self.owner_of(number), owner), (self.state["issued"].get(number.split(".")[0]), campaign_id)))
+
+        def clash(campaign_id: str) -> bool:
+            return any(taken(*row, campaign_id) for row in _numbers(campaign_id, self.metas[campaign_id].doc))
+
+        if self.moved_here:
+            self.reconcile_state([cid for cid in self.metas if cid not in self.moved_here])
+        for campaign_id in sorted(self.moved_here, key=clash):  # kept numbers first
+            meta, proof = self.metas[campaign_id], self.moved_here[campaign_id]
+            rows = [(campaign_id, meta.doc.get("campaign") or {}), *(meta.doc.get("cycles") or {}).items()]
+            old = new = rows[0][1].get("short_id") or ""
+            if clash(campaign_id):
+                if old:
+                    code = old.split("-")[0]
+                    number = self.next_campaign_number(code)
+                    spent = {item.split(".")[0] for item in [*self.state["issued"], *dict(_numbers(campaign_id, meta.doc))]}
+                    while f"{code}-{number:02d}" in spent:  # as a campaign's number or in front of a cycle's
+                        number += 1
+                    new = f"{code}-{number:02d}"
+                    self.event(kind="meta", target_type="campaign", target_id=campaign_id, target_path=meta.rel,
+                               operation="update", field_path="campaign.short_id", before=H.value_ref(None),
+                               after=H.value_ref(new), actor_by="rule",
+                               reason=f"옮겨 온 번호({old})나 그 작업 번호를 이 프로젝트에서 이미 쓰고 있어 새로 매김")
+                for owner, entry in rows:
+                    held = dict.fromkeys([*entry.get("aliases", []), entry.get("short_id")])
+                    if entry.get("short_id"):
+                        entry["short_id"] = new + entry["short_id"][len(old):]
+                    entry["aliases"] = [item for item in held if item and not taken(item, owner, campaign_id)][-LIST_MAX:]
+            self.reconcile_state([campaign_id])
+            missing = [code for _, entry in rows for code in entry.get("branches", []) if self.branch(code) is None]
+            try:
+                source = (read_project(Path(proof["source_root"])).doc or {}) if missing else {}
+            except OSError:
+                source = {}  # another project's folder, perhaps not ours to read
+            named = {item["code"]: item for item in source.get("branches", [])
+                     if source["artifact_root_id"] == proof["source_artifact_root_id"]}
+            for code in dict.fromkeys(missing):
+                item = named.get(code, {"label": code, "note": ""})
+                try:
+                    self.add_branch({"code": code, "label": item["label"], "note": item["note"]}, by="rule",
+                                    event_by="rule", reason="옮겨 온 캠페인이 쓰는 갈래의 정의를 함께 가져옴")
+                except MetaError:
+                    pass  # the list is full: the code stays and shows as itself
+
+    def reconcile_state(self, only: Optional[Sequence[str]] = None) -> None:
         """Make the internal state cover every ID the public files already carry.
 
         A state file that is missing is rebuilt from those files and, for IDs no longer in
@@ -781,19 +999,21 @@ class Workspace:
                     value = ref.get("value")
                     for item in value if isinstance(value, list) else [value]:
                         if isinstance(item, str) and pattern.fullmatch(item):
-                            issued.setdefault(item, {"kind": kind, "id": event["target"]["id"]})
+                            if item not in issued:
+                                self._record(item, kind, event["target"]["id"])
                             self._raise_water(item, kind, (self.members.get(event["target"]["id"]) or {}).get("campaign_id"))
-        for campaign_id, meta in self.metas.items():
+        for campaign_id, meta in ((cid, self.metas[cid]) for cid in (self.metas if only is None else only)):
             for cycle_id, entry in [(None, meta.doc.get("campaign") or {}),
                                     *sorted((meta.doc.get("cycles") or {}).items())]:
                 kind, owner = ("campaign", campaign_id) if cycle_id is None else ("cycle", cycle_id)
                 for short_id in [entry.get("short_id"), *(entry.get("aliases") or [])]:
                     if not short_id:
                         continue
-                    row = issued.get(short_id)
-                    if row is not None and (row["kind"], row["id"]) != (kind, owner):
-                        raise MetaError("id-conflict", short_id)
-                    issued[short_id] = {"kind": kind, "id": owner}
+                    row = self.owner_of(short_id)
+                    if row is None or (row["kind"], row["id"]) != (kind, owner):
+                        if short_id in issued:
+                            raise MetaError("id-conflict", short_id)
+                        self._record(short_id, kind, owner)  # the file's own ID wins over a read one
                     self._raise_water(short_id, kind, campaign_id)
 
     # -- ID derivation ---------------------------------------------------
@@ -841,8 +1061,11 @@ class Workspace:
         for cycle_id, cycle_entry in sorted(cycles.items()):
             short = cycle_entry.get("short_id")
             if short and short.rsplit(".", 1)[0] != campaign_short:
-                suffix = short.rsplit(".", 1)[1]
-                self.change_short_id(meta, cycle_id, f"{campaign_short}.{suffix}", by="rule",
+                new = f"{campaign_short}.{short.rsplit('.', 1)[1]}"
+                row = self.owner_of(new)
+                if row is not None and (row["kind"], row["id"]) != ("cycle", cycle_id):
+                    new = f"{campaign_short}.{self.next_cycle_number(campaign_id)}"  # suffix taken
+                self.change_short_id(meta, cycle_id, new, by="rule",
                                      reason="캠페인 ID 변경에 맞춘 사이클 ID 갱신", event_by="rule")
         for cycle_id in fresh:
             number = self.next_cycle_number(campaign_id)
@@ -884,7 +1107,7 @@ def _targets(ws: Workspace) -> List[Tuple[str, Optional[bytes], bytes, int]]:
         project = {k: ws.project[k] for k in ("schema_version", "contract", "artifact_root_id", "display_name", "branches")}
         project.update({k: v for k, v in ws.project.items() if k not in project})
         rows.append((PROJECT_REL, ws.project_raw, _bytes(project), 0o644))
-    state_after = _bytes(ws.state)
+    state_after = _bytes({**ws.state, "issued": compact_issued(ws.state["issued"])})
     if ws.state_raw != state_after and (rows or ws.state["issued"] or ws.state["project_source"]):
         rows.append((STATE_REL, ws.state_raw, state_after, 0o600))
     return sorted(rows, key=lambda row: (row[0] == STATE_REL, row[0]))
@@ -968,6 +1191,7 @@ def run_write(root: Path, mutate: Callable[[Workspace], Any], *, dry_run: bool =
         result = mutate(ws)
         return {"status": "dry-run", "files": [row[0] for row in _targets(ws)], "changes": ws.diff(),
                 "pending_recovery": len(pending_intents(root)), "warnings": ws.warnings, "result": result}
+    prior = producer.cycle_records_before_lock(root)
     try:
         lock = admission._acquire_lock(
             root, admission.LOCK_TIMEOUT_DEFAULT if lock_timeout is None else lock_timeout)
@@ -975,7 +1199,8 @@ def run_write(root: Path, mutate: Callable[[Workspace], Any], *, dry_run: bool =
         raise MetaError("admission-busy") from exc
     try:
         recovered = recover_locked(root)
-        ws = Workspace(root, now=now, actor_by=actor_by, session=session, reason=reason, locked=True)
+        ws = Workspace(root, now=now, actor_by=actor_by, session=session, reason=reason, locked=True,
+                       prior=prior)
         result = mutate(ws)
         outcome = commit(ws)
     finally:
@@ -993,7 +1218,7 @@ def resolve(ws: Workspace, token: str, kind: str) -> str:
     """A stable ID, or a short ID / alias that the issued table maps to exactly one owner."""
     if identity.is_well_formed(token, kind):
         return token
-    row = ws.state["issued"].get(token)
+    row = ws.owner_of(token)
     if row is None or row["kind"] != kind:
         raise MetaError(f"{kind}-unknown", str(token)[:40])
     return row["id"]
@@ -1016,14 +1241,16 @@ def op_set(ws: Workspace, campaign: str, cycle: Optional[str], values: Mapping[s
     if "presentation_kind" in values and cycle_id is not None:
         raise MetaError("presentation-cycle-not-allowed")
     if "presentation_kind" in values and ws.actor_by not in PROTECTING:
-        # The background model judgement never creates the archive mark; only
+        # The background model judgement never touches the archive mark; only
         # an explicit human/agent `set --presentation-kind` with evidence may.
         raise MetaError("presentation-model-forbidden")
-    if "presentation_kind" in values and values["presentation_kind"] not in PRESENTATION_KINDS:
+    if "presentation_kind" in values and values["presentation_kind"] not in (None, *PRESENTATION_KINDS):
         raise MetaError("presentation-kind-invalid", str(values["presentation_kind"])[:40])
     meta = ws.require_meta(campaign_id, create=True)
     by = ws.actor_by if ws.actor_by in PROTECTING else "human"
-    if "presentation_kind" in values:
+    if "presentation_kind" in values and values["presentation_kind"] is None:
+        ws.drop(meta, "presentation_kind")
+    elif "presentation_kind" in values:
         # Exact binding: the mark always carries this root/repository/campaign.
         existing_repo = meta.doc.get("repository_id")
         if existing_repo is None:
@@ -1081,7 +1308,7 @@ def _manual_short_id(ws: Workspace, meta: MetaDoc, cycle_id: Optional[str], valu
         if not parent or short.rsplit(".", 1)[0] != parent:
             raise MetaError("short-id-parent-mismatch", short)
     owner_kind, owner = ("campaign", meta.campaign_id) if cycle_id is None else ("cycle", cycle_id)
-    row = ws.state["issued"].get(short)
+    row = ws.owner_of(short)
     if row is not None and (row["kind"], row["id"]) != (owner_kind, owner):
         raise MetaError("id-reserved", short)
     if not ws.change_short_id(meta, cycle_id, short, by=by):
@@ -1230,6 +1457,26 @@ def op_branch_remove(ws: Workspace, code: str) -> Dict[str, Any]:
 # -- the background judgement's write ---------------------------------------
 
 
+def check_writable(root: Path, campaign_id: str) -> None:
+    """Read what writing this campaign's judgement reads -- the number state, the project
+    vocabulary and the campaign's meta.json -- and raise the write's own error.  No lock, no write."""
+    root = Path(root).resolve()
+    root_id, repo_id = _root_ids(root)
+    _read_state(root, root_id)
+    project = read_project(root)
+    if project.status == "invalid":
+        raise MetaError("project-meta-invalid", project.code)
+    _campaign, rel = _campaign_location(root, campaign_id)
+    raw = _read_raw(root, rel)
+    if raw is None:
+        return
+    try:
+        _validate_meta_doc(_as_moved_here(root, _parse(raw), root_id, repo_id, campaign_id)[0], root_id,
+                           campaign_id, {}, repository_id=repo_id)
+    except MetaError as exc:
+        raise MetaError("meta-invalid", exc.code) from exc
+
+
 def op_judgement(ws: Workspace, campaign_id: str, *, campaign: Mapping[str, Any], cycles: Mapping[str, Mapping[str, Any]],
                  new_branches: Sequence[Mapping[str, str]],
                  protect_title: bool, replace_legacy_titles: bool = False) -> Dict[str, Any]:
@@ -1285,11 +1532,11 @@ def op_judgement(ws: Workspace, campaign_id: str, *, campaign: Mapping[str, Any]
             locked.add("title")
         wanted = {"title": proposal["title"], "summary": proposal["summary"],
                   "branches": branches_of(proposal["branches"]), "kinds": list(proposal["kinds"])}
-        if cycle_id is None and "branches" not in locked and current.get("branches") \
-                and wanted["branches"][0] != current["branches"][0]:
-            dependents = list((meta.doc.get("cycles") or {}).values())
-            if "short_id" in locked or any("short_id" in protected_fields(e) for e in dependents):
-                locked.add("branches")  # the representative branch would renumber an ID a person fixed
+        if cycle_id is None and current.get("short_id") and current.get("branches"):
+            # The number follows the representative branch, so a numbered campaign keeps its own:
+            # only a person moves it (`set --branches`, `branches rename`/`merge`).
+            first = current["branches"][0]
+            wanted["branches"] = [first, *(code for code in wanted["branches"] if code != first)][:LIST_MAX]
         if ETC in wanted["branches"] and "branches" not in locked:
             ws.ensure_etc()
         for name in ("title", "summary", "branches", "kinds"):
@@ -1358,7 +1605,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--branches")
     p.add_argument("--kinds")
     p.add_argument("--short-id")
-    p.add_argument("--presentation-kind", choices=("archive_bundle",))
+    p.add_argument("--presentation-kind", choices=(*PRESENTATION_KINDS, "none"))
     p = sub.add_parser("release", allow_abbrev=False)
     common(p, write=True)
     p.add_argument("--campaign", required=True)
@@ -1438,7 +1685,7 @@ def _dispatch(root: Path, args: argparse.Namespace) -> Dict[str, Any]:
         if args.kinds is not None:
             values["kinds"] = _csv(args.kinds)
         if getattr(args, "presentation_kind", None) is not None:
-            values["presentation_kind"] = args.presentation_kind
+            values["presentation_kind"] = None if args.presentation_kind == "none" else args.presentation_kind
         return run_write(root, lambda ws: op_set(ws, args.campaign, args.cycle, values), **options)
     if args.action == "add":
         return run_write(root, lambda ws: op_branch_add(ws, args.code, args.label, args.note), **options)

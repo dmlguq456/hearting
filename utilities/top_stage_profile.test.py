@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "utilities"))
 import model_config as C
 import model_profile as P
 import replica_batch_contract as B
+import opencode_enabled_fixture
 
 
 def load(name, file):
@@ -431,6 +432,7 @@ class NothingProducesTopOnItsOwn(Fixture):
         self.assertEqual(D.EXCEPTION_PROFILE_POLICY, {"top": "deep"})
 
     def test_pair_rotation_never_enters_top_and_never_lowers_a_top_leg(self):
+        opencode_enabled_fixture.use(self)
         for adapter in C.ADAPTERS:
             config, _ = C.resolve_config(adapter, source_root=ROOT)
             for own in ("top", "deep", "balanced-deep", "balanced", "light"):

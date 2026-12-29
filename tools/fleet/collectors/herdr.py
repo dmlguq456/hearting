@@ -71,7 +71,8 @@ def _session_claims(sessions, panes, bindings, *, complete):
     """
     from ..process_identity import pane_process_claims
     from . import procscan
-    claims = pane_process_claims(sessions, panes, bindings, complete=complete)
+    claims = pane_process_claims(sessions, panes, bindings, complete=complete,
+                                 unsupported=None if complete else observation_unsupported())
     with _OBSERVATION_LOCK:
         listed = {s.pid for s in sessions}
         for pid, (start, _kept) in list(_PANE_CLAIM_MEMORY.items()):
@@ -264,6 +265,24 @@ def _observation_error(session=None):
     return None
 
 
+def observation_unsupported(session=None):
+    """The server's version when it has no observation this collector can read, else None.
+
+    Only a finished read that the server itself refused under another protocol says so. A read
+    that failed or has not finished leaves the server unknown, which is not this."""
+    try:
+        observation = _observation_module()
+        socket_path = observation.socket_path_for_endpoint(session)
+        if not socket_path:
+            return None
+        key = (observation.endpoint_name(session), os.path.realpath(socket_path))
+        with _OBSERVATION_LOCK:
+            version = getattr(_OBSERVATION_TRANSPORTS.get(key), "unsupported", None)
+        return version if isinstance(version, str) and version else None
+    except Exception:
+        return None
+
+
 def _observation_cause(session=None):
     """``_observation_error`` plus how long a still-running read has been running (record only)."""
     error = _observation_error(session)
@@ -343,14 +362,18 @@ _CODEX_PANE_CACHE = {"key": None, "until": 0.0, "identities": {}}
 _CODEX_PANE_TTL_S = 10.0
 
 
-def list_agents(runner=subprocess.run, which=shutil.which):
+def list_agents(runner=subprocess.run, which=shutil.which, *, fresh=False):
     """``[agent dict, ...]`` from ``herdr agent list``; ``None`` when herdr is absent,
-    the call fails/times out, or the payload is not the documented shape."""
+    the call fails/times out, or the payload is not the documented shape.
+
+    ``fresh``: one ``herdr agent list`` read now, never the view a collection pass or the
+    background subscription already holds (a pane header's check right before its send)."""
     if which("herdr") is None:
         return None
     observation = None
     if runner is subprocess.run and which is shutil.which:
         observation = _observation_module()
+    if observation is not None and not fresh:
         view = observation_view()
         if view is None and _spend_first_observation_wait():
             view = observation_view(wait_timeout=_OBSERVATION_WAIT_MAX_S)
@@ -705,12 +728,8 @@ def codex_pane_sessions(sessions, panes=None, runner=subprocess.run, *, force_cu
 
 
 def _ppid_of(pid):
-    try:
-        with open("/proc/%d/stat" % int(pid)) as f:
-            data = f.read()
-        return int(data[data.rindex(")") + 1:].split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
+    from . import procscan
+    return procscan._ppid_of(pid)
 
 
 def pid_in_panes(pid, shells, fg, max_depth=6, ppid_of=None):

@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -171,9 +173,8 @@ def unit_persona_path(root: Path, unit: str | None) -> Path | None:
 def unit_persona_body(root: Path, unit: str | None, field: str | None = None) -> str | None:
     """Return the unit BODY as plain markdown (frontmatter stripped), or None.
 
-    A unit whose ``## 참고`` keys some sections by field (``### 참고 — <field>``) gets
-    ``unit_field_reference``: the field's fundamentals and only that field's sections.
-    Any other body is returned as written."""
+    ``unit_field_reference`` fits it to the route's field: the field's fundamentals, and only that
+    field's ``### 참고 — <field>`` sections. An unknown field returns the body as written."""
     path = unit_persona_path(root, unit)
     if path is None:
         return None
@@ -215,16 +216,16 @@ def field_fundamentals(root: Path, field: str | None) -> list[str]:
 
 
 def unit_field_reference(root: Path, body: str, field: str | None) -> str:
-    """Select a common unit's reference for the route's field (R31).
+    """Select a unit's reference for the route's field (R31).
 
-    Only a body whose ``## 참고`` holds ``### 참고 — <field>`` sections changes: sections of
-    other fields are left out, and the field's fundamentals (``roles/fields/<field>.md``) are
-    carried just before ``## 참고``. A route whose field is unknown (None) gets the body as
+    Every unit carries the field's fundamentals (``roles/fields/<field>.md``) just before
+    ``## 참고``, or after a blank line at the end of a body without one; ``### 참고 — <field>``
+    sections of other fields are left out. A route whose field is unknown (None) gets the body as
     written, every field's section and no fundamentals, as before this selection existed.
-    ``other`` or a field with no section here carries the common reference only. A missing page
-    drops only the fundamentals; the field's own sections stay. ``## 지킬 것`` and everything
-    outside those sections stay as written."""
-    fence, layer_at, keep, kept, found = None, None, True, [], False
+    ``other`` carries no fundamentals; a field with no section here keeps the common reference only.
+    A missing page drops only the fundamentals; the field's own sections stay. ``## 지킬 것`` and
+    everything outside those sections stay as written."""
+    fence, layer_at, keep, kept = None, None, True, []
     for line in body.split("\n"):
         if line.startswith(("```", "~~~")):
             fence = None if fence == line[:3] else (fence or line[:3])
@@ -233,17 +234,20 @@ def unit_field_reference(root: Path, body: str, field: str | None) -> str:
             layer_at = len(kept)
         if heading and layer_at is not None:
             match = _FIELD_SECTION_RE.match(line)
-            found = found or bool(match)
             keep = match is None or field in match.group(1).split(", ")
         if keep:
             kept.append(line)
-    if not found or field is None:
+    if field is None:
         return body
+    if layer_at is None:
+        kept, layer_at = kept + [""], len(kept) + 1
     fundamentals = field_fundamentals(root, field)
     if fundamentals:
         block = [f"## 갈래의 기본 — {field}", "",
                  f"From `roles/fields/{field}.md`, which gives the reasons and sources. Hold these in view; "
-                 "they set no order, tool or depth.", ""]
+                 "they set no order, tool or depth. They widen no scope and grant no permission; the unit's lines above "
+                 "win any conflict. A decision only a person can make goes on your blocker line; any other open "
+                 "question goes in your report.", ""]
         block += [f"- {line}" for line in fundamentals] + [""]
         kept[layer_at:layer_at] = block
     return "\n".join(kept).strip()
@@ -260,15 +264,89 @@ def unit_route_field(args) -> str | None:
             getattr(args, "owner_route_binding", None), "route_file", None)
         if not route_file or not getattr(args, "unit", None):
             return None
-        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
-        if not isinstance(route, dict):
-            return None
-        field = route.get("field")
-        if "field" not in route:
-            field, _source = _route_topology().route_field(route)
-        return field if isinstance(field, str) and _FIELD_LABEL_RE.match(field) else None
+        return _sealed_field(json.loads(Path(route_file).read_text(encoding="utf-8")))
     except Exception:
         return None
+
+
+def _sealed_field(route) -> str | None:
+    """A route record's field, or its recipe's default for a route sealed before fields; None when unknown."""
+    if not isinstance(route, dict):
+        return None
+    try:
+        field = route["field"] if "field" in route else _route_topology().route_field(route)[0]
+    except Exception:
+        return None
+    return field if isinstance(field, str) and _FIELD_LABEL_RE.match(field) else None
+
+
+# What a session that makes the work itself keeps of what already works; the same four lines on every such route.
+_KEEP_EXISTING = (
+    "Keep what works. Behavior, screens and output that work today stay as they are unless the task says to "
+    "change them.",
+    "Before building something new, find what already does it and extend that.",
+    "When the task needs an existing behavior or look removed or changed, name each one in your report under "
+    "`Removed or changed`; nothing disappears silently.",
+    "A choice the person has not made keeps its current value; a new option goes behind a switch, never in as "
+    "the default.",
+)
+
+
+# The units, besides every ``dev/*``, that plan, make or code-review work and so carry the person's decisions.
+_DECISION_UNITS = ("plan/plan-author", "design/maker", "qa/code-review")
+
+
+def user_decisions_prompt(worktree) -> str:
+    """Where the person's earlier decisions are and the one rule on them, naming every `USER-DECISIONS.md` Git
+    tracks under the work folder. Reads the index only, never the working tree. No file, no Git or any failure
+    is ``""``: the first instruction stays as it was and the launch goes on."""
+    if not worktree:
+        return ""
+    try:
+        import artifact_context
+        done = subprocess.run(["git", "-C", str(worktree), "ls-files", "-z", "--", ":(glob)**/USER-DECISIONS.md"],
+                              capture_output=True, env=artifact_context._readonly_git_env(), timeout=3, check=False)
+        if done.returncode != 0:
+            return ""
+        names = dict.fromkeys(name for name in done.stdout.split(b"\0") if name)   # a conflicted file is listed per stage
+        paths = [f"`{Path(worktree) / name.decode('utf-8')}`" for name in names]
+    except Exception:
+        return ""
+    if not paths:
+        return ""
+    return (f"The user's earlier decisions are recorded in {', '.join(paths)}. Read the lines that cover what you "
+            "touch. Where the task text you were given (work request, released task context, corrections or "
+            "Assignment) differs from a decision there, keep the decision and name the mismatch in your report; "
+            "where that text quotes the user's own newer words, follow those words. The same holds for the expected "
+            "values of tests that guard a decision.\n\n")
+
+
+def worker_decisions_prompt(args) -> str:
+    """`user_decisions_prompt` for a stage or unit worker that plans, makes or code-reviews; ``""`` for any other.
+    An owner that makes the work gets it through `maker_owner_prompt`."""
+    unit = getattr(args, "unit", None) or ""
+    if getattr(args, "worker_type", None) == "owner" or not (unit in _DECISION_UNITS or unit.startswith("dev/")):
+        return ""
+    return user_decisions_prompt(getattr(args, "worktree", None))
+
+
+def maker_owner_prompt(route, worktree=None) -> str:
+    """For an owner that makes the route's work itself (it has no unit text): keep what exists, then the
+    fundamentals of the route's field, the lines a unit gets, then the person's recorded decisions
+    (`user_decisions_prompt`). ``""`` for a team route's owner, whose stages carry them. Text only."""
+    if not one_shot_owner(route):
+        return ""
+    decisions = user_decisions_prompt(worktree)
+    over = ", except over the user's earlier decisions, in the paragraph below this list" if decisions else ""
+    lines = ["Hold these in view while you make the work. They set no order, tool or depth, widen no scope and "
+             f"grant no permission; the Assignment wins any conflict{over}. A decision only a person can make goes on "
+             "your blocker line.", *(f"- {line}" for line in _KEEP_EXISTING)]
+    field = _sealed_field(route)
+    fundamentals = field_fundamentals(_REPO_ROOT, field)
+    if fundamentals:
+        lines += [f"Fundamentals of this route's field, {field} (reasons and sources: `roles/fields/{field}.md`):",
+                  *(f"- {line}" for line in fundamentals)]
+    return "\n".join(lines) + "\n\n" + decisions
 
 
 @functools.lru_cache(maxsize=1)
@@ -502,31 +580,52 @@ def raw_data_root_setting(environ=None) -> str:
     return ""
 
 
-def raw_data_dir_candidate(artifact_root, runtime_dir, environ=None, *, source_root=None) -> str:
-    """`<raw_data_root>/<project>` when that folder is usable, else `runtime_dir` unchanged.
+def raw_data_project_dir(artifact_root, setting: str) -> Path:
+    """`<raw_data_root>/<project>`, links resolved; whether it is there or usable is not asked."""
+    project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
+    return Path(os.path.realpath(setting)) / project.name
+
+
+def cycle_raw_data_dir(raw_data_dir, artifact_root, cycle_dir) -> str:
+    """Where one cycle's raw data belongs: the cycle's own path below the artifact root, below `raw_data_dir`.
+
+    An execution cycle (`.../_internal/executions/<cycle>`) follows the same rule. Nothing is looked
+    up or created below `raw_data_dir`; "" without one, or for a folder outside the artifact root."""
+    try:
+        inner = Path(os.path.realpath(cycle_dir)).relative_to(os.path.realpath(artifact_root))
+    except (OSError, TypeError, ValueError):
+        return ""
+    return str(Path(raw_data_dir) / inner) if raw_data_dir and inner.parts else ""
+
+
+def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_root=None) -> tuple[str, str]:
+    """`(path, reason)`: `<raw_data_root>/<project>` when usable, else `runtime_dir` unchanged.
 
     The project is the directory that holds the resolved artifact root, the
     same directory that names the runtime home, so linked names of one project
     share one folder. A missing, invisible, unwritable or overlapping location
-    falls back without a question, a gate or a notice. Never creates anything.
+    falls back without a question or a gate; the reason says which one, so the
+    launcher can show it. Reasons: `configured` (the folder is used),
+    `not-configured`, `setting-invalid`, `root-unusable`,
+    `project-folder-unusable`, `overlap`, `error`. Never creates anything.
     """
     fallback = runtime_dir or ""
     setting = raw_data_root_setting(environ)
     if not setting:
-        return fallback
+        return fallback, "not-configured"
     try:
         if not Path(setting).is_absolute():
-            return fallback
+            return fallback, "setting-invalid"
         root = Path(os.path.realpath(setting))
         if not root.is_dir() or not os.access(root, os.W_OK | os.X_OK):
-            return fallback
+            return fallback, "root-unusable"
         project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
         if project.name in ("", ".", ".."):
-            return fallback
-        candidate = root / project.name
+            return fallback, "project-folder-unusable"
+        candidate = raw_data_project_dir(artifact_root, setting)
         if candidate.is_symlink() or (candidate.exists() and (
                 not candidate.is_dir() or not os.access(candidate, os.W_OK | os.X_OK))):
-            return fallback
+            return fallback, "project-folder-unusable"
         values = os.environ if environ is None else environ
         homes = {Path(os.path.realpath(Path.home()))}
         if values.get("HOME"):
@@ -540,10 +639,15 @@ def raw_data_dir_candidate(artifact_root, runtime_dir, environ=None, *, source_r
         if (candidate == Path("/") or any(overlaps(candidate, home) for home in homes)
                 or overlaps(candidate, project) or overlaps(candidate, source)
                 or "releases" in candidate.parts or ".harness" in candidate.parts):
-            return fallback
-        return str(candidate)
+            return fallback, "overlap"
+        return str(candidate), "configured"
     except (OSError, RuntimeError, TypeError, ValueError):
-        return fallback
+        return fallback, "error"
+
+
+def raw_data_dir_candidate(artifact_root, runtime_dir, environ=None, *, source_root=None) -> str:
+    """The path of `raw_data_dir_resolution`: the project folder, else `runtime_dir` unchanged."""
+    return raw_data_dir_resolution(artifact_root, runtime_dir, environ, source_root=source_root)[0]
 
 
 def prepare_raw_data_dir(candidate: str, runtime_dir: str) -> str:
@@ -644,16 +748,30 @@ def artifact_context_prompt(environ) -> str:
         return ""
     runtime = values.get("AGENT_RUNTIME_DIR", "")
     raw = environ.get("AGENT_RAW_DATA_DIR", "")
+    separate = raw not in ("", runtime)
+    # Whole paths, ready to copy: below the raw data root the cycle's folder is the one its first close
+    # reads (§47 D-138); without a root it is the same path below the runtime dir, so no two cycles share one.
+    folder = cycle_raw_data_dir(raw or runtime, environ.get("AGENT_ARTIFACT_ROOT", ""),
+                                values["AGENT_ARTIFACT_CYCLE_DIR"] or Path(output).parent)
     if not runtime:
         runtime_line = ""
-    elif not raw or raw == runtime:
-        # No separate raw place: the old line, byte for byte (checkpoints do go to runtime_dir).
+    elif not separate:
+        # No separate raw place: say so, with the launcher's reason when it gave one.
+        source = environ.get("AGENT_RAW_DATA_SOURCE", "")
+        why = f"no raw_data_dir: {source}" if source else "no raw_data_dir"
+        place = (f"external checkouts under runtime_dir; raw results under {folder} (this cycle's folder); "
+                 f"checkpoints under {runtime}/experiments/<slug>/runs/<run>/ckpt/ ({why}; the close lists no raw "
+                 "files here, so write their paths in run.json)" if folder
+                 else f"external checkouts, checkpoints, raw results under runtime_dir ({why})")
         runtime_line = (f"- runtime_dir: {runtime}\n"
-                        "- Put environments, caches, external checkouts, and checkpoints under runtime_dir; keep reports and provenance in artifacts.\n")
+                        f"- Put environments, caches, {place}; keep reports and provenance in artifacts.\n")
     else:
+        place = (f"raw results under {folder} (this cycle's folder in raw_data_dir); checkpoints under "
+                 f"{raw}/experiments/<slug>/runs/<run>/ckpt/" if folder
+                 else f"checkpoints and raw results under raw_data_dir ({raw})")
         runtime_line = (f"- runtime_dir: {runtime}\n"
                         "- Put environments, caches, external checkouts under runtime_dir; "
-                        f"checkpoints and raw results under raw_data_dir ({raw}); reports and summaries in artifacts.\n")
+                        f"{place}; reports and summaries in artifacts.\n")
     return (f"- artifact_cycle_id: {values['AGENT_ARTIFACT_CYCLE_ID']}\n"
             f"- artifact_output_dir: {output}\n"
             f"{runtime_line}"
@@ -676,6 +794,16 @@ class NodeScope(NamedTuple):
     outputs: tuple[str, ...]
     write_scope: tuple[str, ...]
     source: str  # "env" | "producer-binding" | "unbound"
+
+
+# What a code route seals for its one-shot owner: its source, the cycle's plans and,
+# since the recipe also publishes its spec, the cycle's spec. Both sealed forms widen.
+_ONE_SHOT_REPORTING_SCOPE = frozenset({"source-scoped", "plans/<cycle>/**"})
+_ONE_SHOT_SEALED_SCOPE = _ONE_SHOT_REPORTING_SCOPE | {"spec/**"}
+
+
+def _one_shot_reporting_scope(write_scope) -> bool:
+    return _ONE_SHOT_REPORTING_SCOPE <= set(write_scope) <= _ONE_SHOT_SEALED_SCOPE
 
 
 def resolve_node_scope(
@@ -712,7 +840,7 @@ def resolve_node_scope(
                 and one_shot_owner(route) and node_id == "one-shot"
                 and (node or {}).get("kind") == "capability-owner"
                 and (node or {}).get("unit") == "_kernel/owner"
-                and set(write_scope) == {"source-scoped", "plans/<cycle>/**"}):
+                and _one_shot_reporting_scope(write_scope)):
             write_scope = ("source-scoped", "**")
         has_matching_env = bool(context.cycle_record and environ.get("AGENT_ARTIFACT_OUTPUT_DIR")) and all(
             not environ.get(key) or environ.get(key) == expected
@@ -739,7 +867,7 @@ def resolve_node_scope(
             and one_shot_owner(route)
             and node_id == "one-shot" and (node or {}).get("kind") == "capability-owner"
             and (node or {}).get("unit") == "_kernel/owner"
-            and set(write_scope) == {"source-scoped", "plans/<cycle>/**"}):
+            and _one_shot_reporting_scope(write_scope)):
         # The one-shot owns the approved deliverables in this cycle; plans is
         # its reporting default. Retain the sealed route's bytes and identity.
         write_scope = ("source-scoped", "**")
@@ -845,7 +973,8 @@ def input_sources_prompt(route, node_id) -> str:
             + ", ".join(rows) + "\n") if rows else ""
 
 
-def node_scope_prompt(scope: "NodeScope") -> str:
+def node_scope_prompt(scope: "NodeScope", route=None, route_file=None) -> str:
+    import artifact_context
     artifact_scope, source_scope = _resolved_write_scopes(scope)
     if scope.output_dir:
         outputs = _resolved_paths(scope.output_dir, scope.outputs)
@@ -858,10 +987,47 @@ def node_scope_prompt(scope: "NodeScope") -> str:
         lines.append("Cycle-wide artifact scope covers only the approved task's deliverables, not other work or cycles.")
     if source_scope:
         lines.append(f"worktree_source_scope={json.dumps(source_scope, ensure_ascii=False)}")
+    route = route or {}
     if "render-output" in scope.write_scope:
-        lines.append(f"render_root={scope.worktree_dir or 'unresolved'}. Render into the project's own output folder "
-                     "(out/ or build/ as the task names it) and reuse its cache; do not copy the folder. "
-                     "Tracked source stays read-only; keep notes and stills in the cycle records.")
+        render_node = not route or any("render/" in output for output in scope.outputs)
+        if render_node:
+            lines.append(f"render_root={scope.worktree_dir or 'unresolved'}. Render into the project's own output folder "
+                         "(out/ or build/ as the task names it) and reuse its cache; do not copy the folder. "
+                         "Tracked source stays read-only; keep notes and stills in the cycle records.")
+        elif route.get("capability") != "autopilot-research" or route.get("delivers") == "deliverable":
+            lines.append(f"project_output_root={scope.worktree_dir or 'unresolved'}. When the request names a "
+                         "project path for this result, or the project already keeps this kind of result in a folder, "
+                         "write the result there as well unless that path is tracked source (tracked source stays "
+                         "read-only; record it with \"applied\": false and a code task approved to replace it applies it), "
+                         "and name it in `target.json` in your output folder ({\"path\": …, \"from\": <cycle copy>}); "
+                         "otherwise keep it only in the cycle outputs. Keep records and drafts in the cycle.")
+    if route.get("capability") == "autopilot-code" and any(
+            artifact_context.classify_scope(value) == "source" for value in scope.write_scope):
+        for item in route.get("applies") or []:
+            if not isinstance(item, dict):
+                continue
+            path, copy, digest = item.get("path"), item.get("copy"), item.get("sha256")
+            if copy is None:
+                lines.append(f"Approved to replace `{path}`, but the previous cycle has no completed copy for it: report instead of guessing.")
+            else:
+                lines.append(f"Approved to replace `{path}` with the bytes of the cycle copy `{copy}` (sha256 `{digest}`): "
+                             f"first run `hearting run deliverables apply-check --route {shlex.quote(str(route_file)) if route_file else '<route file>'}`; "
+                             "if it reports a mismatch, do not replace — report instead of guessing. Make the replacement "
+                             "in this work tree as a normal edit. If Git changes the stored bytes of this path "
+                             "(text/eol normalization, clean filters), the results list will ask a person to confirm.")
+    for item in route.get("chosen") or []:
+        if not isinstance(item, dict):
+            continue
+        line = (f"The person chose this design: `{item.get('path')}` (sha256 `{item.get('sha256')}`). "
+                "Build from it; do not decide the look again.")
+        if item.get("match") == "changed-after-completion":
+            finished = str(item.get("completed_sha256") or "unknown")[:12]
+            current = str(item.get("sha256") or "unknown")[:12]
+            line += (f" It now differs from the finished design result (finished `{finished}`, now `{current}`); "
+                     "build from it as it is now and say so in your report — the results list keeps it waiting for confirmation.")
+        elif item.get("match") == "unverified":
+            line += " It could not be checked against the finished design result; the results list keeps it waiting for confirmation."
+        lines.append(line)
     if "target-artifact" in scope.write_scope:
         lines.append(f"project_document_root={scope.worktree_dir or 'unresolved'}. "
                      "Keep the document at the user's stated project path from the first draft; "
@@ -922,7 +1088,8 @@ def completion_scope_prompt() -> str:
 
 
 def sealed_intent_prompt(args) -> str:
-    """The route's start intent (prompt-file lines and the person's words), for routes without a frame release."""
+    """The route's start intent, for routes without a frame release: the owner, whose assignment is the
+    request, gets its lines; every other worker gets the request itself (WORKFLOW §0.4)."""
     binding = getattr(args, "owner_route_binding", None)
     route_file = getattr(args, "route_file", None) or getattr(binding, "route_file", None)
     if not route_file:
@@ -934,7 +1101,48 @@ def sealed_intent_prompt(args) -> str:
     if route.get("route_id") != (getattr(args, "route_id", None) or getattr(binding, "route_id", None)):
         return ""
     import work_intent
-    return work_intent.prompt_block(route)
+    if getattr(args, "worker_type", None) == "owner":
+        return work_intent.prompt_block(route)
+    return work_intent.request_block(route, getattr(args, "route_node", None))
+
+
+def owner_correction_prompt(args, *, caller=None) -> str:
+    """Render input for a child of the exact registered route owner."""
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
+    from dispatch_owner_input import child_correction_text
+    from dispatch_replacement import _directory, launch_input
+    from owner_route_binding import CURRENT_ROUTE_STATUSES, resolve_owner_route_lifecycle
+
+    jobs = getattr(args, "jobs_path", None) or getattr(args, "jobs", None)
+    attempt = caller or getattr(args, "parent_attempt_id", None)
+    if not jobs or not attempt:
+        return ""
+    jobs = Path(jobs)
+    try:
+        owner = exact_attempt_row(jobs, attempt)
+        meta = owner.metadata
+        if (owner.status not in {"open", "running"} or meta.get("launch_started") != "1"
+                or (meta.get("worker_type"), meta.get("dispatch_depth")) != ("owner", "1")):
+            return ""
+        binding, status = resolve_owner_route_lifecycle(jobs, owner_attempt_id=attempt)
+        if not binding or status not in CURRENT_ROUTE_STATUSES:
+            return ""
+        if caller:
+            from dispatch_contract import _parent_liveness_evidence
+            if (Path(owner.raw.split("\t")[3]).resolve() != Path(args.worktree).resolve()
+                    or not _parent_liveness_evidence(jobs, meta)[0]):
+                return ""
+        elif (binding.route_id, binding.route_hash) != (args.route_id, getattr(args, "route_hash", None)):
+            return ""
+    except (JoinContractError, OSError, ValueError):
+        return ""
+    refs = []
+    if meta.get("replacement_input_digest"):
+        try:
+            refs = launch_input(jobs, attempt, meta).get("correction_refs", [])
+        except (OSError, ValueError):
+            refs = [[str(_directory(jobs) / "inputs" / f"{attempt}.json"), "", ""]]
+    return child_correction_text(jobs, attempt, meta, refs)
 
 
 def released_task_prompt(args) -> str:
@@ -951,17 +1159,18 @@ def released_task_prompt(args) -> str:
     route_id = getattr(args, "route_id", None) or getattr(binding, "route_id", None)
     if not route_id:
         return ""
+    corrections = owner_correction_prompt(args) if getattr(args, "worker_type", None) != "owner" else ""
     import frame_interview as interview
     import workflow_state as workflow
 
     jobs = getattr(args, "jobs", None)
     if jobs is not None and not Path(jobs).expanduser().exists():
-        return sealed_intent_prompt(args)  # A fresh registry preview has no recorded release.
+        return sealed_intent_prompt(args) + corrections  # A preview may have no recorded release.
     ledger = workflow.WorkflowLedger(route_id, jobs=jobs)
     resolution = workflow.human_gate_resolution(ledger.journal(), "frame-review")
     if resolution["status"] != "proceed" or not resolution.get("interview"):
         # No release on this route (a leg, quick or staged route): the intent sealed at start.
-        return sealed_intent_prompt(args)
+        return sealed_intent_prompt(args) + corrections
     artifact = str(resolution.get("artifact") or "")
     try:
         source = Path(artifact)
@@ -991,7 +1200,7 @@ def released_task_prompt(args) -> str:
         "expand nor shrink it. Quick examples and concise reporting are procedure "
         "defaults, not scope changes. Cite "
         "applicable decision ids in the output.\n\n"
-        f"{intent}\n"
+        f"{intent}\n{corrections}"
     )
 
 
@@ -1093,6 +1302,15 @@ def _review_rounds(route) -> int:
     return review_round_cap.max_review_rounds(route["effective_intensity"])
 
 
+# CONVENTIONS §1.1 review convergence: a review's checks continue while its findings close;
+# the returned notice names a stall (one last check) or the end of corrections.
+_REVIEW_CONVERGENCE_RULE = (
+    "{subject} keeps admitting closure checks of your corrected work while {its} checks show the blocking findings "
+    "being closed; when a returned notice says {which} stalled, re-examine the cause, design or scope of those "
+    "findings before {its} one last check, and when a notice says no further check is admitted{test}, correct no "
+    "further, write the remaining findings in your report, and end with `verdict: FAIL`.")
+
+
 def one_shot_review_prompt(route, route_file, jobs=None) -> str:
     """The middle cell's paragraph for its owner: make the work, then start the declared review (from `strong`,
     the review group) with this one command and wait for it. Text only; the runtime still decides every start
@@ -1119,9 +1337,10 @@ def one_shot_review_prompt(route, route_file, jobs=None) -> str:
                 "every review passes, the `Next ready:` line gives the test's start command: run it and wait the same "
                 "way. If the test fails, fix what it found in one pass, run the same checks, commit, and start the "
                 "review group again with the same command: the changed work is reviewed first and tested again after "
-                f"the reviews pass. Each review and the test get {_review_rounds(route)} rounds in all: when the last "
-                "round of one still blocks, correct no further, write the remaining findings in your report, and end "
-                "with `verdict: FAIL`. If nothing blocks, return your final handoff. You cannot review or test your "
+                f"the reviews pass. The test gets {_review_rounds(route)} rounds in all. "
+                + _REVIEW_CONVERGENCE_RULE.format(subject="Each review", its="its", which="a review",
+                                                  test=" (or the test's last round still fails)")
+                + " If nothing blocks, return your final handoff. You cannot review or test your "
                 "own work or close any of these checks yourself: do not run `complete --inline` for them, and do not "
                 "report PASS without every review and the test. Do not start the reviews before your work is "
                 "committed.\n\n")
@@ -1135,10 +1354,9 @@ def one_shot_review_prompt(route, route_file, jobs=None) -> str:
                 "back to this same session. (A receipt that prints `parent_next=bounded-wait` instead names its own "
                 "wait command: run that printed command once, then read each review's result.) If any verdict "
                 "blocks, fix every blocking finding of every blocking report in this worktree in one pass, run the "
-                "same checks, commit, and start the closure checks with the same command, then wait again. Each "
-                f"review gets {_review_rounds(route)} rounds in all: when its last round still blocks, correct no "
-                "further, write the remaining findings in your report, and end with `verdict: FAIL`. If no review "
-                "blocks, return your final handoff. You cannot review your own work or close any of these reviews "
+                "same checks, commit, and start the closure checks with the same command, then wait again. "
+                + _REVIEW_CONVERGENCE_RULE.format(subject="Each review", its="its", which="a review", test="")
+                + " If no review blocks, return your final handoff. You cannot review your own work or close any of these reviews "
                 "yourself: do not run `complete --inline` for them, and do not report PASS without every review. "
                 "Do not start the reviews before your work is committed.\n\n")
     return (f"This route is one session that makes the work and one independent review ({node['id']}, "
@@ -1149,11 +1367,22 @@ def one_shot_review_prompt(route, route_file, jobs=None) -> str:
             "to this same session. (A receipt that prints `parent_next=bounded-wait` instead names its own wait "
             "command: run that printed command once, then read the review's result.) If the verdict blocks, fix every blocking finding in this worktree in one "
             "pass, run the same checks, commit, and start the closure check with the same command, then wait "
-            f"again. The review gets {_review_rounds(route)} rounds in all: if the closure check blocks too, correct "
-            "no further, write the remaining findings in your report, and end with `verdict: FAIL`. "
-            "If it does not block, return your final handoff. You cannot review your own work or close "
+            "again. " + _REVIEW_CONVERGENCE_RULE.format(subject="The review", its="its", which="it", test="")
+            + " If it does not block, return your final handoff. You cannot review your own work or close "
             "this review yourself: do not run `complete --inline` for it, and do not report PASS without the "
             "review. Do not start the review before your work is committed.\n\n")
+
+
+def one_shot_review_pin_prompt(route) -> str:
+    """For the same owner, when its review's tool is pinned: how the parent moves the pin. Owners told not to use
+    that tool ended BLOCKED asking for a review to be opened elsewhere, not knowing the route could go on."""
+    from route_authority import move_pin_command, sealed_pin_harness
+    harness = sealed_pin_harness(route, worker_type="review")
+    if not harness:
+        return ""
+    return (f"The review is pinned to {harness}. If you are told not to use {harness}, end `BLOCKED` with this on the "
+            f"blocker line: the parent session moves the pin with `{move_pin_command(route, 'review')}` and corrects "
+            "this same route, which then starts the review.\n\n")
 
 
 def route_start_command(route_file, node_id: str, *, jobs=None, reviewed_evidence=None) -> str:
@@ -1240,6 +1469,119 @@ def correction_continuation_eligible(route, node, metadata, jobs, parent_attempt
     return False
 
 
+def _admission_convergence(route, node, jobs):
+    """The review convergence the shared admission computes for this node now (read-only preview).
+
+    None when the admission does not apply convergence to this node (no content subject, a deterministic
+    check or a pre-deploy ship review) or cannot be read: the notice then claims nothing about it.
+    """
+    try:
+        from review_input import _dispatch_node_module
+        return _dispatch_node_module().admit_round(route, node, jobs, record_auto_revisions=False).budget.review_convergence
+    except Exception:  # advisory text only
+        return None
+
+
+def _plan_input_state(route, node, jobs, reviewed):
+    """``(current plan path, problem, follows producer)`` for a review whose input the plan stage produces.
+
+    The existing input resolver decides; when it cannot, the plan stage's canonical completion marker
+    tells which piece is missing: ``marker-missing:<path>``, ``marker-unreadable:<path>`` or
+    ``body-missing`` (the marker names a file that is gone). A review bound to an owner-supplied input
+    (no producer in its binding) keeps that input.
+    """
+    import review_input
+    import dispatch_contract as DC
+    from_producer = bool(reviewed.get("producer"))
+    try:
+        current = review_input.resolve_input(route, node, jobs)
+        return current["path"], "", from_producer or current["path"] == reviewed.get("path")
+    except DC.DispatchContractError:
+        pass
+    roots = DC.dispatch_state_roots(Path(__file__).resolve().parents[1], Path(jobs))
+    marker_path = next((root / "completion" / route["route_id"] / "plan.json" for root in roots
+                        if (root / "completion" / route["route_id"] / "plan.json").is_file()),
+                       DC.resolve_dispatch_state_root(Path(__file__).resolve().parents[1], Path(jobs))
+                       / "completion" / route["route_id"] / "plan.json")
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "", f"marker-missing:{marker_path}", True
+    except (OSError, ValueError):
+        return "", f"marker-unreadable:{marker_path}", True
+    path = str(((marker.get("evidence") if isinstance(marker, dict) else None) or {}).get("path") or "")
+    if path and not Path(path).is_file():
+        return path, "body-missing", True
+    return path, "unproven", True
+
+
+def _plan_recovery_text(problem, current_plan, route_file, jobs, command):
+    """A next step that can run for the missing piece of the plan a review reads (text only)."""
+    if problem == "body-missing":
+        return (f"The published plan `{current_plan}` is missing, so no closure check can start yet. Restore that "
+                "file (or publish the corrected plan through the existing plan revision), then run the same start "
+                f"for the closure check: {command}")
+    if problem.startswith(("marker-missing:", "marker-unreadable:")):
+        state, _, marker = problem.partition(":")
+        plan_start = route_start_command(route_file, "plan", jobs=jobs)
+        return (f"The plan stage's completion marker `{marker}` is {'missing' if state == 'marker-missing' else 'unreadable'}, "
+                "so neither a closure check nor a plan revision can start from it. Restore that marker, or complete "
+                f"the plan stage again with its start ({plan_start}); then run the same start for the closure check.")
+    return ("The current plan could not be proven from the plan stage's completion, so no closure check can start "
+            "yet. Report the open findings without assuming a current plan or PASS.")
+
+
+def _answering_review_pass(route, node, jobs, failed_attempt, registry_lines):
+    """Return the current registered closure PASS for this exact blocking review, if proven."""
+    import review_input
+    import review_round_cap as ROUND
+    from dispatch_contract import completion_attempt_readiness, gate_currency, resolve_dispatch_state_root
+    from review_source_subject import read_binding as read_subject
+
+    try:
+        node_id, route_id = node["id"], route["route_id"]
+        path = resolve_dispatch_state_root(_REPO_ROOT, jobs) / "completion" / route_id / f"{node_id}.json"
+        marker = json.loads(path.read_text(encoding="utf-8"))
+        passed = marker["attempt_id"]
+        if (marker.get("registered_worker") is not True or marker.get("review_independence") != "independent"
+                or (marker.get("round_census") or {}).get("closure_class") != "closure-check"):
+            return None
+
+        history = review_input._dispatch_node_module().prior_round_attempts(jobs, route_id, node_id, route=route)
+        verdicts = [(cols[1], meta) for cols, meta in history if ROUND.classify_round_row(
+            cols[1], meta, worker_type="review") == "verdict"]
+        if not verdicts or verdicts[-1][1].get("attempt_id") != passed:
+            return None
+        subject = read_subject(jobs, verdicts[-1][1])
+        if (marker.get("source_subject") or {}).get("binding_digest") != subject["binding_digest"]:
+            return None
+        family = subject["family"]
+        reviewed = (review_input.read_binding(jobs, verdicts[-1][1], require_exact=True)
+                    if family.startswith("document:") else None)
+        if reviewed and reviewed.get("producer"):
+            current = review_input.resolve_input(route, node, jobs)
+            if any(current[key] != reviewed[key] for key in ("path", "sha256")):
+                return None
+
+        # The closure must follow an open list for the same target. Corrections change the
+        # digest. Switching the selected document breaks the relationship.
+        for verdict in reversed(verdicts[:-1]):
+            prior = ROUND.open_blocking_verdict([verdict], "review")
+            if not prior or read_subject(jobs, prior)["family"] != family:
+                return None
+            if reviewed and review_input.read_binding(jobs, prior, require_exact=True)["path"] != reviewed["path"]:
+                return None
+            if prior["attempt_id"] == failed_attempt:
+                if (gate_currency(route, node, path, marker, jobs=jobs, observe=True).state == "current"
+                        and completion_attempt_readiness(route, node, marker, Path(jobs), observe=True,
+                                                         registry_lines=registry_lines).state == "ready"):
+                    return passed
+                return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # An unreadable closure leaves the original failure guidance in place.
+    return None
+
+
 def continuation_followup_fields(route, node, metadata, jobs, route_file):
     """Project one exact terminal result into advisory continuation facts."""
     import review_round_cap as ROUND
@@ -1256,6 +1598,9 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
         if node.get("kind") == "review-worker" and metadata.get("note") == ROUND.REVIEW_BLOCKING_NOTE:
             artifact = Path(outcome["artifact"])
             observe_terminal_review_failure(route, node, attempt, artifact, evidence_digest(artifact), rows)
+            passed = _answering_review_pass(route, node, jobs, attempt, rows)
+            if passed:
+                return {"kind": "answered", "attempt": attempt, "passed": passed}
             reviewed = None
             if metadata.get("review_input_digest"):
                 from review_input import read_binding
@@ -1266,18 +1611,18 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
                 return {}
             from review_input import has_plan_producer
             explicit_input = reviewed["path"] if reviewed else None
+            current_plan, plan_problem = "", ""
             if reviewed and has_plan_producer(route, node):
-                from dispatch_contract import resolve_dispatch_state_root
-                marker_path = (resolve_dispatch_state_root(Path(__file__).resolve().parents[1], Path(jobs))
-                               / "completion" / route["route_id"] / "plan.json")
-                try:
-                    marker = json.loads(marker_path.read_text(encoding="utf-8"))
-                    if marker.get("evidence", {}).get("path") == reviewed["path"]:
-                        explicit_input = None
-                except (OSError, ValueError, TypeError):
-                    pass  # Keep the bound explicit path when the producer cannot be identified.
+                current_plan, plan_problem, follows_producer = _plan_input_state(route, node, jobs, reviewed)
+                if follows_producer:
+                    # The plan stage decides the current input (a revision may have moved it): the same start
+                    # resolves it. An explicit old path would review the old plan again.
+                    explicit_input = None
             start_node = node.get("parallel_anchor") or node["id"]
             command = route_start_command(route_file, start_node, jobs=jobs, reviewed_evidence=explicit_input)
+            if plan_problem:
+                return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
+                        "plan_recovery": _plan_recovery_text(plan_problem, current_plan, route_file, jobs, command)}
             dialogue = {}
             if metadata.get("review_artifact_sha256"):
                 from review_dialogue import eligible_node
@@ -1286,24 +1631,36 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
             producers = [n for n in _route_nodes(route) if n.get("kind") == "pipeline-stage"
                          and node["id"] in {n2["id"] for n2 in judging_stages(route, n["id"])}]
             source_review = bool(subject and subject.get("family") == "source")
+            # Review convergence (CONVENTIONS §1.1): what the lineage's findings did decides whether a
+            # closure check of corrected work follows, the same judgment the start applies.
+            import review_convergence
+            convergence = _admission_convergence(route, node, jobs)
+            stalled = review_convergence.owner_text(convergence)
             if node["id"] in one_shot_review_node_ids(route):
                 # The middle cell: the owner made the work this review blocked, so the owner corrects it. Every
-                # leg of a review group counts its own rounds, so one leg's spent rounds spend the correction.
-                verdicts = sum(1 for st, m in _lineage_rows(route, jobs).get(node["id"], ())
-                               if ROUND.classify_round_row(st, m, worker_type="review") == "verdict")
+                # leg of a review group keeps its own lineage, so one leg's ended corrections end the correction.
                 cap = ROUND.max_review_rounds(route["effective_intensity"])
+                if convergence is not None and convergence.open_list:
+                    spent = convergence.terminal
+                else:
+                    spent = sum(1 for st, m in _lineage_rows(route, jobs).get(node["id"], ())
+                                if ROUND.classify_round_row(st, m, worker_type="review") == "verdict") >= cap
                 return {"kind": "review", "attempt": attempt, "artifact": str(artifact), "target": "",
                         "source": True, "command": command, "producer_command": "", "owner_fixes": True,
-                        "closure_spent": verdicts >= cap, "corrections": cap - 1,
+                        "closure_spent": spent, "corrections": cap - 1,
+                        **({"convergence": stalled} if stalled else {}),
                         **dialogue,
                         **({"group": True} if node.get("parallel_group") else {})}
-            targets = [reviewed["path"]] if reviewed else []
+            targets = [current_plan or reviewed["path"]] if reviewed else []
             if (reviewed and subject and any(item.get("path") == "checklist.md"
                     for item in subject.get("manifest", ()) if isinstance(item, dict))):
                 targets.append(str(Path(reviewed["path"]).parent / "checklist.md"))
             return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
                     "target": ", ".join(targets),
                     "source": source_review, "command": command, **dialogue,
+                    **({"convergence": stalled} if stalled else {}),
+                    **({"closure_spent": True} if convergence is not None and convergence.open_list
+                       and convergence.terminal else {}),
                     "producer_command": route_start_command(route_file, producers[-1]["id"], jobs=jobs)
                         if source_review and producers else ""}
         cell_test = node["id"] in one_shot_review_node_ids(route)
@@ -1417,19 +1774,29 @@ def _continuation_followup_text(fields):
             return ""
         if len(fields) == 1:
             return _continuation_followup_text(fields[0])
+        answered = [item for item in fields if item.get("kind") == "answered"]
+        if answered and len(answered) < len(fields):
+            rest = [item for item in fields if item.get("kind") != "answered"]
+            return "\n".join([_continuation_followup_text(rest), *map(_continuation_followup_text, answered)])
         if all(item.get("kind") == "review" and item.get("owner_fixes") for item in fields):
             # A review group of the owner's own work: several legs blocked. Name every report, give one command.
             check = "check" if any(item.get("test") for item in fields) else "review"
             attempts = ", ".join(dict.fromkeys(str(item["attempt"]) for item in fields))
             artifacts = ", ".join(dict.fromkeys(bounded(item.get("artifact")) for item in fields))
             commands = "; ".join(dict.fromkeys(command(item.get("command")) for item in fields if item.get("command")))
+            stalled = " ".join(dict.fromkeys(item["convergence"] for item in fields if item.get("convergence")))
             if any(item.get("closure_spent") for item in fields):
+                if stalled:
+                    return (f"Review FAIL {attempts}: a {check} still blocks. {stalled} Do not correct further. "
+                            f"Write the remaining findings from {artifacts} in your report and end with `verdict: FAIL`.")
                 n = min(item.get("corrections", 1) for item in fields)
                 allowed = "the correction allowed is" if n == 1 else f"the {n} corrections allowed are"
                 return (f"Review FAIL {attempts}: a {check} still blocks, and {allowed} spent. "
                         f"Do not correct further. Write the remaining findings from {artifacts} in your report and "
                         "end with `verdict: FAIL`.")
-            return (f"Review FAIL {attempts}: the independent {check}s of your work block. Fix every blocking finding "
+            return (f"Review FAIL {attempts}: the independent {check}s of your work block. "
+                    + (stalled + " " if stalled else "")
+                    + f"Fix every blocking finding "
                     f"in {artifacts} in this worktree in one pass, run the same checks you ran before, commit, then "
                     f"start the closure checks with the same command: {commands}. "
                     "Do not review it yourself and do not close any of them inline.")
@@ -1440,10 +1807,32 @@ def _continuation_followup_text(fields):
             commands = list(dict.fromkeys(command(item.get("command")) for item in fields if item.get("command")))
             target = (", ".join(targets) if targets else "the source through the bounded producing stage"
                       if any(item.get("source") for item in fields) else "the reviewed inputs")
+            ended = [item for item in fields if item.get("closure_spent")]
+            if ended:
+                # Only the legs whose lists ended stop; a leg still converging keeps its correction. The ended
+                # list is disposed on the content it judged, so before the others change it.
+                going = [item for item in fields if not item.get("closure_spent")]
+                ended_attempts = ", ".join(dict.fromkeys(str(item.get("attempt") or "") for item in ended))
+                ended_reports = ", ".join(dict.fromkeys(bounded(item.get("artifact")) for item in ended))
+                ended_stalls = " ".join(dict.fromkeys(item["convergence"] for item in ended if item.get("convergence")))
+                ended_commands = "; ".join(dict.fromkeys(command(item.get("command")) for item in ended if item.get("command")))
+                text = (f"Review FAIL {ended_attempts}: " + (ended_stalls + " " if ended_stalls else "")
+                        + "Do not correct " + ("this list" if len(ended) == 1 else "these lists") + " further. The "
+                        "same start prints the existing next step for it (owner-closure with a disposition for each "
+                        f"finding in {ended_reports} on the content it judged, or a report): {ended_commands}")
+                if not going:
+                    return text
+                return (text + " Do that before correcting the findings of the other review, which still converges: "
+                        + _continuation_followup_text(going if len(going) > 1 else going[0]))
+            stalled = " ".join(dict.fromkeys(item["convergence"] for item in fields if item.get("convergence")))
             return ("Review FAIL: batch the findings in " + ", ".join(artifacts) + " into one correction of " + target + "."
+                    + (" " + stalled if stalled else "")
                     + (" First use " + "; ".join(producers) + "." if producers else "")
                     + " Then run the same start for the closure check: " + "; ".join(commands))
         return "\n".join(dict.fromkeys(filter(None, (_continuation_followup_text(item) for item in fields))))
+    if fields.get("kind") == "answered":
+        return (f"Review FAIL {fields['attempt']} is answered: the later check {fields['passed']} of the same review "
+                "passed. Its findings need no further correction and are no reason to end with `verdict: FAIL`.")
     if fields.get("kind") == "review" and fields.get("owner_fixes") and fields.get("test"):
         # One sentence for each state of `one_shot_test_next`; a start command only where admission admits one.
         state, report = fields.get("state"), bounded(fields.get("artifact")) if fields.get("artifact") else ""
@@ -1470,23 +1859,38 @@ def _continuation_followup_text(fields):
         return ("The independent test is still running or its result has not settled; wait for that result. Do not "
                 "report PASS without it.")
     if fields.get("kind") == "review" and fields.get("owner_fixes"):
+        stalled = fields.get("convergence") or ""
         if fields.get("closure_spent"):
-            allowed = ("the one correction allowed is" if fields.get("corrections", 1) == 1
-                       else f"the {fields['corrections']} corrections allowed are")
             # A leg of a review group may have its last round as the first judgment of changed work, not a closure check.
             blocks = "a review still blocks" if fields.get("group") else "the closure check still blocks"
+            if stalled:
+                return (f"Review FAIL {fields['attempt']}: {blocks}. {stalled} Do not correct further. Write the "
+                        f"remaining findings from {bounded(fields['artifact'])} in your report and end with "
+                        "`verdict: FAIL`.")
+            allowed = ("the one correction allowed is" if fields.get("corrections", 1) == 1
+                       else f"the {fields['corrections']} corrections allowed are")
             return (f"Review FAIL {fields['attempt']}: {blocks}, and {allowed} "
                     f"spent. Do not correct further. Write the remaining findings from "
                     f"{bounded(fields['artifact'])} in your report and end with `verdict: FAIL`.")
-        return (f"Review FAIL {fields['attempt']}: the independent review of your work blocks. Fix every blocking "
+        return (f"Review FAIL {fields['attempt']}: the independent review of your work blocks. "
+                + (stalled + " " if stalled else "")
+                + f"Fix every blocking "
                 f"finding in {bounded(fields['artifact'])} in this worktree in one pass, run the same checks you "
                 f"ran before, commit, then start the closure check with the same command: {command(fields['command'])}. "
                 "Do not review it yourself and do not close it inline.")
+    if fields.get("kind") == "review" and fields.get("plan_recovery"):
+        return (f"Review FAIL {fields['attempt']}: the findings in {bounded(fields['artifact'])} stay open. "
+                + command(fields["plan_recovery"]))
     if fields.get("kind") == "review":
         target = bounded(fields.get("target")) or ("the source through the bounded producing stage" if fields.get("source") else "the reviewed inputs")
         producer = (" First use " + command(fields["producer_command"]) + ".") if fields.get("producer_command") else ""
+        stalled = (" " + fields["convergence"]) if fields.get("convergence") else ""
+        if fields.get("closure_spent"):
+            return (f"Review FAIL {fields['attempt']}:{stalled} Do not correct this list further. The same start "
+                    "prints the existing next step for it (owner-closure with a disposition for each finding in "
+                    f"{bounded(fields['artifact'])}, or a report): {command(fields['command'])}")
         return (f"Review FAIL {fields['attempt']}: batch the findings in {bounded(fields['artifact'])} into one correction of {target}."
-                f"{producer} Then run the same start for the closure check: {command(fields['command'])}")
+                f"{stalled}{producer} Then run the same start for the closure check: {command(fields['command'])}")
     if fields.get("kind") == "unfinished":
         return (f"Execute attempt {fields['attempt']} ended BLOCKED with an unfinished handoff. "
                 f"Read the blocker and {bounded(fields['artifact'])}. If it needs the person, raise it to your parent. "
@@ -1520,13 +1924,15 @@ def continuation_followup_for_row(metadata, jobs, *, return_fields=False):
         return {} if return_fields else ""
 
 
-def inline_complete_command(node_id: str, evidence: str | None = None, route_file=None) -> str:
+def inline_complete_command(node_id: str, evidence: str | None = None, route_file=None,
+                            attempt_id: str | None = None) -> str:
     """The exact command that publishes the completion marker of a stage the owner ran itself."""
     script = entrypoint(_REPO_ROOT, "utilities/capability-route.py")
     return (f"python3 {shlex.quote(str(script))} complete"
             + (f" --route {shlex.quote(str(route_file))}" if route_file else "")
             + f" --inline --node {shlex.quote(str(node_id))}"
-            + (f" --evidence {shlex.quote(str(evidence))}" if evidence else "") + ' --reason "<one line>"')
+            + (f" --evidence {shlex.quote(str(evidence))}" if evidence else "")
+            + (f" --attempt-id {shlex.quote(attempt_id)}" if attempt_id else "") + ' --reason "<one line>"')
 
 
 def owner_run_stage(node) -> bool:
@@ -1559,10 +1965,71 @@ def sealed_config_may_exist(route, route_file, output_dir) -> bool:
         return True
 
 
+def _sealed_manifest_candidates(route, route_file, output_dir):
+    """The manifest files in the `<slug>/_internal/configs` spots `sealed_config_may_exist` looks at.
+
+    Any listing failure beyond a missing spot yields no candidates, so the caller
+    keeps its may-exist line instead of guessing from a partial list."""
+    try:
+        import artifact_context, contextlib, dataclasses  # noqa: E401
+        context = artifact_context.resolve_context(environ={}, route=route, route_file=route_file)
+        paths = [Path(output_dir) / "experiments"]
+        for item in route["nodes"]:
+            with contextlib.suppress(artifact_context.ArtifactContextError):
+                paths.append(dataclasses.replace(context, node=item).resolve_output("config-seal", leaf="experiments").path)
+        candidates = []
+        seen = set()
+        for path in paths:
+            if str(path) in seen:
+                continue
+            seen.add(str(path))
+            with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                for slug in os.listdir(path):
+                    configs = Path(path) / slug / "_internal" / "configs"
+                    with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                        for entry in sorted(os.listdir(configs)):
+                            if entry.endswith(".manifest.json"):
+                                candidates.append(configs / entry)
+        return candidates
+    except Exception:
+        return []
+
+
+def _matching_sealed_manifest(route, route_file, output_dir, attestation):
+    """The one sealed manifest the runner's own comparison accepts for this attestation, or None.
+
+    None covers zero matches and several alike: the guidance then keeps its
+    may-exist line rather than guess between manifests."""
+    candidates = _sealed_manifest_candidates(route, route_file, output_dir)
+    if not candidates:
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("worker_resource_runner", _REPO_ROOT / "utilities/resource-runner.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        check = runner.check_sealed_manifest_attestation
+    except Exception:
+        return None
+    matches = []
+    for candidate in candidates:
+        try:
+            manifest = json.loads(candidate.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("run_id"), str):
+                continue
+            check(manifest, attestation)
+        except Exception:
+            continue
+        matches.append((candidate, manifest))
+    return matches[0] if len(matches) == 1 else None
+
+
 def resource_start_command(route, route_file, node, output_dir) -> tuple[str, str]:
-    """`(command, note)`: the exact `resource-runner.py start`, only `<approved command>` left, when this route's
-    cycle is bound, its declared smoke attestation passes the runner's `verify` with an execution environment, no
-    sealed config may exist, and the registry holds no run of this node as the runner matches it; else `("", why)`."""
+    """`(command, note)`: the exact `resource-runner.py start`, only `<approved command>` (and `<output folder>` for a
+    node that declares a training output) left, when this route's cycle is bound, its declared smoke attestation
+    passes the runner's `verify` with an execution environment, no sealed config may exist — or exactly one sealed
+    manifest matches this attestation by the runner's own comparison — and the registry holds no run of this node as
+    the runner matches it, or only failed ones (then the next `__a<N>` attempt); else `("", why)`."""
     import importlib.util
     from resource_run_registry import route_registry_path
     if not output_dir or not route.get("cwd"):
@@ -1584,13 +2051,19 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
             return "", f"it needs a new smoke — {attestation} records no execution environment"
     except Exception:
         return "", f"it needs a verified smoke attestation — {attestation}"
-    if "config_sha256" in data:
-        return "", ("a sealed config manifest may exist — if so, pass its run id as `--run-id` and add "
-                    "`--config-manifest <that manifest>`")
-    if sealed_config_may_exist(route, route_file, output_dir):
-        return "", ("if a sealed config manifest exists, make the smoke again bound to that manifest, then start "
-                    "with its run id as `--run-id` and `--config-manifest <that manifest>`")
-    registry, run_id = route_registry_path(output_dir), f"{route['route_id']}-{node['id']}"
+    matched = _matching_sealed_manifest(route, route_file, output_dir, data)
+    if matched is None:
+        if "config_sha256" in data:
+            return "", ("a sealed config manifest may exist — if so, pass its run id as `--run-id` and add "
+                        "`--config-manifest <that manifest>`")
+        if sealed_config_may_exist(route, route_file, output_dir):
+            return "", ("if a sealed config manifest exists, make the smoke again bound to that manifest, then start "
+                        "with its run id as `--run-id` and `--config-manifest <that manifest>`")
+        manifest_path, run_id = None, f"{route['route_id']}-{node['id']}"
+    else:
+        manifest_path, manifest = matched
+        run_id = manifest["run_id"]
+    registry = route_registry_path(output_dir)
     runner = ["python3", entrypoint(_REPO_ROOT, "utilities/resource-runner.py"), "--registry", str(registry)]
     try:
         runs = json.loads(registry.read_text(encoding="utf-8"))["runs"] if registry.exists() else {}
@@ -1600,26 +2073,58 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
                                                        or row.get("route") == mine))}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "", f"{registry} cannot be read — read its runs of this node there before starting one"
+    failed = ""
     if held:
+        from route_authority import next_resource_attempt
+        attempt = next_resource_attempt(runs, held, run_id)
+        if attempt:
+            run_id = attempt
+            failed = (f"{', '.join(f'run {r}' for r in held)} ended failed and stays as the record; once the cause is "
+                      "fixed, this starts the next attempt within the approved scope, with its own output location; ")
+    if held and not failed:
         return "", (f"this route node already has {', '.join(f'run {r} ({s})' for r, s in held.items())} in "
                     f"{registry} — read it with `{shlex.join([*runner, 'status', '--run-id', next(iter(held))])}`; "
                     "start nothing new")
-    return (shlex.join([*runner, "start", "--run-id", run_id, "--cwd", str(route["cwd"]), "--log",
-                        str(Path(output_dir) / "logs" / f"{run_id}.log"), "--route", str(route_file), "--node",
-                        str(node["id"]), "--smoke-attestation", str(attestation)]) + " -- <approved command>",
-            "replace only `<approved command>` with the approved payload command")
+    argv = [*runner, "start", "--run-id", run_id, "--cwd", str(route["cwd"]), "--log",
+            str(Path(output_dir) / "logs" / f"{run_id}.log"), "--route", str(route_file), "--node",
+            str(node["id"]), "--smoke-attestation", str(attestation)]
+    if manifest_path is not None:
+        argv += ["--config-manifest", str(manifest_path)]
+    from resource_progress import OUTPUT_FOLDER_PLACE, declares_training_output
+    if declares_training_output(node):
+        return (shlex.join([*argv, "--output-dir", OUTPUT_FOLDER_PLACE]) + " -- <approved command>",
+                failed + "replace `<approved command>` with the approved payload command and `<output folder>` with "
+                "the folder that will directly hold its `tensorboard/`, `logs/epochs.jsonl` or `progress.json`; leave "
+                "`--output-dir` out when it writes none")
+    return (shlex.join(argv) + " -- <approved command>",
+            failed + "replace only `<approved command>` with the approved payload command")
 
 
-def human_run_step(route, route_file, node, jobs=None) -> str:
+def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
     """One line for a step the owner runs itself (a resource start, a stage it closes): its exact command when this
     route's own context fixes every argument, else what is missing; "" for any other node and a GPU-free host node.
     A ship deploy with a parent deploy request beside `jobs` (the registry the caller resolved, else the one
-    `complete` defaults to) points at that request's handback, which prints its completion."""
+    `complete` defaults to) points at that request's handback, which prints its completion.
+    A stage completion read by whoever renders it, not only the owner (`owner=False`), in a session with no attempt
+    of its own (the parent) adds the `--attempt-id` that `complete --inline` needs there. It adds no `--jobs`:
+    `complete --inline` writes its marker where its environment points whatever `--jobs` says, but checks a deploy
+    request beside `--jobs`."""
     try:
         from gpu_execution_sandbox import host_payload_nodes
         node_id, resource = node["id"], node.get("kind") == "resource-runner"
         if not resource and not owner_run_stage(node) or resource and node_id in host_payload_nodes(route):
             return ""
+        if resource and str(route.get("reason") or "").startswith("owner-pin-handoff:"):
+            from capability_route_continuation import _continuation_source_jobs
+            from dispatch_resource_wait import HolderUnobserved, held_watches
+            try:
+                kept = held_watches(route, str(Path(jobs or _continuation_source_jobs(route)).resolve()), node_id)
+            except (HolderUnobserved, OSError, ValueError):
+                return f"{node_id} is waiting for its preserved run records to be readable"
+            if kept:
+                runs = ", ".join(row["run_id"] for _, row in kept)
+                return (f"{node_id} already has preserved run(s) {runs}. Use the existing owner resource wait "
+                        "and start the declared verification after the prerequisites and exit are proven.")
         import artifact_context  # this route's own bound cycle: another route's inherited cycle never fills a path
         output_dir = artifact_context.resolve_context(environ={}, route=route, route_file=route_file).output_dir
         if resource:
@@ -1634,8 +2139,10 @@ def human_run_step(route, route_file, node, jobs=None) -> str:
         if not output_dir:
             return f"{node_id} has no completion command yet: its evidence needs this route's bound cycle"
         evidence = node_first_evidence(route, node_id, output_dir)
-        return (f"complete {node_id} yourself: `{inline_complete_command(node_id, evidence, route_file)}` (after "
-                "you have done this stage's work" + (f" and written {evidence})" if evidence else ")"))
+        attempt = (None if owner or os.environ.get("AGENT_DISPATCH_ATTEMPT_ID")
+                   else f"{route['route_id']}-{node_id}-inline")  # the owner's id form, on the route
+        return (f"complete {node_id} yourself: `{inline_complete_command(node_id, evidence, route_file, attempt)}` "
+                "(after you have done this stage's work" + (f" and written {evidence})" if evidence else ")"))
     except Exception:  # text only: an unreadable fact leaves the caller's own wording
         return ""
 
@@ -1658,26 +2165,76 @@ def _dispatchable_stage(node) -> bool:
             and not dispatch_contract._owner_executed_node(node))
 
 
-def _owner_spec_transaction(node) -> bool:
-    """A node the owner runs itself that writes the PRD (a staged route's prd-transaction or a quick route's
-    one-shot owner); every prd.md change goes through the atomic transaction."""
+def _owner_spec_transaction(route, node) -> bool:
+    """Find owner-run PRD nodes and code one-shots that may author a component PRD."""
     import dispatch_contract
-    return (isinstance(node, dict) and dispatch_contract._owner_executed_node(node)
-            and any(isinstance(scope, str) and scope.startswith("spec/") and scope.endswith("/prd.md")
-                    for scope in node.get("write_scope") or ()))
+    if not dispatch_contract._owner_executed_node(node):
+        return False
+    code_one_shot = route.get("capability") == "autopilot-code" and node["id"] == "one-shot"
+    return any(isinstance(scope, str) and (
+        (scope.startswith("spec/") and scope.endswith("/prd.md")) or
+        (code_one_shot and scope in {"spec", "spec/**"})
+    ) for scope in node.get("write_scope") or ())
 
 
 def spec_transaction_command(route, route_file, node_id: str, worktree) -> str:
     """The exact `spec-transaction.py run` command for a sealed owner node; only `<apply command>` is left."""
     script = entrypoint(_REPO_ROOT, "utilities/spec-transaction.py")
     return (shlex.join(["python3", str(script), "run", "--artifact-root", str(route["artifact_root"]),
-                        "--worktree", str(worktree), "--route", str(route_file), "--node", str(node_id)])
+                        "--worktree", str(worktree), "--route", str(Path(route_file).absolute()), "--node", str(node_id)])
             + " -- <apply command>")
+
+
+def _spec_transaction_prompt(route, route_file, node_id, worktree, *, after=False) -> str:
+    command = spec_transaction_command(route, route_file, node_id, worktree)
+    write_scope_note = (" Outside `artifact_write_scope`, this task authorizes writes to the lock, prior-version copies, "
+                        "or shared spec only when this command makes them.")
+    if route.get("capability") == "autopilot-code":
+        return ("Skip the transaction for within-spec work or an explicit user deferral. For a spec-significant "
+                f"change, run `{command}` before implementation. Replace `<apply command>` with the command "
+                "that edits the affected PRD under $AGENT_SPEC_ROOT; for a component's PRD, add "
+                "`--spec-root <component folder>` before the `--`." + write_scope_note)
+    return (f"Run: `{command}`" + (" once every node it runs after is finished" if after else "") + ". "
+            "Replace only `<apply command>` with the command that writes prd.md, pipeline_state.yaml "
+            "and pipeline_summary.md under $AGENT_SPEC_ROOT (the transaction sets AGENT_SPEC_ROOT and "
+            "AGENT_SPEC_NEXT_VERSION for it)." + write_scope_note)
+
+
+def stage_spec_transaction_prompt(args, route) -> str:
+    """The PRD transaction of a code stage sealed to author it (a team route's `execute`), printed where that
+    stage judges spec significance. A sub-session holds no stage authority, so it is given none."""
+    from route_authority import subsession_launch
+    node = next((n for n in route.get("nodes") or [] if n.get("id") == getattr(args, "route_node", None)), None)
+    worktree = getattr(args, "worktree", None) or route.get("cwd")
+    if (getattr(args, "worker_type", None) != "stage" or route.get("capability") != "autopilot-code" or not node
+            or not {"spec", "spec/**"} & set(node.get("write_scope") or ())
+            or not route.get("artifact_root") or not worktree
+            or subsession_launch(getattr(args, "subsession_id", None), getattr(args, "stage_authority", 1))):
+        return ""
+    return ("Updating the affected PRD is this stage's own step, not its owner's; do not repeat an update an earlier "
+            "run of this stage already made. "
+            + _spec_transaction_prompt(route, args.route_file, node["id"], worktree) + "\n")
+
+
+def one_shot_start_prompt(route, output_dir) -> str:
+    """For an owner that makes the work itself: it has nothing to start, and what the runtime-command limit does
+    not cover. ``""`` for any other owner. A light owner that read only the limit looked for a start command in
+    its route record, found none and ended BLOCKED without doing the work."""
+    if not one_shot_owner(route):
+        return ""
+    place = (f"The artifact cycle is already open: artifacts go under `{str(output_dir).rstrip('/')}/` "
+             "(artifact_output_dir above), and you begin no cycle. " if output_dir else "")
+    return ("Your work on this route has already started and this session does it: there is no start command for it, "
+            f"and a route record that lists no steps or commands is complete as it is. {place}Runtime commands are "
+            "Hearting's own, for registering, recording and launching work; one your owner rules above spell out "
+            "counts as printed. Reading, editing, drawing and checking your work are not runtime commands: run what "
+            "the work needs.\n\n")
 
 
 def owner_route_steps_prompt(args, environ) -> str:
     """The sealed route's facts an owner otherwise digs out of the contracts: the exact first command,
-    each node's output location, the entry-gate state. Text only; the runtime enforces every gate."""
+    each node's output location, the entry-gate state; then what an owner that makes the work itself keeps in
+    view (``maker_owner_prompt``). Text only; the runtime enforces every gate."""
     if getattr(args, "worker_type", None) != "owner":
         return ""
     route_file = getattr(args, "route_file", None) or getattr(getattr(args, "owner_route_binding", None), "route_file", None)
@@ -1685,24 +2242,33 @@ def owner_route_steps_prompt(args, environ) -> str:
         return ""
     try:
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+        maker = maker_owner_prompt(route, getattr(args, "worktree", None) or route.get("cwd"))
         import dispatch_stage_advance
+        from route_lineage import begins_own_cycle
         nodes = [n for n in route.get("nodes") or [] if isinstance(n, dict) and n.get("id")]
         stages = [n for n in nodes if _dispatchable_stage(n)]
-        transactions = [n for n in nodes if _owner_spec_transaction(n)]
+        worktree = getattr(args, "worktree", None) or route.get("cwd")
+        transactions = {n["id"] for n in nodes if route.get("artifact_root") and worktree
+                        and _owner_spec_transaction(route, n)}
+        environ = environ or {}
+        output_dir = artifact_cycle_environment(environ)["AGENT_ARTIFACT_OUTPUT_DIR"]
+        if not output_dir:
+            try:
+                output_dir = resolve_node_scope(route, None, environ, route_file=route_file).output_dir
+            except Exception:  # an advisory line never blocks the prompt; unbound is stated, not guessed
+                output_dir = None
+        start = one_shot_start_prompt(route, output_dir)
         if not stages and not transactions:
-            return ""
+            return start + maker
         if one_shot_review_route(route):
-            return one_shot_review_prompt(route, route_file)
+            review = one_shot_review_prompt(route, route_file) + one_shot_review_pin_prompt(route)
+            if "one-shot" in transactions:
+                return (start + _spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n"
+                        + review + maker)
+            return start + review + maker
         ready = [n["id"] for n in dispatch_stage_advance.runnable_successors(route, frozenset(), frozenset())]
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
         return ""
-    environ = environ or {}
-    output_dir = artifact_cycle_environment(environ)["AGENT_ARTIFACT_OUTPUT_DIR"]
-    if not output_dir:
-        try:
-            output_dir = resolve_node_scope(route, None, environ, route_file=route_file).output_dir
-        except Exception:  # an advisory line never blocks the prompt; unbound is stated, not guessed
-            output_dir = None
     gates = [g.get("gate") or g.get("id") if isinstance(g, dict) else g for g in route.get("human_gates") or []]
     bindings = [b for b in route.get("human_gate_bindings") or [] if isinstance(b, dict)]
     if not gates and not bindings:
@@ -1738,7 +2304,6 @@ def owner_route_steps_prompt(args, environ) -> str:
                      "outputs, then publish its marker with "
                      f"`{inline_complete_command(inline_node, evidence)}`. "
                      "Other stages have their own printed completion command below.")
-    worktree = getattr(args, "worktree", None) or route.get("cwd")
     lines.append(f"Outputs under {str(output_dir).rstrip('/')}/:" if output_dir else
                  "Outputs (cycle unbound; names are relative to the cycle output directory the runtime binds):")
     for number, node in enumerate(order, 1):
@@ -1748,15 +2313,11 @@ def owner_route_steps_prompt(args, environ) -> str:
         tags += "" if _dispatchable_stage(node) else " [you run it yourself]"
         outs = ", ".join(str(o) for o in node.get("outputs") or ()) or "-"
         lines.append(f"{number}. {node['id']}{tags} → {outs}")
-        step = human_run_step(route, route_file, node, getattr(args, "jobs_path", None))
+        step = human_run_step(route, route_file, node, getattr(args, "jobs_path", None), owner=True)
         if step:
             lines.append(f"   {step}")
-        if _owner_spec_transaction(node) and route.get("artifact_root") and worktree:
-            lines.append(f"   Run: `{spec_transaction_command(route, route_file, node['id'], worktree)}`"
-                         + (" once every node it runs after is finished" if after else "") + ". "
-                         "Replace only `<apply command>` with the command that writes prd.md, pipeline_state.yaml "
-                         "and pipeline_summary.md under $AGENT_SPEC_ROOT (the transaction sets AGENT_SPEC_ROOT and "
-                         "AGENT_SPEC_NEXT_VERSION for it).")
+        if node["id"] in transactions:
+            lines.append("   " + _spec_transaction_prompt(route, route_file, node["id"], worktree, after=bool(after)))
         if _dispatchable_stage(node):
             if node["id"] != first:
                 lines.append(f"   Start: `{route_start_command(route_file, node['id'])}`")
@@ -1765,7 +2326,8 @@ def owner_route_steps_prompt(args, environ) -> str:
                 lines.append(f"   If run inline: `{inline_complete_command(node['id'], evidence)}`")
             plan_input = next((name for name in node.get("inputs") or []
                                if isinstance(name, str) and Path(name).name == "plan.md"), None)
-            if node.get("subdivision") and plan_input and output_dir:
+            # A correction of closed work has its own cycle: the plan, and the slices it declared, stay in the earlier one.
+            if node.get("subdivision") and plan_input and output_dir and not begins_own_cycle(route):
                 plan_path = _resolved_paths(output_dir, [plan_input])[0]
                 command = shlex.join(["python3", entrypoint(_REPO_ROOT, "utilities/dispatch-batch.py"),
                                       "--parallel-group", node["id"], "--slices", plan_path, "--start"])
@@ -1790,7 +2352,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         elif kind == route_base.AUXILIARY_ARBITER_NODE:
             lines.append(f"{obligation} in arbiter node {arbiter}'s own completion evidence; "
                          "the owner does not run arbitrate for this group.")
-    return "\n".join(lines) + "\n\n"
+    return start + "\n".join(lines) + "\n\n" + maker
 
 
 def node_inputs_prompt(route, node_id, output_dir) -> str:
@@ -1816,7 +2378,38 @@ def node_inputs_prompt(route, node_id, output_dir) -> str:
     return ("Inputs from this cycle: " + ", ".join(rows) + "\n") if rows else ""
 
 
-def qa_primary_items_sidecar(route, node_id, primary_report):
+def inherited_run_inputs_prompt(args, route) -> str:
+    """One line for the review of a run its route inherited: the inputs that changed after the run started.
+
+    "" for every other stage, for a run this route started itself, and when nothing changed."""
+    nodes = {n.get("id"): n for n in _route_nodes(route)}
+    node = nodes.get(getattr(args, "route_node", None)) or {}
+    if node.get("kind") != "review-worker" or not str(route.get("reason") or "").startswith("owner-pin-handoff:"):
+        return ""
+    judged = {dep for dep in node.get("depends_on") or [] if (nodes.get(dep) or {}).get("kind") == "resource-runner"}
+    judged |= {row["node_id"] for row in node.get("reused_dependencies") or [] if row.get("resource_execution_identity")}
+    if not judged:
+        return ""
+    found = []
+    try:
+        from capability_route_continuation import _continuation_source_jobs
+        from dispatch_contract_gates import handed_over_runs, launch_input_changes
+        jobs = str(Path(getattr(args, "jobs_path", None) or _continuation_source_jobs(route)).resolve())
+        for _, _, row in handed_over_runs(route, jobs, judged):
+            if (row.get("launch_request") or {}).get("smoke_attestation"):
+                found += [f"{row['run_id']}: `{path}` start sha256 {bound}, now {now}, "
+                          + (f"start-time copy `{copy}`" if copy else "no start-time copy found")
+                          for path, bound, now, copy in launch_input_changes(row)]
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+        found.append(f"the comparison with its start could not be read ({error})")
+    return ("Inputs changed since the inherited run started (judge that run with these differences in view; "
+            "they are neither a pass nor a failure): " + "; ".join(found) + "\n") if found else ""
+
+
+_PLAN_NOT_READ = object()
+
+
+def qa_primary_items_sidecar(route, node_id, primary_report, *, plan=_PLAN_NOT_READ):
     """The exact required done-when sidecar for a bound QA primary report."""
     if not primary_report:
         return ""
@@ -1825,7 +2418,8 @@ def qa_primary_items_sidecar(route, node_id, primary_report):
     if not str(node.get("unit") or "").startswith("qa/"):
         return ""
     import route_plan as RP
-    plan = RP.leg_plan(route)
+    if plan is _PLAN_NOT_READ:
+        plan = RP.leg_plan(route)
     if not ((plan or {}).get("leg") or {}).get("done_when"):
         return ""
     primary = Path(primary_report)
@@ -2059,7 +2653,9 @@ def _lineage_rows(route, jobs) -> dict[str, list[tuple[str, dict]]]:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except (OSError, TypeError):
         return rows
-    for index, line in enumerate(lines):
+    from dispatch_registry_archive import moved_rows
+    moved = moved_rows(path, lines, identities)   # generations closed long ago, before every live row
+    for index, line in enumerate([*moved, *lines], -len(moved)):
         fields = line.split("\t")
         if len(fields) != 6:
             continue
@@ -2174,7 +2770,11 @@ def judge_findings(route, node_id, rows=None, jobs=None) -> list[str]:
             continue
         outcome = attempt_outcome(route, meta)
         text = f"{judge['id']} {meta.get('attempt_id', 'unknown')} ({meta.get('note', 'blocking')})"
-        if outcome.get("artifact"):
+        if meta.get("review_artifact_b64"):
+            from review_convergence import handoff_report
+            report = handoff_report(meta, jobs)
+            text += f": `{report}`" if report else " (prior report unverified)"
+        elif outcome.get("artifact"):
             text += f": `{outcome['artifact']}`"
         if outcome.get("blocker"):
             text += f" — blocker: {outcome['blocker']}"
@@ -2194,7 +2794,7 @@ def prior_round_context(route, node_id, jobs) -> str:
     if not node or not jobs:
         return ""
     rows = _lineage_rows(route, jobs)
-    findings = judge_findings(route, node_id, rows)
+    findings = judge_findings(route, node_id, rows, jobs=jobs)
     settled = [meta for status, meta in rows.get(node_id, ()) if status not in OPEN_STATES]
     own = settled[-1] if settled else None
     own_result = readable_result(own) if own else ""
@@ -2380,6 +2980,9 @@ def plan_leg_prompt(route, node_id=None, primary_report=None) -> str:
         lines.append("Hands over to the next leg: " + "; ".join(leg["hands_over"]))
     for row in (plan or {}).get("handed_over") or []:
         lines.append(f"Handed over by leg {row['leg']}: " + "; ".join(row["items"]))
+    if (plan or {}).get("later"):
+        lines.append("Outside this plan (left for later in the approved plan; no leg starts them; "
+                     "report each as remaining, not done): " + "; ".join(plan["later"]))
     if leg.get("parallel"):
         lines.append("Approved slices: use these when assigning workers or permitted sub-sessions; "
                      "report slices without results as unfinished: " + "; ".join(leg["parallel"]))
@@ -2402,7 +3005,7 @@ def plan_leg_prompt(route, node_id=None, primary_report=None) -> str:
                 "on your assignment and the checks your environment can run. A listed check it cannot "
                 f"run is handed over to {_named(verification_receivers(route, node_id))}, "
                 "not left unfinished:\n" + "\n".join(lines) + "\n\n")
-    sidecar = qa_primary_items_sidecar(route, node_id, primary_report)
+    sidecar = qa_primary_items_sidecar(route, node_id, primary_report, plan=plan)
     if sidecar:
         lines.append(
             f"Record each done-when item in the required primary sidecar `{sidecar}`: "
@@ -2508,6 +3111,14 @@ def _child_scope_environment(args, route, environ, source_worktree=None):
     return child
 
 
+def _scope_node_id(args, route):
+    node_id = getattr(args, "route_node", None)
+    if (not node_id and getattr(args, "worker_type", None) == "owner" and one_shot_owner(route)
+            and any(node.get("id") == "one-shot" for node in route.get("nodes") or [])):
+        return "one-shot"
+    return node_id
+
+
 def declared_scope_prompt(args, environ) -> str:
     """This node's declared scope (`node_scope_prompt`), resolved as `assignment_prompt` resolves it; '' without
     a route file."""
@@ -2517,10 +3128,10 @@ def declared_scope_prompt(args, environ) -> str:
     route = json.loads(Path(route_file).read_text(encoding="utf-8"))
     source_worktree = _linked_slice_source_worktree(args, route)
     scope = resolve_node_scope(
-        route, getattr(args, "route_node", None), _child_scope_environment(args, route, environ, source_worktree),
+        route, _scope_node_id(args, route), _child_scope_environment(args, route, environ, source_worktree),
         parent_attempt_id=getattr(args, "parent_attempt_id", None), route_file=route_file,
         source_worktree=source_worktree, source_worktree_verified=source_worktree is not None)
-    return node_scope_prompt(scope)
+    return node_scope_prompt(scope, route, route_file)
 
 
 def assignment_prompt(args, task: str, environ) -> str:
@@ -2534,23 +3145,30 @@ def assignment_prompt(args, task: str, environ) -> str:
         route_file = getattr(args, "route_file", None)
         if not route_file:
             plan_prompt = ""
+            owner_scope = ""
             binding = getattr(args, "owner_route_binding", None)
             bound_route_file = getattr(binding, "route_file", None)
             if getattr(args, "worker_type", None) == "owner" and bound_route_file:
                 try:
                     route = json.loads(Path(bound_route_file).read_text(encoding="utf-8"))
                     plan_prompt = plan_leg_prompt(route)
+                    if one_shot_owner(route):
+                        scope_env = _child_scope_environment(args, route, environ)
+                        scope_env["AGENT_ROUTE_FILE"] = str(bound_route_file)
+                        scope = resolve_node_scope(route, "one-shot", scope_env, route_file=bound_route_file,
+                                                   parent_attempt_id=getattr(args, "parent_attempt_id", None))
+                        owner_scope = node_scope_prompt(scope, route, bound_route_file)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     pass
             steps = owner_route_steps_prompt(args, environ)
-            return (f"Assignment:\n{task.rstrip()}\n\n{completion_scope_prompt()}"
-                    f"{plan_prompt}{steps}{owner_gate_prompt(args)}"
+            return (f"Assignment:\n{task.rstrip()}\n\n{worker_decisions_prompt(args)}{completion_scope_prompt()}"
+                    f"{plan_prompt}{owner_scope}{steps}{owner_gate_prompt(args)}"
                     f"{'' if steps else owner_inline_marker_prompt(args)}{owner_close_prompt(args)}")
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
         source_worktree = _linked_slice_source_worktree(args, route)
         scope_environment = _child_scope_environment(args, route, environ, source_worktree)
         scope = resolve_node_scope(
-            route, getattr(args, "route_node", None), scope_environment,
+            route, _scope_node_id(args, route), scope_environment,
             parent_attempt_id=getattr(args, "parent_attempt_id", None),
             route_file=route_file,
             source_worktree=source_worktree,
@@ -2560,13 +3178,15 @@ def assignment_prompt(args, task: str, environ) -> str:
         steps = owner_route_steps_prompt(args, environ)
         plan_leg = plan_leg_prompt(route, getattr(args, 'route_node', None),
                                    getattr(args, 'report_file', None))
-        return (f"Assignment:\n{task.rstrip()}\n\n{completion_scope_prompt()}"
+        return (f"Assignment:\n{task.rstrip()}\n\n{worker_decisions_prompt(args)}{completion_scope_prompt()}"
                 f"{assignment_hint(route, getattr(args, 'route_node', None))}"
                 f"{plan_leg}"
-                f"{node_scope_prompt(scope)}{reopened_output_prompt(args, route, scope)}"
+                f"{node_scope_prompt(scope, route, route_file)}{reopened_output_prompt(args, route, scope)}"
                 f"{node_inputs_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
+                f"{inherited_run_inputs_prompt(args, route)}"
                 f"{handed_over_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
-                f"{input_sources_prompt(route, getattr(args, 'route_node', None))}\n"
+                f"{input_sources_prompt(route, getattr(args, 'route_node', None))}"
+                f"{stage_spec_transaction_prompt(args, route)}\n"
                 f"{automatic_consumer_prompt(route, getattr(args, 'route_node', None))}"
                 f"{steps}{owner_gate_prompt(args)}{'' if steps else owner_inline_marker_prompt(args)}{owner_close_prompt(args)}")
     outputs = []
@@ -2638,6 +3258,8 @@ def worker_ending_prompt(*, supervised_owner: bool = False) -> str:
     wait = (
         "End an intermediate child-registration or resource-wait turn only with the "
         "standalone line `runtime_wait: registered-children`, without a three-line handoff. "
+        "That line must be your entire message — no receipt, summary, or other text before "
+        "or after it. Never write a completion receipt; the runtime supplies it. "
         if supervised_owner else ""
     )
     # State both ends: "nothing after it" alone allowed a summary before the
@@ -2648,11 +3270,30 @@ def worker_ending_prompt(*, supervised_owner: bool = False) -> str:
     )
 
 
-def supervised_owner_prompt() -> str:
+def _makes_the_work_before_its_review(args) -> bool:
+    """True for the owner `one_shot_review_prompt` addresses: its only children review work it has yet to make."""
+    route_file = getattr(args, "route_file", None) or getattr(getattr(args, "owner_route_binding", None), "route_file", None)
+    if not route_file:
+        return False
+    try:
+        return one_shot_review_route(json.loads(Path(route_file).read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def supervised_owner_prompt(args=None) -> str:
+    first = (
+        "make, check and commit the work yourself first, and only then start its independent review with the "
+        "command your task gives; until that start there is no child to wait for. "
+        if _makes_the_work_before_its_review(args) else
+        "launch the current batch through its checked dispatch surface. "
+    )
     return (
-        "Runtime-owned completion join: launch the current batch through its checked dispatch surface. "
+        "Runtime-owned completion join: " + first +
         "A start receipt proves launch with registered=1, started=1, child_spawned=1. "
-        "Yield with `runtime_wait: registered-children`; the runtime waits and resumes this owner "
+        "Yield exactly `runtime_wait: registered-children` as your entire message — no receipt, "
+        "summary, or other text before or after it. Never write a completion receipt; the runtime "
+        "supplies it. The runtime waits and resumes this owner "
         "after model children, the exact route-bound resource, or the route's parent deploy request. For a resource, use the normal "
         "runner receipt confirming payload_spawned and supervisor_alive, then yield instead of "
         "waiting for training inside a Bash turn. Resource exit is not verification PASS. "
@@ -2704,6 +3345,27 @@ def unit_safety_prompt(worker_type: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+_WRITES_LINE_RE = re.compile(r"^writes:[ \t]*(\S+?)[ \t]*(?:#.*)?$", re.MULTILINE)
+
+
+def unit_output_folder_prompt(root: Path, unit: str | None, scope: "NodeScope") -> str:
+    """One line naming a unit route leg's own output folder, only for a unit whose head says `writes: output`.
+
+    Such a unit's text names its place as `{output_dir}`, `{out_dir}` or the assigned artifact path; in a unit
+    route that is the leg's folder. Any other leg (a read-only one) gets "", so its instruction is unchanged."""
+    path = unit_persona_path(root, unit)
+    front = _FRONTMATTER_RE.match(path.read_text(encoding="utf-8")) if path else None
+    found = _WRITES_LINE_RE.search(front.group(0)) if front else None
+    if not found or found.group(1) != "output":
+        return ""
+    folder = next((value[:-3] for value in _resolved_write_scopes(scope)[0]
+                   if value.endswith("/**") and Path(value).is_absolute()), None)
+    if folder is None:
+        return ""
+    return (f"Your output folder is {folder}/: the unit text's `{{output_dir}}`, `{{out_dir}}` and assigned artifact "
+            "path all mean it. Name each file you made by its path in your report.\n")
+
+
 def unit_call_prompt(root: Path) -> str:
     """How a unit route's worker hands a lookup to another worker (the one way a worker starts another).
 
@@ -2733,9 +3395,9 @@ def render_worker_bootstrap(root: Path, worker_type: str, unit: str | None = Non
     ``roles/units/<unit>.md`` is appended as the worker persona (kernel +
     worker-type overlay + [review stance] + unit body); a unit whose ``stance:``
     resolves under ``roles/units/`` gets that text just before its body. ``field``
-    is the route's sealed field (``unit_route_field``): a unit with field-keyed
-    reference sections carries that field's only (``unit_field_reference``). Kernel
-    and overlay mechanics are unchanged.
+    is the route's sealed field (``unit_route_field``): every unit gets that field's
+    fundamentals, and a unit with field-keyed reference sections carries that field's
+    only (``unit_field_reference``). Kernel and overlay mechanics are unchanged.
     """
     if worker_type not in WORKER_TYPES:
         raise ValueError(f"invalid worker type: {worker_type}")
@@ -2839,6 +3501,19 @@ def contract_read_prompt(args, harness: str) -> str:
     return promotion + _contract_read_prompt(args, harness)
 
 
+def owner_runtime_commands_prompt(assigned_contract: str) -> str:
+    parent_command = (" or a complete spec-transaction command from the parent's `correct` input for the same "
+                      "route, node, and worktree" if assigned_contract == "autopilot-code" else "")
+    return (f"Run only the runtime commands your Route steps and the latest receipt print{parent_command}. "
+            "You must never assemble a runtime command yourself.")
+
+
+def _unit_is_whole_contract(args, harness: str) -> bool:
+    """Whether the assigned contract has no Skill in this adapter and the worker text already carries its unit."""
+    skill = _REPO_ROOT / "adapters" / harness / "skills" / args.assigned_contract / "SKILL.md"
+    return not skill.is_file() and unit_persona_path(_REPO_ROOT, getattr(args, "unit", None)) is not None
+
+
 def _contract_read_prompt(args, harness: str) -> str:
     """One contract-loading instruction; frame units are already injected."""
     if args.worker_type == "frame":
@@ -2847,9 +3522,12 @@ def _contract_read_prompt(args, harness: str) -> str:
     if args.worker_type == "owner":
         # Absolute: an owner usually runs in another project, where a relative path misses.
         return (f"- Read only `{_REPO_ROOT}/capabilities/{args.assigned_contract}/references/owner-execution.md`. "
-                "Run only the commands your Route steps and the latest receipt print; "
-                "never assemble a runtime command yourself. Read another reference or `core/` "
+                f"{owner_runtime_commands_prompt(args.assigned_contract)} Read another reference or `core/` "
                 "only when a receipt names that section.\n")
+    if _unit_is_whole_contract(args, harness):
+        return ("- Your unit instructions above are your whole contract; there is no "
+                f"{args.assigned_contract} Skill to look for. Read only the inputs your assignment names; "
+                "do not load a full harness bootstrap.\n" + _report_reference_line(args))
     if harness == "codex":
         line = (f"- Read only $AGENT_HOME/adapters/codex/skills/{args.assigned_contract}/SKILL.md; "
                 "the typed bootstrap above already contains the exact portable unit persona.\n")
@@ -2857,7 +3535,12 @@ def _contract_read_prompt(args, harness: str) -> str:
         line = (f"- Read only the exposed {args.assigned_contract} Skill, named artifacts, and selected specialization. "
                 "General Claude custom subagents may still inherit project CLAUDE.md; do not manually load a full harness bootstrap.\n")
     else:
-        line = (f"- Read only the assigned {args.assigned_contract} Skill/mode and named artifact inputs. "
+        # By absolute path: OpenCode's native skill list withholds the stage and entry skills, and its
+        # file reader expands no variable.
+        skill = _REPO_ROOT / "adapters" / "opencode" / "skills" / args.assigned_contract / "SKILL.md"
+        assigned = (f"`{skill}` (open the file; the skill tool does not list it)" if skill.is_file()
+                    else f"the assigned {args.assigned_contract} Skill/mode")
+        line = (f"- Read only {assigned} and named artifact inputs. "
                 "Project instruction auto-load is not treated as physically masked; do not manually load a full harness bootstrap.\n")
     return line + _report_reference_line(args)
 
@@ -2966,34 +3649,661 @@ def _query_tokens(task: str, worktree: str | None) -> str:
 
 
 def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: float = 3.0,
-                            environ=None, labels=()) -> str:
+                            environ=None, labels=(), turn="") -> str:
     """Bounded read-only preference bodies through ``mem bootstrap-context``; failure is ``""``.
 
-    ``labels`` are exact capsule labels (``unit:<family/name>``, ``field:<id>``): records
-    tagged with one come first, declared query groups fill the rest, one record once.
+    ``labels`` are exact capsule labels (``unit:<family/name>``, ``field:<id>``) and ``turn`` the piece of
+    work. The user's records for everyone and the latest shared rules come without either; records tagged
+    with a label follow the first, declared query groups fill the rest, one record once.
     """
     q1 = " ".join(BOOTSTRAP_MEMORY_TOPICS[t] for t in topics if t in BOOTSTRAP_MEMORY_TOPICS)
-    if not (q1 or labels) or not worktree:
+    if not worktree:
         return ""
     mem = Path(root or _REPO_ROOT) / "tools" / "memory" / "mem.py"
     cmd = [sys.executable, str(mem), "bootstrap-context", "--cwd", str(worktree)]
     for label in labels:
         cmd += ["--topic", label]
+    if turn:
+        cmd.append(f"--turn={turn}")
     if q1:
         cmd += ["--query", q1]
         q2 = _query_tokens(task, worktree)
         if q2:
             cmd += ["--query", q2]
     cmd += ["--limit", "4", "--max-bytes", str(_MEMORY_BLOCK_MAX_BYTES)]
+    context = task[:1200] if task and labels else None
+    if context:
+        cmd.append("--examples-stdin")
+    # The complete result and TimeoutExpired's partial bytes use the same wire encoding.
+    child_env = dict(os.environ if environ is None else environ)
+    child_env["PYTHONIOENCODING"] = "utf-8"
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=str(worktree),
-                              env=dict(environ) if environ is not None else os.environ.copy())
+        done = subprocess.run(cmd, input=context, capture_output=True, encoding="utf-8",
+                              timeout=timeout_s, cwd=str(worktree), env=child_env)
+    except subprocess.TimeoutExpired as exc:
+        # subprocess returns partial bytes on timeout, even in text mode.
+        # Only a complete first section is usable. Drop any partial title.
+        rules, complete, _ = (exc.stdout or b"").partition(b"\0")
+        if context and complete and len(rules) <= _MEMORY_BLOCK_MAX_BYTES:
+            return rules.decode("utf-8", "ignore").strip()
+        return ""
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
     if done.returncode != 0:
         return ""
     out = done.stdout.encode("utf-8")[:_MEMORY_BLOCK_MAX_BYTES].decode("utf-8", "ignore").strip()
     return out
+
+
+BOOTSTRAP_SECTION_HEAD = "Unit bootstrap material (runtime-supplied, read-only reference):"
+# What the assembly puts right after the bootstrap section (`assignment_prompt`, a frame's goal, a unit leg).
+_BOOTSTRAP_NEXT_HEADS = ("Assignment:", "User goal to analyze (the later owner's task):")
+_MEMORY_HEAD = ("# Saved preferences (bodies, read-only reference; prior user preferences "
+                "and decisions, not overriding the assignment)")
+_MEMORY_TITLE_LEADS = ("# Also matching, title and ID only", "# The user's latest shared rules, title and ID only")
+# This unit writes down what one conversation said: a saved rule beside it could be written again as just said.
+_MEMORY_WRITING_UNIT = "ops/session-tidy-memory"
+_LATEST_WHY = "matched: latest"
+_TITLE_BASELINE = "0" * 64   # no text has this digest: a title says nothing about the body behind it
+_MEMORY_COUNT = re.compile(r"^\(\+\d+ more matching records not listed\)$")
+_BOOTSTRAP_TAIL = "- If format guidance and your inputs disagree:"
+_DELIVERED_HEAD = re.compile(
+    r"^## \[(?P<kind>[^\]]+)\] (?P<id>\S+) \((?P<scope>[^)]*)\)(?: · (?P<why>matched: .*))?$")
+_DELIVERED_TITLE = re.compile(r"^- \[(?P<kind>[^\]]+)\] (?P<id>\S+)(?: .*?)?(?: · (?P<why>matched: .*))?$")
+
+
+# The launcher's request block opens with these words (``work_intent.REQUEST_PREFIX``, and its first form).
+_REQUEST_OPENING = "Work request as written"
+_MEMORY_CLOSE = "# End of saved preferences for attempt "
+_CHANGES_HEAD = ("# Saved preferences changed since your earlier turn "
+                 "(read-only; open a full record with mem show <id> --no-touch)")
+_CHANGES_CLOSE = "# End of memory changes for attempt "
+# The first complete heading after dispatch facts delimits the part written by the resume assembler.
+_RESUME_INPUT = re.compile(
+    r"^(?:Previous turn's result \(turn [0-9]+\):|Request for (?:this turn(?:, [^\n]+)?|the interrupted turn):"
+    r"|Earlier requests for this turn, in order:|## Verified recovery context|## Batch leg / retry brief)\n", re.M)
+_ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CHANGE_REF = re.compile(r"([^\s=]+)=([0-9a-f]{64})")
+_UPDATED_REF = re.compile(r"^- (\S+) \[이후 갱신\] ")
+_REPLACED_REF = re.compile(r"^- (\S+) → (\S+) \[이후 대체\] ")
+_WHY_SEP = " · matched: "
+
+
+def _delivered_line(line: str):
+    """``(form, id, why, title)`` of one current-format record or title line, else None (``title``: None for
+    a body). The reason is the renderer's own tail: the last `` · matched: ``, so a title that carries those
+    words stays a title."""
+    head, title = _DELIVERED_HEAD.match(line), line.startswith("- [") and _DELIVERED_TITLE.match(line)
+    at = line.rfind(_WHY_SEP)
+    if at < 0:
+        return None
+    why = line[at + 3:]
+    if head and head.group("why"):
+        return "body", head.group("id"), why, None
+    if title:
+        return "title", title.group("id"), why, line[title.end("id"):at].strip()
+    return None
+
+
+def parse_delivered_memory(text: str, attempt_id: str | None = None, request: str | None = None) -> dict:
+    """What one stored worker prompt's saved-preferences block carried, for the attempt that owns it.
+
+    Returns ``{"evidence": ..., "records": [...]}``; each record has ``id``, ``form`` (body or title),
+    ``why`` and ``body``, the text as delivered (a title line's is its title). ``evidence``:
+
+    - ``current``: the block the assembly closed with this attempt's id (``# End of saved preferences for
+      attempt <id>``), read exactly. The id exists only once the launch has begun, so no task text can carry
+      it; any other block in the prompt is not evidence.
+    - ``older-format``: a prompt from before that closing line, whose bootstrap section the launcher wrote
+      (heading up to the empty line before the assignment or a frame's goal) holds record headers of the
+      older renderer. Its bodies were not indented and could hold look-alike lines, so the ids are
+      unconfirmed. That section is the one after the work request the prompt carries and before the first
+      assignment heading; the request's end is proven only by ``request``, the route's sealed text, since
+      the request may quote anything, its closing line included.
+    - ``ambiguous``: such an older prompt where that is not the only candidate section, a section stands
+      elsewhere, or the request it carries cannot be bounded; nothing is claimed.
+    - ``none``: no block for this attempt (a block in the current format without this attempt's closing
+      line is a quotation, not a delivery).
+    """
+    lines = text.split("\n")
+    close = f"{_MEMORY_CLOSE}{attempt_id}" if attempt_id and _ATTEMPT_ID_RE.match(attempt_id) else None
+    if close and close in lines:
+        end = len(lines) - 1 - lines[::-1].index(close)
+        start = next((n for n in range(end - 1, -1, -1) if lines[n] == _MEMORY_HEAD), None)
+        if start is None:
+            return {"evidence": "none", "records": []}
+        records, current = [], None
+        for line in lines[start + 1:end]:
+            found = _delivered_line(line)
+            if found:
+                current = {"id": found[1], "form": found[0], "why": found[2], "body": found[3]}
+                records.append(current)
+                current = current if found[0] == "body" else None
+            elif line.startswith("  ") and current is not None:
+                current["body"] = (current["body"] + "\n" if current["body"] is not None else "") + line[2:]
+            elif line.startswith(_MEMORY_TITLE_LEADS) or _MEMORY_COUNT.match(line):
+                current = None
+            else:   # the assembly writes nothing else here
+                return {"evidence": "none", "records": []}
+        return {"evidence": "current", "records": records}
+    # Older prompts: the bootstrap section by its structure, record headers of the older renderer only.
+    # A section whose block is in the current format but lacks this attempt's closing line is a quotation.
+    # The launcher writes its section after the work request (``work_intent.request_block``) and before the
+    # first assignment heading; the request's span is skipped only where the route's own text proves it.
+    ambiguous = {"evidence": "ambiguous", "records": []}
+    opening = next((n for n, line in enumerate(lines) if line.startswith(_REQUEST_OPENING)), None)
+    start = skip = 0
+    if opening is not None:
+        if not isinstance(request, str) or not request.strip():
+            return ambiguous
+        import work_intent
+        sealed = (request if request.endswith("\n") else request + "\n") + work_intent.REQUEST_END
+        if not "\n".join(lines[opening + 1:]).startswith(sealed + "\n"):
+            return ambiguous
+        skip, start = opening + 1, opening + 1 + sealed.count("\n") + 1
+    stop = next((n for n in range(start, len(lines)) if lines[n] in _BOOTSTRAP_NEXT_HEADS), len(lines))
+    older_blocks = []
+    for n, line in enumerate(lines):
+        if line != BOOTSTRAP_SECTION_HEAD or skip <= n < start:
+            continue
+        end = next((e for e in range(n + 1, len(lines) - 1)
+                    if lines[e] == "" and lines[e + 1] in _BOOTSTRAP_NEXT_HEADS), None)
+        section = lines[n + 1:end] if end is not None else []
+        if _MEMORY_HEAD not in section:
+            continue
+        block = section[section.index(_MEMORY_HEAD) + 1:]
+        ids, quotation = [], False
+        for at, item in enumerate(block):
+            if item.startswith(_BOOTSTRAP_TAIL):
+                break
+            m = _DELIVERED_HEAD.match(item)
+            # Only the current renderer indents bodies or closes a block: such a block without this
+            # attempt's closing line is a quotation, not an older delivery.
+            if item.startswith(_MEMORY_CLOSE) or (
+                    m and m.group("why") and at + 1 < len(block) and block[at + 1].startswith("  ")):
+                quotation = True
+                break
+            if m:
+                ids.append((m.group("id"), m.group("why")))
+        if ids and not quotation:
+            older_blocks.append((n, end, ids))
+    if not older_blocks:
+        return {"evidence": "none", "records": []}
+    if len(older_blocks) > 1:
+        return ambiguous
+    head, end, ids = older_blocks[0]
+    if not (start <= head < stop and end == stop - 1):
+        return ambiguous   # a section outside the launcher's own place is a quotation, not a delivery
+    return {"evidence": "older-format",
+            "records": [{"id": rid, "form": "body", "why": why, "body": None} for rid, why in ids]}
+
+
+def fresh_memory_input(text: str, attempt_id: str, whole: bool, request: str | None = None) -> dict | None:
+    """What a fresh session was handed; None for a block this attempt closed that cannot be read.
+
+    Quoted text can carry any heading this file writes, so headings prove nothing about where a copy was
+    cut. A block closed with this attempt's own line is read as it stands. Without that line, only a copy
+    that still matches the digest the launcher recorded (``whole``) proves no block was supplied; an older
+    copy is read only in the launcher's own section (``request``: the route's sealed request text)."""
+    if f"{_MEMORY_CLOSE}{attempt_id}" in text.split("\n"):
+        block = parse_delivered_memory(text, attempt_id)
+        return block if block["evidence"] == "current" else None
+    if whole:   # this launcher closes every block it supplies
+        return {"evidence": "none", "records": []}
+    # An older form lists ids at most; it never says that an id was not supplied.
+    block = parse_delivered_memory(text, attempt_id, request)
+    return block if block["evidence"] == "older-format" else {"evidence": "ambiguous", "records": []}
+
+
+KEPT_INPUT_LIMIT = 4 * 1024 * 1024
+
+
+def read_kept_input(jobs, meta, slug=None):
+    """``(bytes, state, mtime)`` of the input the launcher kept for one attempt; ``state`` is ``kept``,
+    ``missing`` or ``unreadable`` (bytes and mtime None). Only the registered adapter's own sibling of the
+    attempt's log is opened, inside that registry's state root (``jobs``), never through a link or a path
+    from a request; with ``slug`` the log must carry the row's own name. ``mtime`` is the opened file's."""
+    from dispatch_contract_roots import validate_dispatch_log_dir
+    from dispatch_log_retention import _prompt_name_for_log_name
+    log = Path(str(meta.get("log_file") or ""))
+    harness = meta.get("harness")
+    name = _prompt_name_for_log_name(log.name, harness) if log.name else None
+    if not name:
+        return None, "missing", None
+    try:
+        if jobs is None or not log.is_absolute() or validate_dispatch_log_dir(jobs, log.parent) != log.parent:
+            return None, "unreadable", None
+        if slug is not None and log.name not in {f"{slug}.{meta.get('attempt_id')}.{harness}.jsonl",
+                                                 f"{slug}.{harness}.jsonl"}:
+            return None, "unreadable", None
+        fd = os.open(log.with_name(name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            status = os.fstat(handle.fileno())
+            if not stat.S_ISREG(status.st_mode):
+                return None, "unreadable", None
+            data = handle.read(KEPT_INPUT_LIMIT + 1)
+    except FileNotFoundError:
+        return None, "missing", None
+    except Exception:  # noqa: BLE001 -- one unreadable attempt never costs the others
+        return None, "unreadable", None
+    if len(data) > KEPT_INPUT_LIMIT:
+        return None, "unreadable", None
+    return data, "kept", status.st_mtime
+
+
+def kept_input_evidence(data, kept, meta, attempt_id, *, request=None) -> dict:
+    """What one attempt's kept input proves; the one judgement the work basis panel, ``status --memory``
+    and the resume assembly share. ``data``/``kept`` come from ``read_kept_input``; ``request`` is the
+    route's sealed request text (``_route_request_of``), which bounds an older copy's launcher section.
+
+    ``state`` (``evidence`` in parentheses):
+
+    - ``not-started`` (``none``): the registry says the native start never happened.
+    - ``unknown-copy`` / ``unknown-unreadable``: no kept copy, or one that cannot be opened, is too large
+      or is not strict UTF-8. ``unknown-start``: a copy, but no start evidence on the row.
+      ``unknown-torn``: the copy differs from the digest the launcher recorded, its own block cannot be
+      read, or a resumed turn lost its turn heading. ``unknown-format``: an older or digest-less copy
+      whose delivery cannot be bounded. The ``evidence`` is the same word; nothing is claimed.
+    - ``confirmed``: a fresh session's input. ``current`` (its own closed block, read exactly),
+      ``none`` (the digest proves the whole copy held no block) or ``older-format`` (the launcher's own
+      section of an older copy; ids unconfirmed).
+    - ``resumed`` (``resumed``): a later turn of a session; it carries only its own corrections
+      (``changes``), the baselines its footer handed on (``carried``) and, when it has one, its own closed
+      block. ``delivered_evidence`` says which (``current``, ``none`` or ``older-format``).
+
+    Records (``id``, ``form``, ``why``, ``body``) come only with ``confirmed`` and ``resumed``; a failed
+    state has none, which means unknown, never zero. ``whole``: the copy matched the launcher's digest.
+    ``head``: the text judged (a resumed turn's part before its first turn heading)."""
+    result = {"state": "unknown-copy", "evidence": "unknown-copy", "whole": False, "older": False,
+              "records": [], "changes": [], "carried": None, "head": None}
+
+    def failed(state):
+        return dict(result, state=state, evidence="none" if state == "not-started" else state)
+
+    launched = attempt_launch_evidence(meta)
+    if launched is False:
+        return failed("not-started")
+    if data is None:
+        return failed("unknown-copy" if kept == "missing" else "unknown-unreadable")
+    if launched is None:
+        return failed("unknown-start")
+    digest = meta.get("input_sha256")
+    if digest and hashlib.sha256(data).hexdigest() != digest:
+        return failed("unknown-torn")       # cut or changed since the launcher wrote it
+    try:
+        text = data.decode("utf-8")         # damaged bytes are never compared as if they were delivered text
+    except UnicodeDecodeError:
+        return failed("unknown-unreadable")
+    resumed = meta.get("session") == "resumed"
+    head = memory_turn_head(text, resumed)
+    if head is None:
+        return failed("unknown-torn")
+    delivered = (parse_delivered_memory(head, attempt_id, request) if resumed
+                 else fresh_memory_input(head, attempt_id, bool(digest), request))
+    if delivered is None:
+        return failed("unknown-torn")
+    if delivered["evidence"] == "ambiguous":
+        return failed("unknown-format")
+    changes = parse_memory_changes(head, attempt_id)
+    carried = _carried_memory_baselines(head, attempt_id) if resumed else None
+    if resumed and not changes and delivered["evidence"] == "none" and carried is None:
+        return failed("unknown-torn")
+    return dict(result, state="resumed" if resumed else "confirmed",
+                evidence="resumed" if resumed else delivered["evidence"], whole=bool(digest),
+                older=delivered["evidence"] == "older-format", records=delivered["records"], changes=changes,
+                carried=carried, head=head, delivered_evidence=delivered["evidence"])
+
+
+def _route_request_of(meta):
+    """The sealed request text of the route an attempt ran under, or None. Read from the route file its
+    row names (``route_file``, else ``owner_route_file``, as the launcher chose), only when that file is
+    the row's own route (``route_id``, else ``owner_route_id``)."""
+    path = meta.get("route_file") or meta.get("owner_route_file")
+    expected = meta.get("route_id") or meta.get("owner_route_id")
+    if not path or not expected:
+        return None
+    try:
+        route = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(route, dict) or route.get("route_id") != expected:
+        return None
+    request = route.get("work_request")
+    text = request.get("text") if isinstance(request, dict) else None
+    return text if isinstance(text, str) and text.strip() else None
+
+
+def memory_reader_refusal(env=None):
+    """Why the caller may not read the memory delivery detail, or None. The detail is for the person
+    and the main session (the adopted direction); a registered worker keeps the ordinary status."""
+    import session_tidy
+    env = os.environ if env is None else env
+    if session_tidy.is_worker(env) or env.get("AGENT_SESSION_ROLE", "").lower() in {
+            "owner", "worker", "auxiliary", "reviewer"}:
+        return ("memory-detail-main-session-only: the memory delivery detail is read by the person and "
+                "the main session; a worker reads status without --memory/--attempt")
+    return None
+
+
+def attempt_launch_evidence(meta):
+    """What the registry says about the native start: ``True`` once the launch fence attested it
+    (``launch_started=1``, written right before the payload runs), ``False`` for a typed never-started
+    outcome, else ``None``. A log or prompt file on disk is not start evidence: both exist before launch."""
+    if meta.get("launch_started") == "1":
+        return True
+    if meta.get("launch_outcome") in {"never-launched", "reaped-before-publish"}:
+        return False
+    return None
+
+
+def memory_turn_head(text: str, resumed: bool) -> str | None:
+    """The part of a stored prompt the assembly wrote before quoted turn text: the whole prompt for a
+    fresh session, the part before the first turn heading for a resumed one (None when that heading is
+    gone, so a torn prompt never reads as a turn without memory)."""
+    if not resumed:
+        return text
+    boundary = _RESUME_INPUT.search(text)
+    return text[:boundary.start()] if boundary else None
+
+
+def parse_memory_changes(text: str, attempt_id: str) -> list[dict]:
+    """The corrections one resumed prompt carried: ``{"id", "to", "kind", "text"}`` (``to`` only for a
+    replacement), from the block this attempt's closing line ends. Anything malformed is no evidence."""
+    if not attempt_id or not _carried_memory_baselines(text, attempt_id):
+        return []
+    lines = text.split("\n")
+    start = lines.index(_CHANGES_HEAD)
+    end = next(n for n in range(start, len(lines)) if lines[n].startswith(_CHANGES_CLOSE))
+    changes = []
+    for line in lines[start + 1:end]:
+        replaced, updated = _REPLACED_REF.match(line), _UPDATED_REF.match(line)
+        match = replaced or updated
+        if not match:
+            continue
+        said = line[match.end():]
+        target = match[2] if replaced else None
+        pointer = f" (mem show {target or match[1]} --no-touch)"
+        changes.append({"id": match[1], "to": target, "kind": "replaced" if replaced else "updated",
+                        "text": said[:-len(pointer)] if said.endswith(pointer) else said,
+                        "title_only": said.endswith(pointer)})
+    return changes
+
+
+def _carried_memory_baselines(text, attempt_id) -> dict[str, str | None] | None:
+    """Return {} for a quiet turn, None for broken evidence. A retired ID maps to None."""
+    lines = text.split("\n")
+    starts = [n for n, line in enumerate(lines) if line == _CHANGES_HEAD]
+    ends = [n for n, line in enumerate(lines) if line.startswith(_CHANGES_CLOSE)]
+    if not starts and not ends:
+        if not text.strip() or any(_UPDATED_REF.match(line) or _REPLACED_REF.match(line) for line in lines):
+            return None
+        return {}
+    if len(starts) != 1 or len(ends) != 1 or ends[0] <= starts[0] + 1:
+        return None
+    close = _CHANGES_CLOSE + attempt_id + " · "
+    footer = lines[ends[0]]
+    if not footer.startswith(close):
+        return None
+    refs = {}
+    for pair in footer[len(close):].split():
+        match = _CHANGE_REF.fullmatch(pair)
+        if not match or match[1] in refs:
+            return None
+        refs[match[1]] = match[2]
+    for line in lines[starts[0] + 1:ends[0]]:
+        replacement = _REPLACED_REF.match(line)
+        if replacement:
+            source, target = replacement.groups()
+            if source in refs or not refs.get(target):
+                return None
+            refs[source] = None
+        else:
+            update = _UPDATED_REF.match(line)
+            if not update or not refs.get(update[1]):
+                return None
+    return refs
+
+
+def memory_predecessor(meta):
+    """The session an attempt resumed. A retried owner can still name the original follow-up."""
+    if meta.get("worker_type") == "owner" and meta.get("automatic_retry_of"):
+        return meta["automatic_retry_of"]
+    return meta.get("continues_attempt_id")
+
+
+def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field_only, mem):
+    """``({id: body digest}, {id: title})`` of what the session still holds: the bodies, and the latest shared
+    rules it knows by title alone, each as it was last told. Walks the retained chain newest first. A missing
+    ID in a footer may have been hidden then, or be a title: a footer carries body digests only, so a title is
+    read where it was given."""
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
+    from dispatch_registry_cache import registry_read_scope
+    from unit_continue import session_id_of
+
+    baselines, titles, bodies, told, seen, lineage = {}, {}, set(), [], {attempt_id}, None
+    session_id = None
+    with registry_read_scope():
+        while previous:
+            if previous in seen or not _ATTEMPT_ID_RE.fullmatch(previous):
+                return {}, {}
+            seen.add(previous)
+            try:
+                row = exact_attempt_row(jobs, previous)
+            except JoinContractError:
+                break
+            meta = row.metadata
+            if meta.get("launch_started") != "1" or Path(row.raw.split("\t")[3]).resolve() != worktree:
+                return {}, {}
+            worker_type = meta.get("worker_type")
+            if owner_field_only and (worker_type != "owner" or meta.get("dispatch_depth") != "1"):
+                return {}, {}
+            binding = (meta.get("owner_route_id") or meta.get("route_id"),
+                       meta.get("owner_route_hash") or meta.get("route_hash"),
+                       meta.get("route_node"), meta.get("harness"), worker_type, meta.get("unit"))
+            if lineage is not None and lineage != binding:
+                return {}, {}
+            lineage = binding
+            data, kept, _mtime = read_kept_input(jobs, meta, slug=row.slug)
+            if data is None:
+                break  # Keep newer confirmed deliveries, but never bridge a gap in the archive.
+            recorded_session = session_id_of(meta)
+            if recorded_session:
+                if session_id and session_id != recorded_session:
+                    break
+                session_id = recorded_session
+            # The panel's and the status's own judgement: a copy they leave unknown is no baseline here.
+            judged = kept_input_evidence(data, kept, meta, previous, request=_route_request_of(meta))
+            if judged["state"] not in ("confirmed", "resumed"):
+                break
+            if judged["delivered_evidence"] == "current":
+                for record in judged["records"]:
+                    rid, body = record["id"], record["body"]
+                    if body is None or "=" in rid:
+                        continue
+                    if record["form"] == "title":
+                        if record["why"].startswith(_LATEST_WHY):
+                            titles[rid] = body
+                        continue
+                    bodies.add(rid)
+                    if not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX):
+                        baselines.setdefault(rid, hashlib.sha256(body.encode("utf-8")).hexdigest())
+                break
+            if (judged["state"] != "resumed" or judged["delivered_evidence"] != "none"
+                    or _MEMORY_HEAD in judged["head"] or judged["carried"] is None):
+                break
+            for rid, digest in judged["carried"].items():
+                baselines.setdefault(rid, digest)
+            told += reversed(judged["changes"])
+            previous = memory_predecessor(meta)
+    # Oldest notice first: a title told again, or a record in its place, is what the session knows now. Told
+    # in full it is a body from then on, whatever was known of it, and its digest is in that footer.
+    for change in reversed(told):
+        target = change["to"] or change["id"]
+        by_title = titles.pop(change["id"], None) is not None or target in titles
+        if not change["title_only"]:
+            bodies.add(target)
+            titles.pop(target, None)
+        elif by_title and target not in bodies:
+            titles[target] = change["text"]
+    return ({rid: digest for rid, digest in baselines.items() if digest is not None and rid not in titles}, titles)
+
+
+def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree, owner_field_only=False) -> str:
+    """Report changes since a registered predecessor's kept input, for a resumed session only."""
+    try:
+        if not (attempt_id and _ATTEMPT_ID_RE.fullmatch(attempt_id) and prev_attempt_id):
+            return ""
+        mem_dir = str(_REPO_ROOT / "tools" / "memory")
+        if mem_dir not in sys.path:
+            sys.path.insert(0, mem_dir)
+        import mem
+
+        jobs, worktree = Path(jobs), Path(worktree or ".").resolve(strict=True)
+        if not worktree.is_dir() or not mem.DB.is_file():
+            return ""
+        baselines, titles = _retained_memory_baselines(jobs, prev_attempt_id, attempt_id, worktree,
+                                                       owner_field_only, mem)
+        if not (baselines or titles):
+            return ""
+        project = mem.project_key(worktree)
+        refs = [{"id": rid, "body_sha256": digest}
+                for rid, digest in {**baselines, **dict.fromkeys(titles, _TITLE_BASELINE)}.items()]
+        visible, changes = mem.reference_view(refs, project=project, labels=labels,
+                                              owner_field_only=owner_field_only)
+        # Of a rule known by title alone, only another title or a record in its place is news. The title
+        # was told by a first prompt or by a notice, each with its own length.
+        same = {rid for rid, title in titles.items() if rid in visible
+                and title in (visible[rid]["headline"], mem.bootstrap_title(visible[rid]["headline"]))}
+        changes = [change for change in changes if "to" in change or change["id"] not in same]
+        lines, reported = [], {}
+        for change, line in mem.reference_change_lines(changes):
+            lines.append(line)
+            baselines.pop(change["id"], None)
+            reported[change.get("to", change["id"])] = change["body_sha256"]
+        if not lines:
+            return ""
+        # A footer is part of the prompt too. Do not copy IDs that are no longer visible.
+        # A visible change dropped by the budget keeps its old baseline for the next turn.
+        deferred = {change["id"] for change in changes}
+        baseline = {rid: digest for rid, digest in baselines.items() if rid in visible or rid in deferred}
+        baseline.update(reported)
+        footer = " ".join(f"{rid}={digest}" for rid, digest in baseline.items())
+        return "\n".join([_CHANGES_HEAD, *lines, _CHANGES_CLOSE + attempt_id + " · " + footer])
+    except Exception:  # A missing or unreadable baseline never prevents continuation.
+        return ""
+
+
+def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
+                         evidence: str = "current") -> dict[str, str]:
+    """Each delivered record's state now, read-only, as ``<record>; <text>; <recipient>``.
+
+    ``<record>`` is the current row against the lookup's own fences: ``active``, ``expired``,
+    ``superseded by <id>``, ``merged into <id>`` (a settled split key; its last state from the log),
+    ``withheld (flagged)``, ``not found``. ``<text>`` compares what the prompt
+    carried: a whole body ``unchanged``/``changed since delivery``; a body the renderer cut is only an
+    excerpt (``delivered excerpt unchanged; full text not compared``); a title or an older prompt falls back
+    to the record's date (``changed since delivery`` or ``delivered text not recoverable``). ``<recipient>``
+    asks whether the record's conditions still hold for that worker's ``labels`` in its ``worktree``'s project
+    (the same predicate the lookup uses); without those facts, or once the worktree is gone, it is
+    ``recipient qualification unknown``. Nothing of a
+    record's text or labels is returned. Failure: ``unknown``."""
+    items = list(items)
+    states = {item["id"]: "unknown" for item in items}
+    if not items:
+        return states
+    try:
+        mem_dir = str(Path(_REPO_ROOT) / "tools" / "memory")
+        if mem_dir not in sys.path:
+            sys.path.insert(0, mem_dir)
+        import mem as _mem
+        if not _mem.DB.is_file():
+            return states
+        ids = list(dict.fromkeys(item["id"] for item in items))
+        project = (_mem.project_key(Path(worktree)) if worktree and Path(str(worktree)).is_dir() else None)
+
+        def read(con):   # one committed state, no file created or changed beside the store
+            con.execute("BEGIN")
+            placeholders = ",".join("?" * len(ids))
+            found = {row[0]: row for row in con.execute(
+                "SELECT id,status,superseded_by,updated,expires,injection_flag,body,topics,scope,cwd_origin,"
+                f"{_mem.settled_preference_sql(con, 'r.id')} FROM records r WHERE id IN ({placeholders})", ids)}
+            conflicts = {}
+            if len(found) < len(ids) and _mem.has_sync_conflicts(con):
+                conflicts = dict(con.execute(
+                    "SELECT record_id,min(json_extract(CAST(variant_bytes AS TEXT),'$.type')='preference') "
+                    "FROM sync_conflicts WHERE resolved_by IS NULL AND project_key IN ('global',?) "
+                    f"AND record_id IN ({placeholders}) GROUP BY record_id", [project, *ids]))
+            merged = {rid: _mem.merge_trail(con, rid, project=project)
+                      for rid in ids if rid not in found and rid not in conflicts}
+            return found, conflicts, merged
+
+        found, conflicts, merged = _mem._one_committed_state(read)
+        today = datetime.now().date().isoformat()
+        for item in items:
+            row = found.get(item["id"])
+            trail = merged.get(item["id"])
+            if trail and trail["visible"]:
+                target = trail["chain"][0][0] or "a record that is not visible here"
+                last = trail["prior"]
+                if last is None:
+                    text = "delivered text not recoverable"
+                    if evidence == "older-format":
+                        text += " (older prompt format: delivery unconfirmed)"
+                    states[item["id"]] = f"merged into {target}; {text}; recipient qualification unknown"
+                    continue
+                row = (item["id"], "merged", target, last.get("updated"), last.get("expires"),
+                       last.get("injection_flag"), last.get("body"), json.dumps(last.get("topics") or []),
+                       last.get("scope"), last.get("cwd_origin"), 1)
+            if row is None:
+                rid = item["id"]
+                if rid in conflicts:
+                    kind = "preference" if conflicts[rid] else "record"
+                    states[rid] = f"withheld (conflicting {kind}); current text unresolved; no longer qualifies for this recipient"
+                else:
+                    states[rid] = "not found"
+                continue
+            _id, status, successor, updated, expires, flagged, body, topics, scope, origin, settled = row
+            if status == "superseded" and successor:
+                state = f"superseded by {successor}"
+            elif status == "merged":
+                state = f"merged into {successor}"
+            elif status != "active":
+                state = str(status or "unknown")
+            elif flagged:
+                state = "withheld (flagged)"
+            elif not settled:
+                state = "withheld (conflicting preference)"
+            elif expires and str(expires) < today:
+                state = "expired"
+            else:
+                state = "active"
+            delivered = item.get("body")
+            if evidence == "current" and item.get("form") == "body" and delivered is not None:
+                same = _mem.bootstrap_clean_body(body) == delivered
+                if delivered.endswith(" … (truncated)"):
+                    text = ("delivered excerpt unchanged; full text not compared" if same
+                            else "changed since delivery")
+                else:
+                    text = "unchanged since delivery" if same else "changed since delivery"
+            elif since and updated and str(updated)[:10] > since[:10]:
+                text = "changed since delivery"
+            else:
+                text = "delivered text not recoverable"
+            if evidence == "older-format":
+                text += " (older prompt format: delivery unconfirmed)"
+            if not settled:
+                recipient = "no longer qualifies for this recipient"
+            elif labels is None or not project:
+                recipient = "recipient qualification unknown"
+            elif ((scope == "global" or origin in _mem.project_names(project))
+                  and _mem.bootstrap_qualifies(topics, labels, project)):
+                recipient = "still qualifies for this recipient"
+            else:
+                recipient = "no longer qualifies for this recipient"
+            states[item["id"]] = f"{state}; {text}; {recipient}"
+    except Exception:
+        pass
+    return states
 
 
 _FIELD_LABEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -3021,9 +4331,16 @@ def _work_style_labels(args) -> tuple[str, ...]:
         except Exception:
             route = {}
         nodes = route.get("nodes") or []
-        if worker_type == "owner" and any(n.get("dispatch_depth") == 2 for n in nodes):
+        # A one-shot owner does the work itself even when its route also has independent review
+        # nodes at depth 2; only an owner that runs the stages is a conductor.
+        if worker_type == "owner" and not one_shot_owner(route) and any(
+                isinstance(n, dict) and n.get("dispatch_depth") == 2 for n in nodes):
             return ()
         field = route.get("field")
+        if not field and worker_type == "frame":
+            # A frame route seals no field; the field the caller typed is recorded as a request hint.
+            hints = (route.get("work_request") or {}).get("routing_hints")
+            field = hints.get("field") if isinstance(hints, dict) else None
         if isinstance(field, str) and _FIELD_LABEL_RE.match(field):
             labels.append(f"field:{field}")
         return tuple(labels)
@@ -3031,13 +4348,21 @@ def _work_style_labels(args) -> tuple[str, ...]:
         return ()
 
 
+def _work_turn(args) -> str:
+    """The piece of work this worker belongs to: its route, else its own attempt. Workers of one route are
+    given the same share when more records match than a prompt holds."""
+    route = getattr(args, "route_file", None) or getattr(getattr(args, "owner_route_binding", None), "route_file", None)
+    return Path(route).stem if route else str(getattr(args, "attempt_id", None) or "")
+
+
 def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None) -> str:
     """Read-only material attached while a worker's prompt is assembled, or ``""``.
 
-    Two sources, both runtime-supplied and read-only: records the user tagged with this node's
-    unit label or the route's field label ("work style", every unit, no declaration), and what a
-    unit declared in its ``bootstrap:`` frontmatter. Neither is automatic memory injection and a
-    worker never writes memory. Nothing found, or any failure, drops the material, never the launch.
+    Two sources, both runtime-supplied and read-only: the user's saved rules (for everyone, tagged with
+    this node's unit label or the route's field label, and the latest shared ones; every worker, no
+    declaration), and what a unit declared in its ``bootstrap:`` frontmatter. Neither is automatic memory
+    injection and a worker never writes memory; the unit whose output becomes memory gets none. Nothing
+    found, or any failure, drops the material, never the launch.
     """
     try:
         root = Path(root or _REPO_ROOT)
@@ -3048,9 +4373,9 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
             gate = getattr(args, "completion_gate", None)
             if decl.get("gates") and gate not in decl["gates"]:
                 decl = {}
-        labels = _work_style_labels(args)
-        if not decl and not labels:
+        if worker_type not in WORKER_TYPES or getattr(args, "unit", None) == _MEMORY_WRITING_UNIT:
             return ""
+        labels = _work_style_labels(args)
         gate = getattr(args, "completion_gate", None)
         lines = []
         if decl.get("exemplar") in BOOTSTRAP_EXEMPLAR_KINDS:
@@ -3063,24 +4388,25 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
                     "Take every fact only from your assigned inputs.\n"
                     "  For HTML, skim the structure; do not load embedded media.\n")
         memory = _bootstrap_memory_block(decl.get("memory", ()), task, getattr(args, "worktree", None),
-                                         root=root, environ=environ, labels=labels)
+                                         root=root, environ=environ, labels=labels, turn=_work_turn(args))
+        # The optional NUL separator keeps examples outside the saved-rule block.
+        memory, _, examples = memory.partition("\0")
         if memory:
-            if labels and decl:
-                head = ("Your user's working style and saved preferences from memory (after this turn's "
-                        "instruction and the project's conventions, before the unit's defaults; those tagged "
-                        "for this unit or field come first; ")
-            elif labels:
-                head = ("Your user's working style for this work, from records tagged with its unit or field "
-                        "(after this turn's instruction and the project's conventions, before the unit's defaults; ")
-            else:
-                head = "Saved preferences from memory ("
-            lines.append(f"- {head}reference only; apply only what fits your assignment; "
-                         "do not write, curate, or sync memory):\n" + memory + "\n")
+            attempt = str(getattr(args, "attempt_id", None) or "")
+            # The closing line names the attempt this block was assembled for: the status readback takes
+            # only a block it closes, so a copy quoted in a task can never pass for the delivered one.
+            close = f"{_MEMORY_CLOSE}{attempt}\n" if _ATTEMPT_ID_RE.match(attempt) else ""
+            lines.append("- Your user's saved rules and working style, from memory (after this turn's instruction "
+                         "and the project's conventions, before the unit's defaults; reference only; apply only "
+                         "what fits your assignment; do not write, curate, or sync memory):\n"
+                         + memory + "\n" + close)
+        if examples:
+            lines.append(examples + "\n")
         if not lines:
             return ""
         tail = ("- If format guidance and your inputs disagree: content follows the inputs, "
                 "format follows these conventions.\n" if decl else "")
-        return "Unit bootstrap material (runtime-supplied, read-only reference):\n" + "".join(lines) + tail + "\n"
+        return BOOTSTRAP_SECTION_HEAD + "\n" + "".join(lines) + tail + "\n"
     except Exception:
         return ""
 

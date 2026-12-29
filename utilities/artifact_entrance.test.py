@@ -149,7 +149,63 @@ class EntranceFixture(unittest.TestCase):
         return E.recent_rows(self.root, limit=limit)
 
 
+class CycleWalkReadTests(EntranceFixture):
+    """The scan opens no marker and no second record for a folder with no execution folder."""
+
+    def _shapes(self):
+        ids = {}
+        for index, shape in enumerate(("sealed", "open", "no_record", "no_marker", "legacy", "newest")):
+            date = f"2026-01-0{index + 1}"
+            ids[shape] = self.cycle("2026-01-01_shapes", f"{date}_{shape}",
+                                    [("artifacts/report.md", f"# {shape}\n\nBody.\n")])
+        campaign = self.root / "campaigns/2026-01-01_shapes"
+        records = self.root / ".runtime/artifact-producer/v1/cycles"
+        (campaign / "2026-01-02_open/manifest.json").unlink()
+        (records / f"{ids['no_record']}.json").unlink()
+        (campaign / "2026-01-04_no_marker/.cycle.json").unlink()
+        (campaign / "cycles").mkdir()
+        (campaign / "2026-01-05_legacy").rename(campaign / "cycles" / ids["legacy"])
+        (campaign / E.artifact_meta.META_NAME).write_text("{}", encoding="utf-8")  # reads every record once
+        return ids
+
+    def _scan(self, **kwargs):
+        reads = []
+        real = Path.read_text
+
+        def read_text(path, *args, **kw):
+            reads.append(path.name)
+            return real(path, *args, **kw)
+
+        with mock.patch.object(Path, "read_text", read_text):
+            return E.scan(self.root, **kwargs), reads
+
+    def test_old_and_record_less_shapes_scan_as_when_every_folder_is_opened(self):
+        import artifact_request
+        self._shapes()
+        short, _ = self._scan()
+        with mock.patch.object(artifact_request, "has_execution_folder", return_value=True):
+            opened, _ = self._scan()
+        self.assertEqual(short, opened)
+        self.assertEqual(short["totals"], {"campaigns": 1, "cycles": 6, "open": 1})
+        self.assertEqual(len(short["recent"]), 5)
+
+    def test_a_folder_without_executions_costs_no_marker_and_no_second_record_read(self):
+        ids = self._shapes()
+        _, reads = self._scan(recent_limit=1)
+        self.assertEqual(reads.count(".cycle.json"), 0)
+        for shape in ("sealed", "open", "no_marker", "legacy"):
+            self.assertEqual(reads.count(f"{ids[shape]}.json"), 1, shape)
+        self.assertEqual(reads.count(f"{ids['newest']}.json"), 2)  # and once for its `recent` row
+
+
 class DeterminismTests(EntranceFixture):
+    def test_markdown_path_hash_is_escaped_but_journal_fragment_is_preserved(self):
+        anchor = "art_" + "a" * 32 + "-arev_" + "b" * 32
+        path = "campaigns/A#B 결과.md"
+        row = {"kind": "journal-entry", "doc_path": path, "record_target": path + "#" + anchor}
+        self.assertEqual(E._record_md_href(row), "campaigns/A%23B%20결과.md#" + anchor)
+        self.assertEqual(E._md_href("a%?# ()<>.md"), "a%25%3F%23%20%28%29%3C%3E.md")
+
     def test_second_refresh_is_unchanged_and_bytes_stay_same(self):
         self.cycle("2026-01-02_one", "2026-01-02_alpha",
                    [("artifacts/final_report.md", "# Report\n\n**한 줄**: everything passed.\n")])
@@ -548,6 +604,31 @@ class RefreshWorkerTests(EntranceFixture):
             self.assertEqual(children[-1].wait(timeout=10), 0)
         self.assertEqual(len(children), 2)
 
+    def test_refresh_worker_is_spawned_without_the_attempt_tag(self):
+        self.cycle("2026-01-02_one", "2026-01-02_alpha",
+                   [("artifacts/final_report.md", "# Safe\n\nBody.\n")])
+        captured, children = {}, []
+        popen = subprocess.Popen
+
+        def spawn(args, **kwargs):
+            captured.update(kwargs)
+            child = popen(args, **kwargs)
+            children.append(child)
+            return child
+
+        self.addCleanup(lambda: [child.wait(timeout=10) for child in children])
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_ATTEMPT_ID": "att-owner",
+                                          "AGENT_DISPATCH_PARENT_ATTEMPT_ID": "att-parent"}), \
+                mock.patch.object(E, "in_test_process", return_value=False), \
+                mock.patch.object(E.subprocess, "Popen", side_effect=spawn):
+            E.request_refresh(self.root)
+            self.assertEqual(children[-1].wait(timeout=10), 0)
+        env = captured.get("env")
+        self.assertIsNotNone(env)
+        self.assertNotIn("AGENT_DISPATCH_ATTEMPT_ID", env)
+        self.assertNotIn("AGENT_DISPATCH_PARENT_ATTEMPT_ID", env)
+        self.assertIn("PATH", env)
+
     def test_refresh_failure_releases_worker_for_the_next_request(self):
         self.cycle("2026-01-02_one", "2026-01-02_alpha",
                    [("artifacts/final_report.md", "# Safe\n\nBody.\n")])
@@ -706,18 +787,32 @@ class LimitTests(EntranceFixture):
         self.assertEqual(E.CAMPAIGN_LIMIT, 10)
         self.assertEqual(len(E.campaign_groups(self.root)), 10)
 
-    def test_an_oversized_manifest_is_skipped(self):
-        self.cycle("2026-01-02_big", "2026-01-02_big",
-                   [("artifacts/final_report.md", "# Big\n\nBody.\n")], extra_bytes=4096)
-        self.cycle("2026-01-03_ok", "2026-01-03_ok",
-                   [("artifacts/final_report.md", "# Ok\n\nBody.\n")])
-        original = E.MAX_MANIFEST_BYTES
-        E.MAX_MANIFEST_BYTES = 1024
-        try:
-            rows = E.recent_rows(self.root)
-        finally:
-            E.MAX_MANIFEST_BYTES = original
-        self.assertEqual([row["title"] for row in rows], ["Ok"])
+    def test_a_manifest_past_the_old_bound_still_reaches_recent(self):
+        # A manifest grows with its file count and the writer has no cap: at exactly
+        # the old 16 MiB read bound, one byte past it, and far past it, the cycle is
+        # still read (streamed) and reaches recent.
+        for target in (16 * 1024 * 1024, 16 * 1024 * 1024 + 1, 48 * 1024 * 1024):
+            with self.subTest(size=target):
+                self.cycle("2026-01-02_big", "2026-01-02_big",
+                           [("artifacts/final_report.md", "# Big\n\nBody.\n")])
+                manifest_path = self.root / "campaigns" / "2026-01-02_big" / "2026-01-02_big" / "manifest.json"
+                document = json.loads(manifest_path.read_text(encoding="utf-8"))
+                dummy = {"artifact_id": "art_" + "0" * 32, "role": "support",
+                         "title": "pad", "type": "output", "cycle_id": document["cycle"]["cycle_id"]}
+                per = len(json.dumps(dummy, separators=(",", ":"))) + 1
+                base = len(json.dumps(document, separators=(",", ":")).encode("utf-8"))
+                count = max(0, (target - base) // per)
+                document["artifacts"] = [dict(dummy, artifact_id=f"art_{i:032x}") for i in range(count)] \
+                    + document["artifacts"]
+                data = json.dumps(document, separators=(",", ":")).encode("utf-8")
+                data += b" " * (target - len(data))
+                self.assertEqual(len(data), target)
+                manifest_path.write_bytes(data)
+                try:
+                    rows = E.recent_rows(self.root)
+                finally:
+                    manifest_path.unlink(missing_ok=True)
+                self.assertIn("Big", [row["title"] for row in rows])
 
     def test_all_campaigns_page_lists_every_campaign(self):
         for index in range(12):
@@ -929,17 +1024,21 @@ class EntranceIntegrationTests(EntranceFixture):
         import artifact_viewer as V
         import threading
         self.cycle("2026-01-02_one", "2026-01-02_alpha", [("artifacts/report.md", "# Hello\ntext")])
+        os.environ["FLEET_NOW_LANG"] = "en"
         server = V.ViewerServer(self.root, 0)
         thread = threading.Thread(target=server.serve_forever); thread.start()
         try:
             real = V.viewer_url
-            with mock.patch.object(V, 'viewer_url', side_effect=lambda root, target: real(root, target, server.server_address[1])):
+            with mock.patch.object(V, 'own_computer', return_value=False), \
+                    mock.patch.object(V, 'viewer_url', side_effect=lambda root, target: real(root, target, server.server_address[1])):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out), mock.patch.object(E, '_open_externally') as opener:
                     self.assertEqual(E._command_open(self.root, ['Hello']), 0)
                 lines = out.getvalue().splitlines()
                 self.assertTrue(lines[0].endswith('report.md'))
-                self.assertIn('http://127.0.0.1:', lines[1])
+                self.assertIn('server screen only (not on the laptop): http://127.0.0.1:', lines[1])
+                self.assertTrue(lines[-1].startswith('Do not give that address to the person as a link'), lines)
+                self.assertIn('To hand them a page, file, or folder, run `hearting show <page|file|folder>`.', lines[-1])
                 self.assertTrue(opener.call_args.args[0].startswith('http://'))
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out), mock.patch.object(E, '_open_externally') as opener:
@@ -948,6 +1047,15 @@ class EntranceIntegrationTests(EntranceFixture):
                 self.assertTrue(lines[0].endswith('campaigns/2026-01-02_one'))
                 self.assertRegex(lines[1], r'http://127\.0\.0\.1:\d+/campaigns/2026-01-02_one/$')
                 self.assertIsNone(real(self.base, self.root/'index.html', server.server_address[1]))
+            # On the person's own computer the address is their link, with no warning under it.
+            out = io.StringIO()
+            with mock.patch.object(V, 'own_computer', return_value=True), mock.patch.object(E, '_open_externally'), \
+                    mock.patch.object(V, 'viewer_url', side_effect=lambda root, target: real(root, target, server.server_address[1])), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(E._command_open(self.root, ['Hello']), 0)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertTrue(lines[1].startswith('Link: http://127.0.0.1:'), lines)
             with mock.patch.dict(sys.modules, {'artifact_viewer': None}), contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(E._command_open(self.root, []), 0)
                 self.assertEqual(out.getvalue().strip(), str(self.root/'index.html'))
@@ -1159,7 +1267,7 @@ class SectionTests(SectionFixture):
         self.spec(12, h1=self._heads)
         snapshot = E.scan(self.root)
         sections = E.entrance_sections(snapshot, E._translator())
-        spec = sections[0]
+        spec = sections[1]
         self.assertEqual(spec["key"], "spec")
         self.assertEqual(E.ENTRANCE_SPEC_LINES, 3)
         lines = spec["lines"]
@@ -1181,7 +1289,7 @@ class SectionTests(SectionFixture):
         for count, hidden in ((2, None), (3, None), (4, 1), (5, 2)):
             self._clear_spec()
             self.spec(count)
-            lines = E.entrance_sections(E.scan(self.root), E._translator())[0]["lines"]
+            lines = E.entrance_sections(E.scan(self.root), E._translator())[1]["lines"]
             self.assertEqual(len(lines), min(count, 3) + (1 if hidden else 0), count)
             self.assertEqual(lines[-1]["kind"], "spec-rest" if hidden else "spec", count)
             if hidden:
@@ -1207,7 +1315,7 @@ class SectionTests(SectionFixture):
         self.assertEqual(re.findall(r'<li><span class="meta">([^<]*)</span> <a href="([^"]+)">(.*?)</a></li>', page),
                          [(d, h, E._escape(t)) for d, t, _, h in expected])
         # the same line the entrance shows for each of its first three topics
-        entrance = E.entrance_sections(snapshot, E._translator())[0]["lines"][:3]
+        entrance = E.entrance_sections(snapshot, E._translator())[1]["lines"][:3]
         self.assertEqual([(l["date"], l["title"], l["md"], l["html"]) for l in entrance],
                          [(d, t, m, h) for d, t, m, h in expected[:3]])
         self.assertTrue(md.startswith(E.MARKER + "\n# All spec topics\n\n[Back to the entrance](<README.md>)\n"))
@@ -1239,7 +1347,7 @@ class SectionTests(SectionFixture):
         result = self.refresh()
         self.assertEqual((result["status"], result["created"]), ("written", [E.SPEC_HTML]))
         self.assertEqual({name: (self.root / name).read_bytes() for name in before}, before)
-        self.assertEqual(len(E.ENTRANCE_NAMES), 8)
+        self.assertEqual(len(E.ENTRANCE_NAMES), 10)
         self.assertIn(E.SPEC_MD, E.ENTRANCE_NAMES)
         self.assertIn(E.SPEC_HTML, E.ENTRANCE_NAMES)
         for name in (E.SPEC_MD, E.SPEC_HTML):
@@ -1291,13 +1399,13 @@ class SectionTests(SectionFixture):
         readme = self.entrance()
         lines = readme.splitlines()
         sections = [at for at, line in enumerate(lines) if line.startswith("## ")]
-        self.assertEqual([lines[at] for at in sections], ["## spec", "## Campaigns", "## Records"])
+        self.assertEqual([lines[at] for at in sections], ["## Results", "## spec", "## Campaigns", "## Records"])
         numbers = [int(m.group(1)) for line in lines if (m := re.match(r"^(\d+)\. ", line))]
         self.assertEqual(numbers, list(range(1, 10)))
-        spec_part = "\n".join(lines[sections[0]:sections[1]])
+        spec_part = "\n".join(lines[sections[1]:sections[2]])
         self.assertEqual(len(re.findall(r"(?m)^\d+\. ", spec_part)), E.ENTRANCE_SPEC_LINES + 1)
         self.assertIn("[15 more](<all-spec.md>)", spec_part)
-        campaign_part = "\n".join(lines[sections[1]:sections[2]])
+        campaign_part = "\n".join(lines[sections[2]:sections[3]])
         self.assertEqual(len(re.findall(r"(?m)^\d+\. ", campaign_part)), 2 + 1)  # two campaigns and the fold line
 
     def test_no_components_means_no_spec_section(self):
@@ -1306,7 +1414,7 @@ class SectionTests(SectionFixture):
         self.assertNotIn("## spec", self.entrance())
         self.assertNotIn("<h2>spec</h2>", self.entrance("index.html"))
         self.assertEqual([section["key"] for section in
-                          E.entrance_sections(E.scan(self.root), E._translator())], ["campaigns", "records"])
+                          E.entrance_sections(E.scan(self.root), E._translator())], ["deliverables", "campaigns", "records"])
 
     def test_campaign_lines_carry_date_title_and_the_meta_summary(self):
         self._routes()
@@ -1410,7 +1518,7 @@ class SectionTests(SectionFixture):
             os.environ["FLEET_NOW_LANG"] = lang
             self.refresh()
             shown = [self.entrance(name) for name in E.ENTRANCE_NAMES] + [self.reports()]
-            self.assertEqual(len(shown), 9)
+            self.assertEqual(len(shown), 11)
             for text in shown:
                 lowered = text.lower()
                 for word in ("사이클", "cycle", "user-facing"):
@@ -1455,7 +1563,7 @@ class SectionTests(SectionFixture):
         topics = E.scan(self.root)["topics"]
         self.assertEqual([(row["role"], row["title"], row["date"]) for row in topics],
                          [("topic", "Project", "2026-11-18")])
-        spec = E.entrance_sections(E.scan(self.root), E._translator())[0]
+        spec = E.entrance_sections(E.scan(self.root), E._translator())[1]
         self.assertEqual(spec["key"], "spec")
         self.assertEqual([(line["kind"], line["title"]) for line in spec["lines"]], [("spec", "Project")])
         self.assertIn("1 topics", spec["note"])
@@ -1660,7 +1768,7 @@ class SectionTests(SectionFixture):
         lines = [item for section in E.entrance_sections(E.scan(self.root), E._translator())
                  for item in section["lines"] if item["number"] is not None]
         derived = [item for item in lines if item["kind"] in E.DERIVED_KINDS]
-        self.assertEqual({item["kind"] for item in derived}, set(E.DERIVED_KINDS))
+        self.assertEqual({item["kind"] for item in derived}, set(E.DERIVED_KINDS) - {"all-deliverables"})
         for item in derived:
             self.assertTrue(item["md"].endswith(".md") and item["target"].endswith(".html"), item)
             self.assertEqual(self.open_line(item["number"], screen=False), str(self.root / item["md"]), item["kind"])
@@ -1737,7 +1845,7 @@ class BacklogTests(SectionFixture):
     def test_the_backlog_section_stands_between_the_campaigns_and_the_records_in_both_files(self):
         self._setup()
         readme, page = self.entrance(), self.entrance("index.html")
-        self.assertEqual(self._headings(readme), ["## spec", "## Campaigns", "## Backlog", "## Records"])
+        self.assertEqual(self._headings(readme), ["## Results", "## spec", "## Campaigns", "## Backlog", "## Records"])
         marks = ("<h2>spec</h2>", "<h2>Campaigns</h2>", "<h2>Backlog</h2>", "<h2>Records</h2>")
         positions = [page.index(mark) for mark in marks]
         self.assertEqual(positions, sorted(positions))
@@ -1846,7 +1954,7 @@ class BacklogTests(SectionFixture):
         without = self.entrance()
         self.assertNotIn("Backlog", without)
         self.assertNotIn("backlog.md", self.entrance("index.html"))
-        self.assertEqual(self._headings(without), ["## spec", "## Campaigns", "## Records"])
+        self.assertEqual(self._headings(without), ["## Results", "## spec", "## Campaigns", "## Records"])
         targets = self.reports_targets()
         self.assertEqual(targets[-3:], ["all-campaigns.md", "recent-route-reports.md", "campaigns/INDEX.md"])
         self.assertNotIn("backlog.md", targets)

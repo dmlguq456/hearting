@@ -554,7 +554,7 @@ def _verify_route(route, expected_cwd, *, allow_stale_registry):
     if allocation is not None:
         required = {"strategy", "window", "harness_order"}
         optional = {"usage_gate_used_percent", "depth_affinity", "depth_affinity_weight", "usage_headroom_exponent",
-                    "harness_weights", "field_weights", "owner_order", "split_light_history"}
+                    "harness_weights", "field_weights", "kind_lean", "owner_order", "split_light_history"}
         if not isinstance(allocation, dict) or not required <= set(allocation) or set(allocation) - required - optional:
             raise ValueError("invalid dispatch_allocation shape")
         if allocation.get("strategy") not in {
@@ -609,6 +609,14 @@ def _verify_route(route, expected_cwd, *, allow_stale_registry):
                 for name, value in row.items()
             ):
                 raise ValueError("invalid dispatch_allocation field weights")
+        if "kind_lean" in allocation:
+            # The preferred cells of the route's kinds of work, and the kinds that named them.
+            lean = allocation["kind_lean"]
+            if (not isinstance(lean, dict) or not isinstance(lean.get("kind"), str) or not lean["kind"]
+                    or not set(lean) - {"kind"} or set(lean) - {"kind", "owner", "worker"}
+                    or any(not isinstance(lean[cell], str) or lean[cell] not in DEFAULTS.DISPATCHABLE_HARNESSES
+                           for cell in set(lean) - {"kind"})):
+                raise ValueError("invalid dispatch_allocation kind lean")
         order = allocation.get("harness_order")
         if (
             not isinstance(order, list)
@@ -804,6 +812,13 @@ def _verify_route(route, expected_cwd, *, allow_stale_registry):
             raise ValueError("unit registered-headless evidence is not canonical")
         leg=nodes[0]
         expected=unit_leg_node(route_recipe, leg.get("unit"))
+        # The leg template is built from the unit head itself, so it cannot
+        # catch a hand-made route file naming a unit that may not start as a
+        # unit leg at all (neither read-only nor writes-its-own-folder):
+        # re-check the head's start eligibility here, as the launcher does.
+        head=TOPO._unit_frontmatter(leg.get("unit"))
+        if head.get("read_only") != "true" and head.get("writes") != "output":
+            raise ValueError("unit node axes mismatch")
         own=("model_profile","profile_demand","profile_selection","profile_explicit",
              "harness_policy","harness_affinity","fallback_hops")
         if ({k: v for k, v in leg.items() if k not in own}

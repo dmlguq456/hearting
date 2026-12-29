@@ -1336,6 +1336,46 @@ class MigrationAliasWriterReaderParityTest(unittest.TestCase):
         )
 
 
+class RestoredFromAnotherHostTest(unittest.TestCase):
+    """`session recovery restore` unpacks a source host's dispatch root elsewhere; its sealed records keep the
+    source's absolute paths, and each names the same place in the restored root."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(os.path.realpath(tmp.name))
+        self.source = base / "home" / "state" / "hearting" / "dispatch"       # also this host's own live root
+        self.restored = base / "restored" / "hearting" / "dispatch"
+        for root in (self.source, self.restored):
+            root.mkdir(parents=True)
+            (root / "jobs.log").touch()
+        self.mark({"jobs": str(self.source / "jobs.log")})
+
+    def mark(self, *sources):
+        (self.restored / DC.RECOVERED_FILENAME).write_text(json.dumps({"sources": list(sources)}))
+
+    def test_a_source_path_names_the_same_place_in_the_restored_root_only(self):
+        link = Path("completion") / "rt-1" / "plan.json"
+        self.assertTrue(DC.agent_home_equivalent(self.source / link, self.restored / link))
+        self.assertTrue(DC.agent_home_equivalent(self.restored / link, self.source / link))
+        self.assertFalse(DC.agent_home_equivalent(self.source / "completion/rt-2/plan.json", self.restored / link))
+        self.assertTrue(DC.same_registry(str(self.source / "jobs.log"), self.restored / "jobs.log"))
+        self.assertFalse(DC.same_registry(str(self.restored / "jobs.log"), self.source / "jobs.log"))
+        self.assertFalse(DC.same_registry(None, self.restored / "jobs.log"))
+        self.mark({"jobs": "/first/dispatch/jobs.log"}, {"jobs": str(self.source / "jobs.log")})     # moved twice
+        self.assertTrue(DC.same_registry("/first/dispatch/jobs.log", self.restored / "jobs.log"))
+        # destructive-ok: reason=an ordinary dispatch root carries no such record; boundary=one fixture file under this test's temp root
+        (self.restored / DC.RECOVERED_FILENAME).unlink()
+        self.assertFalse(DC.agent_home_equivalent(self.source / link, self.restored / link))
+
+    def test_a_sealed_source_registry_resolves_to_the_restored_one_not_to_this_hosts_own(self):
+        sealed = self.source / "jobs.log"
+        env = {"XDG_STATE_HOME": str(self.restored.parents[1])}
+        self.assertEqual(DC.resolve_dangling_registry(sealed, environ=env)[:2], ("aliased", self.restored / "jobs.log"))
+        own = {"XDG_STATE_HOME": str(self.source.parents[1])}
+        self.assertEqual(DC.resolve_dangling_registry(sealed, environ=own)[:2], ("exact", sealed))
+
+
 class MigrationAliasRecordValidationTest(unittest.TestCase):
     """SD-112 §13.33.2-(3): `completed` plus a filled-in field is not a
     digest check. Each case below is a record that is *structurally complete*

@@ -3,9 +3,9 @@
 
 Writes `README.md`, `index.html`, `all-campaigns.md`, `all-campaigns.html`,
 `all-spec.md`, `all-spec.html`, `recent-route-reports.md` and
-`recent-route-reports.html` directly under the
+`recent-route-reports.html`, plus `all-deliverables.md/html` directly under the
 artifact root so a person can see what exists and open it, without any external
-tool.  The entrance (`README.md`/`index.html`) has up to four sections: spec topics,
+tool.  The entrance (`README.md`/`index.html`) has up to five sections: results, spec topics,
 recent campaigns (with their one-line summary), the backlog (one line that opens the
 root's `backlog.md`, drawn only when that regular file exists) and the records (links to the
 recent route reports page and the ID index).  The spec and campaign sections
@@ -17,7 +17,7 @@ entrance files, `hearting reports` (the numbered list in the terminal) and
 
 What this module never does: it never creates, moves, renames, or deletes a
 campaign, a cycle, a manifest, or any document, and it never creates a symbolic
-link. Refresh writes the eight entrance files above plus, once ever,
+link. Refresh writes the ten entrance files above plus, once ever,
 `<root>/.runtime/artifact-entrance.json` (the first user-facing cycle record).
 One worker turn may also write a campaign's `campaign.md` (see `campaign_document`; it
 replaces only a file whose first line is its own marker) before it refreshes the entrance.
@@ -62,6 +62,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_locator  # noqa: E402
 import artifact_meta  # noqa: E402
 import artifact_producer_store as store  # noqa: E402
+import deliverables  # noqa: E402
 from artifact_producer_manifest import artifact_audience, resolve_placed_output  # noqa: E402
 from detached_lifetime import bind as end_with_test  # noqa: E402
 from artifact_checkpoint_trigger import in_test_process  # noqa: E402
@@ -78,12 +79,14 @@ RECENT_LIMIT = 20
 CAMPAIGN_LIMIT = 10  # `campaign_groups`' own default; the entrance uses ENTRANCE_CAMPAIGN_LINES
 ENTRANCE_SPEC_LINES = 3
 ENTRANCE_CAMPAIGN_LINES = 3
+ENTRANCE_DELIVERABLE_LINES = 5
+DELIVERABLES_MD = "all-deliverables.md"
+DELIVERABLES_HTML = "all-deliverables.html"
 SPEC_MD = "all-spec.md"
 SPEC_HTML = "all-spec.html"
 RECORDS_MD = "recent-route-reports.md"
 RECORDS_HTML = "recent-route-reports.html"
 MAX_MANIFESTS = 300
-MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 HEAD_BYTES = 16 * 1024
 SUMMARY_CHARS = 120
 MARKER = "<!-- hearting:artifact-entrance v1 -->"
@@ -120,7 +123,7 @@ ROW_SOURCES: Tuple[Callable[[Path], Iterable[Mapping]], ...] = (_daily_journals,
 _DATE_FULL = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 ENTRANCE_NAMES = store.ENTRANCE_NAMES
-DERIVED_KINDS = ("spec-rest", "all-campaigns", "recent-routes")  # lines that open a derived chapter
+DERIVED_KINDS = ("spec-rest", "all-campaigns", "recent-routes", "all-deliverables")
 ENTRANCE_FIRST = ("README.md", "index.html")  # the entrance proper, written after its chapters
 FIRST_RECORD_REL = ".runtime/artifact-entrance.json"
 
@@ -158,6 +161,7 @@ def _fallback_translator(message: str, /, **fields: Any) -> str:
         "entrance.backlog_count": "{count} total",
         "entrance.backlog_topics": "{topics} topics",
         "entrance.backlog_items": "{count} items",
+        "entrance.backlog_installed": "{count} installed, not seen working yet",
         "entrance.backlog_kinds": "FIX {fix} · TASK {task} · NOTE {note}",
         "entrance.backlog_tbd": "TBD {tbd}",
         "entrance.backlog_discuss": "Discuss {discuss}",
@@ -183,10 +187,97 @@ def _fallback_translator(message: str, /, **fields: Any) -> str:
         "entrance.status_ambiguous": "conflicting status pages",
         "entrance.status_recorded": "recorded",
         "entrance.status_unknown": "unconfirmed",
-        "open.viewer": "Viewer: {url}",
+        "show.link.own": "Link: {url}",
+        "show.link.server": "Opens on the server screen only (not on the laptop): {url}",
+        "show.link.server_note": ("Do not give that address to the person as a link. "
+                                  "To hand them a page, file, or folder, run `hearting show <page|file|folder>`."),
         "reports.empty": "No documents yet.",
         "reports.foreign": "Kept an existing {name}: it carries no Hearting entrance marker.",
         "reports.entrance": "Entrance: {path}",
+        'deliverables.apply_hint': 'To apply it, open a code task with `--parent-cycle {cycle} --apply {path}`.',
+        'deliverables.cli_already_listed': 'Already listed as {id}.',
+        'deliverables.cli_ambiguous': 'Several results match {query}. Use an ID.',
+        'deliverables.cli_confirm_missing': 'There is no result or candidate to confirm at {query}.',
+        'deliverables.cli_location': '{path} · {state} · version {version}',
+        'deliverables.cli_not_found': 'No result matches {query}.',
+        'deliverables.cli_occupied': 'That location has a result. Retire it before moving another result there.',
+        'deliverables.cli_recorded': 'Decision recorded for {id}.',
+        'deliverables.cli_recorded_later': 'Decision recorded for {id}. It will appear after the next refresh.',
+        'deliverables.cli_refused': 'Could not record or read the result ({reason}).',
+        'deliverables.cli_unsafe': 'The location for {query} could not be opened safely.',
+        'deliverables.continuity_applied': 'Applied by a code task',
+        'deliverables.continuity_chosen': 'Selected at handoff',
+        'deliverables.continuity_confirmed': 'Version confirmed',
+        'deliverables.continuity_conflict': 'Current version undetermined. The work used different starting versions.',
+        'deliverables.continuity_pending': 'New version awaiting confirmation. Run `hearting run deliverables confirm {id}`.',
+        'deliverables.continuity_verified': 'Previous version verified',
+        'deliverables.kind_code': 'Code',
+        'deliverables.kind_design': 'Design',
+        'deliverables.kind_document': 'Document',
+        'deliverables.kind_experiment': 'Experiment',
+        'deliverables.kind_other': 'Other',
+        'deliverables.kind_research': 'Research',
+        'deliverables.location_artifact_root': 'In the artifact folder',
+        'deliverables.location_bundle': 'Published experiment bundle',
+        'deliverables.location_other': 'Outside this project',
+        'deliverables.location_project': 'In this project',
+        'deliverables.location_worktree': 'In a worktree',
+        'deliverables.made_by': 'Work that made this',
+        'deliverables.material': 'Working material',
+        'deliverables.more': 'Run `hearting run deliverables list --all` for the other {count}.',
+        'deliverables.note_applied_bytes_differ': 'Committed bytes differ from the completion copy',
+        'deliverables.note_chosen_changed': 'Selection changed after completion',
+        'deliverables.note_chosen_unverified': 'Selection version unverified',
+        'deliverables.note_copy_missing': 'Completion copy missing',
+        'deliverables.note_corrected': 'Record corrected later',
+        'deliverables.note_deleted': 'Deleted at finish',
+        'deliverables.note_dirty': 'Uncommitted at finish',
+        'deliverables.note_in_linked_worktree': 'In a linked worktree',
+        'deliverables.note_location_unverified': 'Location unverified',
+        'deliverables.note_not_applied_tracked': 'Project file awaiting application',
+        'deliverables.note_object_unavailable': 'Required Git object could not be read locally',
+        'deliverables.note_path_unsafe': 'Path could not be verified',
+        'deliverables.note_published_unverified': 'Published copy unverified',
+        'deliverables.note_purpose_ambiguous': 'Research purpose unconfirmed',
+        'deliverables.note_refreshed_after_seal': 'Cycle changed after completion',
+        'deliverables.note_source_unreadable': 'Work evidence could not be read',
+        'deliverables.note_target_mismatch': 'Version differs from the declared target',
+        'deliverables.note_tracked_written': 'Tracked file was written',
+        'deliverables.note_unbound_completion': 'Completion evidence unavailable',
+        'deliverables.note_unbound_revision': 'Finish revision unverified',
+        'deliverables.note_version_unbound': 'Version unverified',
+        'deliverables.open_hint': 'Find its location with `hearting open {id}`.',
+        'deliverables.record': 'Record',
+        'deliverables.section_candidates': 'Unconfirmed candidates',
+        'deliverables.section_current': 'Results in use',
+        'deliverables.section_retired': 'Retired results',
+        'deliverables.state_changed': 'Changed since this version',
+        'deliverables.state_current': 'Current',
+        'deliverables.state_included': 'Included in checkout',
+        'deliverables.state_missing': 'Missing now',
+        'deliverables.state_not_included': 'Absent from checkout history',
+        'deliverables.state_not_observed': 'Current state unverified',
+        'deliverables.state_pending': 'New version pending',
+        'deliverables.state_retired': 'Retired',
+        'deliverables.state_undetermined': 'Current version undetermined',
+        'deliverables.state_unreadable': 'Unreadable now',
+        'deliverables.title': 'Project results',
+        'deliverables.version': 'Version {value}',
+        'deliverables.work_more': 'Full work history is available with `hearting run deliverables show {id}`.',
+        'entrance.all_deliverables_line': 'All results and candidates ({count})',
+        'entrance.deliverables_building': 'The results list is being built.',
+        'entrance.deliverables_candidates': '{count} candidates are waiting for confirmation.',
+        'entrance.deliverables_dropped': '{count} more files written outside were omitted from the list.',
+        'entrance.deliverables_empty': 'No results listed yet.',
+        'entrance.deliverables_note': 'Find the results you asked for and their versions. Results stay where the project keeps them. This folder holds the records and materials from the work.',
+        'entrance.deliverables_partial': 'Results list incomplete. Sources remaining: {count}. Read errors: {errors}.',
+        'entrance.deliverables_pending': '{count} results have a new version waiting for confirmation.',
+        'entrance.section_deliverables': 'Results',
+        'deliverables.cli_publication': 'Published bundle {bundle} · version {version} · {entry}',
+        'deliverables.note_staged_differs': 'Staged version differs from the worktree',
+        "deliverables.cli_check_ok": "{path}: match · copy {copy} · sealed {sealed} · current {current}",
+        "deliverables.cli_check_mismatch": "{path}: mismatch · copy {copy} · sealed {sealed} · current {current}",
+        "deliverables.cli_check_route_unreadable": "Could not check the route: {reason}",
         "open.not_found": "No artifact matches {query}.",
         "open.ambiguous": "Several artifacts match; add more words to narrow it.",
         "open.no_line": "There is no line {number}. The entrance has lines 1 to {last}.",
@@ -416,8 +507,12 @@ def _document_rows(manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
         artifact_id = row.get("artifact_id")
         if isinstance(path, str) and isinstance(artifact_id, str):
             revisions.setdefault(artifact_id, path)
+    return _join_document_rows(revisions, manifest.get("artifacts") or [])
+
+
+def _join_document_rows(revisions: Dict[str, str], artifacts: Iterable[Any]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
-    for row in manifest.get("artifacts") or []:
+    for row in artifacts:
         if not isinstance(row, dict):
             continue
         artifact_id = row.get("artifact_id")
@@ -437,6 +532,39 @@ def _document_rows(manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
             "role": row.get("role"),
         })
     return rows
+
+
+def _streamed_manifest(manifest_path: Path) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
+    """``(cycle, document rows)`` streamed from a manifest of any size, or None when unreadable.
+
+    Only the cycle fields and the artifacts/revisions join the recent list needs are kept;
+    the rest of the document is scanned past, so a manifest over any byte bound still
+    reaches `recent` without loading the whole file into memory."""
+    try:
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return None
+        import artifact_manifest
+        revisions: Dict[str, str] = {}
+        artifacts: List[Dict[str, Any]] = []
+        cycle: Dict[str, Any] = {}
+        with open(manifest_path, "rb") as stream:
+            for key, value, is_element in artifact_manifest.iter_top_stream(
+                    stream, array_names=("artifact_revisions", "artifacts"), scalar_names=("cycle",)):
+                if is_element and key == "artifact_revisions":
+                    if isinstance(value, dict):
+                        locator = value.get("locator") if isinstance(value.get("locator"), dict) else {}
+                        path, artifact_id = locator.get("path"), value.get("artifact_id")
+                        if isinstance(path, str) and isinstance(artifact_id, str):
+                            revisions.setdefault(artifact_id, path)
+                elif is_element and key == "artifacts":
+                    if isinstance(value, dict):
+                        artifacts.append({field: value[field] for field in ("artifact_id", "audience", "role")
+                                          if field in value})
+                elif key == "cycle" and isinstance(value, dict):
+                    cycle = value
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return cycle, _join_document_rows(revisions, artifacts)
 
 
 def _rank(path: str) -> Tuple[int, str]:
@@ -488,7 +616,8 @@ def scan(root: Path, *, recent_limit: int = RECENT_LIMIT,
         campaign_id, _record = _campaign_identity(campaign_path)
         identities.append((campaign_locator, campaign_id, campaign_path))
         has_meta = has_meta or (campaign_path / artifact_meta.META_NAME).is_file()
-        cycles = list(artifact_locator.iter_cycle_dirs(campaign_path))
+        # Few cycles hold request executions, and `_membership` below reads every record once.
+        cycles = list(artifact_locator.iter_cycle_dirs(campaign_path, skip_without_executions=True))
         dates = []
         for cycle_path, _layout in cycles:
             cycle_locator = _nfc(cycle_path.parents[2].name if _layout == "request-execution" else cycle_path.name)
@@ -530,17 +659,11 @@ def scan(root: Path, *, recent_limit: int = RECENT_LIMIT,
         if date_key:
             active_date = date_key
         manifest_path = cycle_path / "manifest.json"
-        try:
-            size = manifest_path.stat().st_size
-        except OSError:
-            continue
-        if size > MAX_MANIFEST_BYTES:
-            continue
-        manifest = store._read_json(manifest_path)
-        if not isinstance(manifest, dict):
+        streamed = _streamed_manifest(manifest_path)
+        if streamed is None:
             continue
         manifests_read += 1
-        cycle = manifest.get("cycle") if isinstance(manifest.get("cycle"), dict) else {}
+        cycle, rows = streamed
         cycle_id = cycle.get("cycle_id")
         if not isinstance(cycle_id, str):
             try:
@@ -550,7 +673,6 @@ def scan(root: Path, *, recent_limit: int = RECENT_LIMIT,
             cycle_id = (binding or {}).get("cycle_id")
         cycle_id = cycle_id if isinstance(cycle_id, str) else ""
         record = artifact_locator.read_cycle_record(root, cycle_id) if cycle_id else None
-        rows = _document_rows(manifest)
         chosen = _representative(rows)
         if chosen is None:
             continue
@@ -597,6 +719,7 @@ def scan(root: Path, *, recent_limit: int = RECENT_LIMIT,
     snapshot["topics"] = topics
     snapshot["campaigns"] = [dict(row) for row in snapshot["all_campaigns"][:campaign_limit]]
     snapshot["backlog"] = _backlog(root)
+    snapshot["deliverables"] = deliverables.entrance_snapshot(root, git=not in_test_process())
     return snapshot
 
 
@@ -604,7 +727,7 @@ BACKLOG_KINDS = ("fix", "task", "note")     # the kinds the line counts (`utilit
 
 
 def _backlog(root: Path) -> Optional[Dict[str, Any]]:
-    """The root's `backlog.md` as `{"count", "topics", "items", "updated", "kinds", "states"}`, or None when there is no such regular file.
+    """The root's `backlog.md` as `{"count", "topics", "items", "installed", "updated", "kinds", "states"}`, or None when there is no such regular file.
 
     Read by name from a no-follow fd, never written, never followed (a link is no file).  A file that
     cannot be read or is over MAX_BACKLOG_BYTES keeps the line but has no count (`count`, `topics`, `kinds` and `states` None).
@@ -616,7 +739,7 @@ def _backlog(root: Path) -> Optional[Dict[str, Any]]:
             return None
     except OSError:
         return None
-    entry: Dict[str, Any] = {"count": None, "topics": None, "items": None, "updated": "", "kinds": None, "states": None}
+    entry: Dict[str, Any] = {"count": None, "topics": None, "items": None, "installed": 0, "updated": "", "kinds": None, "states": None}
     try:
         root_fd = open_root(os.path.realpath(str(root)))
         try:
@@ -641,7 +764,7 @@ def _backlog(root: Path) -> Optional[Dict[str, Any]]:
     import backlog_items
     parsed = backlog_items.parse(raw.decode("utf-8", "replace").splitlines(), detail=False)
     counts = backlog_items.counts(parsed)
-    entry.update({"count": counts["topics"], "topics": counts["topics"], "items": counts["total"], "updated": parsed["updated_text"],
+    entry.update({"count": counts["topics"], "topics": counts["topics"], "items": counts["total"], "installed": counts["installed"], "updated": parsed["updated_text"],
                   "kinds": {name: counts[name] for name in BACKLOG_KINDS + ("tbd",)},
                   "states": {name: counts[name] for name in backlog_items.STATES}})
     return entry
@@ -832,8 +955,12 @@ def _campaign_target(row: Mapping[str, Any]) -> str:
     return str(row.get("target") or row["path"])
 
 
-def _md_href(path: str) -> str:
-    return _nfc(path).replace("<", "%3C").replace(">", "%3E")
+def _md_href(path: str, fragment: Optional[str] = None) -> str:
+    encoded = _nfc(path)
+    for char, escaped in (("%", "%25"), ("#", "%23"), ("?", "%3F"), (" ", "%20"),
+                          ("(", "%28"), (")", "%29"), ("<", "%3C"), (">", "%3E")):
+        encoded = encoded.replace(char, escaped)
+    return encoded + ("#" + fragment if fragment else "")
 
 
 def _href(path: str) -> str:
@@ -845,7 +972,11 @@ def _record_target(row):
 
 
 def _record_md_href(row):
-    return _href(row['doc_path']) if row['kind'] in ('campaign-document', 'canonical-topic') else _md_href(_record_target(row))
+    if row['kind'] in ('campaign-document', 'canonical-topic'):
+        return _href(row['doc_path'])
+    target = _record_target(row)
+    match = re.search(r"#(art_[0-9a-f]{32}-arev_[0-9a-f]{32})$", target)
+    return _md_href(target[:match.start()], match.group(1)) if match else _md_href(target)
 
 
 def _record_href(row):
@@ -902,6 +1033,150 @@ def _spec_contents(snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [row for row in (snapshot.get("topics") or []) if row.get("role") == "contents"]
 
 
+def _result_title(text, fallback):
+    text = " ".join(str(text or "").split())
+    if not text or re.search(r"(?:^|[\s(`])(?:/|\.\./|[a-z]+://)", text, re.IGNORECASE):
+        text = " ".join(str(fallback).split())
+    return text[:SUMMARY_CHARS]
+
+
+def _display_result_title(row):
+    name = row.get("name") or row["id"]
+    title = name if row.get("location_class") == "other-location" else row.get("title")
+    return _result_title(title, name)
+
+
+def _results_note(results, t):
+    notes = [t("entrance.deliverables_note")]
+    if results.get("building"):
+        notes.append(t("entrance.deliverables_building"))
+    elif results.get("coverage") in ("partial", "unknown"):
+        notes.append(t("entrance.deliverables_partial", count=results.get("remaining", 0), errors=results.get("failures", 0)))
+    for field, key in (("candidate_total", "candidates"), ("pending_total", "pending"), ("dropped", "dropped")):
+        if results.get(field):
+            notes.append(t("entrance.deliverables_" + key, count=_count(results[field])))
+    return " ".join(notes)
+
+
+def _result_description(row, t):
+    state = {"changed-after-record": "changed"}.get(row["state"], row["state"]).replace("-", "_")
+    location = {"other-location": "other"}.get(row["location_class"], row["location_class"]).replace("-", "_")
+    message = [t("deliverables.kind_" + (row.get("kind") or "other")),
+               t("deliverables.version", value=row["version_short"] or "—"),
+               t("deliverables.state_" + state), t("deliverables.location_" + location)]
+    note = row.get("note")
+    for value in note if isinstance(note, list) else [note] if note else []:
+        message.append(t("deliverables.note_" + value.replace("-", "_")))
+    return " · ".join(message)
+
+
+def _result_explanation(row, t):
+    continuity = row.get("continuity")
+    if continuity == "conflict":
+        return t("deliverables.continuity_conflict")
+    if row.get("pending"):
+        return t("deliverables.continuity_pending", id=row["id"])
+    if continuity in ("verified", "confirmed", "applied", "chosen"):
+        return t("deliverables.continuity_" + continuity)
+    return ""
+
+
+def _result_chapters(snapshot, t):
+    results = snapshot.get("deliverables") or {}
+    for key, section in (("deliverables", "current"), ("candidates", "candidates"), ("retired", "retired")):
+        rows = []
+        for row in results.get(key, []):
+            works = []
+            for work in row["works"]:
+                links = []
+                for field, label in (("record_link", "record"), ("material_link", "material")):
+                    link = work.get(field)
+                    if link and not any(part in ("", ".", "..") for part in link.split("/")):
+                        links.append((t("deliverables." + label), link))
+                if re.fullmatch(r"__hearting_completion__/cyc_[0-9a-f]{32}/mrev_[0-9a-f]{32}",
+                                work.get("completion_link") or ""):
+                    links.append((t("deliverables.record") + " · viewer · " + str(work.get("completion_revision_id") or ""),
+                                  work["completion_link"]))
+                capability = work.get("capability") or ""
+                title = _result_title(work.get("title"), capability) if row.get("location_class") != "other-location" else capability
+                description = " · ".join(str(value) for value in (
+                    work.get("at"), title, work.get("location_name"), work.get("version_short"),
+                    work.get("artifact_revision_id"), work.get("continuity")) if value)
+                if work.get("completion_revision_id") and work.get("completion_link"):
+                    description += " · " + t("deliverables.completion_viewer_hint", revision=work["completion_revision_id"])
+                works.append((description, links))
+            rows.append({**row, "title": _display_result_title(row),
+                         "description": _result_description(row, t), "explanation": _result_explanation(row, t),
+                         "history": works})
+        yield t("deliverables.section_" + section), rows
+
+
+def _deliverable_record_link(link, *, html=False):
+    row = {"kind": "result-work", "doc_path": link}
+    if not html:
+        return _record_md_href(row)
+    match = re.search(r"#(art_[0-9a-f]{32}-arev_[0-9a-f]{32})$", link)
+    if match:
+        row.update(doc_path=link[:match.start()], anchor=match[1])
+    return _record_href(row)
+
+
+def render_deliverables_markdown(snapshot, t):
+    results = snapshot.get("deliverables") or {}
+    lines = [MARKER, f"# {t('deliverables.title')}", "", f"[{t('entrance.back')}](README.md)", "",
+             _md_summary(_results_note(results, t))]
+    for heading, rows in _result_chapters(snapshot, t):
+        lines.extend(["", "## " + heading, ""])
+        for row in rows:
+            lines.extend(f'<a id="{_escape(identifier)}"></a>' for identifier in [row["id"], *row.get("aliases", [])])
+            name = _md_summary(row["title"])
+            lines.extend([f"### {name}", "", _md_summary(row["description"]), ""])
+            if row["explanation"]:
+                lines.extend([_md_summary(row["explanation"]), ""])
+            lines.extend([f"[{name}](<{_md_href(row['link'])}>)" if row.get("link")
+                          else t("deliverables.open_hint", id=row["id"]), ""])
+            if row["history"]:
+                lines.extend([t("deliverables.made_by"), ""])
+            for description, records in row["history"]:
+                links = [f"[{label}](<{_deliverable_record_link(link)}>)" for label, link in records]
+                lines.append("- " + " · ".join([_md_summary(description), *links]))
+            if row.get("history_total", 0) > len(row["history"]):
+                lines.append(t("deliverables.work_more", id=row["id"]))
+            lines.append("")
+    if results.get("total", 0) > deliverables.RECENT_LIMIT:
+        lines.append(t("deliverables.more", count=results["total"] - deliverables.RECENT_LIMIT))
+    return "\n".join([*lines, ""])
+
+
+def render_deliverables_html(snapshot, t):
+    results = snapshot.get("deliverables") or {}
+    title = t("deliverables.title")
+    body = [f"<h1>{_escape(title)}</h1>", f'<p><a href="index.html">{_escape(t("entrance.back"))}</a></p>',
+            f"<p>{_escape(_results_note(results, t))}</p>"]
+    for heading, rows in _result_chapters(snapshot, t):
+        body.append(f"<h2>{_escape(heading)}</h2>")
+        for row in rows:
+            name = _escape(row["title"])
+            body.extend(f'<span id="{_escape(alias)}"></span>' for alias in row.get("aliases", []))
+            body.extend([f'<h3 id="{_escape(row["id"])}">{name}</h3>', f'<p>{_escape(row["description"])}</p>'])
+            if row["explanation"]:
+                body.append(f'<p>{_escape(row["explanation"])}</p>')
+            body.append(f'<p><a href="{_href(row["link"])}">{name}</a></p>' if row.get("link")
+                        else f'<p>{_escape(t("deliverables.open_hint", id=row["id"]))}</p>')
+            if row["history"]:
+                body.extend([f'<p>{_escape(t("deliverables.made_by"))}</p>', "<ul>"])
+                for description, records in row["history"]:
+                    links = [f'<a href="{_deliverable_record_link(link, html=True)}">{_escape(label)}</a>'
+                             for label, link in records]
+                    body.append("<li>" + " · ".join([_escape(description), *links]) + "</li>")
+                body.append("</ul>")
+            if row.get("history_total", 0) > len(row["history"]):
+                body.append(f'<p>{_escape(t("deliverables.work_more", id=row["id"]))}</p>')
+    if results.get("total", 0) > deliverables.RECENT_LIMIT:
+        body.append(f'<p>{_escape(t("deliverables.more", count=results["total"] - deliverables.RECENT_LIMIT))}</p>')
+    return _html_page(title, getattr(t, "lang", "en"), body)
+
+
 def entrance_sections(snapshot: Dict[str, Any], t) -> List[Dict[str, Any]]:
     """The entrance's sections and lines, numbered once for every consumer.
 
@@ -917,6 +1192,22 @@ def entrance_sections(snapshot: Dict[str, Any], t) -> List[Dict[str, Any]]:
                 "directory": directory, "number": None}
 
     sections: List[Dict[str, Any]] = []
+    results = snapshot.get("deliverables") or {}
+    rows = []
+    for row in results.get("deliverables", [])[:ENTRANCE_DELIVERABLE_LINES]:
+        link, identifier = row.get("link"), row["id"]
+        rows.append(line("deliverable", _display_result_title(row),
+                         _md_href(link) if link else f"{DELIVERABLES_MD}#{identifier}",
+                         _href(link) if link else f"{DELIVERABLES_HTML}#{identifier}",
+                         row["target"], date=_display_date(row["date"], ""), row=row,
+                         note=_result_description(row, t)))
+    if rows or results.get("total"):
+        rows.append(line("all-deliverables", t("entrance.all_deliverables_line", count=_count(results["total"])),
+                         DELIVERABLES_MD, DELIVERABLES_HTML, DELIVERABLES_HTML))
+    else:
+        rows.append(line("text", t("entrance.deliverables_empty"), None, None, None))
+    sections.append({"key": "deliverables", "title": t("entrance.section_deliverables"),
+                     "note": _results_note(results, t), "lines": rows})
     components = _spec_topics(snapshot)
     if components:
         lines = [line("spec", row["title"], _record_md_href(row), _record_href(row), row["doc_path"],
@@ -951,6 +1242,8 @@ def entrance_sections(snapshot: Dict[str, Any], t) -> List[Dict[str, Any]]:
             shown = {name: (_count(kinds.get(name, 0)) if sorted_any or not kinds.get("tbd") else "?") for name in BACKLOG_KINDS}
             meta.append(t("entrance.backlog_topics", topics=_count(backlog["topics"])))
             meta.append(t("entrance.backlog_items", count=_count(backlog["items"])))
+            if backlog.get("installed"):
+                meta.append(t("entrance.backlog_installed", count=_count(backlog["installed"])))
             meta.append(t("entrance.backlog_kinds", **shown))
             if kinds.get("tbd"):
                 meta.append(t("entrance.backlog_tbd", tbd=_count(kinds["tbd"])))
@@ -1210,11 +1503,16 @@ def request_refresh(root: Path, cycle_id: Optional[str] = None) -> None:
                 return
             code = ("import sys; from pathlib import Path; "
                     "sys.path.insert(0, sys.argv[1]); import artifact_entrance as e; "
-                    "e._refresh_requested(Path(sys.argv[2]), int(sys.argv[3]))")
+                    "e._refresh_requested(Path(sys.argv[2]), int(sys.argv[3])); e._retry_cairn_registrations()")
+            # Hearting's own refresh worker is not the triggering worker's process:
+            # spawn it without the attempt tag, so the supervisor's tagged-descendant
+            # scan cannot count it as residue the worker left running.
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ("AGENT_DISPATCH_ATTEMPT_ID", "AGENT_DISPATCH_PARENT_ATTEMPT_ID")}
             end_with_test(subprocess.Popen(
                 [sys.executable, "-c", code, str(Path(__file__).resolve().parent), str(root), str(fd)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                close_fds=True, pass_fds=(fd,), start_new_session=True))
+                close_fds=True, pass_fds=(fd,), start_new_session=True, env=env))
         finally:
             # Do not LOCK_UN: the child inherits this same locked description.
             os.close(fd)
@@ -1225,12 +1523,33 @@ def _worker_pass(root: Path, cycle_id: Optional[str] = None, *, ask_git: bool = 
 
     The documents come first so that the entrance written next already points at a document
     this turn created. A failing generator never stops the entrance."""
+    import campaign_document
     try:
-        import campaign_document
-        campaign_document.catch_up(root, cycle_id, git=None if ask_git else campaign_document._GitPass(budget=0))
+        listing = campaign_document._list_routes(root, strict=True)
+    except (OSError, ValueError) as exc:
+        listing = exc
+    progress = {}
+    try:
+        progress = deliverables.update(root, cycle_id, mode="worker", listing=listing, git=None if ask_git else False)
+    except Exception as exc:  # a reading copy failure does not stop the existing entrance
+        print(f"deliverables skipped error={type(exc).__name__}", file=sys.stderr)
+        progress = {"status": "partial", "coverage": "partial", "reason": type(exc).__name__}
+    try:
+        campaign_document.catch_up(root, cycle_id, git=None if ask_git else campaign_document._GitPass(budget=0),
+                                   listing=None if isinstance(listing, Exception) else listing)
     except Exception as exc:  # noqa: BLE001 -- the entrance never waits on the documents
         print(f"campaign_document skipped error={type(exc).__name__}", file=sys.stderr)
-    refresh(root, cycle_id=cycle_id)
+    failure = progress if progress.get("status") == "partial" else None
+    if failure:
+        try:
+            deliverables.mark_interrupted_update(root)
+        except Exception as exc:  # retain the visible failure even if its marker cannot be written
+            print(f"deliverables failure marker error={type(exc).__name__}", file=sys.stderr)
+        _refresh_and_snapshot(root, cycle_id, results_failure=failure)
+    else:
+        refresh(root, cycle_id=cycle_id)
+    if progress.get("remaining", 0) and progress.get("processed", 0) and not in_test_process():
+        request_refresh(root)
 
 
 def _refresh_requested(root: Path, fd: int) -> None:
@@ -1255,6 +1574,22 @@ def _refresh_requested(root: Path, fd: int) -> None:
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _retry_cairn_registrations() -> None:
+    """Once the refresh has given up its worker ownership: one more try of Cairn registrations that wait.
+
+    `hearting show` and `--status` try them too; this turn keeps them moving
+    when neither runs again. The refresh's pages and timing are settled before
+    it starts. Without a Cairn setting it is one file check, with nothing
+    waiting a folder listing; every failure, and a slow Cairn, stays here.
+    """
+    try:
+        import cairn_register
+        if cairn_register.waiting_here():
+            cairn_register.retry_waiting()
+    except Exception:  # noqa: BLE001 -- never part of the refresh
+        pass
 
 
 def _has_marker(data: bytes) -> bool:
@@ -1289,7 +1624,7 @@ def _first_cycle_record(root: Path, snapshot: Dict[str, Any], cycle_id: str) -> 
 _ALL_PAGE_CACHE: Dict[str, Any] = {}
 
 
-def _refresh_and_snapshot(root: Path, cycle_id: Optional[str] = None):
+def _refresh_and_snapshot(root: Path, cycle_id: Optional[str] = None, *, results_failure=None):
     """Refresh once and return the same snapshot to the calling command."""
     root = Path(root)
     result: Dict[str, Any] = {
@@ -1299,6 +1634,9 @@ def _refresh_and_snapshot(root: Path, cycle_id: Optional[str] = None):
     if not root.is_dir():
         return result, None
     snapshot = scan(root)
+    if results_failure:
+        results = snapshot["deliverables"]
+        results.update(coverage="partial", building=False, failures=max(1, results.get("failures", 0)))
     t = _translator()
     payloads = {
         "README.md": render_markdown(snapshot, t),
@@ -1307,6 +1645,8 @@ def _refresh_and_snapshot(root: Path, cycle_id: Optional[str] = None):
         RECORDS_HTML: render_recent_html(snapshot, t),
         SPEC_MD: render_spec_markdown(snapshot, t),
         SPEC_HTML: render_spec_html(snapshot, t),
+        DELIVERABLES_MD: render_deliverables_markdown(snapshot, t),
+        DELIVERABLES_HTML: render_deliverables_html(snapshot, t),
     }
     # All page inputs, translations and renderer implementation determine reuse.
     # The cached file bytes are compared as well, so foreign edits and missing
@@ -1467,7 +1807,11 @@ def _open_externally(path: Path | str) -> None:
 
 
 def _command_reports(root: Path) -> int:
-    result, snapshot = _refresh_and_snapshot(root)
+    update = deliverables.foreground(root)
+    if update["status"] == "partial":
+        result, snapshot = _refresh_and_snapshot(root, results_failure=update)
+    else:
+        result, snapshot = _refresh_and_snapshot(root)
     t = _translator()
     sections = entrance_sections(snapshot, t) if snapshot else []
     if snapshot and _partial_sources(snapshot):
@@ -1505,6 +1849,9 @@ def _open_target(root: Path) -> Path:
 
 def _command_open(root: Path, args: Sequence[str]) -> int:
     t = _translator()
+    deliverables.foreground(root)
+    if len(args) == 1 and deliverables.artifact_identity.is_well_formed(args[0], "artifact"):
+        return _open_deliverable(root, args[0], t)
     _, snapshot = _refresh_and_snapshot(root)
     if not args:
         target = root / "index.html"
@@ -1524,6 +1871,8 @@ def _command_open(root: Path, args: Sequence[str]) -> int:
             print(t("open.no_line", number=args[0], last=len(numbered)), file=sys.stderr)
             return 1
         line = numbered[int(args[0]) - 1]
+        if line["kind"] == "deliverable":
+            return _open_deliverable(root, line["row"]["id"], t)
         doc_path = line["target"]
         if line["kind"] in DERIVED_KINDS and not _can_open_externally():
             doc_path = line["md"]  # a shell without a screen reads the `.md` chapter
@@ -1534,11 +1883,18 @@ def _command_open(root: Path, args: Sequence[str]) -> int:
         matches = [row for row in rows if all(
             word in (" ".join([row["title"], row["summary"], row["doc_path"], row["cycle_path"] or '']).casefold())
             for word in words)]
-        if not matches:
+        results = snapshot.get("deliverables") if snapshot else {}
+        matching_results = [row for key in ("deliverables", "candidates") for row in (results or {}).get(key, [])
+                            if all(word in f"{row['title']} {row['name']}".casefold() for word in words)]
+        if not matches and len(matching_results) == 1:
+            return _open_deliverable(root, matching_results[0]["id"], t)
+        if not matches and not matching_results:
             print(t("open.not_found", query=selector), file=sys.stderr)
             return 1
-        if len(matches) > 1:
+        if len(matches) + len(matching_results) > 1:
             _print_rows(matches, root)
+            for row in matching_results:
+                print(f"{row['id']}  {row['title']}\n   {row['target']}")
             print(t("open.ambiguous"), file=sys.stderr)
             return 1
         chosen = matches[0]
@@ -1557,12 +1913,37 @@ def _command_open(root: Path, args: Sequence[str]) -> int:
     return 0
 
 
+def _open_deliverable(root, identifier, t):
+    result = deliverables.open_target(root, identifier)
+    if not result["ok"]:
+        message = "deliverables.cli_unsafe" if result["reason"] == "unreadable" else "open.not_found"
+        print(t(message, query=identifier), file=sys.stderr)
+        return 1
+    version = result["version"]
+    state = result["state"].replace("changed-after-record", "changed").replace("-", "_")
+    print(t("deliverables.cli_location", path=result["path"], state=t("deliverables.state_" + state),
+            version=version.get("sha256") or version.get("value") or "—"))
+    publication = result.get("publication")
+    if publication:
+        print(t("deliverables.cli_publication", bundle=publication.get("bundle_id", "—"),
+                version=publication.get("version", "—"), entry=publication.get("entrypoint", "—")))
+    note = result.get("note")
+    for value in note if isinstance(note, list) else [note] if note else []:
+        print(t("deliverables.note_" + value.replace("-", "_")))
+    if result["location_class"] == "artifact-root":
+        target = Path(result["path"])
+        url = _show_viewer(root, target, t)
+        if url:
+            _open_externally(url)
+    return 0
+
+
 def _show_viewer(root: Path, target: Path, t) -> Optional[str]:
     try:
-        from artifact_viewer import viewer_url
+        from artifact_viewer import address_lines, viewer_url
         url = viewer_url(root, target)
         if url:
-            print(t("open.viewer", url=url))
+            print(address_lines(url, t))
         return url
     except Exception:
         return None

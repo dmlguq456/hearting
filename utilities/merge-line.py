@@ -10,6 +10,7 @@ import json
 import locale
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -36,6 +37,45 @@ class Changed(MergeError):
 
 class Withdrawn(MergeError):
     """No live caller still requests this PR."""
+
+
+# A GitHub outage or rate-limit window must not discard a PR (or its whole
+# batch) on the first failed request: back off and re-ask a few times, and
+# only then record the failure. Verdicts that arrive as successful responses
+# (CI conclusions, merge refusals) never pass through this retry.
+GITHUB_RETRY_ATTEMPTS = 4
+GITHUB_RETRY_DELAYS = (1, 2, 4)
+
+_TRANSIENT_GITHUB_FAILURE = re.compile(
+    r"error connecting"
+    r"|connection (?:refused|reset|timed out|aborted|closed)"
+    r"|timed?\s*out|timeout|deadline exceeded"
+    r"|tls handshake"
+    r"|dial tcp|no such host|temporary failure in name resolution|server misbehaving"
+    r"|network is unreachable|no route to host"
+    r"|broken pipe|unexpected eof"
+    r"|rate limit|abuse detection|please wait a few minutes"
+    r"|(?:http|status(?: code)?)[^\d]{0,15}(?:408|425|429|5\d\d)\b"
+    r"|\b(?:408|425|429|5\d\d)\s+(?:Request Timeout|Too Many Requests|"
+    r"Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)\b",
+    re.IGNORECASE)
+
+
+def transient_github_failure(text):
+    """True when a failed `gh` request may succeed if asked again shortly."""
+    return bool(_TRANSIENT_GITHUB_FAILURE.search(str(text)))
+
+
+def expected_head_sha_mismatch(text):
+    """True for the update-branch 422 that a lost first response leaves behind."""
+    value = str(text).lower()
+    return "422" in value and "expected_head_sha" in value
+
+
+def pull_request_already_exists(text):
+    """True when a PR-create POST was refused because that PR already exists."""
+    value = str(text).lower()
+    return "422" in value and "already exists" in value
 
 
 def one_line(value):
@@ -81,6 +121,10 @@ class GitCommandFailure(MergeError):
         return "\n".join(lines)
 
 
+def pr_list(prs):
+    return ",".join(f"#{pr}" for pr in prs)
+
+
 def pid_start(pid):
     try:
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -98,14 +142,21 @@ def state_directory(repository):
 
 
 class MergeTurn:
-    """The short bookkeeping lock gives the long-lived flock FIFO order."""
+    """The short bookkeeping lock gives the long-lived flock FIFO order.
 
-    def __init__(self, directory, pr, emit=print, interval=1):
-        self.directory, self.pr = Path(directory), pr
+    One caller may bring several PRs: each has its own row under the caller's
+    token, all added in one locked write, so any holder collects them together.
+    """
+
+    def __init__(self, directory, *prs, emit=print, interval=1):
+        self.directory, self.prs = Path(directory), list(dict.fromkeys(prs))
         self.emit, self.interval = emit, interval
         self.token = uuid.uuid4().hex
         self.guard_fd = self.turn_fd = None
-        self.result = None
+        self.results = {}
+
+    def unsettled(self):
+        return [pr for pr in self.prs if pr not in self.results]
 
     @contextlib.contextmanager
     def guard(self):
@@ -144,16 +195,17 @@ class MergeTurn:
             self.turn_fd = os.open(self.directory / "merge.lock", flags, 0o600)
             with self.guard():
                 rows = self.read()
-                rows.append({"token": self.token, "pr": self.pr, "pid": os.getpid(),
-                             "start": pid_start(os.getpid()), "holding": False})
+                rows.extend({"token": self.token, "pr": pr, "pid": os.getpid(),
+                             "start": pid_start(os.getpid()), "holding": False} for pr in self.prs)
                 self.save(rows)
             last = None
             while True:
                 with self.guard():
                     rows = self.read()
                     position = next(i for i, row in enumerate(rows) if row["token"] == self.token)
-                    if "result" in rows[position]:
-                        self.result = rows[position]["result"]
+                    self.results = {row["pr"]: row["result"] for row in rows
+                                    if row["token"] == self.token and "result" in row}
+                    if not self.unsettled():
                         return self
                     if position == 0:
                         try:
@@ -163,13 +215,13 @@ class MergeTurn:
                         else:
                             rows[0]["holding"] = True
                             self.save(rows)
-                            self.emit(f"merge-line: turn PR=#{self.pr}")
+                            self.emit(f"merge-line: turn PR={pr_list(self.prs)}")
                             return self
                     ahead = rows[position - 1]["pr"] if position else "unknown"
                     waiting_position = position + (0 if rows[0]["holding"] else 1)
                     status = (waiting_position, ahead)
                     if status != last:
-                        self.emit(f"merge-line: waiting PR=#{self.pr} position={waiting_position} ahead=#{ahead}")
+                        self.emit(f"merge-line: waiting PR={pr_list(self.prs)} position={waiting_position} ahead=#{ahead}")
                         last = status
                 time.sleep(self.interval)
         except BaseException:
@@ -188,8 +240,8 @@ class MergeTurn:
                 if row["pr"] == pr and "result" not in row:
                     row["result"] = result
             self.save(rows)
-            if pr == self.pr:
-                self.result = result
+            if pr in self.prs:
+                self.results[pr] = result
 
     def __exit__(self, *_):
         try:
@@ -205,6 +257,7 @@ class MergeTurn:
 
 class GitHub:
     def __init__(self):
+        self.retry_sleep = time.sleep
         repo = self.json("repo", "view", "--json", "nameWithOwner,url,defaultBranchRef")
         self.repo = repo["nameWithOwner"]
         self.host = urlparse(repo["url"]).hostname
@@ -213,10 +266,25 @@ class GitHub:
         self.url = repo["url"] + ".git"
 
     def json(self, *args):
-        result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
-        if result.returncode:
-            raise MergeError(one_line(result.stderr or result.stdout or "GitHub request failed"))
-        return json.loads(result.stdout) if result.stdout.strip() else None
+        sleep = getattr(self, "retry_sleep", time.sleep)
+        for attempt in range(GITHUB_RETRY_ATTEMPTS):
+            last = attempt + 1 >= GITHUB_RETRY_ATTEMPTS
+            try:
+                result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                if last:
+                    raise MergeError("GitHub request timed out")
+                detail = "GitHub request timed out"
+            else:
+                if not result.returncode:
+                    return json.loads(result.stdout) if result.stdout.strip() else None
+                detail = one_line(result.stderr or result.stdout or "GitHub request failed")
+                if last or not transient_github_failure(detail):
+                    raise MergeError(detail)
+            delay = GITHUB_RETRY_DELAYS[min(attempt, len(GITHUB_RETRY_DELAYS) - 1)]
+            print(f"merge-line: GitHub request failed temporarily; retrying in {delay}s: {detail}",
+                  flush=True)
+            sleep(delay)
 
     def api(self, endpoint, *args):
         return self.json("api", f"repos/{self.repo}/{endpoint}", "--hostname", self.host, *args)
@@ -232,14 +300,81 @@ class GitHub:
         return self.api(f"compare/{base}...{head}")["merge_base_commit"]["sha"] == base
 
     def update(self, pr, head):
-        self.api(f"pulls/{pr}/update-branch", "--method", "PUT", "-f", f"expected_head_sha={head}")
+        try:
+            self.api(f"pulls/{pr}/update-branch", "--method", "PUT", "-f", f"expected_head_sha={head}")
+        except MergeError as exc:
+            # A first PUT whose response was lost lands on the server, so the
+            # retry reads back as a 422 expected_head_sha mismatch. That is
+            # the landed update reporting itself, not a refusal: accept it
+            # only when the PR's current head already contains the base.
+            # The caller re-snapshots after update() either way, so a head
+            # changed by someone else still gets its CI re-checked from the
+            # top. Any other error, or a failed verification, keeps the
+            # original refusal.
+            if not expected_head_sha_mismatch(exc) or not self._update_landed(pr):
+                raise
+
+    def _update_landed(self, pr):
+        try:
+            pull = self.snapshot(pr)
+            if not isinstance(pull, dict) or pull.get("state") != "OPEN" or not pull.get("headRefOid"):
+                return False
+            return self.contains_base(self.base_head(), pull["headRefOid"])
+        except (MergeError, OSError, ValueError, KeyError, TypeError,
+                subprocess.TimeoutExpired):
+            return False
+
+    def _verified_merge_commit(self, pr, head):
+        """Merge commit proving this PR merged the requested head, else None.
+
+        `merged` alone only says the PR merged sometime; in the retry window
+        another actor may have pushed a new head and merged that instead.
+        Because merge_method=merge is pinned, the merge commit's parents are
+        [base, head], so the requested head must be among them. The reads go
+        through api(), which already retries transient failures; any read
+        that still fails (or is malformed) yields None -- a safe false
+        negative -- and the caller re-raises the original merge error.
+        """
+        try:
+            pull = self.api(f"pulls/{pr}")
+        except (MergeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            return None
+        if not (isinstance(pull, dict) and pull.get("merged") and pull.get("merge_commit_sha")):
+            return None
+        try:
+            parents = self.api(f"git/commits/{pull['merge_commit_sha']}")["parents"]
+        except (MergeError, OSError, ValueError, KeyError, TypeError,
+                subprocess.TimeoutExpired):
+            return None
+        if isinstance(parents, list) and any(
+                isinstance(row, dict) and row.get("sha") == head for row in parents):
+            return pull["merge_commit_sha"]
+        return None
 
     def merge(self, pr, head):
-        result = self.api(f"pulls/{pr}/merge", "--method", "PUT", "-f", f"sha={head}",
-                          "-f", "merge_method=merge")
-        if not result.get("merged"):
-            raise MergeError(result.get("message", "GitHub did not merge the PR"))
-        return result["sha"]
+        try:
+            result = self.api(f"pulls/{pr}/merge", "--method", "PUT", "-f", f"sha={head}",
+                              "-f", "merge_method=merge")
+        except MergeError:
+            # A lost response may already have merged the PR; a retry of the
+            # merge then reads as a refusal. Verify the outcome once (the
+            # reads themselves retry transients) before reporting failure,
+            # and only count it when the merge commit has our head as a
+            # parent -- a different head merged in the meantime is not ours.
+            verified = self._verified_merge_commit(pr, head)
+            if verified:
+                return verified
+            raise
+        if isinstance(result, dict) and result.get("merged"):
+            return result["sha"]
+        # A 200 that reports merged:false gets the same verification: the
+        # response may be stale/lost while the merge actually landed.
+        message = result.get("message", "GitHub did not merge the PR") \
+            if isinstance(result, dict) else "GitHub did not merge the PR"
+        verified = self._verified_merge_commit(pr, head)
+        if verified:
+            return verified
+        raise MergeError(message)
 
     def tree(self, commit):
         return self.api(f"git/commits/{commit}")["tree"]["sha"]
@@ -273,26 +408,55 @@ class Integration:
         self.record = state_directory(client.identity) / "batches" / (self.branch.split("/")[-1] + ".json")
         self.data = {"branch": self.branch, "pid": os.getpid(), "start": pid_start(os.getpid())}
         self.temp = None
+        self.retry_sleep = time.sleep
 
     def git(self, *args, check=True):
         argv = ["git", "-C", self.temp.name,
                 "-c", "user.name=Hearting merge-line",
                 "-c", "user.email=merge-line@hearting.local", *args]
-        raw = subprocess.run(argv, capture_output=True, text=False, timeout=300)
+        # Only the network commands cross to GitHub; a transient outage there
+        # must not discard the batch on the first failure, so fetch/push get
+        # the same classified backoff as `gh` calls. Re-asking is safe:
+        # fetch only reads, and pushing the same ref to the same sha is
+        # idempotent (a lease that already landed reads back as an ordinary
+        # non-transient refusal for publish() to verify, not a retry loop).
+        # Local commands (merge, checkout, ...) keep their single attempt.
+        retryable = bool(args) and args[0] in ("fetch", "push")
+        attempts = GITHUB_RETRY_ATTEMPTS if retryable else 1
+        sleep = getattr(self, "retry_sleep", time.sleep)
         encoding = locale.getpreferredencoding(False) or "utf-8"
-        result = subprocess.CompletedProcess(
-            raw.args, raw.returncode,
-            git_index_lock.compatibility_text(raw.stdout, encoding, failed=raw.returncode != 0),
-            git_index_lock.compatibility_text(raw.stderr, encoding, failed=raw.returncode != 0))
-        result.raw_stdout, result.raw_stderr = raw.stdout, raw.stderr
-        result.encoding = encoding
-        if raw.returncode:
-            failure = GitCommandFailure(raw, self.temp.name)
-            result.git_failure = failure.git_failure
-            result.git_diagnosis = failure.diagnosis
-            if check:
-                raise failure
-        return result
+        for attempt in range(attempts):
+            last = attempt + 1 >= attempts
+            try:
+                raw = subprocess.run(argv, capture_output=True, text=False, timeout=300)
+            except subprocess.TimeoutExpired:
+                if last:
+                    raise
+                detail = f"git {args[0]} timed out"
+                delay = GITHUB_RETRY_DELAYS[min(attempt, len(GITHUB_RETRY_DELAYS) - 1)]
+                print(f"merge-line: {detail} temporarily; retrying in {delay}s", flush=True)
+                sleep(delay)
+                continue
+            result = subprocess.CompletedProcess(
+                raw.args, raw.returncode,
+                git_index_lock.compatibility_text(raw.stdout, encoding, failed=raw.returncode != 0),
+                git_index_lock.compatibility_text(raw.stderr, encoding, failed=raw.returncode != 0))
+            result.raw_stdout, result.raw_stderr = raw.stdout, raw.stderr
+            result.encoding = encoding
+            if raw.returncode:
+                detail = one_line(result.stderr or result.stdout)
+                if not last and transient_github_failure(f"{result.stderr}\n{result.stdout}"):
+                    delay = GITHUB_RETRY_DELAYS[min(attempt, len(GITHUB_RETRY_DELAYS) - 1)]
+                    print(f"merge-line: git {args[0]} failed temporarily; retrying in {delay}s: {detail}",
+                          flush=True)
+                    sleep(delay)
+                    continue
+                failure = GitCommandFailure(raw, self.temp.name)
+                result.git_failure = failure.git_failure
+                result.git_diagnosis = failure.diagnosis
+                if check:
+                    raise failure
+            return result
 
     def save(self):
         self.record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -302,6 +466,48 @@ class Integration:
             out.flush()
             os.fsync(out.fileno())
         os.replace(name, self.record)
+
+    def _create_pr(self):
+        prs = ", ".join(f"#{row['pr']}" for row in self.entries)
+        try:
+            pr = self.client.api("pulls", "--method", "POST", "-f", f"head={self.branch}",
+                                 "-f", f"base={self.client.base}", "-f", f"title=묶음 병합 검증: {prs}",
+                                 "-f", "body=merge-line의 임시 통합 검사입니다. 원본 PR의 이력과 리뷰를 보존해 각각 병합합니다.")
+        except MergeError as exc:
+            # A first POST whose response was lost still created the PR, so
+            # the retry (or this re-entry) reads back as an already-exists
+            # 422; the server refuses a duplicate for the same head. Adopt
+            # that open PR only when it sits on this branch at exactly the
+            # head we pushed. Any other refusal, or a failed lookup, keeps
+            # the original error.
+            if not pull_request_already_exists(exc):
+                raise
+            adopted = self._existing_open_pr()
+            if adopted is None:
+                raise
+            return adopted["number"]
+        return pr["number"]
+
+    def _existing_open_pr(self):
+        head = self.data.get("head")
+        try:
+            rows = self.client.api(
+                f"pulls?state=open&head={quote(self.client.repo.split('/')[0] + ':' + self.branch, safe='')}")
+        except (MergeError, OSError, ValueError, KeyError, TypeError,
+                subprocess.TimeoutExpired):
+            return None
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("number"), int):
+                continue
+            row_head = row.get("head")
+            if not isinstance(row_head, dict) or row_head.get("ref") != self.branch:
+                continue
+            if head is not None and row_head.get("sha") != head:
+                continue
+            return row
+        return None
 
     def __enter__(self):
         try:
@@ -334,11 +540,7 @@ class Integration:
             self.data["head"] = self.git("rev-parse", "HEAD").stdout.strip()
             self.save()  # Recovery covers death during push or PR creation too.
             self.git("push", "origin", f"HEAD:refs/heads/{self.branch}")
-            prs = ", ".join(f"#{row['pr']}" for row in self.entries)
-            pr = self.client.api("pulls", "--method", "POST", "-f", f"head={self.branch}",
-                                 "-f", f"base={self.client.base}", "-f", f"title=묶음 병합 검증: {prs}",
-                                 "-f", "body=merge-line의 임시 통합 검사입니다. 원본 PR의 이력과 리뷰를 보존해 각각 병합합니다.")
-            self.data["pr"] = pr["number"]
+            self.data["pr"] = self._create_pr()
             self.save()
             return self
         except BaseException:
@@ -664,9 +866,10 @@ def merge_batch(client, prs, settle, emit=print, sleep=time.sleep, admitted=lamb
 
 
 def run_turn(client, turn, emit=print, sleep=time.sleep):
-    if turn.result is not None:
-        emit(turn.result["message"])
-        return turn.result["ok"]
+    for result in turn.results.values():  # settled by the holders before this turn
+        emit(result["message"])
+    if not turn.unsettled():
+        return all(result["ok"] for result in turn.results.values())
     recover_integrations(client, emit=emit)
     # One brief admission window coalesces simultaneous callers. A backlog
     # accumulated during the preceding CI is already available immediately.
@@ -685,42 +888,59 @@ def run_turn(client, turn, emit=print, sleep=time.sleep):
         merge_batch(client, prs, turn.settle, emit=emit, sleep=sleep,
                     admitted=lambda pr: pr in turn.collect())
     else:
-        try:
-            commit = merge_pr(client, turn.pr, emit=emit, sleep=sleep)
-            turn.settle(turn.pr, outcome(turn.pr, True, commit or "already merged"))
-        except MergeError as exc:
-            turn.settle(turn.pr, outcome(turn.pr, False, exc))
-            emit(turn.result["message"])
-    return turn.result["ok"]
+        for pr in turn.unsettled():
+            try:
+                commit = merge_pr(client, pr, emit=emit, sleep=sleep)
+                turn.settle(pr, outcome(pr, True, commit or "already merged"))
+            except MergeError as exc:
+                turn.settle(pr, outcome(pr, False, exc))
+                emit(turn.results[pr]["message"])
+    return not turn.unsettled() and all(result["ok"] for result in turn.results.values())
+
+
+def remind_backlog(pr):
+    """After a merge, name on stderr the backlog jobs whose last memo names this PR.  Never changes the result."""
+    try:
+        import backlog
+        for line in backlog.pr_close_notices(pr):
+            print(line, file=sys.stderr, flush=True)
+    except (Exception, SystemExit, KeyboardInterrupt):
+        pass
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("pr", type=int, help="PR number in the current GitHub repository")
+    parser.add_argument("prs", metavar="PR", type=int, nargs="+",
+                        help="PR number in the current GitHub repository; several are validated as one batch")
     args = parser.parse_args()
-    if args.pr < 1:
+    if min(args.prs) < 1:
         parser.error("PR number must be positive")
     def interrupted(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGHUP, interrupted)
+    turn = None
+    def unfinished():
+        return pr_list((turn.unsettled() if turn else None) or args.prs)
     try:
         client = GitHub()
         def emit(line):
             value = str(line)
             print(value if "\nOriginal Git " in value else one_line(value), flush=True)
-        with MergeTurn(state_directory(client.identity), args.pr, emit=emit) as turn:
-            return 0 if run_turn(client, turn, emit=emit) else 1
+        turn = MergeTurn(state_directory(client.identity), *args.prs, emit=emit)
+        with turn:
+            merged = run_turn(client, turn, emit=emit)
+        for pr, result in turn.results.items():
+            if result["ok"]:  # (outside the turn: the next caller does not wait on the reminder)
+                remind_backlog(pr)
+        return 0 if merged else 1
     except KeyboardInterrupt:
-        print(f"merge-line: stopped PR=#{args.pr}; turn released", flush=True)
+        print(f"merge-line: stopped PR={unfinished()}; turn released", flush=True)
         return 130
     except (MergeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
-        if isinstance(exc, GitCommandFailure):
-            print(f"merge-line: failed PR=#{args.pr}: {one_line(exc)}; turn released\n{exc.report()}", flush=True)
-        else:
-            print(f"merge-line: failed PR=#{args.pr}: {one_line(exc)}; turn released", flush=True)
+        failed = f"merge-line: failed PR={unfinished()}: {one_line(exc)}; turn released"
+        print(f"{failed}\n{exc.report()}" if isinstance(exc, GitCommandFailure) else failed, flush=True)
         return 1
-    return 0
 
 
 if __name__ == "__main__":

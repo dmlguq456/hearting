@@ -67,6 +67,12 @@ const cfg=JSON.parse(fs.readFileSync(process.env.LOOP_CONFIG,'utf8'));
 if(process.argv.some(arg=>arg.endsWith('/session-shell/host.cjs'))){
  process.env.HEARTING_SHELL_PYTHON=cfg.backend;
  process.on('uncaughtException',error=>fs.appendFileSync(cfg.diagnostic,String(error?.stack||error)+'\n'));
+ // The clock's second turns in the middle of a paint: after each second its first 0 to 6 readings (by the second)
+ // still say the last millisecond of the one before.
+ const now=Date.now;let turned=0,left=0;
+ Date.now=()=>{const t=now.call(Date),second=t-t%1000;
+  if(second!==turned){turned=second;left=second/1000%7;}
+  return t-second<50&&left>0?(left--,second-1):t;};
 }
 """
 

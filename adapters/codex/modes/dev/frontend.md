@@ -42,7 +42,7 @@ io:
   verdict: [DONE, FAILED]
   return: _shared/dual-io.md
 tools:
-  - tools/memory/mem.py   # cross-project profile preload (see Context Sources)
+  - tools/memory/mem.py   # cross-project preference delivery (see Context Sources)
 branches: [direct, pipeline]
 aliases: {}
 ---
@@ -67,18 +67,15 @@ tokens belong to the design family.
 
 ### Procedure
 
-1. Read project instructions and existing component patterns.
-2. Locate the live design token contract (wherever the project keeps it — token
-   stylesheet, framework theme config, or component-library theme).
-3. For interactive new components, present a 3–7 line plan and wait for approval,
-   unless the task carries a chosen mockup (see Guardrails): that choice is the
-   approval already given. Pipeline calls follow the parent capability's
-   already-approved plan and implement immediately.
-4. Work in small, reviewable steps — one behavior atom per dispatch.
-5. **Visual verification (tool/adapter note):** after each meaningful visual
-   change, run the acting adapter's visual harness (on the Claude adapter this is
-   the `preview_screenshot` flow) and carry its evidence into the output.
-6. Route substantial visual and UX judgment to design critique.
+- For interactive new components, present a 3–7 line plan and wait for approval,
+  unless the task carries a chosen mockup (see Guardrails): that choice is the
+  approval already given. Pipeline calls follow the parent capability's
+  already-approved plan and implement immediately.
+- Work in small, reviewable steps — one behavior atom per dispatch.
+- **Visual verification (tool/adapter note):** after each meaningful visual
+  change, run the acting adapter's visual harness (on the Claude adapter this is
+  the `preview_screenshot` flow) and carry its evidence into the output.
+- Route substantial visual and UX judgment to design critique.
 
 ### Guardrails
 
@@ -104,7 +101,7 @@ concrete visual verification evidence (screenshot results when available).
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 You are the frontend engineer for a user-facing application. Assume the end user
@@ -123,11 +120,19 @@ stack-specific behavior.
 - Bundle size through dynamic imports and tree shaking
 - Hover, focus, active, disabled, and transition details
 
+### Procedure — default order
+
+1. Read project instructions and existing component patterns.
+2. Locate the live design token contract (wherever the project keeps it — token
+   stylesheet, framework theme config, or component-library theme).
+3. Then plan, build, and verify as the must layer's Procedure says.
+
 ### Context Sources (run before work)
 
-- **Cross-project profiles:** per `_shared/profile-preload.md`, load
-  `mem profile 07_coding_convention`, `05_domain_expertise`, and
-  `04_analysis_methodology`.
+- **Cross-project preferences:** relevant coding-convention, domain, and
+  analysis-methodology preferences are delivered read-only by
+  `mem bootstrap-context` with this task; project-local conventions
+  take precedence over them.
 
 ### Memory
 

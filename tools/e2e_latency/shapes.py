@@ -12,7 +12,7 @@ the fixture root (``/tmp/hearting-e2e-*``), nothing copied from a real profile:
     ``turn_context`` the readers act on.
 (c) a Claude transcript per fixture session (``<CLAUDE_CONFIG_DIR>/projects/<cwd>/<sid>.jsonl``)
     with ``Agent`` tool_use / tool_result pairs, finished ones and async launches still active
-    (``claude._tail_subagents`` always scans the whole file).
+    (``claude._tail_subagents`` reads the whole file once per process).
 
 (a), the recently finished attempts inside Fleet's 15-minute afterglow and 361-minute stall
 windows, are registry rows and are placed by ``hook_perf_fixture._history_age_s``.

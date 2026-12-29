@@ -5,7 +5,7 @@
 2. an unchanged start receipt / "[답변 필요]" status line / fixed peer guidance is not injected
    again (first delivery always, changed text and the turn after a compaction deliver again);
    a text that judges this very turn (the open-question line, a message body) is never withheld;
-3. at most three memory candidates in 600 bytes;
+3. at most two memory candidates, of the ranked three, in 600 bytes;
 4. the session-start summary does not arrive twice for one start, but a new compaction brings it.
 """
 import os, sys  # noqa: E401
@@ -197,7 +197,7 @@ class PeerGuidanceOnceTest(unittest.TestCase):
                 recipient = {"harness": harness, "session_id": "peer-" + harness}
                 first = peer.receiver_guidance_once("hello", recipient)
                 second = peer.receiver_guidance_once("hello", recipient)
-                self.assertIn("Peer request", first)
+                self.assertIn(peer._ordinary_receiver_guidance(), first)
                 if harness in REPEATS_IN_OPENCODE:
                     self.assertEqual(second, first)
                     continue
@@ -250,7 +250,7 @@ class PeerGuidanceOnlyFixedTextIsWithheldTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as raw, mock.patch.dict(os.environ, {"XDG_STATE_HOME": raw}):
                 seen = []
                 first = peer.receiver_guidance_once("hello", recipient, deferred=seen)
-                self.assertIn("Peer request", first)
+                self.assertIn(peer._ordinary_receiver_guidance(), first)
                 # the hook died before it printed: nothing was recorded, so the next turn carries it
                 again = []
                 self.assertEqual(peer.receiver_guidance_once("hello", recipient, deferred=again), first)
@@ -307,7 +307,7 @@ class CandidateCapTest(MemoryCase):
             self.assertEqual(added.returncode, 0, added.stderr)
         out = self.mem("candidates", "cap probe headline", "--session-id", "cap-1").stdout
         lines = [l for l in out.splitlines() if l.startswith("- [")]
-        self.assertEqual(len(lines), 3, out)
+        self.assertEqual(len(lines), 2, out)
         self.assertLessEqual(len(out.encode("utf-8")), 600)
 
 

@@ -84,6 +84,64 @@ hooks.dispose?.({silent: true});
                                     env=env, text=True, capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_a_known_child_session_is_probed_as_a_subagent_and_no_language_line_is_added(self):
+        # The real candidate hook runs; every other helper is stubbed.
+        with ExitStack() as stack:
+            raw = fixture_tempdir(stack, prefix="opencode-subagent-probe-")
+            script = '''import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { pathToFileURL } from "node:url";
+const spawnSync = childProcess.spawnSync;
+const probes = [];
+childProcess.spawnSync = (command, args, options) => {
+  if (command !== "bash" || !String(args?.[0] || "").endsWith("mem-recall-inject.sh"))
+    return { status: 0, stdout: "", stderr: "" };
+  probes.push(args);
+  return spawnSync(command, args, { ...options, timeout: 15000 });
+};
+childProcess.spawn = () => ({on() {}, unref() {}, stdin: {end() {}}});
+syncBuiltinESMExports();
+const { AgentHarnessGuards } = await import(pathToFileURL(process.env.PLUGIN_PATH));
+const hooks = await AgentHarnessGuards({directory: process.env.HOME, worktree: process.env.HOME,
+  client: {}}, {initialize: false});
+const created = info => hooks.event({event: {type: "session.created", properties: {info}}});
+await created({id: "ses_root"});
+await created({id: "ses_kid", parentID: "ses_root"});
+for (const [sid, child] of [["ses_root", false], ["ses_kid", true]]) {
+  await hooks["chat.message"]({sessionID: sid, messageID: "m-" + sid},
+    {parts: [{type: "text", text: "hi"}]});
+  const output = {system: []};
+  await hooks["experimental.chat.system.transform"]({sessionID: sid, model: {}}, output);
+  const probe = probes.filter(args => args.includes(sid));
+  assert.equal(probe.length, 1, sid);
+  assert.equal(probe[0].includes("--subagent"), child, sid);
+  assert.ok(!output.system.join("\\n").includes("사람에게 보이는 글"), sid);
+}
+// The shared hook's line on recording a standing correction reaches the system prompt once for a
+// typed message, and not for another session's.
+const recording = 'record it before going on: `mem add durable preference "<rule>"`';
+for (const [sid, text, times] of [["ses_typed", "from now on, write amounts with 원", 1],
+                                  ["ses_sent", "done\\n\\n— [d4]", 0]]) {
+  await hooks["chat.message"]({sessionID: sid, messageID: "m-" + sid}, {parts: [{type: "text", text}]});
+  const output = {system: []};
+  await hooks["experimental.chat.system.transform"]({sessionID: sid, model: {}}, output);
+  assert.equal(output.system.join("\\n").split(recording).length - 1, times, sid + output.system.join("|"));
+}
+hooks.dispose?.({silent: true});
+'''
+            env = {**os.environ, "PLUGIN_PATH": str(ROOT / "adapters/opencode/plugins/hearting-guards.js"),
+                   "HOME": raw, "XDG_CONFIG_HOME": str(Path(raw) / ".config"),
+                   "XDG_DATA_HOME": str(Path(raw) / ".data"), "XDG_STATE_HOME": str(Path(raw) / ".state"),
+                   "CLAUDE_CONFIG_DIR": str(Path(raw) / ".claude"), "MEM_STORE": str(Path(raw) / "mem"),
+                   "FLEET_NOW_LANG": "ko", "AGENT_HOME": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1",
+                   "AGENT_SESSION_ROLE": "", "AGENT_DISPATCH_CHILD": "",
+                   "AGENT_DISPATCH_DEPTH": "", "OPENCODE_DISPATCH_SLUG": "",
+                   "FLEET_TITLE_REFRESH": "", "HERDR_PANE_ID": ""}
+            result = subprocess.run([NODE, "--input-type=module", "-e", script], cwd=ROOT,
+                                    env=env, text=True, capture_output=True, timeout=45)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_runtime_completion_uses_the_existing_opencode_prompt_and_history_path(self):
         if not NODE:
             self.skipTest("node is unavailable")
@@ -130,6 +188,65 @@ hooks.dispose?.({{ silent: true }});
                                     env=env, text=True, capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_a_peer_prompt_starts_its_receive_whatever_the_session_list_answers(self):
+        # 12-14 field check ③: a window's first request reached `chat.message`, but its receive was
+        # started only after a synchronous session list, which outlived its 1.5 s bound on the
+        # account's retained rows (status null) -- no receive, no receipt. The list no longer
+        # decides: a slow, failed or matching list still starts the receive, and the receive tells
+        # the plugin's own sends apart by their row.
+        if not NODE:
+            self.skipTest("node is unavailable")
+        with tempfile.TemporaryDirectory(prefix="opencode-peer-receive-") as raw:
+            script = '''import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { pathToFileURL } from "node:url";
+const prompt = "please look\\n\\n(peer-from: codex [d4] supervisor ; ref=" + "b".repeat(32) + ")";
+let list = null;
+const lists = [], receives = [];
+childProcess.spawnSync = (command, args, options = {}) => {
+  if (String(args?.[0] || "").endsWith("peer-message.py") && args?.[1] === "pending") {
+    lists.push(args);
+    return list;
+  }
+  return { status: 0, stdout: "", stderr: "" };
+};
+childProcess.spawn = (command, args, options = {}) => ({
+  on() {}, unref() {}, stdin: { end(body) {
+    if (String(args?.[0] || "").endsWith("peer-message.py") && args?.[1] === "receive")
+      receives.push({ sid: args[args.indexOf("--to-session-id") + 1], body });
+  } },
+});
+syncBuiltinESMExports();
+const { AgentHarnessGuards } = await import(pathToFileURL(process.env.PLUGIN_PATH));
+const hooks = await AgentHarnessGuards({ directory: process.env.HOME,
+  worktree: process.env.HOME, client: {} }, { initialize: false });
+const answers = {
+  "timed-out": { status: null, signal: "SIGTERM", error: { code: "ETIMEDOUT" }, stdout: "", stderr: "" },
+  "failed": { status: 1, stdout: "", stderr: "" },
+  "same-text": { status: 0, stdout: JSON.stringify([{ ref: "b".repeat(32), text: prompt }]), stderr: "" },
+};
+for (const [name, answer] of Object.entries(answers)) {
+  list = answer;
+  const sid = "ses_" + name.replace("-", "");
+  await hooks["chat.message"]({ sessionID: sid, messageID: "m-" + name },
+    { parts: [{ type: "text", text: prompt }] });
+  assert.deepEqual(receives.filter((row) => row.sid === sid), [{ sid, body: prompt }], name);
+}
+assert.deepEqual(lists, [], "the prompt callback waits on no session list");
+hooks.dispose?.({ silent: true });
+'''
+            env = {**os.environ, "PLUGIN_PATH": str(ROOT / "adapters/opencode/plugins/hearting-guards.js"),
+                   "HOME": raw, "XDG_CONFIG_HOME": str(Path(raw) / ".config"),
+                   "XDG_DATA_HOME": str(Path(raw) / ".data"), "XDG_STATE_HOME": str(Path(raw) / ".state"),
+                   "AGENT_HOME": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1",
+                   "AGENT_SESSION_ROLE": "", "AGENT_DISPATCH_CHILD": "",
+                   "AGENT_DISPATCH_DEPTH": "", "OPENCODE_DISPATCH_SLUG": "",
+                   "FLEET_TITLE_REFRESH": "", "HERDR_PANE_ID": ""}
+            result = subprocess.run([NODE, "--input-type=module", "-e", script], cwd=ROOT,
+                                    env=env, text=True, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_idle_observer_is_detached_before_summary_checkpoint_and_peer_consumers(self):
         source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
         helper_start = source.index("function spawnIdleObserver(")
@@ -139,7 +256,7 @@ hooks.dispose?.({{ silent: true }});
         event_end = source.index('if (event && event.type === "session.deleted")', event_start)
         idle = source[event_start:event_end]
 
-        self.assertIn('spawn("python3"', helper)
+        self.assertIn('spawn(process.env.HEARTING_PYTHON || "python3"', helper)
         self.assertIn("detached: true", helper)
         self.assertIn("child.stdin.end", helper)
         self.assertIn("child.unref()", helper)

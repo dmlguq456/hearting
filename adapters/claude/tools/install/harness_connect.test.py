@@ -1,0 +1,1 @@
+../../../../tools/install/harness_connect.test.py

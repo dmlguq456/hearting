@@ -82,6 +82,11 @@ class ExploreScenario(EphemeralScenario):
                                                            "workflow_completion", "status")} if rows else None
         if verdict != "pass":
             return verdict
+        if run.harness == "codex" and rows:
+            access_file = rows[-1].get("execution_access_effective_file")
+            if access_file and Path(access_file).is_file():
+                effective = json.loads(Path(access_file).read_text(encoding="utf-8"))
+                ev["network_allowed"] = effective["network_allowed"]
         ok = (ev["registry_unit"] and ev["registry_unit"]["unit"] == "general/explore"
               and ev["registry_unit"]["worker_type"] == "support" and ev["registry_unit"]["model_profile"] == "light"
               and ev["registry_unit"]["workflow_completion"] == "runtime-v1"
@@ -89,7 +94,8 @@ class ExploreScenario(EphemeralScenario):
               and ev.get("instruction_report_only")
               and ev["route_field"] == ("other", "preset")
               and ev["route_node"] and ev["route_node"][0][:3] == ("general/explore", "support", "light")
-              and row.get("status") == "done")
+              and row.get("status") == "done"
+              and (run.harness != "codex" or ev.get("network_allowed") is True))
         run.note(f"unit={ev['registry_unit'] and ev['registry_unit']['unit']}; field={ev['route_field']}; "
                  f"start={ev.get('start_seconds')}s; answer={ev.get('answer_seconds')}s")
         return "pass" if ok else "fail"

@@ -38,6 +38,12 @@ def route_extension(key, value):
         return pair(value) and optional_pct(value[0]) and optional_number(value[1])
     if key in ("current", "closed"):
         return type(value) is bool
+    if key == "worker_attempt":
+        return isinstance(value, str) and bool(value)
+    if key == "now_views":
+        # The attempts the route's rows name, one entry each (``지금 보기`` opens them).
+        return (isinstance(value, (list, tuple)) and all(type(item).__name__ == "Target" and item.attempt for item in value)
+                and len({item.attempt for item in value}) == len(value))
     if key == "worker_context_index":
         return type(value) is int and value >= 0
     if key == "visibility":
@@ -209,7 +215,7 @@ def conform(live, samples, path, problems):
                 continue
             if path == "routes[]" and key in ("owner_gauge", "worker_contexts", "current",
                                               "worker_context_index", "visibility", "doer",
-                                              "closed"):
+                                              "closed", "now_views", "worker_attempt"):
                 if not route_extension(key, live[key]):
                     problems.append(f"{path}.{key}: invalid optional route field shape")
                 continue
@@ -229,6 +235,14 @@ def conform(live, samples, path, problems):
             if path == "routes[]" and key == "field":               # 11-18: the field a route records (its kind word's hue)
                 if live[key] is not None and not isinstance(live[key], str):
                     problems.append(f"{path}.field: expected optional string")
+                continue
+            if path == "sessions[]" and key in ("old_shell", "number_mismatch"):
+                if not isinstance(live[key], bool):
+                    problems.append(f"{path}.{key}: expected boolean mark")
+                continue
+            if path == "sessions[]" and key in ("sid", "cwd", "shell_upgrade_reason", "tidy_stage"):
+                if live[key] is not None and not isinstance(live[key], str):
+                    problems.append(f"{path}.{key}: expected optional string")
                 continue
             if path == "system.gpu_processes[]" and key == "session_tag":
                 if live[key] is not None and not isinstance(live[key], str):
@@ -367,7 +381,24 @@ class SectionShapes(unittest.TestCase):
         self.assertEqual(set(by_harness), set(HARNESSES))
         fields = {next(iter(sets)) for sets in by_harness.values()}
         self.assertEqual(len(fields), 1)
-        self.assertEqual(set(next(iter(fields))), set(self.fixture["sessions"][0]))
+        # The overview marks (old-shell/succession/number mismatch, plus the
+        # sid/cwd the reopen path acts on) are newer than the frozen fixture.
+        self.assertEqual(set(next(iter(fields))),
+                         set(self.fixture["sessions"][0])
+                         | {"sid", "cwd", "old_shell", "shell_upgrade_reason", "number_mismatch"})
+
+    def test_tidy_stage_is_only_exposed_while_present_and_keeps_the_summary(self):
+        snapshot, _ = ef.demo_snapshot()
+        source = next(s for s in snapshot.sessions if s.session_id == "demo-claude-1")
+        source.summary = "existing activity"
+        for stage in ("", "Card saved", ""):
+            source.tidy_stage = stage
+            rows = build_view_model(snapshot).to_mapping()["sessions"]
+            row = next(s for s in rows if s["sid"] == source.session_id)
+            self.assertEqual(row["now"], source.summary)
+            for record in (row, source.to_dict()):
+                self.assertEqual(record.get("tidy_stage"), stage or None)
+                self.assertEqual("tidy_stage" in record, bool(stage))
 
     def test_compute_rows_are_positional_like_the_fixture(self):
         for host in self.live["compute"]:

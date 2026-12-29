@@ -185,6 +185,10 @@ def _mark_dispatch_child_sessions(sessions, jobs):
         # unrelated interactive session as that job's child (misattribution, not enrichment).
         if getattr(j, 'source', None) == 'plugin-queue':
             continue
+        # A proc-scanned loop is a script, not a harness session; its cwd (often $HOME
+        # after `cd "$AGENT_SCAN_ROOT"`) proves nothing about a session sitting there.
+        if getattr(j, 'source', None) == 'proc' and str(getattr(j, 'mode', '') or '').startswith('loop/'):
+            continue
         if not (getattr(j, 'is_child', False) or getattr(j, 'parent_sid', None)
                 or getattr(j, 'parent_cwd', None) or getattr(j, 'parent_slug', None)):
             continue
@@ -266,13 +270,21 @@ def resolve_parent_edges(sessions, jobs):
         if not (getattr(j, "is_child", False) and parent_sid):
             continue
         parent_sid, parent_harness = _effective_job_parent(j, read_context=parent_context)
+        j._current_route_holder = None
+        j._route_holder = None
+        metadata, registry = getattr(j, "_registry_metadata", None), getattr(j, "_registry_path", None)
+        if isinstance(metadata, dict) and registry:
+            from dispatch_seat_handover import eligible_row, route_assigned
+            if eligible_row(metadata):
+                if metadata["worker_type"] == "owner" and getattr(j, "status", None) in ("open", "running"):
+                    # An empty pair records an unknown holder on an open owner row.
+                    # None leaves the legacy display links available for other rows.
+                    j._current_route_holder = (parent_harness, parent_sid) if parent_harness and parent_sid else ("", "")
+                elif parent_sid and route_assigned(metadata, registry, read_context=parent_context):
+                    j._route_holder = (parent_harness, parent_sid)
         if not parent_sid:
             j._parent_edge_sid, j._parent_edge_promoted_orphan = model.parent_edge_unknown(j.slug)
             continue  # Unreadable current lineage cannot establish a new managed-dir edge.
-        metadata, registry = getattr(j, "_registry_metadata", None), getattr(j, "_registry_path", None)
-        from dispatch_seat_handover import route_assigned  # on the path through _effective_job_parent
-        if isinstance(metadata, dict) and registry and route_assigned(metadata, registry, read_context=parent_context):
-            j._route_holder = (parent_harness, parent_sid)  # a route hand-off: its row shows under this holder
 
         candidates = sessions_by_sid.get(parent_sid, [])
         if parent_harness:
@@ -443,6 +455,66 @@ def answer_wait_view(answer_waits, sessions):
               for sid in (session.session_id, *(getattr(session, "session_aliases", None) or ())) if sid}
     session_shell.mark_answer_waits(answer_waits.get("items", ()), states)
     return fleet_answer_wait_view(answer_waits)
+
+
+def shell_upgrade_view(sessions):
+    """Mark each session whose shell host runs an older release (and whether it
+    can hand over to a successor on its own), read live from its one exact
+    shell binding. Display/selection facts only; no binding leaves both false.
+    """
+    import session_shell
+
+    by_key = {}
+    for row in session_shell.bindings():
+        by_key.setdefault((row.get("harness"), row.get("sid")), []).append(row)
+    for session in sessions:
+        session.shell_upgrade_reason = None
+        session.tidy_stage = ""
+        sids = [sid for sid in (session.session_id,
+                                *(getattr(session, "session_aliases", None) or ())) if sid]
+        rows = [row for sid in sids for row in by_key.get((session.harness, sid), ())]
+        if len(rows) != 1:
+            continue
+        binding = rows[0]
+        try:
+            session.old_shell = session_shell.release_behind(binding) is True
+        except Exception:
+            session.old_shell = False
+        # A merged background row describes the viewer's window. For all
+        # other rows the row's own native birth must match the binding.
+        viewer = getattr(session, "_parked_viewer_process", None)
+        if viewer is not None or getattr(session, "_parked_viewer", None):
+            if not isinstance(viewer, (tuple, list)) or len(viewer) != 2:
+                continue
+            pid, start = viewer
+        else:
+            pid, start = getattr(session, "pid", None), getattr(session, "proc_start", None)
+        birth_ok = (type(pid) is int and pid > 1 and isinstance(start, str) and bool(start)
+                    and binding.get("native_pid") == pid and binding.get("native_start") == start)
+        expected_sid = (getattr(session, "_parked_viewer", None)
+                        if viewer is not None or getattr(session, "_parked_viewer", None)
+                        else session.session_id)
+        if birth_ok and binding.get("sid") == expected_sid:
+            # Only a window with an active stage needs the more expensive
+            # result lookup. As in the panel, a waiting result takes priority.
+            try:
+                from .steward import _shell_seat
+                import session_tidy
+
+                pane = _shell_seat(session.harness, expected_sid, pid, binding=binding)
+                if pane is not None:
+                    seat = session_tidy.session_seat(pane, session.harness, expected_sid)
+                    stage, _ = session_tidy.stage_notice_display(seat, session.harness, expected_sid)
+                    if stage and not session_tidy.waiting_notice_display(
+                            seat, session.harness, expected_sid, with_level=True)[0]:
+                        session.tidy_stage = stage
+            except Exception:
+                session.tidy_stage = ""
+        if session.old_shell and birth_ok:
+            try:
+                session.shell_upgrade_reason = session_shell.upgrade_wait_reason(binding)
+            except Exception:
+                pass
 
 
 # Where a row's window is, display only: what a viewer hands to the session it holds.
@@ -813,20 +885,34 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
         observations["answer-waits"] = _observation_health(
             job_key, "answer-waits", "%s: %s" % (type(exc).__name__, str(exc)[:160]))
 
-    # One shared live assignment pass; peer trailers and Herdr read the same snapshot.
-    tag_metadata = []
+    # One shared live assignment pass; peer trailers and Herdr read the same snapshot. It ends by
+    # redrawing a Herdr pane header that still shows another number.
+    # Preserve each collector's claimed number before either assignment pass
+    # overwrites it: the overview judges claimed-vs-shared mismatch from it.
+    for s in sessions:
+        if getattr(s, "session_tag", None):
+            s.claimed_tag = s.session_tag
     try:
         from ..session_tags import assign
-        tag_metadata = assign(sessions)
+        assign(sessions)
     except Exception:
         pass
     try:
         from ..session_handle import resolve_tag
         for s in sessions:
             if s.harness in {"claude", "codex", "opencode"} and s.session_id:
+                if getattr(s, "session_tag", None) and not getattr(s, "claimed_tag", None):
+                    s.claimed_tag = s.session_tag
                 s.session_tag = resolve_tag(s.harness, s.session_id)
     except Exception:
         pass
+    # Keep a claim only where assignment overwrote it. An equal claim says
+    # nothing the shared tag does not, and whether a collector read it before
+    # the passes depends on that collector's warm cache, so a warm process and
+    # a new one would publish different snapshots for the same sessions.
+    for s in sessions:
+        if getattr(s, "claimed_tag", None) == getattr(s, "session_tag", None):
+            s.claimed_tag = None
 
     # F-100c: the badge is optional for first-screen readiness. The detail
     # worker attaches it after the required screen has completed.
@@ -1045,6 +1131,11 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
             fleet_answer_waits = answer_wait_view(answer_waits, sessions)
         except Exception:
             pass
+
+    try:
+        shell_upgrade_view(sessions)
+    except Exception:
+        pass
 
     # A session display asks the existing collector/projector for only its
     # native identities. No display request is evidence of existence/liveness.
@@ -1286,10 +1377,24 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
         degradations=degradations, pending_delivery=pending_delivery,
         malformed=malformed,
         resource_diagnostics=copy.deepcopy(resource_diagnostics),
-        observations=observations, tag_metadata=copy.deepcopy(tag_metadata),
+        observations=observations,
         display_snapshot=display_snapshot,
         answer_waits=fleet_answer_waits,
     )
+    # Scheduled work no session could be tied to (12-14): Fleet's screen residual list.
+    # The collector's own cache bounds the systemctl reads; any failure leaves none.
+    try:
+        from . import scheduled as _scheduled_collector
+        from ..session_tags import assigned_tags as _assigned_tags
+        _tag_of = _assigned_tags()
+        _known_tags = {_tag_of(sess.harness, sid)
+                       for sess in sessions
+                       for sid in (getattr(sess, "session_id", None),
+                                   *(getattr(sess, "session_aliases", None) or ()))} - {None}
+        snapshot.scheduled_unattributed = _scheduled_collector.unattributed(
+            _scheduled_collector.collect(), _known_tags)
+    except Exception:
+        snapshot.scheduled_unattributed = []
     if not sessions and not jobs and node_evidence:
         from ..projection import terminal_route_entities
         snapshot.route_entities = terminal_route_entities(

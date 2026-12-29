@@ -633,6 +633,11 @@ def pid_is_live(pid: int, pid_start: str | None = None) -> bool:
     Bare-pid probing survives only for legacy rows that never captured it."""
     if pid_start is not None:
         current = read_proc_start(pid)
+        if sys.platform == "darwin":
+            from process_row import observed
+            visibility, found = observed(pid)
+            return visibility == "inaccessible" or bool(
+                found and found["state"] != "Z" and found["start"] == pid_start)
         return current == pid_start or (current is None and Path(f"/proc/{pid}").exists())
     try:
         os.kill(pid, 0)

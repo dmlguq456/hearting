@@ -10,8 +10,12 @@ Keep `run.json.ckpt_path` as the compatible pointer; once a checkpoint exists,
 record optional `ckpt_sha256` and `ckpt_byte_size` and verify the digest at
 handoff and parent evaluation. While training is running, the expected path is
 valid without a hash or size. Keep configs, logs, reports, tables, figures and
-summary numbers in artifacts; `run.json` records the raw paths.
-A route's declared output (e.g. `eval-run`'s `raw-results/**`) stays at its declared path.
+summary numbers in artifacts; `run.json` records the raw paths. The dispatch prompt gives
+both folders as whole paths: copy them. Without a raw data root they are below the
+runtime dir and the close lists no raw files, so `run.json` is their only record.
+A runner takes its output folder as an argument, never a fixed path in its config;
+give the start that folder too, as `--output-dir`, so its curves are found.
+Never mix in one file results that can become invalid separately.
 
 ## Contract
 <!-- GENERATED: harness-manifest.json -->
@@ -47,8 +51,8 @@ refinement or library work to autopilot-code.
 Within `eval`, the named **Existing-result analysis** default composes
 `metrics → diagnose → report`. At strong or higher, include `independent-verify`
 with its declared two-way group and automatic owner close. For one requested
-new measurement, add `eval-run` with its existing inputs and sealed raw-result
-write scope. The mode-specific examples below cover both compositions.
+new measurement, add `eval-run` with its existing inputs and write scope. The
+mode-specific examples below cover both compositions.
 
 Adapters may expose this capability through native commands, skill files, prompt instructions, or explicit wrappers. The adapter must report unsupported runtime mechanics instead of silently treating another runtime's native file format as portable.
 
@@ -57,6 +61,10 @@ Adapters may expose this capability through native commands, skill files, prompt
 Artifact root: `core/CONVENTIONS.md §5.1`; output placement: `§5`.
 
 ## Artifact Producer Lifecycle
+
+The deliverable is the published report bundle, or the run outputs if no report
+exists; configurations, smoke runs and raw material remain work material. See
+`core/CORE.md` §3.
 
 W7C write-cutover contract (`utilities/artifact_producer.py`, registry table
 `producer_lifecycle` in `capabilities/topologies.json`). The same lifecycle
@@ -139,7 +147,7 @@ hearting run capability-route compose --prompt-file <task> \
   --intensity strong --graph metrics,diagnose,report,independent-verify --explain
 ```
 
-Reuse the existing raw results (`raw-results/**` or the paths `run.json` records) and `run.json`; omit already completed
+Reuse the existing raw results (the paths `run.json` records, or an older cycle's `raw-results/**`) and `run.json`; omit already completed
 aggregation when its metrics are sufficient. At standard or lower, the default
 graph is `metrics,diagnose,report`. Selected inputs, report provenance and
 completion contracts still apply.
@@ -154,8 +162,8 @@ Both strong graphs retain the two-way verification and automatic owner close.
 
 Bound a single CPU inference by its sample, checkpoint, count and output paths
 in the eval spec and approved task. Run it through `eval-run`, whose write scope
-already covers `run.json`, its declared `raw-results/**` and `logs/**` (other raw
-output goes under `raw_data_dir`); it retains the registry
+already covers `run.json` and `logs/**` (raw results go to the cycle's folder under
+`raw_data_dir`); it retains the registry
 resource class, hash-bound smoke/config requirements and supervised continuation.
 The `metrics` stage, including `metrics:qa/ml-debug`, writes only `metrics.jsonl`
 and `summary-stats.json`. It cannot create the new raw results.
@@ -178,6 +186,14 @@ approved resource in `full-run`. After the owner finishes the approved scope,
 its existing `start` of `run-verify` passes through the shared admission gate,
 which rechecks the live owner, exact resource result, pending corrections, and
 declared outputs before completing the stage and claiming `run-verify` once.
+A run handed to a new owner, before or after `full-run` was settled, is
+reviewed on the `smoke` its launch already passed: once it has ended
+successfully, inputs changed since then do not call for a new `smoke`. They are
+facts for the reviewer, whose assignment names each
+changed input, its digest at the start and now, and a start-time copy when one
+exists. A changed or missing start-bound record is refused by name, and a
+`smoke` finished after the handover, whatever its verdict, is still compared
+with the run.
 There is no separate close command or proof input. Only `handoff` is terminal.
 `handoff`'s gate is satisfied by *recording the successor* — a
 registered evaluation route or attempt, or an explicit human gate — so a run that
@@ -194,10 +210,20 @@ declared smoke attestation passes the runner's `verify` and records its
 execution environment, no `<slug>/_internal/configs` is one level below the
 cycle's `experiments` or the `experiments` where `config-seal` writes for this
 route (S3-2b), and the run registry holds no run
-of this route node (matched as the runner matches it). Otherwise one line names
+of this route node (matched as the runner matches it) or only runs that ended
+failed: then it prints the next `__a<N>` attempt. Otherwise one line names
 what is missing: the attestation path or a new smoke, a smoke bound to a sealed
 manifest that may exist and then its run id and `--config-manifest`, or the
 existing run's id, state and registry. A GPU-free `host-run` keeps its wording.
+
+On a GPU holding only waiting reservations, a sole measurement starts at once:
+compose it as its own eval route
+(`--graph eval-spec,eval-smoke,eval-run,metrics,diagnose,report,independent-verify`)
+and start its `eval-run` node without `--share`. The GPU lease is exclusive by
+default (a busy GPU is refused), and a waiting reservation holds no lease, so
+the measurement runs alone; on a refusal, read the free GPUs it names and
+retry. An existing-run line on the `full-run` node names that run; it is not
+a path for the measurement, and the measurement never stands in for it.
 
 For a failed resource run, use `<manifest_run_id>__a<N>` (N starts at 1) on the same route; reusing the previous run ID with a new owner conflicts with its existing watch binding (`resource-watch-binding-conflict`). When a completed `compute-hosts` run is offered instead, pass its id once to the existing `resource-runner start --compute-run <run-id>` surface. The runtime accepts only same-route (or its verified owner-pin-handoff successor) and sealed-contract evidence, a zero exit, declared outputs, and a fresh remote quiescence observation. The handoff creates the next `__aN` resource row and preserves the failed row; it does not start a payload or replace independent `run-verify` judgment. A run id alone is not evidence. A run this route's own owner launched directly with `compute-hosts run` (route provenance only, no resource row) is adopted by the same command as `<node>__aN` when it is this route's finished (exit 0, no process) run that no other row holds; command, inputs and outputs are recorded as matched or unverified, not required.
 For a retryable nonzero exit, the existing declared verifier may start from the
@@ -208,10 +234,7 @@ is minted before the verifier finishes. The existing independent-PASS
 settlement records downstream consumption afterward.
 `compute-hosts run` resolves the selected devices to host GPU indices and sets `CUDA_VISIBLE_DEVICES` to those indices (for example `0`), so owner scaffolds must not require that value to be a GPU UUID. Explicit `CUDA_VISIBLE_DEVICES=` or `CUDA_VISIBLE_DEVICES=-1` selects CPU-only execution without GPU admission.
 
-This replaced a graph whose last node was the training process itself. On
-2026-08-04 the KWS_Net_tf run finished training and its hard-negative loop, the
-wrapper contained no evaluation stage, the resource runner had no completion
-callback, and the session ended with no follow-up mechanism registered. See
+A graph ending at training without a completion callback cannot advance evaluation after the session ends. See
 `core/WORKFLOW.md §0.6` and `core/OPERATIONS.md §5.12`.
 
 For `eval`, `eval-run` is likewise a supervised detached run whose termination
@@ -408,10 +431,7 @@ separable stage inline requires the recorded reason in the experiment
 
 ## Config Lifecycle and Provenance
 
-The 2026-08-03 KWS_Net_tf pilot accumulated configs without distinguishing
-adopted, rejected, and historical reproduction settings. The prior SR_Separator
-case hid configs in gitignored or per-run directories without a stable snapshot
-or hash. These incidents motivate the following contract.
+Keep adopted, rejected, and historical reproduction settings distinct, and preserve a stable snapshot or hash for reproducibility.
 
 ### Lifecycle roots
 

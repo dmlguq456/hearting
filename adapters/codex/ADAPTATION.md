@@ -50,14 +50,11 @@ file is active.
 Official surfaces: [instruction discovery](https://learn.chatgpt.com/docs/agent-configuration/agents-md),
 [configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
 
-## Runtime router diagnostic boundary (2026-08-10)
+## Runtime router diagnostic boundary
 
 `codex_core::tools::router` diagnostics belong to the Codex App Server/runtime,
 not to Hearting dispatch. Correlate one with the typed result of the exact tool
-call before assigning a harness failure. In the reported 2026-08-10 incident,
-the preceding and following tool calls both completed successfully and no
-Hearting failure receipt matched the diagnostic, so it is not evidence of
-managed-marker loss or a failed dispatch. When no typed result exists, retry
+call before assigning a harness failure. An uncorrelated diagnostic alone is not evidence of managed-marker loss or a failed dispatch. When no typed result exists, retry
 only the exact idempotent tool call once; otherwise trust its typed completion.
 Do not infer an unmanaged parent, scan the process tree as launch authority, or
 switch dispatch surfaces from this uncorrelated runtime message.
@@ -308,10 +305,13 @@ command, compared exactly, is registered once, because matching handlers run con
 (https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/hooks/src/engine/dispatcher.rs,
 `hooks/src/events/pre_tool_use.rs`); the `codex` process that runs the hook (read from `/proc`) was started
 without `-c`/`--config`, `--profile` or `--enable`/`--disable`; the call is the multi-agent v1 form with only
-`agent_type`, `message` and a false `fork_context` (no `items`, model, effort or history; a v2
+`agent_type`, `message` and a false `fork_context` (no `items` or history; a v2
 `collaborationspawn_agent` call runs no Hearting hook, since v2 checks its own arguments after the hook,
 `core/src/tools/handlers/multi_agents_v2/spawn.rs`); and the thread's state DB holds its row (a missing or
-failing DB, or one without the thread, counts as unknown). Measured on Codex 0.171.0 in isolated TUI and
+failing DB, or one without the thread, counts as unknown). A named `model` is carried when a searched grade
+of the selected `models.conf` runs it (deep, balanced-deep, balanced, light, then mini as light; `top` is
+never searched; the name's own grade when it already runs it), and a `reasoning_effort` beside it follows
+that grade's effort; a model no searched grade runs, or an effort alone, stays native. Measured on Codex 0.171.0 in isolated TUI and
 `codex exec` homes: the hook fires for `spawn_agent` (tool input `agent_type`, `message`). The public
 reports that the hook is not invoked for `spawn_agent` (openai/codex#49736) did not reproduce here. A hook
 that exits 1, is killed, prints garbage or runs past its timeout lets the native call run; exit 2 with
@@ -465,7 +465,7 @@ Harness-specific status signals still need Codex-native realization:
 | oncall/note/study/drill/runtime-watch loop nudges | `preflight.sh briefing` plus `preflight.sh loop-info <loop>` for loop-specific support/fallback status |
 | merge/rebase/merged-branch risk | `preflight.sh status` reports git operation, branch and worktree risks without blocking writes. |
 | cycle checkpoint at turn end | `adapters/codex/hooks/stop-lifecycle.py` calls `artifact_checkpoint_trigger.launch_for_session("codex", <session id>)` for main and worker alike: a worker names its cycle in `AGENT_ARTIFACT_*`, an interactive session is found through its route-chain ledger. The detached `artifact_producer.py checkpoint --trigger turn-end` child refreshes an open cycle's interim manifest and, bounded and lock-free, observes closed cycles for changed files (§45 D-124). `AGENT_ARTIFACT_CHECKPOINT=off` starts nothing. When native Stop is not enabled or trusted, the checked fallbacks are the existing stage-complete and supervisor-poll triggers, `begin` (a named parent or a resumed cycle) and the explicit `artifact_producer.py checkpoint`; no trust setting or parity gate is added |
-| fleet (multi-agent) observability | Fleet is a pure reader of registry and neutral sidecars. Each registered dispatch wrapper attaches an exact-attempt summary supervisor before releasing the worker launch fence; the supervisor owns early, debounced, and final updates even when Fleet is closed, and `dispatch-reconcile --apply` repairs a missing owner only for an exact live attempt. Interactive Codex `UserPromptSubmit`, Stop, and SessionEnd hooks trigger the same shared producer independently of Fleet. Interaction waits remain separate: `PermissionRequest` publishes approval wait and native `PostToolUse` plus turn/session boundaries release it without changing approval ownership. `PreToolUse(request_user_input[_async])` (`pretooluse-question-redirect.py`) carries the shared redirect's three outcomes like Claude's: a registered call (each question its own Hearting question, the ids in order) or an unknown one is refused with one line; a question it lets through (registration failed before any write, no same question read) is published first as a `codex-question` decision wait (observation only: one that cannot be written does not hold the question back), so the shared wait list, Fleet and the panel count it until that tool's `PostToolUse` or the next prompt clears it, or the managed gateway replaces it with its own request's wait and clears that at the answer (the async tool's own `PostToolUse` comes at once; its question then shows only through a readable live rollout). |
+| fleet (multi-agent) observability | Fleet is a pure reader of registry and neutral sidecars. Each registered dispatch wrapper attaches an exact-attempt summary supervisor before releasing the worker launch fence; the supervisor owns early, debounced, and final updates even when Fleet is closed, and `dispatch-reconcile --apply` repairs a missing owner only for an exact live attempt. Interactive Codex `UserPromptSubmit`, Stop, and SessionEnd hooks trigger the same shared producer independently of Fleet. Interaction waits remain separate: `PermissionRequest` publishes approval wait and native `PostToolUse` plus turn/session boundaries release it without changing approval ownership. `PreToolUse(request_user_input)` (`pretooluse-question-redirect.py`) carries the shared redirect's three outcomes like Claude's for the sync tool: a registered call (each question its own Hearting question, the ids in order) or an unknown one is refused with one line; a question it lets through (registration failed before any write, no same question read) is published first as a `codex-question` decision wait (observation only: one that cannot be written does not hold the question back), so the shared wait list, Fleet and the panel count it until that tool's `PostToolUse` or the next prompt clears it, or the managed gateway replaces it with its own request's wait and clears that at the answer. `request_user_input_async` is not intercepted at all: it runs on the host path outside `PreToolUse` (openai/codex#43821; measured on Codex 0.177.4, no setting disables it), so sessions ask through `questions ask` alone and its question shows only through a readable live rollout. |
 
 observability caveat: Codex keeps native `/statusline` ownership of model,
 context, limits, and footer monitoring. Fleet does not own summary generation or
@@ -490,9 +490,9 @@ fallback; the client owns question styling.
 | Fleet wait after the TUI exits | Hooks run in the shared app-server daemon, which keeps the thread after its TUI exits (measured: `exit-wait-clear` fails at base; the docs do not say this); `SessionEnd` comes only when the thread unloads ([official](https://learn.chatgpt.com/docs/hooks#sessionend)). `userprompt-lifecycle.py` starts `utilities/codex_tui_exit.py` once per thread: it proves the live TUI owning the thread (`fleet.collectors.codex.process_for_thread`), sleeps on that process and clears the exact wait when it exits; peer-steward retire also clears the retired session's wait once the exit is seen. An unproven TUI starts nothing and keeps the `SessionEnd` path |
 | routing-contract signal | `adapters/codex/bin/preflight.sh prompt-signal [cwd] [session-id]` is the worker-startup/manual subcommand carrying the full routing contract; run it manually when no automatic hook is attached |
 | token/context pressure | `preflight.sh token-budget [cwd] [session-id] [kv|json|hook]` reads an exact Codex rollout session and keeps active context, exact directive bytes, and cumulative raw counters separate. `kv`/`json` are read-only L2 accounting diagnostics. Unknown/degraded signals fail open. `hook` remains transition-only and byte-identical; its parent lifecycle is the single exactly-once accounting authority for success/timeout/error and writes only a bounded content-free sha256-session aggregate under XDG state. `utilities/token-budget-experiment.py` is an explicit isolated `offline-forecast-v1` replay/evaluator: production hooks/preflight do not import or activate it, its maximum verdict is `eligible_for_user_review`, adoption stays `pending_user_decision`, and it never writes config. Native rollout-budget ownership requires `AGENT_TOKEN_BUDGET_NATIVE_VALIDATED=1` only after feature + no-side-effect config probes pass; local Codex 0.144.3 reports the feature under development and disabled, so exact-session rollout observation remains the fallback. The token-budget path never writes `$CODEX_HOME/config.toml` |
-| memory inject | Run `adapters/codex/bin/preflight.sh memory [cwd]` for plain-text memory injection; Codex main SessionStart emits the same bounded summary as Claude/OpenCode by default; `CODEX_SESSION_MEMORY_INJECT=0` disables it (`1` still enables it). Shared app-server daemon hooks inherit the daemon's start environment (native `Hooks::new` snapshot), so the switch is also read from `"codex_session_memory_inject"` in the shared `memory-sync.json` policy at every start (hook environment wins; `--no-daemon` keeps the client environment). Native 0.163 drains queued start sources (resume then compact) before `UserPromptSubmit`; both emit, so that request may carry two summary copies (accepted; no per-session mark) |
-| memory sync | No Codex hook runs memory at session end (D-82; `preflight.sh session-end` is removed). `mem.py` exchanges in the background after writes and stale main-session reads against the local per-server SQLite source of serving truth. `sessionstart-lifecycle.py` calls `mem.py _seen-reset --session-id <id>` when the payload `source` is `compact` or `clear` (candidate display history only). Remote operation exchange is canonical opt-in through `MEM_SYNC_REMOTE=1`; `MEM_DUMP_PUSH=1` is a warned deprecated alias only when the canonical flag is unset and never pushes the compatibility dump. The runtime passes `MEM_SYNC_DIR`, `MEM_SYNC_REMOTE_URL`, and `MEM_SYNC_REF` through to the portable implementation, which requires a private dedicated exchange path outside project/config trees, an active old-writer fence, and either a fresh store or sealed seed epoch. The adapter performs no live migration/fence activation. Exit 1/2 remains visible after bounded curation |
-| memory candidate exposure / recall | Every eligible main `UserPromptSubmit` invokes `mem candidates` through the portable bridge using prompt, cwd, session, and native turn/message ID when available. Only active current-project/global capsule headlines and IDs are exposed (maximum three / 600 UTF-8 bytes), with no body read, touch, or semantic classifier. `PreToolUse` requires its same-turn receipt for main-session material mutation. The model reads a relevant record in full; `preflight.sh recall <query> [cwd] [session-id]` remains the deeper-search path and explicit `recall-gate` recovers a failed or unavailable hook |
+| memory inject | Run `adapters/codex/bin/preflight.sh memory [cwd] [session-id]` for plain-text memory injection (with the session id, its lines are not offered again as candidates); Codex main SessionStart emits the same bounded summary as Claude/OpenCode by default; `CODEX_SESSION_MEMORY_INJECT=0` disables it (`1` still enables it). Shared app-server daemon hooks inherit the daemon's start environment (native `Hooks::new` snapshot), so the switch is also read from `"codex_session_memory_inject"` in the shared `memory-sync.json` policy at every start (hook environment wins; `--no-daemon` keeps the client environment). Native 0.163 drains queued start sources (resume then compact) before `UserPromptSubmit`; both emit, so that request may carry two summary copies (accepted; no per-session mark) |
+| memory sync | No Codex hook runs memory at session end (D-82; `preflight.sh session-end` is removed). `mem.py` exchanges in the background after writes and stale main-session reads against the local per-server SQLite source of serving truth. `sessionstart-lifecycle.py` calls `mem.py _seen-reset --session-id <id>` when the payload `source` is `clear` (candidate display history only; a compaction keeps it). Remote operation exchange is canonical opt-in through `MEM_SYNC_REMOTE=1`; `MEM_DUMP_PUSH=1` is a warned deprecated alias only when the canonical flag is unset and never pushes the compatibility dump. The runtime passes `MEM_SYNC_DIR`, `MEM_SYNC_REMOTE_URL`, and `MEM_SYNC_REF` through to the portable implementation, which requires a private dedicated exchange path outside project/config trees, an active old-writer fence, and either a fresh store or sealed seed epoch. The adapter performs no live migration/fence activation. Exit 1/2 remains visible after bounded curation |
+| memory candidate exposure / recall | Every eligible main `UserPromptSubmit` invokes `mem candidates` through the portable bridge using prompt, cwd, session, and native turn/message ID when available. Only active current-project/global capsule headlines and IDs are exposed (maximum two / 600 UTF-8 bytes), with no body read, touch, or semantic classifier. The bridge publishes a same-turn receipt that no material change waits on. The model reads a relevant record in full; `preflight.sh recall <query> [cwd] [session-id]` remains the deeper-search path including when the hook failed or is unavailable; `recall-gate` can record that decision |
 | oncall briefing | Run `adapters/codex/bin/preflight.sh briefing [cwd]` before prompt handling on the dedicated agent desk |
 | loop guidance | Run `adapters/codex/bin/preflight.sh loop-info <oncall|note|study|drill|runtime-watch>` before following loop guides; Codex reports manual contracts, missing implementations, and drill auto-run restrictions without executing loop scripts. The `note` loop and note semantics are application-owned; the harness exposes only the optional app-neutral `artifact-sink` port |
 | worklog state signal | Run `adapters/codex/bin/preflight.sh worklog [cwd]` to inspect configured `<agent-notes-root>` / `<worklog-board-app>` paths read-only before Codex updates notes or diagnoses board state |
@@ -542,7 +542,7 @@ Behavioral roles resolve through `preflight.sh role`; registered route profiles 
 | `balanced` | configured light tier / `high` |
 | `light` | configured light tier / `medium` |
 | `mini` | configured mini tier / `low`, lifecycle/micro-only |
-| `top` | configured top tier / `xhigh`; the main-session-only model, only through a route that sealed `top` for its depth-1 owner, or at `strong`+ for a depth-2 stage worker or review/verification leg the person named |
+| `top` | configured top model / `xhigh`. A sealed `top` profile can run it. Use a top model pin only when the person names it or asks for `:top` |
 
 Non-route role compatibility overrides remain explicit and config-derived:
 
@@ -670,7 +670,10 @@ limit/auth `DEATH_PATTERN`, the wrapper closes its own `jobs.log` row to
 `done,note=dead-<reason>[,reset=<x>]`, writes `usage-reset.codex` under the
 canonical dispatch state root (the registry's parent directory, SD-112
 §13.33.2 — never a release-relative path; SD-16 usage-check cache), and
-surfaces `early_death=`/`row_closed=` on stdout. No retry — detection,
+surfaces `early_death=`/`row_closed=` on stdout. The window ends early once the
+log shows the model answering: an `agent_message`, `reasoning`, command, file, MCP or
+web-search `item.*` (`userMessage` is the prompt's echo), or a supervised owner's
+`dispatch.supervisor.model-response` line. No retry — detection,
 closure, and surfacing only; re-dispatch/harness failover is the orchestrator's semantic
 zone (⑧). `adapters/codex/bin/dispatch-liveness.py` adds the shared `route_authority.scan_anchored_death` log-tail scan (axis 6,
 SD-15b) that judges an open row DEAD when its dispatch log shows a limit/auth pattern,
@@ -730,14 +733,16 @@ PID/start/namespace/leader-PGID identity and the only claim transition under
 the canonical jobs lock. The fence records `launch_started=1` immediately
 before payload exec. A duplicate or already-started claim starts zero children,
 and a dead unstarted fence is retryable only after exact group quiescence.
-Dispatch-depth-1 Codex owners run with
-`sandbox_workspace_write.network_access=true` and
-`AGENT_NESTED_HEADLESS_NETWORK=1` whatever their capability (audit included),
-intensity or entry scope, the posture a Claude or OpenCode owner process has; a
-depth-2 worker, a `read-only` sandbox and the mid-merge observation fence get no
-network, and nothing else widens it (`codex_owner_network_posture`); a `report` scope is kept by the
-owner instruction on all three, and a report or quick owner can read what it
-reviews (`gh pr view`). Their writable `CODEX_HOME` lives at
+Dispatch-depth-1 Codex owners, support workers, and reviewers in
+`workspace-write` receive general network access through
+`sandbox_workspace_write.network_access=true` or the equivalent native profile.
+The shared `codex_worker_network_posture` rule applies across capabilities,
+intensities and entry scopes. It keeps general network off for depth-2,
+`read-only` and Git observation-only launches. The separate local verification
+projection can still provide loopback for eligible launches without general
+network. The owner instruction keeps a `report` scope on all three harnesses.
+Network-enabled depth-1 owners also get `AGENT_NESTED_HEADLESS_NETWORK=1` and a
+writable `CODEX_HOME` at
 `homes/codex/<worktree-key>.<release-key>` beneath the canonical dispatch state root,
 outside the source worktree. These homes
 link existing auth/config without copying or mutating credentials and keep
@@ -746,14 +751,14 @@ the release the launch resolved, and the owner tree gets that same release as
 its `AGENT_HOME` (not the moving pointer), so a release activated while the
 owner runs changes neither; a projection check failure names
 `reason=codex-runtime-projection-mismatch`. Dispatch-depth-2 workers
-do not inherit the network widening. The outer Codex sandbox admits the
-existing harness `.core-grounding` directory and Claude `session-env` directory
-as downstream runtime scratch roots. For a child-spawning owner it also admits
-OpenCode's exact `opencode` subdirectories under the user's XDG data, state, and
-cache roots, where V2 keeps its native database and service state. No broader
-runtime home is opened. This keeps adapter write guards functional and lets a
-checked Codex→Claude worker initialize Bash without making the rest of either
-runtime home writable.
+do not inherit the network widening. The outer Codex sandbox admits Claude's
+`session-env` directory as a downstream runtime scratch root. For a
+child-spawning owner it also admits OpenCode's exact `opencode` subdirectories
+under the user's XDG data, state, and cache roots, where V2 keeps its native
+database and service state. No broader runtime home is opened, and nothing under
+the release tree is created or made writable, so a release installed while the
+route runs cannot refuse its next child launch. This lets a checked Codex→Claude
+worker initialize Bash without making the rest of either runtime home writable.
 The resident launch broker and its `preflight.sh broker` surface are gone.
 
 Foreground-scoped dispatch-depth-2 Codex workers reuse the already checked outer
@@ -833,8 +838,8 @@ added or held back to compensate for this asymmetry.
 `dispatch-headless.py --execution-access-file <execution_access_v1.json>` (or
 `AGENT_DISPATCH_EXECUTION_ACCESS_FILE`) adds only validated exact roots. The
 one-shot `codex exec` builder emits them as repeated `--add-dir`; the App Server
-supervisor builder emits repeated `--writable-root`. Existing grants and the
-owner network predicate are unchanged when the option is absent.
+supervisor builder emits repeated `--writable-root`. The shared Codex network
+predicate applies with or without an execution access request.
 Codex network access is a boolean OS-sandbox grant, not host allowlist
 enforcement, so an `enforcement_required=any` request with `network.hosts` is
 recorded as `granted-unenforced`; `os-sandbox` host enforcement is refused.
@@ -876,7 +881,7 @@ Session and prompt bridges retain `hookSpecificOutput.additionalContext` for opt
 
 ## Parent authority and peer transport
 
-Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable handover keeps the existing registered-parent fallback. Native Codex queue delivery keeps its current thread identity, stable queue submission, and exact pending/history reconciliation; the shared parent change does not alter that transport.
+Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable one grants them to nobody until it can be read (`handover-unreadable`). Native Codex queue delivery keeps its current thread identity, stable queue submission, and exact pending/history reconciliation; the shared parent change does not alter that transport.
 
 ## Resume and model fallback
 

@@ -6,6 +6,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import datetime
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from helpers import MEMORY_DIR, git, init_bare, load_module
 
@@ -243,6 +245,60 @@ class MemTwoServerSyncTest(unittest.TestCase):
         self.assertEqual(states[0][0], "rendered")
         self.assertRegex(states[0][1], r"^protocol/v2/ops/[0-9a-f]{2}/[0-9a-f]{64}\.json$")
 
+    def _outbox_states(self, name: str) -> list[str]:
+        connection = sqlite3.connect(self.stores[name] / "memory.db")
+        try:
+            return [row[0] for row in connection.execute("SELECT state FROM sync_outbox")]
+        finally:
+            connection.close()
+
+    def test_macos_exchange_config_keys_sync_to_remote_confirmed(self):
+        # macOS ``git init --bare`` writes ignorecase and precomposeunicode.
+        exchange = init_bare(self.exchanges["a"])
+        for key in ("core.ignorecase", "core.precomposeunicode"):
+            git(exchange, "--git-dir", str(exchange), "config", key, "true")
+        added = self._mem("a", "add", "durable", "lesson", "a mac exchange still syncs")
+        self.assertEqual(added.returncode, 0, added.stderr + added.stdout)
+        self.assertEqual(self._sync("a")["status"], "remote-confirmed")
+        self.assertEqual(self._outbox_states("a"), ["confirmed"])
+
+        git(exchange, "--git-dir", str(exchange), "config", "core.sharedRepository", "group")
+        refused = self._mem("a", "sync", "--json", remote=True)
+        self.assertEqual(refused.returncode, 2, refused.stderr + refused.stdout)
+        self.assertEqual(json.loads(refused.stdout)["reason"], "exchange-validation-failed")
+
+    def test_empty_fetched_ref_heals_and_sync_reaches_remote_confirmed(self):
+        first = self._mem("a", "add", "durable", "lesson", "sent before the power loss")
+        self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+        self._sync("a")
+        fetched = self.exchanges["a"] / "refs" / "hearting" / "memory" / "v2" / "fetched"
+        self.assertTrue(fetched.is_file())
+        fetched.write_bytes(b"")
+        second = self._mem("a", "add", "durable", "lesson", "queued after the power loss")
+        self.assertEqual(second.returncode, 0, second.stderr + second.stdout)
+
+        payload = self._sync("a")
+        self.assertEqual(payload["status"], "remote-confirmed")
+        self.assertEqual(self._outbox_states("a"), ["confirmed", "confirmed"])
+        self.assertRegex(fetched.read_text(), r"^[0-9a-f]{40,64}\n$")
+
+    def test_broken_integration_ref_names_its_cause_instead_of_offline(self):
+        added = self._mem("a", "add", "durable", "lesson", "integration evidence")
+        self.assertEqual(added.returncode, 0, added.stderr + added.stdout)
+        self._sync("a")
+        integration = (self.exchanges["a"] / "refs" / "hearting" / "memory" / "v2"
+                       / "integration")
+        integration.write_bytes(b"")
+
+        result = self._mem("a", "sync", "--json", remote=True)
+        self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["status"], "hard-failure")
+        self.assertEqual(payload["reason"],
+                         "exchange-validation-failed:integration-ref-broken at /…")
+        self.assertNotIn(str(self.root), result.stdout)
+        self.assertEqual(integration.read_bytes(), b"")
+
     def test_sync_json_redacts_host_paths_from_exchange_errors(self):
         env = self._environment("a", remote=True)
         unsafe = self.project / "unsafe-exchange"
@@ -391,6 +447,63 @@ class MemTwoServerSyncTest(unittest.TestCase):
             frontiers={"record-r": ("decide-r",), "record-s": ("unaware-s",)},
         )
         self.assertEqual(mem._resolved_blocked_map(unaware), {})
+
+    def test_removing_the_source_settles_a_blocked_supersession(self):
+        record_ids = []
+        for word in ("replaced", "replacing"):
+            added = self._mem("a", "add", "durable", "lesson", f"{word} durable lesson body")
+            self.assertEqual(added.returncode, 0, added.stderr)
+            record_ids.append(self._written_id(added))
+        replaced, replacing = record_ids
+        self._sync("a")
+        self._sync("b")
+        self.assertEqual(self._mem("a", "reinforce", replaced).returncode, 0)
+        self.assertEqual(self._mem("b", "supersede", replaced, "--by", replacing).returncode, 0)
+        self._sync("a")
+        # The source is still active against the block's intent: that stays visible.
+        blocked = self._mem("b", "sync", "--json", remote=True)
+        self.assertEqual(blocked.returncode, 1, blocked.stderr + blocked.stdout)
+        self.assertEqual(json.loads(blocked.stdout)["reason"], "blocked-operations")
+        kept = [row for row in self._record_states("b") if row[0] == replacing]
+
+        self.assertEqual(self._mem("b", "delete", replaced).returncode, 0)
+        # The replacing record was never touched again, and nothing is left to do.
+        for name in "ba":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+            self.assertEqual(self._record_states(name), kept)
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_blocked_supersession_needs_a_decision_only_on_its_source(self):
+        protocol = load_module("protocol_v2")
+
+        def operation(parents, kind, *mutations):
+            return SimpleNamespace(parents=tuple(parents), payload={
+                "kind": kind,
+                "mutations": [{"record_id": record, **({"edge": {}} if edge else {})}
+                              for record, edge in mutations]})
+
+        operations = {
+            "base": operation((), "put", ("r", False), ("s", False), ("kept", False)),
+            "by-1": operation(("base",), "supersede", ("r", True), ("kept", False)),
+            "by-2": operation(("base", "by-1"), "supersede", ("s", True), ("kept", False)),
+            "merge": operation(("base",), "merge", ("r", True), ("kept", False)),
+            "expire": operation(("by-1", "by-2", "merge"), "tombstone", ("r", False), ("s", False)),
+            "edit-kept": operation(("by-2",), "put", ("kept", False)),
+        }
+
+        def resolve(blocked, **frontiers):
+            return protocol.resolved_blocked_by(SimpleNamespace(
+                classification=SimpleNamespace(operations=operations),
+                accepted=tuple(operations), blocked=dict.fromkeys(blocked, object()),
+                frontiers={record: (head,) for record, head in frontiers.items()}))
+
+        chain = ("by-1", "by-2")
+        self.assertEqual(resolve(chain, r="expire", s="expire", kept="by-2"),
+                         {"by-1": "expire", "by-2": "expire"})
+        # An undecided source stays blocked, whatever happened to its target.
+        self.assertEqual(resolve(chain, r="by-1", s="by-2", kept="edit-kept"), {})
+        # A merge also rewrites the record it keeps, so that one still counts.
+        self.assertEqual(resolve(("merge",), r="expire", kept="merge"), {})
 
     def test_blocked_resolution_requires_every_final_maximal_head(self):
         mem = load_module("mem")
@@ -768,6 +881,365 @@ assert calls[0] >= 2, calls
             connection.close()
         self.assertEqual(last_accessed, "2099-01-01")
 
+    def test_expiry_after_two_peers_expired_the_same_records_keeps_exchange_open(self):
+        self.stores["c"] = self.root / "store-c"
+        self.exchanges["c"] = self.root / "exchange-c.git"
+        self.assertEqual(self._mem("c", "index", "--rebuild").returncode, 0)
+        self._activate_fresh("c")
+        record_ids = []
+        for word in ("alpha", "beta"):
+            added = self._mem("a", "add", "working", "lesson", f"{word} working record expires soon")
+            self.assertEqual(added.returncode, 0, added.stderr)
+            record_ids.append(self._written_id(added))
+        for name in "abc":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+        # Reading one record moves only this server's own access date.
+        connection = sqlite3.connect(self.stores["a"] / "memory.db")
+        try:
+            connection.execute(
+                "UPDATE records SET last_accessed='2098-12-31' WHERE id=?", (record_ids[0],))
+            connection.commit()
+        finally:
+            connection.close()
+
+        def expire(name):
+            result = subprocess.run(
+                [sys.executable, "-c",
+                 f"import sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem\n"
+                 "mem.today = lambda: '2099-01-01'\n"
+                 "mem.lifecycle(apply=True, dup_scan=False)\n"],
+                cwd=self.project, env=self._environment(name, remote=True),
+                text=True, capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        expire("b")
+        expire("c")
+        # The peers' concurrent expiries block each other, so the server still
+        # holds both records under two tombstone heads and expires them itself.
+        self.assertEqual(self._sync("b")["status"], "remote-confirmed")
+        for name in "ca":
+            received = json.loads(self._mem(name, "sync", "--json", remote=True).stdout)
+            self.assertEqual(received["reason"], "blocked-operations")
+        self.assertEqual([row[0] for row in self._rows("a")], sorted(record_ids))
+        expire("a")
+        self.assertEqual(self._rows("a"), [])
+        for name in "abc":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+            self.assertEqual(self._rows(name), [])
+
+    def test_supersede_after_two_peers_deleted_the_record_keeps_exchange_open(self):
+        self.stores["c"] = self.root / "store-c"
+        self.exchanges["c"] = self.root / "exchange-c.git"
+        self.assertEqual(self._mem("c", "index", "--rebuild").returncode, 0)
+        self._activate_fresh("c")
+        record_ids = []
+        for word in ("alpha", "beta"):
+            added = self._mem("a", "add", "durable", "lesson", f"{word} durable lesson kept for a while")
+            self.assertEqual(added.returncode, 0, added.stderr)
+            record_ids.append(self._written_id(added))
+        for name in "abc":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+        # Reading the records moves only this server's own access dates.
+        connection = sqlite3.connect(self.stores["a"] / "memory.db")
+        try:
+            connection.execute("UPDATE records SET last_accessed='2098-12-31'")
+            connection.commit()
+        finally:
+            connection.close()
+        for name in "bc":
+            for record_id in record_ids:
+                self.assertEqual(self._mem(name, "delete", record_id).returncode, 0)
+        self.assertEqual(self._sync("b")["status"], "remote-confirmed")
+        for name in "ca":
+            received = json.loads(self._mem(name, "sync", "--json", remote=True).stdout)
+            self.assertEqual(received["reason"], "blocked-operations")
+
+        replaced = self._mem("a", "supersede", record_ids[0], "--by", record_ids[1])
+        self.assertEqual(replaced.returncode, 0, replaced.stderr + replaced.stdout)
+        for name in "abc":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+            self.assertEqual(
+                {row[0]: (row[2], row[4]) for row in self._record_states(name)},
+                {record_ids[0]: ("superseded", record_ids[1]), record_ids[1]: ("active", None)})
+
+    def _after_expiry(self, name, call):
+        """Run one ``mem`` call on a day when every working record has expired."""
+        result = subprocess.run(
+            [sys.executable, "-c",
+             f"import json, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem\n"
+             f"mem.today = lambda: '2099-01-01'\nprint(json.dumps({call}))\n"],
+            cwd=self.project, env=self._environment(name, remote=True),
+            text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def _blocked_results(self, name):
+        connection = sqlite3.connect(self.stores[name] / "memory.db")
+        try:
+            return [row[0].split(":")[0] for row in connection.execute(
+                "SELECT result FROM sync_applied WHERE result LIKE 'blocked%'")]
+        finally:
+            connection.close()
+
+    def _shared_working_records(self, *words):
+        record_ids = []
+        for word in words:
+            added = self._mem("a", "add", "working", "lesson", f"{word} working record of both servers")
+            self.assertEqual(added.returncode, 0, added.stderr)
+            record_ids.append(self._written_id(added))
+        for name in "ab":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+        # Only this server read them, so the access dates differ between the two.
+        connection = sqlite3.connect(self.stores["b"] / "memory.db")
+        try:
+            connection.execute("UPDATE records SET last_accessed='2098-12-31'")
+            connection.commit()
+        finally:
+            connection.close()
+        return record_ids
+
+    EXPIRING = "mem._exchange_run_once(True)"
+
+    def _check_expiry_follows_the_peers(self, call, done):
+        first, second, graduated = self._shared_working_records("first", "second", "graduated")
+        # Due only on the server that has not heard of the graduation.
+        self.assertEqual(self._mem("a", "graduate", graduated).returncode, 0)
+        for name in "aba":
+            self.assertEqual(self._after_expiry(name, call), done)
+            self.assertEqual([row[0] for row in self._rows(name)], [graduated])
+            self.assertEqual(self._blocked_results(name), [])
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_background_exchange_expires_only_what_the_peers_left(self):
+        self._check_expiry_follows_the_peers(self.EXPIRING, [True, None])
+
+    def test_explicit_sync_expires_only_what_the_peers_left(self):
+        self._check_expiry_follows_the_peers("mem.sync(json_output=True)", 0)
+
+    # A release that deletes every expired working record, also one an older record was replaced by.
+    BEFORE_KEEPING = "setattr(mem, '_kept_replacements', lambda con: set())"
+
+    def _on_day(self, name, offset, *calls):
+        """``calls`` on the day ``offset`` days after the working records of this test expire."""
+        date = (datetime.date.today() + datetime.timedelta(days=21 + offset)).isoformat()
+        return self._after_expiry(name, f"[setattr(mem, 'today', lambda: {date!r}), {', '.join(calls)}][-1]")
+
+    def _replaced_by_a_working_record(self):
+        ids = []
+        for tier in ("durable", "working"):
+            added = self._mem("a", "add", tier, "lesson", f"{tier} wording of one plan")
+            self.assertEqual(added.returncode, 0, added.stderr)
+            ids.append(self._written_id(added))
+        self.assertEqual(self._mem("a", "supersede", ids[0], "--by", ids[1]).returncode, 0)
+        for name in "ab":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+        return ids
+
+    def _assert_chain_kept(self, ids):
+        for name in "ab":
+            connection = sqlite3.connect(self.stores[name] / "memory.db")
+            try:
+                self.assertEqual(connection.execute(
+                    "SELECT id,tier,status,superseded_by FROM records ORDER BY tier,status DESC").fetchall(),
+                    [(ids[0], "durable", "superseded", ids[1]), (ids[1], "durable", "active", None)], name)
+                self.assertEqual(connection.execute(
+                    "SELECT COUNT(*) FROM sync_conflicts WHERE resolved_by IS NULL").fetchone()[0], 0)
+            finally:
+                connection.close()
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_a_kept_replacement_reaches_an_older_release_before_it_expires(self):
+        ids = self._replaced_by_a_working_record()
+        self.assertEqual(self._on_day("a", -1, self.EXPIRING), [True, None])
+        self.assertEqual(self._on_day("b", 1, self.BEFORE_KEEPING, self.EXPIRING), [True, None])
+        self.assertEqual(self._on_day("a", 2, self.EXPIRING), [True, None])
+        self._assert_chain_kept(ids)
+        self.assertEqual(self._blocked_results("a") + self._blocked_results("b"), [])
+
+    def test_an_older_release_that_deleted_it_unreached_does_not_take_it_away(self):
+        ids = self._replaced_by_a_working_record()
+        self.assertEqual(self._on_day("a", -1, self.EXPIRING), [True, None])
+        remote, self.remote = self.remote, self.root / "missing-remote.git"
+        try:
+            self._on_day("b", 1, self.BEFORE_KEEPING, self.EXPIRING)
+        finally:
+            self.remote = remote
+        self.assertEqual([row[0] for row in self._rows("b")], [ids[0]])
+        for name in "bab":
+            self._on_day(name, 2, self.BEFORE_KEEPING if name == "b" else "None", self.EXPIRING)
+        self._assert_chain_kept(ids)
+        # The voided deletion is reported until the next change of that record, which settles it.
+        self.assertEqual(self._blocked_results("a"), ["blocked"])
+        self.assertEqual(self._mem("a", "reinforce", ids[1]).returncode, 0)
+        for name in "ab":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+            self.assertEqual(self._blocked_results(name), ["blocked-resolved"])
+
+    def test_two_devices_that_keep_it_on_different_days_agree(self):
+        ids = self._replaced_by_a_working_record()
+        remote, self.remote = self.remote, self.root / "missing-remote.git"
+        try:
+            self._on_day("a", -2, self.EXPIRING)
+            self._on_day("b", 0, self.EXPIRING)
+        finally:
+            self.remote = remote
+        for name in "aba":
+            self.assertEqual(self._on_day(name, 1, self.EXPIRING), [True, None])
+        self._assert_chain_kept(ids)
+
+    def _check_overlap_settles(self):
+        for name in "ba":
+            self.assertEqual(self._after_expiry(name, self.EXPIRING), [True, None])
+            self.assertEqual(self._rows(name), [])
+            self.assertEqual(set(self._blocked_results(name)), {"blocked-resolved"})
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_expiry_while_the_remote_is_unreachable_settles_on_return(self):
+        self._shared_working_records("first", "second")
+        self.assertEqual(self._after_expiry("a", self.EXPIRING), [True, None])
+        remote, self.remote = self.remote, self.root / "missing-remote.git"
+        try:
+            self.assertEqual(self._after_expiry("b", self.EXPIRING), [False, "remote-unavailable"])
+        finally:
+            self.remote = remote
+        self.assertEqual(self._rows("b"), [])
+        self._check_overlap_settles()
+
+    def test_expiries_that_already_voided_each_other_settle(self):
+        record_ids = self._shared_working_records("first", "second")
+        self.assertEqual(self._after_expiry("a", self.EXPIRING), [True, None])
+        self._after_expiry("b", "mem.lifecycle(apply=True, dup_scan=False)")
+        self.assertEqual(self._after_expiry("b", "mem._exchange_run_once(False)"),
+                         [False, "blocked-operations"])
+        self.assertEqual([row[0] for row in self._rows("b")], sorted(record_ids))
+        self._check_overlap_settles()
+
+    def test_failed_expiry_stops_the_exchange_before_it_publishes(self):
+        self._shared_working_records("first")
+        status = self._after_expiry(
+            "a", "(setattr(mem, 'lifecycle', None), mem._exchange_run_once(True), mem._LAST_SYNC_STATUS)[2]")
+        self.assertEqual((status["reason"], status["exit_code"]), ("local-phase-failed", 2))
+        self.assertEqual(status["phases"]["lifecycle"], "failed")
+        self.assertEqual(status["phases"]["remote-push"], "not-reached")
+
+    def test_a_join_counts_unread_operations_as_not_received(self):
+        # A newer device's operations this release cannot read were "joined (ok)" beside a missing memory.
+        mem = load_module("mem")
+        folded = {"phases": {"remote-fold": "ok"}, "quarantine_ids": [], "deferred_ids": []}
+        for status, received in (({}, True), ({"reason": "blocked-operations"}, True), ({"phases": {}}, False),
+                                 ({"quarantine_ids": ["a" * 64]}, False), ({"deferred_ids": ["b" * 64]}, False)):
+            with self.subTest(status=status), mock.patch.object(mem, "_sync_locked", return_value=1), \
+                    mock.patch.object(mem, "_LAST_SYNC_STATUS", {**folded, **status}):
+                self.assertIs(mem._join_exchange()["received"], received)
+
+    def _assert_access_dates_follow_the_fold(self, name):
+        mem, protocol = load_module("mem"), load_module("protocol_v2")
+        connection = sqlite3.connect(self.stores[name] / "memory.db")
+        try:
+            fold = protocol.fold_operations(mem._sync_envelopes(connection))
+            live = {row[0] for row in connection.execute("SELECT id FROM records")}
+            self.assertEqual(mem._lineage_access_times(connection, live),
+                             {rid: fold.records[rid]["last_accessed"] for rid in live})
+        finally:
+            connection.close()
+
+    def _check_change_beside_a_blocked_deletion(self, *command):
+        record_ids = []
+        for tier, word in (("working", "replaced"), ("durable", "replacing")):
+            added = self._mem("a", "add", tier, "lesson", f"{word} record of both servers")
+            self.assertEqual(added.returncode, 0, added.stderr)
+            record_ids.append(self._written_id(added))
+        replaced, replacing = record_ids
+        for name in "ab":
+            self._sync(name)
+        # Both servers delete the record apart: the deletions block each other.
+        for name in "ab":
+            self.assertEqual(self._mem(name, "delete", replaced).returncode, 0)
+        for name in "aba":
+            self._mem(name, "sync", "--json", remote=True)
+        # One keeps it, stating its own access date as earlier builds did here,
+        # and the other deletes it once more before hearing of that.
+        self.assertTrue(self._after_expiry(
+            "a", f"(setattr(mem, '_lineage_access_times', lambda *a, **k: {{}}), mem.graduate({replaced!r}))[1]"))
+        self.assertEqual(self._mem("b", "delete", replaced).returncode, 0)
+        for name in "baba":
+            self._mem(name, "sync", "--json", remote=True)
+        connection = sqlite3.connect(self.stores["a"] / "memory.db")
+        try:
+            connection.execute("UPDATE records SET last_accessed='2099-02-01'")
+            connection.commit()
+        finally:
+            connection.close()
+        for name in "ab":
+            self._assert_access_dates_follow_the_fold(name)
+
+        changed = self._mem("a", *(word.format(replaced=replaced, replacing=replacing) for word in command))
+        self.assertEqual(changed.returncode, 0, changed.stderr + changed.stdout)
+        for name in "aba":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+        self.assertEqual(self._record_states("a"), self._record_states("b"))
+        return {row[0]: row[2] for row in self._record_states("a")}, replaced, replacing
+
+    def test_supersede_beside_a_blocked_deletion_keeps_exchange_open(self):
+        states, replaced, replacing = self._check_change_beside_a_blocked_deletion(
+            "supersede", "{replaced}", "--by", "{replacing}")
+        self.assertEqual(states, {replaced: "superseded", replacing: "active"})
+
+    def test_delete_beside_a_blocked_deletion_keeps_exchange_open(self):
+        states, _, replacing = self._check_change_beside_a_blocked_deletion("delete", "{replaced}")
+        self.assertEqual(states, {replacing: "active"})
+
+    def test_merge_beside_a_blocked_deletion_keeps_exchange_open(self):
+        states, _, replacing = self._check_change_beside_a_blocked_deletion(
+            "merge", "--canonical", "{replacing}", "{replaced}", "{replacing}")
+        self.assertEqual(states, {replacing: "active"})
+
+    def test_inherited_access_date_is_the_one_the_fold_keeps(self):
+        base = load_module("mem")
+        protocol = load_module("protocol_v2")
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.execute("CREATE TABLE sync_objects (op_id TEXT, payload_bytes BLOB)")
+        connection.execute("CREATE TABLE sync_applied (op_id TEXT, result TEXT)")
+        connection.execute("CREATE TABLE sync_frontier (record_id TEXT, op_id TEXT)")
+
+        def put(op_id, result, mutation, heads):
+            payload = {"frontiers": [{"record_id": "r", "heads": heads}],
+                       "mutations": [{"record_id": "r", **mutation}]}
+            connection.execute("INSERT INTO sync_objects VALUES (?,?)",
+                               (op_id, protocol.canonical_bytes(payload)))
+            connection.execute("INSERT INTO sync_applied VALUES (?,?)", (op_id, result))
+
+        expiry = {"tombstone": {"action": "expire"}}
+        put("add", "folded", {"post_state": {"last_accessed": "2026-12-01"}}, [])
+        put("edit", "folded", {"post_state": {"last_accessed": "2026-12-09"}}, ["add"])
+        put("edit-apart", "local", {"post_state": {"last_accessed": "2026-12-11"}}, ["add"])
+        put("expired-b", "blocked:blocked-concurrency", expiry, ["add"])
+        put("expired-c", "blocked-resolved:blocked-concurrency:edit", expiry, ["add"])
+        put("expired-edit", "blocked:blocked-concurrency", expiry, ["edit"])
+        put("replaced", "blocked:blocked-supersession",
+            {"post_state": {"last_accessed": "2026-12-20"}}, ["edit"])
+        put("removed", "folded", expiry, ["edit"])
+        put("added-again", "local", {"post_state": {"last_accessed": "2026-12-15"}}, ["removed"])
+
+        for heads, expected in (
+                (["add"], "2026-12-01"),
+                (["expired-b", "expired-c"], "2026-12-01"),
+                # A newer state beside, or below, a blocked deletion of an older one.
+                (["edit", "expired-b"], "2026-12-09"),
+                (["expired-b", "expired-edit"], "2026-12-09"),
+                # A blocked replacement states a date the fold does not keep.
+                (["replaced"], "2026-12-09"),
+                (["added-again", "expired-b"], "2026-12-15"),
+                (["removed"], None),
+                (["edit", "edit-apart"], None)):
+            with self.subTest(heads=heads):
+                connection.execute("DELETE FROM sync_frontier")
+                connection.executemany("INSERT INTO sync_frontier VALUES ('r',?)",
+                                       [(head,) for head in heads])
+                self.assertEqual(base._lineage_access_times(connection, ["r"]),
+                                 {"r": expected} if expected else {})
+
     def test_doctor_json_is_read_only_and_includes_local_plus_sync_checks(self):
         legacy_store = self.root / "store-legacy-doctor"
         legacy_store.mkdir()
@@ -836,6 +1308,47 @@ assert calls[0] >= 2, calls
         with self.assertRaises(subprocess.CalledProcessError):
             git(self.remote, "show-ref", "--verify", REF)
 
+    def test_an_exchange_that_stopped_before_its_fold_is_finished_by_the_next(self):
+        kept = self._written_id(self._mem("a", "add", "durable", "lesson", "both servers hold this"))
+        for name in "ab":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+        self.assertEqual(self._mem("a", "delete", kept).returncode, 0)
+        received = self._written_id(self._mem("a", "add", "durable", "lesson", "received but not folded"))
+        self.assertEqual(self._sync("a")["status"], "remote-confirmed")
+        stopped = subprocess.run(
+            [sys.executable, "-c",
+             f"import os, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem\n"
+             "mem._apply_fold = lambda *args, **kwargs: os._exit(9)\nmem.sync(json_output=True)\n"],
+            cwd=self.project, env=self._environment("b", remote=True),
+            text=True, capture_output=True, timeout=60)
+        self.assertEqual(stopped.returncode, 9, stopped.stderr + stopped.stdout)
+        self.assertEqual([row[0] for row in self._rows("b")], [kept])
+
+        # The server keeps writing until the next exchange.
+        written = self._written_id(self._mem("b", "add", "durable", "lesson", "written after the stop"))
+        for name in "ba":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+            self.assertEqual([row[0] for row in self._rows(name)], sorted((received, written)))
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_a_write_during_the_readiness_check_does_not_refuse_the_exchange(self):
+        self._written_id(self._mem("a", "add", "durable", "lesson", "held before the check"))
+        checked = subprocess.run(
+            [sys.executable, "-c",
+             f"import subprocess, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem, protocol_v2, sync_v2\n"
+             "fold = protocol_v2.fold_operations\n"
+             "def busy(operations):\n"
+             f"    subprocess.run([sys.executable, {str(MEMORY_DIR / 'mem.py')!r}, 'add', 'durable', 'lesson',\n"
+             "                    'written while the check folds'], check=True, stdout=subprocess.DEVNULL)\n"
+             "    return fold(operations)\n"
+             "protocol_v2.fold_operations = busy\n"
+             "con = mem.get_con()\n"
+             "print(sync_v2.remote_readiness(con)['reason'], con.in_transaction)\n"],
+            cwd=self.project, env=self._environment("a", remote=True),
+            text=True, capture_output=True, timeout=60)
+        self.assertEqual(checked.stdout.split(), ["None", "False"], checked.stderr)
+        self.assertEqual(len(self._rows("a")), 2)
+
     def test_supersede_merge_delete_and_restore_converge(self):
         source = self._mem(
             "a", "add", "durable", "lesson", "superseded source state",
@@ -878,6 +1391,18 @@ assert calls[0] >= 2, calls
         self.assertFalse(
             {merge_ids[1], merge_ids[2]} & {row[0] for row in self._record_states("b")}
         )
+
+        for name in ("a", "b"):
+            previous = self._record_states(name)
+            rejected = self._mem(name, "restore", merge_ids[1])
+            self.assertEqual(rejected.returncode, 1, rejected.stderr + rejected.stdout)
+            self.assertIn("--include-superseded", rejected.stdout)
+            self.assertEqual(self._record_states(name), previous)
+        next_record = self._mem("b", "add", "durable", "lesson", "An independent decision after a merge.")
+        self.assertEqual(next_record.returncode, 0, next_record.stderr)
+        self._sync("b")
+        self._sync("a")
+        self.assertIn(self._written_id(next_record), {row[0] for row in self._record_states("a")})
 
         deleted = self._mem("a", "delete", merge_ids[0])
         self.assertEqual(deleted.returncode, 0, deleted.stderr + deleted.stdout)

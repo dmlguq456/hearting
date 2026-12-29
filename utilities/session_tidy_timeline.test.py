@@ -152,7 +152,7 @@ class PromptTimelineTests(unittest.TestCase):
 
     def test_the_writer_and_the_reader_agree_on_the_field_set(self):
         rows = self.prompt("필드", sid="fields")
-        self.assertEqual(sorted(rows[0]), ["answer", "at", "kind", "lines", "paste", "seq", "text"])
+        self.assertEqual(sorted(rows[0]), ["answer", "at", "kind", "lines", "paste", "said", "seq", "text"])
         self.assertEqual(json.loads(Path(titles.timeline_path("fields")).read_text()), rows[0])
 
 

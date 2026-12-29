@@ -20,7 +20,7 @@ import re
 import stat
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import artifact_admission
 import artifact_payload
@@ -89,7 +89,7 @@ PROVISIONAL_SEAL_WARNING = (
 COMPAT_OVERRIDE_NAME = "compat-override.json"
 INACTIVE_FALLBACK_ENV = "AGENT_ARTIFACT_INACTIVE_FALLBACK"
 ROOT_CLASSES = ("active", "inactive-with-legacy", "inactive-empty", "malformed")
-ACTIVATION_KINDS = ("approval", "bootstrap-empty-root")
+ACTIVATION_KINDS = ("approval", "bootstrap-empty-root", "bootstrap-legacy-root")
 RUNTIME_OWNED_EXACT = ("_scratch",)          # `.`-prefix is a separate predicate
 # CORE §3 derived read entrance (`utilities/artifact_entrance.py`). These are not
 # canonical records: admission, census and residue never take them as input, and
@@ -99,13 +99,13 @@ RUNTIME_OWNED_EXACT = ("_scratch",)          # `.`-prefix is a separate predicat
 # (`all-spec.*`) are the same kind of file.
 ENTRANCE_NAMES = ("README.md", "index.html", "all-campaigns.md", "all-campaigns.html",
                   "recent-route-reports.md", "recent-route-reports.html",
-                  "all-spec.md", "all-spec.html")
+                  "all-spec.md", "all-spec.html", "all-deliverables.md", "all-deliverables.html")
 # CORE §3 root documents that a person or a session writes (`backlog.md` and its closed record
 # `backlog-closed.md`). Not canonical records: admission, census and residue never take them as input,
 # and Hearting only reads them. They are not entrance files (Hearting does not rewrite them), so they
 # stay out of ENTRANCE_NAMES. The older dated `backlog-closed-*.md` files are not in this tuple: they
 # are read-only history, and residue keeps counting them as it did.
-ROOT_DOCUMENT_NAMES = ("backlog.md", "backlog-closed.md")
+ROOT_DOCUMENT_NAMES = ("backlog.md", "backlog-closed.md", "board.md")   # (12-08: the project's memo board the panel shows)
 COMPAT_OVERRIDE_FIELDS = ("schema_version", "contract", "canonical_root",
                           "reason", "issuer", "created_at", "expires_at")
 WAIVER_FIELDS = ("reason", "issuer", "created_at", "expires_at")
@@ -199,7 +199,17 @@ SUPPORT_SEGMENTS = frozenset({"_internal", "shards"})
 # Folders whose files are work records or copies, never the reader's document itself,
 # whatever their name: work logs, verification evidence, snapshots and support material.
 RECORD_SEGMENTS = frozenset({"dev_logs", "test_logs", "evidence", "versions"}) | SUPPORT_SEGMENTS
+# The same, and the folders for what a run leaves behind (CORE §3 raw data kinds, run logs, working
+# leftovers).  A document in one is not there for a reader, so a bundle may hold it (§47 D-139).  Every
+# `checkpoints*` name counts (`is_byproduct_folder`).  `outputs` is not here: readers show what is in it.
+BYPRODUCT_SEGMENTS = RECORD_SEGMENTS | frozenset({
+    "raw-results", "checkpoints", "ckpt", "logs", "runs", "stdout", "stderr", "cache", "tmp", "scratch"})
+DOCUMENT_SUFFIXES = (".md", ".html", ".htm", ".pdf", ".docx", ".pptx")
 _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+def is_byproduct_folder(name: str) -> bool:
+    return name in BYPRODUCT_SEGMENTS or name.startswith("checkpoints")
 
 
 class ProducerError(Exception):
@@ -240,6 +250,22 @@ def _read_json(path: Path) -> Optional[Dict[str, Any]]:
     except (OSError, ValueError, UnicodeError):
         return None
     return value if isinstance(value, dict) else None
+
+
+# They wait for the file server. Opens a second there (2026-12-24): 13,700 with 8, 24,000 with 16,
+# 36,700 with 32, and 29,900 with 64, where another process's open takes three times as long.
+# 16, so that two scans at once stay at 32.
+_READERS = 16
+
+
+def _read_many(read: Callable[[Any], Any], items: Iterable[Any]) -> List[Any]:
+    """`[read(item) for item in items]`, several at a time.
+
+    On a network share a read whose attributes the client no longer remembers waits for a round trip, and a
+    scan of the root is thousands of them in a row. `read` only reads: it takes no lock and writes nothing."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(_READERS) as pool:
+        return list(pool.map(read, items))
 
 
 def _fsync_dir(path: Path) -> None:
@@ -760,11 +786,11 @@ def _admitted_cycle_rows(root: Path, cycle_id: str) -> Tuple[Mapping[str, Any], 
             (raw.get("cycles") or {}).get(cycle_id) or {})
 
 
-def read_cycle_record(root: Path, cycle_id: str) -> Optional[Dict[str, Any]]:
+def read_cycle_record(root: Path, cycle_id: str, *, recover_missing: bool = True) -> Optional[Dict[str, Any]]:
     if not artifact_identity.is_well_formed(cycle_id, "cycle"):
         return None
     record = _read_json(cycle_record_path(root, cycle_id))
-    if record is not None:
+    if record is not None or not recover_missing:
         return record
     # A producer record is a cache. Read the already admitted revision if the
     # cache was removed; this recovers a past result, never a new PASS.
@@ -1017,13 +1043,37 @@ def _artifact_index_observation(root: Path, *, cycle_id: str | None = None,
         routes_valid=observed.routes_valid if route_key is not None else True)
 
 
-def list_cycle_records(root: Path, *, route_ids=None) -> List[Dict[str, Any]]:
+def cycle_records_before_lock(root: Path) -> Dict[str, Tuple[int, Dict[str, Any]]]:
+    """Every cycle record with the inode its name had, for `list_cycle_records(prior=...)`.
+
+    Read before the admission lock is taken: a root holds thousands of these files."""
+    directory = producer_dir(root) / "cycles"
+    held = {}
+    for name, inode in directory_record_index._listing(directory, ()).items():
+        value = _read_json(directory / name)
+        if value is not None:
+            held[name] = (inode, value)
+    return held
+
+
+def list_cycle_records(root: Path, *, route_ids=None, prior=None) -> List[Dict[str, Any]]:
+    """`prior` (`cycle_records_before_lock`) keeps a record whose name still has its inode.
+
+    A record is replaced whole, never rewritten in place, so one listing of the directory
+    tells which names to read again."""
     directory = producer_dir(root) / "cycles"
     rows: List[Dict[str, Any]] = []
     if route_ids is not None:
         route_ids = set(route_ids)
         rows = directory_record_index.select(directory, route_ids, kind="cycle-routes",
                                               classify=directory_record_index.cycle_keys, read_json=_read_json)
+    elif prior is not None:
+        for name, inode in sorted(directory_record_index._listing(directory, ()).items()):
+            seen, value = prior.get(name, (None, None))
+            if seen != inode:
+                value = _read_json(directory / name)
+            if value is not None:
+                rows.append(value)
     else:
         for entry in sorted(directory.iterdir(), key=lambda p: p.name) if directory.is_dir() else []:
             if entry.suffix == ".json" and entry.name != ".cycle-routes-index.json":
@@ -1097,8 +1147,8 @@ def _campaigns_by_key(root: Path, key: str) -> List[Dict[str, Any]]:
     if not campaigns.is_dir():
         return []
     rows = []
-    for entry in artifact_locator.iter_campaign_dirs(root):
-        record = _read_json(entry / "campaign.json")
+    entries = list(artifact_locator.iter_campaign_dirs(root))
+    for entry, record in zip(entries, _read_many(lambda item: _read_json(item / "campaign.json"), entries)):
         if record and record.get("key") == key:
             folded = artifact_campaign.fold_campaign(root, entry / "campaign.json", record)
             folded["_campaign_path"] = str(entry / "campaign.json")
@@ -1151,6 +1201,7 @@ def activate(
     approval_receipt_sha256: Optional[str] = None,
     activation_kind: str = "approval",
     adopt_existing_identity: bool = False,
+    opened_by_route_id: Optional[str] = None,
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
     root = Path(root).resolve()
@@ -1205,6 +1256,7 @@ def activate(
             "w7": dict(w7 or {}),
             "approval_receipt_sha256": approval_receipt_sha256,
             "activation_kind": activation_kind,
+            **({"opened_by_route_id": opened_by_route_id} if opened_by_route_id else {}),
         }
         _ensure_dir(producer_dir(root))
         _write_exclusive(cutover_path(root), _json_bytes(body), 0o600)
@@ -1273,6 +1325,29 @@ def _read_pass_entry(name: str, factory):
     return scope[name]
 
 
+def _campaign_folders(root: Path, campaigns: Path, campaign_id: str) -> List[Path]:
+    """Every folder in ``campaigns/`` whose ``campaign.json`` names ``campaign_id`` now.
+
+    A folder stays closed only when the index lists it for another campaign, and only while the folder
+    the index lists for this one proves itself; otherwise every folder is read. One the index does not
+    list (new, renamed, copied) is always read, so a second folder with this id is still seen."""
+    with os.scandir(campaigns) as entries:
+        folders = [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
+
+    def naming_it(names: Iterable[str]) -> List[Path]:
+        return [campaigns / name for name in names
+                if (_read_json(campaigns / name / "campaign.json") or {}).get("campaign_id") == campaign_id]
+
+    listed = artifact_locator.indexed_campaign_folders(root)
+    own = listed.pop(campaign_id, None)
+    if own in folders:
+        others = set(listed.values()) - {own}
+        matches = naming_it(name for name in folders if name not in others)
+        if campaigns / own in matches:
+            return matches
+    return naming_it(folders)
+
+
 def _record_cycle_manifest_path(root: Path, record: Mapping[str, Any], *,
                                 missing_if_reused: bool = False) -> Optional[Path]:
     """Resolve the manifest; a no-lineage caller may treat another cycle as absent."""
@@ -1292,12 +1367,7 @@ def _record_cycle_manifest_path(root: Path, record: Mapping[str, Any], *,
         raise ProducerError("sealed-cycle-state-unknown", exc.detail or exc.code) from exc
     matches = []
     if campaigns.is_dir() and not campaigns.is_symlink():
-        for candidate in campaigns.iterdir():
-            if candidate.is_symlink() or not candidate.is_dir():
-                continue
-            campaign = _read_json(candidate / "campaign.json")
-            if campaign is not None and campaign.get("campaign_id") == campaign_id:
-                matches.append(candidate)
+        matches = _campaign_folders(root, campaigns, campaign_id)
     if len(matches) != 1:
         raise ProducerError(
             "sealed-cycle-state-unknown",
@@ -1416,10 +1486,10 @@ def _published_cycle_state(root: Path, record: Mapping[str, Any]) -> str:
     return manifest_state
 
 
-def _earlier_documents(root: Path, cycle_id: str, document: Mapping[str, Any]) -> List[Mapping[str, Any]]:
-    """The cycle's preserved documents other than `document` itself."""
-    return [old for _raw, old in artifact_lifecycle.read_manifest_snapshots(root, cycle_id)
-            if old.get("manifest_revision_id") != document.get("manifest_revision_id")]
+def _earlier_documents(root: Path, cycle_id: str, *documents: Mapping[str, Any]) -> Iterable[Mapping[str, Any]]:
+    """The cycle's preserved documents other than `documents` themselves, one in memory at a time."""
+    return artifact_lifecycle.earlier_documents(
+        root, cycle_id, without=[document.get("manifest_revision_id") for document in documents])
 
 
 # ---------------------------------------------------------------------------
@@ -1477,7 +1547,8 @@ def _reference_path(root: Path, kind: str, ref_id: str) -> Path:
 # lines: of the campaign's runtime record) until the next trigger hands it over.
 #
 # A move or a deletion made by hand (a folder renamed, carried to another campaign or
-# removed) is found by the next listing, begin or campaign close: `reconcile_root`
+# removed) is found by the next begin that uses the place, the next first close in that
+# campaign, or a campaign close: `reconcile_root`
 # reads the folders, sees which cycle and campaign IDs sit where, and makes the
 # records say the same.  It uses the one procedure the commands use, so a command that
 # stopped half way is finished by the next look.
@@ -1591,12 +1662,17 @@ class _LayoutScan:
         return found
 
 
-def _folder_cycle_id(folder: Path, manifest: Optional[Mapping[str, Any]] = None) -> Optional[str]:
-    """The surviving identity, shared by the scan and its locked confirmation."""
+def _folder_cycle_id(folder: Path, manifest: Optional[Mapping[str, Any]] = None, *,
+                     damaged: Optional[Set[Path]] = None) -> Optional[str]:
+    """The surviving identity, shared by the scan and its locked confirmation.
+
+    A `.cycle.json` that cannot be read is passed over for the manifest; `damaged` receives its folder."""
     try:
         binding = artifact_locator.read_cycle_binding(folder)
     except artifact_locator.LocatorError:
         binding = None
+        if damaged is not None:
+            damaged.add(folder)
     if binding is not None:
         return binding["cycle_id"]
     document = manifest if manifest is not None else (_read_json(folder / "manifest.json") or {})

@@ -2,10 +2,10 @@
 
 ```text
 # Full document-artifact audit
-/audit 2026-05-06_se-seminar-tfenhancer
+/audit 2026-01-15_example-report
 
 # Facts-only audit after many refine cycles
-/audit 2026-05-06_se-seminar-tfenhancer --scope facts
+/audit 2026-01-15_example-report --scope facts
 
 # Research-card consistency audit
 /audit speech-enhancement-trends --scope facts
@@ -19,13 +19,13 @@
   and does every claim in §5 rest on a table in §4? Report each section.
 
 # Compatibility spelling; audits always end with the report
-/audit 2026-05-06_se-seminar-tfenhancer --report-only
+/audit 2026-01-15_example-report --report-only
 ```
 
 ## Post-Audit Checklist
 
 The audit ends with the report. If corrections are explicitly requested, use the existing code or refine flow with the report as input:
 
-1. Any 🔴 issue → invoke `/autopilot-refine "<fix prompt suggested by audit log>"` or `/autopilot-code --mode dev "<fix>"`.
+1. Any 🔴 issue → invoke `/autopilot-refine "<fix prompt suggested by audit log>"` or `/autopilot-code "<fix>"`.
 2. 🟡 only → defer or batch-fix by user judgment.
 3. Clean → no further action.

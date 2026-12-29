@@ -302,7 +302,7 @@ const a=src.indexOf('function routeFirst(t){'),b=src.indexOf('\n}\n',a);
 if(a<0||b<0)throw new Error('routeFirst not found');
 const out={};
 for(const mode of ['throws','frame','none']){
-  const ctx={routePopup:null,sid:'s',popupKeys:{ROUTE:'k'},panelModel:{route_read_at:7},cellWidth:null,displayConfiguration:{},terminalBackground:'',Math,Number,
+  const ctx={routePopup:null,sid:'s',popupKeys:{ROUTE:'k'},panelModel:{route_read_at:7},cellWidth:null,displayConfiguration:{},terminalBackground:'',panelBackground:()=>'',panelGroundColor:()=>'',Math,Number,
     panelView:{routePageFirst:()=>{if(mode==='throws')throw new TypeError('(parts||[]).map is not a function');return mode==='frame'?{rows:[['FRAME']],hits:[],routes:['r']}:null;},
                routeFramed:()=>true,routesBody:()=>({rows:[['BOX']],hits:[],routes:['r']})}};
   vm.createContext(ctx);vm.runInContext(src.slice(a,b+2),ctx);
@@ -321,7 +321,7 @@ const fs=require('fs'),vm=require('vm'),path=require('path'),assert=require('nod
 const src=fs.readFileSync(path.join(process.argv[1],'host.cjs'),'utf8');
 const a=src.indexOf('function routeFirst(t){'),b=src.indexOf('\n}\n',a);
 const run=(popup,framed,drawn)=>{
-  const ctx={routePopup:popup,sid:'s',popupKeys:{ROUTE:'k'},panelModel:{},cellWidth:null,displayConfiguration:{},terminalBackground:'',Math,Number,
+  const ctx={routePopup:popup,sid:'s',popupKeys:{ROUTE:'k'},panelModel:{},cellWidth:null,displayConfiguration:{},terminalBackground:'',panelBackground:()=>'',panelGroundColor:()=>'',Math,Number,
     panelView:{routePageFirst:()=>drawn?{rows:[[{text:'X'}]],hits:[],routes:['r']}:null,routeFramed:()=>framed,routesBody:()=>({rows:[[{text:'BOX'}]],hits:[],routes:['r']})}};
   vm.createContext(ctx);vm.runInContext(src.slice(a,b+2),ctx);return ctx.routeFirst({width:120,open:'r',page:true}).framed;};
 const cached=first=>({sid:'s',width:120,open:'r',key:'k',page:true,rows:[[{text:first}]],hits:[],routes:['r'],at:1});

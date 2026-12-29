@@ -56,16 +56,17 @@ function model(o={}){
       paint:{glyph:t('⠏','g_spin'),harness:t('claude','hb_claude'),model_text:t('Opus 5.5','hb_claude'),effort:t('xhigh','dim'),ctx:t('52%','lvl_g'),gauge5:[t('━━━','lvl_g'),t('──'),t(' '),t('52%','lvl_g')]}}]:[],
     messages:o.messages===0?[]:MSG.slice(-(o.messages??7)),
     memory_items:o.mem===false?[]:[{kind:'decision',age:'10m',text:'접기 단추는 펼침 단추와 같은 자리',tier:'durable',scope:'project'},{kind:'lesson',age:'2h',text:'점멸은 1초 박자로',tier:'working',scope:'global'}],
-    tidy_notice:o.tidy||'',tidy_quiet:o.quiet===true};
+    tidy_notice:o.tidy||'',tidy_quiet:o.quiet===true,memory_new:o.memory_new||0,messages_new:o.messages_new||0,...(o.usage?{usage:['claude','codex'].map(harness=>({harness,parts:[t('7d ','dim'),t('61%','lvl_y')]}))}:{})};
 }
 // (11-28: each waiting question one row, `◑ 답 대기 · <its first line>`; no choices row.)
 const brief=()=>({count:1,answerable:true,label:'QUESTIONS',waits:[{word:'답 대기',answerable:true,open:'S4:t@r',line:[t('MESSAGES 몇 건까지 보일까요?','loc_repo')]}]});
-const draw=(o={})=>view.render({width:o.width??50,height:o.height??46,side:o.side??true,model:model(o),state:o.state||'working',harness:'claude',
+const draw=(o={})=>view.render({width:o.width??50,height:o.height??46,side:o.side??true,tab:o.tab,model:model(o),state:o.state||'working',harness:'claude',
   frame:o.frame??1000,since:o.since??990,brief:o.question===false?undefined:brief,sent:()=>[],cellWidth:cells,
   configuration:{side_width:50,rule_motion:o.motion||'rule',theme:o.theme||'terminal',position:o.position||'right'},folded:!!o.folded});
 const lines=v=>v.rows.map(str);
-// The rows between the MESSAGES head and the MEM head (inside the frame).
-function section(v){const ls=lines(v).map(l=>l.slice(2,-2)),a=ls.findIndex(l=>l.startsWith('MESSAGES')),b=ls.findIndex(l=>l.startsWith('MEM'));
+// The rows between the MESSAGES head and the MEM head (inside the frame). 12-01: MESSAGES stands in the requests tab (MEM in the records tab), so it
+// ends at the thin rule over the last row when no MEM follows.
+function section(v){const ls=lines(v).map(l=>l.slice(2,-2)),a=ls.findIndex(l=>l.startsWith('MESSAGES')),b=ls.findIndex((l,i)=>i>a&&i<ls.length-2&&(l.startsWith('MEM')||/^─+$/.test(l)));
   return a<0?null:{head:ls[a],rows:ls.slice(a+1,b<0?ls.length-2:b),at:a};}
 // 11-26 (panel B): the bottom layout keeps the two-row message; its rows between the `messages` head and the quota row.
 function bsection(v){const ls=lines(v).map(l=>l.slice(2,-2)),a=ls.findIndex(l=>l.startsWith('messages'));
@@ -92,24 +93,28 @@ class PanelPolish1116Test(unittest.TestCase):
         return result.stdout
 
     # 1 ---------------------------------------------------------------------------------------------------------
-    def test_messages_take_two_rows_each_three_at_most(self):
+    def test_messages_take_a_row_or_two_each_five_at_most(self):
         # 11-26 (panel B): the side panel's message is one row (arrow, number, body, time at the right); the two-row form (head, then the first line two cells in) is the bottom layout's.
+        # 12-02 (the person: "요청에서 메시지도 마찬가지 맥락으로"): five in the requests tab, a long body going on to a second row two cells further in.
         out = self.node(r"""
-const v=draw(),m=section(v);
+const v=draw({tab:'requests'}),m=section(v);
 assert(m,lines(v).join('\n'));
-assert.match(m.head,/^MESSAGES \+4 +›$/,m.head);
-// Three messages (11-20: three at most, the person: "MESSAGE도 최대 3개 정도로 다시 줄이고"), one row each, the newest last; no harness, kind or delivery word on the row.
-assert.equal(m.rows.length,3,m.rows.join('\n'));
-assert.deepEqual(m.rows.map(x=>x.replace(/ +/g,' ').trim()),['← [12] 시험 통과, CI 기다리는 중 09:52','← [e7] 세 안 중 권장안이 가장 낫습니다 10:03','→ [12] 고맙습니다 10:05'],m.rows.join('\n'));
+assert.match(m.head,/^MESSAGES \+2 +$/,m.head);
+// Five messages (three from 11-20, the person: "MESSAGE도 최대 3개 정도로 다시 줄이고"; five since 12-02), the newest last; no harness, kind or delivery word on a row.
+// A long body breaks at a blank past the first row's first third and goes on two cells further in, `…` where it goes on; the time stays on the first row.
+assert.equal(m.rows.length,7,m.rows.join('\n'));
+assert.deepEqual(m.rows.map(x=>x.replace(/ +/g,' ').trim()),['← [73] 그림 두 장 보냈습니다. 하나는 09:31','50칸, 하나는 40칸, 둘 다 합성 값으로 그렸…','→ [e7] 접기 단추 자리 세 안 비교 09:40','부탁합니다',
+  '← [12] 시험 통과, CI 기다리는 중 09:52','← [e7] 세 안 중 권장안이 가장 낫습니다 10:03','→ [12] 고맙습니다 10:05'],m.rows.join('\n'));
 assert(m.rows.every(x=>!/opencode|codex|report|reply|not delivered/.test(x)&&cells(x)===46),m.rows.join('\n'));
+assert(/^ {3}\S/.test(m.rows[1])&&/^ {3}\S/.test(m.rows[3]),m.rows.join('\n'));
 // The looks: the arrow in its direction's color, the number and the body in the body color, the time at the right dim.
 const row=v.rows.find(r=>str(r).includes('← [12] 시험 통과'));
 const look=s=>row.find(p=>p.text.includes(s));
 assert.equal(look('←').foreground,150);assert.equal(look('[12]').foreground,253);assert.equal(look('시험').foreground,253);
 assert.equal(row.findLast(p=>p.text.includes('09:52')).dim,true);assert(/09:52 *$/.test(str(row).slice(2,-2)),str(row));
 // A press on any of its rows opens the popup.
-const top=v.rows.findIndex(r=>str(r).includes('MESSAGES +4'));
-for(let y=top;y<=top+3;y++)assert(v.hits.some(h=>h.row===y&&h.action==='popup:MESSAGES'),'row '+y);
+const top=v.rows.findIndex(r=>str(r).includes('MESSAGES +2'));
+for(let y=top;y<=top+7;y++)assert(v.hits.some(h=>h.row===y&&h.action==='popup:MESSAGES'),'row '+y);
 // The bottom layout keeps the two-row form: the head (harness, time, kind, a sent one's state), then the first line two cells in; its looks as before.
 const w=draw({side:false,width:100,height:24}),b=bsection(w);
 assert(b&&/^messages \+4 /.test(b.head),lines(w).join('\n'));
@@ -124,29 +129,32 @@ const bbody=w.rows.find(r=>str(r).includes('시험 통과'));assert.equal(bbody.
 const late=w.rows.find(r=>str(r).includes('not delivered'));assert.equal(late.find(p=>p.text==='not delivered').foreground,186);
 console.log(JSON.stringify({rows:m.rows.length,bottom:rows.length}));
 """)
-        self.assertIn('"rows":3,"bottom":6', out)
+        self.assertIn('"rows":7,"bottom":6', out)
 
     def test_short_of_rows_a_message_folds_to_one_row_before_fewer_show(self):
         # 11-26 (panel B): beside the native area a message is always one row, so there is no fold: every height from the person's 46 rows down keeps all
         # three until the rule over the last row has gone, then fewer show down to the newest one; the newest stay. The fold (two rows to one, then fewer)
-        # is the bottom layout's: 100 columns, every height from 24 down.
+        # is the bottom layout's: 100 columns, every height from 24 down. (12-02: with tabs no rule stands over the last row at any height: test 6.)
+        # (12-02: five in the requests tab, a long one on two rows: short of rows the second rows go first, then fewer show.)
         out = self.node(r"""
 const seen=[];
-for(let h=46;h>=18;h--){
-  const v=draw({height:h}),m=section(v),ls=lines(v),rule=/^│ ─+ │$/.test(ls[ls.length-3]);
+for(let h=46;h>=12;h--){
+  const v=draw({height:h,tab:'requests'}),m=section(v),ls=lines(v),rule=/^│ ─+ │$/.test(ls[ls.length-3]);
   if(!m){seen.push({h,count:0,rule});continue;}
-  assert(m.rows.every(x=>!/^  \S/.test(x)&&/^ [←→] \[/.test(x)),'one-row form '+h+'\n'+m.rows.join('\n'));
-  seen.push({h,count:m.rows.length,rule,newest:m.rows.at(-1)});
+  assert(m.rows.every(x=>/^ [←→] \[/.test(x)||/^ {3}\S/.test(x)),'a row or two '+h+'\n'+m.rows.join('\n'));
+  const heads=m.rows.filter(x=>/^ [←→] \[/.test(x));
+  seen.push({h,count:heads.length,seconds:m.rows.length-heads.length,rule,newest:heads.at(-1)});
 }
 let sawFewer=false,ruleGone=false;
 for(const s of seen){
   if(!s.rule)ruleGone=true;
   if(s.count<3)assert(ruleGone,JSON.stringify(s));
+  if(s.seconds)assert.equal(s.count,5,JSON.stringify(s));
   if(s.count&&s.count<3)sawFewer=true;
   if(s.count)assert.match(s.newest,/\[12\]/,JSON.stringify(s));
 }
 assert(sawFewer,JSON.stringify(seen));
-assert.deepEqual([seen[0].count,seen[0].rule],[3,true]);
+assert.deepEqual([seen[0].count,seen[0].seconds,seen[0].rule],[5,2,false]);assert(seen.every(s=>!s.rule),JSON.stringify(seen));
 // The section stands at one row (the newest message) where rows are the shortest of these heights.
 assert.equal(seen.at(-1).count,1,JSON.stringify(seen.at(-1)));
 // The bottom layout: two rows each while they fit, then every message in the one-row form while all three stay, then fewer, down to the newest.
@@ -168,8 +176,8 @@ console.log(JSON.stringify(seen.map(s=>[s.h,s.count,s.rule?1:0])));
 
     def test_three_messages_and_none_hidden_read_whole(self):
         self.node(r"""
-const v=draw({messages:3}),m=section(v);
-assert.match(m.head,/^MESSAGES +›$/,m.head);
+const v=draw({messages:3,tab:'requests'}),m=section(v);
+assert.match(m.head,/^MESSAGES +$/,m.head);
 // 11-26 (panel B): one row each.
 assert.equal(m.rows.length,3,m.rows.join('\n'));
 assert(m.rows.every(x=>/^ [←→] \[/.test(x)),m.rows.join('\n'));
@@ -187,17 +195,17 @@ const sentLines=b=>b.sent().map(r=>r.map(x=>x.text).join(''));
   const n={id:'n',revision:'r',answerable:true,questions:[{id:'q',question:'NEXT_Q',choices:['One']}]};
   const b=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
   b.update([a,n]);b.enter();b.input(Buffer.from('\x1b[B\r'));await tick();
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);
   // Its session has it within seconds: the line stays (it went here before), and the panel keeps asking for it.
   now+=5000;b.update([{...a,answerable:false,request_state:'received'},n]);
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);assert.deepEqual(b.references().map(x=>x.id),['a','n']);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);assert.deepEqual(b.references().map(x=>x.id),['a','n']);
   now+=60000;b.update([{...a,answerable:false,request_state:'applied'},n]);
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);
   // A next question comes: the line keeps its place first, the next question after it (the existing order).
   b.update([{...a,answerable:false,request_state:'applied'},n,{id:'m',revision:'r',answerable:true,questions:[{id:'q',question:'THIRD_Q',choices:['X']}]}]);
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);assert.match(JSON.stringify(b.summary()),/NEXT_Q/);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);assert.match(JSON.stringify(b.summary()),/NEXT_Q/);
   // Nine minutes after it was sent it still stands; past ten it goes at the next paint and the next update.
-  now+=(9*60-65)*1000;assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);
+  now+=(9*60-65)*1000;assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);
   now+=61000;assert.deepEqual(sentLines(b),[]);
   b.update([{...a,answerable:false,request_state:'applied'},n]);assert.deepEqual(b.references().map(x=>x.id),['n']);
   // A delivery that failed still brings the question back with its word.
@@ -220,9 +228,9 @@ const sentLines=b=>b.sent().map(r=>r.map(x=>x.text).join(''));
   const a={id:'a',revision:'r',answerable:true,questions:[{id:'q',question:'FIRST_Q',choices:['Alpha','Beta']}]};
   const b=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
   b.update([a]);b.enter();b.input(Buffer.from('\x1b[B\r'));await tick();
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);
   b.update([{...a,answerable:false,request_state:'received'}]);
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);
   // The clock goes an hour back: the sent moment is ahead of now, so the line has no age to keep it.
   now-=60*60*1000;
   assert.deepEqual(sentLines(b),[]);
@@ -355,6 +363,7 @@ assert(lines(fl)[0].includes('⚠ [정리] 압축 실패'),lines(fl)[0]);
 
         def project(notice, level, upgrade=''):
             with mock.patch.object(session_tidy, 'waiting_notice_display', return_value=(notice, [], level)), \
+                    mock.patch.object(session_tidy, 'stage_notice_display', return_value=('', [])), \
                     mock.patch.object(human_wait_state, 'cached_view', return_value=view), \
                     mock.patch.object(human_wait_state, 'cached_statusline', return_value=((0, 0), '')):
                 return shell.panel_projection('claude', sid, columns=50, rows=46, upgrade_note=upgrade)['panel']
@@ -367,19 +376,91 @@ assert(lines(fl)[0].includes('⚠ [정리] 압축 실패'),lines(fl)[0]);
             panel = project('', '', note)
             self.assertEqual((panel['tidy_quiet'], panel['tidy_notice']), (True, ui_text('session_shell.upgrade_' + note)))
 
+    def test_memory_new_counts_since_last_input(self):
+        # 12-14: the records tab's dot reads the same basis as messages_new —
+        # shown records saved after the person's last input; an unreadable
+        # save time never counts (no dot).
+        import session_shell as shell
+        display = {"human": {"at": 1000.0}}
+        items = [{"at": 999.0}, {"at": 1000.0}, {"at": 1001.0}, {"at": None}, {}, {"at": "soon"}]
+        self.assertEqual(shell.memory_since_input(items, display), 1)
+        self.assertEqual(shell.memory_since_input(items, {}), 3)
+        self.assertEqual(shell.memory_since_input([], display), 0)
+        # The producer's rows carry the saved epoch the count reads.
+        from fleet.session_panel import session_memory_items
+        rows = session_memory_items({"memory_recent": [
+            {"ts": "2026-12-14T03:00:00+00:00", "type": "decision", "headline": "새 결정",
+             "tier": "durable", "scope": "project"},
+            {"ts": "없음", "type": "fact", "headline": "시각 없음"}]})
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(type(row["at"]) in (int, float) for row in rows[:1]))
+        self.assertIsNone(rows[1]["at"])
+
+    def test_records_tab_dot_follows_memory_new(self):
+        # 12-14: a green dot after 기록 while memories are new; short of cells
+        # the records dot goes before the requests dot (the count stays).
+        out = self.node(r"""
+const tabLine=o=>lines(draw(o)).find(l=>/작업/.test(l)&&/기록/.test(l));
+let l=tabLine({memory_new:2});
+assert.match(l,/기록•/,l);
+l=tabLine({memory_new:0});
+assert(!/기록•/.test(l),l);
+l=tabLine({memory_new:2,width:36,route:true});
+assert.match(l,/작업 \d/,l);
+const narrow=tabLine({memory_new:2,messages_new:2,width:24});
+assert(!/기록•/.test(narrow),narrow);
+assert.match(narrow,/소통•/,narrow);
+""")
+        self.assertEqual(out, "")
+
+    def test_the_projection_carries_the_tidy_stage(self):
+        # 12-14: while no result waits, the same one line carries the tidy stage
+        # (quietly, unwrapped); a finished result still wins over the stage.
+        import session_shell as shell
+        import session_tidy
+        import human_wait_state
+        sid = '00000000-0000-4000-8000-000000001116'
+        view = {'route_panels': {}, 'items': [], 'by_session': {}}
+        done = '[정리] 묶음 b-1: 추가 2 · 갱신 0 — 되돌리기: mem tidy-undo b-1'
+        stages = ('카드 저장됨 — /compact 예약, 입력창 비면 입력',
+                  '/compact 입력됨 — 압축 확인 중',
+                  '압축 확인됨 — 이어서해 전송 대기')
+
+        def project(notice, level, stage):
+            with mock.patch.object(session_tidy, 'waiting_notice_display', return_value=(notice, [], level)), \
+                    mock.patch.object(session_tidy, 'stage_notice_display', return_value=(stage, [])), \
+                    mock.patch.object(human_wait_state, 'cached_view', return_value=view), \
+                    mock.patch.object(human_wait_state, 'cached_statusline', return_value=((0, 0), '')):
+                return shell.panel_projection('claude', sid, columns=50, rows=46)['panel']
+
+        for stage in stages:
+            panel = project('', '', stage)
+            self.assertEqual((panel['tidy_quiet'], panel['tidy_notice']), (True, stage))
+        panel = project(done, 'done', stages[1])
+        self.assertEqual(panel['tidy_notice'], shell.quiet_notice_line(done))
+
     # 6 ---------------------------------------------------------------------------------------------------------
     def test_a_thin_rule_parts_the_bottom_sections_from_the_last_row(self):
         self.node(r"""
-for(const o of [{},{messages:0},{mem:false}]){
-  const v=draw(o),ls=lines(v),n=ls.length;
+// 12-01: the bottom sections now stand in tabs; MESSAGES is the requests tab's (it stands at the bottom), MEM the records tab's (top-anchored under
+// QUESTIONS). 12-02 (review of the tabs): a rule over the last row in the requests tab alone moved RESOURCES from tab to tab, so with tabs a backend that
+// sends no usage (5h/7d alone, as here) draws none; what parts the bottom from the last row is the USAGE head (the rule became it, 11-16), in every tab.
+{
+  const v=draw({tab:'requests'}),ls=lines(v),n=ls.length;
   assert.match(ls[n-2],/5h 23% │ 7d 61%/,ls.join('\n'));
-  assert.match(ls[n-3],/^│ ─{46} │$/,ls.join('\n'));
-  // The section heads' rule: its look (dim, the messages role).
-  const rule=v.rows[n-3].find(p=>/^─+$/.test(p.text));assert(rule&&rule.dim===true,JSON.stringify(v.rows[n-3]));
-  assert.match(ls[n-4],o.mem===false?/[^─]/:/^│  ◇ 2h lesson 점멸은 1초 박자로/,ls[n-4]);   // 11-20: a record is one row
+  assert(!/^│ ─{46} │$/.test(ls[n-3]),ls.join('\n'));
+  assert.match(ls[n-3],/^│  → \[12\] 고맙습니다/,ls[n-3]);   // the newest message is the row over the last row
+  const usage=['work','requests','records'].map(tab=>draw({tab,usage:true})),uls=usage.map(lines);
+  const at=uls.map(ls=>ls.findIndex(l=>/^│ USAGE +│$/.test(l)));
+  assert(at[0]>0&&at.every(i=>i===at[0])&&uls.every(ls=>/^│ claude /.test(ls[at[0]+1])&&/^│ ─{46} │$/.test(ls[at[0]-1])&&/7d 61%/.test(ls.at(-2))),JSON.stringify(at)+'\n'+uls[1].join('\n'));
+  // The rule over USAGE: the section heads' rule, its look (dim, the messages role); in the requests tab the newest message is the row over it.
+  const rule=usage[1].rows[at[1]-1].find(p=>/^─+$/.test(p.text));assert(rule&&rule.dim===true&&rule.role==='messages',JSON.stringify(usage[1].rows[at[1]-1]));
+  assert.match(uls[1][at[1]-2],/^│  → \[12\] 고맙습니다/,uls[1].join('\n'));
 }
-// Without MESSAGES and MEM nothing stands to part; under the native area there is no MEM and no rule.
-const none=lines(draw({messages:0,mem:false}));assert(!/^│ ─{46} │$/.test(none.at(-3)),none.join('\n'));
+// Nor in any other tab: no message, the records tab (MEM top-anchored), the work tab.
+for(const o of [{tab:'requests',messages:0},{tab:'records'},{tab:'records',mem:false},{tab:'work'},{tab:'work',messages:0,mem:false}]){
+  const none=lines(draw(o));assert(!/^│ ─{46} │$/.test(none.at(-3)),JSON.stringify(o)+'\n'+none.join('\n'));
+}
 const bottom=lines(draw({side:false,width:120,height:14}));assert(!bottom.some(l=>/^│ ─{116} │$/.test(l)),bottom.join('\n'));
 """)
 

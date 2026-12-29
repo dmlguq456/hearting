@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -181,6 +182,85 @@ class PairModelProposalTest(unittest.TestCase):
         self.assertEqual(profiles, {})
         self.assertEqual(diagnostic["reason"], "distinct-harness")
 
+    def test_a_review_leg_on_its_producers_model_turns_its_model(self):
+        # Independent review needs another model: a leg that would judge with the model its producer
+        # ran turns to another model of its own harness, on one harness or two; the launcher
+        # re-derives the same turn from the registry.
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        config, _ = resolve_config("claude", source_root=ROOT)
+        producer = resolve_profile_values("claude", config, "deep")["model"]
+        for second in ("claude", "codex"):
+            with self.subTest(second=second), \
+                    mock.patch("model_profile.review_producer_models", return_value=[producer]), \
+                    mock.patch("dispatch_capacity_evidence.usage_states", return_value={"claude": "ok"}):
+                nodes = [
+                    ({"id": "impl-review", "kind": "review-worker", "model_profile": "deep",
+                      "parallel_leg_index": 0}, "claude", "same", 1),
+                    ({"id": "impl-review-alternative", "kind": "review-worker", "model_profile": "light",
+                      "parallel_leg_index": 1}, second, "same", 1),
+                ]
+                profiles, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+                self.assertEqual(list(profiles), ["impl-review"])
+                turned = resolve_profile_values("claude", config, profiles["impl-review"])["model"]
+                self.assertNotEqual(turned, producer)
+                self.assertNotEqual(turned, resolve_profile_values("claude", config, "light")["model"])
+                self.assertEqual(diagnostic["legs"]["impl-review"]["producer_models"], [producer])
+        with mock.patch("model_profile.review_producer_models", return_value=["another-model"]):
+            profiles, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+        self.assertEqual((profiles, diagnostic["reason"]), ({}, "review-legs-kept"))
+
+    def test_a_person_selected_top_review_leg_keeps_its_tier(self):
+        # The person sealed `top` for the review: a producer on the same top model leaves it at top,
+        # and the plan says why (the launcher records `same-model-selected`).
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        for harness, other in (("claude", "codex"), ("codex", "claude")):
+            config, _ = resolve_config(harness, source_root=ROOT)
+            top = resolve_profile_values(harness, config, "top")["model"]
+            with self.subTest(harness=harness), \
+                    mock.patch("model_profile.review_producer_models", return_value=[top]), \
+                    mock.patch("dispatch_capacity_evidence.usage_states", return_value={harness: "ok"}):
+                nodes = [
+                    ({"id": "impl-review", "kind": "review-worker", "model_profile": "top",
+                      "parallel_leg_index": 0}, harness, "same", 1),
+                    ({"id": "impl-review-alternative", "kind": "review-worker", "model_profile": "light",
+                      "parallel_leg_index": 1}, other, "same", 1),
+                ]
+                profiles, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+                self.assertEqual(profiles, {})
+                self.assertEqual(diagnostic["legs"]["impl-review"]["status"], "same-model-selected")
+
+    def test_both_review_legs_on_the_producers_model_turn_one_model_down_once(self):
+        # A turn goes one model down at most: of two Claude legs on the producer's opus, the lower
+        # leg turns to sonnet and the other keeps opus (recorded at launch) -- none falls to haiku.
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        config, _ = resolve_config("claude", source_root=ROOT)
+        producer = resolve_profile_values("claude", config, "deep")["model"]
+        sonnet = resolve_profile_values("claude", config, "balanced")["model"]
+        for second in ("deep", "balanced-deep"):
+            nodes = [
+                ({"id": "impl-review", "kind": "review-worker", "model_profile": "deep",
+                  "parallel_leg_index": 0}, "claude", "same", 1),
+                ({"id": "impl-review-alternative", "kind": "review-worker", "model_profile": second,
+                  "parallel_leg_index": 1}, "claude", "same", 1),
+            ]
+            with self.subTest(second=second), \
+                    mock.patch("model_profile.review_producer_models", return_value=[producer]), \
+                    mock.patch("dispatch_capacity_evidence.usage_states", return_value={"claude": "ok"}):
+                profiles, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+                self.assertEqual(list(profiles), ["impl-review-alternative"])
+                self.assertEqual(resolve_profile_values("claude", config, profiles["impl-review-alternative"])["model"],
+                                 sonnet)
+                self.assertEqual(diagnostic["legs"]["impl-review"]["status"], "same-model")
+        # the turn out of usage: the batch leaves it out (the launcher decides again on its own)
+        with mock.patch("model_profile.review_producer_models", return_value=[producer]), \
+                mock.patch("dispatch_capacity_evidence.usage_states", return_value={"claude": "limited(test)"}):
+            kept, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+        self.assertEqual(kept, {})
+        self.assertEqual(diagnostic["legs"]["impl-review-alternative"]["status"], "target-limited")
+
     def test_concrete_model_pin_is_preserved_but_profile_only_selection_can_rotate(self):
         from model_config import resolve_config
         from model_profile import resolve_profile_values
@@ -244,16 +324,45 @@ class PairModelProposalTest(unittest.TestCase):
         receipt = self._receipt(("opus", "sonnet"))
         self.assertIn("model", receipt["realized_independence_axes"])
 
+    def test_realized_model_axis_uses_model_identity_not_the_raw_name(self):
+        for models, claimed in (
+                (("opus", "opus"), False),
+                (("opencode/muse-x", "opencode-go/muse-x"), False),
+                (("Opus", "opus"), False),
+                (("opus", "sonnet"), True),
+                (("opus", ""), False),
+                (("opus", None), False),
+                (("opus", "-"), False),
+                (("opus", "  "), False)):
+            with self.subTest(models=models):
+                receipt = self._receipt(models)
+                self.assertEqual("model" in receipt["realized_independence_axes"], claimed)
+        # The raw names are preserved verbatim in the realized rows.
+        args = SimpleNamespace(parallel_group="plan")
+        legs = [{"attempt_id": "att-a"}, {"attempt_id": "att-b"}]
+        results = [
+            {"attempt_id": "att-a", "node": "a", "launch_state": "started", "model": "opencode/muse-x"},
+            {"attempt_id": "att-b", "node": "b", "launch_state": "started", "model": "opencode-go/muse-x"},
+        ]
+        diagnostics = {}
+        BATCH.batch_receipt(
+            args=args, lifecycle="detached", independence="persona", required_axes=["model"],
+            realized_axes=[], degradation_reason="", legs=legs, results=results, admitted=2,
+            selection_diagnostics=diagnostics)
+        realized = diagnostics["model_diversity_realized"]
+        self.assertEqual(realized["a"]["model"], "opencode/muse-x")
+        self.assertEqual(realized["b"]["model"], "opencode-go/muse-x")
+
     def test_proposal_diagnostics_are_separate_from_realized_row_fields(self):
         args = SimpleNamespace(parallel_group="plan")
         legs = [{"attempt_id": "att-a"}, {"attempt_id": "att-b"}]
         results = [
-            {"attempt_id": "att-a", "launch_state": "started", "model_profile": "deep",
+            {"attempt_id": "att-a", "node": "plan", "launch_state": "started", "model_profile": "deep",
              "model": "opus", "model_source": "profile", "model_diversity": "distinct",
              "model_diversity_from": "deep"},
-            {"attempt_id": "att-b", "launch_state": "started", "model_profile": "balanced",
+            {"attempt_id": "att-b", "node": "plan-alternative", "launch_state": "started", "model_profile": "balanced",
              "model": "sonnet", "model_source": "profile+diversity", "model_diversity": "rotated",
-             "model_diversity_from": "balanced-deep/opus"},
+             "model_diversity_from": "balanced-deep/opus", "model_hint": "differs"},
         ]
         diagnostics = {"model_diversity_proposal": {"reason": "proposed", "profile": "balanced"}}
         receipt, _ = BATCH.batch_receipt(
@@ -267,6 +376,22 @@ class PairModelProposalTest(unittest.TestCase):
         self.assertEqual(rotated["model_diversity"], "rotated")
         self.assertEqual(rotated["model_profile"], "balanced")
         self.assertEqual(rotated["model_source"], "profile+diversity")
+        self.assertEqual(rotated["model_hint"], "differs")
+        distinct = next(row for row in realized.values() if row["model"] == "opus")
+        self.assertNotIn("model_hint", distinct)
+
+    def test_wrapper_result_keeps_only_the_differs_model_hint_token(self):
+        leg = {"attempt_id": "att-1", "node": "impl-review", "adapter": "claude"}
+
+        def collect(raw):
+            return BATCH.wrapper_result(
+                leg, SimpleNamespace(returncode=0),
+                "check=ok\nadapter=claude\nstatus=start\nattempt_id=att-1\n"
+                f"registered=1\nstarted=1\nchild_spawned=1\nduplicate_attempt=0\n{raw}\n", "")
+
+        self.assertEqual(collect("model_hint=differs").get("model_hint"), "differs")
+        self.assertNotIn("model_hint", collect("model_hint=bogus"))
+        self.assertNotIn("model_hint", collect("model_profile=balanced"))
 
     def test_effort_or_variant_does_not_create_model_axis(self):
         receipt = self._receipt(("opus", "opus"))
@@ -399,6 +524,13 @@ def three_family_excluded_node(node_id: str) -> dict[str, object]:
             ]},
         ],
     }
+
+
+def process_state(state: str):
+    """Observe every exact process as `state`: the shared quiescence verdict a gap death reads."""
+    import dispatch_contract
+    return mock.patch.object(dispatch_contract, "attempt_process_quiescence",
+                             return_value=SimpleNamespace(state=state, reason="fixture-" + state))
 
 
 def success_receipt(
@@ -1722,6 +1854,133 @@ class DispatchBatchTest(unittest.TestCase):
                     "note=dead-opencode-context-limit-unavailable\n")
         return source_manifest, continuation, partial, seal
 
+    def _review_rerun_launches(self, mode):
+        """Start a review pair whose producer ran Claude's deep model -- fresh, as the replay of a
+        start cut short, or as a partial continuation after one leg died -- and decide every leg the
+        batch starts the way its launcher does. ``{node: (status, model)}``."""
+        import dispatch_wrapper_common as COMMON
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        model = lambda harness, profile: resolve_profile_values(
+            harness, resolve_config(harness, source_root=ROOT)[0], profile)["model"]
+        nodes = self.route["nodes"]
+        for node, profile in zip(nodes, ("balanced-deep", "deep")):
+            node.update(kind="review-worker", worker_type="review", depends_on=["run"], model_profile=profile)
+        legs = self.legs()
+        nodes.append({"id": "run", "kind": "pipeline-stage", "dispatch_depth": 2, "model_profile": "deep",
+                      "depends_on": []})
+        assignments = [(nodes[0], "codex", "same-harness-headless", 1),
+                       (nodes[1], "claude", "cross-harness-headless", 2)]
+        self.jobs.write_text("\t".join([
+            "2026-12-16T00:00:00", "done", "x", str(self.base), "run",
+            f"route_id=rt-fixture,route_hash={self.route['route_hash']},route_node=run,attempt_id=att-run,"
+            f"launch_started=1,harness=claude,model={model('claude', 'deep')}"]) + "\n")
+        commands = []
+        real_receipt = success_receipt
+        recorder = lambda command, **kw: (commands.append(command), real_receipt(command, **kw))[1]
+
+        class Fake:
+            returncode, pid = 0, 10001
+
+            def __init__(self, command, **kwargs):
+                self.command = command
+
+            def communicate(self):
+                return recorder(self.command), ""
+
+            def poll(self):
+                return 0
+
+        def run_main():
+            with contextlib.ExitStack() as stack:
+                patch = stack.enter_context
+                patch(mock.patch.object(BATCH.DISPATCH_NODE, "resolve_checked_tuple", side_effect=resolve_side_effect))
+                patch(mock.patch.object(BATCH, "load_route", return_value=self.route))
+                patch(mock.patch.object(BATCH, "assign_harnesses", return_value=(assignments, "cross-harness", {
+                    "families_considered": [], "usable_families": [], "family_exclusions": {},
+                    "capacity": {}, "degradation_cause": ""})))
+                patch(mock.patch.object(BATCH, "resolve_agent_home", return_value=self.base))
+                patch(mock.patch.object(BATCH, "resolve_global_registry", return_value=SimpleNamespace(path=self.jobs)))
+                patch(mock.patch.object(BATCH, "resolve_live_parent_attempt"))
+                patch(patch_split(BATCH, "completion_marker_gate"))
+                patch(mock.patch.object(BATCH.subprocess, "check_output", return_value=str(self.base)))
+                patch(mock.patch.object(BATCH, "reserve_batch",
+                                        side_effect=lambda *a, **k: [c * 32 for c in "ab"[:len(a[2])]]))
+                patch(mock.patch.object(BATCH, "cancel_unclaimed"))
+                patch(mock.patch.object(BATCH.subprocess, "Popen", side_effect=Fake))
+                patch(mock.patch.dict(os.environ, {
+                    "AGENT_DISPATCH_SELF_SLUG": "owner", "AGENT_DISPATCH_ATTEMPT_ID": PARENT_FIXTURE,
+                    "AGENT_DISPATCH_CURRENT_HARNESS": "codex", "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                    "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write"}))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    BATCH.main(self.argv())
+
+        with mock.patch.dict(globals(), {"success_receipt": recorder}), \
+                mock.patch("dispatch_capacity_evidence.usage_states",
+                           side_effect=lambda *_a, models=None, **_k: {h: "ok" for h in (models or {})}):
+            if mode == "fresh":
+                run_main()
+            elif mode == "replay":  # the start was cut short: first leg running, second never claimed
+                self.write_existing(legs[0], group_key="parallel_group", all_legs=legs)
+                self.write_existing(legs[1], group_key="parallel_group", all_legs=legs, claimed="0",
+                                    live_identity=False)
+                self.seal_original_input(source_legs=legs)
+                run_main()
+            else:  # partial: the first leg passed, the second died without a verdict
+                from dispatch_replacement_batch import seal_launch_input
+                manifest, continuation, partial = self.partial_continuation(legs)
+                _checked, digest, _legs = BATCH.verify_manifest(manifest)
+                seal_launch_input(self.jobs, SimpleNamespace(
+                    continuation=None, route=self.route_path, parallel_group="plan", slug_prefix="fixture",
+                    parent="owner", prompt_text=BATCH.DEFAULT_PROMPT, qa=None, log_dir=None,
+                    allow_degraded_independence=False), self.route, manifest, digest)
+                self.write_existing(legs[0], status="done", note="completed-marker", all_legs=legs,
+                                    group_key="parallel_group")
+                self.write_existing(legs[1], status="done", note="dead-worker-fail,failure_class=fail",
+                                    all_legs=legs, group_key="parallel_group", live_identity=False)
+                self._run_partial_main(continuation, partial)
+            route_file = self.base / "launcher-route.json"
+            route_file.write_text(json.dumps(self.route))
+            members = {"members": [{"route_node": leg["node"], "model_profile": leg["model_profile"],
+                                    "harness": leg["adapter"]} for leg in legs]}
+            decided = {}
+            for command in commands:
+                if "--node" not in command:
+                    continue
+                node_id = command[command.index("--node") + 1]
+                leg = next(item for item in legs if item["node"] == node_id)
+                hint = (command[command.index("--pair-model-profile") + 1]
+                        if "--pair-model-profile" in command else None)
+                args = SimpleNamespace(
+                    model_profile=leg["model_profile"], pair_model_profile=hint, route_file=str(route_file),
+                    owner_route_binding=None, route_node=node_id, jobs=str(self.jobs), agent_home=str(ROOT),
+                    artifact_root=str(self.base), action="start", attempt_id="att-r", parent_attempt_id="att-p",
+                    fallback_hop=leg["hop"], fallback_ordinal=leg["ordinal"], prompt_text="p", model=None,
+                    worker_type="review", capacity_retry=0)
+                with mock.patch.dict(os.environ, {"AGENT_MODEL_GOVERNOR_RESERVATION_TOKEN": "t"}), \
+                        mock.patch("dispatch_contract.replica_batch_expectation", return_value={}), \
+                        mock.patch("dispatch_contract.resolve_model_governor_root", return_value=self.base / "gov"), \
+                        split_patch("dispatch_contract._governor_json",
+                                    return_value={"state": "unclaimed", "batch_manifest": members}), \
+                        mock.patch("route_authority.require_batch_reservation"), \
+                        mock.patch("replica_batch_contract.verify_manifest", return_value=(members, "d", {})):
+                    context = COMMON.prepare_pair_model_rotation(args, harness=leg["adapter"])
+                decided[node_id] = (context["status"], model(leg["adapter"], context["profile"]))
+        return decided
+
+    def test_a_review_leg_decides_the_same_on_a_fresh_resumed_or_rerun_start(self):
+        # The launcher decides a review leg from the shared plan and the usage it sees; the batch's
+        # hint, present on a fresh start and absent on a replay or a partial continuation, changes
+        # nothing (supervisor decision for PR #2515).
+        fresh = self._review_rerun_launches("fresh")
+        self.setUp()
+        replay = self._review_rerun_launches("replay")
+        self.setUp()
+        partial = self._review_rerun_launches("partial")
+        self.assertEqual(fresh["plan-replica"][0], "rotated")
+        self.assertEqual(replay["plan-replica"], fresh["plan-replica"])
+        self.assertEqual(partial["plan-replica"], fresh["plan-replica"])
+
     def _run_partial_main(self, continuation, partial, parent_attempt=PARENT_FIXTURE):
         argv = self.argv() + ["--continuation", str(self.base / "continuation.json")]
         output = io.StringIO()
@@ -1782,7 +2041,8 @@ class DispatchBatchTest(unittest.TestCase):
         pending = reserve.call_args.args[2]
         self.assertEqual([(leg["node"], leg["adapter"], leg["attempt_id"]) for leg in pending],
                          [(partial["gap_leg_id"], "opencode", expected)])
-        self.assertEqual(assign.call_args.kwargs["excluded"], {partial["gap_leg_id"]: {"claude"}})
+        self.assertEqual(assign.call_args.kwargs["excluded"],
+                         {partial["gap_leg_id"]: {"claude": "dead-opencode-context-limit-unavailable"}})
         self.assertEqual(assign.call_args.kwargs["fixed"],
                          {"plan": ("codex", "same-harness-headless", 1)})
         step = json.loads(BATCH._partial_seal_path(self.jobs, partial, 2).read_text())
@@ -1808,15 +2068,30 @@ class DispatchBatchTest(unittest.TestCase):
         reserve.assert_not_called(); popen.assert_not_called()
         self.assertFalse(BATCH._partial_seal_path(self.jobs, partial, 4).exists())
 
-    def test_partial_gap_lineage_stops_at_a_successor_that_launched(self):
+    def test_partial_gap_lineage_passes_a_dead_launched_successor_and_stops_at_a_live_or_resulted_one(self):
         _manifest, _continuation, partial, seal = self._unstarted_successor_fixture()
         self.assertEqual(BATCH.partial_gap_lineage(self.jobs, partial)["step"], 2)
         self.jobs.write_text(self.jobs.read_text(encoding="utf-8").replace(
             f"attempt_id={seal['replacement_attempt_id']},launch_claimed=0",
             f"attempt_id={seal['replacement_attempt_id']},launch_claimed=1"), encoding="utf-8")
-        lineage = BATCH.partial_gap_lineage(self.jobs, partial)
-        self.assertEqual((lineage["step"], lineage["seal"]["replacement_attempt_id"]),
-                         (1, seal["replacement_attempt_id"]))
+        # Launched, died without a result, process ended: the chain moves on.
+        with process_state("quiescent"):
+            lineage = BATCH.partial_gap_lineage(self.jobs, partial)
+        self.assertEqual((lineage["step"], lineage["excluded"], lineage["end"]), (2, ["claude"], ""))
+        # Its row closed but its process still runs: the walk stops and names the wait.
+        with process_state("live"):
+            lineage = BATCH.partial_gap_lineage(self.jobs, partial)
+        self.assertEqual((lineage["step"], lineage["seal"]["replacement_attempt_id"], lineage["end"]),
+                         (1, seal["replacement_attempt_id"], "live"))
+        # A result ends the chain; the group start leaves it to the ordinary round path.
+        self.jobs.write_text("".join(
+            line.replace("launch_outcome=never-launched,note=dead-opencode-context-limit-unavailable",
+                         "note=completed-review-blocking,failure_class=fail")
+            if f"attempt_id={seal['replacement_attempt_id']}," in line else line
+            for line in self.jobs.read_text(encoding="utf-8").splitlines(keepends=True)), encoding="utf-8")
+        with process_state("quiescent"):
+            lineage = BATCH.partial_gap_lineage(self.jobs, partial)
+        self.assertEqual((lineage["step"], lineage["end"]), (1, "result"))
 
     def test_governor_accepts_only_a_sealed_successor_placement(self):
         governor_spec = importlib.util.spec_from_file_location(
@@ -1856,6 +2131,515 @@ class DispatchBatchTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "member drift"):
             governor._validate_partial_replacement(
                 manifest, manifest_digest, source_manifest, continuation, seal, peers)
+
+    # A member that launched and died without a result is continued by the same
+    # plain group start (discover_unstarted_partial_group), without its harness.
+
+    def _launched_gap_fixture(self, gap_note="dead-launch-exit-70", *, peer_status="done",
+                              peer_note="completed-marker", policy=None, pin=None):
+        """A sealed claude + codex group: claude passed, codex launched and died with `gap_note`."""
+        for node in self.route["nodes"]:
+            node["fallback_hops"] = [*node["fallback_hops"],
+                                     candidate("opencode", "cross-harness-headless", 3)]
+            if policy is not None:
+                node["harness_policy"] = dict(policy)
+        self.route["parallel_groups"] = [{"id": "plan", "width": 2, "join_policy": "all",
+                                          "members": ["plan", "plan-replica"]}]
+        if pin:
+            self.route["selection_pins"] = {"contract_version": 1,
+                                            "worker": {"harness": pin, "model": None, "effort": None}}
+        codex, claude = self.legs()
+        ordered = [claude, codex]  # the peer first, the gap second
+        self.seal_original_input(source_legs=ordered)
+        _manifest, _continuation, partial = self.partial_continuation(ordered)
+        self.write_existing(claude, status=peer_status, note=peer_note, all_legs=ordered,
+                            live_identity=peer_status in {"open", "running"})
+        self.write_existing(codex, status="done", note=gap_note, all_legs=ordered, live_identity=False)
+        return claude, codex, partial
+
+    def _run_group_start(self, partial, *, parent_attempt=PARENT_FIXTURE, process="quiescent",
+                         patches=()):
+        """The plain group `start` (no --continuation): the start an owner's Route steps print."""
+        output = io.StringIO()
+
+        class FakeProcess:
+            returncode = 0
+            pid = 10001
+
+            def __init__(self, command, **kwargs):
+                self.command = command
+
+            def communicate(self):
+                return success_receipt(self.command), ""
+
+        real_assign = BATCH.assign_harnesses
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(BATCH, "load_route", return_value=self.route))
+            stack.enter_context(patch_split(BATCH.ROUTE_MODULE, "_continuation_reused_evidence",
+                                            return_value=(partial["realized_peer_set"][0], None)))
+            stack.enter_context(mock.patch.object(
+                BATCH, "revalidate_partial_peers", return_value=partial["realized_peer_set"]))
+            stack.enter_context(mock.patch.object(
+                BATCH.DISPATCH_NODE, "resolve_checked_tuple", side_effect=resolve_side_effect))
+            assign = stack.enter_context(mock.patch.object(
+                BATCH, "assign_harnesses", side_effect=real_assign))
+            stack.enter_context(mock.patch.object(BATCH, "resolve_agent_home", return_value=self.base))
+            stack.enter_context(mock.patch.object(
+                BATCH, "resolve_global_registry", return_value=SimpleNamespace(path=self.jobs)))
+            stack.enter_context(mock.patch.object(BATCH, "resolve_live_parent_attempt"))
+            stack.enter_context(patch_split(BATCH, "completion_marker_gate"))
+            stack.enter_context(mock.patch.object(
+                BATCH.subprocess, "check_output", return_value=str(self.base)))
+            reserve = stack.enter_context(mock.patch.object(
+                BATCH, "reserve_batch", return_value=["b" * 32]))
+            stack.enter_context(mock.patch.object(BATCH, "cancel_unclaimed"))
+            popen = stack.enter_context(mock.patch.object(
+                BATCH.subprocess, "Popen", side_effect=FakeProcess))
+            stack.enter_context(mock.patch.dict(os.environ, {
+                "AGENT_DISPATCH_SELF_SLUG": "owner",
+                "AGENT_DISPATCH_ATTEMPT_ID": parent_attempt,
+                "AGENT_DISPATCH_CURRENT_HARNESS": "codex",
+                "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write",
+            }))
+            stack.enter_context(process_state(process))
+            for patch in patches:
+                stack.enter_context(patch)
+            with mock.patch("dispatch_capacity_evidence.active_limits", return_value={}), \
+                    contextlib.redirect_stdout(output):
+                rc = BATCH.main(self.argv())
+        receipt = json.loads(next(line for line in reversed(output.getvalue().splitlines())
+                                  if line.startswith("{")))
+        return rc, receipt, reserve, popen, assign
+
+    def _rows_of(self, attempt_id):
+        return [line for line in self.jobs.read_text(encoding="utf-8").splitlines()
+                if f"attempt_id={attempt_id}," in line]
+
+    def _first_start_with_a_codex_death(self, note):
+        """The first group start: claude launches, codex's wrapper closes its row with `note`."""
+        stack, assignments = self.common_patches()
+        output = io.StringIO()
+        test = self
+
+        class FakeProcess:
+            pid = 10001
+
+            def __init__(self, command, **kwargs):
+                self.command = command
+                self.codex = command[command.index("--adapter") + 1] == "codex"
+                self.returncode = 70 if self.codex else 0
+
+            def communicate(self):
+                if not self.codex:
+                    return success_receipt(self.command), ""
+                attempt = self.command[self.command.index("--attempt-id") + 1]
+                leg = next(leg for leg in test.legs() if leg["attempt_id"] == attempt)
+                # The wrapper's early-death watch closed the row before it returned.
+                test.write_existing(leg, status="done", note=note, live_identity=False)
+                return (f"check=failed\nadapter=codex\nattempt_id={attempt}\nregistered=1\nstarted=1\n"
+                        "child_spawned=1\nduplicate_attempt=0\nearly_death=launch-exit-70\n"), ""
+
+        with stack:
+            stack.enter_context(mock.patch.object(BATCH, "load_route", return_value=self.route))
+            stack.enter_context(mock.patch.object(BATCH, "assign_harnesses", return_value=(
+                assignments, "cross-harness", {"families_considered": [], "usable_families": [],
+                                               "family_exclusions": {}, "capacity": {},
+                                               "degradation_cause": ""})))
+            stack.enter_context(mock.patch.object(BATCH, "resolve_agent_home", return_value=self.base))
+            stack.enter_context(mock.patch.object(
+                BATCH, "resolve_global_registry", return_value=SimpleNamespace(path=self.jobs)))
+            stack.enter_context(mock.patch.object(BATCH, "resolve_live_parent_attempt"))
+            stack.enter_context(patch_split(BATCH, "completion_marker_gate"))
+            stack.enter_context(mock.patch.object(
+                BATCH.subprocess, "check_output", return_value=str(self.base)))
+            stack.enter_context(mock.patch.object(BATCH, "reserve_batch", return_value=["a" * 32, "b" * 32]))
+            stack.enter_context(mock.patch.object(BATCH, "cancel_unclaimed"))
+            stack.enter_context(mock.patch.object(BATCH.subprocess, "Popen", side_effect=FakeProcess))
+            stack.enter_context(mock.patch.dict(os.environ, {
+                "AGENT_DISPATCH_SELF_SLUG": "owner", "AGENT_DISPATCH_ATTEMPT_ID": PARENT_FIXTURE,
+                "AGENT_DISPATCH_CURRENT_HARNESS": "codex", "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write"}))
+            stack.enter_context(process_state("quiescent"))
+            with contextlib.redirect_stdout(output):
+                rc = BATCH.main(self.argv())
+        return rc, json.loads(output.getvalue().strip().splitlines()[-1])
+
+    def test_first_receipt_names_the_same_start_for_a_member_that_died_without_a_result(self):
+        rc, receipt = self._first_start_with_a_codex_death("dead-launch-exit-70")
+        self.assertEqual((rc, receipt["state"]), (70, "partial-failure"), receipt)
+        self.assertEqual((receipt.get("next_action"), receipt.get("retry_when")),
+                         ("same-command", BATCH.PEER_RETRY_WHEN), receipt)
+
+    # A usage-limit death waits for capacity on its harness: it is no gap to place again.
+
+    def test_first_receipt_names_no_same_start_for_a_usage_limit_death(self):
+        rc, receipt = self._first_start_with_a_codex_death("dead-capacity,failure_class=capacity")
+        self.assertEqual((rc, receipt["state"]), (70, "partial-failure"), receipt)
+        self.assertNotIn("next_action", receipt)
+        self.assertNotIn("retry_when", receipt)
+
+    def test_a_member_that_died_without_a_result_is_placed_again_by_the_same_start(self):
+        for note in ("dead-launch-exit-70", "dead-timeout"):  # at launch, or after a long run
+            with self.subTest(note=note):
+                self.jobs.unlink(missing_ok=True)
+                for path in (self.jobs.parent / "automatic-replacements").rglob("*.json"):
+                    path.unlink()
+                for path in (self.jobs.parent / "recovery").rglob("*.json"):
+                    path.unlink()
+                self.route["nodes"] = [replica_node("plan", "codex"), replica_node("plan-replica", "claude")]
+                claude, codex, partial = self._launched_gap_fixture(note)
+                peer_rows, source_rows = self._rows_of(claude["attempt_id"]), self._rows_of(codex["attempt_id"])
+                rc, receipt, reserve, popen, assign = self._run_group_start(partial)
+                self.assertEqual(rc, 0, receipt)
+                pending = reserve.call_args.args[2]
+                self.assertEqual([(leg["node"], leg["adapter"], leg["attempt_id"]) for leg in pending],
+                                 [("plan", "opencode", partial["replacement_attempt_id"])])
+                self.assertEqual(assign.call_args.kwargs["excluded"], {"plan": {"codex": note}})
+                diagnostics = receipt["selection_diagnostics"]
+                self.assertEqual((diagnostics["allocation_source"], diagnostics["gap_excluded_harnesses"],
+                                  diagnostics["gap_excluded_reasons"], diagnostics["gap_successor_step"]),
+                                 ("partial-gap-reassignment", ["codex"], {"codex": note}, 1))
+                self.assertEqual(popen.call_count, 1)
+                self.assertEqual(next(leg for leg in receipt["legs"] if leg["node"] == "plan-replica")["reason"],
+                                 "reused-successful-peer")
+                seal = json.loads(BATCH._partial_seal_path(self.jobs, partial, 1).read_text())
+                self.assertEqual((seal["replacement_harness"], seal["excluded_harnesses"],
+                                  seal["predecessor_attempt_id"], seal["step"]),
+                                 ("opencode", ["codex"], codex["attempt_id"], 1))
+                # The peer gets no new row and the dead original stays as it was.
+                self.assertEqual((self._rows_of(claude["attempt_id"]), self._rows_of(codex["attempt_id"])),
+                                 (peer_rows, source_rows))
+                # The same start again reuses the seal and attempt id; nothing is placed anew.
+                rc, again, reserve, _popen, assign = self._run_group_start(partial)
+                self.assertEqual(rc, 0, again)
+                assign.assert_not_called()
+                self.assertEqual([(leg["adapter"], leg["attempt_id"]) for leg in reserve.call_args.args[2]],
+                                 [("opencode", partial["replacement_attempt_id"])])
+                self.assertEqual(json.loads(BATCH._partial_seal_path(self.jobs, partial, 1).read_text()), seal)
+
+    def test_a_raced_seal_under_the_registry_lock_reuses_one_successor(self):
+        _claude, codex, partial = self._launched_gap_fixture()
+        source, digest, leg_digests = BATCH.verify_manifest(json.loads(next(
+            (self.jobs.parent / "automatic-replacements" / "batch-inputs").glob("*.json")).read_text())["manifest"])
+        partial = dict(partial, continuation_id="cont-race")
+        with process_state("quiescent"):
+            stale = BATCH.partial_gap_lineage(self.jobs, partial)
+        self.assertEqual((stale["step"], stale["reassign"], stale["seal"]), (1, True, None))
+        placement = ("opencode", "cross-harness-headless", 3)
+        first = BATCH.prepare_partial_replacement(self.jobs, self.route, partial, source, digest, leg_digests,
+                                                  apply=True, lineage=stale, gap_assignment=placement)
+        # A second caller holding the same stale lineage gets the same sealed successor.
+        second = BATCH.prepare_partial_replacement(self.jobs, self.route, partial, source, digest, leg_digests,
+                                                   apply=True, lineage=stale, gap_assignment=placement)
+        self.assertEqual(first, second)
+        self.assertEqual(first["replacement_attempt_id"], partial["replacement_attempt_id"])
+        # A different placement for the same step is refused with the same-command wait.
+        with self.assertRaises(BATCH.BatchError) as raced:
+            BATCH.prepare_partial_replacement(self.jobs, self.route, partial, source, digest, leg_digests,
+                                              apply=True, lineage=stale,
+                                              gap_assignment=("claude", "cross-harness-headless", 2))
+        self.assertEqual((raced.exception.reason, raced.exception.next_action),
+                         ("partial-continuation-lineage-advanced", "same-command"))
+        self.assertEqual(len(list(BATCH._partial_seal_path(self.jobs, partial, 1).parent.glob("*.json"))), 1)
+        self.assertEqual(len(self._rows_of(codex["attempt_id"])), 1)
+
+    def test_a_successor_that_also_dies_moves_on_until_no_harness_is_left(self):
+        claude, codex, partial = self._launched_gap_fixture()
+        self._run_group_start(partial)
+        first = json.loads(BATCH._partial_seal_path(self.jobs, partial, 1).read_text())
+        moved = dict(codex, attempt_id=first["replacement_attempt_id"], adapter="opencode",
+                     hop="cross-harness-headless", ordinal=3)
+        self.write_existing(moved, status="done", note="dead-launch-exit-1", live_identity=False,
+                            all_legs=[claude, moved])
+        rc, receipt, reserve, _popen, assign = self._run_group_start(partial)
+        self.assertEqual(rc, 0, receipt)
+        self.assertEqual(assign.call_args.kwargs["excluded"],
+                         {"plan": {"codex": "dead-launch-exit-70", "opencode": "dead-launch-exit-1"}})
+        second = json.loads(BATCH._partial_seal_path(self.jobs, partial, 2).read_text())
+        self.assertEqual((second["replacement_harness"], second["excluded_harnesses"]),
+                         ("claude", ["codex", "opencode"]))
+        last = dict(codex, attempt_id=second["replacement_attempt_id"], adapter="claude",
+                    hop="cross-harness-headless", ordinal=2)
+        with self.jobs.open("a", encoding="utf-8") as handle:
+            handle.write(f"2026-07-24T00:00:00Z\tdone\t{self.base}\t{self.base}\t{last['slug']}\t"
+                         f"attempt_schema_version=2,route_id={self.route['route_id']},route_node=plan,"
+                         f"harness=claude,batch_harness=claude,attempt_id={last['attempt_id']},"
+                         "launch_claimed=1,launch_fence=registry-v1,launch_started=1,note=dead-missing-result\n")
+        for _call in range(2):  # a third and a fourth call end the same way
+            rc, receipt, reserve, popen, _assign = self._run_group_start(partial)
+            self.assertNotEqual(rc, 0, receipt)
+            self.assertEqual(receipt["reason"], "parallel-headless-unavailable", receipt)
+            reserve.assert_not_called(); popen.assert_not_called()
+            self.assertFalse(BATCH._partial_seal_path(self.jobs, partial, 3).exists())
+
+    def test_a_still_running_peer_returns_the_same_command_wait(self):
+        _claude, _codex, partial = self._launched_gap_fixture(peer_status="running", peer_note="")
+        rc, receipt, reserve, popen, _assign = self._run_group_start(partial)
+        self.assertNotEqual(rc, 0, receipt)
+        self.assertEqual((receipt["reason"], receipt.get("next_action"), receipt.get("retry_when")),
+                         ("partial-continuation-peer-unsettled", "same-command", BATCH.PEER_RETRY_WHEN))
+        reserve.assert_not_called(); popen.assert_not_called()
+
+    def test_a_failed_peer_leaves_the_gap_to_the_ordinary_path(self):
+        _claude, _codex, _partial = self._launched_gap_fixture(peer_note="completed-review-blocking")
+        with process_state("quiescent"), mock.patch.object(
+                BATCH.ROUTE_MODULE, "partial_group_continuation") as create:
+            self.assertEqual(BATCH.discover_unstarted_partial_group(
+                self.jobs, self.route, self.route["nodes"], "plan"), (None, None))
+        create.assert_not_called()
+
+    def test_a_peer_pass_a_revision_superseded_is_not_a_partial_source(self):
+        # The peer's PASS covered the input before a revision: it is finished, not a peer to reuse,
+        # so the group is no partial-continuation source and the ordinary round path opens it.
+        claude, codex, partial = self._launched_gap_fixture()
+        reused = patch_split(BATCH.ROUTE_MODULE, "_continuation_reused_evidence",
+                             return_value=(partial["realized_peer_set"][0], None))
+        with process_state("quiescent"), reused as evidence:
+            found = BATCH.discover_unstarted_partial_group(
+                self.jobs, self.route, self.route["nodes"], "plan")
+            self.assertEqual(found[1]["failed_source_attempt_id"], codex["attempt_id"])
+            evidence.reset_mock()
+            with patch_split(BATCH.ROUTE_MODULE, "_reused_pass_superseded", return_value=True):
+                self.assertEqual(BATCH.discover_unstarted_partial_group(
+                    self.jobs, self.route, self.route["nodes"], "plan"), (None, None))
+            evidence.assert_not_called()  # the superseded PASS is never read as peer evidence
+
+    def test_a_peer_whose_reviewed_input_changed_is_not_a_same_command_wait(self):
+        # Waiting cannot settle a PASS that is already over: the same command would return the same
+        # answer forever. A changed input no revision recorded ends in the existing integrity refusal
+        # with its `revise` guidance (the ordinary round path when that guidance cannot be built); a
+        # superseded PASS takes the ordinary round path; only a peer still running or unproven waits.
+        import dispatch_contract_gates
+        _claude, _codex, _partial = self._launched_gap_fixture()
+        changed = "continuation-source-node-unverified:plan-replica:review-input-content-changed"
+        marker_dir = self.base / "completion"
+        marker_dir.mkdir()
+        (marker_dir / "plan-replica.json").write_text("{}", encoding="utf-8")
+        revise = "capability-route.py revise --route r.json --node plan --evidence p.md"
+        for detail, guidance, expected in (
+            (changed, revise, ("completion-marker-integrity-broken", revise)),
+            (changed, None, None),
+            ("partial-continuation-peer-superseded:plan-replica", revise, None),
+            ("continuation-source-node-unverified:plan-replica:attempt-link", revise,
+             ("partial-continuation-peer-unsettled", "same-command")),
+            ("continuation-source-verdict-not-pass:plan-replica:FAIL", revise,
+             ("partial-continuation-peer-unsettled", "same-command")),
+        ):
+            with self.subTest(detail=detail, guidance=guidance), process_state("quiescent"), \
+                    mock.patch.object(BATCH.ROUTE_MODULE, "partial_group_continuation",
+                                      side_effect=ValueError(detail)), \
+                    mock.patch.object(BATCH.ROUTE_MODULE, "completion_dir", return_value=marker_dir), \
+                    mock.patch.object(dispatch_contract_gates, "_review_input_revision_action",
+                                      return_value=guidance):
+                if expected:
+                    with self.assertRaises(BATCH.BatchError) as refused:
+                        BATCH.discover_unstarted_partial_group(
+                            self.jobs, self.route, self.route["nodes"], "plan", route_file=Path("r.json"))
+                    self.assertEqual((refused.exception.reason, refused.exception.next_action), expected)
+                else:
+                    self.assertEqual(BATCH.discover_unstarted_partial_group(
+                        self.jobs, self.route, self.route["nodes"], "plan"), (None, None))
+
+    def test_a_sealed_peer_that_a_revision_then_superseded_reads_as_proof_drift(self):
+        _claude, _codex, partial = self._launched_gap_fixture()
+        reused = patch_split(BATCH.ROUTE_MODULE, "_continuation_reused_evidence",
+                             return_value=(partial["realized_peer_set"][0], None))
+        with reused:
+            self.assertEqual(BATCH.revalidate_partial_peers(self.route, self.route["nodes"], partial),
+                             partial["realized_peer_set"])
+            with patch_split(BATCH.ROUTE_MODULE, "_reused_pass_superseded", return_value=True):
+                with self.assertRaises(BATCH.BatchError) as drift:
+                    BATCH.revalidate_partial_peers(self.route, self.route["nodes"], partial)
+        self.assertEqual(drift.exception.reason, "partial-continuation-peer-proof-drift")
+
+    def test_another_open_attempt_of_the_gap_node_leaves_the_old_group_alone(self):
+        claude, codex, partial = self._launched_gap_fixture()
+        evidence = patch_split(BATCH.ROUTE_MODULE, "_continuation_reused_evidence",
+                               return_value=(partial["realized_peer_set"][0], None))
+        with process_state("quiescent"), evidence:
+            found = BATCH.discover_unstarted_partial_group(self.jobs, self.route, self.route["nodes"], "plan")
+            self.assertEqual(found[1]["failed_source_attempt_id"], codex["attempt_id"])
+            # A newer batch's attempt of the same node is still running.
+            newer = dict(codex, attempt_id=unique_attempt_id("att-newer-batch"))
+            self.write_existing(newer, status="running", all_legs=[claude, newer])
+            self.assertEqual(BATCH.discover_unstarted_partial_group(
+                self.jobs, self.route, self.route["nodes"], "plan"), (None, None))
+
+    def test_a_usage_limit_death_beside_a_passed_peer_starts_nothing(self):
+        _claude, _codex, partial = self._launched_gap_fixture("dead-capacity,failure_class=capacity")
+        rc, receipt, reserve, popen, assign = self._run_group_start(partial)
+        # The same receipt as before group gaps were continued: nothing placed, nothing sealed.
+        self.assertEqual((rc, receipt["state"], receipt.get("reason"), receipt.get("next_action")),
+                         (70, "partial-failure", None, None), receipt)
+        assign.assert_not_called(); reserve.assert_not_called(); popen.assert_not_called()
+        self.assertFalse(BATCH._partial_seal_path(self.jobs, partial, 1).exists())
+
+    def test_a_changed_peer_proof_starts_no_second_leg_beside_an_open_successor(self):
+        claude, codex, partial = self._launched_gap_fixture()
+        rc, receipt, *_rest = self._run_group_start(partial)
+        self.assertEqual(rc, 0, receipt)
+        seal = json.loads(BATCH._partial_seal_path(self.jobs, partial, 1).read_text())
+        successor = dict(codex, attempt_id=seal["replacement_attempt_id"], adapter="opencode",
+                         hop="cross-harness-headless", ordinal=3)
+        self.write_existing(successor, status="running", all_legs=[claude, successor])  # registered, open
+        # The peer's PASS proof changes: the gap gets a new identity and its chain starts again.
+        changed = dict(partial["realized_peer_set"][0], marker_digest="0" * 64)
+        rc, receipt, reserve, popen, _assign = self._run_group_start(partial, patches=(patch_split(
+            BATCH.ROUTE_MODULE, "_continuation_reused_evidence", return_value=(changed, None)),))
+        self.assertNotEqual(rc, 0, receipt)
+        reserve.assert_not_called(); popen.assert_not_called()
+        self.assertEqual(len(list(BATCH._partial_seal_path(self.jobs, partial, 1).parent.glob("*.json"))), 1)
+
+    def test_a_launched_original_with_an_earlier_retry_claim_keeps_that_claim(self):
+        _claude, codex, partial = self._launched_gap_fixture()
+        retry = unique_attempt_id("att-retry-claim")
+        self.jobs.write_text(self.jobs.read_text(encoding="utf-8").replace(
+            f"attempt_id={codex['attempt_id']},launch_claimed=1",
+            f"attempt_id={codex['attempt_id']},recovery_id=rec-fixture,retry_ordinal=1,"
+            f"retry_attempt_id={retry},launch_claimed=1"), encoding="utf-8")
+        rc, receipt, reserve, _popen, assign = self._run_group_start(partial)
+        self.assertEqual(rc, 0, receipt)
+        # The claim's seal names no other harness, so the governor would refuse a moved gap.
+        assign.assert_not_called()
+        self.assertEqual([(leg["adapter"], leg["attempt_id"]) for leg in reserve.call_args.args[2]],
+                         [("codex", retry)])
+        seal = json.loads(BATCH._partial_seal_path(self.jobs, partial, 1).read_text())
+        self.assertEqual((seal["replacement_attempt_id"], seal["retry_claim_reused"]), (retry, True))
+        self.assertNotIn("excluded_harnesses", seal)
+
+    def test_a_strict_no_start_original_keeps_its_harness_at_step_one(self):
+        _claude, codex, partial = self._launched_gap_fixture()
+        self.jobs.write_text(self.jobs.read_text(encoding="utf-8").replace(
+            f"attempt_id={codex['attempt_id']},launch_claimed=1",
+            f"attempt_id={codex['attempt_id']},launch_claimed=0").replace(
+            "note=dead-launch-exit-70", "launch_outcome=never-launched,note=dead-launch-exit-70"),
+            encoding="utf-8")
+        rc, receipt, reserve, _popen, assign = self._run_group_start(partial)
+        self.assertEqual(rc, 0, receipt)
+        assign.assert_not_called()
+        self.assertEqual([(leg["adapter"], leg["attempt_id"]) for leg in reserve.call_args.args[2]],
+                         [("codex", partial["replacement_attempt_id"])])
+        self.assertNotIn("excluded_harnesses", json.loads(BATCH._partial_seal_path(self.jobs, partial, 1).read_text()))
+
+    def test_a_parent_caused_death_starts_once_more_on_the_same_harness(self):
+        _claude, _codex, partial = self._launched_gap_fixture("dead-interrupted")
+        rc, receipt, reserve, _popen, assign = self._run_group_start(partial)
+        self.assertEqual(rc, 0, receipt)
+        assign.assert_not_called()
+        self.assertEqual([(leg["adapter"], leg["attempt_id"]) for leg in reserve.call_args.args[2]],
+                         [("codex", partial["replacement_attempt_id"])])
+        self.assertNotIn("excluded_harnesses", json.loads(BATCH._partial_seal_path(self.jobs, partial, 1).read_text()))
+
+    def test_a_closed_member_whose_process_still_runs_waits_and_launches_nothing(self):
+        _claude, codex, partial = self._launched_gap_fixture("dead-timeout")
+        rc, receipt, reserve, popen, _assign = self._run_group_start(partial, process="live")
+        self.assertNotEqual(rc, 0, receipt)
+        self.assertEqual((receipt["reason"], receipt.get("next_action")),
+                         ("prior-attempt-still-live", "same-command"), receipt)
+        reserve.assert_not_called(); popen.assert_not_called()
+        self.assertFalse(BATCH._partial_seal_path(self.jobs, partial, 1).exists())
+
+    def test_a_pin_on_the_dead_harness_keeps_the_ordinary_candidates(self):
+        _claude, _codex, partial = self._launched_gap_fixture(pin="codex")
+        rc, receipt, reserve, _popen, _assign = self._run_group_start(partial)
+        self.assertEqual(rc, 0, receipt)
+        self.assertNotIn(reserve.call_args.args[2][0]["adapter"], {"codex"})
+
+    def test_the_deep_policy_places_the_gap_on_the_peer_family_and_says_why(self):
+        policy = {"primary": ["claude", "codex"], "relief": [], "last_resort": [],
+                  "promote_relief_below": 0}
+        _claude, _codex, partial = self._launched_gap_fixture(policy=policy)
+        rc, receipt, reserve, _popen, _assign = self._run_group_start(partial)
+        self.assertEqual(rc, 0, receipt)
+        self.assertEqual(reserve.call_args.args[2][0]["adapter"], "claude")
+        self.assertEqual(receipt["selection_diagnostics"]["harness_diversity"]["reason"],
+                         "single-usable-family", receipt)
+
+    def test_a_launched_original_successor_reviews_the_original_input(self):
+        import review_input
+        _claude, codex, partial = self._launched_gap_fixture()
+        original = {"path": str(self.base / "plan.md"), "sha256": "a" * 64}
+        calls = []
+
+        def resolve(route, node, jobs, reviewed_evidence=None, *, retry_of=None):
+            calls.append((node["id"], retry_of))
+            if retry_of != codex["attempt_id"] and reviewed_evidence is None:
+                raise BATCH.DispatchContractError("reviewed-evidence-required", node["id"])
+            return original
+
+        rc, receipt, reserve, popen, _assign = self._run_group_start(partial, patches=(
+            mock.patch.object(review_input, "is_review_node", side_effect=lambda node: node.get("id") == "plan"),
+            mock.patch.object(review_input, "resolve_input", side_effect=resolve)))
+        self.assertEqual(rc, 0, receipt)
+        self.assertIn(("plan", codex["attempt_id"]), calls)
+        command = popen.call_args.args[0]
+        self.assertEqual(command[command.index("--reviewed-evidence") + 1], original["path"])
+
+    def test_an_earlier_first_successor_seal_is_read_as_the_chain_step_one(self):
+        claude, codex, partial = self._launched_gap_fixture()
+        # A first successor sealed by the earlier same-harness batch replay.
+        family = "f" * 64
+        earlier = "att-" + hashlib.sha256(("replacement:" + family).encode()).hexdigest()[:48]
+        seal_path = BATCH._partial_seal_path(self.jobs, partial, 1)
+        seal_path.parent.mkdir(parents=True, exist_ok=True)
+        seal_path.write_text(json.dumps({
+            "schema_version": 1, "continuation_id": "replacement-" + family,
+            "failed_source_attempt_id": codex["attempt_id"], "gap_leg_id": "plan",
+            "replacement_leg_identity": partial["replacement_leg_identity"],
+            "replacement_attempt_id": earlier, "retry_claim_reused": False}, sort_keys=True) + "\n")
+        replay = dict(codex, attempt_id=earlier)
+        self.write_existing(replay, status="done", note="dead-launch-exit-70", live_identity=False,
+                            all_legs=[claude, replay])
+        rc, receipt, reserve, _popen, assign = self._run_group_start(partial)
+        self.assertEqual(rc, 0, receipt)
+        self.assertNotEqual(receipt.get("reason"), "partial-continuation-replacement-seal-conflict")
+        step = json.loads(BATCH._partial_seal_path(self.jobs, partial, 2).read_text())
+        self.assertEqual((step["predecessor_attempt_id"], step["excluded_harnesses"]), (earlier, ["codex"]))
+        self.assertEqual([leg["attempt_id"] for leg in reserve.call_args.args[2]],
+                         [BATCH.partial_successor_attempt_id(partial, earlier, 2)])
+
+    def test_governor_admits_a_launched_original_step_one_only_after_its_resultless_end(self):
+        governor_spec = importlib.util.spec_from_file_location(
+            "_launched_gap_governor", ROOT / "utilities" / "model-worker-governor.py")
+        governor = importlib.util.module_from_spec(governor_spec)
+        governor_spec.loader.exec_module(governor)
+        claude, codex, partial = self._launched_gap_fixture()
+        source = json.loads(next((self.jobs.parent / "automatic-replacements" / "batch-inputs")
+                                 .glob("*.json")).read_text())["manifest"]
+        checked, digest, leg_digests = BATCH.verify_manifest(source)
+        continuation = {"continuation_contract_version": 1, "continuation_id": "cont-gov",
+                        "source_route_id": self.route["route_id"],
+                        "source_route_hash": self.route["route_hash"],
+                        "partial_group_continuation": dict(partial, continuation_id="cont-gov")}
+        partial = continuation["partial_group_continuation"]
+        placement = ("opencode", "cross-harness-headless", 3)
+        with process_state("quiescent"):
+            seal = BATCH.prepare_partial_replacement(
+                self.jobs, self.route, partial, checked, digest, leg_digests, apply=True,
+                lineage=BATCH.partial_gap_lineage(self.jobs, partial), gap_assignment=placement)
+        members = [dict(member) for member in checked["members"]]
+        gap = next(member for member in members if member["route_node"] == "plan")
+        gap.update(attempt_id=seal["replacement_attempt_id"], harness="opencode",
+                   fallback_hop="cross-harness-headless", fallback_ordinal=3)
+        manifest, manifest_digest, _ = BATCH.build_manifest(
+            parallel_group="plan", route_id=self.route["route_id"], parent_attempt_id=PARENT_FIXTURE,
+            independence="cross-harness", members=members,
+            required_independence_axes=checked["required_independence_axes"],
+            realized_independence_axes=checked["realized_independence_axes"])
+        peers = [{"jobs": str(self.jobs)}]
+        with process_state("quiescent"):
+            governor._validate_partial_replacement(manifest, manifest_digest, source, continuation, seal, peers)
+        # Still running, or ended with a result: the same placement stays refused.
+        with process_state("live"), self.assertRaisesRegex(ValueError, "predecessor not proven resultless"):
+            governor._validate_partial_replacement(manifest, manifest_digest, source, continuation, seal, peers)
+        # A usage-limit death is a pause on its harness, not a death to move past.
+        rows = self.jobs.read_text(encoding="utf-8")
+        for note in ("dead-capacity,failure_class=capacity", "dead-worker-fail,failure_class=fail"):
+            self.jobs.write_text(rows.replace("note=dead-launch-exit-70", "note=" + note), encoding="utf-8")
+            with self.subTest(note=note), process_state("quiescent"), \
+                    self.assertRaisesRegex(ValueError, "predecessor not proven resultless"):
+                governor._validate_partial_replacement(manifest, manifest_digest, source, continuation, seal, peers)
 
     def _partial_continuation_launch(self, *, retry_prompt=None, sealed=False,
                                     parent_attempt=PARENT_FIXTURE, original_prompt=None):
@@ -2564,6 +3348,97 @@ class DispatchBatchTest(unittest.TestCase):
                 route, route["nodes"], allow_degraded=False, jobs=self.jobs
             )
 
+    def test_usage_share_precedes_a_second_harness_for_a_review_pair_only(self):
+        # A review pair weighs a second harness only after the usage share (CONVENTIONS §1.1): with
+        # one harness clearly ahead on usage both legs go there, and with equal shares the pair
+        # splits. Any other pair keeps the earlier order, a second harness ahead of the share.
+        plain = self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        review = json.loads(json.dumps(plain))
+        for node in review["nodes"]:
+            node["kind"] = "review-worker"
+        rows, _independence, diagnostics = self._assign(review, {"claude": 90, "codex": 40, "opencode": 30})
+        self.assertEqual([row[1] for row in rows], ["claude", "claude"])
+        self.assertEqual(diagnostics["independence_axes"], ["persona"])
+        self.assertEqual(diagnostics["harness_diversity"], {"reason": "existing-policy-ranking"})
+        rows, _independence, diagnostics = self._assign(review, {"claude": 80, "codex": 80, "opencode": 80})
+        self.assertEqual(len({row[1] for row in rows}), 2)
+        self.assertEqual(diagnostics["harness_diversity"], {"reason": "automatic-distinct"})
+        rows, _independence, diagnostics = self._assign(plain, {"claude": 90, "codex": 40, "opencode": 30})
+        self.assertEqual(len({row[1] for row in rows}), 2)
+        self.assertEqual(diagnostics["harness_diversity"], {"reason": "automatic-distinct"})
+
+    def _closure_place(self, *, route=None, scores=None, enabled=None, limited=(), **kwargs):
+        """Each leg's harness for one placement over the three-family fixture (all in one band)."""
+        route = route or self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                BATCH.DISPATCH_NODE, "resolve_checked_tuple", side_effect=resolve_side_effect))
+            stack.enter_context(mock.patch.object(BATCH.CAPACITY, "capacity_scores", return_value=(
+                scores or {"claude": 80, "codex": 80, "opencode": 80})))
+            stack.enter_context(mock.patch("dispatch_capacity_evidence.active_limits", return_value={
+                harness: {"reset_epoch": 4102444800} for harness in limited}))
+            if enabled is not None:
+                stack.enter_context(mock.patch.object(
+                    BATCH.ROUTE_MODULE.DEFAULTS, "current_enabled_harnesses", return_value=list(enabled)))
+            rows, _independence, _diagnostics = BATCH.assign_harnesses(
+                route, route["nodes"], allow_degraded=False, jobs=self.jobs, **kwargs)
+        return {str(node["id"]): adapter for node, adapter, _hop, _ordinal in rows}
+
+    def test_a_closure_leg_is_placed_on_the_harness_whose_review_blocked(self):
+        # CONVENTIONS §1.1: the leg that closes its own blocking review goes back to that reviewer's
+        # harness; the other leg keeps the usual placement rules. On each harness in turn.
+        today = self._closure_place()
+        for prior in ("claude", "codex", "opencode"):
+            with self.subTest(prior=prior):
+                leg = "plan" if today["plan"] != prior else "plan-replica"
+                other = "plan-replica" if leg == "plan" else "plan"
+                placed = self._closure_place(closure_harnesses={leg: prior})
+                self.assertEqual(placed[leg], prior)
+                self.assertNotEqual(placed[other], prior)
+
+    def test_a_closure_leg_keeps_todays_placement_when_that_harness_cannot_take_it(self):
+        # Limited, disabled, outside the leg's policy, past the usage gate: today's placement, never a
+        # refusal. A sealed `--pin worker=` still decides the leg.
+        families = ("claude", "codex", "opencode")
+        today = self._closure_place()
+        prior = next(harness for harness in families if harness not in today.values())
+        closure = {"closure_harnesses": {"plan": prior}}
+        outside = self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        outside["nodes"][0]["harness_policy"]["primary"] = [h for h in families if h != prior]
+        for case, kwargs in (("limited", {"limited": (prior,)}),
+                             ("disabled", {"enabled": [h for h in families if h != prior]}),
+                             ("outside-policy", {"route": outside}),
+                             ("usage-gated", {"scores": {"claude": 80, "codex": 80, "opencode": 80, prior: 5}})):
+            with self.subTest(case=case):
+                self.assertEqual(self._closure_place(**kwargs, **closure), self._closure_place(**kwargs))
+        pinned = self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        pinned["selection_pins"] = {"contract_version": 1,
+                                    "worker": {"harness": today["plan"], "model": None, "effort": None}}
+        self.assertEqual(self._closure_place(route=pinned, **closure)["plan"], today["plan"])
+
+    def test_a_closure_leg_does_not_skip_a_healthy_higher_band(self):
+        # The user's bands precede the closure harness: a last_resort reviewer that blocked does not
+        # take a leg from a healthy primary. Once every primary is past the usage gate, it leads.
+        route = self._depth_affinity_route("balanced", affinity=False)
+        closure = {"closure_harnesses": {"plan": "opencode"}}
+        today = self._closure_place(route=route)
+        placed = self._closure_place(route=route, **closure)
+        self.assertEqual(placed, today)
+        self.assertIn(placed["plan"], {"claude", "codex"})
+        gated = {"scores": {"claude": 5, "codex": 5, "opencode": 80}}
+        self.assertEqual(self._closure_place(route=route, **gated, **closure)["plan"], "opencode")
+
+    def test_a_gated_closure_leg_does_not_lead_in_capacity_aware(self):
+        # capacity-aware keeps its band first and its usage gate inside the band: a reviewer past
+        # the gate does not take the leg from a healthy peer; a healthy reviewer still does.
+        route = self._depth_affinity_route("capacity-aware", same_band=True, affinity=False)
+        closure = {"closure_harnesses": {"plan": "opencode"}}
+        gated = {"scores": {"claude": 80, "codex": 80, "opencode": 5}}
+        placed = self._closure_place(route=route, **gated, **closure)
+        self.assertEqual(placed, self._closure_place(route=route, **gated))
+        self.assertNotEqual(placed["plan"], "opencode")
+        self.assertEqual(self._closure_place(route=route, **closure)["plan"], "opencode")
+
     def test_mixed_light_leg_uses_the_light_window_and_shares(self):
         route = self._depth_affinity_route("balanced", same_band=True, affinity=False)
         route["dispatch_allocation"].update(
@@ -2806,6 +3681,17 @@ class DispatchBatchTest(unittest.TestCase):
                 rows,_,_=self._assign_gated(route)
             self.assertEqual({row[1] for row in rows},{"codex"})
 
+    def test_review_pin_places_review_separately_from_worker(self):
+        route = self._pinned_balanced_route(pin="claude")
+        route["selection_pins"]["review"] = {"harness": "codex"}
+        route["nodes"][0]["kind"] = "pipeline-stage"
+        route["nodes"][1]["kind"] = "review-worker"
+        rows, _, _ = self._assign_gated(route)
+        self.assertEqual([row[1] for row in rows], ["claude", "codex"])
+        del route["selection_pins"]["review"]
+        rows, _, _ = self._assign_gated(route)
+        self.assertEqual([row[1] for row in rows], ["claude", "claude"])
+
     def test_a_sealed_worker_pin_is_placed_even_when_the_usage_gate_would_skip_it(self):
         # claude has 5% headroom (gated, not at a limit). With `--pin worker=claude` it still takes
         # every leg; without the pin, or with a pin for another target, today's placement avoids it.
@@ -2815,6 +3701,29 @@ class DispatchBatchTest(unittest.TestCase):
             with self.subTest(pins=route.get("selection_pins")):
                 rows, _independence, _diagnostics = self._assign_gated(route)
                 self.assertNotIn("claude", {row[1] for row in rows})
+
+    def test_a_later_plan_legs_worker_pin_places_every_member(self):
+        # CONVENTIONS §2.1: a worker pin is every depth-2 worker of its route, on any leg of a plan.
+        for index in (0, 1):
+            for kind in ("stage-worker", "review-worker"):
+                with self.subTest(index=index, kind=kind):
+                    route = self._pinned_balanced_route(pin="claude")
+                    route["route_plan"] = {"index": index}
+                    for node in route["nodes"]:
+                        node["kind"] = kind
+                    rows, _, _ = self._assign_gated(route)
+                    self.assertEqual({row[1] for row in rows}, {"claude"})
+                    rows, _, _ = self._assign_gated(route, limits={"claude": {"reset_epoch": 9999999999}})
+                    self.assertNotIn("claude", {row[1] for row in rows})
+
+    def test_an_unpinned_later_plan_leg_places_as_its_first(self):
+        placed = []
+        for index in (0, 1):
+            route = self._pinned_balanced_route()
+            route["route_plan"] = {"index": index}
+            placed.append(self._assign_gated(route))
+        self.assertEqual(placed[0], placed[1])
+        self.assertNotIn("claude", {row[1] for row in placed[1][0]})
 
     def test_a_sealed_worker_pin_at_its_limit_or_without_evidence_keeps_todays_placement(self):
         route = self._pinned_balanced_route(pin="claude")
@@ -2830,6 +3739,14 @@ class DispatchBatchTest(unittest.TestCase):
                         row["status"] = "unsupported"
         rows, _independence, _diagnostics = self._assign_gated(unsupported)
         self.assertNotIn("claude", {row[1] for row in rows})
+
+    def test_a_top_model_pin_at_its_limit_cannot_move_a_leg_to_another_harness(self):
+        route = self._pinned_balanced_route(pin="claude")
+        route["selection_pins"]["worker"]["model"] = "fable"
+        with self.assertRaises(BATCH.BatchError) as refused:
+            self._assign_gated(route, limits={"claude": {"reset_epoch": 9999999999}})
+        self.assertEqual(refused.exception.reason, "parallel-headless-unavailable")
+        self.assertIn("quota-until-9999999999", str(refused.exception))
 
     def test_peer_legs_pinned_to_a_non_peer_family_are_a_degraded_sole_gate_not_a_refusal(self):
         everything = ["claude", "codex", "opencode"]
@@ -3791,6 +4708,66 @@ class DispatchBatchTest(unittest.TestCase):
                             manifest_digest="sha256:" + "a" * 64,
                         )
                 self.assertEqual(ctx.exception.reason, expected)
+
+    GOVERNOR_ENTRY_REFUSAL = (
+        "check=failed\n"
+        "reason=repository-preparation-manual: approved parent, destination or Git directory "
+        "was replaced; first-leg handoff stopped\n"
+        "child_spawned=0\n"
+    )
+
+    def test_governor_entry_refusal_keeps_its_typed_reason(self):
+        # The governor's `process_entry` refuses a repository binding with its
+        # own line receipt and exit 65 before reserving anything.
+        refusal = SimpleNamespace(stdout=self.GOVERNOR_ENTRY_REFUSAL, stderr="", returncode=65)
+        with tempfile.TemporaryDirectory() as governor_root, \
+                mock.patch.object(BATCH.subprocess, "run", return_value=refusal), \
+                self.assertRaises(BATCH.BatchError) as ctx:
+            BATCH.reserve_batch(
+                Path("/tmp/governor"), Path(governor_root),
+                [{"attempt_id": "att-x"}],
+                manifest={"parallel_group": "plan"},
+                manifest_digest="sha256:" + "a" * 64,
+            )
+        self.assertTrue(ctx.exception.reason.startswith("repository-preparation-manual: "),
+                        ctx.exception.reason)
+        self.assertIn("child_spawned=0", ctx.exception.detail)
+
+    def test_governor_entry_refusal_is_not_a_transient_denial(self):
+        stack, assignments = self.common_patches()
+        output = io.StringIO()
+        real_reserve = BATCH.reserve_batch
+        refusal = SimpleNamespace(stdout=self.GOVERNOR_ENTRY_REFUSAL, stderr="", returncode=65)
+
+        def governor_refuses(*args, **kwargs):
+            with mock.patch.object(BATCH.subprocess, "run", return_value=refusal):
+                return real_reserve(*args, **kwargs)
+
+        with stack:
+            stack.enter_context(mock.patch.object(BATCH, "load_route", return_value=self.route))
+            stack.enter_context(mock.patch.object(BATCH, "assign_harnesses", return_value=(assignments, "cross-harness", {"families_considered": [], "usable_families": [], "family_exclusions": {}, "capacity": {}, "degradation_cause": ""})))
+            stack.enter_context(mock.patch.object(BATCH, "resolve_agent_home", return_value=self.base))
+            stack.enter_context(mock.patch.object(BATCH, "resolve_global_registry", return_value=SimpleNamespace(path=self.jobs)))
+            stack.enter_context(mock.patch.object(BATCH, "resolve_live_parent_attempt"))
+            stack.enter_context(patch_split(BATCH, "completion_marker_gate"))
+            stack.enter_context(mock.patch.object(BATCH.subprocess, "check_output", return_value=str(self.base)))
+            stack.enter_context(mock.patch.object(BATCH, "reserve_batch", side_effect=governor_refuses))
+            popen = stack.enter_context(mock.patch.object(BATCH.subprocess, "Popen"))
+            stack.enter_context(mock.patch.dict(os.environ, {
+                "AGENT_DISPATCH_SELF_SLUG": "owner",
+                "AGENT_DISPATCH_ATTEMPT_ID": PARENT_FIXTURE,
+                "AGENT_DISPATCH_CURRENT_HARNESS": "codex",
+                "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write",
+            }))
+            with contextlib.redirect_stdout(output):
+                rc = BATCH.main(self.argv())
+        # Repeating the batch repeats the refusal, so it is not the transient 75.
+        self.assertEqual(rc, 65)
+        popen.assert_not_called()
+        receipt = json.loads(output.getvalue())
+        self.assertEqual((receipt["admitted"], receipt["spawned"]), (0, 0))
+        self.assertTrue(receipt["reason"].startswith("repository-preparation-manual: "), receipt)
 
     def test_ac6_shortfall_fails_closed_with_no_partial_admit(self):
         output = io.StringIO()
@@ -5090,7 +6067,10 @@ class DispatchBatchTest(unittest.TestCase):
 
 
 class CompiledStrongGroupPlacementTest(unittest.TestCase):
-    def test_compiled_strong_width_two_groups_choose_distinct_harnesses(self):
+    def test_compiled_strong_width_two_groups_follow_the_usage_share(self):
+        # A review group weighs a second harness only after the usage share (CONVENTIONS §1.1);
+        # the plan pair, which is not a review, keeps the earlier order and model exactly. The
+        # expected plan placement is what the base before this rule produced for the same gauges.
         with tempfile.TemporaryDirectory() as temp_dir:
             base = Path(temp_dir)
             repo = base / "repo"
@@ -5143,14 +6123,31 @@ class CompiledStrongGroupPlacementTest(unittest.TestCase):
                 "parent_harness": "codex", "parent_transport": "headless",
                 "parent_sandbox": "workspace-write",
             }
-            for group in ("plan", "plan-check", "impl-review"):
+            def place(group, scores):
                 nodes = [node for node in route["nodes"]
                          if (node.get("parallel_group") or node.get("replica_group")) == group]
                 self.assertEqual(len(nodes), 2, group)
-                assignments, _independence, _diagnostics = BATCH.assign_harnesses(
-                    route, nodes, allow_degraded=False, parent_identity=parent,
-                )
-                self.assertEqual(len({row[1] for row in assignments}), 2, group)
+                with mock.patch.object(BATCH.CAPACITY, "capacity_scores", return_value=scores):
+                    assignments, _independence, _diagnostics = BATCH.assign_harnesses(
+                        route, nodes, allow_degraded=False, parent_identity=parent, jobs=jobs,
+                    )
+                proposals, _diagnostic = BATCH._pair_model_proposals(
+                    assignments, route=route, source_root=ROOT, jobs=jobs)
+                return [(str(node["id"]), adapter) for node, adapter, _hop, _ordinal in assignments], proposals
+
+            jobs.write_text("", encoding="utf-8")
+            for scores in ({"claude": 80.0, "codex": 80.0, "opencode": 80.0},
+                           {"claude": 60.0, "codex": 90.0, "opencode": 50.0}):
+                with self.subTest(scores=scores):
+                    self.assertEqual(place("plan", scores),
+                                     ([("plan", "claude"), ("plan-alternative", "codex")], {}))
+            equal = {"claude": 80.0, "codex": 80.0, "opencode": 80.0}
+            leaning = {"claude": 60.0, "codex": 90.0, "opencode": 50.0}
+            for group in ("plan-check", "impl-review"):
+                with self.subTest(group=group):
+                    # equal shares: the second harness breaks the tie; a clear share: both legs follow it
+                    self.assertEqual(len({adapter for _node, adapter in place(group, equal)[0]}), 2)
+                    self.assertEqual({adapter for _node, adapter in place(group, leaning)[0]}, {"codex"})
 
 
 class DispatchBatchIntegrationTest(unittest.TestCase):
@@ -5791,7 +6788,8 @@ class GroupLegReviewRoundCapTest(unittest.TestCase):
             for i in range(1, n + 1)
         )
 
-    def _run(self, route, prior_rows, *, probe_message="assignment must not run once the group round cap is exceeded"):
+    def _run(self, route, prior_rows, *, probe_message="assignment must not run once the group round cap is exceeded",
+             assign=None):
         self.jobs.write_text(prior_rows, encoding="utf-8")
         argv = [
             "--route", str(self.route_path), "--replica-group", "impl-review",
@@ -5804,7 +6802,7 @@ class GroupLegReviewRoundCapTest(unittest.TestCase):
              mock.patch.object(BATCH, "resolve_global_registry", return_value=SimpleNamespace(path=self.jobs)), \
              mock.patch.object(
                  BATCH, "assign_harnesses",
-                 side_effect=AssertionError(probe_message),
+                 side_effect=assign or AssertionError(probe_message),
              ), \
              mock.patch.dict(os.environ, {
                  "AGENT_DISPATCH_SELF_SLUG": "owner",
@@ -5843,6 +6841,28 @@ class GroupLegReviewRoundCapTest(unittest.TestCase):
             AssertionError, "assignment must not run once the group round cap is exceeded",
         ):
             self._run(route, self._rows("impl-review", 1))
+
+    def test_a_leg_closing_its_blocking_review_asks_the_placement_for_that_reviewer(self):
+        # The shared round admission names the harness whose review the leg closes; the group's
+        # placement receives it for that leg only. The other leg places as today.
+        route = self._route("standard")
+        real = BATCH.DISPATCH_NODE.admit_round
+
+        def admission(route_, node, jobs, **kwargs):
+            admitted = real(route_, node, jobs, **kwargs)
+            return SimpleNamespace(**{**vars(admitted),
+                                      "closure_harness": "claude" if node["id"] == "impl-review" else None})
+
+        asked = []
+
+        def placement(_route, _nodes, **kwargs):
+            asked.append(kwargs.get("closure_harnesses"))
+            raise AssertionError("placement reached")
+
+        with mock.patch.object(BATCH.DISPATCH_NODE, "admit_round", side_effect=admission), \
+             self.assertRaisesRegex(AssertionError, "placement reached"):
+            self._run(route, self._rows("impl-review", 1), assign=placement)
+        self.assertEqual(asked, [{"impl-review": "claude"}])
 
     def test_direct_group_leg_is_refused_at_the_second_round(self):
         route = self._route("direct")
@@ -6173,7 +7193,7 @@ class SlicesOneCommandTest(unittest.TestCase):
         self.assertEqual(receipt["state"], "single-session-required")
         self.assertEqual(receipt["reason"], reason)
         self.assertEqual(receipt["schema_version"], 2)
-        self.assertIn("stage-dispatch-fallback.py", receipt["next_action"])
+        self.assertIn("utilities/stage-dispatch-fallback.py --route ", receipt["next_action"])
         self.assertIn("--node execute --slug pe --parent owner --start", receipt["next_action"])
         self.admit.assert_not_called()
         self.reserve.assert_not_called()
@@ -6242,9 +7262,45 @@ class SlicesOneCommandTest(unittest.TestCase):
         self.assertEqual(manifest["mode"], "parallel")
         self.assertEqual(manifest["worktree"], str(self.primary.resolve()))
         self.assertEqual(self.admit.call_args.kwargs["manifest_path"], manifest_path)
-        self.assertIn("capability-route.py complete --route", receipt["next_command"])
+        self.assertIn("utilities/capability-route.py complete --route", receipt["next_command"])
         self.assertIn(f"--subsession-manifest {manifest_path}", receipt["next_command"])
         self.assertIn("--node execute", receipt["next_command"])
+
+    def test_owner_commands_run_with_agent_home_and_no_launcher_on_path(self):
+        # Only an owner reads these three lines. Its AGENT_HOME is always set (its sealed
+        # release); nothing puts `hearting` on the PATH it inherited from its parent.
+        release = self.base / "release"
+        (release / "utilities").mkdir(parents=True)
+        for name in ("capability-route.py", "stage-dispatch-fallback.py"):
+            (release / "utilities" / name).write_text("print('ran', __file__)\n", encoding="utf-8")
+        shell_bin = self.base / "bin"
+        shell_bin.mkdir()
+        (shell_bin / "python3").symlink_to(sys.executable)
+        env = {"PATH": os.pathsep.join((str(shell_bin), "/usr/bin", "/bin")), "AGENT_HOME": str(release)}
+        self.assertIsNone(shutil.which("hearting", path=env["PATH"]))
+
+        _, out = self.run_slices(
+            self.plan(self.GOOD), action="start", env={"AGENT_HOME": str(release)},
+            admit=lambda **kw: SimpleNamespace(reservation_identity="r" * 8, sessions=[{}, {}]),
+            start=lambda *a, **kw: [{"started": 1, "registered": 1}] * 2)
+        completion = json.loads(out)["next_command"].replace("<stage evidence>", "evidence.md")
+        _, out = self.run_slices(self.plan(name="none.md"), env={"AGENT_HOME": str(release)})
+        single = json.loads(out)["next_action"].split(": ", 1)[1]
+        hook = subprocess.run(
+            ["/bin/sh", str(ROOT / "hooks/stage-dispatch-reminder.sh"), "--skill", "code-plan",
+             "--dispatch-depth", "1", "--intensity", "standard"],
+            cwd=self.base, env=env, capture_output=True, text=True, timeout=60, check=True)
+        message = json.loads(hook.stdout)["hookSpecificOutput"]["additionalContext"]
+        reminder = message.split("route-bound with ", 1)[1].split(" --start", 1)[0] + " --start"
+
+        for command, name in ((completion, "capability-route.py"),
+                              (single, "stage-dispatch-fallback.py"),
+                              (reminder, "stage-dispatch-fallback.py")):
+            with self.subTest(command=command):
+                done = subprocess.run(["/bin/sh", "-c", command], cwd=self.base, env=env,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.split(), ["ran", str(release / "utilities" / name)])
 
     def test_replacement_owner_same_slices_registers_new_attempt(self):
         plan = self.plan(self.GOOD)

@@ -9,12 +9,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import directory_record_index as I
 import artifact_producer as P
+import route_identity
 from split_module_fixture import patch_split
 
 spec = importlib.util.spec_from_file_location("producer_index_fixtures", Path(__file__).with_name("artifact_producer.test.py"))
@@ -219,6 +221,127 @@ class DirectoryLookupTest(F.ProducerTestBase):
         (self.cycles / ".json").write_text(json.dumps({"cycle_id": "foreign", "route_id": self.a["route_id"]}))
         expected = P.list_cycle_records(self.root)
         self.assertEqual(P.list_cycle_records(self.root, route_ids={self.a["route_id"]}), expected)
+
+
+class ListingDeltaTest(unittest.TestCase):
+    """A listing that moved on costs the changed and asked files, never the directory."""
+
+    KEY = I.route_key("rt-source", "h")
+    OTHER = I.route_key("rt-other", "h")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="listing-delta-")
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name) / "routes"
+        self.directory.mkdir()
+        self.reads = []
+        self.during = None
+        for number in range(200):
+            self.put(f"rt-noise-{number:03d}")
+        self.put("rt-child", "rt-source")
+        self.assertEqual(self.select(), ["rt-child"])
+
+    def put(self, route_id, source=None):
+        value = {"route_id": route_id, "nodes": []}
+        if source:
+            value.update(continuation_contract_version=1, source_route_id=source, source_route_hash="h")
+            value["route_hash"] = route_identity.route_hash(value)
+        path = self.directory / f"{route_id}.json"
+        path.write_text(json.dumps(value))
+        return path, value
+
+    def publish(self, path, value):
+        I.published(path, value, kind="route-children", classify=I.route_keys)
+
+    def replace(self, route_id, source=None):
+        """Atomic replacement: the name stays, the inode changes."""
+        path = self.directory / f"{route_id}.json"
+        before = path.stat().st_ino
+        spare, value = self.put("spare", source)
+        value["route_id"] = route_id
+        if source:
+            value["route_hash"] = route_identity.route_hash(value)
+        spare.write_text(json.dumps(value))
+        os.replace(spare, path)
+        self.assertNotEqual(path.stat().st_ino, before)
+
+    def read(self, path):
+        self.reads.append(path.name)
+        try:
+            value = json.loads(path.read_text())
+        except OSError:
+            value = None
+        hook, self.during = self.during, None
+        if hook:
+            hook()
+        return value
+
+    def select(self, key=KEY):
+        self.reads.clear()
+        rows = I.select(self.directory, [key], kind="route-children", classify=I.route_keys, read_json=self.read)
+        return [row["route_id"] for row in rows]
+
+    def held(self):
+        return I._load(I._path(self.directory, "route-children"))
+
+    def everything(self):
+        return {path.name for path in self.directory.glob("rt-*.json")}
+
+    def test_a_route_seen_before_its_index_update_costs_two_reads(self):
+        self.put("rt-new", "rt-source")
+        self.assertEqual(self.select(), ["rt-child", "rt-new"])
+        self.assertEqual(self.reads, ["rt-child.json", "rt-new.json"])
+        self.assertEqual(self.held()["groups"][self.KEY], ["rt-child.json", "rt-new.json"])
+        self.put("rt-unrelated")
+        self.assertEqual(self.select(), ["rt-child", "rt-new"])
+        self.assertEqual(len(self.reads), 3, self.reads)
+
+    def test_a_route_published_during_the_read_costs_no_full_read(self):
+        self.put("rt-new")
+        self.during = lambda: self.publish(*self.put("rt-later"))
+        self.assertEqual(self.select(), ["rt-child"])
+        self.assertEqual(self.reads, ["rt-child.json", "rt-new.json"])
+        self.assertEqual(self.select(), ["rt-child"])
+        self.assertEqual(self.reads, ["rt-child.json", "rt-later.json", "rt-new.json"])
+        self.assertEqual(self.select(), ["rt-child"])
+        self.assertEqual(self.reads, ["rt-child.json"])
+
+    def test_a_route_published_during_an_indexed_read_is_returned(self):
+        self.during = lambda: self.publish(*self.put("rt-later", "rt-source"))
+        self.assertEqual(self.select(), ["rt-child", "rt-later"])
+        self.assertEqual(set(self.reads), {"rt-child.json", "rt-later.json"})
+
+    def test_removed_and_replaced_files_keep_no_old_classification(self):
+        self.put("rt-gone", "rt-source")
+        self.select()
+        (self.directory / "rt-gone.json").unlink()
+        self.replace("rt-child", "rt-other")
+        self.replace("rt-noise-000", "rt-source")
+        self.assertEqual(self.select(), ["rt-noise-000"])
+        self.assertEqual(self.reads, ["rt-child.json", "rt-noise-000.json"])
+        self.assertEqual(self.held()["groups"], {self.KEY: ["rt-noise-000.json"], self.OTHER: ["rt-child.json"]})
+        self.assertNotIn("rt-gone.json", self.held()["listing"])
+        self.assertEqual(self.select(self.OTHER), ["rt-child"])
+
+    def _contradicted(self):
+        """A whole, checksummed index whose grouping disagrees with one file."""
+        held = self.held()
+        groups = {self.KEY: ["rt-child.json", "rt-noise-000.json"]}
+        I._save(I._path(self.directory, "route-children"), held["listing"], groups)
+        self.assertEqual(self.held()["groups"], groups)
+
+    def test_a_contradicted_index_reads_everything_with_the_same_listing(self):
+        self._contradicted()
+        self.assertEqual(self.select(), ["rt-child"])
+        self.assertEqual(set(self.reads), self.everything())
+        self.assertEqual(self.held()["groups"], {self.KEY: ["rt-child.json"]})
+
+    def test_a_contradicted_index_reads_everything_with_a_moved_listing(self):
+        self._contradicted()
+        self.put("rt-new", "rt-source")
+        self.assertEqual(self.select(), ["rt-child", "rt-new"])
+        self.assertEqual(set(self.reads), self.everything())
+        self.assertEqual(self.held()["groups"], {self.KEY: ["rt-child.json", "rt-new.json"]})
 
 
 if __name__ == "__main__":

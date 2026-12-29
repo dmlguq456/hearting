@@ -8,12 +8,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
+import sys
 import tempfile
 import time
 
 import safe_fs
+
+_UTILITIES = str(Path(__file__).resolve().parents[2] / "utilities")
+if _UTILITIES not in sys.path:
+    sys.path.insert(0, _UTILITIES)
+from codex_tui_config import ensure_codex_home
 
 try:
     import fcntl
@@ -92,7 +99,11 @@ def _profile_block(bin_dir: Path) -> bytes:
 
 def _validate_profile_path(path: Path) -> None:
     """Fail closed before touching a startup file or any of its parents."""
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    if path.is_symlink():
+        raise CodexLauncherError(
+            f"unsafe shell profile: {path} is a link to {os.path.realpath(path)}, and only a regular file is edited; "
+            f"put a file there that reads the linked one (. {shlex.quote(os.path.realpath(path))}), then run this again")
+    if path.exists() and not path.is_file():
         raise CodexLauncherError(f"unsafe shell profile: {path}")
     current = path.parent
     creation_anchor_checked = False
@@ -128,8 +139,11 @@ def _validate_profile_path(path: Path) -> None:
         current = current.parent
     if path.exists():
         info = path.stat()
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
+        if info.st_uid != os.geteuid():
             raise CodexLauncherError(f"shell profile is not owner-controlled: {path}")
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            raise CodexLauncherError(f"shell profile is not owner-controlled: {path} can be written by others; "
+                                     f"run chmod go-w {shlex.quote(str(path))}, then run this again")
 
 
 def _profile_state(bin_dir: Path) -> dict:
@@ -452,7 +466,7 @@ def _validate_home(codex_home: Path, *, create: bool) -> int:
     if not codex_home.exists():
         if not create:
             return 0o700
-        codex_home.mkdir(parents=True, exist_ok=True)
+        ensure_codex_home(codex_home)
     info = codex_home.stat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
         raise CodexLauncherError(f"CODEX_HOME is not owned by the current user: {codex_home}")

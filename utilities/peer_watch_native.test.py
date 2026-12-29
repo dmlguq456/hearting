@@ -122,8 +122,7 @@ class NativeWatchTest(unittest.TestCase):
         payload=self.native_payload("idle",agent_session={"value":"same-pane-new-sid"})
         snapshot={"watch_root":self.watch_root,"watches":[(self.watch_id,self.arm)]}
         with mock.patch.object(peer_steward,"native_agent",return_value=payload), \
-             mock.patch.object(peer_steward_watch._WatchCloseEvidence,"chain_end",
-                               return_value=("sid-native","unresolved")), \
+             mock.patch("dispatch_seat_handover.resolve_recipient", return_value=SimpleNamespace(state="unreadable")), \
              mock.patch.object(peer_steward,"_wake_watch_observer") as wake:
             self.assertFalse(peer_steward._publish_watch_readiness(
                 self.store,snapshot,read_context=None,incarnation="test-runner"))
@@ -155,20 +154,20 @@ class NativeWatchTest(unittest.TestCase):
 
     def test_confirmed_end_and_successor_are_terminal_but_unknown_is_not(self):
         evidence = peer_steward_watch._WatchCloseEvidence()
-        with mock.patch.object(peer_steward_watch._WatchCloseEvidence, "chain_end",
-                               return_value=("sid-native", "self")), \
+        with mock.patch.object(peer_steward_watch._WatchCloseEvidence, "target",
+                               return_value=SimpleNamespace(state="no-handover")), \
              mock.patch.object(peer_steward_watch._WatchCloseEvidence, "liveness",
                                return_value="unknown"):
             self.assertIsNone(peer_steward_watch._watch_close_reason(
                 self.watch_id, self.arm, evidence))
-        with mock.patch.object(peer_steward_watch._WatchCloseEvidence, "chain_end",
-                               return_value=("sid-native", "self")), \
+        with mock.patch.object(peer_steward_watch._WatchCloseEvidence, "target",
+                               return_value=SimpleNamespace(state="no-handover")), \
              mock.patch.object(peer_steward_watch._WatchCloseEvidence, "liveness",
                                return_value="ended"):
             self.assertEqual(peer_steward_watch._watch_close_reason(
                 self.watch_id, self.arm, evidence), "session-ended")
-        with mock.patch.object(peer_steward_watch._WatchCloseEvidence, "chain_end",
-                               return_value=("sid-successor", "successor")):
+        with mock.patch.object(peer_steward_watch._WatchCloseEvidence, "target",
+                               return_value=SimpleNamespace(state="confirmed")):
             self.assertEqual(peer_steward_watch._watch_close_reason(
                 self.watch_id, self.arm, evidence), "session-replaced")
         original_paths=peer_steward._watch_paths

@@ -1,0 +1,1 @@
+../../../../tools/install/test_personal_setup.py

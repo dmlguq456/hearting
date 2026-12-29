@@ -72,7 +72,7 @@ if [ "$#" -gt 0 ]; then
   [ -n "$CWD" ] || { echo "mem-briefing-inject: --cwd is required" >&2; exit 64; }
 else
   input=$(cat 2>/dev/null || true)
-  eval "$(printf '%s' "$input" | python3 -c '
+  eval "$(printf '%s' "$input" | "${HEARTING_PYTHON:-python3}" -c '
 import json, sys, shlex
 try: d = json.load(sys.stdin)
 except Exception: d = {}
@@ -115,10 +115,10 @@ PRUNED=0
 # Institutionalization review candidates (D-28). The command exposes visible
 # durable records as evidence; the agent decides contextually whether any item
 # belongs in a durable harness artifact. MEM_PY is a test-isolation override.
-PROMO="$(cd "$AGENT_HOME" 2>/dev/null && python3 "${MEM_PY:-$AGENT_HOME/tools/memory/mem.py}" promote-candidates 2>/dev/null || true)"
+PROMO="$(cd "$AGENT_HOME" 2>/dev/null && "${HEARTING_PYTHON:-python3}" "${MEM_PY:-$AGENT_HOME/tools/memory/mem.py}" promote-candidates 2>/dev/null || true)"
 
 # Emit additionalContext or plain text. JSON escaping avoids shell interpolation (R4).
-ONCALL_FILE="$ONCALL" PRUNED="$PRUNED" PROMO="$PROMO" FORMAT="$FORMAT" python3 -c '
+ONCALL_FILE="$ONCALL" PRUNED="$PRUNED" PROMO="$PROMO" FORMAT="$FORMAT" "${HEARTING_PYTHON:-python3}" -c '
 import os, json
 try:
     body = open(os.environ["ONCALL_FILE"], encoding="utf-8").read()

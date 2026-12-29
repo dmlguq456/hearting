@@ -187,6 +187,8 @@ is_mechanized_install_layout() {
   grep -Fq 'tools/install/harness.sh' docs/INSTALL_LAYOUT.md 2>/dev/null
 }
 
+# $3: one VAR=value for the install run. Written before the function call instead, it would not
+# reach the command on dash 0.5.10 (Ubuntu 20.04), which does not export it.
 check_mechanized_install_projection() {
   runtime=$1
   expected_ids=$2
@@ -207,9 +209,9 @@ check_mechanized_install_projection() {
     return
   fi
 
-  if ! AGENT_HOME="$ROOT" HOME="$test_home" \
+  if ! env AGENT_HOME="$ROOT" HOME="$test_home" \
     CODEX_HOME="$test_home/.codex" CLAUDE_CONFIG_DIR="$test_home/.claude" \
-    XDG_CONFIG_HOME="$test_home/.config" \
+    XDG_CONFIG_HOME="$test_home/.config" ${3:+"$3"} \
     tools/install/harness.sh install "$runtime" --dry-run --json > "$out"; then
     fail_msg "mechanized $runtime install dry-run failed"
     rm -f "$out"
@@ -823,8 +825,9 @@ check_install_layout_opencode_projection() {
   [ -f docs/INSTALL_LAYOUT.md ] || { fail_msg "docs/INSTALL_LAYOUT.md is missing"; return; }
 
   if is_mechanized_install_layout; then
-    OPENCODE_RUNTIME_VERSION=2.0.32 check_mechanized_install_projection opencode \
-      "opencode.symlink.hearting opencode.symlink.agent-agents.md opencode.symlink.hearting-readme.md opencode.symlink.agent-core opencode.symlink.agent-capabilities opencode.symlink.agent-roles opencode.symlink.agent-bin opencode.symlink.agent-tools opencode.symlink.agent-utilities opencode.symlink.agent-skills opencode.symlink.agent-agents opencode.symlink.agent-commands opencode.render.index.ts"
+    check_mechanized_install_projection opencode \
+      "opencode.symlink.hearting opencode.symlink.agent-agents.md opencode.symlink.hearting-readme.md opencode.symlink.agent-core opencode.symlink.agent-capabilities opencode.symlink.agent-roles opencode.symlink.agent-bin opencode.symlink.agent-tools opencode.symlink.agent-utilities opencode.symlink.agent-skills opencode.symlink.agent-agents opencode.symlink.agent-commands opencode.render.index.ts" \
+      OPENCODE_RUNTIME_VERSION=2.0.32
     return
   fi
 
@@ -1481,7 +1484,6 @@ check_codex_utility_projection() {
     # projected into an adapter utilities dir, so the projected/deferred census
     # holds no real decision for them. Hand-listing each new test recreated the
     # "new file → forgotten census row → CI red after push" class
-    # (2026-07-22 dispatch_parent_context_conformance.test.py incident).
     # Non-test utilities still require an explicit census decision below.
     case "$bn" in
       *.test.py|*.test.sh) continue ;;
@@ -2427,7 +2429,6 @@ check_opencode_utility_projection() {
     # projected into an adapter utilities dir, so the projected/deferred census
     # holds no real decision for them. Hand-listing each new test recreated the
     # "new file → forgotten census row → CI red after push" class
-    # (2026-07-22 dispatch_parent_context_conformance.test.py incident).
     # Non-test utilities still require an explicit census decision below.
     case "$bn" in
       *.test.py|*.test.sh) continue ;;
@@ -3181,6 +3182,17 @@ check_claude_native_agent_projection() {
     return
   fi
 
+  # An agent whose grade the shipped OpenCode table turns off (`CFG_MODEL_PROFILE_<GRADE>=off`) has no OpenCode file: the
+  # generator (utilities/native_agents.py) leaves it out until the grade is set again.
+  opencode_agents_off=$(
+    . adapters/opencode/config/models.conf
+    for entry in $CFG_NATIVE_AGENT_CATALOG; do
+      grade=$(printf '%s' "${entry#*:}" | tr 'a-z-' 'A-Z_')
+      eval "value=\${CFG_MODEL_PROFILE_$grade:-}"
+      [ "$value" != off ] || printf '%s ' "${entry%%:*}"
+    done
+  )
+
   # CLAUDE_AGENT_PROJECTION_EXEMPT: agents intentionally excluded from the projection-completeness
   # requirement. Empty today — the mechanism, not a current exemption.
   CLAUDE_AGENT_PROJECTION_EXEMPT=""
@@ -3200,6 +3212,9 @@ check_claude_native_agent_projection() {
     if [ ! -f "adapters/codex/agents/$target.toml" ]; then
       fail_msg "adapters/claude/agents/$name.md has no Codex native agent projection (expected adapters/codex/agents/$target.toml)"
     fi
+    case " $opencode_agents_off " in
+      *" $target "*) continue ;;
+    esac
     if [ ! -f "adapters/opencode/agents/$target/$target.md" ]; then
       fail_msg "adapters/claude/agents/$name.md has no OpenCode native agent projection (expected adapters/opencode/agents/$target/$target.md)"
     fi
@@ -3691,9 +3706,9 @@ check_sibling_adapter_contract() {
   fi
 
   for bootstrap in adapters/claude/CLAUDE.md adapters/codex/AGENTS.md adapters/opencode/AGENTS.md; do
-    if ! grep -Fq 'siblings' "$bootstrap" \
-      || ! grep -Fq 'core/capabilities/roles' "$bootstrap"; then
-      fail_msg "$bootstrap must realize the portable sibling-adapter hierarchy"
+    if ! grep -Fq 'edit the portable sources (`core/`, `capabilities/`,' "$bootstrap" \
+      || ! grep -Fq 'infer support from another adapter' "$bootstrap"; then
+      fail_msg "$bootstrap must say portable sources come first and no adapter speaks for another"
     fi
   done
 
@@ -3861,7 +3876,7 @@ check_language_neutrality_contract() {
 
 check_fleet_depth2_liveness_regression() {
   # Full drill runs this script as its mandatory deterministic conformance
-  # pre-stage. Keep the 2026-07-20 live incident fixed at all three boundaries:
+  # pre-stage. Check all three boundaries:
   # the shared classifier, default Fleet projection, and Codex liveness CLI.
   out="${TMPDIR:-/tmp}/fleet-depth2-liveness-regression-$$.log"
   if ! PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/tools" python3 -m unittest \

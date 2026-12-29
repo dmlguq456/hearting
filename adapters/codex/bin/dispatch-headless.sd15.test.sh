@@ -86,7 +86,7 @@ AH="$tmp/agent_setting"; mkdir -p "$AH/.dispatch/logs"; export AGENT_DISPATCH_JO
 
 # Drive the ported SD-15 start-block helpers exactly as main()'s --start path does.
 drive=$(python3 - "$WRAP" "$AH" <<'PY'
-import importlib.util, subprocess, sys, time
+import importlib.util, json, subprocess, sys, time
 from pathlib import Path
 spec = importlib.util.spec_from_file_location("dh", sys.argv[1])
 dh = importlib.util.module_from_spec(spec); spec.loader.exec_module(dh)
@@ -106,7 +106,7 @@ def launch(slug, body, watch, attempt=""):
     row(slug, wt, attempt)
     log_path = logs / f"{slug}.codex.jsonl"
     proc = subprocess.Popen(["sh", "-c", f"( {body} ) >> {log_path} 2>&1"], start_new_session=True)
-    death = dh.watch_early_death(proc, log_path, watch)
+    death = dh.watch_early_death(proc, log_path, watch, jobs=jobs, attempt_id=attempt or None)
     if death:
         reason, reset = death
         dh.close_job_row(jobs, slug, wt, reason, reset, attempt or None)
@@ -118,6 +118,19 @@ def launch(slug, body, watch, attempt=""):
 print(launch("limit1", "echo \"You've hit your session limit · resets 3pm\"; exit 1", 6))
 print(launch("capacity1", "echo 'Selected model is at capacity'; exit 1", 4, "att-capacity0001"))
 print(launch("clean1", "echo ok done; exit 0", 4))
+# A recorded unit's first call refused by a usage limit: the App Server's typed turn failure,
+# longer than the short-line scan, is read by the native classifier before the row closes.
+unit = "att-unitcap0001"; log_path = logs / f"unitcap.{unit}.codex.jsonl"
+with jobs.open("a", encoding="utf-8") as f:
+    f.write(f"2026-07-10T00:00:00Z\topen\t/repo\t/wt/unitcap\tunitcap\tattempt_schema_version=2,dispatch_depth=1,transport=headless,execution_surface=registered-headless,registered_worker=1,fallback_hop=same-harness-headless,harness=codex,parent=cx,capability=unit,route_node=unit,worker_type=review,workflow_completion=runtime-v1,artifact_root={AH}/reports,attempt_id={unit},log_file={log_path}\n")
+failed = json.dumps({"type": "dispatch.supervisor.turn.failed", "codex_error_info": "usageLimitExceeded",
+                     "message": "You've hit your usage limit. Visit the usage settings page to purchase more credits or try again at 3:05 PM.",
+                     "additional_details": "the first model call was refused before any output"})
+assert len(failed) > 200
+proc = subprocess.Popen([sys.executable, "-c", "import sys;open(sys.argv[1],'a').write(sys.argv[2]);sys.exit(1)", str(log_path), failed + "\n"])
+death = dh.watch_early_death(proc, log_path, 4, jobs=jobs, attempt_id=unit)
+dh.close_job_row(jobs, "unitcap", "/wt/unitcap", *death, unit)
+print(f"unitcap={death[0]}")
 wt = "/wt/pidrow"; row("pidrow", wt)
 proc = subprocess.Popen(["bash", "-c", "exec -a codex sleep 5"])
 start = dh.process_start_ticks(proc.pid)
@@ -137,6 +150,11 @@ echo "$drive" | grep -q 'early_death=capacity:' \
   && awk -F'\t' '$2=="done" && $5=="capacity1" && $6 ~ /(^|,)attempt_id=att-capacity0001(,|$)/ && $6 ~ /(^|,)note=dead-capacity(,|$)/ && $6 ~ /(^|,)failure_class=capacity(,|$)/ { found=1 } END { exit !found }' "$AH/.dispatch/jobs.log" \
   && ok "capacity death closes the exact attempt as dead-capacity" \
   || bad "capacity row not closed exactly. drive=[$drive] jobs=[$(cat "$AH/.dispatch/jobs.log")]"
+
+echo "$drive" | grep -qx 'unitcap=capacity' \
+  && awk -F'\t' '$2=="done" && $5=="unitcap" && $6 ~ /(^|,)note=dead-capacity(,|$)/ && $6 ~ /(^|,)failure_class=capacity(,|$)/ { found=1 } END { exit !found }' "$AH/.dispatch/jobs.log" \
+  && ok "recorded unit first-call usage limit (long typed turn failure) closes as dead-capacity" \
+  || bad "unit first-call limit not closed as capacity. drive=[$drive] jobs=[$(cat "$AH/.dispatch/jobs.log")]"
 
 echo "$drive" | grep -q 'PID_ANNOTATED' \
   && ok "Codex wrapper records pid and process start ticks on the open row (O1)" \

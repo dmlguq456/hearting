@@ -28,7 +28,7 @@ const R={
 };
 const STYLES={dim:{dim:true},loc_repo:{foreground:253},stg2_on:{foreground:150,bold:true},g_dead:{foreground:196,bold:true},lvl_g:{foreground:114},lvl_r:{foreground:196,bold:true},g_spin:{foreground:150}};
 const base={repo:[P('hearting/')],messages:[],styles:STYLES};
-const render=(routes,width,height,{side=true,model={},configuration={},harness='claude'}={})=>view.render({width,height,side,fill:side,harness,
+const render=(routes,width,height,{side=true,model={},configuration={},harness='claude',tab}={})=>view.render({width,height,side,fill:side,harness,tab,
  model:{...base,routes,route_count:routes.length,route_total:routes.length,...model},state:'working',configuration,questions:()=>[]});
 const plain=v=>v.rows.map(r=>r.map(p=>p.text).join(''));
 const draw=(routes,width,height,o)=>plain(render(routes,width,height,o));
@@ -47,8 +47,9 @@ class MessageWaitViewTest(unittest.TestCase):
 const why='전달 대기 · 입력창에 글 있음 · 보내거나 지우면 받음';
 const message=(delivery,extra={})=>({way:'→',who:'[6c]',harness:'claude',when:'3m',kind:'steer',body:'검토 요청',text:'검토 요청',at:1,delivery,...extra});
 const sent=message(['보냄','dim']),waiting=message([why,'dim','전달 대기']),bare=message(['전달 대기','dim','전달 대기']);
-const top=(m,width,side=true)=>{const v=render([],width,30,{side,model:{messages:[m],route_count:0,route_total:0}});return plain(v).filter(s=>/→ \[6c\]/.test(s)).map(s=>s.replace(/^│ │? ?/,'').replace(/ *│$/,''));};
-const rowCount=(m,width,side)=>plain(render([],width,30,{side,model:{messages:[m]}})).length;
+const top=(m,width,side=true)=>{const v=render([],width,30,{side,tab:'requests',model:{messages:[m],route_count:0,route_total:0}});return plain(v).filter(s=>/→ \[6c\]/.test(s)).map(s=>s.replace(/^│ │? ?/,'').replace(/ *│$/,''));};
+const rowCount=(m,width,side)=>plain(render([],width,30,{side,tab:'requests',model:{messages:[m]}})).length;
+// (12-01: MESSAGES is the requests tab's section.)
 // 11-26 (panel B): beside the native area a message is one row (arrow, number, body, time at the right): the delivery word and its why are not on the row
 // (the MESSAGES popup has them), and no row is added.
 for(const width of [40,44,50]){
@@ -70,17 +71,18 @@ for(const width of [60,80,100]){const line=top(waiting,width,false)[0];assert(li
 
     def test_the_messages_popup_shows_the_whole_why(self):
         self.node(r"""
+const opened=o=>view.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
 const why='전달 대기 · 입력창에 글 있음 · 보내거나 지우면 받음';
 const m={way:'→',who:'[6c]',harness:'claude',when:'3m',kind:'steer',body:'검토 요청',text:'검토 요청',at:1,delivery:[why,'dim','전달 대기']};
 for(const columns of [72,60,44,30]){
- const rows=view.messagesBody({model:{messages:[m],styles:{}},columns}).map(r=>r.map(p=>p.text).join(''));
- const shown=rows.join('\n').replace(/\n\s*/g,' ');
+ const rows=opened({model:{messages:[m],styles:{}},columns}).map(r=>r.map(p=>p.text).join(''));
+ const shown=rows.join('\n').replace(/\n[\s│]*/g,' ');
  assert(shown.includes(why)||rows.join(' ').replace(/\s+/g,' ').includes(why),columns+'\n'+rows.join('\n'));
  for(const s of rows)assert(cells(s)<=columns,columns+' '+s);
 }
 // a sent one reads as before, on the head row
-const rows=view.messagesBody({model:{messages:[{...m,delivery:['보냄','dim']}],styles:{}},columns:72}).map(r=>r.map(p=>p.text).join(''));
-assert(/→ \[6c\] claude · 3m · steer · 보냄$/.test(rows[0]),rows[0]);
+const rows=opened({model:{messages:[{...m,delivery:['보냄','dim']}],styles:{}},columns:72}).map(r=>r.map(p=>p.text).join(''));
+assert(/^  → \[6c\] 검토 요청 +보냄   3m$/.test(rows[1]),rows[1]);
 """)
 
     def test_a_request_line_keeps_its_status_word_in_every_form(self):
@@ -88,17 +90,19 @@ assert(/→ \[6c\] claude · 3m · steer · 보냄$/.test(rows[0]),rows[0]);
 const why='전달 대기 · 입력창에 글 있음 · 보내거나 지우면 받음';
 const request={id:'rq-1',way:'→',glyph:'→',who:'[6c]',title:'검토 요청 — 셸 패널 시안',status:why,status_head:'전달 대기',age:'3m',kind:'request-out',state:'open',side:'out',delivery:'waiting',details:[],body:[]};
 const sentRequest={...request,status:'보냄',status_head:undefined};
-const forms=(q,width)=>{const v=render([],width,40,{model:{requests:[q],messages:[]}});return plain(v).filter(s=>/→ \[6c\]|검토|전달|보냄|입력창/.test(s));};
+// (12-02, the work tab's boxes: the work tab shows no request, so the request forms are read in the requests tab's REQUESTS box.)
+const forms=(q,width)=>{const v=render([],width,40,{tab:'requests',model:{requests:[q],messages:[]}});return plain(v).filter(s=>/→ \[6c\]|검토|전달|보냄|입력창/.test(s));};
 for(const width of [40,50,60]){const rows=forms(request,width);assert(rows.some(s=>s.includes('전달 대기')),width+'\n'+rows.join('\n'));
  for(const s of rows)assert(cells(s)<=width,s);}
 assert(forms(sentRequest,40).some(s=>s.includes('보냄')));
 // the popup's head row and the one-row form at 36 and 72 cells
-const mine=view.messagesBody({model:{requests:[request],messages:[],styles:{}},columns:72}).map(r=>r.map(p=>p.text).join(''));
+const opened=o=>view.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
+const mine=opened({model:{requests:[request],messages:[],styles:{}},columns:72}).map(r=>r.map(p=>p.text).join(''));
 assert(mine.join('\n').includes('전달 대기'),mine.join('\n'));
-// the one-row form (the popup's head row, a short box) where even the title cannot stay: the word stays whole, the why ends in `…`
+// the popup's head row where even the title cannot stay: the word stays whole (12-22: the why is read in the opened request)
 for(const columns of [36,30,24]){
- const rows=view.messagesBody({model:{requests:[request],messages:[],styles:{}},columns}).map(r=>r.map(p=>p.text).join(''));
- assert(rows[0].includes('전달 대기')&&cells(rows[0])<=columns,columns+' '+rows[0]);
+ const rows=opened({model:{requests:[request],messages:[],styles:{}},columns}).map(r=>r.map(p=>p.text).join(''));
+ assert(rows[1].includes('전달 대기')&&cells(rows[1])<=columns,columns+' '+rows[1]);
 }
 """)
 

@@ -10,11 +10,13 @@ executed. Remote history is transport evidence only.
 from __future__ import annotations
 
 import configparser
+import contextlib
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import stat
 import subprocess
 from typing import Callable, Iterable, Mapping
@@ -35,12 +37,50 @@ FETCH_REF = "refs/hearting/memory/v2/fetched"
 INTEGRATION_REF = "refs/hearting/memory/v2/integration"
 RENDERED_REF = "refs/hearting/memory/v2/rendered"
 GUARD_REF = "refs/hearting/memory/v2/remote-guard"
+FILING_PATH = "filing.jsonl"
+_FILING_TREE_ENTRY = re.compile(rb"100644 blob ([0-9a-f]{40}|[0-9a-f]{64})\t" +
+                                re.escape(FILING_PATH.encode("ascii")))
+_FILING_REPLICA = re.compile(r"[0-9a-f]{32,255}")
+_FILING_MAX_REPLICAS = 256
 MAX_TREE_OBJECTS = 1_000_000
 MAX_HISTORY_COMMITS = 100_000
 MAX_TREE_BYTES = 256 * 1024 * 1024
 _OP_PATH = re.compile(
     r"^protocol/v2/ops/([0-9a-f]{2})/([0-9a-f]{64})\.json$"
 )
+# Loose-ref bytes Git can read back as an object id; anything else is torn.
+_LOOSE_OID = re.compile(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})(?:\s[\s\S]*)?")
+_REF_NAMES = {FETCH_REF: "fetched", INTEGRATION_REF: "integration",
+              RENDERED_REF: "rendered", GUARD_REF: "remote-guard"}
+# Git messages that place a failure in the local exchange, not the transport.
+_LOCAL_FAULTS = (
+    ("ref-broken", re.compile(r"broken ref|reference broken|bad object refs/")),
+    ("exchange-ref-locked", re.compile(r"\.lock'?: File exists")),
+    ("exchange-object-corrupt", re.compile(
+        r"is corrupt|object file \S+ is empty|inflate: |bad object [0-9a-f]{7}")),
+    ("exchange-not-writable", re.compile(
+        r"No space left on device|Disk quota exceeded|Read-only file system"
+        r"|insufficient permission|unable to create temporary file")),
+)
+
+
+def _local_fault(stderr: bytes) -> str | None:
+    """Name a Git failure that lies in the local exchange as a fixed token.
+
+    Lines the remote sent are skipped, and only the token leaves here: the
+    message itself can carry paths. A broken ref names which exchange ref it is.
+    """
+    for line in stderr.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("remote:"):
+            continue
+        for token, pattern in _LOCAL_FAULTS:
+            if pattern.search(line):
+                if token == "ref-broken":
+                    name = next((short for ref, short in _REF_NAMES.items()
+                                 if ref in line), "exchange")
+                    return f"{name}-ref-broken"
+                return token
+    return None
 
 
 class ExchangeError(RuntimeError):
@@ -146,6 +186,8 @@ class GitExchange:
         self.guard_tip = guard_tip
         self._forbidden_roots = [Path(item).expanduser() for item in forbidden_roots]
         self._prepared = False
+        self._stored: dict[bytes, str] = {}   # blobs read from or written to this repository, and their ids
+        self._login: list[tuple[str, str]] | None = None
         self._hooks_dir = self.root / "disabled-hooks"
         if (
             not self.ref.startswith("refs/heads/")
@@ -321,11 +363,16 @@ class GitExchange:
                 parser.read_file(handle)
         except (OSError, UnicodeError, configparser.Error) as exc:
             raise ExchangeError("exchange Git config is malformed or unreadable") from exc
+        # ``git init --bare`` on macOS also writes ignorecase and
+        # precomposeunicode; both only shape worktree paths, which a bare
+        # plumbing-only exchange never has.
         allowed = {
             ("core", "repositoryformatversion"): {"0"},
             ("core", "filemode"): {"true", "false"},
             ("core", "bare"): {"true"},
             ("core", "logallrefupdates"): {"true", "false"},
+            ("core", "ignorecase"): {"true", "false"},
+            ("core", "precomposeunicode"): {"true", "false"},
             ("extensions", "objectformat"): {"sha1", "sha256"},
         }
         for section in parser.sections():
@@ -374,6 +421,35 @@ class GitExchange:
         detail = re.sub(r"://[^/@\s]+@", "://***@", detail)
         return detail[-512:]
 
+    # Where a credential helper finds the login it keeps.
+    _HELPER_ENV = ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                   "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "GNUPGHOME", "WSL_INTEROP")
+
+    def _login_config(self) -> list[tuple[str, str]]:
+        """This person's own `credential.*` git settings, in git's order, for an https remote; else nothing.
+
+        Commands here read no git configuration, so an https remote had no login at all on a device
+        whose ordinary git reaches it (12-23). With these git chooses and asks the helpers (gh, a
+        keychain) just as it does for them. `MEM_SYNC_GIT_ASKPASS`, when set, stays the only login."""
+        if self._login is None:
+            self._login = []
+            if self.remote.lower().startswith("https://") and not os.environ.get("MEM_SYNC_GIT_ASKPASS"):
+                env = {name: value for name, value in os.environ.items()
+                       if not name.startswith("GIT_") or name.startswith("GIT_CONFIG_")}
+                found = b""
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    # From `/`: no repository's own configuration is read.
+                    found = subprocess.run(
+                        ["git", "-C", "/", "config", "--null", "--get-regexp", r"^credential\."],
+                        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        timeout=10).stdout
+                for entry in filter(None, found.decode("utf-8", errors="surrogateescape").split("\0")):
+                    name, _, value = entry.partition("\n")
+                    self._login.append((name, value))
+                if self._login:  # nobody may be there to answer a window
+                    self._login.append(("credential.interactive", "false"))
+        return self._login
+
     def _command_env(self, args: tuple[str, ...]) -> tuple[list[str], dict[str, str]]:
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -415,6 +491,16 @@ class GitExchange:
             "-c", "gc.autoDetach=false",
             "--git-dir", str(self.root), *args,
         ]
+        if login := self._login_config():
+            # In the environment, not the arguments: a helper line may hold what others should not list.
+            env["GIT_CONFIG_COUNT"] = str(len(login))
+            for index, (name, value) in enumerate(login):
+                env[f"GIT_CONFIG_KEY_{index}"], env[f"GIT_CONFIG_VALUE_{index}"] = name, value
+            env["GCM_INTERACTIVE"] = "never"
+            env.pop("GIT_CONFIG")  # it would hide these from a helper's own `git config`
+            for name in self._HELPER_ENV:
+                if os.environ.get(name):
+                    env[name] = os.environ[name]
         return command, env
 
     def _run(
@@ -425,15 +511,31 @@ class GitExchange:
         timeout: int = 30,
     ) -> subprocess.CompletedProcess:
         command, env = self._command_env(args)
+        # A helper that does not answer goes with the git that asked it. Only then a group of its own:
+        # ssh may ask its question at this terminal.
+        apart = bool(self._login_config())
         try:
-            result = subprocess.run(
-                command, input=input_bytes, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, timeout=timeout, check=False, env=env,
-            )
+            with subprocess.Popen(
+                command, stdin=subprocess.DEVNULL if input_bytes is None and apart else
+                None if input_bytes is None else subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=apart,
+            ) as process:
+                try:
+                    out, err = process.communicate(input_bytes, timeout=timeout)
+                except BaseException:
+                    if apart:
+                        with contextlib.suppress(OSError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                    process.kill()
+                    raise
+            result = subprocess.CompletedProcess(command, process.returncode, out, err)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ExchangeUnavailable(f"git transport unavailable: {exc}") from exc
         if check and result.returncode != 0:
-            raise ExchangeError(self._safe_detail(result, f"git exited {result.returncode}"))
+            raise ExchangeError(
+                self._safe_detail(result, f"git exited {result.returncode}"),
+                check=_local_fault(result.stderr), where=self.root,
+            )
         return result
 
     def _rev(self, ref: str) -> str | None:
@@ -463,6 +565,39 @@ class GitExchange:
             raise ExchangeError("remote returned an invalid object id")
         return first
 
+    def _discard_torn_fetch_ref(self) -> None:
+        """Unlink a loose scratch fetch ref whose bytes Git cannot read.
+
+        Power loss can leave the file empty or torn. Git then ignores it as
+        broken, refuses ``update-ref -d`` on it, and fails every later fetch,
+        so the exchange stalls until someone removes it by hand. The ref only
+        holds the last fetched tip and is replaced before each use, so nothing
+        is lost. Integration, rendered, and remote-guard refs are never touched.
+        """
+        path = self.root.joinpath(*FETCH_REF.split("/"))
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            return
+        except OSError:
+            data = b""
+        else:
+            try:
+                data = os.read(fd, 256)
+            except OSError:
+                data = b""
+            finally:
+                os.close(fd)
+        if _LOOSE_OID.fullmatch(data):
+            return
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ExchangeError("cannot remove a torn fetch ref",
+                                check="fetched-ref-broken", where=self.root) from exc
+
     def _fresh_fetch_tip(self) -> str | None:
         guarded = self._rev(GUARD_REF)
         guards = tuple(
@@ -470,6 +605,7 @@ class GitExchange:
         )
         for _attempt in range(3):
             advertised = self._remote_tip()
+            self._discard_torn_fetch_ref()
             self._run("update-ref", "-d", FETCH_REF, check=False)
             if advertised is None:
                 if guards:
@@ -480,6 +616,10 @@ class GitExchange:
                 check=False, timeout=60,
             )
             if result.returncode != 0:
+                fault = _local_fault(result.stderr)
+                if fault:
+                    raise ExchangeError("fresh fetch failed in the local exchange",
+                                        check=fault, where=self.root)
                 raise ExchangeUnavailable(self._safe_detail(result, "fresh fetch failed"))
             fetched = self._rev(FETCH_REF)
             confirmed_advertisement = self._remote_tip()
@@ -678,6 +818,7 @@ class GitExchange:
                 ) from exc
             operations[op_id] = operation
             raw_objects[path] = raw
+            self._stored[raw] = oid
         classification = classify_operations(operations.values())
         if classification.hard_failures:
             codes = ",".join(item.code for item in classification.hard_failures[:8])
@@ -697,38 +838,103 @@ class GitExchange:
     fetch_and_validate = fetch_validate
     fetch = fetch_validate
 
+    def filing_tips(self) -> dict[str, str]:
+        """Advertise all filing branches in one call, outside the protected ref."""
+        self._prepare()
+        prefix = f"{self.ref}-filing/".encode("utf-8")
+        result = self._run("ls-remote", "--refs", "--heads", self.remote, prefix.decode() + "*",
+                           check=False)
+        if result.returncode != 0:
+            raise ExchangeUnavailable("filing branch lookup failed")
+        tips = {}
+        for line in result.stdout.splitlines():
+            oid, sep, ref = line.partition(b"\t")
+            if not sep or not ref.startswith(prefix):
+                raise ExchangeError("invalid filing branch advertisement")
+            replica = ref[len(prefix):].decode("ascii", errors="replace")
+            if not _FILING_REPLICA.fullmatch(replica):
+                continue
+            if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", oid) or replica in tips:
+                raise ExchangeError("invalid filing branch tip")
+            tips[replica] = oid.decode("ascii")
+            if len(tips) > _FILING_MAX_REPLICAS:
+                raise ExchangeError("too many filing branches")
+        return tips
+
+    def has_filing_tip(self, tip: str) -> bool:
+        return self._run("cat-file", "-t", tip, check=False).stdout == b"commit\n"
+
+    def fetch_filing_tips(self, tips: Iterable[str]) -> None:
+        """Fetch advertised objects without updating local refs (also on Git 2.25)."""
+        wanted = tuple(dict.fromkeys(tips))
+        if wanted:
+            self._run("fetch", "--no-tags", "--no-auto-gc",
+                      self.remote, *wanted, timeout=60)
+
+    def read_filing(self, tip: str, *, max_bytes: int) -> bytes:
+        entries = self._z_entries("ls-tree", "-z", "--full-tree", tip, max_items=1, max_bytes=512)
+        if len(entries) != 1 or not (match := _FILING_TREE_ENTRY.fullmatch(entries[0])):
+            raise ExchangeError("unexpected filing tree")
+        oid = match[1].decode("ascii")
+        size = self._run("cat-file", "-s", oid).stdout.strip()
+        if not size.isdigit() or int(size) > max_bytes:
+            raise ExchangeError("filing snapshot exceeds byte limit")
+        return self._run("cat-file", "blob", oid).stdout
+
+    def filing_commit(self, data: bytes) -> str:
+        """Produce a stable, parentless commit so an unchanged file needs no push."""
+        tree = self._write_tree({FILING_PATH: data})
+        identity = "Hearting memory sync <memory-sync@localhost.invalid> 0 +0000"
+        commit = (f"tree {tree}\nauthor {identity}\ncommitter {identity}\n\n"
+                  "Hearting memory filing snapshot\n").encode("ascii")
+        return self._run("hash-object", "-w", "-t", "commit", "--stdin",
+                         input_bytes=commit).stdout.decode("ascii").strip()
+
+    def publish_filing(self, replica: str, commit: str, advertised: str | None) -> None:
+        if not _FILING_REPLICA.fullmatch(replica):
+            raise ExchangeError("invalid local filing replica")
+        ref = f"{self.ref}-filing/{replica}"
+        self._run("push", f"--force-with-lease={ref}:{advertised or ''}", self.remote,
+                  f"{commit}:{ref}", timeout=60)
+
     def _write_tree(self, raw_objects: Mapping[str, bytes]) -> str:
-        nested: dict[str, object] = {}
+        """Write these files as one tree; only bytes this repository did not hand out are written.
+
+        A union is the whole history of operations. One git for each of them took a slow device eleven
+        minutes (12-23, 16,762 operations), so a faster one always pushed first and it began again.
+        """
+        folders: dict[tuple[str, ...], dict[str, str]] = {(): {}}
         for path, raw in raw_objects.items():
-            node = nested
-            parts = path.split("/")
-            for part in parts[:-1]:
-                child = node.setdefault(part, {})
-                if not isinstance(child, dict):
+            *parents, name = path.split("/")
+            folder = tuple(parents)
+            for depth in range(len(folder), 0, -1):
+                if folder[:depth] in folders:
+                    break
+                folders[folder[:depth]] = {}
+            if raw not in self._stored:
+                self._stored[raw] = self._run(
+                    "hash-object", "-w", "--stdin", input_bytes=raw
+                ).stdout.decode("ascii").strip()
+            folders[folder][name] = f"100644 blob {self._stored[raw]}"
+
+        def lines(folder: tuple[str, ...]) -> bytes:
+            return b"".join(
+                f"{entry}\t{name}".encode() + b"\0" for name, entry in folders[folder].items()
+            )
+
+        for depth in range(max(map(len, folders)), 0, -1):   # one git for all folders of a depth
+            level = [folder for folder in folders if len(folder) == depth]
+            made = self._run(
+                "mktree", "-z", "--batch", input_bytes=b"\0".join(map(lines, level))
+            ).stdout.decode("ascii").split()
+            if len(made) != len(level):
+                raise ExchangeError("Git wrote a different number of trees")
+            for folder, oid in zip(level, made):
+                parent = folders[folder[:-1]]
+                if folder[-1] in parent:
                     raise ExchangeError("Git tree prefix collision")
-                node = child
-            if parts[-1] in node:
-                raise ExchangeError("duplicate Git tree leaf")
-            node[parts[-1]] = raw
-
-        def write(node: Mapping[str, object]) -> str:
-            entries: list[bytes] = []
-            for name in sorted(node, key=lambda item: item.encode("utf-8")):
-                value = node[name]
-                if isinstance(value, dict):
-                    oid = write(value)
-                    entries.append(f"040000 tree {oid}\t{name}".encode() + b"\0")
-                else:
-                    assert isinstance(value, bytes)
-                    oid = self._run(
-                        "hash-object", "-w", "--stdin", input_bytes=value
-                    ).stdout.decode("ascii").strip()
-                    entries.append(f"100644 blob {oid}\t{name}".encode() + b"\0")
-            return self._run(
-                "mktree", "-z", input_bytes=b"".join(entries)
-            ).stdout.decode("ascii").strip()
-
-        return write(nested)
+                parent[folder[-1]] = f"040000 tree {oid}"
+        return self._run("mktree", "-z", input_bytes=lines(())).stdout.decode("ascii").strip()
 
     def _commit_union(self, parent: str | None, objects: Mapping[str, bytes]) -> str:
         tree = self._write_tree(objects)
@@ -939,8 +1145,9 @@ class GitExchange:
                 if previous is not None and previous != raw:
                     raise ExchangeError(f"remote immutable path collision: {path}")
                 union[path] = raw
+            held = {operation.path: operation for operation in snapshot.operations.values()}   # validated as read
             union_ops = [
-                validate_operation(raw, path=path)
+                validate_operation(held.get(path, raw), path=path)
                 for path, raw in sorted(union.items())
             ]
             classification = classify_operations(union_ops)

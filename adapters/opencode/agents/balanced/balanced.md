@@ -1,7 +1,7 @@
 ---
 description: "Execute an approved decision across multiple steps on the balanced budget."
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash
+model: opencode-go/muse-ember-1.1
 ---
 
 Carry out the approved execution scope and cite its decision handoff.

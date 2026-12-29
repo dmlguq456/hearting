@@ -23,6 +23,8 @@ except ImportError:  # a partial tree without it (e.g. a fixture release): no re
     def end_with_test(child):
         return child
 
+from process_row import argv as process_argv, descriptor_path, holds_exclusive_lock
+
 _ID_RE = re.compile(r"batch-[0-9a-f]{32}\Z")
 _MAX_BYTES = 128 * 1024
 _PENDING = {"observing", "delivery-pending", "unknown"}
@@ -300,13 +302,15 @@ def _fd_holds_lease(fd: int, lock_path: str | Path) -> bool:
         if path.is_symlink():
             return False
         expected = path.resolve(strict=True)
-        target = Path(os.path.realpath(os.readlink(f"/proc/self/fd/{fd}")))
+        target = Path(os.path.realpath(descriptor_path(fd) or ""))
         descriptor = os.fstat(fd)
         current = os.stat(expected, follow_symlinks=False)
         if (target != expected or not stat.S_ISREG(descriptor.st_mode)
                 or (descriptor.st_dev, descriptor.st_ino)
                 != (current.st_dev, current.st_ino)):
             return False
+        if sys.platform == "darwin":
+            return holds_exclusive_lock(fd)
         device = f"{os.major(current.st_dev):02x}:{os.minor(current.st_dev):02x}"
         inode = str(current.st_ino)
         fdinfo = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="ascii")
@@ -396,7 +400,7 @@ def _fd_references_path(fd: int, expected_path: str | Path) -> bool:
         if path.is_symlink():
             return False
         expected = path.resolve(strict=True)
-        target = Path(os.path.realpath(os.readlink(f"/proc/self/fd/{fd}")))
+        target = Path(os.path.realpath(descriptor_path(fd) or ""))
         descriptor = os.fstat(fd)
         current = os.stat(expected, follow_symlinks=False)
         return (target == expected and stat.S_ISREG(descriptor.st_mode)
@@ -480,8 +484,32 @@ def _read_only_records(jobs: str | Path) -> tuple[tuple[Path, dict | None, Excep
     return tuple(records)
 
 
+def courier_open(jobs: str | Path, attempt: str) -> bool:
+    """Whether a Codex courier still owes this attempt's completion; a stopped one is started again for it."""
+    return any(record and record.get("state") in _PENDING and attempt in (record.get("effective_attempts") or ())
+               for _path, record, _error in _read_only_records(jobs))
+
+
+def waiting_for(jobs: str | Path, attempt: str, reason: str) -> bool:
+    """Whether a pending duty of this attempt records `reason` and its observer is seen alive from here."""
+    return any(record and record.get("state") in _PENDING and record.get("reason") == reason
+               and attempt in (record.get("effective_attempts") or ())
+               and (seen := record.get("observer") or {}).get("pid")
+               and _proc_lifetime(seen["pid"]) == ("live", seen.get("pid_start"))
+               for _path, record, _error in _read_only_records(jobs))
+
+
 def _proc_lifetime(pid):
     """Return (state, start) without treating unreadable /proc as process death."""
+    if sys.platform == "darwin":
+        from dispatch_contract import process_observation
+        try:
+            visibility, start, state = process_observation(int(pid))
+        except (ValueError, TypeError):
+            return "unknown", None
+        if visibility == "missing" or state == "Z":
+            return "gone", None
+        return ("live", start) if visibility == "present" else ("unknown", None)
     try:
         raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
     except FileNotFoundError:
@@ -595,7 +623,10 @@ def _observer_argument_variants(pid, record: dict) -> tuple:
     parent never matches.
     """
     try:
-        argv = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
+        if sys.platform == "darwin":
+            argv = [word.decode() for word in process_argv(int(pid)) or ()]
+        else:
+            argv = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
         if len(argv) < 3 or Path(argv[1]).name != "codex-managed-completion.py":
             return ()
         options: dict[str, list[str]] = {}
@@ -899,14 +930,6 @@ def ensure_observers(jobs: str | Path | None = None, *, service_current=None,
     script, child_env, binding = peer_obligations.service_script(
         "utilities/codex-managed-completion.py", service_current)
     jobs_paths = _jobs_paths(jobs)
-    # Open attempts without a batch sidecar still use this existing bounded
-    # lifecycle pass for observation and exact parent notice retention.
-    if jobs_paths:
-        try:
-            import dispatch_supervision
-            dispatch_supervision.update_open_attempt_stall_observations(jobs_paths[0])
-        except (OSError, ValueError, RuntimeError):
-            pass
     settlement_signatures = []
     # Discovery returns the canonical writer first, followed by compatibility
     # roots that are read-only under dispatch_state_roots(). Owner settlement
@@ -921,6 +944,16 @@ def ensure_observers(jobs: str | Path | None = None, *, service_current=None,
             # Keep this root's sidecar scan and later independent roots reachable.
             settlement_signatures.append((str(jobs_path), "owner-settlement-unavailable"))
             continue
+    # Open attempts without a batch sidecar still use this existing bounded
+    # lifecycle pass for observation and exact parent notice retention. It runs after
+    # the settlement, so an execution just closed as dead gets its completion notice
+    # alone and not a stall notice as well.
+    if jobs_paths:
+        try:
+            import dispatch_supervision
+            dispatch_supervision.update_open_attempt_stall_observations(jobs_paths[0])
+        except (OSError, ValueError, RuntimeError):
+            pass
     if observer_snapshot is not None and settlement_signatures:
         observer_snapshot["signature"] = tuple(sorted(
             (*observer_snapshot.get("signature", ()), *settlement_signatures)))
@@ -1200,7 +1233,12 @@ class OwnerSettlementReadContext:
         return tuple((row.order, row.status, row.raw) for row in rows)
 
     @staticmethod
-    def _current_generations(paths, cache=None):
+    def _current_generations(paths, cache=None, absent=()):
+        """Generations of ``paths``; a path in ``absent`` that does not exist is ``(key, None)``.
+
+        ``absent`` names the dependencies recorded as not existing (see
+        ``_observed_dependencies``): their creation is the change to notice, so their
+        absence is a generation of its own. Any other missing path still raises."""
         generations = []
         for path in paths:
             key = os.fspath(path)
@@ -1212,18 +1250,41 @@ class OwnerSettlementReadContext:
                 # stat follows symlinks and captures replacement or rewrites;
                 # resolving every dependency first adds two path walks per
                 # check without changing the observed file generation.
-                info = os.stat(key)
-                generation = (key, (info.st_dev, info.st_ino, info.st_size,
-                                    info.st_mtime_ns, info.st_ctime_ns))
+                try:
+                    info = os.stat(key)
+                except (FileNotFoundError, NotADirectoryError):
+                    if key not in absent:
+                        raise
+                    generation = (key, None)
+                else:
+                    generation = (key, (info.st_dev, info.st_ino, info.st_size,
+                                        info.st_mtime_ns, info.st_ctime_ns))
                 if cache is not None:
                     cache[key] = generation
             generations.append(generation)
         return tuple(generations)
 
+    def _generations_of(self, paths, cache=None, absent=()):
+        """``_current_generations``, naming ``absent`` dependencies only when there are any."""
+        if absent:
+            return self._current_generations(paths, cache, absent)
+        return self._current_generations(paths, cache)
+
+    @staticmethod
+    def _absent_keys(paths):
+        """Absolute keys of the dependencies ``paths`` records as not existing."""
+        return frozenset(os.path.abspath(os.path.expanduser(os.fspath(path)))
+                         for path in getattr(paths, "absent", ()))
+
+    @staticmethod
+    def _recorded_absent(generations):
+        return frozenset(key for key, generation in generations if generation is None)
+
     def _dependencies_current(self, entry, cache=None):
         _row, _related, paths, generations, _aliases = entry
         try:
-            current = self._current_generations(paths, cache)
+            current = self._generations_of(
+                paths, cache, self._recorded_absent(generations))
         except OSError:
             return False
         self._metrics["dependency_checks"] += len(paths)
@@ -1322,6 +1383,10 @@ class OwnerSettlementReadContext:
             targets = (path, os.path.realpath(path))
             for target in targets:
                 directory, name = os.path.split(target)
+                # An absent dependency (its directory missing too) is watched at the
+                # nearest existing ancestor, for the creation of the next component.
+                while directory and not os.path.isdir(directory):
+                    directory, name = os.path.split(directory)
                 directory = directory or "."
                 if not self._dependency_watch_supported(directory):
                     self._switch_dependency_watcher_to_fallback()
@@ -1446,7 +1511,8 @@ class OwnerSettlementReadContext:
         if not dependencies:
             return None
         try:
-            return self._current_generations(self._dependency_keys(dependencies))
+            return self._generations_of(
+                self._dependency_keys(dependencies), None, self._absent_keys(dependencies))
         except OSError:
             return None
 
@@ -1455,10 +1521,11 @@ class OwnerSettlementReadContext:
                                observed=_UNOBSERVED) -> bool | None:
         key = (self._jobs_key(jobs), metadata.get("attempt_id", ""))
         paths = self._dependency_keys(dependencies)
+        absent = self._absent_keys(dependencies)
         try:
             if observed is _UNOBSERVED:
-                before_registration = self._current_generations(
-                    paths, self._pass_file_generations)
+                before_registration = self._generations_of(
+                    paths, self._pass_file_generations, absent)
             elif observed is None:
                 raise OSError("dependency generations were not observed before the read")
             else:
@@ -1474,7 +1541,7 @@ class OwnerSettlementReadContext:
             # This snapshot must bypass the per-pass cache: it confirms the
             # generation observed before watch installation did not change in
             # the registration window.
-            generations = self._current_generations(paths)
+            generations = self._generations_of(paths, None, absent)
         except OSError:
             self.forget_owner(jobs, metadata.get("attempt_id", ""))
             return None
@@ -1548,9 +1615,8 @@ class OwnerSettlementReadContext:
                 for path, expected_generation in zip(paths, expected):
                     generation = generations.get(path)
                     if generation is None:
-                        info = os.stat(path)
-                        generation = (path, (info.st_dev, info.st_ino, info.st_size,
-                                             info.st_mtime_ns, info.st_ctime_ns))
+                        generation = self._generations_of(
+                            (path,), None, (path,) if expected_generation[1] is None else ())[0]
                         generations[path] = generation
                     current.append(generation)
                     if generation != expected_generation:
@@ -1597,7 +1663,8 @@ class OwnerSettlementReadContext:
                     row_match = _DigestMatch(str(item["row"]))
                     related = _DigestMatch(str(item["related"]))
                 paths = tuple(str(value) for value in item["paths"])
-                generations = tuple((str(key), tuple(int(v) for v in generation))
+                generations = tuple((str(key), None if generation is None
+                                     else tuple(int(v) for v in generation))
                                     for key, generation in item["generations"])
                 aliases = tuple(str(value) for value in item["aliases"])
             except (KeyError, TypeError, ValueError):
@@ -1635,7 +1702,8 @@ class OwnerSettlementReadContext:
         owners = [{"key": list(key), "row": _digest_value(entry[0]),
                    "related": _digest_value(entry[1]),
                    "paths": list(entry[2]),
-                   "generations": [[name, list(generation)] for name, generation in entry[3]],
+                   "generations": [[name, None if generation is None else list(generation)]
+                                   for name, generation in entry[3]],
                    "aliases": list(entry[4])}
                   for key, entry in self._settled.items()]
         metrics = {key: self._metrics[key] for key in (
@@ -1716,7 +1784,8 @@ class OwnerSettlementReadContext:
                     # A different consumer may have written since the last
                     # dependency pass. Never validate a retry through that
                     # pass's cached stat values.
-                    current = self._current_generations(paths)
+                    current = self._generations_of(
+                        paths, None, self._recorded_absent(generations))
                 except OSError:
                     self._deferred.discard(key)
                     self._unsettled.pop(key, None)
@@ -1736,8 +1805,9 @@ class OwnerSettlementReadContext:
         before = ()
         if paths is not None:
             try:
-                before = self._current_generations(
-                    paths, None if fresh else self._pass_file_generations)
+                before = self._generations_of(
+                    paths, None if fresh else self._pass_file_generations,
+                    self._absent_keys(paths))
             except OSError:
                 before = None
         self._unsettled_noted[key] = (state, (status, raw),
@@ -1763,7 +1833,8 @@ class OwnerSettlementReadContext:
         generations = ()
         if paths is not None:
             try:
-                generations = self._current_generations(paths)
+                generations = self._generations_of(
+                    paths, None, self._absent_keys(paths))
             except OSError:
                 self._unsettled.pop(key, None)
                 return
@@ -1946,65 +2017,6 @@ class OwnerSettlementReadContext:
         if unquiet_uncached:
             self._metrics["owner_unquiet_uncached"] += 1
 
-    def registered_owner_redrive(self, jobs: Path, status: str, raw: str,
-                                 metadata: dict, related_rows, *, lease_held: bool,
-                                 materialize, refresh=None):
-        """Share one bounded terminal materialization across runner consumers."""
-        attempt_id = metadata.get("attempt_id", "")
-        if not attempt_id:
-            materialize()
-            return False
-        deferred = self.unsettled_current(
-            jobs, status, raw, metadata, related_rows,
-            lambda _jobs, _metadata: lease_held)
-        key = (self._jobs_key(jobs), attempt_id)
-        if deferred is not None:
-            return True
-        try:
-            paths = _owner_unsettled_dependency_paths(jobs, status, metadata)
-        except Exception:
-            paths = None
-        # Capture the pre-attempt generation with a fresh stat. The eventual
-        # retry entry records post-attempt generations, so our own writes do
-        # not spuriously wake this owner on every pass.
-        self.note_unsettled_owner(jobs, "unknown", status, raw, metadata,
-                                  related_rows, paths, fresh=True)
-        try:
-            materialize()
-            if refresh is not None:
-                current = refresh()
-                if (current is None or current[0] != status or current[1] != raw
-                        or current[2].get("attempt_id") != attempt_id
-                        or self._fingerprint_rows(current[3])
-                            != self._fingerprint_rows(related_rows)):
-                    self.forget_unsettled_owner(jobs, attempt_id)
-                    return False
-            from dispatch_terminal_commit import owner_completion_state
-            from dispatch_contract import quiescence_record_scope
-            unquiet = False
-            try:
-                with quiescence_record_scope() as quiescence:
-                    state = owner_completion_state(jobs, status, metadata).state
-                unquiet = quiescence.unquiet
-            except Exception:
-                # A failed read stays a retryable `unknown` (the classify path's rule).
-                state = "unknown"
-            # The same reuse rule as the classify path: a verdict that read a live or
-            # unverifiable process, or has no input signature, is proved again next pass.
-            reusable = _unsettled_verdict_is_reusable(state, paths, unquiet)
-            self.record_owner_proof(
-                unquiet_uncached=state in {"pending", "unknown"} and unquiet and not reusable)
-            if state in {"pending", "unknown"} and reusable:
-                self.commit_unsettled_owner(
-                    jobs, attempt_id, state=state, lease_held=False)
-            else:
-                self.forget_unsettled_owner(jobs, attempt_id)
-            return False
-        except Exception:
-            self.commit_unsettled_owner(
-                jobs, attempt_id, state="unknown", lease_held=False)
-            raise
-
     def needs_scan(self, jobs: Path, lease_is_held) -> bool:
         key = self._jobs_key(jobs)
         prior = self._seen.get(key)
@@ -2052,7 +2064,13 @@ class OwnerSettlementReadContext:
         self._seen[key] = (after_stamp, tuple(live_leases), tuple(signatures))
 
 
-class _SettlementPaths(tuple):
+class _ObservedPaths(tuple):
+    """Dependency paths from ``_observed_dependencies``; ``absent`` are the ones recorded as not existing."""
+
+    absent = frozenset()
+
+
+class _SettlementPaths(_ObservedPaths):
     """The settled-cache dependency tuple, plus what only an unfinished owner watches.
 
     ``lifecycle`` is every file or directory the owner-route lifecycle resolution read
@@ -2081,6 +2099,7 @@ def _owner_settlement_dependency_paths(jobs: Path, status: str, metadata: dict):
         route_module = terminal._route_module()
         binding_path = terminal.producer_binding_path(
             request.artifact_root, route_id, attempt_id)
+        precise = set()
         paths = [Path(request.route_file), terminal._commit_state_path(request),
                  route_module.outcome_path(Path(request.route_file)),
                  dispatch_contract.terminal_claim_path(jobs, route_id, attempt_id),
@@ -2092,6 +2111,7 @@ def _owner_settlement_dependency_paths(jobs: Path, status: str, metadata: dict):
             marker_path = route_module.completion_dir(
                 route_id, jobs=request.jobs) / (str(node.get("id")) + ".json")
             paths.append(marker_path)
+            precise.add(marker_path)
             try:
                 marker = json.loads(marker_path.read_text(encoding="utf-8"))
                 evidence_path = (marker.get("evidence") or {}).get("path")
@@ -2129,17 +2149,21 @@ def _owner_settlement_dependency_paths(jobs: Path, status: str, metadata: dict):
                                   producer.artifact_lifecycle.canonical_outcome_path(
                                       request.artifact_root, route_id)))
                     producer_route = json.loads(canonical_route.read_text(encoding="utf-8"))
-                    paths.extend(route_module.completion_dir(route_id) /
-                                 (str(node["id"]) + ".json")
-                                 for node in producer_route.get("nodes", [])
-                                 if node.get("terminal") is True)
+                    producer_markers = [route_module.completion_dir(route_id) /
+                                        (str(node["id"]) + ".json")
+                                        for node in producer_route.get("nodes", [])
+                                        if node.get("terminal") is True]
+                    paths.extend(producer_markers)
+                    precise.update(producer_markers)
                 snapshots = producer.artifact_lifecycle.manifest_snapshot_dir(
                     request.artifact_root, cycle_id)
                 paths.append(snapshots)
                 if snapshots.is_dir():
                     paths.extend(path for path in snapshots.iterdir()
-                                 if path.suffix == ".json")
-        observed = _SettlementPaths(_observed_dependencies(paths))
+                                 if producer.artifact_manifest_copies.revision_of(path))
+        resolved = _observed_dependencies(paths, precise=precise)
+        observed = _SettlementPaths(resolved)
+        observed.absent = resolved.absent
         # The refusal records of a route-closed checkpoint are read by the verdict too; an
         # unfinished owner notices a new one (the settled cache never sees them).
         observed.lifecycle = (*lifecycle, slot / "attempts")
@@ -2149,20 +2173,37 @@ def _owner_settlement_dependency_paths(jobs: Path, status: str, metadata: dict):
         return None
 
 
-def _observed_dependencies(paths):
+def _observed_dependencies(paths, *, precise=frozenset()):
     """Missing optional files depend on their nearest existing parent, so
-    their later creation invalidates the observation without a tree scan."""
+    their later creation invalidates the observation without a tree scan.
+
+    A ``precise`` dependency whose parent directory is also missing would land on a
+    directory shared with every other route (``dispatch/completion``, which changes
+    whenever any route starts): that stat generation then drops this proof along with
+    every other one that waits on an absent marker (2026-12-13: 958 of 1,319 saved
+    proofs, so one new route restarted the whole owner scan and it never finished).
+    It is kept as the absent path itself instead (``absent``), whose appearance is
+    the only change that matters."""
     observed = []
     seen = set()
+    absent = set()
+    precise = {os.path.abspath(os.path.expanduser(os.fspath(path))) for path in precise}
     for dependency in paths:
         candidate = Path(dependency).expanduser()
+        missing = 0
         while not candidate.exists() and candidate != candidate.parent:
             candidate = candidate.parent
+            missing += 1
+        if missing > 1 and os.path.abspath(os.path.expanduser(os.fspath(dependency))) in precise:
+            candidate = Path(dependency).expanduser()
+            absent.add(str(candidate.absolute()))
         key = str(candidate.absolute())
         if key not in seen:
             seen.add(key)
             observed.append(candidate)
-    return tuple(observed)
+    result = _ObservedPaths(observed)
+    result.absent = frozenset(absent)
+    return result
 
 
 def _owner_unsettled_dependency_paths(jobs: Path, status: str, metadata: dict, *,
@@ -2182,6 +2223,7 @@ def _owner_unsettled_dependency_paths(jobs: Path, status: str, metadata: dict, *
     registry_name = Path(jobs).name
     watched = tuple(path for path in getattr(paths, "lifecycle", ())
                     if path.name != registry_name)
+    precise = getattr(paths, "absent", ())
     try:
         from workflow_state import ledger_root_for
         launch_route = (metadata.get("parent_close_route_id") or metadata.get("owner_route_id")
@@ -2190,12 +2232,16 @@ def _owner_unsettled_dependency_paths(jobs: Path, status: str, metadata: dict, *
         journals = tuple(ledger / route_id / "journal.jsonl" for route_id in dict.fromkeys(
             (launch_route, getattr(paths, "route_id", "") or launch_route)))
     except Exception:
-        return _observed_dependencies((*paths, *watched))
-    return _observed_dependencies((*paths, *watched, *journals))
+        return _observed_dependencies((*paths, *watched), precise=precise)
+    return _observed_dependencies((*paths, *watched, *journals), precise=precise)
 
 
 def _pending_owner_settlements(jobs: Path, *, context=None):
-    """Return exact owner rows whose existing terminal path still owes work."""
+    """Return the owner rows, and the open depth-1 legs, whose terminal path still owes work.
+
+    The last item of each is whether the execution is still held: an owner by its supervisor
+    lease, a leg by a process not proven gone.
+    """
     try:
         from dispatch_registry_cache import registry_read_scope, registry_view
         view = registry_view(jobs, append_only=True)
@@ -2288,8 +2334,10 @@ def _classify_owner_candidates(jobs: Path, view, candidates, context, *, resume_
                                resume_proven=-1, reselected=()):
     from dispatch_contract import (
         SUPERVISOR_LEASE_KIND, parse_registry_metadata, quiescence_record_scope,
-        supervisor_lease_is_held,
+        supervisor_lease_is_held, unwatched_end_proven,
     )
+    from dispatch_completion_join import completion_retry_over
+    from dispatch_registry_cache import open_parent_leg
     from dispatch_terminal_commit import owner_completion_state
 
     import peer_obligations
@@ -2314,6 +2362,17 @@ def _classify_owner_candidates(jobs: Path, view, candidates, context, *, resume_
                     jobs, candidate.completion_metadata()["attempt_id"])
             continue
         meta = candidate.completion_metadata()
+        if meta.get("attempt_id") and open_parent_leg(fields[1], meta):
+            # A leg holds no supervisor lease: it is held until its end is proven and
+            # nobody else is left to close it.
+            if context is not None:
+                context.remember_active_owner(jobs, candidate)
+            try:
+                held = not unwatched_end_proven(meta)
+            except (OSError, ValueError, RuntimeError):
+                held = True
+            pending.append((order, fields[1], raw, meta, held))
+            continue
         if (meta.get("worker_type") != "owner" or meta.get("launch_started") != "1"
                 or meta.get("supervisor_lease") != SUPERVISOR_LEASE_KIND
                 or not meta.get("supervisor_lease_file") or not meta.get("log_file")
@@ -2395,6 +2454,9 @@ def _classify_owner_candidates(jobs: Path, view, candidates, context, *, resume_
                     # verdict may only be held while none of them was "not stopped".
                     with quiescence_record_scope() as quiescence:
                         state = owner_completion_state(jobs, fields[1], meta).state
+                    if (state in {"pending", "unknown"}
+                            and completion_retry_over(jobs, fields, meta)):
+                        state = "blocked"  # kept unfinished, and no longer retried
                     if context is not None and state not in {"pending", "unknown"}:
                         context.record_owner_proof()
                     if state == "not-applicable":
@@ -2577,6 +2639,7 @@ def _resume_owner_settlements_pass(jobs: Path, *, context=None) -> None:
     from dispatch_contract import supervisor_lease_is_held
     from dispatch_completion_join import (
         ChildRow, materialize_after_terminal_close, settle_finished_attempt,
+        settle_unwatched_attempt,
     )
     lease_is_held = supervisor_lease_is_held
     if context is not None and not context.needs_scan(jobs, lease_is_held):
@@ -2633,7 +2696,9 @@ def _resume_owner_settlements_pass(jobs: Path, *, context=None) -> None:
                 elif context is not None:
                     context.forget_unsettled_owner(jobs, attempt_id)
             else:
-                result = settle_finished_attempt(
+                settle = (settle_finished_attempt if meta.get("worker_type") == "owner"
+                          else settle_unwatched_attempt)
+                result = settle(
                     jobs, ChildRow(order, status, raw.split("\t")[4],
                                    meta["attempt_id"], raw, meta))
                 if not isinstance(result, dict) or not result.get("closed"):

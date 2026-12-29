@@ -324,5 +324,32 @@ class JoinWithResourceAttentionTest(unittest.TestCase):
         self.assertEqual(receipt["state"], "timeout")
 
 
+
+class QuietStopResourceTest(unittest.TestCase):
+    """12-01: a resource this owner holds and has not been handed keeps the wait's quiet clock still."""
+
+    def test_an_undelivered_resource_holds_the_clock_and_a_handed_one_does_not(self):
+        args = SimpleNamespace(jobs="/nonexistent/jobs.log", parent_attempt_id="att-owner", join_timeout=5.0)
+        captured = {}
+        with mock.patch.object(D, "quiet_owner_stop",
+                               side_effect=lambda *values, holds: captured.update(values=values, holds=holds)):
+            D.quiet_stop(args, Path("/nonexistent/state.json"), None)
+        self.assertEqual(captured["values"], (Path(args.jobs), "att-owner", 5.0))
+        holds, row = captured["holds"], {"run_id": "run-1", "pid": 7, "starttime": "1"}
+        handed = SimpleNamespace(resource={"delivered": [D.resource_wait.resource_key(row)]})
+        for found, state, expected in (((None, None, None, [({}, row)]), None, True),
+                                       ((None, None, None, [({}, row)]), handed, False),
+                                       ((None, None, None, []), None, False),
+                                       (None, None, False)):
+            with self.subTest(found=bool(found), handed=state is handed), \
+                 mock.patch.object(D.resource_wait, "context", return_value=found), \
+                 mock.patch.object(D.completion_join, "read_supervisor_phase_state", return_value=state):
+                self.assertIs(holds(), expected)
+        with mock.patch.object(D.resource_wait, "context",
+                               side_effect=D.resource_wait.HolderUnobserved("registry-unobserved:OSError")), \
+             self.assertRaises(D.resource_wait.HolderUnobserved):
+            holds()  # the budget's check reads any failure as "not quiet"
+
+
 if __name__ == "__main__":
     unittest.main()

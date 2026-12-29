@@ -155,7 +155,13 @@ class StewardScenarioTest(unittest.TestCase):
                 with self.subTest(harness=harness, step=step["label"]):
                     for paragraph in ("about work you started", "polling loop", "re-invocation"):
                         self.assertNotIn(paragraph, step["text"])
+                    # The measured tree speaks Korean; 0 would mean the header was not recognized.
+                    self.assertGreater(step["fixed_header_chars"], 0)
                     self.assertLessEqual(step["fixed_header_chars"], 170)
+        # The English wording of the same header keeps the same limit and stays free of them.
+        self.assertLessEqual(len(sweep.NOTICE_DELIVERY_HEADER), 170)
+        for paragraph in ("about work you started", "polling loop", "re-invocation"):
+            self.assertNotIn(paragraph, sweep.NOTICE_DELIVERY_HEADER)
 
 
 # The notice header v4.32.4 shipped (frozen bytes): what it already sent is still recognized.
@@ -183,6 +189,7 @@ class ClaudeReceiptEvidenceTest(unittest.TestCase):
     """The transcript shapes Claude Code writes when a Stop-hook notification reaches the model."""
 
     SID = "ses-evidence"
+    REPLY = {"type": "assistant", "sessionId": SID, "message": {"id": "msg-1", "content": [{"type": "text", "text": "ok"}]}}
 
     def note(self, delivery_id, digest="a" * 64):
         # Claude Code's shape: the notification block, then the hook output in a reminder.
@@ -194,12 +201,13 @@ class ClaudeReceiptEvidenceTest(unittest.TestCase):
         attachment = {"type": "attachment", "sessionId": self.SID, "attachment": {
             "type": "queued_command", "commandMode": "task-notification", "prompt": self.note("delivery-x"),
             "origin": {"kind": "task-notification", "producer": "session-task"}}}
-        evidence = receipt.claude_feedback_evidence([attachment], self.SID)
+        evidence = receipt.claude_feedback_evidence([attachment, self.REPLY], self.SID)
         self.assertIn(("delivery-x", "a" * 64), evidence["bindings"])
         for changed in ({"sessionId": "other"}, {"attachment": {**attachment["attachment"], "commandMode": "prompt"}},
                         {"attachment": {**attachment["attachment"], "origin": {"kind": "human"}}},
                         {"attachment": {**attachment["attachment"], "prompt": "HEARTING_RECEIPT_V1 delivery-x " + "a" * 64}}):
-            self.assertEqual(receipt.claude_feedback_evidence([{**attachment, **changed}], self.SID)["bindings"], [])
+            seen = receipt.claude_feedback_evidence([{**attachment, **changed}, self.REPLY], self.SID)
+            self.assertEqual((seen["bindings"], seen["unanswered"]), ([], []))
 
     def queue(self, operation, name=None, **extra):
         return {"type": "queue-operation", "sessionId": self.SID, "operation": operation,
@@ -232,13 +240,13 @@ class ClaudeReceiptEvidenceTest(unittest.TestCase):
                 "turnOrigin": "task_notification", "message": {"content": self.quoted("delivery-q")}}
         for event in (attachment, turn):
             with self.subTest(event=event["type"]):
-                evidence = receipt.claude_feedback_evidence([event], self.SID)
+                evidence = receipt.claude_feedback_evidence([event, self.REPLY], self.SID)
                 self.assertEqual((evidence["bindings"], evidence["legacy_texts"]), ([], []))
         self.assertEqual(receipt.claude_prompt_bindings(self.quoted("delivery-q")), [])
         # Top-level notifications still count, each one, up to the first that is not one.
         joined = self.note("delivery-1") + "\n" + self.note("delivery-2") + "\n" + self.quoted("delivery-3")
         self.assertEqual(receipt.claude_prompt_bindings(joined), [("delivery-1", "a" * 64), ("delivery-2", "a" * 64)])
-        evidence = receipt.claude_feedback_evidence([{**turn, "message": {"content": joined}}], self.SID)
+        evidence = receipt.claude_feedback_evidence([{**turn, "message": {"content": joined}}, self.REPLY], self.SID)
         self.assertEqual(evidence["bindings"], [("delivery-1", "a" * 64), ("delivery-2", "a" * 64)])
 
     def test_the_prompt_of_the_turn_a_notification_started_is_its_receipt(self):

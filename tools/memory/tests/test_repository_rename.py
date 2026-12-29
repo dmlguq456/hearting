@@ -234,6 +234,63 @@ class RepositoryRenameTest(unittest.TestCase):
         self.assertEqual(rows_b[ordinary_id][1], NEW)
         self.assertEqual(rows_b[pending_id][1], NEW)
 
+    def _undo_on_both_devices(self, *, moved_apart, a_hears_b=True, b_hears_a=True):
+        """Both devices follow a rename and undo it before they exchange; it stays undone."""
+        self._repository()
+        first = self._add(pending=True)
+        self._add(body="Second old repository record remains unchanged")
+        self._sync("a")
+        self._sync("b")
+        before = self._states("a")
+        git(self.project, "remote", "set-url", "origin", "https://github.com/example/new-name.git")
+        if moved_apart:                      # each follows the rename before it hears of the other
+            for name in ("a", "b"):
+                self.assertEqual(self._mem(name, "sync", "--json").returncode, 0)
+                self.assertEqual({row[1] for row in self._states(name)}, {NEW})
+        if a_hears_b and b_hears_a:
+            for name in ("a", "b", "a"):
+                self._sync(name)
+        elif a_hears_b:
+            self._sync("b")
+        moves = {json.loads(op["payload"]["provenance"]["reason"])["migration_id"]
+                 for name in ("a", "b") for op in self._operations(name) if op["payload"]["kind"] == "rekey"}
+        self.assertEqual(len(moves), 1)
+        migration = moves.pop()
+
+        def undo(name):
+            result = self._mem(name, "reattribute", "--undo", migration, "--json")
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            return json.loads(result.stdout)["state"]
+
+        self.assertEqual(undo("b"), "undone")
+        if a_hears_b and not b_hears_a:
+            self._sync("a")                  # a now knows both moves, b undid only its own
+        self.assertEqual(undo("a"), "undone")
+        for name in ("a", "b", "a", "b"):
+            self._sync(name)                 # each run would follow the rename again
+        for name in ("a", "b"):
+            self.assertEqual(self._states(name), before)
+            self.assertEqual(undo(name), "already-undone")
+        # Asking for the move again still works, and is not taken back.
+        again = self._mem("b", "reattribute", first, "--json")
+        self.assertEqual(json.loads(again.stdout)["state"], "applied", again.stderr)
+        for name in ("b", "a", "b"):
+            self._sync(name)
+        self.assertEqual(self._states("a"), self._states("b"))
+        self.assertEqual({row[1] for row in self._states("a")}, {NEW})
+
+    def test_one_move_undone_on_both_devices_stays_undone(self):
+        self._undo_on_both_devices(moved_apart=False)
+
+    def test_twin_moves_undone_on_both_devices_stay_undone(self):
+        self._undo_on_both_devices(moved_apart=True)
+
+    def test_undos_that_cover_different_twin_moves_stay_undone(self):
+        self._undo_on_both_devices(moved_apart=True, b_hears_a=False)
+
+    def test_twin_moves_each_undone_before_any_exchange_stay_undone(self):
+        self._undo_on_both_devices(moved_apart=True, a_hears_b=False, b_hears_a=False)
+
     def test_761_record_migration_and_undo_use_six_bounded_batches(self):
         self._repository()
         base_id = self._add(pending=True, body="bulk migration seed body")

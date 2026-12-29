@@ -68,7 +68,7 @@ class ReplacementSubsessionTest(unittest.TestCase):
         original = self.manifest['sessions'][0]['attempt_id']
         manifest_bytes = Path(self.manifest['_manifest_path']).read_bytes()
         target, _record = replace_row(self.jobs, self.route, original)
-        proof = SERIAL.ADVANCE.prove_serial_chain(self.jobs, self.manifest['chain_id'], parent_attempt_id='att-parent')
+        proof = SERIAL.ADVANCE.prove_serial_chain(self.jobs, self.manifest['chain_id'], parent_attempt_id=SERIAL.PARENT_ATTEMPT)
         self.assertIsInstance(proof, SERIAL.ADVANCE.ProvenSerialChain)
         self.assertEqual(len(proof.rows_by_index), 3)
         self.assertEqual(proof.rows_by_index[1]['metadata']['attempt_id'], target)
@@ -87,7 +87,7 @@ class ReplacementSubsessionTest(unittest.TestCase):
         lines = self.jobs.read_text().splitlines()
         lines[-1] = lines[-1].replace('subsession_index=1', 'subsession_index=2')
         self.jobs.write_text('\n'.join(lines)+'\n')
-        proof = SERIAL.ADVANCE.prove_serial_chain(self.jobs, self.manifest['chain_id'], parent_attempt_id='att-parent')
+        proof = SERIAL.ADVANCE.prove_serial_chain(self.jobs, self.manifest['chain_id'], parent_attempt_id=SERIAL.PARENT_ATTEMPT)
         self.assertIsInstance(proof, SERIAL.ADVANCE.ChainProofRefusal)
         self.assertEqual(proof.reason, 'serial-chain-replacement-invalid')
         R._record_path(self.jobs, record['family_id']).write_text('{}')
@@ -166,7 +166,7 @@ class ReplacementSubsessionTest(unittest.TestCase):
         with mock.patch.object(SERIAL.ADVANCE,'flush_chain_handoff_for_row'), \
              mock.patch.object(SERIAL.ADVANCE,'coordinate_subsession_advance') as start:
             observed=SERIAL.ADVANCE.coordinate_chain_advance_from_joined_rows(
-                self.jobs,'att-parent',{first:first_row})
+                self.jobs,SERIAL.PARENT_ATTEMPT,{first:first_row})
         self.assertEqual(observed,target)
         start.assert_not_called()
 
@@ -196,7 +196,7 @@ class ReplacementSubsessionTest(unittest.TestCase):
                 attempt_id=third if index==2 else second)
         with mock.patch.object(SERIAL.ADVANCE,'advance_chain_step',side_effect=step):
             result=SERIAL.ADVANCE.drive_serial_chain(
-                jobs=self.jobs,parent_attempt_id='att-parent',attempts={first},
+                jobs=self.jobs,parent_attempt_id=SERIAL.PARENT_ATTEMPT,attempts={first},
                 receipt={'state':'ready','children':[{'attempt_id':first}]},
                 refresh=self._refresh,join=join,reconcile=lambda *_:False,max_reparks=1,
                 replacement_checkpoint=checkpoint)

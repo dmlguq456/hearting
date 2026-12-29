@@ -50,7 +50,9 @@ tty.setraw(0)
 event('start')
 pending='';said='READY_'+harness;later=[];seen=[];colored=False
 def screen():
-    print('\x1b[2J\x1b[H'+said+(' WINCH_%d'%len(winch) if winch else '')+'\r\n'+(PAINT if colored else '')+''.join(s+'\r\n' for s in seen[-14:])+'❯ '+pending.replace('\x1b','^')+'\r\n',end='',flush=True)
+    bg=os.environ.get('FAKE_PAINT_BG','')
+    def w(s): return ('\x1b[48;2;'+bg+'m'+s+'\x1b[49m') if bg else s
+    print('\x1b[2J\x1b[H'+w(said+(' WINCH_%d'%len(winch) if winch else ''))+'\r\n'+(PAINT if colored else '')+''.join(w(s)+'\r\n' for s in seen[-14:])+w('❯ '+pending.replace('\x1b','^'))+'\r\n',end='',flush=True)
 if harness!='claude':print('\x1b[?1000h\x1b[?1006h',end='',flush=True)
 screen()
 while True:
@@ -127,7 +129,7 @@ const term=new Terminal({cols,rows,allowProposedApi:true,scrollback:0});
 term.loadAddon(new Unicode11Addon());term.unicode.activeVersion='11';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const child=pty.spawn(cfg.python,[cfg.entry,cfg.harness,cfg.python,cfg.fake,cfg.harness,cfg.sid],{cols,rows,cwd:cfg.project,
-  env:{...process.env,TERM:cfg.term||'xterm-256color',...(cfg.no_color?{NO_COLOR:'1'}:{}),...(cfg.colorterm?{COLORTERM:cfg.colorterm}:{}),...(cfg.colorfgbg?{COLORFGBG:cfg.colorfgbg}:{}),NODE_OPTIONS:'--require '+cfg.launcher}});
+  env:{...process.env,TERM:cfg.term||'xterm-256color',...(cfg.no_color?{NO_COLOR:'1'}:{}),...(cfg.colorterm?{COLORTERM:cfg.colorterm}:{}),...(cfg.colorfgbg?{COLORFGBG:cfg.colorfgbg}:{}),...(cfg.paint_bg?{FAKE_PAINT_BG:cfg.paint_bg}:{}),NODE_OPTIONS:'--require '+cfg.launcher}});
 // The host draws each frame inside synchronized output (`ESC[?2026h` … `ESC[?2026l`, host.cjs), and a terminal shows
 // such a frame only once it is whole. Under the veil a frame writes each changed row across the whole width (the popup's
 // cells too) and lays the popup over them last; a frame's bytes can come in two PTY reads on a loaded machine, and a read
@@ -246,9 +248,13 @@ const frameLooks=()=>{const all=looks(),out=[];for(let y=0;y<rows;y++){const c=c
     // and a popup opened before it brings the fallback key words, a messages popup before its read none.
     await until(s=>has('READY_'+cfg.harness)(s)&&has('REPO')(s),'the native and the panel');
     await resize(90,24);frames.folded=await until(s=>has('READY_'+cfg.harness)(s)&&!has('REPO')(s),'the panel folded');await sleep(300);
+    if(cfg.paint_bg){let found=-1;for(let y=0;y<rows&&found===-1;y++){if(!frames.folded[y]||!frames.folded[y].includes('▴'))continue;
+      const line=term.buffer.active.getLine(y);for(let x=0;x<cols;x++){const c=line?.getCell(x);
+        if(c&&c.isBgRGB()){found='#'+c.getBgColor().toString(16).padStart(6,'0');break;}}}checks.strip_bg=found;}
     await key('\x1d',0);frames.popup=await until(has('p 패널 펼치기'),'the popup naming `p`');
     await key('p',0);frames.opened=await until(s=>has('REPO')(s)&&!box(s),'the panel opened by `p`');
-    await key('\x1d',0);await until(s=>!!box(s),'the popup again');await key('r',0);frames.read=await until(s=>has('✉')(s)&&has('MESSAGES')(s),'the messages popup');
+    await key('\x1d',0);await until(s=>!!box(s),'the popup again');await key('r',0);frames.messages=await until(has('╭─ MESSAGES'),'the messages popup');
+    await key('r',0);frames.read=await until(s=>has('✉')(s)&&has('MESSAGES')(s),'the deliveries read');
     await key('\x1b',0);frames.closed=await until(s=>has('REPO')(s)&&!box(s),'the popup closed');
     fs.writeFileSync(cfg.result,JSON.stringify({frames,checks}));return;
   }
@@ -271,19 +277,19 @@ const frameLooks=()=>{const all=looks(),out=[];for(let y=0;y<rows;y++){const c=c
   s=await until(s=>!!box(s),'the popup by a press on QUESTIONS');
   frames.pressed=s;
   // 11-15 ("질문 선지 선택 효과를 틴트로 해 명확하게"): the chosen choice's row stands on the chosen ground (palette
-  // 52, the dark face's: the fixture's face is unknown) across the popup's inside, the cell between it and
-  // each side line on the popup's ground (235); ↓ moves it to the next choice; the cell each side of the
+  // 237, the dark face's: the fixture's face is unknown) across the popup's inside, the cell between it and
+  // each side line on the popup's ground (234); ↓ moves it to the next choice; the cell each side of the
   // frame stands on the popup's ground too.
   const tint=async()=>{const b=box(await screen());if(!b)return null;const c=cells(b.top),left=c.indexOf('╭'),right=c.indexOf('╮'),out=[];
     for(let y=b.top+1;y<b.bottom;y++){const line=term.buffer.active.getLine(y),bg=x=>{const cell=line?.getCell(x);return cell&&cell.isBgPalette()?cell.getBgColor():-1;};
       const inside=[];for(let x=left+2;x<=right-2;x++){const cell=line?.getCell(x);if(cell&&cell.getWidth()===0)continue;inside.push(bg(x));}
       out.push({text:cells(y).slice(left,right+1).join(''),inside,beside:[bg(left+1),bg(right-1)],margin:[bg(left-1),bg(right+1)]});}
     return out;};
-  {const t=await tint(),chosen=t.filter(r=>r.inside.every(b=>b===52));
-   checks.tint_rows=chosen.map(r=>r.text);checks.tint_beside=chosen.length>0&&chosen.every(r=>r.beside.every(b=>b===235));
-   checks.tint_others=t.filter(r=>!chosen.includes(r)).every(r=>r.inside.every(b=>b===235));
-   checks.margins=t.every(r=>r.margin.every(b=>b===235));
-   await key('\x1b[B',250);checks.tint_moved=(await tint()).filter(r=>r.inside.every(b=>b===52)).map(r=>r.text);}
+  {const t=await tint(),chosen=t.filter(r=>r.inside.every(b=>b===237));
+   checks.tint_rows=chosen.map(r=>r.text);checks.tint_beside=chosen.length>0&&chosen.every(r=>r.beside.every(b=>b===234));
+   checks.tint_others=t.filter(r=>!chosen.includes(r)).every(r=>r.inside.every(b=>b===234));
+   checks.margins=t.every(r=>r.margin.every(b=>b===234));
+   await key('\x1b[B',250);checks.tint_moved=(await tint()).filter(r=>r.inside.every(b=>b===237)).map(r=>r.text);}
   await key('abc');await key('\t');
   s=await until(s=>box(s)&&s[box(s).top].includes('2/2'),'Tab to 2/2');frames.tab=s;
   await key('\x1b[Z');s=await until(s=>box(s)&&s[box(s).top].includes('1/2'),'Shift+Tab back to 1/2');
@@ -296,7 +302,7 @@ const frameLooks=()=>{const all=looks(),out=[];for(let y=0;y<rows;y++){const c=c
   frames.answered=s;
   // Closed, no popup ground or chosen ground is left anywhere.
   await whole();{let n=0;for(let y=0;y<rows;y++){const line=term.buffer.active.getLine(y);for(let x=0;x<cols;x++){const c=line?.getCell(x);
-    if(c&&c.isBgPalette()&&[52,235].includes(c.getBgColor()))n++;}}checks.grounds_left=n;}
+    if(c&&c.isBgPalette()&&[237,234].includes(c.getBgColor()))n++;}}checks.grounds_left=n;}
   await key('\r',400);checks.enter_swallowed=!(await screen()).some(l=>l.includes('DONE_draft1'));
   await key('more\r',300);s=await until(has('DONE_draft1more'),'the native draft submitted whole');
   // 11-28 (the person: "답 보냄의 내용을 누르면 그것과 관련된게 여전히 뜨게끔"): a press on the sent line opens that answer's question
@@ -405,8 +411,8 @@ class SessionShellPopupTest(unittest.TestCase):
         cls.launcher = cls.root / 'launcher.cjs'; cls.launcher.write_text(LAUNCHER)
         cls.driver = cls.root / 'driver.cjs'; cls.driver.write_text(DRIVER)
 
-    def popup(self, harness, scenario=None, term=None, no_color=False, colorterm=None, colorfgbg=None):
-        case = self.root / (harness + (scenario or '') + (term or '') + ('-nc' if no_color else '') + (colorterm or '') + (colorfgbg or '').replace(';', '_')); case.mkdir(mode=0o700)
+    def popup(self, harness, scenario=None, term=None, no_color=False, colorterm=None, colorfgbg=None, paint_bg=None):
+        case = self.root / (harness + (scenario or '') + (term or '') + ('-nc' if no_color else '') + (colorterm or '') + (colorfgbg or '').replace(';', '_') + (paint_bg or '').replace(';', '_')); case.mkdir(mode=0o700)
         project = case / 'project'; project.mkdir()
         sid = {'claude': '00000000-0000-4000-8000-0000000000c1', 'codex': '00000000-0000-4000-8000-0000000000c2',
                'opencode': 'ses_popupfixture'}[harness]
@@ -447,6 +453,7 @@ class SessionShellPopupTest(unittest.TestCase):
         config = {'harness': harness, 'sid': sid, 'python': sys.executable, 'fake': str(self.fake),
                   'entry': str(ROOT / 'utilities/session-shell/entry.py'), 'launcher': str(self.launcher),
                   'scenario': scenario, 'term': term, 'no_color': no_color, 'colorterm': colorterm, 'colorfgbg': colorfgbg,
+                  'paint_bg': paint_bg,
                   'backend': str(backend), 'diagnostic': str(case / 'display-errors'),
                   'project': str(project), 'result': str(case / 'result.json')}
         (case / 'config.json').write_text(json.dumps(config))
@@ -549,13 +556,14 @@ class SessionShellPopupTest(unittest.TestCase):
         frames = self.popup(harness, 'empty')['frames']
         # Folded at 90 columns, with no question waiting Ctrl+] opens a popup whose keys name `p`; `p`
         # opens the panel (the keyboard's way to unfold it, 11-15) and closes the popup; `r` is the
-        # messages' popup; the panel stays open after it.
+        # messages' popup, and there the reading of the deliveries' own records (12-22: not before it is pressed); the panel stays open after it.
         folded, popup, opened = ('\n'.join(frames[name]) for name in ('folded', 'popup', 'opened'))
         self.assertNotIn('REPO', folded)
         self.assertIn('p 패널 펼치기', popup)
         self.assertNotIn('REPO', popup)
         self.assertIn('REPO', opened)
         self.assertNotIn('╭─ ', opened)
+        self.assertNotIn('✉', '\n'.join(frames['messages']))
         read = '\n'.join(frames['read'])
         self.assertIn('✉', read)
         self.assertIn('MESSAGES', read)
@@ -618,12 +626,12 @@ class SessionShellPopupTest(unittest.TestCase):
         self.plain(term='xterm')
 
     def ground(self, harness):
-        # 11-17: the popup's ground is Hearting's earth tone, in 24-bit color where the terminal says it takes it and the
-        # 256-color step beside it where not, the same under each harness: the frame's rows on it, the cell each side of
+        # 12-16: the popup's ground is the earth tone pulled half way to the terminal's, in 24-bit color where the terminal says it takes it
+        # and the 256-color step beside it where not, the same under each harness: the frame's rows on it, the cell each side of
         # it too, the chosen choice's rows on the chosen ground; the face is the terminal's (COLORFGBG; unknown is dark).
         for fgbg, colorterm, ground, chosen in (
-                ('', 'truecolor', '#29221e', '#5a3a1e'), ('0;15', 'truecolor', '#f1e7dc', '#fecca4'),
-                ('0;15', None, 254, 223), ('', None, 235, 52)):
+                ('', 'truecolor', '#1f1b19', '#42322a'), ('0;15', 'truecolor', '#f8f3ee', '#ffe4cf'),
+                ('0;15', None, 255, 223), ('', None, 234, 237)):
             rows = self.popup(harness, 'ground', colorterm=colorterm, colorfgbg=fgbg)['checks']
             label = repr((harness, fgbg, colorterm, rows['rows'][:2]))
             for row in rows['rows']:
@@ -641,6 +649,43 @@ class SessionShellPopupTest(unittest.TestCase):
 
     def test_ground_opencode(self):
         self.ground('opencode')
+
+    def test_strip_stands_on_the_opencode_painted_ground(self):
+        # A dark-but-different painted native ground (30;30;46) under a dark
+        # terminal: the folded strip's cells take the painted color for
+        # opencode, while claude keeps the terminal's own (no painted ground).
+        got = self.popup('opencode', 'empty', colorterm='truecolor', colorfgbg='0;0',
+                         paint_bg='30;30;46')['checks']
+        self.assertEqual(got['strip_bg'], '#1e1e2e')
+        got = self.popup('claude', 'empty', colorterm='truecolor', colorfgbg='0;0',
+                         paint_bg='30;30;46')['checks']
+        self.assertEqual(got['strip_bg'], -1)
+
+    def test_ground_opencode_native_light_bg_overrides_terminal_dark(self):
+        # OpenCode paints its own (light) background while COLORFGBG says dark:
+        # the popup face follows the painted native ground for opencode only.
+        # Claude keeps the terminal's word in the same paint.
+        # 12-16: OpenCode's popup takes the color OpenCode painted (#f5f3ee here) half way to the light earth tones;
+        # Claude's stays the terminal's (dark).
+        for harness, ground, chosen in (('opencode', '#f3ede5', '#fae0c9'),
+                                        ('claude', '#1f1b19', '#42322a')):
+            rows = self.popup(harness, 'ground', colorterm='truecolor', colorfgbg='0;0',
+                              paint_bg='245;243;238')['checks']['rows']
+            label = repr((harness, rows[:2]))
+            for row in rows:
+                self.assertEqual(row['side'], [ground, ground], label)
+                self.assertEqual(row['margin'], [ground, ground], label)
+                self.assertTrue(all(c in (ground, chosen) for c in row['inside']), label)
+            self.assertTrue(any(all(c == chosen for c in row['inside']) for row in rows), label)
+
+    def test_ground_opencode_native_dark_bg_is_taken_half_way(self):
+        # 12-16: a painted dark ground with its own hue (#1e1e2e): the popup stands half way from it to the earth tone.
+        rows = self.popup('opencode', 'ground', colorterm='truecolor', colorfgbg='0;0',
+                          paint_bg='30;30;46')['checks']['rows']
+        for row in rows:
+            self.assertEqual(row['side'], ['#242026', '#242026'], rows[:2])
+            self.assertTrue(all(c in ('#242026', '#4f392f') for c in row['inside']), rows[:2])
+        self.assertTrue(any(all(c == '#4f392f' for c in row['inside']) for row in rows), rows)
 
     def test_claude(self):
         self.check('claude')

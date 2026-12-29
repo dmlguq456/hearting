@@ -83,7 +83,7 @@ if [ -n "$VERIFIER_FILE" ]; then
   fi
 
 else
-  echo "WARN: verifier 파일 없음 ($WORK/repo/verifier_out.md 및 04_review/verifier.md 모두 부재)"
+  echo "UNJUDGED: verifier 파일 없음 ($WORK/repo/verifier_out.md 및 04_review/verifier.md 모두 부재)"
   echo "  → MCP 없는 헤드리스 환경에서 verifier 가 렌더 불가일 수 있음. MCP-free backstop 실행 중…"
 
   # MCP-free backstop: console-check.mjs 직접 실행

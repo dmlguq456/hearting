@@ -88,8 +88,7 @@ class SummaryWritableRootsTest(unittest.TestCase):
         args = self.args()
         with mock.patch.object(WH, "progress_writable_dirs", return_value=()), \
              mock.patch.object(WH, "route_bound_worker_writable_dirs", return_value=()), \
-             mock.patch.object(WH, "spec_read_marker_required", return_value=False), \
-             mock.patch.object(WH, "_core_grounding_dir", return_value=self.base / "core-grounding"):
+             mock.patch.object(WH, "spec_read_marker_required", return_value=False):
             WH.ensure_owner_writable_dirs(args)
             granted = WH.nested_owner_writable_dirs(args)
         roots = self.summary_roots()
@@ -100,7 +99,8 @@ class SummaryWritableRootsTest(unittest.TestCase):
                              for path in granted))
 
     def test_non_owner_eligibility_gets_no_summary_write_roots(self):
-        args = self.args(nested_headless_network=False, nested_headless_network_eligible=False)
+        args = self.args(worker_type="support", nested_headless_network=True,
+                         nested_headless_network_eligible=False)
         with mock.patch.dict(os.environ, {"FLEET_TITLE_STATE_DIR": str(self.base / "never-created")}):
             self.assertEqual(WH.nested_owner_writable_dirs(args), ())
             with mock.patch.object(WH, "progress_writable_dirs", return_value=()), \
@@ -122,7 +122,6 @@ class SummaryWritableRootsTest(unittest.TestCase):
         with mock.patch.object(WH, "progress_writable_dirs", return_value=()), \
              mock.patch.object(WH, "route_bound_worker_writable_dirs", return_value=()), \
              mock.patch.object(WH, "spec_read_marker_required", return_value=False), \
-             mock.patch.object(WH, "_core_grounding_dir", return_value=self.base / "core-grounding"), \
              mock.patch.object(Path, "mkdir", fail_provider):
             with self.assertRaises(WH.DispatchContractError) as ctx:
                 WH.ensure_owner_writable_dirs(args)
@@ -134,8 +133,7 @@ class SummaryWritableRootsTest(unittest.TestCase):
         roots = self.summary_roots()
         with mock.patch.object(WH, "progress_writable_dirs", return_value=()), \
              mock.patch.object(WH, "route_bound_worker_writable_dirs", return_value=()), \
-             mock.patch.object(WH, "spec_read_marker_required", return_value=False), \
-             mock.patch.object(WH, "_core_grounding_dir", return_value=self.base / "core-grounding"):
+             mock.patch.object(WH, "spec_read_marker_required", return_value=False):
             WH.ensure_owner_writable_dirs(args)
             defaults = WH.adapter_default_roots(args, WH.nested_owner_writable_dirs(args))
             from execution_access import ExecutionAccessRequest, build_grant

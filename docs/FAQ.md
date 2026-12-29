@@ -79,6 +79,14 @@ the latest results; `hearting open <number or words>` opens one.
 Optional: `hearting view` starts a local viewer (Ctrl-C to stop); `hearting open` shows its URL while it runs.
 It uses port 8765; if that port is occupied, `hearting view --port 0` picks a
 free one, or `--port 8766` chooses one.
+Use `hearting show <page|file|folder>` to hand over a page or file. It registers
+the hand-over when Cairn is set up. With laptop copying configured, it prints
+a link when the copy arrives. Your own preview server also serves the bundle
+at a fixed address that opens on that server's screen only
+(`hearting show --status`). When Hearting runs on your own Mac or Windows PC,
+that address is the link and nothing is copied. Each copy also rewrites one list page beside the copies
+(`<laptop dir>/index.html`): keep it open and reload it to find each hand-over.
+`hearting show --status` says whether your browser opened it.
 
 Planned work uses one cycle folder,
 `campaigns/<campaign>/<cycle>/artifacts/`, holding `plans/` (plan, checklist,
@@ -105,7 +113,9 @@ terminal, call them by full path, for example
 Python 3.11 or later, with PyYAML installed for that interpreter
 (`python3 -m pip install --user pyyaml`, or your OS package such as
 `python3-yaml`). The installer stops with a clear message when `python3` is
-older than 3.11. It does not install PyYAML; `hearting runtime doctor` says
+older than 3.11. After installation, `hearting` and the hooks use another Python
+3.11 or later when the first `python3` on PATH is older, and say so in one line
+when there is none. The installer does not install PyYAML; `hearting runtime doctor` says
 when it is missing. Without it, work that starts with the planning step stops
 before planning, while a one-step direct change still runs.
 

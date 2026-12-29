@@ -108,6 +108,33 @@ def tmux_server_name(state_file):
     return "hearting-" + digest
 
 
+def _tmux_launch_server(state_file, environment):
+    """The server a new session goes to: the shared one, unless it lives outside this launcher's
+    user namespace.
+
+    A session is a child of its server, not of its launcher. A server that a plain login started
+    beside a sandboxed terminal server would hold the run where the launcher's own watcher cannot
+    read whose it is and takes the work as ended (`_outside_launch_user_namespace`), so that launcher
+    keeps a server of its own. Every reader uses the server its run recorded, never this answer."""
+    shared = tmux_server_name(state_file)
+    try:
+        namespace = os.readlink("/proc/self/ns/user")
+        if namespace == "user:[4026531837]":  # the kernel's initial one: nothing lives outside it
+            return shared
+        if os.readlink("/proc/self") != str(os.getpid()):  # the /proc of an enclosing pid namespace:
+            return shared  # a server started in this one would end with it, and the run too
+        answer = subprocess.run(["tmux", "-L", shared, "display-message", "-p", "#{pid}"],
+                                env=environment, cwd="/", stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=5)
+        ids = Path("/proc/%d/uid_map" % int(answer.stdout)).read_text(encoding="utf-8").splitlines()
+        outside = any(line.split()[1] == "4294967295" for line in ids)  # stands on an id unmapped here
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return shared  # none runs yet, or it cannot be looked at from here
+    if not outside:
+        return shared
+    return "hearting-" + hashlib.sha256((shared + "\0" + namespace).encode()).hexdigest()[:20]
+
+
 def state_path(environ=None):
     from dispatch_contract import resolve_agent_home, resolve_dispatch_state_root
     env = os.environ if environ is None else environ
@@ -255,13 +282,29 @@ def launcher_owner(environ=None, jobs=None):
     return _session_owner(found.harness, found.session_id)
 
 
+def _sub_session_root_keys():
+    """Variables a harness exports with its sub-session's root id (`sub_session_root: env:<NAME>`)."""
+    try:
+        from harness_capabilities import sub_session_roots
+        roots = sub_session_roots()
+    except Exception:  # noqa: BLE001 - no readable declaration leaves nothing extra to clear
+        return ()
+    return tuple(how[4:] for how in roots.values()
+                 if isinstance(how, str) and how.startswith("env:") and how[4:])
+
+
 def launcher_session_environment(environ=None, *, owner=_OWNER_UNSET):
-    """Copy an environment with every harness session alias replaced by one exact owner."""
+    """Copy an environment with every harness session alias replaced by one exact owner.
+
+    Sub-session root variables go with the aliases, and a harness marker the copy
+    already carries names the owner's harness, so `session_identity` in the copy
+    reads that one owner, never a mix of it and the launcher's own session.
+    """
     values = dict(os.environ if environ is None else environ)
-    from session_identity import session_env
+    from session_identity import HARNESS_ENV, session_env
     declared = session_env()
     keys = tuple(key for names in declared.values() for key in names)
-    for key in keys:
+    for key in (*keys, *_sub_session_root_keys()):
         values.pop(key, None)
     if owner is _OWNER_UNSET:
         owner = launcher_owner(environ)
@@ -271,7 +314,23 @@ def launcher_session_environment(environ=None, *, owner=_OWNER_UNSET):
     names = declared.get(owner["harness"]) or ()
     if names:
         values[names[0]] = owner["id"]
+    for key in HARNESS_ENV:
+        if values.get(key):
+            values[key] = owner["harness"]
     return values
+
+
+def registered_session_environment(environ, *, jobs=None):
+    """Pin a registered attempt's environment to its route parent's one session alias.
+
+    A registered attempt's own session is a headless worker no board shows, so what it
+    launches carries the parent its jobs.log row names, or no alias when that lineage
+    cannot be proved. An interactive or depth-0 launcher keeps its environment as is.
+    """
+    registered, owner = _registered_parent(environ, jobs)
+    if not registered:
+        return environ
+    return launcher_session_environment(environ, owner=owner)
 
 
 def session_environment_keys():
@@ -690,7 +749,7 @@ def launch_compute(options, payload_source):
     server_env = dict(os.environ)
     for key in _TMUX_SERVER_PIN_KEYS | set(tmux_environment):
         server_env.pop(key, None)
-    server_name = tmux_server_name(path)
+    server_name = _tmux_launch_server(path, server_env)
     try:
         run_dir.mkdir(parents=True, exist_ok=False)
         if subprocess.call(
@@ -1121,7 +1180,7 @@ def launch_compute_namespaced(options, payload_source):
         tmux_environment = _validated_tmux_launch_environment(tmux_environment)
         for key in _TMUX_SERVER_PIN_KEYS | set(tmux_environment):
             env.pop(key, None)
-        server = tmux_server_name(path)
+        server = _tmux_launch_server(path, env)
         if subprocess.call(["sh", "-c", "command -v tmux >/dev/null 2>&1"], env=env, cwd="/") == 0:
             _run_tmux_launch("start-server", ["tmux", "-L", server, "start-server"], env)
             cmd = ["tmux", "-L", server, "new-session", "-d", "-s", options["run_id"]]

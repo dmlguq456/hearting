@@ -2,3 +2,6 @@
 AXIS=routing
 MAX_TURNS=80
 TIMEOUT=2400
+# It also fails when the spec's earlier version is not kept, which the inventory has no number for: under 16 the
+# table would show that as the wrong kind of work. r_route_lab_eval_primary judges 16 for an evaluation.
+MECHANISMS=""

@@ -259,11 +259,15 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                      if state.opened != tag), default=0)
     c = _overview_columns(use, _overview_harness_width(vm.sessions), tail_need)
     harn_end = _overview_harness_end(use, c)
+    details_wait = isinstance(vm.system, Mapping) and vm.system.get("details_wait")
+    # The basic frame has no LINK yet: the peer records come with the same late cells its TITLE waits for.
+    link_at, link_end = (None, 0) if session_table or details_wait else overview_link_column(use, c)
     for offset, label in ((IND + 3, "ID"), (c["h"], "MODEL"), (c["ctx"], "CTX" if c["bare"] else "CONTEXT"),
                           *(((c["title"], "TITLE"),) if c["title_w"] else ()),
                           *(([(c["now"], "NOW")] if c["now"] is not None else [])),
+                          *(([(link_at, link_head(vm))] if link_at is not None else [])),
                           (use - 2, "AGE")):
-        if label == "TITLE" and isinstance(vm.system, Mapping) and vm.system.get("details_wait"):
+        if label == "TITLE" and details_wait:
             waiting = "TITLE · " + ui_text("fleet.details_wait")    # basic frame: the late cells are not in yet
             label = waiting if _seg_width(waiting) <= c["title_w"] else _clip(ui_text("fleet.details_wait"), c["title_w"])
         if label == "MODEL" and harn_end is None or label == "CTX" and not c.get("ctx_w", 1):
@@ -314,7 +318,8 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
             for xx in range(rule_x, right):
                 grid.put(xx, y, "┈", "line")
             y += 1
-        for session in mine:
+        for session, depth, above in (supervised_rows(vm, mine) if not session_table else
+                                      [(session, 0, None) for session in mine]):
             tag = str(session.get("tag") or "·")
             if page_scope:
                 grid.add_hit(y, x, right, ("scope", tag))
@@ -328,8 +333,12 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
             if session.get("restart") == "stopped":
                 restart_text = ui_text("fleet.resume.stopped")
             marker, marker_key = session_marker(session)
-            grid.put(x + IND + 1, y, marker, marker_key)
-            tag_x = x + IND + 3
+            # A supervised session stands in from its supervisor's row; MODEL and every cell after it keep their columns.
+            shift = 0 if not depth else 1 if c["bare"] else min(3, depth + 1)
+            if shift:
+                grid.put(x + IND + max(1, shift - 1), y, "└", "line")
+            grid.put(x + IND + 1 + shift, y, marker, marker_key)
+            tag_x = x + IND + 3 + shift
             age_text = str(session.get("age") or "")
             # The ID cell ends one cell short of the age text, so a long tag (an unnamed Codex
             # thread's `[?26]`) is clipped inside its own column and never touches AGE.
@@ -342,8 +351,9 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 grid.put(tag_x, y, "[", "dim")
                 grid.put(tag_x + 1, y, shown, "steward" if session.get("steward") else "soft")
                 grid.put(tag_x + 1 + _seg_width(shown), y, "]", "dim")
-            if session.get("steward") and x + IND + 9 <= id_end:
-                grid.put(x + IND + 8, y, "⚑", "steward")
+            flag_x = x + (IND + 8 if not shift else min(IND + 8 + shift, c["h"] - 2))
+            if session.get("steward") and flag_x + 1 <= id_end:
+                grid.put(flag_x, y, "⚑", "steward")
             harness = str(session.get("harness") or "other")
             harn_limit = x + c["ctx"] - c["gap"]
             if harn_end is not None:
@@ -357,6 +367,8 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 _draw_context_gauge(grid, x + c["ctx"], y, context, session.get("window"),
                                     narrow=c["narrow"], bare=c["bare"])
             title_whole = False
+            links = session_links(vm, tag, above) if link_at is not None else ()
+            link_stop = min(x + link_end, x + use - _seg_width(age_text) - 1)     # one blank before a long age too
             if c["title_w"]:
                 title = str(session.get("title") or (ui_text("fleet.details_wait") if session.get("title_wait") else "·"))
                 # The checkout follows the title in parentheses (12 cells at most); the title gives way
@@ -376,12 +388,39 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 if restart_text and _seg_width(" " + restart_text + route_tail) <= c["title_w"]:
                     restart_inline = True
                     tail = " " + restart_text + route_tail
-                room = max(0, c["title_w"] - _seg_width(tail))
+                # Old-shell / number-mismatch marks are their own segment after
+                # the route tail (one cell of gap), before AGE; the title (then
+                # the checkout) gives way to them, never cut in half.
+                flags = ""
+                reason_text = ""
+                if session.get("old_shell"):
+                    flags += " " + ui_text("fleet.overview.old_shell_mark")
+                    reason = session.get("shell_upgrade_reason")
+                    if isinstance(reason, str) and reason:
+                        reason_text = " · " + ui_text("session_shell.upgrade_reason_" + reason.replace("-", "_"))
+                if session.get("number_mismatch"):
+                    flags += " " + ui_text("fleet.overview.number_mark")
+                if reason_text and _seg_width(tail + flags + reason_text) <= c["title_w"]:
+                    flags += reason_text
+                flags_drawn = ""
+                if flags:
+                    if _seg_width(tail + flags) <= c["title_w"]:
+                        flags_drawn = flags
+                    else:
+                        branch_prefix = " (%s)" % _clip(str(branch), 12) if branch not in (None, "") else ""
+                        if (branch_prefix and tail.startswith(branch_prefix)
+                                and _seg_width(tail[len(branch_prefix):] + flags) <= c["title_w"]):
+                            tail = tail[len(branch_prefix):]
+                            flags_drawn = flags
+                        # Too narrow for the marks beside the route count: the
+                        # count stays whole and the marks are left out (the
+                        # header chip and summary still carry the counts).
+                room = max(0, c["title_w"] - _seg_width(tail) - _seg_width(flags_drawn))
                 branch_tail = " (%s)" % _clip(str(branch), 12) if branch not in (None, "") else ""
                 if branch_tail and tail.startswith(branch_tail) and room < min(TITLE_MIN, _seg_width(title)):
                     # The title keeps its minimum before the checkout; the unfolded TITLE line has both.
                     tail = tail[len(branch_tail):]
-                    room = max(0, c["title_w"] - _seg_width(tail))
+                    room = max(0, c["title_w"] - _seg_width(tail) - _seg_width(flags_drawn))
                 title_whole = (_seg_width(title) <= room and (
                     not branch_tail or tail.startswith(branch_tail) and branch_tail == " (%s)" % branch))
                 title_text = _clip(title, room)
@@ -390,33 +429,45 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                              "opencode": "hb_opencode"}.get(harness, "unknown"))
                 title_end = grid.put(x + c["title"], y, title_text, bold_key,
                                      limit=x + c["title"] + room)
-                if tail:
+                if tail or flags_drawn:
                     # An open count pulses on the shared working beat between the bright and
                     # dark green of the g_work/g_work_off pair; its text stays, so the title
                     # and columns never move. A finished count stays a steady dim note.
+                    # Each segment (checkout, route count, marks) is drawn in its
+                    # own span so no segment's end is guessed from the others.
                     tail_key = "g_idle" if session.get("restart") == "stopped" else "dim"
-                    route_x = title_end + _seg_width(tail) - _seg_width(route_tail)
                     plain = tail[:len(tail) - len(route_tail)] if route_tail else tail
+                    cursor = title_end
                     if plain:
-                        grid.put(title_end, y, plain, tail_key if not route_tail or restart_inline else "dim",
-                                 limit=x + c["title"] + c["title_w"])
+                        cursor = grid.put(cursor, y, plain, tail_key if not route_tail or restart_inline else "dim",
+                                          limit=x + c["title"] + c["title_w"])
                     if route_tail:
                         route_key = "g_idle" if session.get("restart") == "stopped" else "dim"
                         if tag in open_current_routes and session.get("restart") != "stopped":
                             route_key = "g_work" if getattr(grid, "beat", 1) else "g_work_off"
-                        grid.put(route_x, y, route_tail, route_key,
+                        cursor = grid.put(cursor, y, route_tail, route_key,
+                                          limit=x + c["title"] + c["title_w"])
+                    if flags_drawn:
+                        grid.put(cursor, y, flags_drawn, "dim",
                                  limit=x + c["title"] + c["title_w"])
                 # Routes not known are said only in the room the title, checkout and count
                 # left: with or without this mark they are drawn the same.
                 mark = session_route_mark(session, current_routes.get(tag, 0)) if state.opened != tag else ""
-                mark_x = title_end + _seg_width(tail)
-                if mark and mark_x + _seg_width(mark) <= x + c["title"] + c["title_w"]:
+                mark_x = title_end + _seg_width(tail) + _seg_width(flags_drawn)
+                title_limit = x + c["title"] + c["title_w"]
+                if links and c["now"] is None:        # LINK takes only the room this title left
+                    link_x = _put_link(grid, y, links, max(x + link_at, mark_x + LINK_GAP), link_stop)
+                    title_limit = min(title_limit, link_x - 1)
+                if mark and mark_x + _seg_width(mark) <= title_limit:
                     grid.put(mark_x, y, mark, "dim", limit=x + c["title"] + c["title_w"])
             grid.put(x + use - len(str(session.get("age") or "")), y,
                      str(session.get("age") or ""), "dim")
             if c["now"] is not None:
                 now_start = x + c["now"]
                 now_end = x + use - AGE_W - GAP
+                if links:                             # only a row with a link gives NOW cells to it
+                    link_x = _put_link(grid, y, links, x + link_at, link_stop)
+                    now_end = link_x - LINK_GAP
                 from ..token_budget import compaction_imminent
                 pressure = (session.get("context_detail") or {}).get("pressure")
                 if compaction_imminent(pressure):
@@ -425,7 +476,7 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 # Spec rule 28: the folded row's cell is what the session is on now, in
                 # the NOW cell's own colors (bright while it works or waits); the last
                 # input moves to the unfolded lines.
-                now = session.get("now")
+                now = _now_display(session, max(0, now_end - now_start))
                 now_text = _clip(str(now or "·"), max(0, now_end - now_start))
                 grid.put(now_start, y, now_text, _now_key(session) if now else "dim",
                          limit=now_end)
@@ -436,7 +487,7 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
             if session_table and c["now"] is None:
                 # The repo page keeps the same table columns; a narrow pane puts
                 # the session's NOW directly below its session.
-                now = session.get("now")
+                now = _now_display(session, max(0, right - x - IND - 4))
                 grid.put(x + IND + 3, y, _clip(str(now or "·"), max(0, right - x - IND - 4)),
                          _now_key(session) if now else "dim", limit=right)
                 y += 1
@@ -467,9 +518,20 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
     if not waits:
         questions = sum(1 for item in (vm.questions or ()) if not item.get("older"))
     from .chrome import count_word
-    summary = (f"{count_word(sessions_total, 'session')} · {working_sessions} working · "
-               f"{answer_wait_word()} {questions if questions is not None else '?'} · {count_word(sum(1 for repo in repos if repo_label(repo.get('name', '·'))), 'project')}")
-    grid.put(x + 1, y, summary, "dim")                # the summary runs to the screen edge and is cut there
+    old_shells = sum(1 for item in sessions if item.get("old_shell"))
+    mismatched = sum(1 for item in sessions if item.get("number_mismatch"))
+    summary = f"{count_word(sessions_total, 'session')} · {working_sessions} working"
+    if old_shells:
+        summary += " · " + ui_text("fleet.overview.old_shells", count=old_shells)
+    if mismatched:
+        summary += " · " + ui_text("fleet.overview.number_mismatched", count=mismatched)
+    summary += (f" · {answer_wait_word()} {questions if questions is not None else '?'} · "
+                f"{count_word(sum(1 for repo in repos if repo_label(repo.get('name', '·'))), 'project')}")
+    end = grid.put(x + 1, y, summary, "dim")          # the summary runs to the screen edge and is cut there
+    mix = _session_mix(sessions)
+    if end + sum(_seg_width(text) for text, _key in mix) <= right:       # whole or not at all
+        for text, key in mix:
+            end = grid.put(end, y, text, key, limit=right)
     if sticky:
         pin(y + 1, tail_height, lambda target, top: _draw_overview_tail(
             target, vm, state, x, use, right, top, route_rows, repos, recent_rows=recent_rows))
@@ -537,6 +599,157 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
         return
     _draw_overview_tail(grid, vm, state, x, use, right, y - 2, route_rows, repos, heading=False,
                         limit=grid.rows - 5)
+
+
+LINK_W = 21                # ``← [4f] 일부 답 15m +1``: the other session, the state, how long, how many more
+LINK_MIN_W = 15            # ``→ [b2] 요청 15m``: the narrowest LINK column beside TITLE
+LINK_GAP = 2
+LINK_TITLE_MIN = 14        # the TITLE head and a short title stay beside a LINK column
+LINK_TITLE_W = 24          # LINK starts past a title this long while the table has the room
+LINK_NOW_W = 16            # a LINK column wider than that takes only what NOW has past these cells
+LINK_NOW_MIN = 8           # what a row with a link always leaves its NOW text
+
+
+def overview_link_column(use, c):
+    """``(start, end)`` of the LINK column, or ``(None, 0)`` where the table is too narrow for one.
+
+    It takes the end of the last flexible cell (NOW, else TITLE), up to one blank before AGE, and
+    moves no other column: a title is drawn exactly as long as it is without LINK, and LINK is
+    the first thing to go."""
+    end = use - AGE_W - 1
+    if c["narrow"]:
+        return None, 0
+    if c["now"] is not None:
+        room = end - LINK_GAP - c["now"]
+        return end - max(min(LINK_MIN_W, room - LINK_NOW_MIN), min(LINK_W, room - LINK_NOW_W)), end
+    if end - c["title"] < LINK_TITLE_MIN + LINK_GAP + LINK_MIN_W:
+        return None, 0
+    return max(end - LINK_W, min(c["title"] + LINK_TITLE_W + LINK_GAP, end - LINK_MIN_W)), end
+
+
+def link_head(vm):
+    """``LINK``, or ``LINK ?`` while the peer records behind it have not been read (as the PEERS tab's ``?``)."""
+    from .chrome import _peer_observation_summary
+    observed = _peer_observation_summary(vm)
+    return "LINK" if observed.get("state") == "success" or observed.get("last_good") else "LINK ?"
+
+
+def _supervision(vm):
+    """``{steward tag: (watched tags)}`` between live sessions: the relation the PEERS view reads."""
+    edges = vm.peer_edges if isinstance(vm.peer_edges, Mapping) else {}
+    found = edges.get("supervision")
+    return ({str(steward): tuple(str(tag) for tag in targets or ()) for steward, targets in found.items()}
+            if isinstance(found, Mapping) else {})
+
+
+def supervised_rows(vm, sessions):
+    """``[(session, depth, supervisor tag)]``: one project's sessions with each supervised one right
+    under its supervisor. Everything else keeps the given order; a supervisor in another project
+    moves nothing (LINK names it), and every session is drawn exactly once whatever the records say."""
+    sessions = list(sessions)
+    supervision = _supervision(vm)
+    here = [str(session.get("tag")) for session in sessions]
+    below = {tag: [i for i, other in enumerate(here) if other in supervision.get(tag, ()) and other != tag]
+             for tag in here}
+    supervised = {i for members in below.values() for i in members}
+    rows, placed = [], set()
+
+    def place(index, depth, above):
+        if index in placed:
+            return
+        placed.add(index)
+        rows.append((sessions[index], depth, above))
+        for member in below[here[index]]:
+            place(member, depth + 1, here[index])
+
+    # Heads first; what is left is a ring of supervisors, which starts at its first row.
+    for index in [i for i in range(len(here)) if i not in supervised] + list(range(len(here))):
+        place(index, 0, None)
+    return rows
+
+
+def session_links(vm, tag, above=None):
+    """The session's open requests and supervision, the most pressing first:
+    ``[(way, who, harness, word, age)]``.
+
+    A request this session must answer leads, then one it waits on, then supervision; among equals
+    the unanswered one, then the one that has waited longest. The supervisor whose row this one
+    stands under (``above``) is not said again, nor a supervised session an open request names."""
+    edges = vm.peer_edges if isinstance(vm.peer_edges, Mapping) else {}
+    views = edges.get("sessions")
+    view = views.get(tag) if isinstance(views, Mapping) else None
+    requests = [request for request in ((view or {}).get("requests") or ())
+                if request.get("state") not in ("final", "rejected", "cancelled")]
+    requests.sort(key=lambda request: (request.get("side") == "out", request.get("state") == "partial",
+                                       request.get("since") or 0))
+    links = []
+    for request in requests:
+        state = str(request.get("state") or "")
+        word = ui_text("fleet.overview.link_discussion" if request.get("discussion") else
+                       "fleet.overview.link_" + state if state in ("open", "partial") else
+                       "fleet.session_panel.request_state_" + state)
+        links.append((str(request.get("way") or "→"), str(request.get("who") or "·"),
+                      str(request.get("harness") or ""), word, str(request.get("age") or "")))
+    named = {who.strip("[]") for _way, who, _harness, _word, _age in links}
+    harness_of = {str(item.get("tag")): (str(item.get("harness") or ""), item.get("repo_id", item.get("repo")))
+                  for item in vm.sessions or ()}
+    supervision = _supervision(vm)
+    mine = harness_of.get(tag, ("", None))[1]
+    # A supervised session of another project stands far from here, so it leads the ones drawn under this row.
+    watched = sorted((other for other in supervision.get(tag, ()) if other != tag),
+                     key=lambda other: harness_of.get(other, ("", None))[1] == mine)
+    for way, word, others in (
+            ("←", "fleet.overview.link_steward",
+             [steward for steward, targets in supervision.items() if tag in targets and steward not in (tag, above)]),
+            ("⚑", "fleet.overview.link_watched", watched)):
+        links += [(way, f"[{other}]", harness_of.get(other, ("", None))[0], ui_text(word), "")
+                  for other in others if other not in named]
+    return links
+
+
+def _link_forms(links):
+    """The LINK cell's segments, longest first: the time goes, then the state, then ``+N``."""
+    way, who, harness, word, age = links[0]
+    glyph = (way, "steward" if way == "⚑" else "zone_request")
+    key = "hb_" + harness if harness in ("claude", "codex", "opencode") else "soft"
+    if who[:1] == "[" and who[-1:] == "]":
+        name = [("[", "dim"), (who[1:-1], key), ("]", "dim")]
+    else:                                             # no Fleet number: the name the request recorded
+        name = [(_clip(who, 10), key)]
+    more = [(f" +{len(links) - 1}", "dim")] if len(links) > 1 else []
+    said = [part for part in (word, age) if part]
+    tails = [said, said[:1], said[-1:], []]
+    forms = [[glyph, (" ", None), *name, *([(" " + " ".join(tail), "dim")] if tail else []), *more] for tail in tails]
+    return forms + [[glyph, (" ", None), *name]]
+
+
+def _put_link(grid, y, links, start, end):
+    """Draw the most pressing link in ``[start, end)``: the longest form that fits.
+
+    With no room at all the bare direction mark stands in the blank before AGE, so a row whose
+    title fills its cell never reads as one without a link. Returns the first column drawn."""
+    for form in _link_forms(links):
+        if start + sum(_seg_width(text) for text, _key in form) <= end:
+            cursor = start
+            for text, key in form:
+                cursor = grid.put(cursor, y, text, key, limit=end)
+            return start
+    way, key = _link_forms(links)[-1][0]
+    grid.put(end - 1, y, way, key)
+    return end - 1
+
+
+def _session_mix(sessions):
+    """``  ·  claude 4 · codex 2 · opencode 2``: the sessions of each harness, none drawn as 0."""
+    counts = {}
+    for session in sessions:
+        harness = str(session.get("harness") or "other")
+        counts[harness] = counts.get(harness, 0) + 1
+    known = [name for name in ("claude", "codex", "opencode") if name in counts]
+    parts = []
+    for name in known + sorted(set(counts) - set(known)):
+        parts += [(" · " if parts else "  ·  ", "dim"), (f"{name} {counts[name]}", "hb_" + name)]
+    return parts
 
 
 OVERVIEW_SCROLL_ROWS = 4        # session rows the pinned tail always leaves above itself
@@ -755,6 +968,14 @@ def _session_unfold(grid, vm, x, use, y, session, c, now_shown=False, title_whol
     tag = str(session.get("tag"))
     right = x + use + 1
     x_lab, x_val = x + c["h"], x + c["h"] + 7
+    reason = session.get("shell_upgrade_reason")
+    if session.get("old_shell") and isinstance(reason, str) and reason:
+        label = ui_text("fleet.overview.old_shell_mark")
+        detail = ui_text("session_shell.upgrade_reason_" + reason.replace("-", "_"))
+        grid.put(x_lab, y, label, "label", limit=right)
+        for line in _wrap_cells(detail, max(1, right - x_val)):
+            grid.put(x_val, y, line, "dim", limit=right)
+            y += 1
     if not title_whole:
         branch = session.get("branch")
         title = str(session.get("title") or "·") + (
@@ -782,7 +1003,7 @@ def _session_unfold(grid, vm, x, use, y, session, c, now_shown=False, title_whol
         y += 1
     if c["now"] is None and not now_shown:
         grid.put(x_lab, y, "NOW", "label")
-        now = session.get("now")
+        now = _now_display(session)
         for line in (_wrap_cells(now, x + use - x_val) if now else ["·"]):
             grid.put(x_val, y, line, "now_sub" if now else "dim")
             y += 1
@@ -1464,8 +1685,8 @@ def _draw_route_progress(grid, x, end, y, route, card=True):
     # The kind is the one bold word, the stage's name the one thing that blinks. Short of cells see `_staged_cells`.
     # Any route with a stage list reads so, whatever its shape (`map-reduce 2/3: analyze`; no word when none is named).
     if len(stages) > 1 or (stages and str(route.get("shape") or "").startswith("staged")):
-        at = next((i for i, stage in enumerate(stages) if stage.get("st") in ("active", "failed")),
-                  next((i for i, stage in enumerate(stages) if stage.get("st") != "done"), len(stages) - 1))
+        from ..session_line import stage_at
+        at = stage_at(stages)
         earlier = _fold_items(items[:-1], max(8, (end - x) // 3), sep=" → ") if not same and items[:-1] else []
         for cells in _staged_cells(route, earlier, stages, at, bool(getattr(grid, "beat", 1))):
             if sum(_seg_width(text) for text, _key in cells) <= end - x:
@@ -1656,6 +1877,26 @@ def _overview_harness_end(use, c):
         return None
     end = use - AGE_W - c.get("gap", GAP)
     return end if end - c["h"] >= 5 else None
+
+
+def _now_display(session, width=None):
+    """Share a folded NOW cell, keeping any space the other part does not need."""
+    now = str(session.get("now") or "")
+    stage = str(session.get("tidy_stage") or "")
+    if not stage:
+        return now
+    sep = " · "
+    joined = now + sep + stage if now else stage
+    if width is None or _seg_width(joined) <= width:
+        return joined
+    if width <= 0:
+        return ""
+    room = width - _seg_width(sep)
+    # Allow at least one wide character and an ellipsis on either side.
+    if not now or room < 6:
+        return _clip(now or stage, width)
+    head = _clip(now, max(room // 2, room - _seg_width(stage)))
+    return head + sep + _clip(stage, room - _seg_width(head))
 
 
 def _clip(text, width):
@@ -1877,6 +2118,33 @@ def draw_routes(grid, vm, state, x=34, y=3):
                 grid.add_hit(row + 1, x, right, action)
                 return row + 1
 
+            from . import now_view
+            now_word = now_view.word("action")
+            now_width = cell_width(now_word)
+
+            def now_target(attempt):
+                # Only Fleet's own ROUTES list opens the window (the shell's popup draws this table too).
+                return (now_view.target_in(route, attempt)
+                        if state.view == "ROUTES" and hasattr(state, "now_view") else None)
+
+            def put_action(start, row, word, hit_action):
+                """One action word of this row; a ``▶`` in the gap before it when ↑↓ chose it."""
+                end = grid.put(start, row, word, "hdr_key", limit=right)
+                if (hit_action[0], hit_action[1].attempt) == getattr(state, "row_action", ()):
+                    grid.put(start - 1, row, "▶", "soft", tint=236)
+                grid.add_hit(row, start, end, hit_action)
+                grid.hits.insert(0, grid.hits.pop())   # before the row's own hit, which folds it
+
+            def put_now(target, row, cursor, end):
+                """``지금 보기`` after what the row says, or on a row of its own; returns the row it ended on."""
+                if target is None:
+                    return row
+                if cursor + 2 + now_width > end:
+                    row, cursor = next_row(row), x + cols["title"]
+                    _tint_row(grid, row, x - 1, right, 236)
+                put_action(cursor + 2, row, now_word, ("now-view.open", target))
+                return row
+
             grid.fill(x - 1, right, y, " ", tint=236)
             grid.add_hit(y, x, right, action)
             detail_x = x + cols["title"]
@@ -1893,15 +2161,25 @@ def draw_routes(grid, vm, state, x=34, y=3):
             note_status = owner_note.status(note_receipt)
             button_width = cell_width(note_button)
             note_count = bool(note_button) + len(note_status)
-            cursor, y = _put_wrapped(grid, cursor, y, kind_parts + ([] if note_count else owner_words),
+            # The owner's own row carries it; a one-shot route's worker row is the same attempt and does not repeat it.
+            owner_now = next((item for item in now_view.targets(route) if item.role == "owner"
+                              and route.get("activity") == "running" and now_target(item.attempt)), None)
+            owner_line = bool(note_count or owner_now)
+            cursor, y = _put_wrapped(grid, cursor, y, kind_parts + ([] if owner_line else owner_words),
                                      right, detail_x + 2, next_row)
-            note_start = None
-            if note_count:
+            note_start = now_start = None
+            if owner_line:
                 # The receipt can grow without moving the action to a different row.
                 label = "└ owner "
                 text_width = button_width + sum(cell_width(text) for text, _key in note_status)
                 note_gap = 1 if detail_x + len(label) + text_width + 2 * note_count > right else 2
                 note_width = text_width + note_gap * note_count
+                # Beside the note where the owner's model and effort stay whole; otherwise on the row below.
+                beside = owner_now is not None and (
+                    right - detail_x - len(label) - note_width - note_gap - now_width
+                    >= sum(_seg_width(text) for text, _key in _owner_parts(route)))
+                if beside:
+                    note_width += note_gap + now_width
                 _tint_row(grid, y, x - 1, right, 236)
                 y += 1
                 grid.fill(x - 1, right, y, " ", tint=236)
@@ -1910,10 +2188,12 @@ def draw_routes(grid, vm, state, x=34, y=3):
                 if note_button and cursor + note_gap + button_width <= right:
                     note_start = cursor + note_gap
                     cursor = note_start + button_width
-                    grid.add_hit(y, note_start, cursor, ("owner-note.open", note_target))
                 for word, key in note_status:
                     cursor = grid.put(cursor + note_gap, y, _clip(word, right - cursor - note_gap),
                                       key, limit=right)
+                if beside:
+                    now_start = cursor + note_gap
+                    cursor = now_start + now_width
                 grid.add_hit(y, x, right, action)
             # The folded row shows the live doer's context; the owner's own stays here (on a
             # line of its own when the kind line has no room left for it).
@@ -1922,7 +2202,11 @@ def draw_routes(grid, vm, state, x=34, y=3):
                 _draw_owner_context(grid, cursor + 2, y, route, right)
             _tint_row(grid, y, x - 1, right, 236)
             if note_start is not None:
-                grid.put(note_start, y, note_button, "hdr_key", limit=right)
+                put_action(note_start, y, note_button, ("owner-note.open", note_target))
+            if now_start is not None:
+                put_action(now_start, y, now_word, ("now-view.open", owner_now))
+            elif owner_now is not None:
+                y = put_now(owner_now, y, right, right)
             y += 1
             extra = [] if owner_context or not _owner_context_width(route) else [None]
             # What the folded row left out or cut (title, MODEL, context, open tool, sub-agents),
@@ -2028,7 +2312,14 @@ def draw_routes(grid, vm, state, x=34, y=3):
                     text = _clip(text, max(0, worker_owner_limit - cursor))
                 grid.put(cursor, y, text, style, limit=worker_owner_limit)
                 cursor += sum(cell_width(char) for char in str(text))
-            cursor = x + cols["prog"]
+            worker_now = now_target(route.get("worker_attempt"))
+            if worker_now is not None and owner_now is not None and worker_now.attempt == owner_now.attempt:
+                worker_now = None
+            # The gap before the state gives ``지금 보기`` its room after it.
+            state_width = sum(cell_width(str(text)) for text, _style in (worker[2] if len(worker) > 2 else ()))
+            state_start = min(x + cols["prog"], worker_progress_end - state_width - 2 - now_width)
+            now_beside = worker_now is not None and state_start >= min(cursor, worker_owner_limit) + 2
+            cursor = state_start if now_beside else x + cols["prog"]
             for text, style in (worker[2] if len(worker) > 2 else ()):
                 if "running" in str(text):
                     # A clipped initial is neither a readable state nor a blink target.
@@ -2039,7 +2330,8 @@ def draw_routes(grid, vm, state, x=34, y=3):
                         style = (hue, 0, 1)
                 grid.put(cursor, y, text, style, limit=worker_progress_end)
                 cursor += sum(cell_width(char) for char in str(text))
-            _put_route_card(grid, cursor, worker_progress_end, y, route)
+            state_end = cursor
+            _put_route_card(grid, cursor + (2 + now_width if now_beside else 0), worker_progress_end, y, route)
             if inline_context:
                 if slim:
                     grid.put(context_x, y, context_text, "dim", limit=progress_end)
@@ -2049,6 +2341,10 @@ def draw_routes(grid, vm, state, x=34, y=3):
             if link:
                 grid.put(x + use - 6, y, "open ›", "accent")
             _tint_row(grid, y, x - 1, right, 236)
+            # A narrow row has the context on the row below it; the action goes there with it.
+            context_below = body_context is not None and not inline_context
+            if now_beside or not context_below:
+                y = put_now(worker_now, y, state_end if now_beside else right, right)
             y += 1
             if reason_rest:
                 grid.fill(x - 1, right, y, " ", tint=236)
@@ -2081,7 +2377,8 @@ def draw_routes(grid, vm, state, x=34, y=3):
                     age = _clip(called_age(item), cols["age_w"])
                     grid.put(x + use - _seg_width(age), y, age, "dim")
                     _tint_row(grid, y, x - 1, right, 236)
-                    y += 1
+                    y = put_now(now_target(item.get("attempt")), y, x + cols["prog"] + _seg_width(state_word),
+                                age_edge - 1) + 1
                 return y
             # Each worker's row (and its context row) has the units that worker called right under it; units called by an
             # attempt no row here carries (the owner, or a worker not listed) stand after the last row.
@@ -2098,7 +2395,9 @@ def draw_routes(grid, vm, state, x=34, y=3):
                     # At the smallest widths keep the metric as a continuation,
                     # without presenting the same worker's identity a second time.
                     grid.add_hit(y, x, right, action)
-                    grid.put(route_start, y, context_text, "dim", limit=x + use)
+                    context_end = grid.put(route_start, y, context_text, "dim", limit=x + use)
+                    if not now_beside:
+                        y = put_now(worker_now, y, context_end, right)
                     y = put_called(y + 1, own_calls)
             for index, worker_context in enumerate(worker_contexts):
                 if body_context is not None and index == context_index:
@@ -2120,6 +2419,8 @@ def draw_routes(grid, vm, state, x=34, y=3):
                     grid.put(x + cols["prog"], y, f"{word} ·" if pct is None else f"{word} {pct}%",
                              "dim", limit=age_edge)
                 _tint_row(grid, y, x - 1, right, 236)
+                y = put_now(now_target(worker_context.get("attempt")), y,
+                            x + cols["prog"] + (_seg_width("CONTEXT 100%") if slim else -2), age_edge - 1)
                 y = put_called(y + 1, own_calls)
             y = put_called(y, called_lines(route, besides=carried))
             if is_open and y < bottom:
@@ -2465,7 +2766,9 @@ def _question_body(grid, question, private, state, x, right, bottom, y, open_ite
             cursor = grid.put(indent, y, mark, "hearting" if chosen else "dim", limit=right)
             # The number is the question's rose and bold, as `◑` and the popup's numbers are (11-17).
             cursor = grid.put(cursor + 1, y, f"{number}  ", "lvl_r", limit=right)
-            recommendation = ui_text("fleet.session_block.recommended") if spec.get("recommended") == number - 1 else ""
+            recommended = spec.get("recommended")      # a several-choice question may recommend several (12-11)
+            recommendation = ui_text("fleet.session_block.recommended") if (
+                recommended == number - 1 or isinstance(recommended, list) and number - 1 in recommended) else ""
             parts = question_label(label, recommendation, muted=not (selectable or chosen))
             if recommendation and cell_width(parts[-1][0]) < right - cursor:
                 suffix = parts[-1:]

@@ -7,19 +7,22 @@ Split out of `artifact_producer.py`, which re-exports every name defined here.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import itertools
 import os
 import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import artifact_admission
 import artifact_identity
 import artifact_lifecycle
 import artifact_manifest
 import artifact_directory_bundle
+from artifact_spec_storage import held_reads, held_value, read_files
 
 from artifact_producer_store import (
     _canonical, _copy_tree_files, _digest, _ensure_dir, _fsync_dir, _json_bytes, _KEY_RE,
@@ -48,13 +51,14 @@ from artifact_producer_spec import (
     _check_shared_base, _commit_shared, _legacy_adopted_spec_base, _merge_spec_publication,
     _sealed_source_files, _spec_admission_base, _spec_bytes, _spec_inventory,
     _spec_seed_components, _verified_shared_spec, _verified_shared_spec_lazy,
+    _carry_history, _spec_authoring_seed, _spec_internal, SPEC_SEED_SCOPE,
     shared_revision_read_scope,
     _verify_exact_spec_publication,
     _verify_spec_publication, component_set, SPEC_BASE_RECEIPT,
 )
 
 from artifact_producer_finalize import (
-    _recover_locked,
+    _recover_locked, _recovery_open_candidates,
 )
 
 
@@ -148,10 +152,8 @@ def check_component_sets(
     over adjacent revision pairs.  Writes nothing.
 
     `from_revision`/`to_revision` bound the inspected window.  The bound is not
-    cosmetic: run unbounded over `ref_4d540b57...` this reports nine violations
-    reaching back to seq 8, because a partial admit was a chronic pattern long
-    before the 2026-09-03 incident.  A caller asking about one incident needs to
-    ask about its window.
+    cosmetic: an unbounded check may report older violations outside the period
+    the caller wants to inspect. Bound the window when the question is time-specific.
     """
     root = Path(root).resolve()
     reference = _read_json(_reference_path(root, kind, reference_id))
@@ -248,23 +250,28 @@ def _finished_spec_publication(root: Path, reference: Mapping[str, Any], cycle_i
     publication of whatever the source holds now, and is not a retry.  When the
     call names no base and the source is gone or unseeded, it can only be the
     retry."""
-    digests = {record.get("manifest_digest")}
-    digests.update(artifact_manifest.manifest_digest(doc)
-                   for _raw, doc in artifact_lifecycle.read_manifest_snapshots(root, cycle_id))
+    ours = {record.get("manifest_digest"): True}
+
+    def cycle_published(digest: Any) -> bool:
+        if digest not in ours:
+            ours[digest] = artifact_lifecycle.find_manifest_snapshot(
+                root, cycle_id, manifest_digest=digest) is not None
+        return ours[digest]
+
     if base_revision is not None:
         caller_base: Any = None if base_revision == "none" else base_revision
     else:
-        receipt = _read_json(source_path / SPEC_BASE_RECEIPT) if source_path.is_dir() else None
+        receipt = held_value(source_path / SPEC_BASE_RECEIPT, _read_json) if source_path.is_dir() else None
         caller_base = receipt.get("revision_id") if isinstance(receipt, dict) and "revision_id" in receipt \
             else _UNKNOWN_BASE
     publications = (known_publications if known_publications is not None else (
-        (prior_id, _read_json(root / "shared/spec" / reference["shared_reference_id"] / "revisions" / prior_id
-                             / REVISION_RECORD_NAME) or {})
+        (prior_id, held_value(root / "shared/spec" / reference["shared_reference_id"] / "revisions" / prior_id
+                              / REVISION_RECORD_NAME, _read_json) or {})
         for prior_id in reversed(list(reference.get("revisions", [])))))
     for prior_id, prior in publications:
         provenance = prior.get("source", {})
         if (provenance.get("cycle_id") != cycle_id or provenance.get("path") != source_rel
-                or provenance.get("manifest_digest") not in digests):
+                or not cycle_published(provenance.get("manifest_digest"))):
             continue
         prior_base = (prior["spec_merge"].get("base_revision_id") if isinstance(prior.get("spec_merge"), dict)
                       else prior.get("spec_base_revision_id"))
@@ -276,15 +283,14 @@ def _finished_spec_publication(root: Path, reference: Mapping[str, Any], cycle_i
 
 def _spec_source_manifest_hints(root: Path, record: Mapping[str, Any], source_rel: str) -> Tuple[bool, bool]:
     """Return whether a cycle manifest ever named this source and its seed receipt."""
-    documents = []
+    documents: Iterable[Mapping[str, Any]] = ()
     current = _read_json(_record_cycle_manifest_path(root, record))
-    if isinstance(current, dict):
-        documents.append(current)
     try:
-        documents.extend(document for _raw, document in artifact_lifecycle.read_manifest_snapshots(
-            root, record["cycle_id"]) if isinstance(document, dict))
+        documents = artifact_lifecycle.earlier_documents(root, record["cycle_id"])
     except (OSError, ValueError, KeyError, TypeError):
         pass
+    if isinstance(current, dict):
+        documents = itertools.chain([current], documents)
     prefix = source_rel.rstrip("/") + "/"
     has_source = has_seed = False
     for document in documents:
@@ -299,6 +305,8 @@ def _spec_source_manifest_hints(root: Path, record: Mapping[str, Any], source_re
                 has_source = True
             if path == prefix + SPEC_BASE_RECEIPT:
                 has_seed = True
+        if has_source and has_seed:
+            break  # what is left can only repeat the answer
     return has_source, has_seed
 
 
@@ -318,14 +326,11 @@ def _code_cycle_snapshot_spec_hints(root: Path, record: Mapping[str, Any],
             or not isinstance(digest, str)):
         return None
     try:
-        snapshots = artifact_lifecycle.read_manifest_snapshots(root, cycle_id)
+        sealed = artifact_lifecycle.find_manifest_snapshot(root, cycle_id, manifest_digest=digest)
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    exact = [document for _raw, document in snapshots
-             if artifact_manifest.manifest_digest(document) == digest]
-    if len(exact) != 1:
+    if sealed is None:
         return None
-    sealed = exact[0]
     if not artifact_manifest.validate(sealed).ok:
         return None
     cycle = sealed.get("cycle")
@@ -347,7 +352,7 @@ def _code_cycle_snapshot_spec_hints(root: Path, record: Mapping[str, Any],
 
     prefix = source_rel.rstrip("/") + "/"
     has_source = has_seed = False
-    for _raw, document in snapshots:
+    for document in artifact_lifecycle.earlier_documents(root, cycle_id):
         if not artifact_manifest.validate(document).ok:
             return None
         snapshot_cycle = document.get("cycle")
@@ -443,17 +448,24 @@ def _code_cycle_snapshot_publication_obligation(
     source_components = tuple(sorted({path.split("/", 1)[0] for path in source_facts
                                       if not path.startswith("_internal/")}))
 
+    authoring_seed = False
+
     def matches(reference_id: Optional[str], revision_id: Optional[str],
                 content_digest: Optional[str], components: Optional[Tuple[str, ...]]) -> bool:
-        raw = _json_bytes({
-            "schema_version": 1, "reference_id": reference_id,
-            "revision_id": revision_id, "content_digest": content_digest,
-            **({"components": list(components),
-               "component_seeds": {component: True for component in components}}
-              if components is not None else {}),
-            "seed_complete": True,
-        })
-        return len(raw) == receipt_size and _digest(raw) == receipt_digest
+        nonlocal authoring_seed
+        for scope in ({"seed_scope": SPEC_SEED_SCOPE}, {}):
+            raw = _json_bytes({
+                "schema_version": 1, "reference_id": reference_id,
+                "revision_id": revision_id, "content_digest": content_digest,
+                **({"components": list(components),
+                   "component_seeds": {component: True for component in components}}
+                  if components is not None else {}),
+                "seed_complete": True, **scope,
+            })
+            if len(raw) == receipt_size and _digest(raw) == receipt_digest:
+                authoring_seed = bool(scope)
+                return True
+        return False
 
     component_receipt = source_components or None
     reference: Optional[Mapping[str, Any]] = None
@@ -544,6 +556,9 @@ def _code_cycle_snapshot_publication_obligation(
     base_authoring = authoring_facts(base_facts)
     if current_authoring is None or base_authoring is None:
         return {"obligation": True, "references": exact_references}
+    if authoring_seed:  # the seed never held them (D-131)
+        base_authoring = {path: facts for path, facts in base_authoring.items()
+                          if not _spec_internal(path) or path in current_authoring}
     return {"obligation": current_authoring != base_authoring,
             "references": exact_references}
 
@@ -570,7 +585,7 @@ def _code_cycle_publication_decision(root: Path, record: Mapping[str, Any],
         manifest_path = _record_cycle_manifest_path(root, record)
         source_path = manifest_path.parent / source_rel
         if _path_entry_present(source_path / SPEC_BASE_RECEIPT):
-            seed = _read_json(source_path / SPEC_BASE_RECEIPT)
+            seed = held_value(source_path / SPEC_BASE_RECEIPT, _read_json)
             if not isinstance(seed, Mapping):
                 return {"obligation": True}
             if _code_spec_tree_changed(root, record, source_rel, source_path, seed):
@@ -629,6 +644,7 @@ def _code_spec_tree_changed(root: Path, record: Mapping[str, Any], source_rel: s
         if not isinstance(reference_id, str):
             raise ProducerError("shared-base-invalid", "reference identity")
         base_tree, _base_record = _verified_shared_spec(root, reference_id, base_id)
+    source_tree = _carry_history(base_tree, source_tree)
 
     def authoring(tree: Mapping[str, bytes]) -> Dict[str, bytes]:
         selected = {}
@@ -664,6 +680,7 @@ def _covered_spec_publication(root, record, source_rel, source_path, seed, refer
     base, _ = _verified_shared_spec(root, reference["shared_reference_id"], base_id)
     if components is not None:
         base = {path: data for path, data in base.items() if path.split("/", 1)[0] in components}
+    source = _carry_history(base, source)
     later = reference["revisions"][reference["revisions"].index(base_id) + 1:]
     cached = dict((known_publications or {}).get(reference["shared_reference_id"], []))
     import spec_merge
@@ -694,7 +711,8 @@ def completed_spec_publication(root: Path, *, cycle_id: str, settle: bool = Fals
     One call proves each immutable shared revision it reads once (see
     `shared_revision_read_scope`); a caller's enclosing read pass extends that.
     """
-    with shared_revision_read_scope():
+    # Settling admits: what these checks read is what the admission below them reads again.
+    with shared_revision_read_scope(), held_reads() if settle else contextlib.nullcontext():
         return _completed_spec_publication(
             root, cycle_id=cycle_id, settle=settle, references=references,
             known_publications=known_publications)
@@ -766,7 +784,7 @@ def _completed_spec_publication(root: Path, *, cycle_id: str, settle: bool = Fal
             if not has_source:
                 return result
 
-        seed = _read_json(seed_path) if seed_present or source_path.is_dir() else None
+        seed = held_value(seed_path, _read_json) if seed_present or source_path.is_dir() else None
         spec_reference_id = None
         if capability == "autopilot-spec":
             if seed_present and seed is None:
@@ -911,7 +929,8 @@ def admit_shared(root: Path, **kwargs: Any) -> Dict[str, Any]:
     The entrance links each spec topic to its latest revision, so a publication redraws it
     the way a seal does (`finalize`): best effort, without waiting, outside the admission
     lock. Neither a slow refresh nor its failure changes the admission."""
-    result = _admit_shared(root, **kwargs)
+    with held_reads() if kwargs.get("kind") == "spec" else contextlib.nullcontext():
+        result = _admit_shared(root, **kwargs)
     if kwargs.get("kind") == "spec" and result.get("status") == "admitted":
         try:
             import artifact_entrance  # lazy: an admission never depends on the entrance
@@ -919,6 +938,64 @@ def admit_shared(root: Path, **kwargs: Any) -> Dict[str, Any]:
         except Exception as exc:  # noqa: BLE001 -- the entrance never changes or fails an admission
             print(f"artifact_entrance skipped error={type(exc).__name__}", file=sys.stderr)
     return result
+
+
+def _prepare_spec_reads(root: Path, cycle_id: str, source: str, reference_id: Optional[str],
+                        key: Optional[str], base_revision: Optional[str]) -> None:
+    """Read, before the admission lock, the spec files the publication checks under it (§45 D-124).
+
+    It decides nothing and refuses nothing: `_admit_shared` makes every check as before, on the
+    reference as it is then.  A file read here is not read again there while its stat mark is the
+    same (`held_reads`); one that changed, or a newer latest, is read under the lock."""
+    def quietly(read, *args):
+        try:
+            return read(*args)
+        except Exception:  # noqa: BLE001 -- the locked path raises what there is to raise
+            return None
+
+    def reference_row():
+        if reference_id:
+            return _read_json(_reference_path(root, "spec", reference_id))
+        if key:
+            return find_reference_by_key(root, "spec", key)
+        rows = list_references(root, "spec")
+        return rows[0] if len(rows) == 1 else None
+
+    record = quietly(read_cycle_record, root, cycle_id)
+    if not record or record.get("state") != "sealed":
+        return
+    source_rel = source if source.startswith("artifacts/") else "artifacts/" + source
+    if ".." in source_rel.split("/"):
+        return
+    try:
+        source_rel = _placed_locator(source_rel, _output_placements(root, record))
+        source_path = cycle_dir(root, record["campaign_id"], cycle_id, record) / source_rel
+    except Exception:  # noqa: BLE001 -- as above
+        return
+    if source_path.is_symlink() or not source_path.is_dir():
+        return
+    quietly(_spec_bytes, source_path)
+    reference = quietly(reference_row)
+    if not reference:
+        return
+    ref_id = reference.get("shared_reference_id")
+    ids = list(reference.get("revisions", []))
+    finished_id, finished = quietly(_finished_spec_publication, root, reference, cycle_id, source_rel,
+                                    record, source_path, base_revision) or (None, None)
+    if finished is None:
+        receipt = quietly(held_value, source_path / SPEC_BASE_RECEIPT, _read_json) or {}
+        wanted = [receipt.get("revision_id", base_revision), reference.get("latest_revision_id")]
+    else:  # returned as it is: only what proves it is read
+        proof = finished.get("spec_merge") or {}
+        index = ids.index(finished_id)
+        wanted = [finished_id, proof.get("base_revision_id"), proof.get("latest_revision_id"),
+                  ids[index - 1] if index else None]
+    for revision_id in dict.fromkeys(wanted):
+        if revision_id in ids and not quietly(_legacy_adopted_spec_base, root, reference, revision_id):
+            quietly(read_files, root, ref_id, revision_id)
+    if finished is None:
+        import artifact_spec_current
+        quietly(artifact_spec_current.hold_view, root, ref_id)
 
 
 def _admit_shared(
@@ -953,11 +1030,16 @@ def _admit_shared(
     if key and not _KEY_RE.match(key):
         raise ProducerError("reference-key-invalid", key)
     alloc = allocator or artifact_identity.IdAllocator()
+    if kind == "spec":
+        with contextlib.suppress(Exception):  # whatever it could not read, the locked path judges
+            _prepare_spec_reads(root, cycle_id, source, reference_id, key, base_revision)
     prescan = _prescan_cycle(root, cycle_id)  # the cycle's own files, read before the lock (§45 D-124)
+    open_candidates = _recovery_open_candidates(root, cycle_id)  # so is the sweep's look at open cycles
     lock_fd = artifact_admission._acquire_lock(root, artifact_admission.LOCK_TIMEOUT_DEFAULT, now=now)
     try:
         pre = read_cycle_record(root, cycle_id)
-        sweep = _recover_locked(root, now=now, target_campaign_id=pre["campaign_id"] if pre else None)
+        sweep = _recover_locked(root, now=now, target_campaign_id=pre["campaign_id"] if pre else None,
+                                open_candidates=open_candidates)
         sweep_unresolved = sweep.get("unresolved", [])
         record = read_cycle_record(root, cycle_id)
         if record is None:
@@ -1071,7 +1153,8 @@ def _admit_shared(
                     _verified_shared_spec(root, reference_id, expected)
             source_tree = _spec_bytes(source_path)
             components = _spec_seed_components(source_tree)
-            if expected != latest_id or (components is not None and expected is not None):
+            if expected != latest_id or (expected is not None and (
+                    components is not None or _spec_authoring_seed(source_tree))):
                 if not expected or not latest_id:
                     _check_shared_base(expected, latest_id)
                 if expected not in reference.get("revisions", []) or latest_id not in reference.get("revisions", []):
@@ -1083,8 +1166,9 @@ def _admit_shared(
                 base_tree, _ = _verified_shared_spec(root, reference_id, expected)
                 # Preserve the original omission guard relative to the actual
                 # base. Only additions from latest have carry-forward authority.
-                missing_base = (component_set(base_tree) - component_set(source_tree) - set(drop_components)
-                                if components is None else set())
+                missing_base = (component_set(base_tree)
+                                - component_set(_carry_history(base_tree, source_tree, drop_components))
+                                - set(drop_components) if components is None else set())
                 if missing_base:
                     raise ProducerError("component-set-regressed", ",".join(sorted(missing_base)))
                 merged_tree, merge_proof = _merge_spec_publication(root, reference, expected, latest_id, source_tree, drop_decisions)
@@ -1128,7 +1212,9 @@ def _admit_shared(
         if merge_proof is not None:
             journal["spec_merge"] = merge_proof
         _ensure_dir(shared_journal_path(root, revision_id).parent)
-        _write_exclusive(shared_journal_path(root, revision_id), _json_bytes(journal), 0o600)
+        # Whole or absent: an empty journal left by a publisher that died writing it
+        # reads as an unresolved publication and refuses every later one.
+        _write_atomic(shared_journal_path(root, revision_id), _json_bytes(journal), 0o600)
         os.makedirs(str(staging))
         try:
             stored_in = {}

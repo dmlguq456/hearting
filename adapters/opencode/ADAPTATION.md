@@ -50,7 +50,7 @@ runtime feature is undocumented or missing.
 
 ## Investigated OpenCode Native Surfaces
 
-V1 surfaces were previously checked against the 1.17.x runtime. V2 contracts
+V2 contracts
 are compared against official V2 CLI, config, permissions, providers, API,
 Promise plugin, and CLI plugin documentation plus the pinned
 `anomalyco/opencode@v2.0.32` implementation. This source inspection is not
@@ -205,9 +205,8 @@ When changing the plugin:
 The plugin covers prompt lifecycle context, spec
 read observations, and design post-write console checks. Memory has no idle
 or session-end step (D-82, D-78: no automatic distiller); `mem.py` exchanges in
-the background after writes and stale reads. `session.compacted` empties the
-session's candidate display history through `mem.py _seen-reset`; a new
-session ID starts empty on its own.
+the background after writes and stale reads. A compaction keeps the session's
+candidate display history; a new session ID starts empty on its own.
 
 ### OpenCode V2 server plugin
 
@@ -238,7 +237,8 @@ owned regular file importing the activated bundle's
 `tui/hearting-tui-identity.ts`; the V1 file entry stays for V1 clients.
 That TUI entry also projects the pane header (number and title) through the shared
 `tools/fleet/herdr_projection.py`: once when its selection moves and once per
-`session.idle`; the V2 server plugin skips `projectPane`, which it cannot prove.
+turn end (V1 `session.idle`; V2 the data stream's `session.execution.*` end, as
+its bus carries no `session.idle`); the V2 server plugin skips `projectPane`, which it cannot prove.
 The current adapter does not port external Herdr TUI code to that API. V2
 session/environment forwarding and native permission enforcement still need
 same-head verification by the supervisor; fixture registration is not native
@@ -265,17 +265,17 @@ native `read` tool; a successful marker command is not evidence of its contents.
 | `PostToolUse[Read]` spec-read marker | plugin `tool.execute.after` on `read` → `preflight read` | full — auto enforced |
 | `PostToolUse[Edit|apply_patch]` spec sync nudge | plugin `tool.execute.after` passes native input to shared `hooks/spec-sync-nudge.sh --format text`; V1 appends to tool output and V2 appends a native `event.result.content` text part for main and worker sessions, preserving existing parts and metadata | full — automatic, fail-open; fixture-verified, live V2 model delivery unobserved |
 | `PostToolUse` design post-write | plugin `tool.execute.after` → `preflight design` | full — auto enforced |
-| `SessionStart`-equivalent memory inject | plugin `experimental.chat.system.transform` → `memory`, computed once per session and re-emitted on every model call | full — auto injected, persists for the whole session |
-| `UserPromptSubmit` capsule candidates / routing-contract signal / briefing | plugin `chat.message` → prompt/turn capture, then `experimental.chat.system.transform` → `candidates` / `prompt-signal` / `briefing`, computed once per user turn and re-emitted on every model call of that turn | full — candidate output is active current-project/global capsule-only, maximum three / 600 UTF-8 bytes; the prompt is held in plugin memory only (never written) and dropped at `session.deleted` |
+| `SessionStart`-equivalent memory inject | plugin `experimental.chat.system.transform` → `memory`, computed once per session, again after a compaction, and re-emitted on every model call | full — auto injected, persists for the whole session |
+| `UserPromptSubmit` capsule candidates / routing-contract signal / briefing | plugin `chat.message` → prompt/turn capture, then `experimental.chat.system.transform` → `candidates` / `prompt-signal` / `briefing`, computed once per user turn and re-emitted on every model call of that turn | full — candidate output is active current-project/global capsule-only, maximum two / 600 UTF-8 bytes; the prompt is held in plugin memory only (never written) and dropped at `session.deleted` |
 | `SessionEnd` memory sync | none — `session.idle` keeps summary, pane, heartbeat and the cycle checkpoint observation only (D-82); `mem.py` exchanges after writes and reads | n/a — no session-end memory step on any adapter |
 | `Stop` cycle checkpoint (`open-cycle-checkpoint.py`) | plugin `session.idle` → detached `utilities/artifact_checkpoint_trigger.py turn-end --harness opencode` with `{sessionID}` on stdin and the session's own environment (a worker's `AGENT_ARTIFACT_ROOT`/`AGENT_ARTIFACT_CYCLE_ID` included); main and worker both run it; `AGENT_ARTIFACT_CHECKPOINT=off` starts nothing | full — same launcher, interval and checkpoint child as Claude and Codex Stop (§45 D-124); no hook trust or user config is changed |
 | `PreToolUse[AskUserQuestion]` native question → Hearting question (deny after registering) | plugin `tool.execute.before` on a root session's `question` runs `utilities/native_question_redirect.py --opencode` (8 s cap) and reads its three outcomes: exit 1 with a line is thrown (each question registered or the same open question, the ids in the call's order and "end your turn"; unknown); exit 0 lets the `question` run (registration failed before any write; `question.asked` publishes its wait as before). A check that dies or runs past 8 s after it printed that registering began is refused once as unknown; one that dies before then lets the question run. A worker or a child (task) session's `question` stays native | Same outcomes as Claude/Codex; the frame-answer `tool.execute.after` bridge is retired |
-| `PreToolUse[Agent|Task]` native subagent call → unit route (H1; deny once registered) | not intercepted: a `subagent` (V1 `task`) call runs natively | parity gap. Claude and Codex take the call as a unit route only when, before anything is registered, no other decision on it can follow; OpenCode decides it inside the tool, where `tool.execute.before` cannot see it: the `subagent` permission with the agent ID as its resource (`ask` when no rule matches, https://opencode.ai/docs/permissions), other plugins' before-hooks run in plugin order (https://opencode.ai/docs/build/plugins/server), and any config layer may redefine a built-in agent ID (https://opencode.ai/docs/agents#built-ins). Starting the route from the plugin could do work the native call would have asked about or refused, so the native call keeps it. The retired `memory-scout` is not shipped here either, so a call naming it finds no Hearting agent |
+| `PreToolUse[Agent|Task]` native subagent call → unit route (H1; deny once registered) | not intercepted: a `subagent` (V1 `task`) call runs natively | parity gap (measured on OpenCode 2.0.32, 12-13). Claude and Codex take the call as a unit route only when, before anything is registered, no other decision on it can follow. On V2 the effective agent list and its merged permission rules are readable (`ctx.agent.list()`; `opencode debug agents` shows them live), and the config sources are listable, but the permission outcome still is not certain in advance: `ctx.permission.assert` prompts when a rule resolves to `ask` instead of answering silently, saved approvals are only exposed over the HTTP API, and organization policies (`opencode.config.policy`) hard-deny after the rules without showing as rules. Plugin order is readable (`ctx.plugin.list()`; hooks run in plugin order), but which plugins register `execute.before`/`evaluate` hooks is not exposed, so the plugin cannot prove it decides last. The helper-stream risk is already covered by the `spawnSync` question-redirect pattern. Starting the route from the plugin could still do work the native call would have asked about or refused, so the native call keeps it. The retired `memory-scout` is not shipped here either, so a call naming it finds no Hearting agent |
 | `PreToolUse[Edit|Write|MultiEdit|NotebookEdit|Bash]` route presence gate (deny) | plugin `tool.execute.before` on `write`, `edit`, `multiedit`, `patch`, `apply_patch`, `bash` (V2: `shell`) → `utilities/route_presence_gate.py --opencode` with `{tool, args, sessionID, cwd}`; exit 1 throws the one-line compose instruction. The session id is the plugin's `input.sessionID`, the same id `shell.env` exports as `OPENCODE_SESSION_ID`, which the route-chain writer records. For a subagent (task tool) child `shell.env` also exports its root session, walking `parentID`, as `OPENCODE_ROOT_SESSION_ID`, so a dispatch or report the child starts names and wakes the root, as a Claude subagent's does | full — auto enforced |
 | `UserPromptSubmit`/`Stop` automatic change record | plugin `chat.message` → detached `utilities/turn_change_record.py start --harness opencode --session <id> --cwd <dir>`; `session.idle` → the same with `end`; main sessions only: a child session (`parentID`, the task tool's subagent) is skipped because its work falls inside the parent's turn, as a Claude subagent's does; the step applies the shared exemptions itself. V2 delivers `session.execution.succeeded`, `.failed` and `.interrupted` as `session.idle`, so a turn the person interrupts (Esc twice in the 2.0 TUI) also closes its record | full — the same shared step as Claude and Codex; an interrupted turn: OpenCode and Codex record it (`interrupt-change-record` pass), Claude runs no hook on a user interrupt (PG-36) |
 | `PostToolUse`/`PostToolUseFailure`/`Stop` Fleet wait clear (`fleet-interaction-state.py clear`) | plugin `tool.execute.after` (any tool, a failed shell included) and `session.idle` clear this session's wait sidecar only when it has no request id or its request id was seen closed (`*.replied`/`*.rejected`, V2 `form.replied`/`form.cancelled`); a request still open, or one the plugin never saw, keeps its wait until its own reply clears it by request id | full — `failed-shell-hint` pass on OpenCode 2.0.32 (fail before) |
 | `PostToolUse`/`PostToolUseFailure[Bash]` Git index-lock hint (`git-index-lock-context.py`) | plugin `tool.execute.after` on `bash` (V1) or `shell` (V2) with a non-zero exit (V1 `metadata.exit`, V2 `result.output.exit`; a failed command is a completed result) → `utilities/git_index_lock.py --harness opencode`; the diagnosis is appended to the tool result | full — `failed-shell-hint` pass on OpenCode 2.0.32 (fail before) |
-| `PreToolUse[Bash]` worktree-path guard (deny) | retired with the write gates; `preflight worktree-path` remains a no-op alias that prints a retired notice | none — the portable `git worktree add` path check is no longer enforced (`core/HOOKS.md:45`) |
+| `PreToolUse[Bash]` worktree-path guard (deny) | retired with the write gates; the `preflight worktree-path`/`material-route` no-op aliases are removed, so either name is now an unknown command | none — the portable `git worktree add` path check is no longer enforced (`core/HOOKS.md:45`) |
 
 Two items remain that cannot reach byte-for-byte Claude parity; they are
 OpenCode runtime surface limits, not adapter debt:
@@ -317,10 +317,7 @@ That is why `memoryBySession` / `turnContextBySession` cache the computed blocks
 and re-emit them on every call instead of injecting once. The probe/preflight
 work still runs once per session (memory) or once per user turn (candidates,
 prompt-signal, briefing), so this changes emission, not the `core/MEMORY.md`
-caps or the process count per turn. Regression evidence: the original
-`mm`-access failure — the model concluded "no mmctl, no MCP server, no API
-token" while the matching capsule candidate existed — reproduces before the fix
-and disappears after it (`mem show` → `mm me/teams/channels/read`).
+caps or the process count per turn.
 
 ## Behavior carriers (Claude parity, measured 2026-11-10)
 
@@ -333,7 +330,7 @@ same meanings with no extra process or input:
 
 | Claude carrier | OpenCode realization |
 |---|---|
-| completion receipt, human-gate and supervision notice wake (`asyncRewake` exit 2) | `opencode-turn` completion carrier: at `session.idle` and every 5 s while idle it asks the shared sweep (`dispatch_session_sweep.py recipients/deliver/settle`) for records owed to the exact session, starts the next turn with the shared `delivery_context` text, and acks once that exact text is in the native user history |
+| completion receipt, human-gate and supervision notice wake (`asyncRewake` exit 2) | `opencode-turn` completion carrier: at `session.idle` and every 5 s while idle it asks the shared sweep (`dispatch_session_sweep.py recipients/deliver/settle`) for records owed to the exact session, starts the next turn with the shared `delivery_context` text, and acks once that exact text is in the native user history with a model reply after it |
 | steward periodic check and other `session_notice` records | the same carrier (a notice is an SD-111 record of kind `opencode-turn`) |
 | idle peer report | idle courier: reserve, begin-write, one native prompt, then queued against the one persisted user message and received at the next idle pass |
 | report during work (`PostToolUse` `additionalContext`) | `tool.execute.after` appends `peer-message.py context --event PostToolUse --native-delivery` (an asynchronous child) to a completed tool result; the shared writer records the receipt after the flush; an error-status tool does not run it, and an open question or permission keeps bodies pending |
@@ -349,6 +346,16 @@ located in that plugin instance's directory and is natively idle (`session.wait`
 Diagnostics that V1 sent to `app.log` go to a capped per-service file,
 `$XDG_STATE_HOME/hearting/opencode-plugin-log/<pid>.jsonl`. The hearting session shell
 (`utilities/session-shell/entry.py`) wraps only the TUI, so the same carriers apply.
+
+**A project OpenCode unloaded.** OpenCode 2.0.32 unloads a project after 60 minutes without a
+turn, and its plugin instance with it, while the windows stay open; it first ends any turn still
+waiting on a question or a permission. Only the plugin's 30 s rearm look outlives that. When it
+finds a `pending` peer row that nobody has claimed and that is still to be sent to a session of
+that project, it loads the project again on the same server (`GET /api/location`, never a CLI
+call, which could start a server; log `reopen`), and the plugin instance that comes up delivers it
+through the checks above (measured: sent 21-38 s after the row was written, in one turn). Rows already
+sent, and rows whose duty has ended, load nothing. The look ends with that load, with the next
+plugin instance of the project, or with the server, so a removed plugin asks at most once.
 
 **Session shell panel.** In a shell window OpenCode gets the same right (left
 or bottom by choice) HEARTING panel as Claude and Codex, folding into the same
@@ -477,15 +484,15 @@ Harness-specific status signals need OpenCode-native realization:
 |---|---|
 | design post-write verification | Run `adapters/opencode/bin/preflight.sh design <file>` after design HTML writes |
 | routing-contract signal | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh prompt-signal [cwd] [session-id]`; no statusline assumption |
-| memory inject | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh memory [cwd]` once per session and re-emits that cached block on every model call; run it manually when plugins are unavailable |
-| memory candidate exposure / recall | The plugin captures the current user prompt in memory, runs `preflight.sh candidates <prompt> <cwd> <session-id> [turn-id]` once for that turn, and re-emits the result on every model call of the turn; the prompt is never written to disk and is dropped at `session.deleted`. It injects only bounded active capsule headlines/IDs and publishes the same-turn receipt; it does not inspect bodies or classify relevance. The model reads relevant records in full. Explicit `recall` provides deeper search and `recall-gate` recovers an unavailable probe |
+| memory inject | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh memory [cwd] [session-id]` once per session, again after a compaction, and re-emits that cached block on every model call; run it manually when plugins are unavailable |
+| memory candidate exposure / recall | The plugin captures the current user prompt in memory, runs `preflight.sh candidates <prompt> <cwd> <session-id> [turn-id]` once for that turn, and re-emits the result on every model call of the turn; the prompt is never written to disk and is dropped at `session.deleted`. It injects only bounded active capsule headlines/IDs and publishes the same-turn receipt; it does not inspect bodies or classify relevance. The model reads relevant records in full. Explicit `recall` provides deeper search, including when the probe is unavailable; `recall-gate` can record that decision. |
 | oncall briefing | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh briefing [cwd]`; run it manually when plugins are unavailable |
 | loop guidance | Run `adapters/opencode/bin/preflight.sh loop-info <oncall|note|study|drill|runtime-watch>` before following loop guides; OpenCode reports manual contracts, missing implementations, and drill auto-run restrictions without executing loop scripts. The `note` loop and note semantics are application-owned; the harness exposes only the optional app-neutral `artifact-sink` port |
 | worklog state signal | Run `adapters/opencode/bin/preflight.sh worklog [cwd]` to inspect configured `<agent-notes-root>` / `<worklog-board-app>` paths read-only before OpenCode updates notes or diagnoses board state |
 | role profiles | Read `roles/README.md`, then run `adapters/opencode/bin/preflight.sh role <portable-role>` to resolve OpenCode model/variant settings |
 | permission mapping | Run `adapters/opencode/bin/preflight.sh permissions` to inspect V1 `permission` or V2 ordered `permissions` and confirm Claude `allowedTools` is unsupported |
 | MCP mapping | Run `adapters/opencode/bin/preflight.sh mcp --check` to inspect OpenCode's native MCP CLI/config surface; do not copy Claude `settings.json` MCP registrations or project `tools/design-mcp` wholesale |
-| headless dispatch | Run `adapters/opencode/bin/preflight.sh headless --check <worktree>` to verify the worktree, command availability, and both guard entrypoints. V1 retains `--dir`/`--variant`; V2 uses process cwd, JSON events, exact `--session` resume, and `provider/model#variant`. `runtime-default` omits the V1 flag or V2 suffix. Route pins stay exact in provider and model identity; automatic provider fallback consumes scoped eligibility. V2 fits the model id and variant to the service catalog observation at launch and records the original request in the receipt. |
+| headless dispatch | Run `adapters/opencode/bin/preflight.sh headless --check <worktree>` to verify the worktree, command availability, and both guard entrypoints. V1 retains `--dir`/`--variant`; V2 uses process cwd, JSON events, exact `--session` resume, and `provider/model#variant`. `runtime-default` omits the V1 flag or V2 suffix. Route pins preserve provider and model identity. Pin a top model or `:top` only when the person asks for it. V2 fits the model id and variant to the service catalog observation at launch and records the original request in the receipt. |
 | QA policy mapping | `adapters/opencode/bin/preflight.sh qa-policy <level> [code|research|doc|general]` maps the shared QA assurance budget to OpenCode role checks and fallback reporting. `stage_graph_selector=explicit-graph-or-intensity-default` preserves the core split: an explicit graph takes precedence over the default recipe; QA only scales selected checks |
 | role modes | Read `roles/MODES.md`, then run `adapters/opencode/bin/preflight.sh mode-info <family/mode>`; treat adapter-coupled modes as unsupported unless wrappers exist, obey `fallback=reference-only`, and satisfy any named `tool_contract` / `tool_contract_check` before claiming tool-contract modes |
 | capabilities | Read `capabilities/README.md`, then run `adapters/opencode/bin/preflight.sh capability-info <capability>`; do not assume Claude Skill invocation |
@@ -514,11 +521,10 @@ OpenCode uses `provider/model-id` strings and an optional `variant`. The shipped
 default is `adapters/opencode/config/models.conf`; install seeds the user-owned
 `agent-config/models.conf` once. Runtime consumers select one complete file and
 fall back to the shipped file when the user file is invalid. Registered profiles
-resolve to `deep=balanced-deep-tier` (reported as `collapsed-deep-to-balanced-deep`;
-OpenCode declares no deep tier and the shipped `dispatch-defaults.yaml` keeps it out
-of the deep band), `balanced-deep=balanced-deep-tier`,
-`light=light-tier`, and
-`mini=mini-tier` (lifecycle/micro-only), each with its declared variant. The wrapper
+name their own model and variant. `deep` and `top` are off (`profile-not-set`), so that
+work goes to another harness; where none is connected they run on `balanced-deep`,
+reported as `collapsed-deep-to-balanced-deep` or `collapsed-top-to-balanced-deep`.
+`mini` is lifecycle/micro-only. The wrapper
 omits `--variant` only for `runtime-default`. `external adversary` remains unavailable
 unless `AGENT_MODEL_EXTERNAL` or `AGENT_EXTERNAL_CMD` is configured.
 
@@ -600,7 +606,9 @@ clean exit within the window whose log tail matches a limit/auth `DEATH_PATTERN`
 closes its own `jobs.log` row to `done,note=dead-<reason>[,reset=<x>]`, writes
 `usage-reset.opencode` under the canonical dispatch state root (the
 registry's parent directory, SD-112 §13.33.2 — never a release-relative path;
-SD-16 cache), and surfaces `early_death=`/`row_closed=`. It
+SD-16 cache), and surfaces `early_death=`/`row_closed=`. The window ends early once
+the log shows the model answering: a `text`, `reasoning` or `tool_use` part (`step_start`
+precedes the answer), or a supervised owner's `dispatch.supervisor.model-response` line. It
 also adds a `jobs_lock` flock so the SD-15 row-rewrite and concurrent appends cannot interleave.
 No retry — detection/closure/surfacing only.
 
@@ -616,6 +624,28 @@ ordinary `opencode run --title hearting-worker-notes` keeps OpenCode's retry (me
 waiting at 20 s). Shorter
 retries keep OpenCode's own policy and its attempt ceiling (2 s back-off: 11 attempts, exit at
 82 s); interactive sessions are unchanged.
+
+**Service restart and workers (V2)**: a session is marked `session_v2.time_suspended` while it works,
+and every start of the shared service resumes each root session still marked, whatever process was
+running it (measured on 2.0.32: a killed worker ran again; a worker still running got a second
+runner, which also overwrote its running tool's result with "interrupted"). A registered worker's own
+process therefore clears its mark before the turn's first model request
+(`opencode_runtime.py release-restart-claim`; a failed try is repeated at the next request), and its `subagent` calls run in the foreground, because
+a background child is resumed from a separate job record and then wakes its parent. Only Hearting
+continues a worker: the owner's next turn (`run --session`) or a replacement. A person's
+conversations keep their mark and continue as before. A separate worker database (`OPENCODE_DB`) is
+not used: V2 keeps logins in that database, so a worker there would have none. Regression against the
+installed CLI: `utilities/opencode_worker_restart.test.py`.
+
+**Hearting runs never start the shared service (V2)**: a CLI call that finds no shared service starts
+it, and the service keeps that call's config home for every window opened later. On 2026-12-19 a Fleet
+title run came first after the service had stopped; the person's window then had only `glob` and `grep`
+and lost its instructions for three days. So `opencode_runtime.run_argv` always adds `--standalone` on
+V2 (workers, titles, summaries, and the loop runners through `opencode_runtime.py run`), and the two lookups whose subcommands have no such option read the
+database instead of the CLI: the stored-login check (no login value is read) and the check that a
+session still exists. Measured on 2.0.32: `run`, `models`, `auth list`, `session list|export|delete`,
+`mcp list` and `debug config` start the service; `--version`, `--help` and any `--standalone` call do
+not. Killing a standalone run ends its private server too.
 
 **Disclosed structural constraint (V1)**: `opencode run` V1 has a known bug
 (anomalyco/opencode#8203) where it **hangs indefinitely on API errors** (rate limit / 429)
@@ -646,7 +676,12 @@ or `parent-attempt-not-found` and starts zero children. The shared
 eligibility probe now reaches the same `command_check` runtime probe used by
 every other harness instead of a blanket `opencode-standard-depth2-unsupported`
 refusal. The adapter's `nested-headless` diagnostic establishes dispatch-depth-2
-parity together with this binding.
+parity together with this binding. A route-less standard+ depth-1 owner is
+the exception: without a route binding it starts one-shot (`opencode run`,
+`completion_delivery=one-shot`, no supervisor lease or correction input)
+rather than supervised — `_supervised_owner` in
+`adapters/opencode/bin/dispatch-headless.py` (parity register PG-60 in
+`core/ADAPTATION.md`).
 The parent-bound foreground branch (`wait_foreground(..., parent_is_live=…)`) is
 byte-identical to the Claude wrapper's. A 2026-08-10 acceptance cell now exercises
 all three wrappers with the callback enabled and also runs the OpenCode wrapper in
@@ -708,7 +743,8 @@ printed bounded-wait fallback; registration alone never promises a wake.
 Every registered dispatch-depth-1 owner, including quick and solo, uses this
 controller (no probe; route binding and execution supervision are separate), so
 `capability-route.py correct` is accepted from registration and a correction is
-delivered as the next `--session` turn of the same native session. One sent after the
+delivered as the next `--session` turn of the same native session, not inside the
+running turn (why: `core/ADAPTATION.md` §7.1). One sent after the
 owner ended BLOCKED continues the route through a replacement owner (shared
 `dispatch_replacement`). The first
 turn runs under a placeholder session that binds to the observed `sessionID`.
@@ -735,13 +771,15 @@ per-launch `permission.external_directory` rules. This is
 `tool-permission`, not an OS filesystem sandbox; network enforcement is
 `none`. Consequently an `any` network request is `granted-unenforced`, while
 `enforcement_required=os-sandbox` is refused before registration/model spawn.
+Depth-1 OpenCode owners and units use the network available in their launch
+environment under the existing tool permissions.
 The adapter never reports `enforced`, edits global configuration, or weakens
 approval defaults. Cross-launch propagation is not implemented by this slice.
 
 ## Runtime compaction tidy
 
 - **Runtime surface:** the existing compacting/compacted plugin events observe native compaction.
-- **Adapter realization:** the shared hook records the exact native session's compaction boundary only; it adds no card instructions, card or memory request, clear, or automatic continuation. Registered worker stage-ledger handling remains separate.
+- **Adapter realization:** the shared hook records the exact native session's compaction boundary only; it adds no card instructions, card or memory request, clear, or automatic continuation. The compacting event of a main session appends at most one line asking for the summary in the declared non-English language, when there is one. Registered worker stage-ledger handling remains separate.
 - **Fallback:** missing native identity leaves observation unverified without blocking native compaction. Manual `정리만` / `--no-clear` saves the card and queues memory work while retaining the conversation. It does not shrink context or prevent native automatic compaction.
 
 ## Idle tidy
@@ -753,7 +791,7 @@ approval defaults. Cross-launch propagation is not implemented by this slice.
 
 ## Parent authority and peer transport
 
-Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable handover keeps the existing registered-parent fallback. The OpenCode plugin reserves a pending delivery under its verified process identity, rechecks the native root, then marks the exact claim unverified immediately before `client.prompt(noReply: true)`. Each transition has its own 1500 ms subprocess bound; exact native history remains the only response-loss reconciliation.
+Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable one grants them to nobody until it can be read (`handover-unreadable`). The OpenCode plugin reserves a pending delivery under its verified process identity, rechecks the native root, then marks the exact claim unverified immediately before `client.prompt(noReply: true)`. Each transition has its own 1500 ms subprocess bound; exact native history remains the only response-loss reconciliation.
 
 ## Resume and model fallback
 

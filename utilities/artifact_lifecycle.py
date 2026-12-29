@@ -22,15 +22,17 @@ import os
 import re
 import stat
 import sys
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 import artifact_admission
 import artifact_identity
 import artifact_index
 import artifact_locator
 import artifact_manifest
+import artifact_manifest_copies
 import route_form
 import artifact_directory_bundle
 
@@ -532,12 +534,22 @@ def preserve_manifest_snapshot(artifact_root: Path, cycle_id: str, raw: bytes) -
     if document_cycle != cycle_id:
         raise LifecycleError("manifest-snapshot-invalid", "cycle identity")
     path = manifest_snapshot_path(artifact_root, cycle_id, revision_id)
+    packed = artifact_manifest_copies.packed_path(path)
+    if os.path.lexists(packed) and not os.path.lexists(path):
+        try:
+            same = not packed.is_symlink() and artifact_manifest_copies.read_bytes(packed) == raw
+        except (OSError, EOFError, zlib.error):
+            pass  # not a copy any more: keep the plain one
+        else:
+            if not same:
+                raise LifecycleError("manifest-snapshot-conflict", str(packed))
+            return packed
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(path), flags, 0o644)
     except FileExistsError:
-        if path.is_symlink() or path.read_bytes() != raw:
+        if path.is_symlink() or artifact_manifest_copies.read_bytes(path) != raw:
             raise LifecycleError("manifest-snapshot-conflict", str(path))
         return path
     try:
@@ -558,26 +570,17 @@ def preserve_manifest_snapshot(artifact_root: Path, cycle_id: str, raw: bytes) -
 def read_manifest_snapshots(artifact_root: Path, cycle_id: str) -> Tuple[Tuple[bytes, Mapping[str, Any]], ...]:
     """Every preserved document of a cycle, as `(raw bytes, parsed document)`.
 
-    An unreadable or foreign file is skipped: a snapshot is evidence that is
-    read, never one that a reader repairs."""
-    directory = manifest_snapshot_dir(artifact_root, cycle_id)
-    try:
-        names = sorted(directory.iterdir())
-    except OSError:
-        return ()
-    found = []
-    for entry in names:
-        if entry.suffix != ".json" or entry.is_symlink() or not entry.is_file():
-            continue
-        try:
-            raw = entry.read_bytes()
-            document = json.loads(raw.decode("utf-8"))
-        except (OSError, ValueError, UnicodeError):
-            continue
-        if (isinstance(document, dict) and document.get("manifest_revision_id") == entry.stem
-                and isinstance(document.get("cycle"), dict) and document["cycle"].get("cycle_id") == cycle_id):
-            found.append((raw, document))
-    return tuple(found)
+    An unreadable or foreign file is skipped.  This holds every document at once;
+    `earlier_documents` reads the same ones one at a time."""
+    read = (artifact_manifest_copies.read(path, cycle_id)
+            for path in artifact_manifest_copies.files(manifest_snapshot_dir(artifact_root, cycle_id)))
+    return tuple(found for found in read if found is not None)
+
+
+def earlier_documents(artifact_root: Path, cycle_id: str, *,
+                      without: Sequence[Any] = ()) -> artifact_manifest_copies.Copies:
+    """The cycle's preserved documents, latest first and one in memory at a time, but those of `without`."""
+    return artifact_manifest_copies.Copies(manifest_snapshot_dir(artifact_root, cycle_id), cycle_id, without=without)
 
 
 def find_manifest_snapshot(
@@ -585,14 +588,13 @@ def find_manifest_snapshot(
     manifest_digest: Optional[str] = None,
 ) -> Optional[Mapping[str, Any]]:
     """The preserved document with this revision ID or `manifest_digest`, if any."""
-    if manifest_revision_id is not None:
-        for _raw, document in read_manifest_snapshots(artifact_root, cycle_id):
-            if document.get("manifest_revision_id") == manifest_revision_id:
-                return document
-        return None
-    for _raw, document in read_manifest_snapshots(artifact_root, cycle_id):
-        if artifact_manifest.manifest_digest(document) == manifest_digest:
-            return document
+    directory = manifest_snapshot_dir(artifact_root, cycle_id)
+    if manifest_revision_id is None:
+        return artifact_manifest_copies.find(directory, cycle_id, manifest_digest)
+    for path in artifact_manifest_copies.files(directory):
+        if artifact_manifest_copies.revision_of(path) == manifest_revision_id:
+            found = artifact_manifest_copies.read(path, cycle_id)
+            return found[1] if found is not None else None
     return None
 
 
@@ -612,6 +614,14 @@ def validate_publication(value: str) -> Decision:
             "reject", (_violation("publication-unknown-result", detail=str(value)),)
         )
     return Decision("accept", detail={"publication": value})
+
+
+def _marker_unverified_detail(node_id: str, proof: Any) -> str:
+    """Node id plus the gate proof's reason, when the proof carries one."""
+    reason = proof.get("reason") if isinstance(proof, Mapping) else None
+    if isinstance(reason, str) and reason:
+        return f"{node_id}: {reason}"
+    return node_id
 
 
 def _marker_digest(route_module: Any, route: Mapping[str, Any], *, recorded: bool = False,
@@ -657,7 +667,8 @@ def _marker_digest(route_module: Any, route: Mapping[str, Any], *, recorded: boo
                     and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
                 )
                 if not valid_owner_row:
-                    raise LifecycleError("completion-terminal-marker-unverified", node_id) from exc
+                    raise LifecycleError("completion-terminal-marker-unverified",
+                                         _marker_unverified_detail(node_id, proof)) from exc
             rows.append({"node_id": node_id, "sha256": "sha256:" + digest})
     else:
         gates = route_module.terminal_gate_observation(route)
@@ -665,10 +676,27 @@ def _marker_digest(route_module: Any, route: Mapping[str, Any], *, recorded: boo
             proof = gates.get(node_id, {})
             digest = proof.get("marker_digest")
             if not proof.get("passed") or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-                raise LifecycleError("completion-terminal-marker-unverified", node_id)
+                raise LifecycleError("completion-terminal-marker-unverified",
+                                     _marker_unverified_detail(node_id, proof))
             rows.append({"node_id": node_id, "sha256": "sha256:" + digest})
     encoded = json.dumps(rows, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def sealed_outcome_digest(outcome_path: Path, outcome: Mapping[str, Any], recorded: Any) -> str:
+    """The closure's digest, for comparison with the one its seal `recorded`.
+
+    From v4.130.2 until `close_route` left sealed closures alone, a settlement could add its names to
+    one. Such a file still counts as the bytes that were sealed; any other change keeps the digest it
+    has now."""
+    current = _sha256_path(outcome_path)
+    if current != recorded:
+        from capability_route_close import _COMPLETION_AXES
+        unnamed = {key: value for key, value in outcome.items() if key not in _COMPLETION_AXES}
+        text = json.dumps(unnamed, indent=2, ensure_ascii=False) + "\n"  # as `atomic_write` puts it down
+        if "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest() == recorded:
+            return recorded
+    return current
 
 
 def evaluate_cycle_completion(
@@ -679,7 +707,7 @@ def evaluate_cycle_completion(
     publication: str = "not-offered",
     expected_root_id: Optional[str] = None,
     inline_finish_id: Optional[str] = None,
-    preserved: Optional[Sequence[Mapping[str, Any]]] = None,
+    preserved: Optional[Iterable[Mapping[str, Any]]] = None,
     payload_verified: bool = False,
     first_completion: bool = False,
 ) -> Decision:
@@ -844,7 +872,6 @@ def evaluate_cycle_completion(
                                        recorded_gates=gates if preserved is not None else None)
     except LifecycleError as exc:
         return Decision("reject", (_violation(exc.code, detail=exc.detail),))
-    outcome_digest = _sha256_path(outcome_path)
     if route_row.get("terminal_marker") != marker_digest:
         return Decision(
             "reject", (_violation("completion-terminal-marker-unverified"),)
@@ -863,6 +890,8 @@ def evaluate_cycle_completion(
         return Decision(
             "reject", (_violation("completion-terminal-evidence-wrong-event-type"),)
         )
+    outcome_digest = sealed_outcome_digest(
+        outcome_path, outcome, (terminal_event.get("payload") or {}).get("outcome_digest"))
     expected_payload = {
         "artifact_root_id": binding.artifact_root_id,
         "route_id": binding.route_id,

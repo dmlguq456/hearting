@@ -75,10 +75,10 @@ def validated_pr_tree(repo, head, context, api):
 
 
 def release_request_on_main(context):
-    """True in the Checks that Release calls for a manual request on main.
+    """True in Release for a manual request on main, and in the Checks it calls.
 
     A called workflow's github context is its caller's, so the workflow ref
-    there names release.yml. A manual Checks run, a tag and another branch
+    there names release.yml too. A manual Checks run, a tag and another branch
     are not this request and stay explicit full validation.
     """
     repository = context.get("GITHUB_REPOSITORY", "")

@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import peer_obligations
+import process_row
 import terminal_surface
 
 
@@ -335,6 +336,8 @@ def _print_steward_limited(result):
     """A refused steward grant never fails the command that asked for it; it only says so."""
     if isinstance(result, dict) and result.get("status") == "limited":
         print(peer_message.format_steward_limited(result), file=sys.stderr)
+    elif isinstance(result, dict) and result.get("reason") == "check-registration-failed":
+        print("steward=unavailable reason=check-registration-failed", file=sys.stderr)
 
 
 def _ensure_steward_runner(result):
@@ -413,7 +416,8 @@ def _codex_home_dir():
 
 def _proc_cwd(pid):
     try:
-        return os.path.realpath(os.readlink("/proc/%d/cwd" % int(pid)))
+        path = process_row.cwd(int(pid), 2)
+        return os.path.realpath(path) if path else None
     except (OSError, ValueError):
         return None
 
@@ -427,6 +431,9 @@ def _proc_cwd(pid):
 def _proc_start_ticks(pid):
     """/proc/<pid>/stat field 22 as a str (the registry's PID-reuse guard), else None."""
     try:
+        if sys.platform == "darwin":
+            row = process_row.row(int(pid))
+            return None if row is None or row["state"] == "Z" else row["start"]
         raw = Path("/proc/%d/stat" % int(pid)).read_text()
         rest = raw[raw.rindex(")") + 1:].split()
         return None if rest[0] in ("Z", "X") else rest[19]
@@ -438,9 +445,8 @@ def _proc_start_ticks(pid):
 
 # The harness flag that puts a launched session in a chosen directory. `herdr agent
 # start` has none of its own — the agent it starts inherits the PANE's shell cwd — so
-# `--cwd` used to move nothing but this CLI process: a session started with
-# `--cwd <hearting>` came up in `SR_ModelA`, the pane's own directory (measured
-# 2026-09-10). Codex takes `-C/--cd`; Claude Code and OpenCode have no equivalent today,
+# `--cwd` alone would move only this CLI process, leaving the agent in the pane's
+# directory. Codex takes `-C/--cd`; Claude Code and OpenCode have no equivalent today,
 # so for those `--cwd` is REFUSED rather than silently ignored. Launching an agent
 # somewhere other than where the caller said is the failure this exists to prevent, and a
 # refusal the caller can read beats a session quietly working in the wrong repository.
@@ -692,6 +698,12 @@ _SHELL_RETIRE_GRACE_SECONDS = 3
 def _retire_process_record(pid):
     """Local kernel identity, including argv, for an observed foreground process."""
     try:
+        if sys.platform == "darwin":
+            row, words = process_row.row(pid), process_row.argv(pid)
+            if (row is None or not words or sum(len(word) + 1 for word in words) > 65536
+                    or _proc_start_ticks(pid) != row["start"]):
+                return None
+            return {"start": row["start"], "group": row["pgid"], "argv": [word.decode("utf-8") for word in words]}
         root = Path(f"/proc/{pid}")
         stat = (root / "stat").read_text().rsplit(") ", 1)[1].split()
         raw = (root / "cmdline").read_bytes()
@@ -707,6 +719,19 @@ def _retire_process_record(pid):
         return None
 
 
+def _process_there(pid):
+    """Whether a process has this number now, readable or not: False is the one proof it is gone."""
+    if sys.platform == "darwin":
+        return process_row.exists(int(pid))
+    try:
+        os.stat(f"/proc/{pid}")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
 def _retire_shell_returned(info, identity):
     if info is None or info["shell_pid"] != identity["shell_pid"]:
         return False
@@ -717,12 +742,8 @@ def _retire_shell_returned(info, identity):
     # Prompt helpers can share the original shell's foreground group. The
     # recorded agent's lifetime, not the number of foreground processes, decides
     # whether it exited. Unreadability is distinct from absence or PID reuse.
-    try:
-        os.stat(f"/proc/{identity['pid']}")
-    except FileNotFoundError:
+    if not _process_there(identity["pid"]):
         return True
-    except OSError:
-        return False
     start = _proc_start_ticks(identity["pid"])
     return start is not None and start != identity["start"]
 
@@ -760,13 +781,7 @@ def _retire_subject_state(duty):
     start = current["start"] if current is not None else _proc_start_ticks(original["pid"])
     if start is not None:
         return "same" if start == original["start"] else "gone"
-    try:
-        os.stat(f"/proc/{original['pid']}")
-    except FileNotFoundError:
-        return "gone"
-    except OSError:
-        pass
-    return "unknown"
+    return "unknown" if _process_there(original["pid"]) else "gone"
 
 
 def _retire_zombie_matches(pid, expected_start):
@@ -775,6 +790,9 @@ def _retire_zombie_matches(pid, expected_start):
             or not expected_start.isdigit()):
         return False
     try:
+        if sys.platform == "darwin":
+            row = process_row.row(pid)
+            return row is not None and row["state"] == "Z" and row["start"] == expected_start
         root = Path(f"/proc/{pid}")
         raw = (root / "stat").read_text()
         split = raw.rfind(")")
@@ -787,6 +805,18 @@ def _retire_zombie_matches(pid, expected_start):
         return os.readlink(root / "ns/pid") == os.readlink("/proc/self/ns/pid")
     except (OSError, ValueError, IndexError):
         return False
+
+
+def _process_born_after(start, moment):
+    """Whether a process with this ``start`` token began after ``moment`` (epoch seconds); None when unknown."""
+    try:
+        born = int(start)  # macOS: whole epoch seconds (process_row)
+        if sys.platform != "darwin":
+            age = time.clock_gettime(time.CLOCK_BOOTTIME) - born / os.sysconf("SC_CLK_TCK")
+            born = time.time() - age
+        return born > float(moment)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
 
 
 def _handoff_lifetime_valid(foreground):

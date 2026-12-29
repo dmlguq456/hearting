@@ -131,10 +131,10 @@ class SeveralQuestionsTest(Base):
                     cover = shown[0]
                     self.assertEqual((cover["choices"], cover["recommended"], cover["descriptions"], cover["secret"]),
                                      (["Dogwood", "Field Guide"], 0, ["The trail's name", "What the book is"], False))
+                    # 12-11: a multi-select question keeps its choices and their words, several to be chosen
                     maps = shown[1]
-                    self.assertEqual(maps["choices"], [])
-                    for part in ("[several may be chosen]", "1. Pond — North loop", "2. Ridge — South loop"):
-                        self.assertIn(part, maps["question"])
+                    self.assertEqual((maps["question"], maps["choices"], maps["descriptions"], maps.get("multi")),
+                                     ("Which maps go in?", ["Pond", "Ridge"], ["North loop", "South loop"], True))
                     if count >= 3:
                         self.assertEqual(shown[2]["choices"], [])
                         self.assertIn("+------+ | logo | +------+", shown[2]["question"])
@@ -463,9 +463,10 @@ class FixOneTest(Base):
                 finally:
                     os.chmod(lock, 0o600)
                 # one new record among them: decided again and written under the store lock, once
+                # (then published under it once more, ``_publish_registered``, 12-08)
                 with self.store_lock_taken() as taken, self.file_writes(harness) as writes:
                     added = self.ids(redirect.decide(harness, asked([SINGLE, PREVIEW, MULTI])[harness]), 3)
-                self.assertEqual((added[0], added[2], len(taken), writes), (cli["id"], maps, 1, [set(added)]))
+                self.assertEqual((added[0], added[2], len(taken), writes), (cli["id"], maps, 2, [set(added)]))
                 self.done(harness)
 
     def test_the_interception_takes_the_open_same_question_before_this_registration_ended(self):

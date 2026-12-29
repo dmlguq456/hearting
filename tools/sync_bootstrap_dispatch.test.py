@@ -14,6 +14,12 @@ SPEC.loader.exec_module(S)
 
 
 class BootstrapDispatchTest(unittest.TestCase):
+    def test_every_bootstrap_points_existing_session_discussions_to_request(self):
+        for target in S.TARGETS:
+            with self.subTest(target=target):
+                text = " ".join((ROOT / target).read_text(encoding="utf-8").split())
+                self.assertIn("peer-steward request <name-or-pane> --discussion", text)
+
     def test_every_bootstrap_block_is_the_source(self):
         for src, tool in S.BLOCKS:
             with self.subTest(block=src):

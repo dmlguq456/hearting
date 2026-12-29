@@ -7,12 +7,14 @@ messages alone retain bounded private runtime payloads until exact receipt.
 import argparse
 import functools
 import contextlib
+import datetime
 import errno
 import stat
 import math
 import tempfile
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -26,7 +28,10 @@ _UTILITIES_DIR = str(Path(__file__).resolve().parent)
 if _UTILITIES_DIR not in sys.path:
     sys.path.insert(0, _UTILITIES_DIR)
 
-from dispatch_contract import resolve_dispatch_state_root, stable_state_root  # noqa: E402
+import process_row  # noqa: E402
+from dispatch_contract import (process_identity_disposition, process_namespace_identity,  # noqa: E402
+                               resolve_dispatch_state_root, stable_state_root)
+import notice_text  # noqa: E402
 
 _KINDS = ("watch", "steer", "handoff", "gate-relay", "notice", "request", "report")
 _SURFACES = (
@@ -141,11 +146,29 @@ def _sender_display_parts(harness, session_id, name):
     return parts + [display_name]
 
 
-def peer_trailer(harness, session_id, name=None, *, transfer_ref=None, pane_id=None):
+def _server_sender_parts(harness, session_id, name, server, tag):
+    """``_sender_display_parts`` of a sender on another registered server (``peer_servers``):
+    ``[harness-text, alias, "@server name"]``. Its tag and name are what its own server gave;
+    this server's numbers say nothing about it."""
+    if not server:
+        return _sender_display_parts(harness, session_id, name)
+    return [_clean_display(harness) or "unknown", f"[{tag}]" if tag else "[?]",
+            ("@" + _clean_display(server) + " " + _clean_display(name)).strip()]
+
+
+def server_sender_name(sender):
+    """A sealed sender's display name; one on another server leads with its address there."""
+    server, name = sender.get("server"), sender.get("name")
+    if not server:
+        return name
+    return " ".join(part for part in ("%s@%s" % (sender.get("tag") or sender.get("harness"), server), name) if part)
+
+
+def peer_trailer(harness, session_id, name=None, *, transfer_ref=None, pane_id=None, server=None, tag=None):
     """Human display; the bracket token keeps display identity off the legacy path.
 
     ``pane_id`` is accepted for callers that still pass it and is not shown."""
-    harness_text, alias, display_name = _sender_display_parts(harness, session_id, name)
+    harness_text, alias, display_name = _server_sender_parts(harness, session_id, name, server, tag)
     parts = [harness_text, alias]
     if display_name:
         parts.append(display_name)
@@ -208,10 +231,117 @@ _DISPLAY_HARNESSES = ("claude", "codex", "opencode")
 _DISPLAY_TAIL_RE = re.compile(
     r"(?m)^— (?:\[(?:[0-9a-f]{2}|\?)\]|claude|codex|opencode)(?: [^\n]{1,%d})?[ \t]*$" % (_DISPLAY_NAME_MAX + 20))
 _DISPLAY_LINE_RE = re.compile(r"\A\s*(?:<pasted_content[^>]*>\s*)?↳ ")
+# The lines a carrier puts in front of a sealed text, each with the row's own ref: it comes late, or it
+# comes to the supervisor of the session it was written to.
 _DISPLAY_DELAY_PREFIX_RE = re.compile(
-    r"\A\[지연 전달 — 원래 보낸 시각 \d{4}-\d{2}-\d{2} \d{2}:\d{2}, 약 [1-9]\d*시간 지연\] "
-    r"\(ref (?P<ref8>[0-9a-f]{8})\)\n")
+    r"\A(?=\[(?:지연|감독에게) 전달 — [^\n]*\(ref (?P<ref8>[0-9a-f]{8})\)\n)"
+    r"(?:\[지연 전달 — 원래 보낸 시각 \d{4}-\d{2}-\d{2} \d{2}:\d{2}, "
+    r"약 (?:[1-9]\d*시간(?: [1-9]\d*분)?|[1-9]\d*분) 지연\] \(ref (?P=ref8)\)\n)?"
+    r"(?:\[감독에게 전달 — 원래 (?:claude|codex|opencode):[A-Za-z0-9._:-]+ 앞으로 온 것인데, 그 세션이 끝났고 이은 세션이 없음\] "
+    r"\(ref (?P=ref8)\)\n)?")
 _TRANSFER_REF_RE = re.compile(r"[0-9a-f]{32}")
+# A sealed text that reaches its recipient at least this long after it was sent
+# carries a one-line delay header (local send time + elapsed) in front of it.
+# Inside the threshold the delivered text is byte-identical to before. The
+# header is delivery metadata outside the seal: the stored row text never
+# changes, and receivers strip exactly this line by ref (the two regexes
+# above/below) before any body digest or trailer check.
+_LATE_DELIVERY_THRESHOLD_S = 15 * 60
+
+
+def _late_delivery_prefix(row, now=None):
+    """``[지연 전달 — 원래 보낸 시각 <local MM>, 약 <elapsed> 지연] (ref <8>)\\n`` for a late
+    row, else ``None``. ``row['created']`` is the send time the ledger already
+    recorded when the row was sealed; a reused retry keeps it. No-trailer rows
+    (the booked session-tidy continue) never carry it."""
+    if not isinstance(row, dict) or row.get("no_trailer"):
+        return None
+    created, ref = row.get("created"), row.get("ref")
+    if (type(created) not in (int, float) or not math.isfinite(created)
+            or not isinstance(ref, str) or not _TRANSFER_REF_RE.fullmatch(ref)):
+        return None
+    try:
+        age_s = (time.time() if now is None else float(now)) - float(created)
+        sent_at = datetime.datetime.fromtimestamp(float(created)).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    if age_s < _LATE_DELIVERY_THRESHOLD_S:
+        return None
+    hours, minutes = divmod(int(age_s // 60), 60)
+    if hours and minutes:
+        delay = "약 %d시간 %d분 지연" % (hours, minutes)
+    elif hours:
+        delay = "약 %d시간 지연" % hours
+    else:
+        delay = "약 %d분 지연" % minutes
+    return "[지연 전달 — 원래 보낸 시각 %s, %s] (ref %s)\n" % (sent_at, delay, ref[:8])
+
+
+def _valid_delay_header(value, ref):
+    """The stored fixed header, only when it is exactly this row's own header line."""
+    if not isinstance(value, str) or not isinstance(ref, str):
+        return None
+    match = _DISPLAY_DELAY_PREFIX_RE.match(value)
+    if match and match.end() == len(value) and match.group("ref8") == ref[:8]:
+        return value
+    return None
+
+
+def _delay_header_for(row, now=None):
+    """The header a send of ``row`` uses: the one fixed on the row at its first send
+    (``delay_header``), else a freshly computed one. A carrier that only reads
+    (``pasted_text`` on an unfixed row) still gets a header; every mutating first-send
+    boundary stores it via ``_fix_delay_header`` so retries never recompute it."""
+    if isinstance(row, dict):
+        stored = _valid_delay_header(row.get("delay_header"), row.get("ref"))
+        if stored is not None:
+            return stored
+    return _late_delivery_prefix(row, now=now)
+
+
+def _row_is_runtime_display(row, record=None):
+    """Whether ``row`` is a runtime display-form row. Such rows never carry the delay
+    header: the header in front of a bare ``↳`` line would break the receiver gates
+    (``looks_like_display_text`` 3 copies) that require ``↳`` first."""
+    if not isinstance(row, dict):
+        return False
+    shown = row.get("display")
+    if isinstance(shown, dict) and shown.get("kind") == "runtime":
+        return True
+    entry = record.get("display") if isinstance(record, dict) else None
+    if isinstance(entry, dict) and entry.get("kind") == "runtime":
+        return True
+    if (row.get("from") or {}).get("harness") == "runtime":
+        return True
+    return False
+
+
+def _supervisor_prefix(row, taker):
+    """The line for a letter or a request that ``taker`` gets as the supervisor of the ended session it names, else ""."""
+    named = row.get("bound_to") or row.get("to") or {}
+    if (not _valid_transfer_endpoint(taker) or not _valid_transfer_endpoint(named)
+            or not _supervisor_took(row, named, taker)):
+        return ""
+    return "[감독에게 전달 — 원래 %s:%s 앞으로 온 것인데, 그 세션이 끝났고 이은 세션이 없음] (ref %s)\n" % (
+        named["harness"], named["session_id"], row["ref"][:8])
+
+
+def _fix_delay_header(row, taker=None):
+    """Return ``row`` with its delay header fixed on it (pure; caller persists under
+    ``pending_lock``). No-trailer and runtime display rows never get one; a fresh row
+    inside the threshold stays untouched, unless ``taker``, the session it is handed to,
+    gets it as a supervisor (``_supervisor_prefix``)."""
+    if not isinstance(row, dict) or row.get("no_trailer") or _row_is_runtime_display(row):
+        return row
+    stored = _valid_delay_header(row.get("delay_header"), row.get("ref"))
+    lines = (stored or "").splitlines(keepends=True)
+    late = (_late_delivery_prefix(row) or "" if stored is None else
+            "".join(line for line in lines if line.startswith("[지연")))
+    header = late + ("".join(line for line in lines if not line.startswith("[지연")) if taker is None else
+                     _supervisor_prefix(row, taker))
+    if header:
+        return row if header == stored else dict(row, delay_header=header)
+    return {key: value for key, value in row.items() if key != "delay_header"} if "delay_header" in row else row
 
 
 def looks_like_display_text(text):
@@ -228,12 +358,12 @@ def looks_like_peer_text(text):
     return "peer-from:" in text or "runtime-from:" in text or looks_like_display_text(text)
 
 
-def display_tail(harness, session_id, name=None):
+def display_tail(harness, session_id, name=None, server=None, tag=None):
     """`— [d4]` / `— [d4] <name>`; `— <harness>` when Fleet has no tag. None for a sender
     that is not one of the three harnesses (the runtime's `↳` line is built by its producer)."""
     if harness not in _DISPLAY_HARNESSES:
         return None
-    _harness_text, alias, display_name = _sender_display_parts(harness, session_id, name)
+    _harness_text, alias, display_name = _server_sender_parts(harness, session_id, name, server, tag)
     shown = alias if alias != "[?]" else harness
     if display_name:
         shown += " " + display_name[:_DISPLAY_NAME_MAX].strip()
@@ -303,7 +433,8 @@ def receiver_reads_display(recipient):
 def _display_entry(kind, old_text, trailer, sender, line=None):
     """The `display` entry sealed with a transfer, or None when no display form applies."""
     if kind == "peer":
-        tail = display_tail(sender.get("harness"), sender.get("session_id"), sender.get("name"))
+        tail = display_tail(sender.get("harness"), sender.get("session_id"), sender.get("name"),
+                            sender.get("server"), sender.get("tag"))
         if tail is None or not old_text.endswith("\n\n" + trailer):
             return None
         visible = old_text[:len(old_text) - len(trailer)] + tail
@@ -509,10 +640,12 @@ def _display_agent_block(resolved):
     address, ref and receipt lines the person's window no longer shows."""
     entry, transfer = resolved["entry"], resolved["transfer"]
     if entry["kind"] == "runtime":
-        return ("Hearting delivery (the person sees only the one `↳` line above); the full text:\n"
-                + entry["agent"] + ("\n\n" + _SECRET_ANSWER_NOTE if entry.get("private") is True else ""))
-    return _sender_sentence(" (the person sees only `%s`)" % entry["tail"], entry["agent"],
-                            transfer.get("from"), always=True)
+        return (notice_text.text("notice.peer.delivery_line",
+                                 "Hearting delivery (the person sees only the one `↳` line above); the full text:")
+                + "\n" + entry["agent"] + ("\n\n" + _secret_answer_note() if entry.get("private") is True else ""))
+    return _sender_sentence(
+        notice_text.text("notice.peer.sender_window", " (the person sees only `{tail}`)", tail=entry["tail"]),
+        entry["agent"], transfer.get("from"), always=True)
 
 
 def _sender_sentence(lead, trailer, sender, *, always=False):
@@ -523,11 +656,24 @@ def _sender_sentence(lead, trailer, sender, *, always=False):
     sender = sender if isinstance(sender, dict) else {}
     reply = ""
     if sender.get("harness") in _DISPLAY_HARNESSES and usable_session_id(sender.get("session_id")):
-        reply = (" Reply with `hearting run peer-steward prompt %s:%s --body-file <file>`."
-                 % (sender["harness"], sender["session_id"]))
+        reply = notice_text.text(
+            "notice.peer.sender_reply", " Reply with `{command}`.",
+            command="hearting run peer-steward prompt %s:%s%s --body-file <file>"
+                    % (sender["harness"], sender["session_id"],
+                       "@" + sender["server"] if sender.get("server") else ""))
     elif not always:
         return ""
-    return "Sender of the message above%s: %s.%s" % (lead, trailer, reply)
+    return notice_text.text("notice.peer.sender", "Sender of the message above{lead}: {trailer}.{reply}",
+                            lead=lead, trailer=trailer, reply=reply)
+
+
+def _server_reply_sentence(row):
+    """How to answer a sender on another registered server, for a carrier that shows only the sealed
+    text: the number in that text belongs to the other server and is no address here."""
+    sender = row.get("from") or {}
+    if not sender.get("server") or row.get("no_trailer"):
+        return ""
+    return _sender_sentence("", row["text"].rpartition("\n\n")[2], sender)
 
 
 def _trailer_form_sender_sentence(text, recipient):
@@ -557,33 +703,44 @@ def pasted_text(row, *, strict=False):
     behaves exactly as before). A carrier that sends the same row again and compares what it
     sent (the Codex queue) passes ``strict``: a sealed record that cannot be read this time
     raises ``ValueError`` instead of giving the sealed text, which would not match the visible
-    text it sent before."""
+    text it sent before. A row sent at least ``_LATE_DELIVERY_THRESHOLD_S`` after it was
+    sealed gets the one-line delay header in front (``_late_delivery_prefix``); the sealed
+    text underneath is unchanged, so the receiver's strips and digests still match."""
     text = row.get("text") if isinstance(row, dict) else None
+    if not isinstance(text, str):
+        return text
     shown = row.get("display") if isinstance(row, dict) else None
-    if (not isinstance(text, str) or not isinstance(shown, dict) or shown.get("form") != _DISPLAY_FORM
-            or row.get("no_trailer")):
-        return text
-    try:
-        record = _read_transfer_record(row["ref"]) or {}
-    except (OSError, ValueError, KeyError, TypeError):
-        if strict:
-            raise ValueError("peer-display-unreadable")
-        return text
-    try:
-        entry = record.get("display")
-        if not isinstance(entry, dict) or entry.get("sha256") != shown.get("sha256"):
-            return text
-        if entry["kind"] == "runtime":
-            visible = entry["line"]
-        else:
-            if not text.endswith(entry["agent"]):
-                return text
-            visible = text[:len(text) - len(entry["agent"])] + entry["tail"]
-        if hashlib.sha256(visible.encode("utf-8")).hexdigest() != entry["sha256"]:
-            return text
-        return visible
-    except (KeyError, TypeError, AttributeError):
-        return text
+    visible = text
+    runtime_display = _row_is_runtime_display(row)
+    if (isinstance(shown, dict) and shown.get("form") == _DISPLAY_FORM
+            and not row.get("no_trailer")):
+        try:
+            record = _read_transfer_record(row["ref"]) or {}
+        except (OSError, ValueError, KeyError, TypeError):
+            if strict:
+                raise ValueError("peer-display-unreadable")
+            record = None
+        if record is not None:
+            runtime_display = runtime_display or _row_is_runtime_display(row, record)
+            try:
+                entry = record.get("display")
+                if isinstance(entry, dict) and entry.get("sha256") == shown.get("sha256"):
+                    if entry["kind"] == "runtime":
+                        candidate = entry["line"]
+                    elif text.endswith(entry["agent"]):
+                        candidate = text[:len(text) - len(entry["agent"])] + entry["tail"]
+                    else:
+                        candidate = None
+                    if (candidate is not None
+                            and hashlib.sha256(candidate.encode("utf-8")).hexdigest() == entry["sha256"]):
+                        visible = candidate
+            except (KeyError, TypeError, AttributeError):
+                pass
+    # A runtime display row never carries the header (its bare ``↳`` line must stay
+    # first for the receiver gates); every other row uses the header fixed on it at
+    # its first send, so a retry never recomputes a different minute.
+    prefix = None if runtime_display else _delay_header_for(row)
+    return prefix + visible if prefix else visible
 
 
 def _transfer_path(ref):
@@ -838,18 +995,9 @@ def _reference_local_process_matches(process):
             or any(not isinstance(arg, str) for arg in argv)
             or os.path.basename(argv[0]) != "codex"):
         return False
-    try:
-        raw_stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        rest = raw_stat[raw_stat.rindex(")") + 1:].split()
-        current_start = rest[19]
-        current_argv = [part.decode("utf-8", "replace") for part in
-                        Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if part]
-        current_namespace = os.readlink(f"/proc/{pid}/ns/pid")
-        own_namespace = os.readlink("/proc/self/ns/pid")
-    except (OSError, ValueError, IndexError):
-        return False
-    return (current_start == start and current_argv == argv
-            and current_namespace == namespace == own_namespace)
+    current_argv = [part.decode("utf-8", "replace") for part in process_row.argv(pid) or () if part]
+    return ((process_row.row(pid) or {}).get("start") == start and current_argv == argv
+            and process_namespace_identity(pid) == namespace == process_namespace_identity())
 
 
 def _reference_access_evidence_valid(evidence, recipient):
@@ -873,8 +1021,11 @@ def _reference_access_evidence_valid(evidence, recipient):
 
 def _prepare_peer_message(body, sender, recipient, *, include_trailer=True,
                           reference_evidence=None, refs=(), producer_binding=None, handoff=None,
-                          request=None, display=None, private_body=False):
+                          request=None, display=None, private_body=False, transfer_ref=None):
     """Seal a transmission intent before delivery (the receiver may run immediately).
+
+    ``transfer_ref``: the ref another server fixed for its message before sending it
+    (``peer_servers``); a second seal under one ref fails, so the message exists once.
 
     ``private_body``: a runtime body the person's window must not show (it holds the answer to a
     secret question). When no one-line display form is sealed for it, the body is published as
@@ -898,7 +1049,7 @@ def _prepare_peer_message(body, sender, recipient, *, include_trailer=True,
         raise ValueError("peer-runtime-producer-binding-required")
     if producer_binding is not None and not include_trailer:
         raise ValueError("peer-runtime-producer-requires-receipt-envelope")
-    ref = secrets.token_hex(16)
+    ref = transfer_ref or secrets.token_hex(16)
     if request is not None and request.get("ref") is not None:
         # A peer request fixed this message's ref (with its number) in the request
         # record before sealing, so the seal can be found from the record.
@@ -908,11 +1059,13 @@ def _prepare_peer_message(body, sender, recipient, *, include_trailer=True,
     normalized = body.rstrip("\n")
     source_sha256 = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
     command = handoff_accept_command(ref) if handoff is not None else ""
-    wire_body = normalized + ("\n\nRead the complete card and referenced documents, then accept with:\n" + command if command else "")
+    wire_body = normalized + (_HANDOFF_INTRO + command if command else "")
     inline_body = wire_body
     trailer = peer_trailer(
         sender.get("harness"), sender.get("session_id"), sender.get("name"),
-        transfer_ref=ref, pane_id=sender.get("pane_id")) if include_trailer else None
+        transfer_ref=ref, pane_id=sender.get("pane_id"),
+        **({"server": sender["server"], "tag": sender.get("tag")} if sender.get("server") else {}),
+    ) if include_trailer else None
     body_ref = None
     payload_path = None
     raw_body = body.encode("utf-8")
@@ -1093,9 +1246,16 @@ def _truncate_utf8(text, limit):
     return ""
 
 
-def handoff_accept_command(ref):
-    return 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept ' + ref
+_HANDOFF_ACCEPT = "hearting run session_tidy handoff accept"
+# The command inside a sealed card is part of the row every release re-checks, and a card sealed
+# with the earlier long form may still be waiting. Readers take both; new cards seal the one above.
+_HANDOFF_ACCEPT_READ = (_HANDOFF_ACCEPT, 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept')
+_HANDOFF_INTRO = "\n\nRead the complete card and referenced documents, then accept with:\n"
 
+
+def handoff_accept_command(ref):
+    """The command as a new card seals it."""
+    return _HANDOFF_ACCEPT + " " + ref
 
 
 def _body_reference_envelope(body, payload_path, raw_size, sender, ref, *, command="", prepared_trailer=None):
@@ -1126,6 +1286,10 @@ _PRIVATE_BODY_HEADER = ("Hearting delivery holding a private answer: the person'
 # Said with a secret question's answer, in either agent-only text (the one-line form's, the pointer's).
 _SECRET_ANSWER_NOTE = ("It answers a question asked as secret: use it, but do not repeat it in your "
                        "replies or reports.")
+
+
+def _secret_answer_note():
+    return notice_text.text("notice.peer.secret_answer", _SECRET_ANSWER_NOTE)
 
 
 def _private_body_envelope(body, payload_path):
@@ -1235,11 +1399,18 @@ _PENDING_BYTES = 16 * 1024
 # Derived per-session index of the retained pending rows: ``rows`` names the
 # rows a session receives and ``sent`` the rows it sent. It is a discovery
 # hint only: every row it names is still re-read and re-verified through
-# `_read_pending` before a caller acts on it. The runner publishes it with
-# `rebuild_recipient_index`; a pending write keeps an existing session entry
-# current, and the Stop and context hooks read it instead of opening every
-# sibling row.
-_RECIPIENT_INDEX_SCHEMA = 1
+# `_read_pending` before a caller acts on it. A pending write puts its row in
+# its recipient's list (starting one if there is none), so a message boundary
+# reads that list and nothing else, however many other windows wrote since. A
+# recorded move of a session carries the rows that go with it into the new
+# session's list (`carry_listed_rows`); a letter goes on only once its session
+# ended, by its duty or the next rebuild. The runner publishes certified lists
+# with `rebuild_recipient_index`, which also adds a row whose index write never
+# ran; the other readers take a list only while it is certified and otherwise
+# open every row.
+# 2: the harvest scan also reads peer-request rows (lineage successors), so an
+# index published by schema 1 may be missing rows it claims complete.
+_RECIPIENT_INDEX_SCHEMA = 2
 _RECIPIENT_INDEX_DIRECTORY = "peer-messages/index"
 _RECIPIENT_INDEX_LOCK_SUFFIX = ".lock"
 _RECIPIENT_HARNESSES = ("claude", "codex", "opencode")
@@ -1272,7 +1443,9 @@ def _pending_dir():
 
 
 @contextlib.contextmanager
-def pending_lock(key="prepare"):
+def pending_lock(key="prepare", *, wait_until=None):
+    """Hold one row's lock. A held lock raises ``BlockingIOError`` at once, or, for a row or
+    ``legacy-receive`` key, once ``wait_until`` (``time.monotonic()``) has passed."""
     if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9-]{1,80}", key):
         raise ValueError("peer-pending-lock-key-invalid")
     pending = _pending_dir()
@@ -1281,7 +1454,14 @@ def pending_lock(key="prepare"):
         with _pending_directory_lock(path):
             yield
         return
-    fd = _locked_pending_file(path)
+    while True:
+        try:
+            fd = _locked_pending_file(path)
+            break
+        except BlockingIOError:
+            if wait_until is None or time.monotonic() >= wait_until:
+                raise
+            time.sleep(0.01)
     try:
         yield
     finally:
@@ -1299,8 +1479,8 @@ def _flock_current(fd, path, info):
     them) would otherwise leave this process holding a lock that the next
     opener, locking a new file at the same path, never sees. False means the
     name moved; the caller closes ``fd`` and retries or reports busy. A held
-    lock raises BlockingIOError: a hook never waits behind an RPC writer, and
-    the next normal callback retries.
+    lock raises BlockingIOError: ``pending_lock`` waits when it was given a
+    limit, else the next normal callback can retry.
     """
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -1516,8 +1696,133 @@ def _parked_recipient(original, created):
     return {**original, "session_id": found["session_id"], "name": None}
 
 
-def pending_delivery_binding(row, *, include_acked=False):
-    """The current delivery binding without changing the immutable transfer target."""
+_MOVED_MEMO = {}
+_MOVED_MEMO_SECONDS = 5.0
+
+
+def _moved_seats():
+    """``(moves, liveness)``: every recorded move of a seat, and the probe that tells who has ended. This process
+    reads both once in a few seconds, however many letters it looks at. Moves that cannot be read move no letter."""
+    now = time.monotonic()
+    held = _MOVED_MEMO.get("seats")
+    if held is None or now - held[0] >= _MOVED_MEMO_SECONDS:
+        from human_gate_observation import _session_liveness_probe
+        try:
+            import dispatch_seat_handover as handover
+            from peer_read_context import PeerReadContext
+            context = PeerReadContext(compact_lineage=True)
+            with context.pinned_lineage():
+                edges = handover._pass_lineage_graph(context, reuse_compact=True).seat_edges
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            edges = ()
+        held = _MOVED_MEMO["seats"] = (now, edges, _session_liveness_probe())
+    return held[1:]
+
+
+def look_again(harness, sid):
+    """This session has just been proved ended: what this process read a moment ago is read again if it had it open."""
+    import dispatch_seat_handover as handover
+    if _moved_seats()[1](harness, sid) != "ended":
+        _MOVED_MEMO.clear()
+        handover._SUPERVISION.clear()
+
+
+def _seat_recipient(row, original, asker, read_context):
+    """Who a letter belongs to now: the session it names until that one has ended, then the one its seat went on to
+    (``dispatch_seat_handover.session_successor``), or ``original`` while nobody there is left to read it.
+
+    Only a letter no window was handed yet goes on: the old window may have read the one it was handed
+    (``handed_to`` names the later session a letter was handed to instead). So does not one its sender was told did
+    not arrive. A card, a line Hearting types and a runtime notice name one exact session. What the seat's later
+    sessions wrote to the one before them (the reply that accepts a card) is not for the seat, and a letter past its
+    thirty days is only closed. ``asker`` is the session a listing or a claim asks for: it has not ended, so a letter
+    that names it is its own without a look at the seats, and one that names no earlier session of its seat is not.
+    With nobody left in the seat its supervisor is asked for (``_supervised_recipient``)."""
+    if row.get("state") != "pending":
+        return {**row["handed_to"], "name": None} if row.get("handed_to") else original
+    if _same_transfer_session(original, asker) or not _may_go_on(row):
+        return original
+    import dispatch_seat_handover as handover
+    moves, liveness = _moved_seats()
+    named, writer = original["session_id"], row.get("from") or {}
+
+    def later(end):
+        return any(sid == named for _harness, sid in handover.seats_before(
+            moves, (end.get("harness"), end.get("session_id"))))
+    if (not any(origin[1] == named for origin, _onward in moves) or _same_transfer_session(original, writer)
+            or later(writer) or asker is not None and not later(asker)):
+        return original
+    try:
+        if row.get("ref") and _message_duties().message_delivery_terminal_strict(row):
+            return original
+        sid, harness = handover.session_successor(named, harness=original["harness"], after_end=True,
+                                                  read_context=read_context, liveness=liveness)
+    except (OSError, ValueError):
+        return original
+    if not sid or liveness(harness, sid) == "ended":
+        return original
+    return {"harness": harness, "session_id": sid, "name": None}
+
+
+def _may_go_on(row):
+    """Whether this waiting row is for a seat, not one exact session's: a card, a line Hearting types and a runtime
+    notice are, and one past its thirty days is only closed."""
+    from peer_obligations import undeliverable_due
+    return not (row.get("handoff") or row.get("no_trailer") or row.get("producer_binding")
+                or type(row.get("created")) not in (int, float) or undeliverable_due(row["created"]))
+
+
+def _supervised_recipient(row, original, asker, read_context):
+    """The one open supervisor of a letter's or a request's session once nobody is left in its seat, else None.
+
+    Not for the words of a discussion between named sessions, nor Hearting's word to a writer that its own letter waits."""
+    import dispatch_seat_handover as handover
+    writer = row.get("from") or {}
+    if (row.get("state") != "pending" or not _may_go_on(row) or _same_transfer_session(original, asker)
+            or _same_transfer_session(writer, asker)
+            or any(str(ref).startswith("delay-notice:") for ref in row.get("refs") or ())):
+        return None
+    try:
+        moves, liveness = _moved_seats()
+        named = (original["harness"], original["session_id"])
+        if (not handover.supervision_names(moves, named, but=(writer.get("harness"), writer.get("session_id")))
+                or not any(origin == named for origin, _onward in moves) and liveness(*named) != "ended"):
+            return None
+        sid, harness = handover.seat_supervisor(
+            original["session_id"], original["harness"], writer=(writer.get("harness"), writer.get("session_id")),
+            read_context=read_context)
+        if (not sid or row.get("ref") and _message_duties().message_delivery_terminal_strict(row)
+                or row.get("request") and _peer_request().in_discussion(row["request"])):
+            return None
+    except (OSError, ValueError):
+        return None
+    return {"harness": harness, "session_id": sid, "name": None}
+
+
+def _supervisor_took(row, named, taker):
+    """Whether ``taker``, handed a row that names ``named``, is no session of that seat: its supervisor."""
+    import dispatch_seat_handover as handover
+    from peer_read_context import PeerReadContext
+    if (_same_transfer_session(named, taker) or row.get("producer_binding")
+            or any(str(ref).startswith("peer-watch:") for ref in row.get("refs") or ())
+            or _parked_recipient(named, row.get("created")) is not named):
+        return False
+    way = handover.seat_way(named["session_id"], named["harness"], read_context=PeerReadContext(compact_lineage=True))
+    return way is not None and (taker["harness"], taker["session_id"]) not in way
+
+
+def _peer_request():
+    import peer_request
+    return peer_request
+
+
+def pending_delivery_binding(row, *, include_acked=False, read_context=None, asker=None):
+    """The current delivery binding without changing the immutable transfer target.
+
+    ``read_context`` is the calling scan's (``_pending_rows``): every request row it reads follows
+    its recipient through one lineage observation instead of building the graph per row. ``asker``
+    is the session a caller asks for, when it asks for one (``_seat_recipient``).
+    """
     if not isinstance(row, dict):
         return None
     watch_refs = [str(ref)[len("peer-watch:"):]
@@ -1538,34 +1843,48 @@ def pending_delivery_binding(row, *, include_acked=False):
         original = row.get("to")
         if (_valid_transfer_endpoint(original)
                 and any(peer_request.parse_ref(ref) for ref in row.get("refs") or ())):
-            followed = peer_request.follow(original)
+            named = {"harness": original["harness"], "session_id": original["session_id"]}
+            took = (row.get("exact_receiver_receipt") or {}).get("recipient_binding") or {}
+            if row.get("state") == "received" and took.get("parked_from") == named:
+                return dict(took)
+            supervisor = (dict(row["handed_to"], name=None) if row.get("handed_to") else
+                          _supervised_recipient(row, original, asker, read_context))
+            if supervisor:
+                return {"recipient": supervisor, "watches": [], "parked_from": named}
+            followed = peer_request.follow(original, read_context=read_context)
             moved = (followed["harness"], followed["session_id"]) != (
                 original.get("harness"), original.get("session_id"))
             return {"recipient": ({**followed, "name": None} if moved else dict(original)),
                     "watches": []}
-    bound = row.get("bound_to")
+    bound, original = row.get("bound_to"), row.get("to")
     if _valid_transfer_endpoint(bound):
-        original = row.get("to") or {}
-        if (_unresolved_target(original) or _valid_pane_bound_endpoint(original)
-                and bound.get("harness") == original.get("harness")
+        if (_valid_pane_bound_endpoint(original) and bound.get("harness") == original.get("harness")
                 and bound.get("pane_id") == original.get("pane_id")):
             return {"recipient": dict(bound), "watches": []}
-        return None
-    original = row.get("to")
+        if not _unresolved_target(original or {}):
+            return None
+        original = bound  # The session its name found later is the one it names.
     if not _valid_transfer_endpoint(original):
         return None
-    held = _parked_recipient(original, row.get("created"))
-    if held is original:
-        return {"recipient": dict(original), "watches": []}
     # `parked_from` names the id the row still carries, so a receipt for this binding can be
     # told from a row that was addressed to its receiver (see `acknowledge_message_receipt`).
-    return {"recipient": dict(held), "watches": [],
-            "parked_from": {"harness": original["harness"], "session_id": original["session_id"]}}
+    named = {"harness": original["harness"], "session_id": original["session_id"]}
+    took = (row.get("exact_receiver_receipt") or {}).get("recipient_binding") or {}
+    if row.get("state") == "received" and took.get("parked_from") == named:
+        return dict(took)  # Whoever received it keeps it, wherever the seat went since.
+    held = _parked_recipient(original, row.get("created"))
+    if held is original and row.get("state") != "received":
+        held = _seat_recipient(row, original, asker, read_context)
+        if held is original:
+            held = _supervised_recipient(row, original, asker, read_context) or original
+    if held is original:
+        return {"recipient": dict(original), "watches": []}
+    return {"recipient": dict(held), "watches": [], "parked_from": named}
 
 
-def pending_delivery_recipient(row):
-    """The exact session bound by a pane proof or a confirmed steward-watch handover."""
-    binding = pending_delivery_binding(row)
+def pending_delivery_recipient(row, *, read_context=None, asker=None):
+    """The session that takes this row now (``pending_delivery_binding``)."""
+    binding = pending_delivery_binding(row, read_context=read_context, asker=asker)
     return binding.get("recipient") if isinstance(binding, dict) else None
 
 
@@ -1610,8 +1929,7 @@ def _first_input_process_is_current(proof, session_id):
     if not _valid_first_input_process(proof) or not usable_session_id(session_id):
         return False
     try:
-        namespace = os.readlink(f"/proc/{proof['pid']}/ns/pid")
-        if namespace != proof["pid_namespace"] or namespace != os.readlink("/proc/self/ns/pid"):
+        if not process_namespace_identity(proof["pid"]) == proof["pid_namespace"] == process_namespace_identity():
             return False
         tools = str(Path(__file__).resolve().parent.parent / "tools")
         if tools not in sys.path:
@@ -1627,8 +1945,11 @@ def _first_input_process_is_current(proof, session_id):
                        and str(binding.get("pid_start")) == proof["start"]
                        and binding.get("pane") == proof["pane_id"]
                        for binding in bindings)
-        from fleet.process_identity import current_launch_context
-        launch = current_launch_context(proof["harness"], session_id)
+        from fleet.process_identity import current_launch_context, launch_context
+        # OpenCode 2.0 runs its plugin, and so this receipt, in its shared `opencode serve`
+        # service, never under the TUI: read the sealed TUI's own proof by its pid, as Codex does.
+        launch = (launch_context(proof["pid"], "opencode", session_id) if proof["harness"] == "opencode"
+                  else current_launch_context(proof["harness"], session_id))
         return bool(launch and launch.get("pid") == proof["pid"]
                     and str(launch.get("proc_start")) == proof["start"])
     except Exception:
@@ -1653,7 +1974,7 @@ def bind_unresolved_pending_recipient(ref, recipient):
         return row
 
 
-def bind_pending_recipient(ref, recipient, *, process_proof=None):
+def bind_pending_recipient(ref, recipient, *, process_proof=None, unsubmitted=False):
     """Bind a SID-less message only to its prompt-time proven foreground process."""
     if not _valid_transfer_endpoint(recipient):
         return None
@@ -1662,6 +1983,8 @@ def bind_pending_recipient(ref, recipient, *, process_proof=None):
         original = (row or {}).get("to") or {}
         if (not row or row.get("state") not in {"pending", "unverified", "queued"}
                 or not _valid_pane_bound_endpoint(original)):
+            return None
+        if unsubmitted and (row.get("state") != "pending" or row.get("rpc_claim") or row.get("first_input_closed")):
             return None
         if (recipient.get("harness") != original.get("harness")
                 or recipient.get("pane_id") != original.get("pane_id")):
@@ -1682,22 +2005,18 @@ def bind_pending_recipient(ref, recipient, *, process_proof=None):
                 return None
             successor = context.get("successor")
             requester = context.get("requester")
-            if isinstance(successor, dict) and isinstance(requester, dict):
-                foreground = successor.get("foreground") or {}
-                if ((successor.get("harness"), successor.get("pane"))
-                        == (proposed["harness"], proposed["pane_id"])
-                        and successor.get("session_id") in (None, "", "-", proposed["session_id"])
-                        and (requester.get("harness"), requester.get("pane"), requester.get("server"))
-                            == (successor.get("harness"), successor.get("pane"), successor.get("server"))
-                        and requester.get("session_id") in (None, "", "-", proposed["session_id"])
-                        and (foreground.get("pid"), str(foreground.get("start") or ""))
-                            == (expected["pid"], expected["start"])):
-                    updated_context = dict(context)
-                    updated_successor = dict(successor, session_id=proposed["session_id"])
-                    updated_requester = dict(requester, session_id=proposed["session_id"])
-                    updated_context["successor"] = updated_successor
-                    updated_context["requester"] = updated_requester
-                    updated["handoff"] = updated_context
+            if not isinstance(successor, dict) or not isinstance(requester, dict):
+                return None
+            foreground = successor.get("foreground")
+            if (not isinstance(foreground, dict)
+                    or (successor.get("harness"), successor.get("pane")) != (proposed["harness"], proposed["pane_id"])
+                    or any(requester.get(key) != successor.get(key) for key in ("harness", "pane", "server"))
+                    or any(endpoint.get("session_id") not in (None, "", "-", proposed["session_id"])
+                           for endpoint in (successor, requester))
+                    or (foreground.get("pid"), foreground.get("start")) != (expected["pid"], expected["start"])):
+                return None
+            updated["handoff"] = dict(context, successor=dict(successor, session_id=proposed["session_id"]),
+                                      requester=dict(requester, session_id=proposed["session_id"]))
         _save_pending(updated)
         return updated
 
@@ -1728,19 +2047,19 @@ def reserve_pending_first_input(ref, recipient, process_proof, *, claimant=None)
                 dead = False
             if not dead:
                 return None
-        if (not row or row.get("state") != "pending"
+        if (not row or row.get("state") != "pending" or row.get("first_input_closed") or row.get("bound_to")
                 or not _valid_pane_bound_endpoint(original)
                 or original.get("harness") != recipient["harness"]
                 or original.get("pane_id") != recipient["pane_id"]
                 or expected is None
                 or not first_input_process_matches(expected, process_proof)):
             return None
-        if _registered_delivery_settled(row):
+        if _delivery_over(row):
             return None
         claim = {"token": secrets.token_hex(16), "pid": claimant.get("pid"),
                  "start": claimant.get("start"), "first_input": True,
                  "recipient": _rpc_claim_recipient(recipient)}
-        updated = dict(row, rpc_claim=claim)
+        updated = _fix_delay_header(dict(row, rpc_claim=claim))
         _save_pending(updated)
         return updated
 
@@ -1757,12 +2076,122 @@ def claim_pending_first_input(ref, recipient, process_proof):
     return writing
 
 
+def window_first_input_rows(proof):
+    """Every readable row sealed for one window's first input: the same admission proof.
+
+    Only a row whose bytes name a first-input proof and this window is parsed and read in full
+    (its transfer record checked); every other row is passed over on its raw bytes, as a
+    filtered recipient scan passes over rows that name neither endpoint (``_scan_markers``)."""
+    markers = (b'"first_input_process"', json.dumps(proof["pane_id"], ensure_ascii=False).encode("utf-8"))
+    rows = []
+    for path in sorted(_pending_dir().glob("*.json")):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as handle:
+                raw = handle.read(65537)
+        except OSError:
+            continue
+        if not all(marker in raw for marker in markers):
+            continue
+        try:
+            row = _read_pending(path.stem)
+        except (OSError, ValueError):
+            continue
+        expected = pending_first_input_process(row)
+        if expected is not None and first_input_process_matches(expected, proof):
+            rows.append(row)
+    return rows
+
+
+def window_home_round(row):
+    """The home round a window row was sealed in (its host's ``round``), else None."""
+    proof = (row or {}).get("first_input_process") or {}
+    return proof.get("home_round") if type(proof.get("home_round")) is int else None
+
+
+def same_home_round(row, home_round):
+    """Whether ``row`` belongs to ``home_round``; an unknown round on either side is not a different one."""
+    mine = window_home_round(row)
+    return mine is None or home_round is None or mine == home_round
+
+
+def _window_session_maker(rows, target):
+    """The row whose first input made ``target`` (received there first), else None.
+
+    Nothing is received in a session before the input that made it, so the earliest receipt
+    there among the window's rows is that first input's."""
+    made = [row for row in rows
+            if row.get("state") == "received" and type(row.get("received_at")) in (int, float)
+            and _same_transfer_session(pending_delivery_recipient(row), target)]
+    return min(made, key=lambda row: row["received_at"]) if made else None
+
+
+def bind_window_rows(proof, recipient, rows=None):
+    """Bind a window's waiting first-input rows to the session its first input made.
+
+    ``recipient`` is ``{harness, session_id}``: the session the same native process (``proof``'s)
+    holds now. It is the session the first input made only for the rows of that input's home round
+    sealed before it was received there (the native's own receipt bound it): those not yet sent are
+    bound to it and leave as that session's rows do. Any other row of the window is left to close
+    (``close_window_row``): its round ended without it. A row the host already submitted is bound
+    only by that receipt, never here: it is never sent again. Returns the refs bound now."""
+    rows = window_first_input_rows(proof) if rows is None else rows
+    target = {"harness": recipient["harness"], "session_id": recipient["session_id"],
+              "pane_id": proof["pane_id"]}
+    maker = _window_session_maker(rows, target)
+    if maker is None:
+        return []
+    return [row["ref"] for row in rows
+            if row.get("state") == "pending" and not row.get("rpc_claim") and not row.get("first_input_closed")
+            and pending_delivery_recipient(row) is None and same_home_round(row, window_home_round(maker))
+            and type(row.get("created")) in (int, float) and row["created"] <= maker["received_at"]
+            and bind_pending_recipient(row["ref"], target, process_proof=proof, unsubmitted=True)]
+
+
+def close_window_row(ref, reason, session_id=None):
+    """Close a window row whose home round ended without it: it is never delivered.
+
+    The person opened a session in the window first (typed, or picked one), or the window moved on
+    to a later home round. Only the caller that closes it gets the row back: it tells the sender
+    once and records how that went (``note_window_close_notice``)."""
+    with pending_lock(ref):
+        row = _read_pending(ref)
+        if (not row or row.get("state") != "pending" or row.get("rpc_claim") or row.get("first_input_closed")
+                or pending_first_input_process(row) is None or pending_delivery_recipient(row) is not None):
+            return None
+        closed = dict(row, first_input_closed={"reason": reason, "session_id": session_id, "at": time.time()})
+        _save_pending(closed)
+        return closed
+
+
+WINDOW_CLOSE_TOLD = ("sent", "request", "no-sender")
+
+
+def note_window_close_notice(ref, outcome, notice_ref=None):
+    """Record what became of a closed window row's notice to its sender.
+
+    ``outcome`` is ``sent`` (a notice is on its way: it stands for the row's delay notice too),
+    ``request`` (the request's own record carries its notice), ``no-sender`` (no address to tell)
+    or ``send-failed`` (nothing went: the delay notice stays open and the runner tries again)."""
+    with pending_lock(ref):
+        row = _read_pending(ref)
+        closed = (row or {}).get("first_input_closed")
+        if not isinstance(closed, dict):
+            return None
+        updated = dict(row, first_input_closed=dict(closed, notice=outcome,
+                                                    **({"notice_ref": notice_ref} if notice_ref else {})))
+        if notice_ref and outcome in ("sent", "request") and not updated.get("sender_notice_at"):
+            updated.update(sender_notice_at=time.time(), sender_notice_receipt="first-input-closed")
+        _save_pending(updated)
+        return updated
+
+
 def _rpc_claim_recipient(recipient):
     return {key: recipient.get(key) for key in ("harness", "session_id", "pane_id")}
 
 
 def _pending_target_matches(row, recipient):
-    target = pending_delivery_recipient(row)
+    target = pending_delivery_recipient(row, asker=recipient)
     if not target or not _valid_transfer_endpoint(recipient):
         return False
     if any(target.get(key) != recipient.get(key) for key in ("harness", "session_id")):
@@ -1826,7 +2255,7 @@ def _read_pending(ref, *, roots=None, state_root=None):
         if _valid_pane_bound_endpoint(row.get("to")) and _valid_transfer_endpoint(bound_context):
             for key in ("successor", "requester"):
                 endpoint = expected_context.get(key)
-                if isinstance(endpoint, dict) and endpoint.get("session_id") is None:
+                if isinstance(endpoint, dict) and endpoint.get("session_id") in (None, "", "-"):
                     endpoint["session_id"] = bound_context["session_id"]
         if row.get("handoff") != expected_context:
             raise ValueError("peer-pending-handoff-invalid")
@@ -1895,10 +2324,13 @@ def _read_pending(ref, *, roots=None, state_root=None):
             if not sep:
                 raise ValueError("peer-pending-source-invalid")
         if transfer.get("handoff") is not None:
-            suffix = "\n\nRead the complete card and referenced documents, then accept with:\n" + handoff_accept_command(ref)
-            if not source.endswith(suffix):
+            for form in _HANDOFF_ACCEPT_READ:
+                suffix = _HANDOFF_INTRO + form + " " + ref
+                if source.endswith(suffix):
+                    source = source[:-len(suffix)]
+                    break
+            else:
                 raise ValueError("peer-pending-handoff-invalid")
-            source = source[:-len(suffix)]
         if hashlib.sha256(source.encode("utf-8")).hexdigest() != row.get("source_sha256"):
             raise ValueError("peer-pending-source-invalid")
     def valid_dispatch_binding(binding, batch_duties=None):
@@ -2137,12 +2569,12 @@ def _valid_index_entries(entries):
     return True
 
 
-def _valid_index_payload(payload, harness, session_id):
+def _valid_index_payload(payload, harness, session_id, *, candidates=False):
     if not isinstance(payload, dict) or payload.get("schema") != _RECIPIENT_INDEX_SCHEMA:
         return False
     if payload.get("harness") != harness or payload.get("session_id") != session_id:
         return False
-    if payload.get("complete") is not True:
+    if not (payload.get("complete") is True or candidates and payload.get("complete") is False):
         return False
     if (not isinstance(payload.get("files_digest"), str)
             or type(payload.get("file_count")) is not int):
@@ -2169,7 +2601,7 @@ def _index_payload(harness, session_id, rows, names, sent=None):
     return payload
 
 
-def read_recipient_index(dispatch_root, harness, session_id, *, sent=False):
+def read_recipient_index(dispatch_root, harness, session_id, *, sent=False, candidates=False):
     """The rows one recipient may still need, or ``complete=False`` when stale.
 
     Currentness needs the published edge generation's equivalent for this
@@ -2178,6 +2610,9 @@ def read_recipient_index(dispatch_root, harness, session_id, *, sent=False):
     state is re-read and re-verified by the caller, so a stale settlement view
     never delivers anything on its own. ``sent=True`` also requires the
     session's sender list under the same rule and returns it as ``.sent``.
+
+    ``candidates=True`` gives a message boundary the listed refs without
+    checking the global file set. They are hints and carry no completeness.
     """
     harness = str(harness or "").lower()
     if harness not in _RECIPIENT_HARNESSES or not isinstance(session_id, str) or not session_id:
@@ -2187,24 +2622,30 @@ def read_recipient_index(dispatch_root, harness, session_id, *, sent=False):
     except ValueError:
         return RecipientIndexRows()
     payload = _index_json(path)
-    if not _valid_index_payload(payload, harness, session_id):
+    if not _valid_index_payload(payload, harness, session_id, candidates=candidates):
         return RecipientIndexRows()
-    if sent and not _valid_index_entries(payload.get("sent")):
-        return RecipientIndexRows()
+    outbound = payload.get("sent") if sent else []
+    if not _valid_index_entries(outbound):
+        if not candidates:
+            return RecipientIndexRows()
+        outbound = []
     pending = _pending_dir()
+    if candidates:
+        if payload.get("source_roots") != [str(pending)]:
+            return RecipientIndexRows()
+        return RecipientIndexRows(payload["rows"], sent=outbound)
     names = _pending_names(pending)
     if (names is None or payload["file_count"] != len(names)
             or payload["files_digest"] != _pending_names_digest(names)):
         return RecipientIndexRows()
-    for entry in payload["rows"] + (payload["sent"] if sent else []):
+    for entry in payload["rows"] + outbound:
         try:
             info = os.lstat(pending / (entry["ref"] + ".json"))
         except OSError:
             return RecipientIndexRows()
         if info.st_mtime_ns != entry["mtime_ns"]:
             return RecipientIndexRows()
-    return RecipientIndexRows(payload["rows"], complete=True,
-                              sent=payload["sent"] if sent else ())
+    return RecipientIndexRows(payload["rows"], complete=True, sent=outbound)
 
 
 def _index_key(endpoint):
@@ -2226,7 +2667,8 @@ def _publish_recipient_index(pending, recipient, rows, names, *, sent=None, disp
     publish derives it from the pending store (see `_recipient_index_write_root`).
     ``sent`` is the session's own sent rows when the same pass observed them.
     ``generation`` is the session's write generation read before that pass; a
-    write for this session since then (or an unknown one) publishes nothing.
+    write for this session since then (or an unknown one) certifies nothing and
+    only adds the rows the list lacks (`_add_index_hints`).
     """
     dispatch_root = (_recipient_index_write_root() if dispatch_root is None
                      else Path(dispatch_root).expanduser())
@@ -2241,103 +2683,264 @@ def _publish_recipient_index(pending, recipient, rows, names, *, sent=None, disp
         with _recipient_index_lock(path, wait=False):
             if generation is not None and (generation == _UNKNOWN_INDEX_GENERATION
                                            or _index_generation(path) != generation):
-                return None  # The scan may have missed that write; never certify it.
+                # The scan may have missed that write; never certify it.
+                _add_index_hints(pending, path, harness, session_id, rows, sent)
+                return None
             _atomic_index_write(path, _index_payload(harness, session_id, rows, names, sent))
         return str(path)
     except (OSError, ValueError):
         return None
 
 
-def _update_recipient_index(row, *, created):
-    """Keep existing session indexes current after one pending write.
+def _add_index_hints(pending, path, harness, session_id, rows, sent):
+    """Add to one session's list the observed rows it lacks, under its lock.
+
+    Only a row whose file is still the observed one is added, so one received or
+    rewritten since the pass read it does not come back."""
+    payload = _index_json(path)
+    if (not _valid_index_payload(payload, harness, session_id, candidates=True)
+            or payload.get("source_roots") != [str(_pending_dir())]):
+        payload = _index_payload(harness, session_id, [], [], sent=[])
+    lists, added = {}, False
+    for field, observed in (("rows", rows), ("sent", sent)):
+        current = payload.get(field)
+        current = list(current) if _valid_index_entries(current) else []
+        known = {entry["ref"] for entry in current}
+        for entry in observed or ():
+            if entry["ref"] in known:
+                continue
+            with contextlib.suppress(OSError):
+                if (pending / (entry["ref"] + ".json")).lstat().st_mtime_ns == entry["mtime_ns"]:
+                    current.append(entry)
+                    added = True
+        lists[field] = current
+    if added:
+        _atomic_index_write(path, dict(payload, complete=False, **lists))
+
+
+# The refs of the rows whose recipient follows the session: a request (and its answers) and a
+# steward-watch result (`pending_delivery_binding`). A letter waits for the end of the one it names.
+_FOLLOWING_MARKERS = (b"peer-watch:", b"peer-request:")
+
+
+def carry_listed_rows(predecessor, successor):
+    """List for ``successor`` the waiting rows ``predecessor``'s list names that are now its own.
+
+    Both arguments are ``(harness, session_id)``. The writer of a recorded move (/clear,
+    hand-over, retire) calls this once: those rows follow the session without a write of their
+    own, so otherwise no list of the new session would name them until the runner's rebuild."""
+    root = _recipient_index_write_root()
+    old, new = (_index_key({"harness": harness, "session_id": sid}) for harness, sid in (predecessor, successor))
+    if root is None or old is None or new is None or old == new:
+        return
+    entries = read_recipient_index(root, *old, candidates=True)
+    if not entries:
+        return
+    from peer_read_context import PeerReadContext
+    context = PeerReadContext(compact_lineage=True)
+    pending, recipient, moved = _pending_dir(), {"harness": new[0], "session_id": new[1]}, []
+    roots = None
+    with context.pinned_lineage():
+        for entry in entries:
+            path = pending / (entry["ref"] + ".json")
+            raw = _raw_pending_row(path)[1]
+            if not any(marker in raw for marker in _FOLLOWING_MARKERS):
+                continue
+            try:
+                mtime_ns = path.lstat().st_mtime_ns
+                roots = roots or steward_marker_roots()[0]
+                row = _read_pending(entry["ref"], roots=roots)
+            except (OSError, ValueError):
+                continue  # The boundary or walk that reads it owns its diagnosis.
+            if (row and row["state"] != "received" and _same_transfer_session(
+                    pending_delivery_recipient(row, read_context=context), recipient)):
+                moved.append(_pending_index_entry(row, mtime_ns))
+    if not moved:
+        return
+    path = recipient_index_path(root, *new)
+    with _recipient_index_lock(path) as lock_fd:
+        _bump_index_generation(lock_fd)
+        _add_index_hints(pending, path, *new, moved, None)
+
+
+def _update_recipient_index(row, *, created, index_seed=None):
+    """Keep session indexes current after one pending write.
 
     The row's delivery recipient keeps it in ``rows`` and its sender in
-    ``sent`` (one file when they are the same session). Only an index the
-    runner (or a completed full scan) already published is maintained.
+    ``sent`` (one file when they are the same session). While a background
+    session holds a window's conversation, the window's own id lists the row
+    as well: nothing is written when the conversation comes back. A row for a
+    session without a usable file starts one with an incomplete list.
     """
     dispatch_root = _recipient_index_write_root()
     if dispatch_root is None:
         return
     lists = {}
-    for endpoint, field in ((pending_delivery_recipient(row), "rows"), (row.get("from"), "sent")):
+    original = row.get("to")
+    endpoints = [(pending_delivery_recipient(row), "rows"), (row.get("from"), "sent")]
+    if _parked_recipient(original, row.get("created")) is not original:
+        endpoints.append((original, "rows"))
+    for endpoint, field in endpoints:
         key = _index_key(endpoint)
         if key is not None:
             lists.setdefault(key, set()).add(field)
     for (harness, session_id), fields in lists.items():
-        _update_session_index(dispatch_root, harness, session_id, row, fields, created=created)
+        seed = (index_seed[1] if index_seed is not None and "rows" in fields
+                and (harness, session_id) == index_seed[0] else None)
+        _update_session_index(dispatch_root, harness, session_id, row, fields, created=created, seed=seed)
 
 
-def _update_session_index(dispatch_root, harness, session_id, row, fields, *, created):
-    """Apply one row write to one session's index, or retire it.
+def _update_session_index(dispatch_root, harness, session_id, row, fields, *, created, seed=None):
+    """Apply one row write, retaining the other refs as a boundary's hints.
 
     Every write first bumps the session's generation, so a publisher whose
     scan overlapped it does not certify. The published name set must be
     exactly the current one (minus this row when it was just created);
     anything else means another write was not observed, so the index can no
-    longer prove its lists.
+    longer prove its lists and stays incomplete.
     """
     try:
         path = recipient_index_path(dispatch_root, harness, session_id)
         with _recipient_index_lock(path) as lock_fd:
             _bump_index_generation(lock_fd)
-            if not path.is_file():
-                return  # Implicit publication owns creation, never a state transition.
             payload = _index_json(path)
-            if not _valid_index_payload(payload, harness, session_id):
-                return
-            names = _pending_names(_pending_dir())
-            if names is None:
-                return
+            if (not _valid_index_payload(payload, harness, session_id, candidates=True)
+                    or payload.get("source_roots") != [str(_pending_dir())]):
+                if row.get("state") == "received":
+                    return
+                # This write and the intent lookup know individual refs, while
+                # the full recipient scan owns completeness.
+                payload = dict(_index_payload(harness, session_id, [], [], sent=[]), complete=False)
+            names = _pending_names(_pending_dir()) if payload["complete"] else None
             sent = payload.get("sent")
             if sent is not None and not _valid_index_entries(sent):
                 sent = None  # Unpublished or foreign: it stays unclaimed.
             current = {"rows": payload["rows"], "sent": sent}
+            restored = False
+            if seed is not None:
+                pending = _pending_dir()
+                for field, entries in seed.items():
+                    indexed = {entry["ref"]: entry for entry in current[field] or ()}
+                    for entry in entries:
+                        ref = entry["ref"]
+                        prior = indexed.get(ref)
+                        if prior is not None and (field == "sent" or "claude_hook" in prior):
+                            continue  # Keep an intervening writer's observation.
+                        with contextlib.suppress(OSError):
+                            if (pending / (ref + ".json")).lstat().st_mtime_ns == entry["mtime_ns"]:
+                                restored |= prior is None
+                                indexed[ref] = entry
+                    if indexed:
+                        current[field] = list(indexed.values())
             own = row["ref"] + ".json"
-            proven = [name for name in names if not (created and name == own)]
+            proven = [name for name in names or () if not (created and name == own)]
             # A non-received row this write adds to a list it was missing from
             # (a row rebound to this recipient) is a row the index never proved.
             added = row.get("state") != "received" and any(
                 current[field] is not None
                 and row["ref"] not in {item["ref"] for item in current[field]}
                 for field in fields)
-            if ((added and not created) or (created and own not in names)
-                    or len(proven) != payload["file_count"]
-                    or _pending_names_digest(proven) != payload["files_digest"]):
-                # Republish only over the exact name set this index already
-                # proved, plus the one file this write created. Any other change
-                # (another writer's new row, a removal, a row rebound to this
-                # recipient) may be a row this index does not list, so retire
-                # it and let the next read rebuild it from a full scan.
-                with contextlib.suppress(OSError):
-                    os.unlink(path)
-                return
+            complete = (names is not None and not restored and (created or not added)
+                        and (not created or own in names)
+                        and len(proven) == payload["file_count"]
+                        and _pending_names_digest(proven) == payload["files_digest"])
             if not created and all(current[field] is None for field in fields):
                 return
             entry = None
             if row.get("state") != "received":
-                entry = {"ref": row["ref"], "state": row["state"],
-                         "mtime_ns": _pending_path(row["ref"]).lstat().st_mtime_ns}
+                entry = _pending_index_entry(row, _pending_path(row["ref"]).lstat().st_mtime_ns)
             for field in fields:
                 if current[field] is None:
                     continue  # No sender list was published; it stays unclaimed.
                 current[field] = [item for item in current[field] if item["ref"] != row["ref"]]
                 if entry is not None:
                     current[field].append(entry)
-            _atomic_index_write(path, _index_payload(
-                harness, session_id, current["rows"], names, current["sent"]))
+            if complete:
+                payload = _index_payload(harness, session_id, current["rows"], names, current["sent"])
+            else:
+                # The global scan still owns completeness. Keep the exact refs
+                # it found last time, incorporating this known write only.
+                payload = dict(payload, complete=False, **current)
+            _atomic_index_write(path, payload)
     except (OSError, ValueError, KeyError):
         return
 
 
-def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
-    """Publish every session's pending-row index in one bounded pass.
+def _pending_index_entry(row, mtime_ns):
+    entry = {"ref": row["ref"], "state": row["state"], "mtime_ns": mtime_ns, "created": row["created"]}
+    if (row.get("bound_to") or row["to"]).get("harness") == "claude":
+        entry["claude_hook"] = _claude_hook_hint(row)
+    return entry
 
-    Each session's file lists the rows it receives and the rows it sent. The
-    runner calls this on its periodic cleanup duty; hook fallbacks call the
-    receipt-only variants. An over-budget pass publishes nothing (a partial
-    index is never current) and reports ``complete: false`` so the next pass
-    retries. Malformed rows are left for the existing full scan to quarantine;
-    this publisher only observes.
+
+def _ended_index_entry(entry, pending):
+    """Whether this entry's row was seen to be over for its recipient and is still that same row.
+
+    The mark (``ended``) says only that no hand-over takes the row (``_hand_over_ended``); the
+    row itself keeps its state, so it never reads as received. A later write of the row makes
+    a new entry without the mark."""
+    if entry.get("ended") is not True:
+        return False
+    try:
+        return (pending / (entry["ref"] + ".json")).lstat().st_mtime_ns == entry["mtime_ns"]
+    except OSError:
+        return False
+
+
+def _mark_ended_entries(recipient, ended):
+    """Mark in the recipient's index the rows a listing just saw to be over (``{ref: mtime_ns}``).
+
+    One small write without fsync for all of them. A busy lock or a lost write leaves them for
+    the next listing or the runner's rebuild; an entry of another version of the row stays."""
+    dispatch_root = _recipient_index_write_root()
+    if not ended or dispatch_root is None:
+        return
+    try:
+        path = recipient_index_path(dispatch_root, recipient["harness"], recipient["session_id"])
+        with _recipient_index_lock(path, wait=False):
+            payload = _index_json(path)
+            if not _valid_index_payload(payload, recipient["harness"], recipient["session_id"], candidates=True):
+                return
+            marked = False
+            for entry in payload["rows"]:
+                if ended.get(entry["ref"]) == entry["mtime_ns"] and entry.get("ended") is not True:
+                    entry["ended"] = marked = True
+            if marked:
+                _atomic_index_write(path, payload)
+    except (OSError, ValueError, KeyError):
+        return
+
+
+def _valid_recipient_index_scan(scan, source):
+    if not isinstance(scan, dict) or scan.get("schema") != 1 or scan.get("source") != source:
+        return False
+    names = scan.get("names")
+    offset = scan.get("offset")
+    groups = scan.get("groups")
+    generations = scan.get("generations")
+    withheld = scan.get("withheld")
+    return (isinstance(names, list) and type(offset) is int and 0 <= offset < len(names)
+            and all(isinstance(name, str) and name.endswith(".json") and "/" not in name
+                    and "\x00" not in name for name in names)
+            and isinstance(generations, dict)
+            and all(type(value) is int for value in generations.values())
+            and isinstance(groups, dict)
+            and all("/" in key and isinstance(lists, dict)
+                    and _valid_index_entries(lists.get("rows"))
+                    and _valid_index_entries(lists.get("sent"))
+                    for key, lists in groups.items())
+            and isinstance(withheld, list) and all(isinstance(key, str) for key in withheld)
+            and type(scan.get("verified_all")) is bool)
+
+
+def rebuild_recipient_index(dispatch_root, time_budget_s=1.0, *, resume=None):
+    """Observe a fixed pending-row file set, then publish each session's index.
+
+    The runner persists the observation on budget expiry: the next slice reads
+    the remaining names and keeps the initial session write generations. Each
+    published index still describes the file set observed at the start, so
+    additions and removals during the walk cannot make a partial view current.
+    Malformed rows are left for the existing full scan to quarantine.
     """
     started = time.monotonic()
     try:
@@ -2346,37 +2949,58 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
         budget = 1.0
     deadline = started + max(0.0, budget)
     pending = _pending_dir()
-    # Read before any row: a session written to during the pass is not certified.
-    generations = _index_generations(dispatch_root)
-    names = _pending_names(pending)
     result = {"schema": _RECIPIENT_INDEX_SCHEMA, "complete": False, "scanned": 0,
               "recipients": 0, "rows": 0, "senders": 0, "sent": 0,
               "generated_at": time.time()}
+    info = pending.lstat()
+    source = [str(Path(dispatch_root).expanduser().resolve()), str(pending.resolve()),
+              info.st_dev, info.st_ino]
+    if _valid_recipient_index_scan(resume, source):
+        names = resume["names"]
+        offset = resume["offset"]
+        generations = resume["generations"]
+        groups = {key: {"rows": lists["rows"][:], "sent": lists["sent"][:]}
+                  for key, lists in resume["groups"].items()}
+        withheld = set(resume["withheld"])
+        verified_all = resume["verified_all"]
+    else:
+        # Read before any row: a session written to during the walk is not certified.
+        generations = {"/".join(key): value
+                       for key, value in _index_generations(dispatch_root).items()}
+        names = _pending_names(pending)
+        offset = 0
+        groups = {}
+        withheld = set()
+        verified_all = True
     if names is None:
         return result
     try:
         roots, _source = steward_marker_roots()
     except (OSError, ValueError):
         roots = None
-    groups = {}
-    withheld = set()
-    scanned = 0
-    verified_all = True
-    for name in names:
-        if time.monotonic() > deadline:
-            result.update(scanned=scanned, complete=False)
+    from peer_read_context import PeerReadContext
+    duties, read_context = _message_duties(), PeerReadContext()
+    for offset in range(offset, len(names)):
+        if time.monotonic() >= deadline:
+            result.update(scanned=offset, resume={
+                "schema": 1, "source": source, "names": names, "offset": offset,
+                "groups": groups, "generations": generations, "withheld": sorted(withheld),
+                "verified_all": verified_all})
             return result
-        scanned += 1
-        path = pending / name
+        path = pending / names[offset]
         if _received_on_disk(path):
             continue
         try:
+            mtime_ns = path.lstat().st_mtime_ns
             row = _read_pending(path.stem, roots=roots)
+        except FileNotFoundError:
+            continue
         except UnsupportedPendingSchema:
             continue
         except OSError:
             # A lock or temporary I/O failure: the named row might be a
-            # deliverable one, so this pass publishes nothing.
+            # deliverable one, so this pass certifies nothing (it still adds
+            # the rows it could read to the lists that lack them).
             verified_all = False
             continue
         except ValueError:
@@ -2385,47 +3009,104 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
             continue
         if not row or row.get("state") == "received":
             continue
-        binding = pending_delivery_binding(row)
+        binding = pending_delivery_binding(row, read_context=read_context)
         recipient_key = _index_key((binding or {}).get("recipient"))
         if (binding or {}).get("parked_from"):
             # The row names the window's old id but a background session took it: the old id's
             # index would omit it and look current once the link ends, so it is not published.
-            withheld.add(_index_key(binding["parked_from"]))
+            parked_key = _index_key(binding["parked_from"])
+            if parked_key is not None:
+                withheld.add("/".join(parked_key))
         sender_key = _index_key(row.get("from"))
         if recipient_key is None and sender_key is None:
             continue
-        try:
-            mtime_ns = path.lstat().st_mtime_ns
-        except OSError:
-            continue
-        entry = {"ref": row["ref"], "state": row["state"], "mtime_ns": mtime_ns}
-        for key, field in ((recipient_key, "rows"), (sender_key, "sent")):
+        entry = _pending_index_entry(row, mtime_ns)
+        received = (dict(entry, ended=True) if recipient_key is not None and _hand_over_ended(
+            row, {"harness": recipient_key[0], "session_id": recipient_key[1]}, duties,
+            read_context=read_context) else entry)
+        for key, field, item in ((recipient_key, "rows", received), (sender_key, "sent", entry)):
             if key is not None:
-                groups.setdefault(key, {"rows": [], "sent": []})[field].append(entry)
-    if not verified_all:
-        result.update(scanned=scanned, complete=False)
+                groups.setdefault("/".join(key), {"rows": [], "sent": []})[field].append(item)
+    result["scanned"] = len(names)
+    try:
+        current = pending.lstat()
+    except OSError:
         return result
+    if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+        return result
+    # A finished snapshot can recover Claude's hints during unrelated writes;
+    # the ordinary index reader still requires the exact live name set.
+    complete = verified_all and names == _pending_names(pending)
     recipients = senders = 0
-    for (harness, session_id), lists in groups.items():
-        if (harness, session_id) in withheld:
+    for key, lists in groups.items():
+        if key in withheld:
             continue
+        harness, session_id = key.split("/", 1)
         if _publish_recipient_index(
                 pending, {"harness": harness, "session_id": session_id}, lists["rows"], names,
                 sent=lists["sent"], dispatch_root=dispatch_root,
-                generation=generations.get((harness, session_id), 0)) is not None:
+                generation=generations.get(key, 0) if verified_all else _UNKNOWN_INDEX_GENERATION) is not None:
             recipients += bool(lists["rows"])
             senders += bool(lists["sent"])
-    result.update(complete=True, scanned=scanned, recipients=recipients,
+    result.update(complete=complete, recipients=recipients,
                   rows=sum(len(lists["rows"]) for lists in groups.values()),
                   senders=senders, sent=sum(len(lists["sent"]) for lists in groups.values()))
     return result
 
 
-def _save_pending(row):
+# The states a row takes once its native write began (``begin_pending_write``, a native queue add,
+# a hook's context) until its receipt: the moment it first took one is kept as ``handed_over_at``.
+_HANDED_OVER_STATES = frozenset(("unverified", "queued"))
+
+
+def _handed_to(row, recipient):
+    """``{"handed_to": session}`` for a letter handed to a later session of the seat than the one it names, else {}."""
+    named = row.get("bound_to") or row["to"]
+    if (not _valid_transfer_endpoint(recipient) or not _valid_transfer_endpoint(named)
+            or _same_transfer_session(recipient, named)
+            or any(str(ref).startswith("peer-watch:") for ref in row.get("refs") or ())
+            or _parked_recipient(named, row.get("created")) is not named
+            # A request goes with its seat by its own record; only a supervisor is noted on the row.
+            or any(str(ref).startswith("peer-request:") for ref in row.get("refs") or ())
+            and not _supervisor_took(row, named, recipient)):
+        return {}
+    return {"handed_to": {"harness": recipient["harness"], "session_id": recipient["session_id"]}}
+
+
+def _stamp_handover(row):
+    """Keep when this row was first handed to its native I/O (``handed_over_at``, ``time.time()``), and to whom if
+    that is not the session it names (``handed_to``, from the claim it is handed over under).
+
+    Every writer of a row goes through ``_save_pending``, so one rule serves them all: the first
+    save in ``unverified``/``queued`` stamps it, later saves keep it, and a row returned to
+    ``pending`` before any write (a reservation released, a refused add) drops it. A courier reads
+    it to tell whether the recipient took a prompt after the hand-over (peer-steward notice pass)."""
+    state = row.get("state")
+    stamped = row.get("handed_over_at")
+    if state in _HANDED_OVER_STATES:
+        if type(stamped) in (int, float) and math.isfinite(stamped):
+            return row
+        return dict(row, handed_over_at=time.time(),
+                    **_handed_to(row, (row.get("rpc_claim") or {}).get("recipient")))
+    if state == "received" and not row.get("handed_to"):   # taken with no hand-over of this row seen before
+        return dict(row, **_handed_to(row, (row.get("exact_receiver_receipt") or {}).get("effective_recipient")))
+    if state == "pending" and "handed_over_at" in row:
+        return {key: value for key, value in row.items() if key not in ("handed_over_at", "handed_to")}
+    return row
+
+
+def _save_pending(row, *, index_seed=None):
+    row = _stamp_handover(row)
     path = _pending_path(row["ref"])
+    created = not os.path.lexists(path)
+    target = row["to"]
+    if (created and row["state"] == "pending" and target.get("harness") == "claude"
+            and _valid_transfer_endpoint(target) and _ordered_peer_row(row)):
+        # Order by creation of the pending file. Concurrent creates can still
+        # cross between this stamp and rename. Ref locks start at delivery.
+        row["created"] = time.time()
     if len(json.dumps(row, ensure_ascii=False).encode("utf-8")) > 65536:
         raise ValueError("peer-pending-oversized")
-    created = not os.path.lexists(path)
     fd, tmp = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -2441,7 +3122,7 @@ def _save_pending(row):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)  # Own temporary payload only.
-    _update_recipient_index(row, created=created)
+    _update_recipient_index(row, created=created, index_seed=index_seed)
 
 
 def bind_dispatch_notice(ref, binding):
@@ -2511,44 +3192,109 @@ def _quarantine_pending(path, expected):
         return False
 
 
+def _quarantine_unreadable(path, expected, exc):
+    """Set aside one row that failed its read for damage, and say so once.
+
+    Preserve without ack. Only the successful move diagnoses the row, so concurrent
+    callbacks and later commands do not repeat warnings. A lock or temporary I/O
+    failure proves no damage; the next ordinary callback can read it in place."""
+    if isinstance(exc, OSError) and exc.errno != errno.ELOOP:
+        return
+    if expected is not None and _quarantine_pending(path, expected):
+        ref = path.stem if re.fullmatch(r"[0-9a-f]{32}", path.stem) else "invalid-ref"
+        print(f"peer-pending-invalid ref={ref}", file=sys.stderr)
+
+
 def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False,
-                          deadline=None):
+                          deadline=None, candidates=False, also=None, later=None):
     """Rows named by a current session index, or ``None`` to take the full scan.
 
-    ``sent`` adds the rows this session sent, in the full scan's ref order.
+    ``candidates`` (a message boundary) takes the listed refs however old the index is and never
+    asks for the full scan: a new message is in the list its write put it in, and one whose index
+    write never ran is added by the runner's rebuild. ``also`` is the window whose conversation
+    this background session holds, so what was still addressed there is read from its list.
+    ``sent`` adds the rows this session sent, in the full scan's ref order; with ``later``
+    (see ``_pending_rows``) their refs go there unread. An entry marked as over is passed by.
     ``deadline`` stops reading as the full scan does; unread rows stay on disk.
     """
     dispatch_root = _recipient_index_write_root()
     if dispatch_root is None:
         return None
-    indexed = read_recipient_index(dispatch_root, recipient.get("harness"),
-                                   recipient.get("session_id"), sent=sent)
-    if not indexed.complete:
+    session = dispatch_root, recipient.get("harness"), recipient.get("session_id")
+    indexed = read_recipient_index(*session, sent=sent, candidates=candidates)
+    if not candidates and not indexed.complete:
         return None
-    received_refs = {entry["ref"] for entry in indexed}
+    received_entries = {entry["ref"]: entry for entry in indexed}
+    if candidates and also:
+        for entry in read_recipient_index(dispatch_root, "claude", also, candidates=True):
+            received_entries.setdefault(entry["ref"], entry)
+    received_refs = received_entries.keys()
     sent_refs = {entry["ref"] for entry in indexed.sent}
+    order = None
+    if candidates and recipient.get("harness") == "claude":
+        # Read old index entries without a timestamp before the new ones.
+        created = {entry["ref"]: entry.get("created") for entry in [*indexed.sent, *received_entries.values()]}
+
+        def order(ref):
+            stamp = created[ref]
+            age_key = stamp if type(stamp) in (int, float) and math.isfinite(stamp) else -math.inf
+            return ref not in received_refs, age_key, ref
+
     rows = []
-    for ref in sorted(received_refs | sent_refs):
+    ended = {}
+    only_sent = [] if later is None else sorted(sent_refs - received_refs, key=order)
+    duties = None if later is None else _message_duties()
+    now = time.time()
+    receiver = [recipient.get("harness"), recipient.get("session_id")]
+    for ref in sorted(received_refs if later is not None else received_refs | sent_refs, key=order):
         if deadline is not None and time.monotonic() >= deadline:
             break
+        over = ref in received_refs and _ended_index_entry(received_entries[ref], pending)
+        if ref not in sent_refs and (over or candidates and _skip_claude_hook_hint(
+                received_entries[ref], receiver, pending, now)):
+            continue
+        if over and later is not None:
+            only_sent.append(ref)
+            continue
+        path, expected = pending / (ref + ".json"), None
         try:
+            if candidates:
+                expected = path.lstat()
             row = _read_pending(ref, roots=roots() if callable(roots) else roots)
         except UnsupportedPendingSchema:
             # A newer schema is another reader's; its bytes stay in place.
             continue
-        except (OSError, ValueError):
-            # The index named a row this reader cannot verify right now. Fall
-            # back to the full scan, which owns quarantine and retry semantics.
+        except (OSError, ValueError) as exc:
+            if candidates:
+                _quarantine_unreadable(path, expected, exc)
+                continue
+            # The full scan owns quarantine and retry semantics.
             return None
         if not row or row["state"] == "received":
             continue
-        if ref in received_refs and not _same_transfer_session(
-                pending_delivery_recipient(row), recipient):
+        incoming = ref in received_refs and _same_transfer_session(
+            pending_delivery_recipient(row, read_context=read_context, asker=recipient), recipient)
+        outgoing = ref in sent_refs and _same_transfer_session(row.get("from"), recipient)
+        if candidates:
+            if not (incoming or outgoing):
+                continue
+        elif (ref in received_refs and not incoming) or (ref in sent_refs and not outgoing):
             return None
-        if ref in sent_refs and not _same_transfer_session(row.get("from"), recipient):
-            return None
-        if not _registered_delivery_settled(row, read_context=read_context):
+        if later is not None:
+            over = incoming and _hand_over_ended(row, recipient, duties, read_context=read_context)
+            if over:
+                ended[ref] = received_entries[ref]["mtime_ns"]
+            if outgoing and (over or not incoming):
+                only_sent.append(ref)
+                continue
+            if over:
+                continue
+        if (not _delivery_settled(row, read_context=read_context)
+                and (outgoing or not _closed_undeliverable(row))):
             rows.append(row)
+    _mark_ended_entries(recipient, ended)
+    if later is not None:
+        later.extend(only_sent)
     return rows
 
 
@@ -2558,8 +3304,12 @@ def _scan_markers(recipient, sender):
     A row names its sender in ``from`` and its recipient in ``to`` or
     ``bound_to``; only a steward-watch notice can reach a confirmed successor
     whose id it does not carry, and such a row always carries a
-    ``peer-watch:`` ref. ``None`` (scan every row in full) when an endpoint has
-    no plain session id to look for.
+    ``peer-watch:`` ref. A peer-request row reaches its recipient the same
+    way — through the request lineage's confirmed successor — and always
+    carries a ``peer-request:`` ref, so both markers make a recipient scan
+    read those rows in full and let the lineage follow decide. ``None``
+    (scan every row in full) when an endpoint has no plain session id to
+    look for.
     """
     markers = []
     for endpoint in (recipient, sender):
@@ -2572,7 +3322,7 @@ def _scan_markers(recipient, sender):
     if not markers:
         return None
     if recipient is not None:
-        markers.append(b"peer-watch:")
+        markers.extend(_FOLLOWING_MARKERS)
     return tuple(markers)
 
 
@@ -2580,14 +3330,26 @@ _SCAN_MARKER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 
 
 def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=False, received_match=None,
-                  deadline=None, ref=None):
+                  deadline=None, ref=None, indexed_candidates=False, index_seed=None, later=None):
     """Retained rows for ``recipient``/``sender`` (every row when neither is given),
     or only the rows whose ``refs`` carry ``ref`` (a ``peer-watch:<id>`` settle).
+    One the runner closed as undeliverable is listed for its sender, not for its recipient.
 
     ``deadline`` (a ``time.monotonic()`` value) bounds a hook boundary's scan:
     once it passes, the scan stops and yields nothing more. Rows it did not
     reach stay exactly as they are on disk, so the next boundary, the Stop
     path or the runner still delivers them; a stopped scan publishes no index.
+
+    A deferred send can collect recipient hints in ``index_seed`` (session key,
+    entries) during its strict intent lookup, alongside the ordinary results.
+
+    ``indexed_candidates`` is a message boundary's read: only what the session's
+    index lists, however old it is (`_indexed_pending_rows`), never every row.
+
+    ``later`` (a list) makes this the listing a boundary hands messages over from: only
+    rows for ``recipient`` come back, the refs of the rows it only sent go to ``later``
+    for the caller to read afterwards, and a row that is over for the recipient
+    (``_hand_over_ended``) is passed by and marked so in its index.
     """
     # Every row of one scan reads the same ledger roots; resolving them per row
     # cost seconds on each prompt once a few thousand rows had accumulated.
@@ -2610,8 +3372,8 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     # The session index is discovery for the non-strict recipient call
     # (`pending_messages`) and for one session's own received-or-sent call
     # (`emit_peer_context`). Intent reuse, sender-only or mixed-session scans
-    # and the full scans keep reading every row, and a missing/stale index
-    # falls back to that same full scan below.
+    # and the full scans keep reading every row. Outside a boundary, a missing
+    # or stale index falls back to that same full scan below.
     use_index = (recipient is not None and not strict and ref is None
                  and (sender is None or _same_transfer_session(sender, recipient)))
     # A background session that holds a window's conversation also takes the rows still
@@ -2622,9 +3384,10 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
               if recipient is not None and not strict and ref is None
               and isinstance(recipient, dict) and recipient.get("harness") == "claude"
               and isinstance(recipient.get("session_id"), str) else None)
-    if origin:
+    if origin and not indexed_candidates:
         use_index = False
-    if (use_index and recipient.get("harness") == "claude" and isinstance(recipient.get("session_id"), str)
+    if (use_index and not indexed_candidates and recipient.get("harness") == "claude"
+            and isinstance(recipient.get("session_id"), str)
             and _parked_link("successor", recipient["session_id"])):
         # While this window's conversation is held elsewhere, the rows it still names but its
         # background session took are not in this scan; an index published now would look
@@ -2633,7 +3396,9 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     if use_index:
         indexed = _indexed_pending_rows(pending, recipient, roots=roots,
                                         read_context=read_context,
-                                        sent=sender is not None, deadline=deadline)
+                                        sent=sender is not None, deadline=deadline,
+                                        candidates=indexed_candidates,
+                                        also=origin["viewer_sid"] if origin else None, later=later)
         if indexed is not None:
             for row in indexed:
                 yield row
@@ -2648,6 +3413,8 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     observed = [] if use_index else None
     observed_sent = [] if use_index else None
     verified_all = True
+    ended = {}
+    duties = None if later is None else _message_duties()
     # A well-formed row that names neither endpoint cannot match this filtered
     # scan, so it skips the full validation (transfer records, watch handover)
     # that cost most of a prompt once hundreds of live rows had accumulated.
@@ -2655,6 +3422,15 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     markers = None if strict else _scan_markers(recipient, sender)
     if markers is not None and origin:
         markers += (origin["viewer_sid"].encode("ascii"),)
+    if markers is not None and recipient is not None:
+        # So do the letters to the sessions this seat went on from (`_seat_recipient`).
+        # And those of the ended seats it supervises.
+        from dispatch_seat_handover import seats_before, supervised_seats
+        moves, me = _moved_seats()[0], (recipient.get("harness"), recipient["session_id"])
+        markers += tuple(sid.encode() for _harness, sid in (
+            *seats_before(moves, me), *supervised_seats(me[1], me[0], moves)))
+    asker = recipient or sender or (  # nobody else's rows are told apart below
+        dict(zip(("harness", "session_id"), index_seed[0])) if index_seed and index_seed[0] else None)
     wanted_ref = ref  # `ref` is reused below for a quarantine diagnostic
     if wanted_ref is not None:
         if recipient is not None or sender is not None:
@@ -2682,36 +3458,42 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
             continue
         except (OSError, ValueError) as exc:
             verified_all = False
-            if isinstance(exc, OSError) and exc.errno != errno.ELOOP:
-                if strict:
-                    # Preparation cannot turn unavailable retained state into
-                    # a fresh send. Keep established corruption quarantine below.
-                    raise
-                # A lock or temporary I/O failure proves no damage; the next
-                # ordinary callback can read this entry in its original place.
-                continue
-            # Preserve without ack. Only the successful move diagnoses the row,
-            # so concurrent callbacks and later commands do not repeat warnings.
-            if expected is not None and _quarantine_pending(path, expected):
-                ref = path.stem if re.fullmatch(r"[0-9a-f]{32}", path.stem) else "invalid-ref"
-                print(f"peer-pending-invalid ref={ref}", file=sys.stderr)
+            if strict and isinstance(exc, OSError) and exc.errno != errno.ELOOP:
+                # Preparation cannot turn unavailable retained state into
+                # a fresh send. Keep established corruption quarantine below.
+                raise
+            _quarantine_unreadable(path, expected, exc)
             continue
         if not row or (row["state"] == "received" and not (received_match and received_match(row))):
             continue
         if wanted_ref is not None and wanted_ref not in (row.get("refs") or ()):
             continue
-        current_recipient = pending_delivery_recipient(row)
+        current_recipient = pending_delivery_recipient(row, read_context=read_context, asker=asker)
         receiver_match = recipient is not None and _same_transfer_session(current_recipient, recipient)
         sender_match = sender is not None and _same_transfer_session(row.get("from"), sender)
+        if index_seed is not None and expected is not None and row["state"] != "received":
+            seed_key, entries = index_seed
+            for field, endpoint in (("rows", current_recipient), ("sent", row["from"])):
+                if _index_key(endpoint) == seed_key:
+                    entries[field].append(_pending_index_entry(row, expected.st_mtime_ns))
+        over = (later is not None and receiver_match
+                and _hand_over_ended(row, recipient, duties, read_context=read_context))
         if observed is not None and expected is not None:
-            entry = {"ref": row["ref"], "state": row["state"], "mtime_ns": expected.st_mtime_ns}
+            entry = _pending_index_entry(row, expected.st_mtime_ns)
             if receiver_match:
-                observed.append(entry)
+                observed.append(dict(entry, ended=True) if over else entry)
             if _same_transfer_session(row.get("from"), recipient):
                 observed_sent.append(entry)
+        if over and expected is not None:
+            ended[row["ref"]] = expected.st_mtime_ns
         if (recipient is not None or sender is not None) and not (receiver_match or sender_match):
             continue
-        if not _registered_delivery_settled(row, read_context=read_context):
+        if later is not None and (over or not receiver_match):
+            if sender_match:
+                later.append(row["ref"])
+            continue
+        if (not _delivery_settled(row, read_context=read_context)
+                and (sender_match or not receiver_match or not _closed_undeliverable(row))):
             yield row
     if observed is not None and verified_all:
         # The scan already opened every row, so publishing this session's
@@ -2720,11 +3502,32 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
         # unpublished: a partial observation is never current.
         _publish_recipient_index(pending, recipient, observed, names, sent=observed_sent,
                                  generation=generation)
+    elif use_index:
+        _mark_ended_entries(recipient, ended)
 
 
 def _same_transfer_session(left, right):
     return (isinstance(left, dict) and isinstance(right, dict)
             and all(left.get(key) == right.get(key) for key in ("harness", "session_id")))
+
+
+def _is_self_watch_notice(row):
+    """A peer-watch receipt queued to the steward itself: sender == recipient.
+
+    Such a row's overdue sender notice would be a second message about the
+    same event to the same window, so both sender-notice paths skip it; its
+    own delivery and retry are untouched. A watch ref addressed elsewhere, or
+    a self message without a watch ref, keeps the ordinary sender notice.
+    """
+    if not isinstance(row, dict) or not _same_transfer_session(row.get("from"), row.get("to")):
+        return False
+    if not usable_session_id((row.get("from") or {}).get("session_id")):
+        return False
+    refs = row.get("refs")
+    if not isinstance(refs, (list, tuple)):
+        return False
+    return any(isinstance(ref, str) and ref.startswith("peer-watch:")
+               and ref[len("peer-watch:")] for ref in refs)
 
 
 def _raw_pending_row(path):
@@ -2765,6 +3568,107 @@ def _request_withdrawn(row):
         return False
 
 
+def _request_send_held(row, recipient, *, first_input=False):
+    """Only a new OpenCode request send requires positive proof of its seal.
+
+    Keep the runner's cancellation decision separate: an unreadable record
+    means try again, never cancel the delivery duty.
+    """
+    seal = row.get("request")
+    if (first_input or recipient.get("harness") != "opencode" or row.get("state") != "pending"
+            or not isinstance(seal, dict) or seal.get("role") not in ("request", "followup")):
+        return _request_withdrawn(row)
+    try:
+        import peer_request
+        return not peer_request.current_transfer(row)
+    except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True
+
+
+def _closed_undeliverable(row):
+    """The duty of a message the runner closed because nobody was left to take it, else None.
+
+    Its sender was told it is not sent again, so no session takes it, whatever its harness.
+    Every listing asks this of every waiting row. A duty is never older than its message, so
+    one too young to have closed costs a comparison, and an older one a single small read."""
+    from peer_obligations import closed_undeliverable, undeliverable_due
+    created = row.get("created")
+    if type(created) in (int, float) and not undeliverable_due(created):
+        return None
+    return closed_undeliverable(row["ref"], peer_state_root())
+
+
+def _delivery_over(row):
+    """Whether no session may take this row any more; asked under its lock before every hand-over."""
+    return bool(_closed_undeliverable(row)) or _delivery_settled(row)
+
+
+def _message_duties():
+    """The delivery duties beside this module's own rows."""
+    from peer_obligations import ObligationStore
+    return ObligationStore(peer_state_root())
+
+
+def _message_ended(row, recipient, duties):
+    """Whether a still-pending message has nothing left to hand over to its ``recipient``.
+
+    Its request was withdrawn, or its own duty ended without a delivery: ``complete`` (a delay
+    notice whose message arrived after all) or ``cancelled``. The hand-over refuses it as well,
+    but only after a lock and a fresh reading, and at every boundary again. Where the hand-over
+    does not ask about a cancelled duty (Codex, whose ended session may be opened again; a
+    notice), such a row stays. So does one cancelled only because this same Claude or OpenCode
+    session ended: opened again, the session takes it at its next boundary."""
+    if row.get("state") != "pending":
+        return False
+    if _request_withdrawn(row):
+        return True
+    harness = recipient["harness"]
+    asks = harness == "opencode" or harness == "claude" and _ordered_peer_row(row)
+    return duties.message_delivery_terminal(
+        row, states=("complete", "cancelled") if asks else ("complete",), active_recipient=recipient)
+
+
+def _hand_over_ended(row, recipient, duties, *, read_context=None):
+    """Whether this row is over for its ``recipient`` for good, so that no listing for a
+    hand-over needs it again: a message closed or ended (``_message_ended``), or a notice whose
+    every exact record is terminal. A notice that only lost its current holder may find one again."""
+    if _closed_undeliverable(row) or _message_ended(row, recipient, duties):
+        return True
+    return ((row.get("producer_binding") or {}).get("schema") != _RUNTIME_NOTICE_SCHEMA
+            and _delivery_settled(row, read_context=read_context))
+
+
+_HANDOFF_WINDOW_GONE = "handoff-window-gone"
+
+
+def handoff_message_settled(row):
+    return (row or {}).get("handoff_settlement") == _HANDOFF_WINDOW_GONE
+
+
+def handoff_delay_settled(original_ref):
+    with contextlib.suppress(OSError, ValueError):
+        return handoff_message_settled(_read_pending(original_ref))
+    return False
+
+
+def _delivery_settled(row, *, read_context=None):
+    refs = row.get("refs") or []
+    return (handoff_message_settled(row)
+            or (len(refs) == 2 and refs[0] == "delay-notice:" + refs[1] and handoff_delay_settled(refs[1]))
+            or _registered_delivery_settled(row, read_context=read_context))
+
+
+def settle_handoff_message(ref, refs, sender, recipient):
+    """Close an obsolete handoff message through the queue writer, without a receiver receipt."""
+    with pending_lock(ref):
+        row = _read_pending(ref)
+        if (row and row["state"] != "received" and not handoff_message_settled(row)
+                and row["refs"][:len(refs)] == refs
+                and _same_transfer_session(row["from"], sender)
+                and _same_transfer_session(row["to"], recipient)):
+            _save_pending(dict(row, handoff_settlement=_HANDOFF_WINDOW_GONE))
+
+
 def _registered_delivery_settled(row, *, read_context=None):
     try:
         from peer_obligations import registered_delivery_settled
@@ -2779,26 +3683,191 @@ def _registered_delivery_settled(row, *, read_context=None):
         return False
 
 
-def pending_messages(recipient, *, deadline=None):
+def pending_messages(recipient, *, deadline=None, indexed_candidates=False):
     """Read exact SID-bound payloads through the recorded recipient lineage.
 
-    ``deadline`` bounds a hook boundary's read (see ``_pending_rows``).
+    ``deadline`` bounds a hook boundary's read and ``indexed_candidates`` keeps it to the
+    session's index (see ``_pending_rows``).
     """
     if not _valid_transfer_endpoint(recipient):
         return []
+    from peer_read_context import PeerReadContext
+    # One read-only pass: the scan and this filter follow every request row through one lineage
+    # observation and graph. Per row, a fresh session's list (no index yet) built the graph again
+    # and re-stated every session ledger: 3-4 s on the account's state, past the plugin's 1.5 s.
+    # Each transition (reserve, write, receipt) still reads its row's binding afresh.
+    read_context = PeerReadContext()
     rows = []
-    for row in _pending_rows(recipient=recipient, deadline=deadline):
-        current = pending_delivery_recipient(row)
-        if _same_transfer_session(current, recipient):
-            rows.append(row)
+    terminal_owner = None
+    if recipient["harness"] == "opencode":
+        from peer_obligations import ObligationStore
+        terminal_owner = ObligationStore()
+    with read_context.pinned_lineage():
+        for row in _pending_rows(recipient=recipient, read_context=read_context, deadline=deadline,
+                                 indexed_candidates=indexed_candidates):
+            current = pending_delivery_recipient(row, read_context=read_context, asker=recipient)
+            if _same_transfer_session(current, recipient):
+                # A still-pending row whose exact message duty already ended opens
+                # no new send and consumes no delivery-window slot; a duty that
+                # cannot be read is held for a later pass, never sent on. Rows
+                # already started (unverified/queued) keep their receipt recovery.
+                if terminal_owner is not None and row.get("state") == "pending":
+                    try:
+                        terminal = terminal_owner.message_delivery_terminal_strict(row)
+                    except (OSError, ValueError):
+                        continue
+                    if terminal:
+                        continue
+                    # A held request must not consume a slot in the first five.
+                    if row.get("request") and _request_send_held(row, recipient):
+                        continue
+                rows.append(row)
     return rows
+
+
+def _ordered_peer_row(row):
+    """An exact session sender's message with a receiver ref of its own."""
+    return (_valid_transfer_endpoint(row.get("from")) and not row.get("no_trailer")
+            and not row.get("first_input_closed")
+            and not (row.get("dispatch_notice") or row.get("dispatch_notices")))
+
+
+# The Claude shell and receive hook share this order. A native write normally
+# gets its exact receipt at prompt submission or hook flush, within this window.
+_CLAUDE_PEER_RECEIPT_WINDOW = 30.0
+_CLAUDE_PEER_WRITE_RECEIPTS = frozenset({
+    "session-shell-inflight", "claude-pty-prompt-submitted",
+    "hook-context-inflight", "hook-context-emitted",
+})
+
+
+def _claude_peer_write_stamp(row):
+    stamp = row.get("handed_over_at")
+    if (row.get("receipt") in _CLAUDE_PEER_WRITE_RECEIPTS
+            and type(stamp) in (int, float) and math.isfinite(stamp)):
+        return stamp
+    return None
+
+
+def _recent_claude_peer_write(row, now):
+    stamp = _claude_peer_write_stamp(row)
+    return stamp is not None and 0 <= now - stamp < _CLAUDE_PEER_RECEIPT_WINDOW
+
+
+def _queued_claude_hook_row(row):
+    return (row["state"] == "queued" and row.get("receipt") == "hook-context-emitted"
+            and not row.get("no_trailer"))
+
+
+def _recoverable_claude_hook_row(row, now):
+    return (_queued_claude_hook_row(row)
+            and (not _ordered_peer_row(row) or _recent_claude_peer_write(row, now)))
+
+
+def _claude_hook_hint(row):
+    """Keep when a handed-over row stops being a hook retry or an ordering predecessor."""
+    if row["state"] == "pending" or row.get("receipt") == "peer-endpoint-unverified":
+        return None  # Includes older rows which _read_pending can recover as pending.
+    ordered = _ordered_peer_row(row)
+    recoverable = _queued_claude_hook_row(row)
+    if recoverable and not ordered:
+        return None  # This existing recovery does not have an order window.
+    stamp = _claude_peer_write_stamp(row) if ordered else None
+    claim = row.get("rpc_claim")
+    hint = {"until": 0 if stamp is None else stamp + _CLAUDE_PEER_RECEIPT_WINDOW,
+            "check_mtime": bool(claim) or recoverable,
+            "sender": [row["from"].get("harness"), row["from"].get("session_id")]}
+    if (ordered and isinstance(claim, dict) and type(claim.get("pid")) is int
+            and claim["pid"] > 0 and isinstance(claim.get("start"), str)):
+        hint["owner"] = [claim["pid"], claim["start"]]
+    return hint
+
+
+def _skip_claude_hook_hint(entry, receiver, pending, now):
+    hint = entry.get("claude_hook")
+    if (entry["state"] == "pending" or not isinstance(hint, dict)
+            or type(hint.get("check_mtime")) is not bool or hint.get("sender") == receiver):
+        return False
+    until = hint.get("until")
+    if type(until) not in (int, float) or not math.isfinite(until) or now < until:
+        return False
+    owner = hint.get("owner")
+    if owner is not None:
+        from dispatch_contract import process_identity_disposition
+
+        if (not isinstance(owner, list) or len(owner) != 2 or type(owner[0]) is not int
+                or owner[0] <= 0 or not isinstance(owner[1], str)
+                or process_identity_disposition(*owner) != "dead"):
+            return False
+    if hint.get("check_mtime") is False:
+        # Without a claim or hook recovery, a handed-over row has no path
+        # back to a send. ACKs can only make it less interesting to the hook.
+        return True
+    # A released write or a retried hook can change eligibility; compare the
+    # observed row before skipping it, even if the index write was interrupted.
+    try:
+        return (pending / (entry["ref"] + ".json")).lstat().st_mtime_ns == entry["mtime_ns"]
+    except OSError:
+        return False
+
+
+def _peer_order_key(row):
+    return row["created"], row["ref"]
+
+
+def _holds_claude_peer_order(row, recipient, now):
+    claim = row.get("rpc_claim")
+    pending = row["state"] == "pending"
+    if not claim:
+        return pending or _recent_claude_peer_write(row, now)
+    from dispatch_contract import process_identity_disposition
+
+    # A dead pending claimant can be replaced by the normal ref reservation.
+    if (isinstance(claim, dict) and _same_transfer_session(claim.get("recipient"), recipient)
+            and type(claim.get("pid")) is int and claim["pid"] > 0 and isinstance(claim.get("start"), str)):
+        owner = process_identity_disposition(claim["pid"], claim["start"])
+        if owner == "live" or (pending and owner == "dead"):
+            return True
+    return not pending and _recent_claude_peer_write(row, now)
+
+
+def prior_peer_delivery(row, recipient, *, rows=None, batch_refs=(), deadline=None,
+                        native_boundary=False):
+    """Find the same Claude pair's first eligible or in-flight predecessor."""
+    if (not row or recipient["harness"] != "claude" or not _ordered_peer_row(row)
+            or not _pending_target_matches(row, recipient)):
+        return None
+    from peer_obligations import ObligationStore
+
+    order = _peer_order_key(row)
+    earlier = sorted(
+        (other for other in (pending_messages(recipient) if rows is None else rows)
+         if _peer_order_key(other) < order and other["ref"] not in batch_refs
+         and _same_transfer_session(other["from"], row["from"])
+         and _ordered_peer_row(other)),
+        key=_peer_order_key,
+    )
+    if not earlier:
+        return None
+    store = ObligationStore()
+    active_recipient = recipient if native_boundary else None
+    now = time.time()
+    for other in earlier:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if (_holds_claude_peer_order(other, recipient, now)
+                and (rows is None or _pending_target_matches(other, recipient))
+                and not _request_withdrawn(other)
+                and not store.message_delivery_terminal(other, active_recipient=active_recipient)):
+            return other
+    return None
 
 
 def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), receipt="target-form-open",
                          with_trailer=True, reference_evidence=None, first_input_process=None,
                          producer_binding=None, handoff=None, original_target=None, server=None,
                          prepared=None, namespace=None, request=None, display_line=None,
-                         private_body=False):
+                         private_body=False, transfer_ref=None):
     """A retry reuses a pending intent; ordinary sends need no preparation lock.
 
     A display form (see the block above ``_transfer_path``) is sealed only for a recipient
@@ -2847,6 +3916,11 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                 and row.get("source_sha256") == body_hash
                 and (seal == request_seal or (request_retry and isinstance(seal, dict)
                                               and seal.get("role") == "request")))
+
+    def closed_candidate(row):
+        # A booked continue closes on its arrival; its booking, asked again, still gets that ref.
+        return first_input_candidate(row) or (
+            receipt == "session-tidy-continue" and bool(refs) and row.get("refs") == list(refs))
 
     def same_request(row):
         seal = row.get("request")
@@ -2932,8 +4006,13 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
             return True
         if _valid_pane_bound_endpoint(target):
             return (target.get("harness") == recipient.get("harness")
-                    and target.get("pane_id") == recipient.get("pane_id"))
-        return (_valid_transfer_endpoint(bound) and _same_transfer_session(bound, recipient)
+                    and target.get("pane_id") == recipient.get("pane_id")
+                    and (handoff is None or same_namespace(row)))
+        if _valid_transfer_endpoint(bound) and not _same_transfer_session(bound, recipient):
+            # Another session's letter that went on to this one is the letter this one would be.
+            current = pending_delivery_binding(row, asker=recipient) or {}
+            return bool(current.get("parked_from")) and _same_transfer_session(current["recipient"], recipient)
+        return (_valid_transfer_endpoint(bound)
                 or not _unresolved_target(target)
                 and not _unresolved_target(recipient) and _same_transfer_session(bound, recipient))
 
@@ -2949,9 +4028,17 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                     and (same_request(row) or (row.get("refs", []) == list(refs)
                                               and row.get("request") == request_seal and matches_target(row))))
 
+    index_seed = None
+    if defer and _valid_transfer_endpoint(recipient):
+        # Reuse the intent walk to find predecessors and outstanding sends,
+        # including refs that a previous writer could not index.
+        index_seed = (_index_key(recipient), {"rows": [], "sent": []})
+
     def existing():
-        for row in _pending_rows(strict=True, received_match=first_input_candidate):
-            if same_intent(row):
+        for row in _pending_rows(strict=True, received_match=closed_candidate,
+                                 index_seed=index_seed):
+            # Nothing carries a closed one any more: the same words sent again are a new message.
+            if same_intent(row) and not _closed_undeliverable(row):
                 if _unresolved_target(row.get("to")) and not row.get("bound_to"):
                     # Reuse still-unresolved or submitted intents without acquiring
                     # a send/binding claim. Only a known unsent exact recovery binds.
@@ -2984,6 +4071,9 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                         associations = current.get("verified_addresses", [])
                         if association not in associations:
                             _save_pending(dict(current, verified_addresses=[*associations, association]))
+                elif row["state"] == "pending" and not _same_transfer_session(bound, recipient):
+                    # Kept for an earlier session of the seat and listed there: this send is no write.
+                    _update_recipient_index(row, created=False)
                 if prepared is not None:
                     prepared.append(row)
                 return row["text"], row["ref"]
@@ -3030,7 +4120,7 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                                           reference_evidence=reference_evidence, refs=refs,
                                           producer_binding=producer_binding, handoff=handoff,
                                           request=request, display=display,
-                                          private_body=private_body)
+                                          private_body=private_body, transfer_ref=transfer_ref)
         if len(text.encode("utf-8")) > _PENDING_BYTES:
             raise ValueError("peer-pending-body-oversized")
         pending = {"schema_version": 2 if _unresolved_target(recipient) else 1,
@@ -3060,7 +4150,10 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
             pending["body_ref"] = transfer["body_ref"]
         if transfer and isinstance(transfer.get("display"), dict):
             pending["display"] = {key: transfer["display"][key] for key in ("form", "kind", "sha256")}
-        _save_pending(pending)
+        if index_seed is not None:
+            _save_pending(pending, index_seed=index_seed)
+        else:
+            _save_pending(pending)
         if prepared is not None:
             prepared.append(pending)
         return text, ref
@@ -3086,9 +4179,13 @@ def find_pending_peer_message(body, sender, recipient, *, with_trailer=True):
     return None
 
 
+def acceptance_reply_ref(handoff_ref):
+    return hashlib.sha256(("handoff-accept:" + handoff_ref).encode()).hexdigest()[:32]
+
+
 def schedule_acceptance_reply(handoff_ref, sender, recipient):
     """One durable courier intent, including replay after receipt or a crash."""
-    ref = hashlib.sha256(("handoff-accept:" + handoff_ref).encode()).hexdigest()[:32]
+    ref = acceptance_reply_ref(handoff_ref)
     body = "[handoff] Card and referenced documents read; handoff accepted. ref=" + handoff_ref
     text = body + "\n\n(peer-from: " + sender["harness"] + " [?] ; ref=" + ref + ")"
     record = {"schema_version": 1, "message_id": ref, "from": dict(sender), "to": dict(recipient),
@@ -3123,7 +4220,7 @@ def schedule_acceptance_reply(handoff_ref, sender, recipient):
 
 
 def reserve_pending_herdr(ref, recipient, *, receipt="herdr-delivery-inflight",
-                          allow_hook_context_recovery=False, claimant=None):
+                          allow_hook_context_recovery=False, claimant=None, native_boundary=False):
     if not _valid_transfer_endpoint(recipient):
         return None
     from session_tidy_clear import peer_input_slot
@@ -3131,11 +4228,12 @@ def reserve_pending_herdr(ref, recipient, *, receipt="herdr-delivery-inflight",
         if blocked:
             return None
         return _reserve_pending_herdr(ref, recipient, receipt=receipt,
-            allow_hook_context_recovery=allow_hook_context_recovery, claimant=claimant)
+            allow_hook_context_recovery=allow_hook_context_recovery, claimant=claimant,
+            native_boundary=native_boundary)
 
 
 def _reserve_pending_herdr(ref, recipient, *, receipt,
-                           allow_hook_context_recovery=False, claimant=None):
+                           allow_hook_context_recovery=False, claimant=None, native_boundary=False):
     """Reserve an exact deferred row while retaining its pending state.
 
     Other senders and native callbacks cannot submit it again once it is
@@ -3153,9 +4251,7 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
             allow_hook_context_recovery
             and row
             and recipient.get("harness") == "claude"
-            and row.get("state") == "queued"
-            and row.get("receipt") == "hook-context-emitted"
-            and not row.get("no_trailer")
+            and _recoverable_claude_hook_row(row, time.time())
         )
         old_claim = (row or {}).get("rpc_claim") or {}
         if old_claim:
@@ -3171,15 +4267,31 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
         if (not row or (row["state"] != "pending" and not recover_hook_context)
                 or not _pending_target_matches(row, recipient)):
             return None
-        if _request_withdrawn(row):
+        if _request_send_held(row, recipient):
             return None
-        if _registered_delivery_settled(row):
+        if _delivery_over(row):
             return None
+        active_recipient = recipient if native_boundary else None
+        if (recipient["harness"] == "claude" and receipt in {"session-shell-inflight", "hook-context-inflight"}
+                and _ordered_peer_row(row)):
+            # Recheck under the ref lock shared with delivery cancellation.
+            from peer_obligations import ObligationStore
+            if ObligationStore().message_delivery_terminal(row, active_recipient=active_recipient):
+                return None
+        elif recipient["harness"] == "opencode":
+            # A strict read under the ref lock holds an unreadable duty for the next pass.
+            from peer_obligations import ObligationStore
+            try:
+                if ObligationStore().message_delivery_terminal_strict(row, active_recipient=active_recipient):
+                    return None
+            except (OSError, ValueError):
+                return None
         claim = {"token": secrets.token_hex(16), "pid": claimant.get("pid"),
                  "start": claimant.get("start"), "receipt": receipt,
                  "recipient": _rpc_claim_recipient(recipient)}
-        _save_pending(dict(row, rpc_claim=claim))
-        return dict(row, rpc_claim=claim)
+        fixed = _fix_delay_header(row, recipient)
+        _save_pending(dict(fixed, rpc_claim=claim))
+        return dict(fixed, rpc_claim=claim)
 
 
 def _registered_submission_current(row):
@@ -3193,7 +4305,7 @@ def _registered_submission_current(row):
     return registered_submission_current(row, original_body=body)
 
 
-def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None):
+def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None, native_boundary=False):
     """Mark an exact reserved pending transfer unverified immediately before I/O.
 
     """
@@ -3216,20 +4328,31 @@ def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None):
             and current.get("receipt") == "hook-context-emitted"
             and receipt == "hook-context-inflight")
         exact_recipient = (_rpc_claim_recipient(recipient) == claim.get("recipient"))
+        opencode_terminal = False
+        if current and recipient.get("harness") == "opencode" and not claim.get("first_input"):
+            # Recheck after reserving under the same ref lock as cancellation.
+            # First-input claims keep their existing policy.
+            from peer_obligations import ObligationStore
+            try:
+                opencode_terminal = ObligationStore().message_delivery_terminal_strict(
+                    current, active_recipient=recipient if native_boundary else None)
+            except (OSError, ValueError):
+                opencode_terminal = True
         if (not current or (current.get("state") != "pending" and not recover_hook_context)
                 or current.get("rpc_claim") != claim
                 or not exact_recipient
                 or (not claim.get("first_input")
                     and not _pending_target_matches(current, recipient))
-                or _registered_delivery_settled(current)
-                or _request_withdrawn(current)):
+                or _delivery_over(current)
+                or _request_send_held(current, recipient, first_input=claim.get("first_input"))
+                or opencode_terminal):
             # A request revision cancelled or superseded after its reservation is
             # not written; this is the same pending lock a cancel reads it under.
             return None
         if not _registered_submission_current(current):
             return None
-        updated = dict(current, state="unverified", receipt=receipt or claim.get("receipt")
-                       or "delivery-inflight")
+        updated = _fix_delay_header(dict(current, state="unverified", receipt=receipt or claim.get("receipt")
+                       or "delivery-inflight"), recipient)
         _save_pending(updated)
         return updated
 
@@ -3255,6 +4378,21 @@ def mark_pending_queued(ref, *, receipt="delivery-observed"):
                 or not row.get("rpc_claim")):
             return False
         _save_pending(dict(row, state="queued", rpc_claim=None, receipt=receipt))
+        return True
+
+
+def close_arrived_continue(ref, recipient):
+    """Close the typed session-tidy continue that its own session's prompt hook just saw arrive.
+
+    It carries no trailer, so no receiver names its ref: this arrival is its only receipt. The
+    session wrote it to itself, so nothing is announced. A row not typed yet keeps its carrier."""
+    with pending_lock(ref, wait_until=time.monotonic() + _RECEIVE_LOCK_WAIT_S):
+        row = _read_pending(ref)
+        if (not row or not row.get("no_trailer") or not _same_transfer_session(row["to"], recipient)
+                or row.get("receipt") not in ("claude-pty-prompt-inflight", "claude-pty-continue-submitted")):
+            return False
+        _save_pending(dict(row, state="received", text=None, rpc_claim=None,
+                           receipt="prompt-hook", received_at=time.time()))
         return True
 
 
@@ -3315,26 +4453,65 @@ def release_unstarted_pending_write(row, *, receipt="herdr-not-started"):
         return True
 
 
-def note_pending_hold(ref, hold):
+_HELD_DETAIL = {"step": str, "state": str, "empty": bool, "refused": str, "saw": str}
+
+
+def note_pending_hold(ref, hold, detail=None):
     """Keep on a still-pending row why its receiving window holds it (``held``), for the sender.
 
     ``hold`` is the receiving host's word (``session_shell._hold``) or ``no-shell``; ``""``
-    clears it. Written only when it changes, so an unchanged pass rewrites nothing."""
+    clears it. ``detail`` is what that refusal read (``session_shell._held_detail``: the step
+    that refused, the host's ``state`` and ``empty``, what it saw beside the text, an inject's own
+    refusal), so a later reader can tell the causes apart; only its known short fields are kept.
+    ``first`` keeps the first reason and its time once another one follows it (12-23: a message kept
+    out for an hour by its input box read `busy`, for a turn began just before it went in). Written
+    only when it changes, so an unchanged pass rewrites nothing."""
     if not isinstance(hold, str) or len(hold) > 32:
         return False
+    extra = {key: value for key, value in (detail or {}).items()
+             if isinstance(value, _HELD_DETAIL.get(key, ())) and (not isinstance(value, str) or len(value) <= 32)}
     with pending_lock(ref):
         current = _read_pending(ref)
         if not current or current.get("state") != "pending":
             return False
-        if ((current.get("held") or {}).get("reason") or "") == hold:
+        held = current.get("held") or {}
+        if ((held.get("reason") or "") == hold
+                and (not hold or {key: held.get(key) for key in _HELD_DETAIL if key in held} == extra)):
             return True
         row = dict(current)
         if hold:
-            row["held"] = {"reason": hold, "at": time.time()}
+            first = held.get("first") or (
+                {"reason": held["reason"], "at": held.get("at")} if held.get("reason") not in (None, hold) else None)
+            row["held"] = {"reason": hold, "at": time.time(), **extra, **({"first": first} if first else {})}
         else:
             row.pop("held", None)
         _save_pending(row)
         return True
+
+
+def note_prompt_miss(ref, reason):
+    """Keep on a still-pending row why a native boundary of its own session did not carry it.
+
+    ``claimed``: another live process held its reservation (a courier's inject in flight);
+    ``reserve-refused``: the reservation was turned away otherwise (the session's input slot);
+    ``not-current``: its delivery authority did not hold at the write. Written only when the
+    reason changes; never fails the boundary (12-11: a person's prompt did not carry a held
+    answer, and nothing said why)."""
+    try:
+        with pending_lock(ref):
+            current = _read_pending(ref)
+            if not current or current.get("state") != "pending":
+                return False
+            if reason == "reserve":
+                # Another live process holds its reservation (a courier's inject in flight), or the
+                # session's input slot or the row's own state turned the reservation away.
+                reason = "claimed" if current.get("rpc_claim") else "reserve-refused"
+            if (current.get("prompt_miss") or {}).get("reason") == reason:
+                return True
+            _save_pending(dict(current, prompt_miss={"reason": reason, "at": time.time()}))
+            return True
+    except (OSError, ValueError, BlockingIOError):
+        return False
 
 
 def release_unsent_herdr_claim(row, *, receipt="target-form-open"):
@@ -3428,7 +4605,7 @@ def _promote_prior_codex_rows(ref, *, timeout, start_interrupted):
     if not recipient or recipient.get("harness") != "codex" or not recipient.get("session_id"):
         return []
     candidates = []
-    for other in _pending_rows(sender=row["from"]):
+    for other in _pending_rows(recipient=recipient):
         receipt = other.get("receipt")
         if (other["ref"] != ref
                 and _same_transfer_session(other.get("from"), row["from"])
@@ -3456,7 +4633,7 @@ def _promote_prior_codex_rows(ref, *, timeout, start_interrupted):
 
 
 def deliver_pending_codex(ref, *, timeout=1.0, start_interrupted=False, _promote_prior=True,
-                          before_submit=None, before_first_add=None):
+                          before_submit=None, before_first_add=None, submitted_only=False):
     """Deliver one pending Codex peer row, older same-sender rows first.
 
     ``start_interrupted`` is the sender-side screen evidence for an interrupted
@@ -3464,17 +4641,20 @@ def deliver_pending_codex(ref, *, timeout=1.0, start_interrupted=False, _promote
     ``False`` (no screen evidence). Only ``True`` may start the queued item.
     ``before_submit`` repeats a caller's existing native identity check at the
     add/steer boundary. It does not authorize an interrupted restart.
+    ``submitted_only`` observes a row already handed over; one not submitted yet stays its submitter's.
     """
     promoted = _promote_prior_codex_rows(
-        ref, timeout=timeout, start_interrupted=start_interrupted) if _promote_prior else []
-    options = {key: fn for key, fn in (("before_submit", before_submit), ("before_first_add", before_first_add)) if fn}
+        ref, timeout=timeout, start_interrupted=start_interrupted) if _promote_prior and not submitted_only else []
+    options = {key: value for key, value in (("before_submit", before_submit), ("before_first_add", before_first_add),
+                                             ("submitted_only", submitted_only)) if value}
     outcome = _deliver_pending_codex_row(ref, timeout=timeout, start_interrupted=start_interrupted, **options)
     if promoted:
         outcome["promoted"] = promoted
     return outcome
 
 
-def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit=None, before_first_add=None):
+def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit=None, before_first_add=None,
+                               submitted_only=False):
     """Claim/publish briefly; all external RPC runs outside metadata locks."""
     import codex_queue_delivery
     from codex_queue_delivery import send_at_least_once, QueueDeliveryError
@@ -3498,9 +4678,13 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             _observe_continue_receipt(recipient or {}, ref)
             _ack_registered_delivery(row)
             return {"status": "received", "reason": "exact-peer-ref"}
+        if submitted_only and row["state"] == "pending":
+            return {"status": "pending", "reason": "peer-not-submitted"}
         if _request_withdrawn(row):
             return {"status": "not-required", "reason": "request-withdrawn"}
-        if _registered_delivery_settled(row):
+        if _closed_undeliverable(row):
+            return {"status": "not-required", "reason": "closed-undeliverable"}
+        if _delivery_settled(row):
             return {"status": "not-required", "reason": "dispatch-notice-consumed"}
         if not _valid_transfer_sender(row["from"], row.get("producer_binding"),
                                       recipient, row.get("refs")) or not recipient:
@@ -3518,17 +4702,25 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             if (not isinstance(claim, dict) or type(claim.get("pid")) is not int
                     or process_identity_disposition(claim["pid"], claim.get("start", "")) != "dead"):
                 return {"status": "unverified", "reason": "peer-native-inflight"}
-        claim = {"token": token, "pid": os.getpid(), "start": process_start_ticks(os.getpid())}
+        claim = {"token": token, "pid": os.getpid(), "start": process_start_ticks(os.getpid()),
+                 "recipient": _rpc_claim_recipient(recipient)}
+        row = _fix_delay_header(row, recipient)
         _save_pending(dict(row, rpc_claim=claim))
-        steer = _codex_steer_eligible(row)
-        if row.get("codex_first_input"):
-            steer = start_interrupted = False
+        can_steer = not row.get("codex_first_input")
+        if not can_steer:
+            start_interrupted = False
         steer_turn = row.get("steer_turn_id")
         if (row.get("receipt") not in {"native-steer-accepted", "native-steer-inflight"}
                 or not isinstance(steer_turn, str) or not steer_turn):
             steer_turn = None
 
     first_attempt = False
+    first_input_process = pending_first_input_process(row) if row.get("handoff") else None
+
+    def check_window_owner():
+        if first_input_process is not None and not _first_input_process_is_current(
+                first_input_process, recipient["session_id"]):
+            raise QueueDeliveryError("target-native-process-changed")
 
     def before_add(*, first_input=False):
         nonlocal first_attempt
@@ -3538,6 +4730,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             before_first_add()
         elif before_submit is not None:
             before_submit()
+        check_window_owner()
         if not message_answer_submission_current(row):
             raise QueueDeliveryError("question-current-session-unverified")
         with pending_lock(ref):
@@ -3548,7 +4741,12 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
                 # Cancelled or superseded since the check above: not handed over.
                 # A cancel reads this row under this same lock after it is recorded.
                 raise QueueDeliveryError("request-withdrawn-before-add")
-            if not _registered_submission_current(current):
+            submission = current
+            if steer_answer and current.get("receipt") == "native-steer-inflight":
+                # The transport reaches this fallback only after a definite steer
+                # refusal. Recheck first-write authority under the same claim.
+                submission = dict(current, state=row["state"])
+            if not _registered_submission_current(submission):
                 raise QueueDeliveryError("peer-dispatch-recipient-changed-before-add")
             current = {key: value for key, value in current.items() if key != "steer_turn_id"}
             if first_input:
@@ -3559,6 +4757,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
         from peer_obligations import message_answer_submission_current
         if before_submit is not None:
             before_submit()
+        check_window_owner()
         if not message_answer_submission_current(row):
             raise QueueDeliveryError("question-current-session-unverified")
         with pending_lock(ref):
@@ -3574,6 +4773,15 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
 
     error = None
     try:
+        steer_answer = False
+        producer = row.get("producer_binding") or {}
+        if (can_steer and row["state"] == "pending"
+                and producer.get("schema") == _SESSION_NOTICE_PRODUCER_SCHEMA):
+            from peer_obligations import message_question_bindings
+            # The verifier skips unproved members. Require a verified answer for
+            # every sealed notice on this first native submission.
+            steer_answer = len(message_question_bindings(row)) == len(producer["records"])
+        steer = steer_answer or (can_steer and _codex_steer_eligible(row))
         path = resolve_queue_socket()
         with (codex_queue_delivery.DeliverySession(path, timeout=timeout) if before_first_add
               else contextlib.nullcontext()) as session:
@@ -3583,7 +4791,8 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
                 retry_ambiguous=False, allow_add=row["state"] == "pending", require_message_match=True,
                 before_add=before_add, steer=steer, owned_queue_only_restart=True,
                 **({"before_first_add": lambda: before_add(first_input=True), "session": session} if session else {}),
-                observe_turn=True, steer_turn_id=steer_turn, before_steer=before_steer)
+                observe_turn=True, steer_turn_id=steer_turn, before_steer=before_steer,
+                **({"queue_on_steer_refusal_read_failure": True} if steer_answer else {}))
     except (QueueDeliveryError, OSError, ValueError, RuntimeError) as exc:
         error = exc
 
@@ -3695,12 +4904,9 @@ def _arrived_body_variants(text, transfer_ref=None):
     if transfer_ref:
         # Delivery metadata is outside the seal. Accept only the one known
         # prefix for this ref, also inside a runtime paste wrapper.
-        prefix = re.compile(
-            r"\A\[지연 전달 — 원래 보낸 시각 \d{4}-\d{2}-\d{2} \d{2}:\d{2}, "
-            r"약 [1-9]\d*시간 지연\] \(ref " + re.escape(transfer_ref[:8]) + r"\)\n")
         for value in list(variants):
-            match = prefix.match(value)
-            if match:
+            match = _DISPLAY_DELAY_PREFIX_RE.match(value)
+            if match and match.group("ref8") == transfer_ref[:8]:
                 body = value[match.end():]
                 variants.extend((body, body.rstrip(), body.strip()))
     return variants
@@ -3760,8 +4966,7 @@ def _parse_peer_trailer_core(text, recipient=None, *, include_ref=False):
                             and (pending is None or not isinstance(transfer_refs, list)
                                  or transfer_refs == pending_refs)):
                         current = pending_delivery_binding(
-                            {"to": target, "refs": refs, "created": (pending or {}).get("created")},
-                            include_acked=True)
+                            pending or {"to": target, "refs": refs}, include_acked=True, asker=recipient)
                         target_matches = bool(current and _same_transfer_session(
                             current.get("recipient"), recipient))
             elif _valid_pane_bound_endpoint(target) or _unresolved_target(target):
@@ -3864,7 +5069,7 @@ def prompt_origin(text, harness, session_id):
         if (producer is not None or sender.get("harness") not in {"claude", "codex", "opencode"}
                 or not sender.get("session_id")):
             return None
-        return {**base, "kind": "peer", "name": sender.get("name") or sender["session_id"],
+        return {**base, "kind": "peer", "name": server_sender_name(sender) or sender["session_id"],
                 "sender_harness": sender["harness"], "sender_session_id": sender["session_id"]}
 
     if harness != "claude":
@@ -4338,7 +5543,10 @@ def _received_delivery_text(row, original_text=None):
 
 
 def _ack_registered_delivery(received, *, message_obligation=True):
+    """What every carrier does with a row it has just saved, or finds, as received."""
     registered = False
+    with contextlib.suppress(Exception):    # the receipt already stands
+        _settle_supervisor_receipt(received)
     try:
         from peer_obligations import (acknowledge_registered_delivery,
                                       acknowledge_session_notice_delivery)
@@ -4395,7 +5603,8 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                           if isinstance(item, str) and item.startswith("peer-watch:")]
             recipient_binding = pending_delivery_binding(current, include_acked=True)
             if (recipient_binding is None and not watch_refs
-                    and _valid_pane_bound_endpoint(current.get("to") or {})):
+                    and (_valid_pane_bound_endpoint(current.get("to") or {})
+                         or evidence.get("kind") == "recipient-never-found")):
                 recipient_binding = {"recipient": dict(current["to"]), "watches": []}
             saved_binding = evidence.get("recipient_binding")
             if (recipient_binding is None
@@ -4407,23 +5616,42 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                 if (effective.get("session_id") != evidence.get("session_id")
                         or effective.get("harness") != evidence.get("harness")):
                     return "changed"
-            elif evidence.get("kind") == "recipient-session-ended":
+            elif evidence.get("kind") == "recipient-never-found":
+                if effective.get("session_id") is not None:
+                    return "changed"
+                if evidence.get("address"):
+                    # The pass looked it up in a table it read before its other duties.
+                    import peer_address
+                    server = evidence.get("server")
+                    if not peer_address.nobody_at(*peer_address.resolve(
+                            evidence["address"], server=None if server == "default" else server,
+                            namespace=evidence.get("namespace"))):
+                        return "changed"
+                if original_process is not None:
+                    # The window's own native can still make the session while it runs.
+                    from dispatch_contract import process_identity_disposition
+                    if process_identity_disposition(
+                            original_process["pid"], original_process["start"]) != "dead":
+                        return "unknown"
+            elif evidence.get("kind") in {"recipient-session-ended", "recipient-ended-with-successor"}:
                 if (effective.get("session_id") != evidence.get("session_id")
                         or effective.get("harness") != evidence.get("harness")
                         or evidence.get("lifetime") != "ended"):
                     return "changed"
+                replaced = evidence["kind"] == "recipient-ended-with-successor"
                 try:
-                    from peer_steward_native import native_lifetime
-                    if native_lifetime(effective.get("harness"),
-                                       effective.get("session_id")) != "ended":
-                        return "unknown"
+                    # The lineage answers first: a session with a confirmed successor is refused
+                    # (until the message is too old to wait for it) without the fresh process
+                    # walk its end proof takes.
                     import dispatch_seat_handover as handover
                     graph = handover.lineage_graph()
                     _end, disposition = handover._chain_end(
                         graph, effective.get("harness"), effective.get("session_id"))
-                    if disposition == "successor":
-                        return "changed"
-                    if disposition != "self":
+                    if disposition != ("successor" if replaced else "self"):
+                        return "changed" if disposition in {"self", "successor"} else "unknown"
+                    from peer_steward_native import native_lifetime
+                    if native_lifetime(effective.get("harness"),
+                                       effective.get("session_id")) != "ended":
                         return "unknown"
                 except Exception:
                     return "unknown"
@@ -4437,7 +5665,7 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                 if original_process is None:
                     return "unknown"
                 try:
-                    namespace = os.readlink("/proc/self/ns/pid")
+                    namespace = process_namespace_identity()
                     from dispatch_contract import process_identity_disposition
                     if (original_process.get("pid_namespace") != namespace
                             or evidence.get("process") != original_process
@@ -4458,7 +5686,7 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                 duty_id, expected_revision=expected_revision, ref=ref,
                 body_digest=current.get("body_sha256"), identity=identity,
                 message=current, evidence=evidence)
-            if result and result.get("state") == "cancelled":
+            if result and result.get("state") in {"cancelled", "cleanup-pending"}:
                 return "cancelled"
             return "changed"
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
@@ -4466,9 +5694,11 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
 
 
 def _ordinary_receiver_guidance():
-    return ("Peer request: do the requested work now; an acknowledgement alone is not completion. "
-            "Reply once with the result (notices need no reply). If part must wait, say so in one line "
-            "and keep working on it in this turn or the registered continuation.")
+    return notice_text.text(
+        "notice.peer.ordinary",
+        "A message from another session. If it asks for work, do that work and reply once with the "
+        "result; an acknowledgement alone is not completion. If it only informs, go on with your own "
+        "work without replying.")
 
 
 def _exact_receiver_evidence(ref, transfer, pending, recipient, *, roots=None):
@@ -4493,11 +5723,7 @@ def _exact_receiver_evidence(ref, transfer, pending, recipient, *, roots=None):
             return None
         refs = transfer_refs
     target = transfer.get("to") or {}
-    binding = (pending_delivery_binding(pending, include_acked=True)
-               if (_valid_pane_bound_endpoint(target) or _unresolved_target(target)) and pending is not None
-               else pending_delivery_binding(
-                   {"to": target, "refs": refs, "created": (pending or {}).get("created")},
-                   include_acked=True))
+    binding = pending_delivery_binding(pending or {"to": target, "refs": refs}, include_acked=True, asker=recipient)
     if not isinstance(binding, dict):
         return None
     effective = binding.get("recipient") or {}
@@ -4564,17 +5790,22 @@ def _reference_target_matches(record, recipient, ref):
 
 def _inline_verified_reference(payload, *, identity_matches):
     if identity_matches:
-        lead = ("The receiver's current runtime does not establish model access to the referenced path. "
-                "The complete verified source is supplied in this prompt context. Do not act on the bounded "
-                "preview; use the complete source below and apply its final constraints. "
-                "Transport receipt does not establish source reading, execution, or typed handoff acceptance.\n\n")
-        tail = "\n\n[End of verified complete peer source.]"
+        lead = notice_text.text(
+            "notice.peer.inline_verified",
+            "The receiver's current runtime does not establish model access to the referenced path. "
+            "The complete verified source is supplied in this prompt context. Do not act on the bounded "
+            "preview; use the complete source below and apply its final constraints. "
+            "Transport receipt does not establish source reading, execution, or typed handoff acceptance.\n\n")
+        tail = notice_text.text("notice.peer.inline_verified_end", "\n\n[End of verified complete peer source.]")
     else:
-        lead = ("The transfer's exact recipient no longer matches this runtime/session. The verified original "
-                "is included for the existing owner continuation to recover, but do not execute it in this "
-                "session or act on the preview. The sealed identity and retry state remain unchanged; this "
-                "callback does not acknowledge original consumption or typed handoff acceptance.\n\n")
-        tail = "\n\n[End of verified original. Do not execute it in this mismatched session.]"
+        lead = notice_text.text(
+            "notice.peer.inline_mismatch",
+            "The transfer's exact recipient no longer matches this runtime/session. The verified original "
+            "is included for the existing owner continuation to recover, but do not execute it in this "
+            "session or act on the preview. The sealed identity and retry state remain unchanged; this "
+            "callback does not acknowledge original consumption or typed handoff acceptance.\n\n")
+        tail = notice_text.text("notice.peer.inline_mismatch_end",
+                                "\n\n[End of verified original. Do not execute it in this mismatched session.]")
     return lead + payload["body"] + tail
 
 
@@ -4587,8 +5818,10 @@ def _body_reference_guidance(text, recipient):
             and "Read the complete original before acting:" in text
         )
         if looks_like_reference:
-            return ("The referenced original could not be verified because its transfer seal is missing or invalid. "
-                    "Do not act on this preview; leave the request unprocessed for its existing continuation.")
+            return notice_text.text(
+                "notice.peer.seal_invalid",
+                "The referenced original could not be verified because its transfer seal is missing or invalid. "
+                "Do not act on this preview; leave the request unprocessed for its existing continuation.")
         return ""
     ref, transfer = found
     if (transfer.get("body_ref") or {}).get("presentation_mode") in ("request-body", "private-answer"):
@@ -4606,17 +5839,52 @@ def _body_reference_guidance(text, recipient):
     try:
         payload = read_peer_payload(ref)
     except (OSError, ValueError, KeyError, TypeError):
-        return ("The referenced original could not be verified or read by the trusted receiver. "
-                "Do not act on this preview; leave the request unprocessed for its existing continuation.")
+        return notice_text.text(
+            "notice.peer.original_unreadable",
+            "The referenced original could not be verified or read by the trusted receiver. "
+            "Do not act on this preview; leave the request unprocessed for its existing continuation.")
     if not payload:
         return ""
     if (not identity_matches or fallback_required
             or not _codex_model_read_access(recipient)):
         return _inline_verified_reference({**payload, "target": transfer.get("to")},
                                           identity_matches=identity_matches)
-    return ("This peer message is only a bounded preview. Open the complete referenced file before acting, "
-            "read through its final line, and apply its later constraints. File access and receipt do not "
-            "confer session takeover authority.")
+    return notice_text.text(
+        "notice.peer.preview_only",
+        "This peer message is only a bounded preview. Open the complete referenced file before acting, "
+        "read through its final line, and apply its later constraints. File access and receipt do not "
+        "confer session takeover authority.")
+
+
+def _discussion_turn_guidance(peer_request, request_id, seal, cmds):
+    """The report commands a discussion takes at this message (12-16), or ``""`` for an ordinary request.
+
+    The turns are ``peer_request``'s (``discussion_report_kinds``): the opening of a three-session discussion is
+    answered in part (or refused), never finally; a two-session one may be answered either way; the opener's one
+    follow-up is answered finally (with what remains disputed and the evidence) or refused."""
+    try:
+        record = peer_request.load(request_id)
+        if not record or not peer_request.discussion_revision(record, seal["revision"]):
+            return ""
+        deadline = time.strftime("%H:%M", time.localtime(record["discussion_deadline"]))
+        final = peer_request.discussion_final_command(cmds["final"])
+        if seal["role"] == "followup":
+            kinds = notice_text.text("notice.peer.turn_followup", "Answer this follow-up with `{final}` or `{reject}`.",
+                                     final=final, reject=cmds["reject"])
+        elif peer_request.discussion_parent(record):
+            kinds = notice_text.text(
+                "notice.peer.turn_partial_first",
+                "Answer first in part with `{partial}` (a final answer comes after the opener's follow-up) "
+                "or `{reject}`.", partial=cmds["partial"], reject=cmds["reject"])
+        else:
+            kinds = notice_text.text(
+                "notice.peer.turn_either",
+                "Answer in part with `{partial}` (the opener may follow up once), or finally with `{final}`, "
+                "or `{reject}`.", partial=cmds["partial"], final=final, reject=cmds["reject"])
+        return notice_text.text("notice.peer.turn_closes", "It closes at {deadline}. {kinds}",
+                                deadline=deadline, kinds=kinds)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return ""
 
 
 def _request_receiver_guidance(text, recipient):
@@ -4637,13 +5905,34 @@ def _request_receiver_guidance(text, recipient):
     show = '%s %s' % (peer_request.SHOW_COMMAND, request_id)
     if seal["role"] in ("request", "followup"):
         cmds = peer_request.report_commands(request_id, seal["revision"])
-        return ("Peer request %s (revision %d) from another session. Open its sealed body with this shell "
-                "command (the line above is only a notice):\n`%s`\n"
-                "Start at your next natural pause; do not interrupt current work or the user's draft. "
-                "Report this revision with `%s` (final), `%s` (more to come) or `%s`. "
-                "A report closes only this request and is not approval, release or an answer to a user question."
-                % (request_id, seal["revision"], show, cmds["final"], cmds["partial"], cmds["reject"]))
-    return ("Peer request %s update (read only; nothing to answer). Details: `%s`" % (request_id, show))
+        turn = _discussion_turn_guidance(peer_request, request_id, seal, cmds)
+        if turn:
+            return notice_text.text(
+                "notice.peer.discussion",
+                "Peer discussion {request_id} (revision {revision}) from another session. Open its sealed body "
+                "with this shell command (the line above is only a notice):\n`{show}`\n"
+                "Start at your next natural pause; do not interrupt current work or the user's draft. {turn} "
+                "A report is not approval, release or an answer to a user question.",
+                request_id=request_id, revision=seal["revision"], show=show, turn=turn)
+        return notice_text.text(
+            "notice.peer.request",
+            "Peer request {request_id} (revision {revision}) from another session. Open its sealed body with "
+            "this shell command (the line above is only a notice):\n`{show}`\n"
+            "Start at your next natural pause; do not interrupt current work or the user's draft. "
+            "Report this revision with `{final}` (final), `{partial}` (more to come) or `{reject}`. "
+            "A report closes only this request and is not approval, release or an answer to a user question.",
+            request_id=request_id, revision=seal["revision"], show=show, final=cmds["final"],
+            partial=cmds["partial"], reject=cmds["reject"])
+    if peer_request.is_said(request_id, ref):
+        return notice_text.text(
+            "notice.peer.said",
+            "The person's own words, put into peer discussion {request_id} that you are in. Read them as said, "
+            "with the turns so far, with `{show}`, and take them up in your next answer there. They take no turn, "
+            "close nothing and approve no work or release; do not answer them separately.",
+            request_id=request_id, show=show)
+    return notice_text.text("notice.peer.update",
+                            "Peer request {request_id} update (read only; nothing to answer). Details: `{show}`",
+                            request_id=request_id, show=show)
 
 
 def receiver_guidance(text="", recipient=None, *, cwd=None):
@@ -4690,7 +5979,7 @@ def _secret_answer_agent_text(form, ref):
     whole old text, the sentence that comes with every secret answer."""
     if form == "pointer":
         return _private_answer_guidance(ref)
-    return _SECRET_ANSWER_NOTE if form == "sealed" else ""
+    return _secret_answer_note() if form == "sealed" else ""
 
 
 def _private_answer_guidance(ref):
@@ -4713,8 +6002,9 @@ def _private_answer_guidance(ref):
     if not payload:
         return ("The private answer this pointer stands for could not be verified or read by the "
                 "trusted receiver. Do not act on a guess; leave it for its existing continuation.")
-    return ("Hearting delivery (the person sees only the pointer above); the full text:\n"
-            + payload["body"] + "\n\n" + _SECRET_ANSWER_NOTE)
+    return (notice_text.text("notice.peer.delivery_pointer",
+                             "Hearting delivery (the person sees only the pointer above); the full text:")
+            + "\n" + payload["body"] + "\n\n" + _secret_answer_note())
 
 
 def _plain_receiver_guidance(text, recipient, *, cwd=None, name_sender=False):
@@ -4803,13 +6093,15 @@ def _plain_receiver_guidance(text, recipient, *, cwd=None, name_sender=False):
         import session_tidy_runner
         session_tidy_runner.validate_handoff_receiver(row, caller)
         command = " ".join((
-            'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept',
+            _HANDOFF_ACCEPT,
             shlex.quote(ref), "--harness", shlex.quote(recipient["harness"]),
             "--session-id", shlex.quote(recipient["session_id"]),
             "--cwd", shlex.quote(current_cwd),
         ))
-        return (guidance + "\n\nFor this verified cross-seat session-tidy handoff, read the card and referenced documents, "
-                "then run exactly:\n`" + command + "`")
+        return (guidance + "\n\n" + notice_text.text(
+            "notice.peer.handoff_accept",
+            "For this verified cross-seat session-tidy handoff, read the card and referenced documents, "
+            "then run exactly:") + "\n`" + command + "`")
     except Exception:
         # Guidance is advisory: unavailable or uncertain evidence must not
         # interrupt ordinary receipt, ACK, or completion handling.
@@ -4863,7 +6155,8 @@ def receiver_guidance_parts(text="", recipient=None, *, cwd=None):
             trailer = parse_peer_trailer(text, recipient, include_ref=True)
             ref = trailer.get("transfer_ref") if isinstance(trailer, dict) else None
         secret = (bool(guidance) and isinstance(ref, str) and _secret_answer_form(ref) is not None
-                  and _SECRET_ANSWER_NOTE in guidance)
+                  and any(note in guidance for note in
+                          notice_text.forms("notice.peer.secret_answer", _SECRET_ANSWER_NOTE)))
     except Exception:  # noqa: BLE001 - unreadable: the guidance keeps its ordinary life
         secret = False
     return {"guidance": "" if secret else guidance, "secret": guidance if secret else ""}
@@ -4956,9 +6249,84 @@ def _note_received_peer(text, recipient):
         pass
 
 
-def receive_peer_message(text, recipient, project="", *, summary_text=""):
+def _settle_supervisor_receipt(row):
+    """A request, or the answer to one, that a supervisor took for an ended session: its record takes the supervisor."""
+    took = ((row or {}).get("exact_receiver_receipt") or {}).get("recipient_binding") or {}
+    if (row or {}).get("state") == "received" and row.get("request") and took.get("parked_from"):
+        import peer_request
+        peer_request.take_place(row["request"], took["parked_from"], took["recipient"])
+
+
+def _settle_window_receipt(text, recipient):
+    """After a window's first input was received: its other rows and its request follow.
+
+    The session that received it is the one that input made (its native's receipt bound the
+    row). The window's rows still waiting are bound to it (``bind_window_rows``), and a request
+    sealed for the window takes it as its recipient (``peer_request.settle``). Never costs the
+    receipt; the courier and the request's next ordinary read repeat both."""
     try:
-        return _receive_peer_message(text, recipient, project, summary_text=summary_text)
+        match = list(_PEER_TRAILER_RE.finditer(expand_display_text(text, recipient) or ""))[-1:]
+        _name, separator, ref = ((match[0].group("name") or "") if match else "").rpartition("; ref=")
+        if not separator or not re.fullmatch(r"[0-9a-f]{32}", ref) or not _valid_transfer_endpoint(recipient):
+            return
+        row = _read_pending(ref)
+        proof = pending_first_input_process(row)
+        if (proof is None or row.get("state") != "received"
+                or not _same_transfer_session(pending_delivery_recipient(row), recipient)):
+            return
+        bind_window_rows(proof, recipient)
+        seal = row.get("request")
+        if isinstance(seal, dict) and seal.get("id"):
+            import peer_request
+            peer_request.settle(seal["id"])
+    except Exception:  # noqa: BLE001 - the receipt already stands
+        pass
+
+
+# What the OpenCode plugin's own pending transport (the `pending` command) writes on a row it sends
+# into its exact session: `--reserve`/`--begin-write` (in flight), the older `--claim`, and `--queued`
+# with the native message id that `--received` later checks.
+_OPENCODE_TRANSPORT_RECEIPTS = frozenset({"opencode-prompt-inflight", "context-api-inflight",
+                                          "context-api-accepted"})
+
+
+# What a session-shell window leaves on a row it types into its session (in flight, then submitted).
+_WINDOW_TYPED_RECEIPTS = frozenset({"session-shell-inflight", "claude-pty-prompt-submitted"})
+
+
+def _opencode_transport_owns_receipt(row, recipient):
+    """Is ``row`` the OpenCode plugin's own send into ``recipient``'s session?
+
+    The plugin's prompt callback starts this receive for every peer text, the plugin's own sends
+    too. The receipt of such a send is the plugin's idle observation of the persisted text
+    (`pending --received`), not this callback, so the receive leaves that one row (the ref its
+    trailer names) as it is. Any other text, a window's first input among them, is received here.
+    """
+    if (not isinstance(row, dict) or not isinstance(recipient, dict)
+            or recipient.get("harness") != "opencode"
+            or (row.get("receipt") not in _OPENCODE_TRANSPORT_RECEIPTS
+                and not row.get("actual_message_id"))):
+        return False
+    binding = pending_delivery_binding(row, include_acked=row.get("state") == "received")
+    return isinstance(binding, dict) and _same_transfer_session(binding.get("recipient"), recipient)
+
+
+# How long a receiver waits for the row lock. A prompt is received once: no later callback looks
+# at a row its window typed, so a receipt given up while the sender still writes `queued` under
+# the lock is lost. The prompt callers' own limits are longer (Claude's hook 10 s, Codex's 30 s;
+# the OpenCode plugin's `receive` child has none). A context boundary bounds its receipts together
+# (``_BOUNDARY_RECEIVE_WAIT_S``).
+_RECEIVE_LOCK_WAIT_S = 1.5
+
+
+def receive_peer_message(text, recipient, project="", *, summary_text="", wait_until=None):
+    """``wait_until`` (``time.monotonic()``) ends the wait for a held row lock before its own limit."""
+    try:
+        rc = _receive_peer_message(text, recipient, project, summary_text=summary_text,
+                                   wait_until=wait_until)
+        if rc == 0:
+            _settle_window_receipt(text, recipient)
+        return rc
     finally:
         # Decision queue writes are outside the exact receiver's pending lock.
         try:
@@ -4968,7 +6336,7 @@ def receive_peer_message(text, recipient, project="", *, summary_text=""):
             pass
 
 
-def _receive_peer_message(text, recipient, project="", *, summary_text=""):
+def _receive_peer_message(text, recipient, project="", *, summary_text="", wait_until=None):
     """Actual receiver observation; rendering a callback is never this boundary."""
     # A form-2 text is judged as the sealed old-form text it stands for.
     text = expand_display_text(text, recipient)
@@ -4987,6 +6355,7 @@ def _receive_peer_message(text, recipient, project="", *, summary_text=""):
                 if _valid_pane_bound_endpoint(original):
                     proof = pending_first_input_process(pending)
                     if (proof is None or proof["harness"] != recipient.get("harness")
+                            or pending["body_sha256"] not in _arrived_body_digests(text, candidate_ref)
                             or not _first_input_process_is_current(proof, recipient.get("session_id"))):
                         return 0
                     bound = pending_delivery_recipient(pending)
@@ -5020,8 +6389,16 @@ def _receive_peer_message(text, recipient, project="", *, summary_text=""):
         except (OSError, ValueError, KeyError, TypeError):
             # Do not receipt a reference whose original is absent or damaged.
             return 1
-    with pending_lock(ref or "legacy-receive"):
+    limit = time.monotonic() + _RECEIVE_LOCK_WAIT_S
+    with pending_lock(ref or "legacy-receive",
+                      wait_until=limit if wait_until is None else min(limit, wait_until)):
         pending = _read_pending(ref) if ref else None
+        if _opencode_transport_owns_receipt(pending, recipient):
+            if pending.get("state") == "received":
+                # A repeated callback repairs an ACK a transient failure left, as the plugin's
+                # own repeated `--received` does; the receipt it recorded stays as it is.
+                _ack_registered_delivery(pending)
+            return 0
         if not ref:
             if _exact_alias_body_is_unreadable(text, recipient):
                 return 1
@@ -5066,6 +6443,11 @@ def _receive_peer_message(text, recipient, project="", *, summary_text=""):
                             exact_receiver_receipt=proof)
             _save_pending(received)
             _ack_registered_delivery(received)
+            if (pending["state"] != "received" and recipient["harness"] == "claude"
+                    and _ordered_peer_row(pending)):
+                from peer_obligations import ObligationStore
+                from shared_readiness import wake_runner
+                wake_runner(ObligationStore().root)
             _ack_watch_refs(received, recipient, "peer-message-exact-ref")
         else:
             # Preserve both the immutable target and the effective watch holder.
@@ -5162,13 +6544,20 @@ def retry_receiver_idle(recipient, *, peer=True, permission=None):
 
 def retry_pending_codex(recipient, *, deadline=None):
     """One native receiver callback; accepted/ambiguous transfers are not resent."""
-    for row in pending_messages(recipient, deadline=deadline)[:3]:
+    duties = _message_duties()
+    # A message with nothing left to hand over takes none of the three places.
+    rows = (row for row in pending_messages(recipient, deadline=deadline, indexed_candidates=True)
+            if not _message_ended(row, recipient, duties))
+    for row in itertools.islice(rows, 3):
         if deadline is not None and time.monotonic() >= deadline:
             return  # The rest stay pending for the next callback.
         deliver_pending_codex(row["ref"], timeout=0.25)
 
 
 _LATE_CLAIM_WINDOW_S = 1.0
+# The receipts of one boundary stop waiting for a busy row this long after its claim deadline:
+# 2.0 s after spawn for OpenCode's `context` child, which its plugin kills at 2.5 s.
+_BOUNDARY_RECEIVE_WAIT_S = 1.0
 
 
 # A hook boundary whose flushed additionalContext is the recipient's own
@@ -5194,12 +6583,16 @@ def _fit_claude_context(claims, context):
     while len(claims) > 1 and len("\n\n".join(context)) > CLAUDE_CONTEXT_CHARS:
         ordinary = [claim for claim in claims if not claim.get("secret_answer")]
         row = ordinary[-1] if ordinary else claims[-1]   # a secret answer is the last to wait
-        claims.remove(row)
-        release_pending_herdr_claim(row)
-        try:
-            context.remove(row.get("shown_text", row["text"]))
-        except ValueError:
-            pass
+        # Fitting must leave a prefix of every ordered sender's claims.
+        dropped = [row]
+        if _ordered_peer_row(row):
+            dropped.extend(other for other in claims[claims.index(row) + 1:]
+                           if _ordered_peer_row(other) and _same_transfer_session(row["from"], other["from"]))
+        for other in dropped:
+            claims.remove(other)
+            release_pending_herdr_claim(other)
+            with contextlib.suppress(ValueError):
+                context.remove(other.get("shown_text", other["text"]))
     if len(claims) == 1 and len("\n\n".join(context)) > CLAUDE_CONTEXT_CHARS:
         row = claims[0]
         try:
@@ -5221,9 +6614,10 @@ def _fit_claude_context(claims, context):
             release_pending_herdr_claim(row)
             del context[index]
             return
+        reply = "\n\n" + row["reply_text"] if row.get("reply_text") else ""
         shown = overflow_pointer(row["text"], _pending_dir().parent,
-                                 max(1_000, CLAUDE_CONTEXT_CHARS - others), keep_last_lines=1)
-        if shown == row["text"] or others + len(shown) > CLAUDE_CONTEXT_CHARS:
+                                 max(1_000, CLAUDE_CONTEXT_CHARS - others - len(reply)), keep_last_lines=1) + reply
+        if shown == row["text"] + reply or others + len(shown) > CLAUDE_CONTEXT_CHARS:
             # No whole copy, or no room for the pointer: nothing is received cut.
             claims.pop()
             release_pending_herdr_claim(row)
@@ -5304,19 +6698,43 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
             return 1
         return 3
 
+    claude = recipient["harness"] == "claude"
     if recipient["harness"] == "codex":
         retry_pending_codex(recipient, deadline=deadline)
-    rows = list(_pending_rows(recipient=recipient, sender=recipient, deadline=deadline))
-    body_boundary = recipient["harness"] == "claude" or (
+    scan_deadline = deadline
+    if claude and deadline is not None:
+        # Spend only half the remaining hook time on discovery so even a
+        # partial scan can still reserve, flush and settle the rows it found.
+        scan_deadline = (time.monotonic() + deadline) / 2
+    # Only this session's own incoming rows are read before the claims. What it sent to others
+    # (``sent_refs``) concerns nothing but the late-delivery notice, which takes the time left.
+    sent_refs = []
+    rows = list(_pending_rows(recipient=recipient, sender=recipient, deadline=scan_deadline,
+                              indexed_candidates=True, later=sent_refs))
+    body_boundary = claude or (
         recipient["harness"] == "opencode" and native_delivery and event == "PostToolUse")
+    native_boundary = bool(native_delivery and event in _NATIVE_BOUNDARY_EVENTS)
     if body_boundary:
-        for row in rows:
+        candidates = sorted(rows, key=_peer_order_key)
+        batch_refs = set()
+        waiting_senders = set()
+        for row in candidates:
             if len(claims) >= claim_limit() or expired():
                 break
-            if not _same_transfer_session(pending_delivery_recipient(row), recipient):
-                continue
+            # The listing just followed each row to this session; the reservation follows it afresh.
             if recipient["harness"] == "claude" and _runtime_completion_copy(row):
                 continue
+            # A stale registered notice cannot spend a claim ahead of live
+            # messages. Ordinary peers keep their sender order and prompt-miss
+            # diagnostics. The write still checks the reserved row under lock.
+            if row.get("producer_binding") or row.get("dispatch_notice") or row.get("dispatch_notices"):
+                try:
+                    if not _registered_submission_current(row):
+                        continue
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                    continue  # Leave uncertain notices pending for another boundary.
+                if expired():
+                    break
             # The sole no-trailer context is the booked session-tidy continue;
             # ordinary peer bodies still require their exact sealed trailer.
             if row.get("no_trailer"):
@@ -5331,13 +6749,24 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 # OpenCode appends this context to the finished tool result, which its TUI may draw
                 # for the person, and a one-line form row's text is the whole old text.
                 continue
-            native_boundary = bool(native_delivery and event in _NATIVE_BOUNDARY_EVENTS)
+            if claude and _ordered_peer_row(row):
+                sender = _index_key(row["from"])
+                if sender in waiting_senders:
+                    continue
+                if prior_peer_delivery(row, recipient, rows=rows, batch_refs=batch_refs,
+                                       deadline=deadline, native_boundary=native_boundary):
+                    waiting_senders.add(sender)
+                    continue
+                if expired():
+                    break
             try:
                 claimed = reserve_pending_herdr(
                     row["ref"], recipient, receipt="hook-context-inflight",
-                    allow_hook_context_recovery=native_boundary)
+                    allow_hook_context_recovery=native_boundary, native_boundary=native_boundary)
             except BlockingIOError:
                 continue
+            if not claimed and native_boundary and row.get("state") == "pending":
+                note_prompt_miss(row["ref"], "reserve")
             if claimed:
                 shown = claimed["text"]
                 agent = _secret_answer_agent_text(secret, claimed["ref"]) if secret else ""
@@ -5351,15 +6780,45 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                     system.append(agent)
                 if secret:
                     claimed["shown_text"], claimed["secret_answer"] = shown, True
+                elif reply := _server_reply_sentence(claimed):
+                    if claude:
+                        shown += "\n\n" + reply
+                        claimed["shown_text"], claimed["reply_text"] = shown, reply
+                    else:
+                        claimed["system_text"] = reply
+                        system.append(reply)
+                prefix = None if _row_is_runtime_display(claimed) else _delay_header_for(claimed)
+                if prefix:
+                    # The header rides in front of whatever this boundary shows;
+                    # `shown_text` keeps `_fit_claude_context` able to find,
+                    # remove or replace exactly this context entry.
+                    shown = prefix + shown
+                    claimed["shown_text"] = shown
                 claims.append(claimed)
+                batch_refs.add(claimed["ref"])
                 context.append(shown)
+
+    def sent_rows():
+        roots = None
+        for ref in sent_refs:
+            if expired():
+                return
+            try:
+                roots = roots or steward_marker_roots()[0]
+                row = _read_pending(ref, roots=roots)
+            except (OSError, ValueError):
+                continue
+            if row and not _delivery_settled(row):
+                yield row
+
     now = time.time()
-    for row in rows:
+    for row in itertools.chain(rows, sent_rows()):
         try:
             age = now - float(row.get("created") or now)
         except (TypeError, ValueError):
             continue
         if (row["state"] not in {"pending", "queued", "unverified"} or row.get("sender_notice_at")
+                or _is_self_watch_notice(row)
                 or any(row["from"].get(k) != recipient[k] for k in ("harness", "session_id"))
                 or not math.isfinite(age) or age < 3600):
             continue
@@ -5370,15 +6829,28 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
         try:
             with pending_lock(row["ref"]):
                 current = _read_pending(row["ref"])
-                if (not current or current["state"] == "received" or current.get("sender_notice_at")
+                if (not current or current["state"] == "received" or _delivery_settled(current)
+                        or current.get("sender_notice_at")
+                        or _is_self_watch_notice(current)
                         or any(current["from"].get(k) != recipient[k] for k in ("harness", "session_id"))):
+                    continue
+                # The courier takes this same lock when it claims the notice.
+                from peer_obligations import ObligationStore
+                if ObligationStore().get("delay-" + row["ref"]):
+                    continue
+                if (_closed_undeliverable(current) or {}).get("state") == "cleanup-pending":
+                    continue  # The runner has closed it and is about to tell this sender itself.
+                from peer_request import suppress_sender_delay_notice
+                if suppress_sender_delay_notice(current, overdue=True):
                     continue
                 _save_pending(dict(current, sender_notice_at=now, sender_notice_receipt="context-unverified"))
         except BlockingIOError:
             continue
+        from peer_request import codex_queue_hold, hold_words
         target = row["to"].get("name") or row["to"].get("session_id") or "unknown"
+        reason = hold_words(current) if codex_queue_hold(current) else current.get("receipt") or current["state"]
         context.append("[peer-message] ref %s → %s: 1시간 이상 전달 미확인 (%s); 원문은 보존되어 있습니다."
-                       % (row["ref"][:8], target, row.get("receipt") or row["state"]))
+                       % (row["ref"][:8], target, reason))
         warnings.append(row["ref"])
         if len(warnings) >= 3:
             break
@@ -5393,16 +6865,23 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
         context.append(extra_context)
     if not context:
         return
-    if recipient["harness"] == "claude" and claims:
+    if claude and claims:
         _fit_claude_context(claims, context)
     begun = []
+    failed_senders = set()
     for row in claims:
-        writing = begin_pending_write(row, recipient=recipient,
-                                      receipt="hook-context-inflight")
+        sender = _index_key(row["from"]) if claude and _ordered_peer_row(row) else None
+        writing = (None if sender in failed_senders else
+                   begin_pending_write(row, recipient=recipient, receipt="hook-context-inflight",
+                                       native_boundary=native_boundary))
         if writing:
             begun.append(writing)
         else:
+            if sender is not None:
+                failed_senders.add(sender)
             release_pending_herdr_claim(row)
+            if native_boundary:
+                note_prompt_miss(row["ref"], "not-current")
             try:
                 context.remove(row.get("shown_text", row["text"]))
                 if row.get("system_text"):
@@ -5419,13 +6898,14 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
         output["system"] = "\n\n".join(system)
     print(json.dumps(output, ensure_ascii=False), file=stream)
     stream.flush()
+    # One wait for all the claims: a busy row must not use the time the next ones need.
+    wait_until = None if deadline is None else deadline + _BOUNDARY_RECEIVE_WAIT_S
     for row in claims:
-        native_boundary = bool(native_delivery and event in _NATIVE_BOUNDARY_EVENTS)
         if native_boundary and not row.get("no_trailer"):
             try:
                 receive_peer_message(row["text"], recipient, summary_text=(
                     "Claude native context received" if recipient["harness"] == "claude"
-                    else "OpenCode native tool context received"))
+                    else "OpenCode native tool context received"), wait_until=wait_until)
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             # Exact validation or durable receipt failure leaves the same
@@ -5438,10 +6918,14 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 receipt = "hook-context-emitted" if native_boundary else "context-emitted"
                 _save_pending(dict(current, state="queued", rpc_claim=None, receipt=receipt))
     for ref in warnings:
-        with pending_lock(ref):
-            current = _read_pending(ref)
-            if current and current["state"] in {"pending", "queued", "unverified"}:
-                _save_pending(dict(current, sender_notice_receipt="context-emitted"))
+        try:
+            with pending_lock(ref):
+                current = _read_pending(ref)
+                if current and current["state"] in {"pending", "queued", "unverified"}:
+                    _save_pending(dict(current, sender_notice_receipt="context-emitted"))
+        except BlockingIOError:
+            # The pre-flush claim still prevents duplicates. The caller can settle the rest of the hook.
+            continue
     # What the flushed context showed: the follow-through state counts a sealed
     # body from another session as a received peer request (PG-44).
     return [{"text": row.get("text") or "", "ref": row["ref"],
@@ -5484,6 +6968,54 @@ def cmd_context(args):
                       event if native else None, native_delivery=native,
                       deadline=process_started_monotonic() + _CONTEXT_CLI_BUDGET_S)
     return 0
+
+
+def _v2_pending_window(rows, receipt_after, pending_after):
+    """Share the five V2 slots between exact receipts and new work.
+
+    Check started rows in a ring by immutable ref. The cursor need not
+    still exist (the last checked row may already have settled). Keep at
+    least one slot for the oldest pending send whenever one is present.
+    """
+    pending = sorted((row for row in rows if row["state"] == "pending"), key=_peer_order_key)
+    started = [row for row in rows if row["state"] in ("queued", "unverified")]
+    started.sort(key=lambda row: (row["ref"] <= receipt_after, row["ref"]))
+    window = started[:4 if pending else 5]
+    if not pending:
+        return window
+    # Resume only after the same ordered send texts. A reservation can
+    # fix a delay header even if it is then released with the same ref.
+    # The returned hints are private to this listing and never persisted.
+    prefix = hashlib.sha256()
+
+    def advance(row):
+        fields = (row["ref"], row.get("delay_header"), row.get("text"),
+                  row.get("no_trailer"), row.get("created"))
+        prefix.update(json.dumps(fields).encode("ascii"))
+        return prefix.hexdigest()
+
+    continued = False
+    if pending_after:
+        for index, row in enumerate(pending[:-1]):
+            if advance(row) == pending_after:
+                pending = pending[index + 1:]
+                continued = True
+                break
+        else:
+            prefix = hashlib.sha256()
+    for row in pending[:5 - len(window)]:
+        window.append(dict(row, v2_prefix=advance(row), v2_continued=continued))
+    return window
+
+
+def _with_window_text(row):
+    """A listed row that this session's shell window typed, with the text it typed (``window_text``).
+
+    The window types the visible form, not the sealed ``text``, so the plugin finds the row in the
+    conversation by this. Never persisted."""
+    if row.get("state") not in ("queued", "unverified") or row.get("receipt") not in _WINDOW_TYPED_RECEIPTS:
+        return row
+    return dict(row, window_text=pasted_text(row))
 
 
 def cmd_pending(args):
@@ -5542,7 +7074,11 @@ def cmd_pending(args):
     if not claim_ref and not queued_ref and not resuming_ref and not received_ref:
         # The OpenCode idle callback itself owns delivery. Listing is side-effect
         # free so it does not recursively start another continuation decision.
-        print(json.dumps(pending_messages(recipient)[:5], ensure_ascii=False))
+        rows = pending_messages(recipient, indexed_candidates=True)
+        cursors = getattr(args, "v2_window", None)
+        if recipient["harness"] == "opencode" and cursors is not None:
+            rows = _v2_pending_window(rows, *cursors)
+        print(json.dumps([_with_window_text(row) for row in rows[:5]], ensure_ascii=False))
         return 0
     ref = claim_ref or queued_ref or resuming_ref or received_ref
     with pending_lock(ref):
@@ -5612,7 +7148,7 @@ def cmd_pending(args):
             print("null")
             return 0
         # A failed/expired callback cannot acknowledge or blindly repeat this claim.
-        claimed = dict(row, state="unverified", receipt="context-api-inflight")
+        claimed = dict(row, state="unverified", receipt="context-api-inflight", **_handed_to(row, recipient))
         _save_pending(claimed)
         print(json.dumps(claimed, ensure_ascii=False))
         return 0
@@ -5746,6 +7282,15 @@ def _steward_grant_lock(wait=10.0):
             os.close(fd)
 
 
+def _window(pane, server):
+    """A window as `peer_address.started_pane_address` qualifies it, nothing guessed: a tmux pane and its socket, else a server."""
+    import peer_address, terminal_surface  # noqa: E401
+    socket = terminal_surface.tmux_address(pane)[1]
+    server = "tmux:" + socket if socket and not str(server).startswith("tmux:") else server
+    window = server and peer_address.started_pane_address({"pane": pane, "server": server}, peer_address.caller_endpoint(server=server))
+    return window and (window, "" if server.startswith("tmux:") else server)
+
+
 def _steward_check(name, *args, **kwargs):
     """Best-effort call into ``steward_check`` (the periodic check schedule). A missing
     module or any failure there never fails a grant or a release."""
@@ -5754,6 +7299,21 @@ def _steward_check(name, *args, **kwargs):
         return getattr(steward_check, name)(*args, **kwargs)
     except Exception:
         return None
+
+
+def _check_on(harness, session_id):
+    """Put this holder's steward check on (``steward_check.register``) before its marker is
+    written; False only when that registration failed (the next grant tries again). Without the schedule
+    module or a completion carrier (``steward_check.duty_intent``) there is no check; a grant proceeds."""
+    try:
+        import steward_check
+    except ImportError:
+        return True
+    try:
+        return (steward_check.register(harness, session_id, ensure_runner=False) is not None
+                or steward_check.duty_intent(harness) is None)
+    except Exception:  # noqa: BLE001 - an unknown outcome writes no marker
+        return False
 
 
 def _has_explicit_self_entry(marker):
@@ -5787,7 +7347,8 @@ def format_steward_limited(result):
     return (f"steward=limited repo={result.get('repository') or '-'} "
             f"holders={','.join(names) or '-'} limit={result.get('limit')}\n"
             + format_steward_census(result)
-            + "\nRelease in the holder session with `steward off`; the next normal check releases proven-ended sessions.")
+            + "\nOnly sessions seen open count; to free a place, turn supervision off in one of those"
+            " sessions' panels or run `steward off` there.")
 
 
 def mark_steward(harness, session_id, to, kind, ts, source=None):
@@ -5799,7 +7360,7 @@ _SEAT_UNRESOLVED = object()
 
 
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
-                  steward_seat=_SEAT_UNRESOLVED):
+                  steward_seat=_SEAT_UNRESOLVED, admit=None, chosen=None, same=None):
     """Raise (or extend) the session's steward marker with one evidence entry.
 
     ``source`` is required and says why the entry counts (`explicit` | `watch` |
@@ -5807,20 +7368,37 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     nothing, so no send path can raise the flag by accident again. Every entry carries
     its ``source`` so the reader can show the grounds.
 
-    New holders are limited by the repository census; unknown holders count.
+    New holders are limited by the repository census, which counts only sessions seen open.
     The existing grant lock serializes the census and marker write. ``steward_seat`` is the caller's already-proven seat (a dict with
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
+    ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`), and a
+    list of entry keys (or of the entries a role it holds carries) moves those entries into this one
+    (it inherits their `start_ts` and `ts`): a target re-armed or continued after a /clear, not a new choice.
+    ``chosen``: the time such a target was chosen when no entry is left to carry it (a re-arm: its watch's `armed_ts`);
+    without such a list, the time a choice was made before now (a `wait`: as it began), never older than an entry it renews.
+    ``same`` (optional, asked under the grant lock): whether an entry under another ID is this target's (an old ID a
+    person's /clear left: `peer-steward`'s Fleet rule); such an entry is renewed under this ID as a launch entry is.
     Returns ``{"status": granted|extended|limited|refused|
     unavailable, "written", "repository", "holders", "limit", "reason"}``."""
     result = {"status": "refused", "written": False, "repository": None, "holders": [],
               "limit": None, "reason": None}
     if not session_id or source not in _STEWARD_SOURCES:
         return result
-    seat = None
+    seat, absorbed, chose = None, [], []  # `chose`: the take-back of a new target's waiting notice, joined after the locks
     path = steward_marker_path(harness, session_id)
 
+    def renews(entry):
+        try:
+            return same is not None and bool(same(entry))
+        except Exception:  # noqa: BLE001 - unread, it stays an entry of its own
+            return False
+
     def write_locked(repository=None):
+        # The check goes on first, so a marker never shows a steward without one.
+        if not _check_on(harness, session_id):
+            result.update(status="unavailable", reason="check-registration-failed")
+            return False
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with open(path, encoding="utf-8") as fh:
@@ -5835,19 +7413,20 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             data["seat_key"] = seat.get("key") if isinstance(seat, dict) else seat.key
         if repository:
             data["repository"] = repository
-        targets = data.get("targets")
-        if not isinstance(targets, dict):
-            targets = {}
+        targets = kept_targets(data)
         key = to.get("session_id") or to.get("name") or "-"
-        previous_entries = [targets.get(key)]
-        if to.get("session_id") and to.get("name"):
-            # A later observed SID completes the launch-time name-only entry.
+        previous_entries = [targets.get(key), *(targets.pop(k) for k in absorbed if isinstance(k, str) and k != key and k in targets),
+                            *(k for k in absorbed if isinstance(k, dict))]
+        if to.get("session_id"):
+            # A later SID completes the name-only entry `start` wrote under its name (as before) or for the same window
+            # (`_window`: as recorded, as seen in the session's environment), keeping its record; a dead launch: a reused pane.
+            # An entry under an old ID of the same target (``same``) is renewed so too: its record, no new choice (12-09).
             for previous_key, entry in list(targets.items()):
-                if (previous_key != key and isinstance(entry, dict)
-                        and not entry.get("session_id")
-                        and entry.get("harness") == to.get("harness")
-                        and entry.get("name") == to.get("name")
-                        and entry.get("pane") in (None, to.get("pane"))):
+                if (previous_key != key and isinstance(entry, dict) and entry.get("harness") == to.get("harness") and (
+                        entry.get("session_id") and renews(entry) or not entry.get("session_id")
+                        and (to.get("name") and entry.get("name") == to["name"] and entry.get("pane") in (None, to.get("pane"))
+                             or (seen := _window(entry.get("pane"), entry.get("server"))) and seen == _window(to.get("pane"), to.get("server")))
+                        and not (entry.get("start_process") and process_identity_disposition(*entry["start_process"]) == "dead"))):
                     previous_entries.append(entry)
                     targets.pop(previous_key)
         missing = object()
@@ -5862,8 +7441,13 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     break
         if start_ts is missing and source == "start":
             start_ts = ts
+        # A target re-armed or continued (`admit` named its entries: a follow, a re-arm) keeps the time it was chosen;
+        # one chosen earlier than now (a `wait` answered) takes that time, never older than an entry it renews.
+        times = [e["ts"] for e in previous_entries if isinstance(e, dict) and e.get("ts")]
+        chosen_ts = ((times[0] if times else chosen or ts) if absorbed
+                     else max([chosen, *(t for t in times if isinstance(t, str))]) if chosen else ts)
         targets[key] = {"harness": to.get("harness"), "session_id": to.get("session_id"),
-                         "name": to.get("name"), "kind": kind, "ts": ts, "source": source}
+                         "name": to.get("name"), "kind": kind, "ts": chosen_ts, "source": source}
         if start_ts is not missing:
             targets[key]["start_ts"] = start_ts
         if to.get("pane"):
@@ -5873,6 +7457,11 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             if isinstance(to.get("server"), str) and to["server"]:
                 targets[key]["server"] = to["server"]
             targets[key].update({field: to[field] for field in ("namespace", "start_process") if field in to})
+        # An old ID's entry (``same``) passes on the window and server recorded for it only while the target is on that
+        # window now (a pane id is exact on its server); in another window now, the target's own stand (12-09).
+        targets[key].update({field: entry[field] for entry in previous_entries[1:] for field in ("pane", "server", "namespace")
+                             if entry.get(field) and not (entry.get("session_id") and to.get("pane")
+                                                          and entry.get("pane") != to["pane"])})
         if len(targets) > _STEWARD_TARGETS_MAX:
             oldest = sorted(targets, key=lambda k: targets[k].get("ts") or "")
             for k in oldest[: len(targets) - _STEWARD_TARGETS_MAX]:
@@ -5890,11 +7479,19 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             json.dump(data, fh, ensure_ascii=False)
         # destructive-ok: reason=atomic publish of the rewritten steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
         os.replace(tmp, path)
+        if source != "explicit" and not any(previous_entries):  # a new target: the steward chose again
+            chose.append(_steward_check("chose_again", harness, session_id, target=(to.get("harness"),
+                         to.get("session_id")), target_cwd=target_cwd, repository=data.get("repository")))
         return True
 
     def decide_and_write():
         try:
             with _steward_grant_lock():
+                admitted = admit() if admit is not None else True
+                if not admitted:
+                    result["reason"] = "admission-withdrawn"
+                    return
+                absorbed[:] = admitted if isinstance(admitted, list) else []
                 try:
                     with open(path, encoding="utf-8") as fh:
                         marker = json.load(fh)
@@ -5910,8 +7507,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     return
                 repository = None
                 try:
-                    # Native registry rows only: a grant made while arming a watch or
-                    # wait must not ask Herdr for its agent list.
+                    # Native registry rows only: a grant made while arming a watch or wait asks Herdr
+                    # nothing (a /clear follow reads Fleet's screen once before it: `peer-steward._live_keys`).
                     rows = fleet._registry_sessions()
                     repository = fleet.repository_for_session(harness, session_id, sessions=rows)
                     if repository is None:
@@ -5927,21 +7524,16 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                             return
                     supervision = fleet.repo_supervision(repository_key=repository, sessions=rows, agents=())
                 except Exception as exc:
-                    result.update(status="unavailable", reason=f"census-failed:{type(exc).__name__}")
+                    result.update(status="unavailable", reason=("error:" if result["status"] == "granted" else "census-failed:") + type(exc).__name__)
                     return
                 result["limit"] = supervision["limit"]
                 result["holders"] = supervision["holders"]
                 result["counted"] = supervision["counted"]
                 held = [h for h in supervision["holders"]
                         if (h["harness"], h["session_id"]) == (str(harness).lower(), session_id)]
-                # A proven same-seat successor replaces its non-live predecessor.
-                key = seat.get("key") if isinstance(seat, dict) else getattr(seat, "key", None)
-                counted = supervision["counted"] - sum(
-                    1 for h in supervision["holders"] if h.get("counted")
-                    and key and h.get("seat_key") == key and h.get("liveness") != "live")
                 if held:
                     result["status"] = "extended"
-                elif counted >= supervision["limit"]:
+                elif supervision["counted"] >= supervision["limit"]:
                     result["status"] = "limited"
                     return
                 else:
@@ -5966,12 +7558,69 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                 decide_and_write()
     except Exception as exc:
         result.update(status="unavailable", written=False,
-                      reason=result["reason"] or f"error:{type(exc).__name__}")
+                      reason=f"error:{type(exc).__name__}")  # not an earlier grant's note
         return result
     if result["status"] in ("granted", "extended") and result["written"]:
         observe_steward_resume(harness, session_id)
-        _steward_check("register", harness, session_id, ensure_runner=False)
+    if chose and chose[0]:  # after the seat and grant locks, for a second at most
+        chose[0].join(1.0)
     return result
+
+
+def complete_started_target(harness, session_id, *, target_harness, anchor, target_session_id):
+    """Fill ``session_id`` into the one id-less `start` entry anchored to ``anchor``.
+
+    A `start` written before the launched session's id was known records
+    ``start_process = [pid, tick]`` — the exact process it launched — instead.
+    When that process is proven live now with the same tick and its session id
+    is known (the steward check's one anchor pass), this completes the entry
+    in place under the grant lock: the entry keeps its record (ts, pane,
+    anchor) and is re-keyed under the id, exactly as a later grant with the id
+    would absorb it. No match, an ambiguous anchor, or an entry already
+    carrying an id writes nothing. Returns True when the marker was rewritten.
+    """
+    if not session_id or not target_session_id:
+        return False
+    if not (isinstance(anchor, (list, tuple)) and len(anchor) == 2
+            and isinstance(anchor[0], int) and str(anchor[1] or "")):
+        return False
+    anchor = [anchor[0], str(anchor[1])]
+    path = steward_marker_path(harness, session_id)
+    try:
+        with _steward_grant_lock():
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except Exception:
+                return False
+            if not isinstance(data, dict):
+                return False
+            targets = kept_targets(data)
+            if target_session_id in targets:
+                return False
+            matches = [key for key, entry in targets.items()
+                       if isinstance(entry, dict) and not entry.get("session_id")
+                       and str(entry.get("harness") or "").lower() == str(target_harness or "").lower()
+                       and isinstance(entry.get("start_process"), (list, tuple))
+                       and len(entry["start_process"]) == 2
+                       and entry["start_process"][0] == anchor[0]
+                       and str(entry["start_process"][1]) == anchor[1]]
+            if len(matches) != 1:
+                return False
+            entry = targets.pop(matches[0])
+            entry["session_id"] = target_session_id
+            targets[target_session_id] = entry
+            data["targets"] = targets
+            data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+            # destructive-ok: reason=atomic publish of the completed start entry (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+            os.replace(tmp, path)
+    except Exception:  # noqa: BLE001 - an unreadable marker completes nothing
+        return False
+    return True
 
 
 def steward_evidence_targets(marker):
@@ -6004,6 +7653,14 @@ def steward_evidence_targets(marker):
 
 def is_steward_marker(marker):
     return bool(steward_evidence_targets(marker))
+
+
+def kept_targets(marker):
+    """The ``targets`` of a marker about to be written again. An earlier release kept an entry (``source`` "ended") for a
+    target its steward had let go: it supervises nothing, so it takes no place, stands in no target's way, and goes."""
+    targets = marker.get("targets") if isinstance(marker, dict) else None
+    return {key: entry for key, entry in targets.items()
+            if not (isinstance(entry, dict) and entry.get("source") == "ended")} if isinstance(targets, dict) else {}
 
 
 def _iter_marker_files(base):
@@ -6235,14 +7892,13 @@ def _record_validated_receiver_notice(trailer, recipient, project, summary, refs
     return _record(args, exact_receiver_evidence=proof)
 
 
-def _release_role_relations(harness, session_id, *, seat=None, holder_only=False):
-    """Revoke the role generations ``session_id`` is bound to; return ``(selected, fresh)``.
+def _release_role_relations(harness, session_id, *, seat=None):
+    """Revoke the role generations ``session_id`` holds; return ``(selected, fresh)``.
 
     ``selected`` counts the relations chosen for release (already-released ones are
-    idempotent), ``fresh`` counts those this call actually revoked. ``holder_only``
-    narrows the choice to relations this session currently holds, so a role that was
-    already handed to a successor (origin is this session, holder is not) stays.
-    A relation without a seat key is skipped. Failures raise ``RuntimeError``.
+    idempotent), ``fresh`` counts those this call actually revoked. Only the holder lets
+    a role go: one already handed to a successor (origin is this session, holder is not)
+    stays. A relation without a seat key is skipped. Failures raise ``RuntimeError``.
     """
     import dispatch_seat_handover as handover
     import session_tidy as tidy
@@ -6264,11 +7920,8 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
             relations += [row for row in scoped if handover._role_identity(row) not in known]
     relations_by_seat = {}
     for relation in relations:
-        origin = relation.get("origin") or {}
         holder = relation.get("holder") or {}
-        held = holder.get("harness") == harness and holder.get("sid") == session_id
-        originated = origin.get("harness") == harness and origin.get("sid") == session_id
-        if held or (originated and not holder_only):
+        if (holder.get("harness"), holder.get("sid")) == (harness, session_id):
             key = relation.get("seat_key") or getattr(seat, "key", None)
             if key and relation.get("generation"):
                 bound = dict(relation, seat_key=str(key))
@@ -6278,18 +7931,17 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
     for key, selected in sorted(relations_by_seat.items()):
         with tidy.seat_lock(key):
             ledger_seat = tidy.Seat("pane", key)
-            if holder_only:
-                # The choice above was read outside the seat lock. A same-seat handover
-                # committed meanwhile moved the role to its successor, and a release row
-                # written now would bind to that successor's role. Release only what this
-                # session still holds as the lock sees it.
-                current = handover.resolved_steward_relations(seat_key=key, include_released=True)
-                held_now = {handover._role_identity(row) for row in current
-                            if (row.get("holder") or {}).get("harness") == harness
-                            and (row.get("holder") or {}).get("sid") == session_id}
-                selected = [relation for relation in selected
-                            if handover._role_identity(relation) in held_now]
-                relations_by_seat[key] = selected
+            # The choice above was read outside the seat lock. A same-seat handover
+            # committed meanwhile moved the role to its successor, and a release row
+            # written now would bind to that successor's role. Release only what this
+            # session still holds as the lock sees it.
+            current = handover.resolved_steward_relations(seat_key=key, include_released=True)
+            held_now = {handover._role_identity(row) for row in current
+                        if (row.get("holder") or {}).get("harness") == harness
+                        and (row.get("holder") or {}).get("sid") == session_id}
+            selected = [relation for relation in selected
+                        if handover._role_identity(relation) in held_now]
+            relations_by_seat[key] = selected
             for relation in selected:
                 if not handover.record_steward_release(
                         ledger_seat, harness, session_id,
@@ -6300,15 +7952,97 @@ def _release_role_relations(harness, session_id, *, seat=None, holder_only=False
     return sum(len(rows) for rows in relations_by_seat.values()), fresh
 
 
+def open_roles_of(harness, session_id):
+    """Open role relations this session originated or holds: while any is left, its marker stays.
+
+    One held by another session went to a confirmed ``/clear`` successor; only that holder
+    lets it go, and the kept marker keeps the role's seat discoverable."""
+    import dispatch_seat_handover as handover
+    me = {"harness": harness, "sid": session_id}
+    return [row for row in handover.resolved_steward_relations(include_released=False)
+            if me in (row.get("origin"), row.get("holder"))]
+
+
+def hand_over_steward(harness, session_id, successor_harness, successor_id, *, seat=None):
+    """Carry the roles this session holds into its same-seat successor's own marker.
+
+    The predecessor closes, so its place moves: this is no new grant and asks the repository census
+    for none. Targets keep their evidence and times; the two sessions of the seat are no targets of
+    it. The caller lets the predecessor's roles go afterwards (`release_closed_session`), so a crash
+    in between loses none and a rerun finishes it. False when there is no role to carry; a role that
+    cannot be read raises, it is not "none"."""
+    import dispatch_seat_handover as handover
+    import session_tidy as tidy
+    with contextlib.ExitStack() as locks:
+        if seat is not None:  # the order every role writer takes: seat, then grant
+            locks.enter_context(tidy.seat_lock(seat.key, wait=10.0))
+        locks.enter_context(_steward_grant_lock())
+        held = handover.resolved_steward_relations(harness, session_id, strict=True)
+        if not held:
+            return False
+        if not _check_on(successor_harness, successor_id):
+            raise OSError("steward-check-registration-failed")
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        path = steward_marker_path(successor_harness, successor_id)
+        marker = tidy.read_json(path)
+        if not isinstance(marker, dict):
+            marker = {"harness": successor_harness, "session_id": successor_id, "since": now,
+                      "generation": os.urandom(16).hex()}
+        targets = kept_targets(marker)
+        ends = {(harness, session_id), (successor_harness, successor_id)}
+        for entry in (entry for role in held for entry in role.get("targets") or ()):
+            if (entry.get("harness"), entry.get("session_id")) not in ends:
+                targets.setdefault(entry.get("session_id") or entry.get("name") or "-", dict(entry))
+        marker.update(targets=targets, updated=now)
+        if not is_steward_marker(marker):
+            targets["-"] = {"harness": "unknown", "session_id": None, "name": "-",
+                            "kind": "explicit", "ts": now, "source": "explicit"}
+        marker["schema_version"] = 2 if all(entry.get("source") for entry in targets.values()) else 1
+        if seat is not None:
+            marker["seat_key"] = seat.key
+        for role in held:  # the census reads the repository of the role it came from
+            origin = role.get("origin") or {}
+            origin = tidy.read_json(steward_marker_path(origin.get("harness"), origin.get("sid")))
+            if isinstance(origin, dict) and origin.get("repository"):
+                marker.setdefault("repository", origin["repository"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
+        # destructive-ok: reason=atomic publish of the successor's steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+        os.replace(tmp, path)
+        if not all(role.get("seat_key") for role in held):
+            # A role on a marker without a seat has no ledger to record its release: the marker is all of it.
+            # destructive-ok: reason=role carried to the successor's marker just above; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+            steward_marker_path(harness, session_id).unlink(missing_ok=True)
+    observe_steward_resume(successor_harness, successor_id)
+    return True
+
+
+def steward_successor(harness, session_id):
+    """``harness:sid`` holding a role this session handed over, while it holds no open role itself.
+
+    An old ID resumed with a role of its own again is a holder, not a predecessor."""
+    holders = [row.get("holder") or {} for row in open_roles_of(harness, session_id)]
+    if not holders or {"harness": harness, "sid": session_id} in holders:
+        return None
+    return f"{holders[0].get('harness')}:{holders[0].get('sid')}"
+
+
 def cmd_release(args):
-    """Release this session's role generations before removing its marker projection."""
+    """Release the roles this session holds before removing its marker projection."""
     path = steward_marker_path(args.harness, args.session_id)
     try:
         import dispatch_seat_handover as handover
 
         seat = handover.pane_seat(os.environ, args.harness, args.session_id)
+        # Chosen again under each seat lock: a role a /clear moved first is left to its holder.
         selected, _fresh = _release_role_relations(args.harness, args.session_id, seat=seat)
-
+        # Handed over only when it let nothing of its own go: a released marker never stays.
+        holder = None if selected else steward_successor(args.harness, args.session_id)
+        if holder:
+            args.holder = holder
+            print(f"handed-over holder={holder}")
+            return 0
         try:
             # destructive-ok: reason=caller-requested release after exact generation tombstone; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
             with _steward_grant_lock():
@@ -6330,6 +8064,12 @@ def cmd_release(args):
 
 def _steward_process_context():
     """Local host/boot/namespace fence for a previously proven session process."""
+    if sys.platform == "darwin":
+        host, boot = process_row.machine_id(), process_row.boot_session()
+        if not host or not boot:
+            raise OSError("host identity unread")
+        return {"host": hashlib.sha256(host.encode("ascii")).hexdigest(), "boot_id": boot,
+                "pid_namespace": process_namespace_identity()}
     return {"host": hashlib.sha256(Path("/etc/machine-id").read_bytes()).hexdigest(),
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             "pid_namespace": os.readlink("/proc/self/ns/pid")}
@@ -6354,10 +8094,11 @@ def _steward_process_evidence(harness, session_id):
             if not pane_ownership._native_user_tui(pid, harness):
                 return None
         before = pane_ownership._process(pid)
-        if not before or str(before[5]) != birth:
+        from process_row import same_start
+        if not before or not same_start(birth, str(before[5])):
             return None
         context = _steward_process_context()
-        if os.readlink(f"/proc/{pid}/ns/pid") != context["pid_namespace"]:
+        if process_namespace_identity(pid) != context["pid_namespace"]:
             return None
         after = pane_ownership._process(pid)
         if not after or after[5] != before[5]:
@@ -6379,7 +8120,7 @@ def _steward_ending_process(harness, session_id):
             if not before:
                 break
             if pane_ownership._native_user_tui(pid, harness):
-                if (os.readlink(f"/proc/{pid}/ns/pid") == context["pid_namespace"]
+                if (process_namespace_identity(pid) == context["pid_namespace"]
                         and pane_ownership._process(pid) == before):
                     return dict(context, pid=pid, pid_start=str(before[5]))
                 return None
@@ -6389,7 +8130,7 @@ def _steward_ending_process(harness, session_id):
             pid, birth = int(binding["native_pid"]), str(binding["native_start"])
             before = pane_ownership._process(pid)
             if (before and str(before[5]) == birth
-                    and os.readlink(f"/proc/{pid}/ns/pid") == context["pid_namespace"]
+                    and process_namespace_identity(pid) == context["pid_namespace"]
                     and pane_ownership._process(pid) == before):
                 return dict(context, pid=pid, pid_start=birth)
     except Exception:
@@ -6454,11 +8195,19 @@ def observe_steward_end(harness, session_id, *, reason):
     """Short lifecycle receipt; the normal check settles watches and duty.
 
     Clear/compact keep their existing seat succession. No census, model call,
-    role scan or watch walk belongs in a ten-second native end hook.
+    role scan or watch walk belongs in a ten-second native end hook. Every session
+    of the three harnesses says its end here: each keeps it in its own ledger, and
+    one that holds a role on its marker too.
     """
     if (harness not in {"claude", "codex", "opencode"} or not usable_session_id(session_id)
             or reason in {"clear", "cleared", "compact", "compaction"}):
         return
+    try:
+        if reason != "resume":  # its window is still open, on another conversation
+            import session_tidy
+            session_tidy.record_session_end(harness, session_id, reason, _steward_process_context()["boot_id"])
+    except Exception:
+        pass  # Unwritten, its end is not known; nothing goes to a supervisor by it.
     try:
         _write_steward_lifetime(harness, session_id, ended=reason,
                                 process=_steward_ending_process(harness, session_id)
@@ -6527,11 +8276,14 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
     """Settle a closed holder; natural exit retains resumable role history.
 
     Explicit retire/clear let go of the roles it is the holder of,
-    its marker when no role of it remains, its steward-check duty, and the watches it
-    supervised. One routine for retire, a confirmed ``/clear`` and a confirmed lost window.
+    its marker when no role of it remains, the steward-check duty of a role it released,
+    and the watches it supervised. One routine for retire, a confirmed ``/clear`` and a
+    confirmed lost window.
 
     Only relations this session *holds* are revoked; a role already handed to a
-    confirmed successor stays with that successor. A relation failure is reported as
+    confirmed successor stays with that successor, and this session's check duty is then
+    retired by the steward-check runner (`_role_held` reads ``holder-changed``) and
+    registered for the successor. A relation failure is reported as
     ``roles="unresolved"`` and the rest still runs. ``OSError`` propagates so the
     caller can retry the whole (idempotent) routine."""
     import dispatch_seat_handover as handover
@@ -6543,18 +8295,14 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
         summary["marker"] = "retained"
     else:
         try:
-            selected, fresh = _release_role_relations(harness, session_id, holder_only=True)
+            selected, fresh = _release_role_relations(harness, session_id)
             summary["roles"] = selected
         except RuntimeError:
             selected, fresh = 0, 0
             summary["roles"] = "unresolved"
         path = steward_marker_path(harness, session_id)
         if path.exists():
-            remaining = [
-                row for row in handover.resolved_steward_relations(include_released=False)
-                if any((row.get(field) or {}) == {"harness": harness, "sid": session_id}
-                       for field in ("origin", "holder"))]
-            if remaining or summary["roles"] == "unresolved":
+            if open_roles_of(harness, session_id) or summary["roles"] == "unresolved":
                 summary["marker"] = "kept"
             else:
                 try:
@@ -6744,6 +8492,7 @@ def main(argv=None):
     p_pending.add_argument("--to-harness", required=True)
     p_pending.add_argument("--to-session-id", required=True)
     intent = p_pending.add_mutually_exclusive_group()
+    intent.add_argument("--v2-window", nargs=2, help=argparse.SUPPRESS)
     intent.add_argument("--claim")
     intent.add_argument("--queued")
     intent.add_argument("--resuming")

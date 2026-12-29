@@ -10,6 +10,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import ast
 import importlib.util
 import io
 import json
@@ -192,6 +193,24 @@ class RemoteArgumentTest(unittest.TestCase):
         self.assertGreater(len(body), ARG_LIMIT)
         self.assertIn("claim-01499", body)
         self.assertEqual((self.record / "command").read_text(), "bash -lc 'bash -s'")
+
+    def test_many_owner_claims_do_not_stop_the_probe_from_running(self):
+        """The records once travelled in one environment string, which has the same limit."""
+        (self.bin / "nvidia-smi").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (self.bin / "nvidia-smi").chmod(0o755)
+        claims = [{"host": "remote", "root_pid": 2 ** 22 + number, "root_start": number,
+                   "root_cmdline_sha256": "0" * 64, "recorded_by": "probe-ssh-bridge",
+                   "owner": {"kind": "session", "harness": "claude", "id": "s-%04d" % number,
+                             "label": "it's $HOME \\ 한글\nPY\n"}}
+                  for number in range(self.module.OWNER_CLAIMS_MAX)]
+        self.assertGreater(len(json.dumps(claims)), ARG_LIMIT)
+        with mock.patch.dict(os.environ, {"FAKE_SSH_MODE": "exec"}):
+            row = self.module.probe_host("remote", self.host, claims, ())
+        self.assertTrue(row["reachable"], row.get("detail"))
+        body = (self.record / "stdin").read_text(encoding="utf-8")
+        line = next(line for line in body.splitlines() if line.startswith("PROBE_INPUTS = {"))
+        sent = ast.literal_eval(line.partition(" = ")[2])
+        self.assertEqual(json.loads(sent["HEARTING_OWNER_CLAIMS_JSON"]), claims)
 
     def test_real_execution_keeps_quotes_newlines_dollar_and_hangul(self):
         workdir = self.root / "작업 dir"

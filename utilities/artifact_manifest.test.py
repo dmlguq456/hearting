@@ -4,6 +4,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import copy
+import io
 import json
 import os
 import sys
@@ -1200,6 +1201,33 @@ class TestUpdateDocument(unittest.TestCase):
         # An already-published document is read without its copies (a copy may be lost).
         self.assertTrue(m.validate_update(after, published=True).ok)
 
+    def test_only_what_a_document_newly_drops_is_looked_up(self):
+        first, second = self._pair()
+        second["artifacts"], second["artifact_revisions"] = [], []
+        third = copy.deepcopy(second)
+        third["manifest_revision_id"] = "mrev_" + "3" * 32
+        # `second` left the dropped rows to `first` and was published so: `third` keeps its events and is not
+        # asked again, whether or not `first` can still be read.
+        self.assertTrue(m.validate_update(third, preserved=[second], previous=second).ok)
+        self.assertTrue(m.validate_update(third, previous=second).ok)
+        # A new event that names something no document declares is still refused.
+        stray = copy.deepcopy(third)
+        stray["events"].append(dict(stray["events"][-1], event_id="evt_" + "4" * 32, stream_id="strm_" + "4" * 32,
+                                    target_id="art_" + "4" * 32))
+        self.assertIn("event-target-id-not-declared",
+                      _codes(m.validate_update(stray, preserved=[first, second], previous=second)))
+        # Copies are read in the order given, and no further than the one that answers.
+        read = []
+
+        def copies():
+            for name, old in (("first", first), ("older", first)):
+                read.append(name)
+                yield old
+        self.assertTrue(m.validate_update(second, preserved=copies(), previous=first).ok)
+        self.assertEqual(read, ["first"])
+        self.assertTrue(m.validate_update(second, preserved=copies(), published=True).ok)
+        self.assertEqual(read, ["first"])
+
     def test_earlier_events_and_routes_are_kept_exactly(self):
         before, after = self._pair()
         self.assertTrue(m.validate_update(after, preserved=[before], previous=before).ok)
@@ -1362,6 +1390,58 @@ class CampaignSupersededFoldTest(unittest.TestCase):
         self.assertEqual(m.fold_campaign_closure([satisfied, transition]).state, "superseded")
         reopened = {"event_type": "campaign.reopened", "actor": {"kind": "producer"}, "payload": {"reopens_event_id": "old"}}
         self.assertIsNotNone(m.fold_campaign_closure([transition, reopened]).error)
+
+
+class TopStreamTest(unittest.TestCase):
+    """`iter_top_stream` answers what `json.loads` answers, chunk boundaries included."""
+
+    @staticmethod
+    def _collect(data: bytes):
+        document = json.loads(data)
+        arrays = [k for k, v in document.items() if isinstance(v, list)]
+        got = {k: ([] if k in arrays else None) for k in document}
+        for key, value, is_element in m.iter_top_stream(
+                io.BytesIO(data), array_names=arrays, capture_all=True):
+            if is_element:
+                got[key].append(value)
+            else:
+                got[key] = value
+        return got
+
+    def test_matches_json_loads_including_empty_arrays(self):
+        for text in (
+            '{"shared_references":[],"shared_reference_revisions":[],"events":[],"schema_version":2}',
+            '{"a":[1,2.5e3,true,null,{"x":"y"}],"b":{"c":[]},"n":-12,"s":"\\u00e9"}',
+            '{"nested":{"list":[[]],"empty":{}}}',
+        ):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(self._collect(text.encode()), json.loads(text))
+
+    def test_number_token_crossing_the_chunk_boundary(self):
+        def placed(template, token, start):
+            head = template.replace("PAD", "").index(token)
+            return template.replace("PAD", "p" * (start - head)).encode()
+
+        cases = []
+        for start in (65533, 65534, 65535, 65536, 65537):
+            cases.append((f"int@{start}", placed('{"pad":"PAD","n":12345}', "12345", start)))
+        for start in (65534, 65535, 65536):
+            cases.append((f"exp@{start}", placed('{"pad":"PAD","n":1e5}', "1e5", start)))
+            cases.append((f"expsign@{start}", placed('{"pad":"PAD","n":1e+5}', "1e+5", start)))
+            cases.append((f"dec@{start}", placed('{"pad":"PAD","n":1.2345}', "1.2345", start)))
+            cases.append((f"arr@{start}", placed('{"pad":"PAD","a":[12345]}', "12345", start)))
+            cases.append((f"arr2@{start}", placed('{"a":["PAD",12345]}', "12345", start)))
+        for label, data in cases:
+            with self.subTest(label=label):
+                self.assertEqual(self._collect(data), json.loads(data))
+
+    def test_trailing_data_after_the_object_is_rejected(self):
+        for text in ('{"a":1}xyz', '{} x'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                list(m.iter_top_stream(io.BytesIO(text.encode()), capture_all=True))
+        for text in ('{"a":1}  \n ', '{}'):
+            with self.subTest(text=text):
+                self._collect(text.encode())  # blanks after } are fine
 
 
 if __name__ == "__main__":

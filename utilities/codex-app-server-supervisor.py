@@ -34,6 +34,7 @@ from typing import Any
 from types import SimpleNamespace
 import commit_policy
 from dispatch_receipt_identity import JOIN_REASONS, COMPLETION_ACTIONS
+from route_authority import ANSWER_MARKER_TYPE, answers_launch
 from dispatch_owner_input import OwnerInput
 import dispatch_resource_wait as RESOURCE_WAIT
 import git_index_lock
@@ -49,7 +50,6 @@ from dispatch_completion_join import (
     delivery_timing_fields,
     exact_attempt_row,
     log_delivery_refusal,
-    materialize_after_terminal_close,
     prepare_supervisor_outbox,
     partition_runtime_wait_children,
     refresh_supervisor_outbox_actions,
@@ -169,14 +169,12 @@ def attempt_stage_advance(args, current_rows, new_attempts, delivery_timing=None
 
 def reconcile(args: argparse.Namespace, terminal: SupervisorTerminal) -> bool:
     try:
-        outcome = reconcile_supervisor_terminal(
+        reconcile_supervisor_terminal(
             args.jobs, args.parent_attempt_id, terminal, emit=emit
         )
-        # SD-111 P2 trigger 1: dispatch_supervisor_terminal cannot import this
-        # module (circular), so its own docstring asks the caller to close
-        # the gap when the row actually closed.
-        if outcome == "closed":
-            materialize_after_terminal_close(Path(args.jobs), args.parent_attempt_id)
+        # The completion record of a closed owner is made by the carrier that
+        # waits for it, once the owner's process is gone and the result is
+        # approved; this live supervisor is neither.
         return True
     except Exception as exc:
         reason = f"terminal-reconcile-failed-{type(exc).__name__}"
@@ -459,6 +457,16 @@ def _typed_receipt(
     return receipt
 
 
+def _join_stderr_tail(stderr: Any) -> str:
+    """The join process's last stderr line, for the reparked observer_error."""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    if not isinstance(stderr, str):
+        return ""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    return lines[-1][:500] if lines else ""
+
+
 def run_join(args: argparse.Namespace, attempts: set[str]) -> dict[str, Any]:
     started_ns = time.monotonic_ns()
     command = shlex.split(args.join_command) if args.join_command else [
@@ -482,21 +490,26 @@ def run_join(args: argparse.Namespace, attempts: set[str]) -> dict[str, Any]:
             env=join_env,
             text=True,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=max(args.join_timeout + 60.0, 60.0),
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise SupervisorError("join-process-failed") from exc
+        tail = _join_stderr_tail(getattr(exc, "stderr", ""))
+        raise SupervisorError(f"join-process-failed:{tail}" if tail else "join-process-failed") from exc
+    tail = _join_stderr_tail(result.stderr)
     if len(result.stdout.encode("utf-8", "replace")) > 65536:
-        raise SupervisorError("join-receipt-oversized")
+        detail = f"join-receipt-oversized:{tail}" if tail else "join-receipt-oversized"
+        raise SupervisorError(detail)
     try:
         value = json.loads(result.stdout)
     except (TypeError, ValueError) as exc:
-        raise SupervisorError("join-receipt-json-invalid") from exc
+        detail = f"join-receipt-json-invalid:{tail}" if tail else "join-receipt-json-invalid"
+        raise SupervisorError(detail) from exc
     if result.returncode not in {0, 3}:
         from dispatch_supervision import join_process_error
-        raise SupervisorError(join_process_error(result.returncode, value, args.parent_attempt_id))
+        detail = join_process_error(result.returncode, value, args.parent_attempt_id)
+        raise SupervisorError(f"{detail}:{tail}" if tail else detail)
     receipt = _typed_receipt(value, args.parent_attempt_id, attempts)
     completed_ns = time.monotonic_ns()
     join_timing = validate_delivery_timing(receipt["delivery_timing"])
@@ -730,6 +743,7 @@ def apply_owner_runtime_permissions(args: argparse.Namespace) -> None:
         route_hash=context["route_hash"],
         artifact_root=context.get("artifact_root"),
         artifact_output_dir=context.get("artifact_output_dir"),
+        sealed_publish_branch=context.get("sealed_publish_branch"),
         owner_route_binding=None,
     )
     state = commit_policy.runtime_permission_projection(projection_args)
@@ -757,7 +771,7 @@ def configure_permission_profiles(args: argparse.Namespace, command: list[str]) 
     args.turn_permissions_supported = False
     args.owner_turn_permission_profiles = None
     args.verification_profile_active = False
-    from verification_runtime import bound_lab_context
+    from verification_runtime import bound_lab_context, bound_verification_unit
     verification = bound_lab_context(args)
     if verification is not None:
         from verification_runtime import review_scope, prepare_review_directories
@@ -780,6 +794,10 @@ def configure_permission_profiles(args: argparse.Namespace, command: list[str]) 
             )
             if profile is None:
                 raise SupervisorError("codex-non-git-recordish-profile-unsupported")
+            if unit := bound_verification_unit(args):
+                profile, args.local_network = code_stage_profile_config(
+                    args.worktree, args.writable_root, args.sandbox, args.network_access,
+                    route=unit["route"], node_id=unit["node_id"], base_profile=profile)
             args.native_permission_profile = profile
             args.recordish_profile_active = True
             return
@@ -1001,6 +1019,14 @@ def _run_turn_once(
                         "turn_id": event_params.get("turnId"),
                         "token_usage": usage,
                     })
+            if (method in ("item/started", "item/completed") and event_params.get("turnId") == turn_id
+                    and not getattr(args, "model_answer_announced", False)):
+                raw_item = event_params.get("item")
+                if isinstance(raw_item, dict) and answers_launch(
+                        {"type": "item.started", "item": raw_item}):
+                    args.model_answer_announced = True
+                    emit({"type": ANSWER_MARKER_TYPE,
+                          "parent_attempt_id": getattr(args, "parent_attempt_id", "")})
             if method == "item/started" and event_params.get("turnId") == turn_id:
                 raw_item = event_params.get("item")
                 if isinstance(raw_item, dict) and raw_item.get("type") == "commandExecution":
@@ -1506,7 +1532,7 @@ def main(argv: list[str] | None = None) -> int:
             if active_outbox is not None:
                 if active_outbox.receipt is None:
                     raise SupervisorError("supervisor-outbox-receipt-missing")
-                from dispatch_supervision import wait_for_batch
+                from dispatch_supervision import quiet_owner_stop, wait_for_batch
                 refreshed_state = []
                 def refresh_pending(selected):
                     rows = current_children(Path(args.jobs), args.parent_attempt_id, selected)
@@ -1515,8 +1541,13 @@ def main(argv: list[str] | None = None) -> int:
                         current_children(Path(args.jobs), args.parent_attempt_id, selected), jobs=Path(args.jobs))
                     refreshed_state[:] = [state]
                     return state.outbox.receipt
+                # No OwnerInput exists yet on this recovery path, so the quiet
+                # budget runs without the resource-holds probe quiet_stop adds.
+                stop = quiet_owner_stop(Path(args.jobs), args.parent_attempt_id,
+                                        float(args.join_timeout))
                 wait_for_batch(join=refresh_pending, attempts=set(active_outbox.attempt_ids),
-                    jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit)
+                    jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit,
+                    stop_check=stop, on_observer_error=stop)
                 active_outbox = refreshed_state[0].outbox
             if active_outbox is not None:
                 if active_outbox.receipt is None:
@@ -1796,12 +1827,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 from dispatch_supervision import wait_for_batch
                 from dispatch_replacement import advance_batch, adopt_receipt
+                stop = DECISIONS.quiet_stop(args, state_path, control)
                 try:
                     receipt = wait_for_batch(
                         join=DECISIONS.join_with_resource_attention(
                             args, state_path, control, delivered, run_join),
                         attempts=set(park_attempts), jobs=Path(args.jobs),
                         parent_attempt_id=args.parent_attempt_id, emit=emit,
+                        stop_check=stop, on_observer_error=stop,
                         replacement_checkpoint=lambda selected: advance_batch(Path(args.jobs), selected)
                             if not control.pending() else (selected, [], []),
                     )
@@ -1834,6 +1867,7 @@ def main(argv: list[str] | None = None) -> int:
                         join=lambda attempts: run_join(args, attempts),
                         reconcile=lambda rows, attempts: runtime_reconcile(args, rows, attempts),
                         max_reparks=args.max_join_reparks,
+                        quiet_stop=lambda: DECISIONS.quiet_stop(args, state_path, control),
                         allow_advance=lambda: not control.pending(),
                         emit=emit,
                     )
@@ -1850,16 +1884,20 @@ def main(argv: list[str] | None = None) -> int:
                 delivered.update(partition.refusal_settled)
                 chain_notice = subsession_advance.chain_delivery_notice(drive, joined_rows, Path(args.jobs))
                 if runtime_reconcile(args, joined, set(new_attempts)):
+                    stop = DECISIONS.quiet_stop(args, state_path, control)
                     receipt = wait_for_batch(join=lambda selected: run_join(args, selected),
                         attempts=set(new_attempts), jobs=Path(args.jobs),
-                        parent_attempt_id=args.parent_attempt_id, emit=emit)
+                        parent_attempt_id=args.parent_attempt_id, emit=emit,
+                        stop_check=stop, on_observer_error=stop)
                     joined_rows = current_children(
                         Path(args.jobs), args.parent_attempt_id, new_attempts
                     )
+                stop = DECISIONS.quiet_stop(args, state_path, control)
                 receipt = wait_for_batch(
                     join=lambda selected: receipt_with_current_actions(receipt,
                         current_children(Path(args.jobs), args.parent_attempt_id, selected), jobs=Path(args.jobs)),
-                    attempts=set(new_attempts), jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit)
+                    attempts=set(new_attempts), jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit,
+                    stop_check=stop, on_observer_error=stop)
                 delivery_timing = validate_delivery_timing(
                     receipt["delivery_timing"]
                 )
@@ -1944,7 +1982,7 @@ def main(argv: list[str] | None = None) -> int:
                     reconcile=lambda attempts: runtime_reconcile(
                         args, {row.attempt_id: row for row in current_children(
                             Path(args.jobs), args.parent_attempt_id, attempts)}, attempts),
-                    emit=emit,
+                    emit=emit, stop=DECISIONS.quiet_stop(args, state_path, control),
                 )
 
             if not control.terminal_boundary():
@@ -1998,7 +2036,7 @@ def main(argv: list[str] | None = None) -> int:
                     }
                 )
             return 0 if terminal.failure_class == "pass" else 3
-    except RESOURCE_WAIT.ParentDeployWaitBlocked as exc:
+    except (RESOURCE_WAIT.ParentDeployWaitBlocked, DECISIONS.WaitExpired) as exc:
         from dispatch_supervisor_terminal import classify_parent_deploy_wait_blocked
         terminal = classify_parent_deploy_wait_blocked(str(exc))
         if not reconcile(args, terminal):

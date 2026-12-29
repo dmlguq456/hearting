@@ -54,7 +54,6 @@ class ObservationTest(unittest.TestCase):
                 ("fleet.collectors.herdr.enrich", None),
                 ("fleet.collectors.usage_cache.account_usage", {}),
                 ("fleet.projection.attach_projections", None),
-                ("fleet.session_tags.refresh", None),
                 ("fleet.session_tags.assign", []),
                 ("fleet.herdr_projection._report", None),
                 ("fleet.collectors.dispatch.collect", []),

@@ -32,10 +32,11 @@ for _path in (_TOOLS_DIR, os.path.join(os.path.dirname(_TOOLS_DIR), "utilities")
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from fleet import collectors, session_registry as sr, session_tags  # noqa: E402
+from fleet import collectors, herdr_projection, session_registry as sr, session_tags  # noqa: E402
 from fleet.collectors import herdr as herdr_collector  # noqa: E402
 from fleet.model import Session  # noqa: E402
 from fleet.session_handle import minted_tag  # noqa: E402
+import human_wait_state  # noqa: E402
 import peer_address  # noqa: E402
 import session_shell  # noqa: E402
 import session_tidy  # noqa: E402
@@ -46,6 +47,19 @@ EARLIER = "11223344-5566-4778-8899-aabbccddeeff"
 OTHER = "0e1d2c3b-4a59-4687-a5b4-c3d2e1f0a9b8"
 JOB = NEW[:8]
 HOLD = "import os; os.write(1, b'R'); os.read(0, 1)"
+PANE, PANE2 = "w9:p1", "w9:p2"
+# A stand-in `herdr` first on PATH: it logs each call and whether the number lock was free then.
+FAKE_HERDR = '''#!%s
+import fcntl, json, sys
+try:
+    with open(%r, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = "free"
+except BlockingIOError:
+    state = "held"
+with open(%r, "a") as log:
+    log.write(json.dumps({"argv": sys.argv[1:], "lock": state}) + "\\n")
+'''
 
 
 class SessionNameNumber(unittest.TestCase):
@@ -63,13 +77,28 @@ class SessionNameNumber(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
-        for memory in (sr._STEADY, sr._STEADY_UNCONFIRMED):
+        for memory in (sr._STEADY, sr._STEADY_UNCONFIRMED, herdr_projection._HEADERS):
             memory.clear()
             self.addCleanup(memory.clear)
-        self.agents = []
-        agents = mock.patch.object(herdr_collector, "list_agents", lambda *a, **k: self.agents)
+        self.agents, self.listed = [], 0
+
+        def listed(*a, **k):
+            self.listed += 1
+            return self.agents
+        agents = mock.patch.object(herdr_collector, "list_agents", listed)
         agents.start()
         self.addCleanup(agents.stop)
+        # No test reaches a real herdr: the stand-in logs every call. A header's wait mark is not
+        # this file's subject, so no answer-wait producer starts either.
+        (root / "bin").mkdir()
+        self.herdr_log = root / "herdr-calls.jsonl"
+        lock = session_tags._path().with_suffix(".lock")
+        (root / "bin/herdr").write_text(FAKE_HERDR % (sys.executable, str(lock), str(self.herdr_log)))
+        (root / "bin/herdr").chmod(0o755)
+        for patch in (mock.patch.dict(os.environ, {"PATH": "%s:%s" % (root / "bin", os.environ.get("PATH", ""))}),
+                      mock.patch.object(human_wait_state, "cached_view", return_value=None)):
+            patch.start()
+            self.addCleanup(patch.stop)
         self.children = {}
         self.names = {}
         self.addCleanup(self._reap)
@@ -719,6 +748,81 @@ class SessionNameNumber(unittest.TestCase):
         self.fleet_pass(self.row("w", OLD), codex)
         self.assertEqual(self.address("8e"), None)
         self.assertSame("w", OLD)
+
+
+    # --- a resting window's header follows a moved number (12-09) ---------------------------------
+    def herdr_calls(self):
+        """Every call the stand-in herdr got, in order: ``(argv, lock)``."""
+        if not self.herdr_log.exists():
+            return []
+        return [(call["argv"], call["lock"]) for call in map(json.loads, self.herdr_log.read_text().splitlines())]
+
+    def sent(self, since=0):
+        """The headers sent since call ``since``: ``(pane, display_agent, title)``."""
+        return [(argv[2], argv[argv.index("--display-agent") + 1], argv[argv.index("--title") + 1])
+                for argv, _ in self.herdr_calls()[since:] if argv[:2] == ["pane", "report-metadata"]]
+
+    def header(self, sid, tag, pane):
+        """The pane as herdr lists it: the header a hook drew with ``tag`` when its process started."""
+        return {"agent": "claude", "pane_id": pane, "display_agent": "[%s] claude" % tag,
+                "title": "[%s] claude 하던 일" % tag, "agent_session": {"kind": "id", "value": sid}}
+
+    def quiet_pass(self, *rows):
+        """A pass that finds every header right: herdr is read once (the census) and sent nothing."""
+        calls, self.listed = len(self.herdr_calls()), 0
+        self.fleet_pass(*rows)
+        self.assertEqual(self.herdr_calls()[calls:], [])
+        self.assertEqual(self.listed, 1)
+
+    def holds(self, sent):
+        """Herdr now shows what it was sent."""
+        for pane, display, title in sent:
+            next(agent for agent in self.agents if agent["pane_id"] == pane).update(
+                display_agent=display, title=title)
+
+    def test_the_collection_that_moves_a_number_redraws_the_resting_window_header_once(self):
+        # The hook drew the header when the process started. The session then rests (no hook runs)
+        # and no Fleet window is open: the collection that moves the number redraws it, once.
+        self.spawn("a", "--resume", OTHER)
+        self.record("a", OTHER, "proj-8b")
+        self.spawn("w", "--resume", OLD)
+        self.record("w", EARLIER, "proj-2a")         # the record does not carry the new id yet
+        self.observe("w", OLD)
+        drawn = session_tags.assigned_tag("claude", OLD)
+        self.assertNotIn(drawn, (None, "2a", "8b"))
+        self.agents = [self.header(OTHER, "8b", PANE2), self.header(OLD, drawn, PANE)]
+        self.quiet_pass(self.row("a", OTHER), self.row("w", OLD))
+        self.record("w", OLD, "proj-2a")
+        calls = len(self.herdr_calls())
+        self.fleet_pass(self.row("a", OTHER), self.row("w", OLD))
+        self.assertSame("w", OLD)
+        sent = self.sent(calls)
+        # Only the moved window, with its new number; the number lock was already released.
+        self.assertEqual([(pane, display) for pane, display, _ in sent], [(PANE, "[2a] claude")])
+        self.assertTrue(sent[0][2].startswith("[2a] claude"))
+        self.assertEqual({lock for _, lock in self.herdr_calls()[calls:]}, {"free"})
+        self.holds(sent)
+        self.quiet_pass(self.row("a", OTHER), self.row("w", OLD))
+        self.assertEqual(self.address(drawn), OLD)   # the number it moved off still reaches it
+
+    def test_a_pass_redraws_within_its_time_bound_and_the_next_pass_goes_on(self):
+        # After a restart two resting windows show numbers they no longer have. With no time left
+        # after the first header, a pass sends that one only; the next pass sends the other.
+        self.spawn("a", "--resume", OTHER)
+        self.record("a", OTHER, "proj-8b")
+        self.spawn("w", "--resume", OLD)
+        self.record("w", OLD, "proj-2a")
+        self.fleet_pass(self.row("a", OTHER), self.row("w", OLD))
+        self.agents = [self.header(OTHER, "7e", PANE2), self.header(OLD, "df", PANE)]
+        passes = []
+        with mock.patch.object(herdr_projection, "_REDRAW_BUDGET_S", 0):
+            for _ in range(3):
+                calls = len(self.herdr_calls())
+                self.fleet_pass(self.row("a", OTHER), self.row("w", OLD))
+                passes.append([(pane, display) for pane, display, _ in self.sent(calls)])
+                self.holds(self.sent(calls))
+        self.assertEqual(sorted(passes[0] + passes[1]), [(PANE, "[2a] claude"), (PANE2, "[8b] claude")])
+        self.assertEqual([len(sent) for sent in passes], [1, 1, 0])
 
 
 if __name__ == "__main__":

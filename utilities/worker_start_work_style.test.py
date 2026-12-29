@@ -9,6 +9,8 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import importlib.util
 import json
+import re
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -30,7 +32,12 @@ RECORDS = (   # (body, topics, headline)
     ("WS-UNTAGGED a preference carrying no label at all.", (), "untagged habit"),
     ("WS-REPORT-UNIT report layout: one table per result.", ("unit:editorial/report",), "report format layout"),
     ("WS-REPORT-QUERY report format: html tables, not prose.", (), "report format html"),
+    ("WS-BOTH-CODE the review rule that holds for code.", ("unit:qa/code-review", "field:code"), "both code"),
+    ("WS-BOTH-DOCS the review rule that holds for docs only.", ("unit:qa/code-review", "field:docs"), "both docs"),
+    ("WS-FRAME-DOCS a frame rule written for docs work.", ("unit:plan/frame", "field:docs"), "frame docs"),
 )
+LINE = re.compile(r"^## \[[^\]]+\] \S+ \((?:global|project)\) · matched: (?:unit:\S+|field:\S+|repo:\S+|query)"
+                  r"(?:, (?:unit:\S+|field:\S+|repo:\S+))*(?: · (?:direct|observed))?$")
 
 
 def _wrapper(harness):
@@ -95,6 +102,110 @@ class WorkStylePromptTest(unittest.TestCase):
             return wrapper.prompt(args)[0], wrapper
         return wrapper.dispatch_prompt(args, ("do the assigned work", "inline"))[0], wrapper
 
+    def add(self, body, *topics, scope="global"):
+        cmd = [sys.executable, str(MEM), "add", "durable", "preference", body, "--scope", scope, "--headline", body[:30]]
+        for topic in topics:
+            cmd += ["--topic", topic]
+        subprocess.run(cmd, cwd=self.repo, check=True, capture_output=True, env=dict(os.environ))
+
+    @classmethod
+    def records(cls, prompt):
+        """``[(body or title, its title)]`` of the records a prompt carries; a body's title is its id."""
+        out = []
+        for line in cls.section(prompt).splitlines():
+            if line.startswith("## ["):
+                out.append(("body", line.split()[2]))
+            elif line.startswith("- ["):
+                out.append(("title", " ".join(line.split(" · matched: ")[0].split()[3:])))
+        return out
+
+    @staticmethod
+    def section(prompt):
+        start = prompt.index(SECTION)
+        end = prompt.find("Assignment:", start)
+        return prompt[start:end if end > 0 else len(prompt)]
+
+    def test_a_record_stating_unit_and_field_needs_both_when_the_worker_knows_both_and_one_when_it_knows_one(self):
+        code, docs = self.route(), self.route(field="docs")
+        for harness in HARNESSES:
+            review, _ = self.prompt(harness, unit="qa/code-review", worker_type="review", route=code)
+            self.assertIn("WS-BOTH-CODE", review, harness)
+            self.assertNotIn("WS-BOTH-DOCS", review)             # its field is another one
+            other, _ = self.prompt(harness, unit="qa/code-review", worker_type="review", route=docs)
+            self.assertIn("WS-BOTH-DOCS", other, harness)
+            self.assertNotIn("WS-BOTH-CODE", other)
+            one_shot = self.route(nodes=[{"id": "one-shot", "dispatch_depth": 1, "unit": "_kernel/owner"}])
+            solo, _ = self.prompt(harness, unit="_kernel/owner", worker_type="owner", depth=1, node="one-shot",
+                                  route=one_shot)
+            self.assertIn("WS-BOTH-CODE", solo, harness)         # no unit known: the unit condition does not drop it
+            self.assertNotIn("WS-BOTH-DOCS", solo)
+            frame, _ = self.prompt(harness, unit=None, worker_type="frame", depth=1, node="frame",
+                                   route=self.route(field=None))
+            self.assertIn("WS-FRAME-DOCS", frame, harness)       # no field known: it still arrives
+            self.assertNotIn("WS-BOTH-CODE", frame)
+
+    def test_every_record_line_says_what_it_matched_in_the_same_shape_for_every_kind_of_worker(self):
+        one_shot = self.route(nodes=[{"id": "one-shot", "dispatch_depth": 1, "unit": "_kernel/owner"}])
+        for harness in HARNESSES:
+            shapes = []
+            for kwargs in (dict(unit="qa/code-review", worker_type="review", route=self.route()),
+                           dict(unit="dev/frontend", worker_type="stage", route=self.route(), node="execute"),
+                           dict(unit="_kernel/owner", worker_type="owner", depth=1, node="one-shot", route=one_shot),
+                           dict(unit=None, worker_type="frame", depth=1, node="frame", route=self.route(field=None)),
+                           dict(unit="editorial/report", worker_type="stage", route=self.route(), node="report")):
+                prompt, _ = self.prompt(harness, **kwargs)
+                lines = [ln for ln in self.section(prompt).splitlines() if ln.startswith("## [")]
+                self.assertTrue(lines, (harness, kwargs["worker_type"]))
+                for line in lines:
+                    self.assertRegex(line, LINE)
+                shapes.append(lines)
+            self.assertIn("matched: unit:qa/code-review, field:code", "\n".join(shapes[0]))
+            self.assertIn("matched: field:code", "\n".join(shapes[1]))
+            self.assertIn("matched: query", "\n".join(shapes[4]))
+
+    def test_a_one_shot_owner_with_a_review_sibling_still_gets_its_field_and_a_frame_uses_a_field_hint(self):
+        sibling = self.route(nodes=[{"id": "impl-review", "dispatch_depth": 2, "unit": "qa/code-review"},
+                                    {"id": "one-shot", "dispatch_depth": 1, "unit": "_kernel/owner"}])
+        conductor = self.route(nodes=[{"id": "plan", "dispatch_depth": 2}, {"id": "execute", "dispatch_depth": 2}])
+        hinted = self.tmp / "hinted.json"
+        hinted.write_text(json.dumps({"nodes": [{"id": "frame", "dispatch_depth": 1}],
+                                      "work_request": {"routing_hints": {"field": "docs"}}}), encoding="utf-8")
+        for harness in HARNESSES:
+            solo, _ = self.prompt(harness, unit="_kernel/owner", worker_type="owner", depth=1, node="one-shot",
+                                  route=sibling)
+            self.assertIn("WS-FIELD-CODE", solo, harness)
+            lead, _ = self.prompt(harness, unit=None, worker_type="owner", depth=1, node="", route=conductor)
+            self.assertEqual([kind for kind, _ in self.records(lead)], ["title", "title"], harness)
+            frame, _ = self.prompt(harness, unit=None, worker_type="frame", depth=1, node="frame", route=hinted)
+            self.assertIn("WS-FIELD-DOCS", frame, harness)        # the caller's field hint
+            self.assertNotIn("WS-FIELD-CODE", frame)
+            plain, _ = self.prompt(harness, unit=None, worker_type="frame", depth=1, node="frame",
+                                   route=self.route(field=None))
+            self.assertNotIn("WS-FIELD-DOCS", plain)               # no hint: field stays unknown
+
+    def test_a_declared_query_never_brings_back_a_record_its_conditions_exclude(self):
+        self.add("WS-Q-WRONG-FIELD report format html tables layout.", "field:docs")
+        self.add("WS-Q-WRONG-REPO report format html tables layout.", "repo:git:example.invalid/o/r")
+        self.add("WS-Q-WRONG-UNIT report format html tables layout.", "unit:editorial/polish")
+        self.add("WS-Q-FREE report format html tables layout, no condition.")
+        for harness in HARNESSES:
+            prompt, _ = self.prompt(harness, unit="editorial/report", worker_type="stage", route=self.route(), node="report")
+            self.assertIn("WS-Q-FREE", prompt, harness)
+            for wrong in ("WS-Q-WRONG-FIELD", "WS-Q-WRONG-REPO", "WS-Q-WRONG-UNIT"):
+                self.assertNotIn(wrong, prompt)
+
+    def test_a_record_for_one_repository_reaches_only_that_repository(self):
+        self.add("WS-PROJECT-ROW a project-scope row to read the key from.", "field:code", scope="project")
+        key = sqlite3.connect(self.store / "memory.db").execute(
+            "select cwd_origin from records where body like 'WS-PROJECT-ROW%'").fetchone()[0]
+        self.add("WS-REPO-HERE holds in this repository only.", "field:code", "repo:" + key)
+        self.add("WS-REPO-ELSEWHERE holds in another repository only.", "field:code", "repo:git:example.invalid/o/r")
+        for harness in HARNESSES:
+            prompt, _ = self.prompt(harness, unit="dev/frontend", worker_type="stage", route=self.route(), node="execute")
+            self.assertIn("WS-REPO-HERE", prompt, harness)
+            self.assertNotIn("WS-REPO-ELSEWHERE", prompt)
+            self.assertIn("matched: field:code, repo:sha256:", prompt)
+
     def test_a_staged_unit_gets_its_unit_and_field_records_first_and_only_those(self):
         route = self.route()
         seen = {}
@@ -130,7 +241,7 @@ class WorkStylePromptTest(unittest.TestCase):
             self.assertNotIn("WS-FIELD-CODE", frame)
             self.assertEqual(frame.count(SECTION), 1)
 
-    def test_a_one_shot_owner_gets_the_field_records_and_a_conductor_none(self):
+    def test_a_one_shot_owner_gets_the_field_records_and_a_conductor_only_the_shared_rules(self):
         one_shot = self.route(nodes=[{"id": "one-shot", "dispatch_depth": 1, "unit": "_kernel/owner"}])
         conductor = self.route(nodes=[{"id": "plan", "dispatch_depth": 2}])
         for harness in HARNESSES:
@@ -140,8 +251,9 @@ class WorkStylePromptTest(unittest.TestCase):
             self.assertNotIn("WS-UNIT", solo)
             self.assertLess(solo.index(SECTION), solo.index("Assignment:"))
             lead, _ = self.prompt(harness, unit=None, worker_type="owner", depth=1, node="", route=conductor)
-            self.assertNotIn(SECTION, lead, harness)
-            self.assertNotIn("WS-FIELD-CODE", lead)
+            self.assertCountEqual(self.records(lead), [("title", "report format html"), ("title", "untagged habit")],
+                                  harness)
+            self.assertNotIn("field:", self.section(lead))
 
     def test_a_declared_unit_gets_old_and_new_records_once(self):
         route = self.route()
@@ -153,14 +265,36 @@ class WorkStylePromptTest(unittest.TestCase):
             self.assertLess(prompt.index("WS-REPORT-UNIT"), prompt.index("WS-REPORT-QUERY"))
             self.assertIn("format follows these conventions", prompt)
 
+    def test_a_worker_no_label_matches_gets_the_users_shared_rules_the_same_in_every_harness(self):
+        self.add("WS-EVERYONE say what was not checked.", "audience:all")
+        self.add("WS-MAIN-ONLY ask in the panel.", "audience:main")
+        lab = self.route(field="lab")              # no record carries unit general/explore or field lab
+        conductor = self.route(nodes=[{"id": "plan", "dispatch_depth": 2}])
+        for kwargs in (dict(unit="general/explore", worker_type="support", route=lab, node="unit"),
+                       dict(unit=None, worker_type="owner", depth=1, node="", route=conductor)):
+            sections = set()
+            for harness in HARNESSES:
+                prompt, _ = self.prompt(harness, **kwargs)
+                section = self.section(prompt)
+                sections.add(section)
+                self.assertIn("matched: audience:all", section)
+                self.assertIn("  WS-EVERYONE say what was not checked.", section)
+                self.assertNotIn("WS-MAIN-ONLY", prompt)
+                self.assertCountEqual([title for kind, title in self.records(prompt) if kind == "title"],
+                                      ["report format html", "untagged habit"])
+                # the reader sees reference material before the task, never a task
+                self.assertLess(prompt.index(SECTION), prompt.index("Assignment:"))
+                self.assertIn("reference only; apply only what fits your assignment", section)
+                self.assertIn("not overriding the assignment", section)
+            self.assertEqual(len(sections), 1)
+
     def test_no_record_or_a_failing_mem_leaves_the_prompt_byte_for_byte_as_it_was(self):
-        route = self.route(field="lab")            # no record carries unit qa/test or field lab
+        route = self.route(field="lab")
         broken = self.tmp / "broken-store"
         broken.write_text("not a directory")
         for harness in HARNESSES:
-            for store in (None, broken, self.tmp / "missing"):
-                env = {"MEM_STORE": str(store)} if store else {}
-                with mock.patch.dict(os.environ, env):
+            for store in (broken, self.tmp / "missing"):
+                with mock.patch.dict(os.environ, {"MEM_STORE": str(store)}):
                     now, _ = self.prompt(harness, unit="qa/test", worker_type="review", route=route, node="test")
                     before, _ = self.prompt(harness, unit="qa/test", worker_type="review", route=route, node="test",
                                             before=True)

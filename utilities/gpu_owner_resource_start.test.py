@@ -103,7 +103,6 @@ class GpuOwnerResourceStartTest(unittest.TestCase):
             stack.enter_context(redirect_stdout(stdout)); stack.enter_context(redirect_stderr(stderr))
             stack.enter_context(mock.patch.object(c, "check_runtime_projection", return_value=0))
             stack.enter_context(mock.patch.object(c, "prepare_nested_codex_home", return_value=f.home / ".codex"))
-            stack.enter_context(mock.patch.object(c, "_core_grounding_dir", return_value=f.root / "bootstrap/core"))
             stack.enter_context(mock.patch.object(c.shutil, "which", return_value=sys.executable))
             stack.enter_context(mock.patch.object(c, "resolve_artifact_root", return_value=str(f.artifacts)))
             stack.enter_context(mock.patch.object(c, "shell_command", side_effect=payload))

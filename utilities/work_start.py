@@ -177,11 +177,34 @@ def _prior_art_section(route, *, sleep=time.sleep, clock=time.time):
     return text.split("\n", 1)[1].strip() if "\n" in text else ""
 
 
+def _frame_catalogue(blocks):
+    """Share identical borrowed rows while retaining each recipe's ordered allow-list."""
+    reserved = {row["part"] for block in blocks for row in block["borrowable"]}
+    definitions, keys, recipes = {}, {}, []
+    for block in blocks:
+        refs = []
+        for row in block["borrowable"]:
+            part = row["part"]
+            identity = (part, json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+            if identity not in keys:
+                key = part
+                if key in definitions:
+                    suffix = 2
+                    while f"{part}#{suffix}" in reserved or f"{part}#{suffix}" in definitions:
+                        suffix += 1
+                    key = f"{part}#{suffix}"
+                keys[identity] = key
+                definitions[key] = row
+            refs.append(keys[identity])
+        recipes.append({**block, "borrowable": refs})
+    return {"recipes": recipes, "borrowable_parts": definitions}
+
+
 def frame_task_text(route, prior_art=""):
     """What every frame leg of one route receives: the request, the hints, the full part catalogue.
 
     The catalogue is `stages_block` for every capability -- the exact source `capability-route.py
-    stages` prints -- rendered as JSON, never parsed back from CLI text. Both legs get the same
+    stages` prints -- with identical borrowed rows shared in JSON, never parsed back from CLI text. Both legs get the same
     text and nothing of each other. `prior_art` is the advisory scan section, when one is ready.
     """
     module = _route_module()
@@ -216,8 +239,9 @@ def frame_task_text(route, prior_art=""):
     lines += ["", "## Part catalogue", "",
               "Every capability, its modes and its stage parts (`id`, unit and unit choices, inputs and outputs,",
               "`shareable`, `start_approval`, human gates, and the parts another capability may borrow as",
-              "`capability:stage`). Assemble section 8 of your brief from this catalogue alone.", "",
-              "```json", json.dumps(blocks, sort_keys=True, separators=(",", ":"), ensure_ascii=False), "```", "",
+              "`capability:stage`). Assemble section 8 of your brief from this catalogue alone.",
+              "Each recipe's ordered borrowable keys are its allow-list: resolve them in borrowable_parts and use each row's part in the graph.", "",
+              "```json", json.dumps(_frame_catalogue(blocks), sort_keys=True, separators=(",", ":"), ensure_ascii=False), "```", "",
               "## Independence", "",
               "You are one of two frame legs working blind to each other: do not read another leg's brief.", ""]
     return "\n".join(lines)
@@ -673,19 +697,31 @@ def _rows(jobs):
     return rows
 
 
+# A start or correction whose route has no live row while its archived rows cannot be read: a text stays with the caller.
+ARCHIVE_UNREAD = {"reason": "registry-archive-unreadable", "next_action": "same-command",
+                  "retry_when": "The dispatch registry and its archive can be read.",
+                  "next_step": "Run the same command again, with the same correction if there is one; whether this "
+                               "route has a registered worker is unknown, so nothing was kept or started."}
+
+
 def _restore_archived_route(jobs, route_id):
     """Put a closed route's archived rows back before its replay reads the registry.
 
     Settled rows of routes closed long ago move to the dispatch archive; every check of a
     replay (the owner row, its completion proof, a framed decision's legs) reads the live
-    registry, so they come back first. A route any live row still names was never moved."""
+    registry, so they come back first. A route any live row still names was never moved.
+
+    False when the registry or its archive could not be read, or the lock stayed busy: a missing
+    row then does not mean the route has no worker, and the caller answers `ARCHIVE_UNREAD`."""
     try:
-        if f"={route_id}".encode() in Path(jobs).read_bytes():
-            return
-        from dispatch_registry_archive import restore
-        restore(jobs, route_id)
+        if f"={route_id}".encode() not in Path(jobs).read_bytes():
+            from dispatch_registry_archive import restore
+            restore(jobs, route_id)
+        return True
+    except FileNotFoundError:
+        return True   # no registry: nothing was ever registered
     except OSError:
-        pass   # an unreadable registry or a busy lock: the replay reports what it finds
+        return False
 
 
 def _current_parent_session_id():
@@ -708,6 +744,33 @@ def require_route_parent(meta, jobs, aid):
     parent = _current_parent_session_id()
     if not route_authority.require_known(_owns(meta, parent, jobs), meta, jobs):
         raise DispatchContractError("work-parent-recovery-required", aid)
+
+
+def handed_route_refusal(route_id, jobs):
+    """The one judgment of who moves a route `request --route` handed on: the session that holds it now.
+
+    None, or the answer `start`, `correct` and `close` give anyone else. A route nobody handed on is
+    judged by each command as before. A worker of the route itself is no session and is not asked."""
+    from dispatch_seat_handover import _effective, route_assigned, route_job, route_identity
+    from peer_read_context import PeerReadContext
+    rows = _rows(Path(jobs))
+    meta = route_job(rows, route_id)
+    if meta is None or not route_assigned(meta, jobs, read_context=PeerReadContext(compact_lineage=True)):
+        return None
+    worker = rows.get(os.environ.get("AGENT_DISPATCH_ATTEMPT_ID"))
+    if worker and route_identity(worker[1])[0] == route_id:
+        return None
+    try:
+        require_route_parent(meta, jobs, meta["attempt_id"])
+    except DispatchContractError as exc:
+        answer = {"state": "not-admitted", "reason": exc.reason, "retry_when": getattr(exc, "retry_when", None) or ""}
+        if exc.reason == "handover-unreadable":
+            return {**answer, "detail": str(exc), "next_step": "Who holds this route now cannot be read; `detail` "
+                    "names the record and the cause. Nothing was changed."}
+        return {**answer, "holder": ":".join(reversed(_effective(meta, jobs))),
+                "next_step": "This route was handed to the session in `holder` (`request --route`); only that session "
+                             "starts, corrects or closes it. Send it what you have with `peer-steward request <holder>`."}
+    return None
 
 
 def _slot(route, node, rows, jobs=None, path=None):
@@ -959,15 +1022,79 @@ def _never_started(status, meta):
     return never_started(status, meta)
 
 
-def _launch_failure_reason(launch):
-    """The `reason=` of the launcher receipt's last `check=failed` block, or `-`."""
-    lines = (launch.get("receipt") or "").splitlines()
+def _failed_check(text):
+    """The first value of each field in the launcher output's last `check=failed` block."""
+    lines = (text or "").splitlines()
     starts = [index for index, line in enumerate(lines) if line == "check=failed"]
+    fields = {}
     for line in lines[starts[-1] + 1:] if starts else []:
         key, sep, value = line.partition("=")
-        if sep and key == "reason":
-            return value
-    return "-"
+        if sep and key in {"reason", "detail", "hint", "retryable"}:
+            fields.setdefault(key, value)
+    return fields
+
+
+def _launch_failure_reason(launch):
+    """The `reason=` of the launcher receipt's last `check=failed` block, or `-`."""
+    return _failed_check(launch.get("receipt")).get("reason", "-")
+
+
+# Refusals the same start can get past by itself. Every other named cause has to be cleared first.
+_TEMPORARY_REFUSALS = frozenset({
+    "admission-busy", "handover-unreadable", "model-worker-governor-denied",
+    "opencode-runtime-version-unavailable",   # the version probe also times out on a loaded machine
+    "opencode-runtime-inspection-failed",     # a busy or broken runtime gave no answer to read
+    "child-launch-failed",                    # an OSError around the spawn: mostly host state, not the inputs
+    "attempt-registration-dependency-changed",   # another writer changed a related row while this start prepared
+})
+_CAUSE_LIMIT = 240   # a permission comparison runs to thousands of characters; its head names the field
+
+
+def _launch_refusal(text, exit_code=None):
+    """What the launcher said when it refused, as `{reason, cause, temporary}`; None when it named nothing."""
+    fields = _failed_check(text)
+    reason = fields.get("reason")
+    if not reason or reason == "-":
+        return None
+
+    def clipped(value):
+        value = " ".join(value.split())
+        return value if len(value) <= _CAUSE_LIMIT else value[:_CAUSE_LIMIT] + "…"
+
+    cause = clipped(reason)
+    detail, hint = fields.get("detail"), fields.get("hint")
+    if detail and detail not in reason:
+        cause += f" ({clipped(detail)})"
+    if hint and hint != detail:
+        cause += f"; {clipped(hint)}"
+    return {"reason": reason, "cause": cause,
+            "temporary": (reason.partition(":")[0] in _TEMPORARY_REFUSALS or fields.get("retryable") == "1"
+                          or exit_code == 75)}
+
+
+def _refusal_step(refusal, what="The owner"):
+    """The one line a refused start leaves: the cause, and whether running it again can help."""
+    opening = f"{what} did not start: {refusal['cause']}. Nothing ran. "
+    if refusal["temporary"]:
+        return opening + ("This refusal is temporary: run resume_command again in about a minute; "
+                          "if the same reason comes back, inspect it.")
+    return opening + ("The same start with the same inputs is expected to be refused again: "
+                      "clear what the reason names, then run resume_command.")
+
+
+def _with_replacement_refusal(attention, replacement):
+    """A replacement left pending by a refusing launcher says why instead of "retry later"."""
+    if replacement.get("reason") != "replacement-launch-pending":
+        return attention
+    refusal = _launch_refusal(replacement.get("launcher_diagnostic"), replacement.get("launcher_exit"))
+    if refusal is None:
+        return attention
+    attention = {**attention, "launch_reason": refusal["reason"],
+                 "next_step": _refusal_step(refusal, "The replacement")}
+    if not refusal["temporary"]:
+        attention.pop("next_action", None)
+        attention.pop("retry_when", None)
+    return attention
 
 
 def _wait_fields(attempts, rows, resume):
@@ -1186,8 +1313,8 @@ def _capacity_wait(result, aid, node, refusal, resume, clock):
     return waiting
 
 
-def _capacity_pause(result, attention, resume, *, unit=False):
-    """The same route waits for its harness capacity before it can continue."""
+def _capacity_pause(result, attention, resume, *, unit=False, refused=""):
+    """The same route waits for its harness capacity before it can continue (`refused`: a unit's `_unit_stop`)."""
     waiting = {**result, "state": "waiting-capacity", "reason": UNIT_CAPACITY_PAUSE if unit else "owner-capacity-wait",
                "required_action": "resume-after-capacity", "harness": attention.get("harness", ""),
                "source_attempt_id": attention.get("source_attempt_id", ""),
@@ -1207,10 +1334,86 @@ def _capacity_pause(result, attention, resume, *, unit=False):
     waiting.pop("parent_next", None)
     waiting.pop("parent_next_command", None)
     if unit:
+        stop = f"{refused}; the harness for its replacement is" if refused else "stopped"
         waiting.update(parent_next="bounded-wait", parent_next_command=resume + " --wait",
-                       next_step="The unit worker stopped at a usage limit. The same route can continue "
+                       next_step=f"The unit worker {stop} at a usage limit. The same route can continue "
                            "when capacity returns. Use parent_next_command to follow that route.")
     return waiting
+
+
+_UI_TRANSLATOR = None
+_UI_TRIED = False
+
+
+def _ui_translator():
+    """The shared UI catalog translator, loaded by path; None when unavailable."""
+    global _UI_TRANSLATOR, _UI_TRIED
+    if _UI_TRIED:
+        return _UI_TRANSLATOR
+    _UI_TRIED = True
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "_hearting_work_start_ui", ROOT / "tools" / "i18n" / "ui_text.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _UI_TRANSLATOR = module.translator()
+    except Exception:
+        _UI_TRANSLATOR = None
+    return _UI_TRANSLATOR
+
+
+def _uncommitted_count(route_file):
+    """Uncommitted-entry count in the route's cwd from one read-only git status,
+    or None when the folder cannot be read as a repository."""
+    try:
+        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+        cwd = route.get("cwd") if isinstance(route, dict) else None
+        if not cwd:
+            return None
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(cwd), "status",
+             "--porcelain=v1", "-z", "--untracked-files=all"],
+            capture_output=True, timeout=30)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    records = [record for record in result.stdout.split(b"\0") if record]
+    count = index = 0
+    while index < len(records):
+        status, index = records[index][:2], index + 1
+        count += 1
+        if b"R" in status or b"C" in status:
+            index += 1  # a rename/copy carries its source path as the next record
+    return count
+
+
+def _replacement_wait_line(replacement, route):
+    """The parent-facing one line for a replacement waiting on a proven
+    admission/lineage refusal, with the inherited worktree's uncommitted
+    count appended when it can be read; None for any other wait."""
+    if replacement.get("launch_reason") == "admission-busy":
+        key = "work_start.replacement_wait.admission_busy"
+    elif replacement.get("reason") == "handover-unreadable":
+        key = "work_start.replacement_wait.handover_unreadable"
+    else:
+        return None
+    translate = _ui_translator()
+    if translate is None:
+        return None
+    try:
+        line = translate(key)
+    except Exception:
+        return None
+    record = replacement.get("record") if isinstance(replacement.get("record"), dict) else {}
+    count = _uncommitted_count(record.get("route_file") or route)
+    if count is not None:
+        try:
+            line += " " + translate("work_start.replacement_wait.uncommitted", count=count)
+        except Exception:
+            pass
+    return line
 
 
 def _outcome(jobs, aid):
@@ -1430,7 +1633,7 @@ def _interview_questions(rows):
         return {"id": qid, "topic": "", "question": "", "kind": kind, "options": options,
                 "recommended": 0, "why": ""}
     option = {"label": "", "means": ""}
-    if len(valid) == 1 or RP.proposals_equal(rows):
+    if len(valid) == 1 or RP.same_start_meaning(rows):
         choice = blank(FI.ROUTE_QUESTION_ID, "yes-no", [{**option, FI.PROPOSAL_MARK: valid[0]["node"]}, dict(option)])
     else:
         choice = blank(FI.ROUTE_QUESTION_ID, "choice", [{**option, FI.PROPOSAL_MARK: row["node"]} for row in valid])
@@ -1469,7 +1672,7 @@ def _automatic_direction(route, rows, output):
     if os.environ.get("AGENT_DISPATCH_REGISTERED_WORKER") == "1":
         return None
     single = len(rows) == 1 and rows[0]["proposal"] is not None
-    if not (single or RP.proposals_equal(rows)) or any(_start_approval_keys(row) for row in rows):
+    if not (single or RP.same_start_meaning(rows)) or any(_start_approval_keys(row) for row in rows):
         return None
     if any(row.get("repository_preparation") or not _harmless_read_notes(row) for row in rows):
         return None   # a part the compile cut or left out is a difference only the person can see
@@ -1641,6 +1844,36 @@ def _with_name_warnings(route, question, step):
     return {**step, **extra, "next_step": step.get("next_step", "") + note}
 
 
+def _selected_proposal_row(rows, interview, label, proposal):
+    """Resolve a recorded option to a verified source, without treating a graph as identity."""
+    field = interview.get("route_proposals") or {}
+    question = next((q for q in interview.get("questions") or []
+                     if q.get("id") == field.get("question")), {})
+    option = next((o for o in question.get("options") or [] if o.get("label") == label), {})
+    marked = option.get("proposal")
+    valid = [row for row in rows if row.get("proposal") is not None]
+    matches = [row for row in valid if RP.same_proposal(row["proposal"], proposal,
+                                                        resolved=row["facts"]["legs"])]
+    if marked is not None:
+        return next((row for row in matches if row["node"] == marked
+                     and row["proposal"].get("execution_scope", "complete") ==
+                     proposal.get("execution_scope", "complete")), None)
+    # Old hand-written cards can omit plan fields. Prefer a complete exact copy;
+    # otherwise only an unambiguous source or equivalent sources can be used.
+    def full_match(row):
+        own = row["proposal"]
+        try:
+            copies = [RP._normal_leg(leg, i) for i, leg in enumerate(proposal["legs"])]
+            return copies == own["legs"] and proposal.get("summary") == own.get("summary")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+    exact = [row for row in matches if full_match(row)]
+    candidates = exact or matches
+    if len(candidates) == 1 or (len(candidates) == 2 and RP.same_start_meaning(candidates)):
+        return candidates[0]
+    return None
+
+
 def _interview_repository_preparation(route, jobs, interview, original):
     """Bind runtime preparation facts when the question is registered, before its answer."""
     interview = {key: value for key, value in interview.items() if key != "repository_preparation"}
@@ -1652,10 +1885,10 @@ def _interview_repository_preparation(route, jobs, interview, original):
     for label, proposal in proposals.items():
         previous = ((original.get("route_proposals") or {}).get("by_option") or {}).get(label)
         saved = (original.get("repository_preparation") or {}).get(label)
-        if saved and previous and RP.same_proposal(previous, proposal):
+        if saved and previous == proposal and original.get("questions") == interview.get("questions"):
             bindings[label] = saved
             continue
-        row = next((row for row in rows if row.get("proposal") and RP.same_proposal(row["proposal"], proposal)), None)
+        row = _selected_proposal_row(rows, interview, label, proposal)
         if row and row.get("repository_preparation"):
             bindings[label] = row["repository_preparation"]
     return {**interview, "repository_preparation": bindings} if bindings else interview
@@ -1785,11 +2018,12 @@ def _decide(route, jobs, root, record, output, briefs, intent):
     if choice["state"] != "selected":
         return ended({"declined": "route-declined", "off-menu": "route-off-menu"}.get(choice["state"], "route-unanswered"), shown)
     valid = [row for row in rows if row["proposal"] is not None]
-    match = (next((row for row in valid if RP.same_proposal(row["proposal"], choice["proposal"])), None)
-             or next((row for row in valid if RP.same_proposal(row["proposal"], choice["proposal"],
-                                                                resolved=row["facts"]["legs"])), None))
+    match = _selected_proposal_row(valid, interview, choice["label"], choice["proposal"])
     if match is None:
         return ended("proposal-not-verified", shown)
+    for row in shown:
+        if row["node"] == match["node"]:
+            row["selected"] = True
     given = []
     for row in FI.approvals_given(interview, answers, choice["proposal"]):
         parts = sorted({item["part"] for item in match["facts"]["start_approvals"]
@@ -2512,7 +2746,7 @@ def pin_handoff_continuation(route, path, jobs, outcome):
 
 
 def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=None,
-             decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time):
+             decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time, compose_argv=None):
     """Advance preparation once; repeating this call creates no duplicate job."""
     request = continuation_work_request(route, jobs)
     path, jobs = Path(path).resolve(), Path(jobs).resolve()
@@ -2526,7 +2760,7 @@ def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=N
                 "required_action":"resume-inline-finish", "finish_state":pending.get("state")}
     unit = unit_leg(route)
     node = unit["id"] if unit is not None else UC.OWNER if follow_up_owner_route(route) else None
-    turn = set_aside = None
+    turn = set_aside = interrupted = None
     if node is not None:
         rows = _rows(jobs)
         turn = UC.ready_to_continue(jobs, route, path, node, rows)
@@ -2536,15 +2770,26 @@ def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=N
             turns = UC.chain(rows, route["route_id"], node)
             require_route_parent(turns[-1][2], jobs, turns[-1][0])
             set_aside = UC.reopen(path)
+        elif (unit is not None and UC.entries(jobs, route["route_id"])
+              and (closed := closed_outcome(path, route) or {}).get("terminal_gate_proven") is False):
+            aid = _slot(route, node, rows, jobs)
+            if aid in rows and UC.interrupted_end(*rows[aid]):
+                from dispatch_replacement import reopen_unit_recovery
+                set_aside = reopen_unit_recovery(jobs, route, path, aid, closed)
+                interrupted = aid if set_aside is not None else None
 
     def keep_closure():
         # The next turn was not admitted (a refused claim, an access or shape refusal): the closure goes back, so
         # the route stays closed on its earlier result and the kept request waits for the next start.
-        if set_aside is not None and turn.attempt_id not in _rows(jobs):
+        if interrupted is not None:
+            from dispatch_replacement import restore_unit_recovery
+            restore_unit_recovery(jobs, path, interrupted, set_aside)
+        elif set_aside is not None and turn.attempt_id not in _rows(jobs):
             UC.restore_closure(path, set_aside)
     try:
         receipt = _advance_open(route, path, jobs, result, request, resume, wait=wait, interview=interview,
-                                answers=answers, decision=decision, run=run, sleep=sleep, clock=clock)
+                                answers=answers, decision=decision, run=run, sleep=sleep, clock=clock,
+                                compose_argv=compose_argv)
     except BaseException:
         with contextlib.suppress(Exception):
             keep_closure()
@@ -2555,21 +2800,21 @@ def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=N
 
 
 def _advance_open(route, path, jobs, result, request, resume, *, wait, interview, answers, decision, run, sleep,
-                  clock):
+                  clock, compose_argv=None):
     """`_advance` past a reopening: settle a closed route, or prepare and start what the route runs next."""
     from dispatch_notice_state import closed_outcome
     closed = closed_outcome(path, route)
     if closed and closed.get("autoclose"):
         # The runtime closed this route after it sat unused (route_autoclose.py).
         # Nothing to repair: the same work starts again as a new route.
-        command = _compose_again(route)
+        command = _compose_again(route, jobs=jobs)
         return {**result, "state": "autoclosed", "reason": "route-closed-automatically",
                 "required_action": "compose-again", "outcome": closed, "resume_command": command,
                 "parent_next": "compose", "parent_next_command": command,
                 "next_step": "This route was closed automatically after it sat unused; run parent_next_command "
                              "to compose the same work again."}
     if closed:
-        _restore_archived_route(jobs, route["route_id"])
+        known = _restore_archived_route(jobs, route["route_id"])
         if closed.get("finish_pending"):
             return {**result, "state": "needs-attention", "reason": "finish-pending",
                     "required_action": "resume-inline-finish", "outcome": closed}
@@ -2586,6 +2831,8 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         owner = closed.get("terminal_owner_attempt_id")
         rows = _rows(jobs)
         if owner and owner not in rows:
+            if not known:
+                return {**result, "state": "needs-attention", "outcome": closed, **ARCHIVE_UNREAD}
             raise ValueError("closed-route-owner-missing")
         publication = None
         delivery = []
@@ -2657,11 +2904,18 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
             supervised = RESOURCE_RESUME.supervisor_alive(resource.get("supervision"))
             artifacts = prepare_route_artifact_env(path, start=True, jobs=jobs)
             output = Path(artifacts["AGENT_ARTIFACT_OUTPUT_DIR"])
+            from resource_progress import OUTPUT_FOLDER_PLACE, declares_training_output
             from resource_run_registry import route_registry_path
+            # The route names no earlier run, and a repeat writes elsewhere: the folder is asked for, not inherited.
+            place, fill = ((["--output-dir", OUTPUT_FOLDER_PLACE],
+                            " Replace `<output folder>` with the folder that will directly hold this run's "
+                            "`tensorboard/`, `logs/epochs.jsonl` or `progress.json` (the earlier run's when it writes "
+                            "on there); leave `--output-dir` out when it writes none.")
+                           if declares_training_output(route["nodes"][0]) else ([], ""))
             runner_command = shlex.join([sys.executable, entrypoint(ROOT, "utilities/resource-runner.py"),
                 "--registry", str(route_registry_path(output)), "start", "--run-id", route["route_id"],
                 "--cwd", route["cwd"], "--log", str(output / "logs/resume-run.log"),
-                "--route", str(path), "--node", "resume-run", "--jobs", str(jobs), "--"])
+                "--route", str(path), "--node", "resume-run", "--jobs", str(jobs), *place, "--"])
             if resource["state"] == "resource-running" and not supervised:
                 resource = {**resource, "state": "needs-attention", "reason": "resource-watch-unavailable"}
             return {**result, **resource, "required_action": "start-resource" if resource["state"] == "resource-ready"
@@ -2671,7 +2925,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     "parent_next_command": "",
                     "next_step": "Run the already approved payload once through resource-runner start with this "
                         "route and node resume-run. It owns the shared exit watch and post-run verifier. "
-                        "No payload rerun is authorized by a missing supervisor or exit proof."}
+                        "No payload rerun is authorized by a missing supervisor or exit proof." + fill}
     if route["effective_intensity"] == "direct":
         from artifact_producer import prepare_route_artifact_env
         from worker_bootstrap import plan_leg_prompt
@@ -2682,13 +2936,20 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         plan = plan_leg_prompt(route, node_id="inline")
         if plan:
             task = task.rstrip() + "\n\n" + plan
+        if any("target-artifact" in (node.get("write_scope") or []) for node in route.get("nodes") or []):
+            try:
+                import deliverables
+                deliverables.capture_start_files(route)
+            except Exception:  # start never depends on this best-effort observation
+                pass
         return {**result, "state": "inline", "required_action": "execute-inline",
                 "task": task, "cwd": cwd,
                 "next_step": f"Do this inline work in {cwd}. Then run finish for this route with the result evidence and summary.",
                 "artifact_env": prepare_route_artifact_env(path, start=True, jobs=jobs, require_cycle=False)}
     leg = unit_leg(route)
     if leg is not None:
-        result = _advance_unit(route, path, jobs, result, leg, wait=wait, run=run, sleep=sleep, clock=clock)
+        result = _advance_unit(route, path, jobs, result, leg, wait=wait, run=run, sleep=sleep, clock=clock,
+                               compose_argv=compose_argv)
         return _with_next_leg(route, result)
     rows = _rows(jobs)
     existing_owner = _slot(route, "owner", rows, jobs)
@@ -2777,6 +3038,13 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         finally:
             if tail is not None:
                 _finish_launch(tail, result, in_flight=in_flight)
+            if in_flight is None and len(attempts) < len(frames):
+                # A later leg that did not start returns above, before the join below. A leg that already
+                # ended is settled here, or its row stays open and nobody is told that it ended.
+                unsettled = {aid for aid, (status, _) in _rows(jobs).items()
+                             if aid in attempts and status in {"open", "running"}}
+                if unsettled:
+                    join_selected_attempts(jobs=jobs, expected_attempts=unsettled, timeout=0, recover=True)
         joined = _timed_join(
             result, clock, jobs=jobs, expected_attempts=attempts,
             timeout=_wait_budget(result) if wait else 0, recover=True, observe_only=not wait)
@@ -2795,7 +3063,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     return _capacity_pause(result, attention[0], resume)
                 return {**result, "state": "needs-attention", "reason": attention[0]["reason"],
                         "node": attention[0].get("node", ""),
-                        **{key: attention[0][key] for key in ("next_action", "retry_when") if attention[0].get(key)}}
+                        **{key: attention[0][key] for key in ("next_action", "retry_when", "detail", "required_action", "launch_reason") if attention[0].get(key)}}
         if joined["state"] != "ready":
             if wait:
                 return _wait_expired(result)
@@ -2909,37 +3177,42 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
     if aid not in rows:
         if refusal:
             return _capacity_wait(result, aid, "owner", refusal, resume, clock)
-        launch_reason = _launch_failure_reason(result["launches"][-1]) if result["launches"] else "-"
+        launch = result["launches"][-1] if result["launches"] else {}
+        launch_reason = _launch_failure_reason(launch)
+        refusal = _launch_refusal(launch.get("receipt"), launch.get("exit_code"))
+        explained = {"launch_reason": launch_reason, "next_step": _refusal_step(refusal)} if refusal else {}
         if launch_reason.startswith("execution-access-"):
-            return {**result, "state": "needs-attention", "reason": launch_reason,
-                    "launch_reason": launch_reason}
-        if result["launches"] and _launch_failure_reason(result["launches"][-1]).partition(":")[0] == "admission-busy":
+            return {**result, "state": "needs-attention", "reason": launch_reason, **explained}
+        if launch_reason.partition(":")[0] == "admission-busy":
             # The launcher's preparation timed out on a held admission lock before any row existed.
             return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted",
                     "required_action": "resume-later", "launch_reason": "admission-busy",
                     "recovery_command": resume,
                     "next_step": "The owner did not start: the artifact admission lock stayed busy. Nothing ran; "
                         "run resume_command again later (after about a minute) and it starts the owner again."}
-        if result["launches"]:
-            launch = result["launches"][-1]
-            receipt_text = launch.get("receipt") or ""
-            if ("reason=non-git-route-invalid" in receipt_text
-                    and "detail=source-mutating route" in receipt_text):
-                return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted",
-                        "required_action": "inspect-preparation",
-                        "next_step": (f"git 저장소 아님: {route.get('cwd', '')}: source-mutating worker route; "
-                                      "git init 후 다시 시작하거나, 이 세션에서 --shape direct로 진행")}
-        return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted"}
+        receipt_text = launch.get("receipt") or ""
+        if ("reason=non-git-route-invalid" in receipt_text
+                and "detail=source-mutating route" in receipt_text):
+            return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted",
+                    "required_action": "inspect-preparation", "launch_reason": launch_reason,
+                    "next_step": (f"git 저장소 아님: {route.get('cwd', '')}: source-mutating worker route; "
+                                  "git init 후 다시 시작하거나, 이 세션에서 --shape direct로 진행")}
+        return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted", **explained}
     status, metadata = rows[aid]
     if launched_now and _never_started(status, metadata):
         # One launch per start: the next start launches this same work again, so no wait is armed here.
-        reason = _launch_failure_reason(result["launches"][-1])
-        return {**result, "state": "needs-attention", "reason": "owner-launch-not-started",
-                "required_action": "resume-later", "owner_attempt_id": aid, "launch_reason": reason,
-                "recovery_command": resume,
-                "next_step": f"The owner did not start ({reason}); nothing ran and nothing failed. "
-                    "Run resume_command again later (for a busy admission lock, after about a minute); "
-                    "it starts the owner again."}
+        launch = result["launches"][-1]
+        reason = _launch_failure_reason(launch)
+        refusal = _launch_refusal(launch.get("receipt"), launch.get("exit_code"))
+        stopped = {**result, "state": "needs-attention", "reason": "owner-launch-not-started",
+                   "owner_attempt_id": aid, "launch_reason": reason, "recovery_command": resume}
+        if refusal and not refusal["temporary"]:
+            # Not resume-later: the runtime would start the same inputs again and be refused again.
+            return {**stopped, "required_action": "inspect-preparation", "next_step": _refusal_step(refusal)}
+        return {**stopped, "required_action": "resume-later",
+                "next_step": f"The owner did not start ({refusal['cause'] if refusal else reason}); nothing ran "
+                    "and nothing failed. Run resume_command again later (for a busy admission lock, after about "
+                    "a minute); it starts the owner again."}
     result.update(owner_attempt_id=aid, owner_started=metadata.get("launch_started") == "1",
                   # A later turn's number and session, or the session of an owner that took over from another.
                   **(_turn_fields(metadata, jobs) or ({"session": metadata["session"]} if metadata.get("session") else {})))
@@ -2971,12 +3244,17 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     result["replacement_attention"] = [replacement]
                     if replacement["reason"] == "replacement-capacity-wait":
                         return _capacity_pause(result, replacement, resume)
-                    return {**result, "state": "needs-attention", "reason": replacement["reason"],
+                    attention = {**result, "state": "needs-attention", "reason": replacement["reason"],
                             "missing_terminal_gates": missing,
+                            **{key: replacement[key] for key in ("detail", "required_action", "launch_reason") if replacement.get(key)},
                             "next_action": replacement.get("next_action", "same-command"),
                             "retry_when": replacement.get("retry_when", ""),
                             "next_step": replacement.get("retry_when") or replacement.get(
                                 "next_step", "Retry resume_command after the exact launch settles.")}
+                    wait_line = _replacement_wait_line(replacement, path)
+                    if wait_line is not None:
+                        attention["next_step"] = wait_line
+                    return _with_replacement_refusal(attention, replacement)
             # The owner input path takes no text for a PASS row, so no correction is offered here.
             return {**{key: value for key, value in result.items() if key != "correction_command"},
                     "state": "needs-attention", "reason": "workflow-executor-exited",
@@ -3011,8 +3289,9 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
     owner_choice = route_authority.decide_continuation(route, action="owner", jobs=jobs,
         status=status, metadata=metadata, facts={"answered": bool(dispatch_replacement._retained_corrections(jobs, aid)),
             "observed": route_authority.observed_stop(status, metadata, jobs)})
-    if owner_choice.state == "answer" and not replacement.get("parked_gate"):
-        owner_stop = route_authority.answerable_owner_end(status, metadata)
+    owner_stop = route_authority.answerable_owner_end(status, metadata)
+    if (owner_choice.state == "answer" and owner_stop in {"FAIL", "BLOCKED"}
+            and not replacement.get("parked_gate")):
         # It stopped for an answer no declared gate carries. The answer, sent to it, is the way on
         # (an answered stop is a pause, so a spent replacement budget does not end it).
         report = _owner_report(route, metadata)
@@ -3020,26 +3299,43 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
             opening = ("The owner ended FAIL; the person decides whether to accept the result as it is or to give "
                        "the owner a fix or an answer.")
         else:
-            # A first BLOCKED/format-error end is continued by the runtime on its own report
-            # (`observed`); only a second stop, a held gate or an unreadable result reaches here.
-            opening = "The owner stopped BLOCKED after the runtime already continued it once, and is waiting for an answer."
+            opening = "The owner stopped BLOCKED and is waiting for an answer."
         if report:
             report_context = "owner_report says what it needs."
         elif metadata.get("log_file"):
             report_context = "No readable owner_report is available; the original result is in owner_log_file " + str(metadata["log_file"]) + "."
         else:
             report_context = "No readable owner_report or owner log is available."
+        cumulative = {}
+        if owner_stop == "FAIL":
+            # This work's whole-route turns and tokens, summed as the completion cost sums them
+            # (reused, stored nowhere new); named only past the first turn. `start_receipt.next_line`
+            # reads these same fields for its parenthetical.
+            try:
+                from dispatch_terminal_commit import _completion_cost
+                cost = _completion_cost(SimpleNamespace(jobs=jobs, owner_attempt_id=aid), route)
+            except Exception:  # noqa: BLE001 -- an unreadable registry leaves the line without the count
+                cost = {}
+            turns = cost.get("turns") if isinstance(cost, dict) else None
+            if isinstance(turns, int) and not isinstance(turns, bool) and turns > 1:
+                cumulative["work_turns"] = turns
+                if isinstance(cost.get("tokens"), int) and not isinstance(cost.get("tokens"), bool):
+                    cumulative["work_tokens"] = cost["tokens"]
+                    cumulative["work_tokens_at_least"] = bool(cost.get("partial") or cost.get("unknown"))
         return {**result, "state": "needs-attention", "reason": "owner-" + ("blocked" if owner_stop == "BLOCKED" else "failed"),
                 "required_action": "answer-blocked-owner" if owner_stop == "BLOCKED" else "answer-failed-owner",
                 "result": _outcome(jobs, aid),
                 **({"owner_report": report} if report else {}),
                 **({"owner_log_file": str(metadata["log_file"])} if not report and metadata.get("log_file") else {}),
                 "close_command": _close_command(path, jobs),
-                # A FAIL has a result the person may accept as it is (close first); a BLOCKED owner waits for an
-                # answer (the answer first, the stop after). `start_receipt.next_line` says the same in one line.
+                **cumulative,
+                # A FAIL is kept fixing in this same work first (the correction, then accept-or-stop);
+                # a BLOCKED owner waits for an answer (the answer first, the stop after).
+                # `start_receipt.next_line` says the same in one line.
                 "next_step": f"{opening} {report_context} "
-                    + (_OWNER_CLOSE_STEP + " " + _OWNER_ANSWER_STEP.format(lead="To give the owner a fix or an "
-                       "answer, get the person's answer") if owner_stop == "FAIL" else
+                    + (_OWNER_ANSWER_STEP.format(lead="To give the owner a fix or an answer, get the person's "
+                       "answer") + " The next review then only checks the open findings. " + _OWNER_CLOSE_STEP
+                       if owner_stop == "FAIL" else
                        _OWNER_ANSWER_STEP.format(lead="Get the person's answer") + " Or, to stop the work, run "
                        "close_command: the route closes as it stopped (its gate unproven, the cycle sealed abandoned, "
                        "its files kept) and no owner runs again.")
@@ -3048,11 +3344,16 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         result["replacement_attention"] = [replacement]
         if replacement["reason"] == "replacement-capacity-wait":
             return _capacity_pause(result, replacement, resume)
+        # The wait's own record and cause, and an unstarted owner's start wait the automatic resume reads.
         attention = {**result, "state": "needs-attention", "reason": replacement["reason"],
                      "node": replacement.get("node", ""),
+                     **{key: replacement[key] for key in ("detail", "required_action", "launch_reason") if replacement.get(key)},
                      "next_action": replacement.get("next_action", "same-command"),
                      "retry_when": replacement.get("retry_when", ""),
                      "next_step": replacement.get("retry_when") or replacement.get("next_step", "Retry resume_command after the exact launch settles.")}
+        wait_line = _replacement_wait_line(replacement, path)
+        if wait_line is not None:
+            attention["next_step"] = wait_line
         if replacement["reason"] == "replacement-process-live":
             # What is still alive, and the command that starts the replacement once it has ended. A kept answer
             # waits on the one automatic resume (`capacity_auto_resume`); the live part is checked again at launch.
@@ -3063,6 +3364,15 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                 f"{'The answer is kept; run' if kept else 'Run'} resume_command once it has ended.")
             if kept:
                 attention["required_action"] = "resume-later"
+        elif replacement["reason"] == "replacement-process-unverifiable":
+            # An owner that ended normally whose exit cleanup is still being confirmed waits on the same one
+            # automatic resume when its answer is kept; a process that cannot be verified at all stays as it was.
+            from dispatch_supervision import SETTLING_PROCESS_REASONS
+            if (str(replacement.get("detail", "")).split(":", 1)[0] in SETTLING_PROCESS_REASONS
+                    and dispatch_replacement._retained_corrections(jobs, aid)):
+                attention["next_step"] = ("No replacement started: the owner's exit cleanup is still being confirmed. "
+                                          "The answer is kept; run resume_command once it is confirmed.")
+                attention["required_action"] = "resume-later"
         # A refusal with its own next_step and no retry condition is not
         # cleared by running the same command again.
         if (replacement["reason"] == "replacement-parent-identity-unproven"
@@ -3071,7 +3381,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
             attention.pop("retry_when", None)
         if replacement["reason"] == "replacement-workflow-not-open":
             attention["close_command"] = _close_command(path, jobs)   # the way its next_step names
-        return attention
+        return _with_replacement_refusal(attention, replacement)
     if not owner_choice.allowed and owner_choice.state != "settle":
         attention = {**result, "state": "needs-attention", "reason": owner_choice.reason,
                 "next_action": owner_choice.next_action, "retry_when": owner_choice.retry_when,
@@ -3096,9 +3406,15 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
 
 
 def _unit_stop(row, capacity=False) -> str:
-    """How a unit turn's capacity end reads, or "". Any recorded capacity evidence reads the same broad way:
-    none of it tells a usage limit from a provider at capacity. `dead-usage-limit` alone is no evidence: the
-    early-death watcher also writes it for any retry exhaustion (a 503, a reset connection, a 401)."""
+    """How a unit turn's capacity end or provider refusal reads, or "". Any recorded capacity evidence reads the
+    same broad way: none of it tells a usage limit from a provider at capacity. `dead-usage-limit` alone is no
+    evidence: the early-death watcher also writes it for any retry exhaustion (a 503, a reset connection, a 401)."""
+    from dispatch_attempt_policy import content_refusal
+    if content_refusal(kind := row.get("provider_failure_kind")):
+        return f"was refused by its provider ({kind})"
+    from dispatch_supervisor_terminal import api_unreachable
+    if cause := api_unreachable(row):
+        return f"could not reach its API server (network: {cause})"
     from dispatch_capacity_evidence import _LEGACY_QUOTA_NOTES
     from dispatch_supervisor_terminal import _CODEX_CAPACITY_STRUCTURED_CODES as codes
     notes = {"dead-capacity", *_LEGACY_QUOTA_NOTES} - {"dead-usage-limit"}
@@ -3109,7 +3425,7 @@ def _unit_stop(row, capacity=False) -> str:
     return ""
 
 
-def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, resumed=False):
+def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, resumed=False, compose_argv=None):
     """Start the one leg of a unit route, or report where it is; repeating this launches nothing twice.
 
     There is no owner and no gate: the depth-0 session launches the worker with the brief, the shared
@@ -3130,20 +3446,47 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
                     "launch_reason": reason, "unit_attempt_id": aid, "required_action": "resume-later",
                     "next_step": f"The unit worker did not start ({reason}); nothing ran. Run resume_command "
                         "again once the reason is cleared; it starts the same worker again."}
+    if _never_started(*rows[aid]) and rows[aid][1].get("failure_class") != "cancelled":
+        # Its launcher closed the row before the worker spawned (the owner's `owner-launch-not-started`):
+        # no worker will answer, so say so now instead of following it. A caller that started it through a
+        # subagent call then runs that call natively; the closed row's notice names the same reason.
+        # A leg someone stopped before it spawned is a stop, not a failed start: it keeps the cancelled receipt.
+        launch = result["launches"][-1] if result["launches"] else {}
+        reason = _launch_failure_reason(launch) if launch else "-"
+        if reason == "-":
+            reason = str(rows[aid][1].get("note") or "-").removeprefix("dead-")
+        command = (_compose_as_given(route, compose_argv) if compose_argv is not None
+                   else _compose_again(route, jobs=jobs))
+        return {**result, "state": "needs-attention", "reason": "unit-launch-not-started",
+                "launch_reason": reason, "unit_attempt_id": aid, "required_action": "compose-again",
+                "parent_next": "compose", "parent_next_command": command,
+                "next_step": f"The unit worker did not start ({reason}); nothing ran and nothing failed. To run "
+                    "the same unit, run parent_next_command (a new route; this one stays as it ended)."}
     attempts, caller = {aid}, rows[aid][1].get("caller_attempt_id")
     # A leg a Claude worker started: its wait is the string its refusal line gave (`native_subagent_redirect`).
     worker = bool(caller and os.environ.get("AGENT_HOME")) and rows.get(caller, ("", {}))[1].get("harness") == "claude"
     result.update(unit_attempt_id=aid, owner_started=False, **_wait_fields(attempts, rows, resume),
                   **_turn_fields(rows[aid][1], jobs))
-    from dispatch_replacement import advance, death_kind, _capacity_wait as replacement_capacity_wait
-    capacity = death_kind(["", rows[aid][0]], rows[aid][1], jobs=jobs) == "capacity"
+    from dispatch_replacement import (PROVIDER_REFUSAL_NO_ALTERNATIVE, SAME_PROVIDER_REFUSAL, UNIT_CORRECTED,
+                                      advance, death_kind, unit_correction_claim,
+                                      _capacity_wait as replacement_capacity_wait)
+
+    def end_kind(status, source):
+        if (status in {"open", "running"} and source.get("launch_claimed") != "1"
+                and unit_correction_claim(jobs, source)):
+            return UNIT_CORRECTED  # the exact successor registered before its launcher was interrupted
+        return death_kind(["", status], source, jobs=jobs)
+
+    replaced = {"capacity", "runtime", UNIT_CORRECTED}
+    ends = {end_kind(*rows[aid])}
     joined = _timed_join(result, clock, jobs=jobs, expected_attempts=attempts,
-                         timeout=_wait_budget(result, worker) if wait and not capacity else 0,
-                         recover=True, observe_only=not wait or capacity)
+                         timeout=_wait_budget(result, worker) if wait and not ends & replaced else 0,
+                         recover=True, observe_only=not wait or bool(ends & replaced))
     result["observation"] = joined
     status, source = _rows(jobs).get(aid, rows[aid])
-    capacity = capacity or death_kind(["", status], source, jobs=jobs) == "capacity"
-    if joined["state"] == "ready" or capacity:
+    ends.discard(UNIT_CORRECTED)  # join can settle the original result before recovery starts
+    ends.add(end_kind(status, source))
+    if joined["state"] == "ready" or ends & replaced:
         outcome = _outcome(jobs, aid)
         if outcome.get("cancellation_requested") or outcome.get("stopped"):
             return {**result, "state": outcome.get("state", "cancelled"),
@@ -3154,9 +3497,9 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
             return {**result, "state": "completed", "result": outcome, **_unit_summary(jobs, aid, sleep=sleep),
                     **_turn_fields(_rows(jobs).get(aid, ("", {}))[1], jobs),
                     **({"parent_next_command": ""} if worker else {})}
-        if capacity:
+        if ends & replaced:
             step = (replacement_capacity_wait(jobs, aid, source)
-                    if resumed else advance(jobs, aid, run=run, resume_capacity=True))
+                    if resumed and "capacity" in ends else advance(jobs, aid, run=run, resume_capacity=True))
             if step.get("reason") == "replacement-capacity-wait" and wait and not resumed:
                 from capacity_auto_resume import _epoch
                 retry = _epoch(step.get("retry_at")) or clock() + CAPACITY_PROBE_SECONDS
@@ -3169,20 +3512,32 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
             if step.get("state") in {"running", "reused"}:
                 # Follow the admitted row with the remaining wait window, even if its result came back immediately.
                 return _advance_unit(route, path, jobs, result, leg, wait=wait, run=run, sleep=sleep,
-                                     clock=clock, resumed=True)
+                                     clock=clock, resumed=True, compose_argv=compose_argv)
             if step.get("reason") == "replacement-capacity-wait":
-                return _capacity_pause({**result, "result": outcome}, step, resume, unit=True)
+                stopped = ("ended before completing the turn" if UNIT_CORRECTED in ends
+                           else _unit_stop(source) if "runtime" in ends else "")
+                return _capacity_pause({**result, "result": outcome}, step, resume, unit=True,
+                                       refused=stopped)
             if step.get("state") == "needs-attention":
                 # Only the turn's stop and the step's reason go before the step's own instruction: whether
                 # the continuation launched is not settled here, so nothing is promised about it.
+                # No other harness was free to take a refused review, or the route pins the refused one.
+                pin_target = ("review" if source.get("worker_type") == "review"
+                              and "review" in route_authority.selection_pin_rows(route) else "worker")
+                elsewhere = step["reason"] == PROVIDER_REFUSAL_NO_ALTERNATIVE and (
+                    f"{SAME_PROVIDER_REFUSAL} To run it on another harness, run resume_command with "
+                    f"`--pin {pin_target}=<harness>`.")
+                stopped = ("ended before completing the turn" if UNIT_CORRECTED in ends else _unit_stop(source, True))
                 return {**result, "state": "needs-attention", "reason": step["reason"],
                         "result": outcome, "replacement_attention": [step],
+                        **{key: step[key] for key in ("required_action", "launch_reason", "detail") if step.get(key)},
                         "parent_next": "inspect-receipt", "parent_next_command": "",
-                        "next_step": f"The unit worker {_unit_stop(source, True)}; its recovery reported "
-                            f"{step['reason']}. " + (step.get("retry_when") or step.get("next_step")
+                        "next_step": f"The unit worker {stopped}; its recovery reported "
+                            f"{step['reason']}. " + (elsewhere or step.get("retry_when") or step.get("next_step")
                             or "Inspect the unit recovery receipt before continuing this route.")}
         # Ordinary failed or missing results keep the existing inspection and compose path.
-        command = _compose_again(route)
+        command = (_compose_as_given(route, compose_argv) if compose_argv is not None
+                   else _compose_again(route, jobs=jobs))
         return {**result, "state": "needs-attention", "reason": "unit-outcome-needs-inspection",
                 "result": outcome, "required_action": "compose-again", "parent_next": "compose",
                 "parent_next_command": command,
@@ -3232,16 +3587,19 @@ def _unit_memory_labels(path, leg):
 
 
 def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs):
-    """`correct --route <unit route>`: keep `text` for the route's next turn and start it when nothing is in the way.
+    """Keep a correction for a unit route and run it when the predecessor settles.
 
-    Returns `(exit_code, receipt)`. Without `text` it only shows the turns so far. A running turn (or one whose
-    route has not closed yet) leaves the text kept (`retained`); the next `start` (or the end notice's
-    resume_command) starts the turn once the route is closed. Asking again with the same text keeps one request."""
+    Returns `(exit_code, receipt)`. A settled verdict allows a new turn. A stopped unfinished turn can be
+    replaced in its open cycle. Until either applies, `start` can pick up the retained request later.
+    Asking again with the same text keeps one request. Without text it only shows the turns so far."""
     leg = unit_leg(route)
     if leg is None:
         return 2, {"state": "not-admitted", "reason": "correct-unit-route-required"}
+    known = _restore_archived_route(jobs, route["route_id"])
     rows = _rows(jobs)
     turns = UC.chain(rows, route["route_id"], leg["id"])
+    if not turns and not known:
+        return 69, {"state": "not-admitted", **ARCHIVE_UNREAD}
     if text is None:
         return 0, {"state": "unit-turns", "route_id": route["route_id"],
                    "turns": [{"turn": UC.turn_of(m), "attempt_id": a, "status": st,
@@ -3250,10 +3608,9 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
     if not turns:
         return 69, {"state": "not-admitted", "reason": "unit-continue-no-turn-yet",
                     "next_step": "This route has not started its worker; run start for it first."}
-    if route.get("route_plan") is not None:
-        # A leg of an approved route plan has its cycle folder fixed by the request grouping: no second cycle.
+    if UC.request_bound(route):
         return 69, {"state": "not-admitted", "reason": "unit-continue-request-bound-route",
-                    "next_step": "This unit route is a leg of an approved plan, so it cannot take another turn; "
+                    "next_step": "This unit route has a fixed cycle binding, so it cannot take another turn; "
                                  "compose the unit again with the new request."}
     import unit_ephemeral
     if unit_ephemeral.is_scratch_root(Path(route.get("artifact_root", ""))):
@@ -3263,9 +3620,19 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
     try:
         require_route_parent(turns[-1][2], jobs, turns[-1][0])
         last_status, last_meta = turns[-1][1], turns[-1][2]
+        interrupted = False
+        if UC.interrupted_end(last_status, last_meta):
+            from dispatch_replacement import death_kind
+            from dispatch_notice_state import closed_outcome
+            from dispatch_supervisor_terminal import api_unreachable
+            from route_parent_close import row_requested
+            closed = closed_outcome(Path(path), route)
+            interrupted = (not row_requested(last_meta, jobs) and not (closed or {}).get("autoclose")
+                           and (death_kind(["", last_status], last_meta, jobs=jobs) not in {"capacity", "runtime"}
+                                or bool(api_unreachable(last_meta))))
         if (last_status in {"done", "killed", "cancelled"} and not verdict_pass(last_meta)
                 and deferred_completion(last_meta) != "pending"
-                and not terminal_conflict_pending(last_meta)):
+                and not terminal_conflict_pending(last_meta) and not interrupted):
             # The last turn did not end as finished work, so the route never closes and a kept text would never start.
             refusal = {"state": "not-admitted", "reason": "unit-continue-last-turn-no-verdict",
                        "required_action": "compose-again", "parent_next": "compose",
@@ -3286,8 +3653,10 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
             return 69, refusal
         labels = _unit_memory_labels(path, leg)
         unit_label = next((label for label in labels if label.startswith("unit:")), None)
+        import review_seen
         kept = UC.submit(jobs, route["route_id"], text, request_id,
-                         source_session=route_authority.correction_source_session(), unit=unit_label)
+                         source_session=route_authority.correction_source_session(), unit=unit_label,
+                         seen=review_seen.read_turn(text, route) if leg.get("unit") in review_seen.UNITS else None)
     except DispatchContractError as exc:
         if getattr(exc, "retry_when", None):   # an unreadable seat lineage: the same command, once it reads again
             return 69, {"state": "not-admitted", "reason": exc.reason, "retry_when": exc.retry_when,
@@ -3298,7 +3667,11 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
     except UC.ContinueError as exc:
         return 69, {"state": "not-admitted", "reason": str(exc)}
     entry = kept["entry"]
-    new_id = UC.attempt_id_for(route["route_id"], leg["id"], entry["id"])
+
+    def asked_attempt(rows):
+        return UC.request_attempts(jobs, route["route_id"], leg["id"], rows, [entry]).get(entry["id"])
+
+    new_id = asked_attempt(rows)
     if kept["duplicate"] and rows.get(new_id, ("",))[0] == "done":
         # This text already ran as that turn; its result is (or will be) delivered by that turn's end notice.
         # Starting nothing, say so instead of letting the closed route read back the old result as if it were new.
@@ -3310,13 +3683,17 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
                                 "send a different text or pass a new --request-id."}
     receipt = start_work(route, path, jobs, **start_kwargs)
     rows = _rows(jobs)
-    started = new_id in rows
+    new_id = asked_attempt(rows)
+    started = new_id is not None
     receipt.update(request_id=entry["id"], duplicate=kept["duplicate"], retained=not started,
                    continues_attempt_id=turns[-1][0])
     if labels:
         receipt["memory_labels"] = labels
     if started:
         receipt.update(unit_attempt_id=new_id, **_turn_fields(rows[new_id][1], jobs))
+    elif interrupted:
+        receipt["next_step"] = ("The correction is kept for the interrupted turn. "
+                                + str(receipt.get("next_step") or ""))
     else:
         receipt["next_step"] = ("The text is kept for this route's next turn. It starts when the running turn "
                                 "has ended and the route has closed: run resume_command then (the end notice "
@@ -3337,22 +3714,107 @@ def follow_up_owner_route(route) -> bool:
                 and "parent_cycle_id" not in route and len(nodes) == 1 and one_shot_owner(route))
 
 
+CORRECTION_NODE = "execute"   # the stage that makes the work; a correction of a closed team route starts here
+
+
+def _correction_source(route):
+    """The route a correction of this closed team route continues: itself, or the nearest route it continued
+    that has the making stage. None when no stage makes the work, or a plan leg's plan fixes what follows."""
+    if route.get("route_plan") is not None:
+        return None
+    from route_lineage import verified_route_lineage
+    lineage = verified_route_lineage(route) if route.get("continuation_contract_version") == 1 else [route]
+    return next((row for row in lineage if any(
+        node.get("id") == CORRECTION_NODE and node.get("dispatch_depth") == 2 for node in row.get("nodes") or [])), None)
+
+
+def takes_correction(route) -> bool:
+    """Whether `correct` gives this work another round once its owner closed it PASS (`correct_owner_route`)."""
+    return follow_up_owner_route(route) or _correction_source(route) is not None
+
+
+def _corrections_of(route) -> list:
+    """The routes `correct` made from this closed team route; one that closed before anything ran is not counted."""
+    from artifact_producer_routes import _closed_unexecuted_continuation, _indexed_route_children
+    from route_lineage import begins_own_cycle
+    source, root = _correction_source(route), Path(route["artifact_root"])
+    return [] if source is None else [
+        row for row in _indexed_route_children(root, source["route_id"], source["route_hash"])
+        if begins_own_cycle(row) and str(row.get("reason")).startswith(_correction_reason(route, ""))
+        and not _closed_unexecuted_continuation(root, row)]
+
+
+def _correction_reason(route, request_id) -> str:
+    return f"correct:{route['route_id']}:{request_id}"
+
+
+def corrected_as(route, text, request_id=None):
+    """The route this text is for: the newest route the corrections of a closed team route made, so one line of
+    work never forks. A text an earlier route already took stays with that route."""
+    while text and (made := _corrections_of(route)):
+        reason = _correction_reason(route, request_id or UC.request_id_for(route["route_id"], text))
+        if any(row["reason"] == reason for row in made):
+            break
+        route = made[-1]
+    return route
+
+
+def _correct_team_route(route, jobs, source, entry):
+    """The route that takes `entry`: the closed route's suffix from the making stage, in its own cycle.
+
+    The plan and its review are reused as they are; review, test and report run again on the correction. The
+    earlier route, its markers and its report are only read. The same text finds the route it already made."""
+    import artifact_producer
+    import workflow_state as WS
+    module, root = _route_module(), Path(route["artifact_root"])
+    reason = _correction_reason(route, entry["id"])
+    with WS.WorkflowLedger(route["route_id"], route["route_hash"], jobs=jobs).lock():
+        made = _corrections_of(route)
+        same = next((row for row in made if row["reason"] == reason), None)
+        if same is not None:
+            return same, module.canonical_route_path(root, same["route_id"])
+        if made:   # another text got here first; the same command now follows it to its route (`corrected_as`)
+            raise UC.ContinueError("correct-route-corrected-meanwhile")
+        if not Path(route["cwd"]).is_dir():
+            raise UC.ContinueError(f"worktree-missing:{route['cwd']}")
+        cycle = artifact_producer.route_cycle_for(root, route)
+        results = (f"Its results are in {artifact_producer.cycle_dir(root, cycle['campaign_id'], cycle['cycle_id'], cycle)}"
+                   "/artifacts (read only; plan.md and checklist.md are there unless an earlier correction above "
+                   "names their folder). " if cycle else "")
+        request = continuation_work_request(route, jobs)
+        text = (f"{request['text'].rstrip()}\n\n## Correction after route {route['route_id']} ended PASS\n\n"
+                f"The work above is finished and its plan and plan review stand. {results}Do only the correction "
+                f"below; the review, test and report of this route cover it.\n\n{entry['text']}")
+        evidence = route_authority.route_in_force(source).get("dispatch_evidence")
+        successor = module.build_continuation_route(
+            source, resume_from_node=CORRECTION_NODE, requested_boundary=CORRECTION_NODE, reason=reason,
+            artifact_root=root, dispatch_evidence=evidence if evidence != source.get("dispatch_evidence") else None,
+            correction={"work_request": {**request, "text": text}, "parent_cycle_id": cycle and cycle["cycle_id"]})
+        if successor.get("first_runnable_blocker"):
+            raise UC.ContinueError(successor["first_runnable_blocker"])
+        target = module.canonical_route_path(root, successor["route_id"])
+        module.verify_route(successor)
+        module.publish_continuation_route(successor, source, target)
+        module._record_route_chain(successor, str(target), "continuation")
+        return successor, target
+
+
 def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs):
-    """`correct` with a message on a closed route whose one-shot owner ended PASS: keep `text` for the route's
-    next owner turn and start it, through the store, chain and reopening a unit route's next turn uses.
+    """`correct` with a message on a closed route its owner ended PASS. A one-shot owner's route keeps `text` for
+    its next owner turn and starts it, through the store, chain and reopening a unit route's next turn uses; a
+    team route continues as a new route from its making stage (`_correct_team_route`).
 
     Returns `(exit_code, receipt)`, or None when the route is not closed that way (its owner is still running,
-    settling or waiting for an answer): the owner input path then answers as before."""
+    settling or waiting for an answer, or it never had one): the owner input path then answers as before."""
     if text is None:
         return None
     from dispatch_notice_state import closed_outcome
     closed = closed_outcome(Path(path), route)
-    if closed:
-        _restore_archived_route(jobs, route["route_id"])
+    known = not closed or _restore_archived_route(jobs, route["route_id"])
     rows = _rows(jobs)
     turns = UC.chain(rows, route["route_id"], UC.OWNER)
     if not turns:
-        return None
+        return None if known else (69, {"state": "not-admitted", "route_id": route["route_id"], **ARCHIVE_UNREAD})
     reopened = not closed and UC.ready_to_continue(jobs, route, path, UC.OWNER, rows) is not None
     if not closed and not reopened:
         return None
@@ -3365,12 +3827,13 @@ def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs
         # Not a PASS this route was closed on (an owner waiting for its answer, a stopped or unused route): the
         # owner input path answers as before, so a BLOCKED owner's answer keeps its own continuation.
         return None
-    if not follow_up_owner_route(route):
+    source = None if follow_up_owner_route(route) else _correction_source(route)
+    if source is None and not follow_up_owner_route(route):
         return 69, {"state": "not-admitted", "reason": "owner-continue-route-shape", "route_id": route["route_id"],
-                    "next_step": "Only a one-shot route its owner makes alone (no review, frame or resource node, "
-                                 "not a leg of an approved plan) takes a later request on its closed route. Earlier "
-                                 "review records stay as they are; compose the new request as a new route with the "
-                                 "review it needs."}
+                    "next_step": "Only a one-shot route its owner makes alone (no review, frame or resource node) or "
+                                 "a team route with an execute stage takes a later request once closed, and not as "
+                                 "a leg of an approved plan. Earlier review records stay as they are; compose the "
+                                 "new request as a new route with the review it needs."}
     try:
         require_route_parent(last_meta, jobs, last_id)
         kept = UC.submit(jobs, route["route_id"], text, request_id,
@@ -3385,6 +3848,16 @@ def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs
     except UC.ContinueError as exc:
         return 69, {"state": "not-admitted", "reason": str(exc)}
     entry = kept["entry"]
+    if source is not None:
+        try:
+            successor, target = _correct_team_route(route, jobs, source, entry)
+        except (OSError, ValueError) as exc:
+            return 69, {"state": "not-admitted", "reason": str(exc), "route_id": route["route_id"],
+                        "request_id": entry["id"],
+                        "next_step": "Nothing started and the closed route is unchanged. Clear the reason and send "
+                                     "the same command again; the text is one request however often it is sent."}
+        return 0, {**start_work(successor, target, jobs, **start_kwargs), "request_id": entry["id"],
+                   "duplicate": kept["duplicate"], "continues_route_id": route["route_id"]}
     new_id = UC.attempt_id_for(route["route_id"], UC.OWNER, entry["id"])
     if kept["duplicate"] and new_id in rows:
         return 0, {"state": "already-asked", "route_id": route["route_id"], "request_id": entry["id"],
@@ -3441,6 +3914,41 @@ def _with_next_leg(route, result):
     return {**result, "next_leg": leg} if leg else result
 
 
+def _planned_leg_started(route, path, jobs):
+    if path.with_suffix(".outcome.json").exists():
+        return True
+    if route["effective_intensity"] == "direct":
+        from artifact_journal import target
+        return target(route["artifact_root"], route["route_id"]) is not None
+    return any(route["route_id"] in {meta.get("route_id"), meta.get("owner_route_id")}
+               and (meta.get("launch_started") == "1" or
+                    (status in {"open", "running"} and meta.get("launch_claimed") != "0") or
+                    (status not in {"open", "running"} and not _never_started(status, meta)))
+               for status, meta in _rows(jobs).values())
+
+
+def _inherited_worker_pin(route, target="worker"):
+    """The leg's worker pin is still the one it inherited: sealed, or last recorded by its plan."""
+    own = [row for row in route_authority.pin_changes(route) if row["target"] == target]
+    return not own or own[-1].get("source") == "approved-plan"
+
+
+def _refresh_planned_worker_pin(route, path, jobs, pin, module, target="worker"):
+    """Until its owner starts, a prepared leg follows a changed pin of the leg or frame before
+    it; a pin given to the leg itself stays."""
+    if (not pin or pin == route_authority.selection_pin_rows(route).get(target)
+            or not _inherited_worker_pin(route, target) or _planned_leg_started(route, path, jobs)):
+        return
+    harness, session = route_authority.caller_identity()
+    tuples, candidates = module._pin_change_probe(route, jobs, target, pin["harness"], harness)
+    from dispatch_wrapper_common import jobs_lock
+    with jobs_lock(Path(jobs)):
+        if _inherited_worker_pin(route, target) and not _planned_leg_started(route, path, jobs):
+            route_authority.record_pin_change(
+                route, target=target, pin=pin, by={"harness": harness, "session_id": session},
+                source="approved-plan", tuples=tuples, candidates=candidates)
+
+
 def _plan_leg(route, jobs, index):
     """`(route, path)` of leg `index` of the approved plan `route` belongs to: the one already
     recorded in the plan cursor, or compiled now from the previous leg and recorded.
@@ -3462,24 +3970,29 @@ def _plan_leg(route, jobs, index):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path.with_name(lock_path.name + ".lock"), "a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        pins = RP.next_leg_selection_pins(route, decision, root)
         for row in RP.plan_cursor(root, frame_route_id, binding["digest"]):
             if row["index"] == index:
                 leg_path = root / row["route_file"]
-                return module.verify_route(json.loads(leg_path.read_text(encoding="utf-8"))), leg_path
+                leg_route = module.verify_route(json.loads(leg_path.read_text(encoding="utf-8")))
+                _refresh_planned_worker_pin(leg_route, leg_path, jobs, pins.get("worker"), module)
+                _refresh_planned_worker_pin(leg_route, leg_path, jobs, pins.get("review"), module, target="review")
+                return leg_route, leg_path
         cycle = RP.completed_cycle(route)
         if cycle is None:
             raise ValueError("route-plan-previous-leg-not-sealed")
         context = decision["first_leg_compose"]["context"]
         prompt = Path(context["prompt_file"])
+        launch_context = {**route, "selection_pins": pins} if pins else route
         readiness = {}
 
         def probe(cwd=None):
             key = cwd or route["cwd"]
             if key not in readiness:
-                readiness[key] = module.proposal_readiness({**route, "cwd": key}, jobs)
+                readiness[key] = module.proposal_readiness({**launch_context, "cwd": key}, jobs)
             return readiness[key]
         leg_route = module.compile_first_leg(
-            binding["leg"], frame_route=route, frame_cycle_id=cycle["cycle_id"], context=context,
+            binding["leg"], frame_route=launch_context, frame_cycle_id=cycle["cycle_id"], context=context,
             binding=binding, index=index, readiness=probe,
             work_request={"text": prompt.read_text(encoding="utf-8"), "owner_harness": context.get("owner")})
         leg_path = Path(module.canonical_route_path(str(root), leg_route["route_id"]))
@@ -3531,13 +4044,25 @@ def _advance_plan(route, jobs, result, *, run, sleep, clock):
                                          "route_file": str(leg_path), **published}}
 
 
-def _compose_again(route) -> str:
-    """The compose command that starts an automatically closed route's work again: the same shape,
-    stages, intensity, pins and plan reference the closed route was sealed with."""
+def _saved_task(route) -> Path:
+    """The route's brief in a file a compose command can read again (written once, beside its closures)."""
     task = Path(route["artifact_root"]) / ".runtime" / "route-autoclose" / f"{route['route_id']}.task.md"
     if not task.is_file():
         task.parent.mkdir(parents=True, exist_ok=True)
         task.write_text(str((route.get("work_request") or {}).get("text") or ""), encoding="utf-8")
+    return task
+
+
+def _compose_again(route, jobs=None) -> str:
+    """The compose command that starts an automatically closed route's work again: the same shape,
+    stages, intensity, pins and plan reference the closed route was sealed with.
+
+    A record-free route's artifact root is its scratch root: naming it again with `--artifact-root` would
+    rebuild a recorded route there, so the scratch form (`--ephemeral`, the sealed profile and the jobs
+    the start resolved) is rebuilt instead."""
+    task = _saved_task(route)
+    import unit_ephemeral
+    scratch = unit_ephemeral.is_scratch_root(Path(route.get("artifact_root", "")))
     selection = route.get("selection") if isinstance(route.get("selection"), dict) else {}
     shape = selection.get("shape") or ("direct" if route.get("effective_intensity") == "direct" else "staged")
     # The form is read from the nodes, not the recorded word: `compose --shape solo --signal ...` sealed a
@@ -3559,8 +4084,9 @@ def _compose_again(route) -> str:
         named += ["--field", route["field"]]  # a field the person named stays with the work
     argv = [sys.executable, entrypoint(ROOT, "utilities/capability-route.py"), "compose",
             "--slug", str(route.get("slug") or route["route_id"]), *named, "--shape", shape,
-            "--cwd", route["cwd"], "--artifact-root", route["artifact_root"],
-            "--prompt-file", str(task), "--start"]
+            "--cwd", route["cwd"]]
+    argv += ["--ephemeral"] if scratch else ["--artifact-root", route["artifact_root"]]
+    argv += ["--prompt-file", str(task), "--start"]
     if RESOURCE_RESUME.route_selected(route):
         argv += ["--graph", "resume-run,run-verify"]
     elif shape == "staged" and ((route.get("composed_recipe") or {}).get("compose") or {}).get("graph"):
@@ -3573,9 +4099,20 @@ def _compose_again(route) -> str:
         if intensity.get("source") == "explicit" and intensity.get("signal") in {
                 "direct", "quick", "standard", "strong", "thorough", "adversarial"}:
             argv += ["--intensity", intensity["signal"]]
+    if scratch:
+        # Only a profile the person named for this unit's own node is rebuilt (`--profile` seals that key);
+        # an exceptional profile is the given-argv path's to keep (`_compose_as_given`).
+        explicit = route.get("explicit_profiles")
+        leg = unit_leg(route)
+        if isinstance(explicit, dict) and leg is not None:
+            import model_profile
+            if explicit.get(leg["id"]) in model_profile.PORTABLE_PROFILES:
+                argv += ["--profile", explicit[leg["id"]]]
+        if jobs is not None:
+            argv += ["--jobs", str(jobs)]
     for token in RP.pin_tokens(route_authority.route_in_force(route).get("selection_pins")):
         argv += ["--pin", token]
-    if route.get("route_plan") is not None:
+    if route.get("route_plan") is not None and not scratch:
         sealed = route["route_plan"]
         argv += ["--route-plan", f"{Path(route['artifact_root']).resolve() / sealed['decision']}#{sealed['index']}"]
     if route.get("campaign_key"):
@@ -3587,9 +4124,56 @@ def _compose_again(route) -> str:
     return shlex.join(argv)
 
 
+def _compose_as_given(route, argv) -> str:
+    """The compose a record-free start was given, run again: its own arguments (`--ephemeral`, profile, pins,
+    `--jobs`), with `--prompt-file` naming the brief it read (standard input is read once)."""
+    task, given = str(_saved_task(route)), list(argv)
+    for index, arg in enumerate(given):
+        if arg == "--prompt-file" and index + 1 < len(given):
+            given[index + 1] = task
+        elif arg.startswith("--prompt-file="):
+            given[index] = "--prompt-file=" + task
+    return shlex.join([sys.executable, entrypoint(ROOT, "utilities/capability-route.py"), *given])
+
+
+def _close_unstarted_record_free(route, path, jobs, result, compose_argv):
+    """A record-free route a worker composed and the start refused (the governor's wait, or a root the governor
+    does not accept) has a route file and an open cycle; nothing will start it (no resume is armed for a
+    worker, which is told not to ask again). Close it the way the runtime closes any route nobody works on, so
+    none is left open in the scratch root.
+
+    A closed route's start or wait leads nowhere, so a start refused before anything was registered names the
+    compose it was given instead. That command is made before the close: a brief that cannot be kept leaves
+    the route open with its own receipt. A registered leg (ended at once, or at a usage limit) keeps its own."""
+    if (result.get("state") not in ("waiting-capacity", "needs-attention") or result.get("registered_attempts")
+            or result.get("auto_resume") or os.environ.get("AGENT_DISPATCH_CHILD") != "1"):
+        return result
+    try:
+        registered = any(route["route_id"] in {meta.get("route_id"), meta.get("owner_route_id")}
+                         for _, meta in _rows(Path(jobs)).values())
+        command = None if registered else _compose_as_given(route, compose_argv)
+        import route_autoclose
+        route_autoclose.close_one(Path(route["artifact_root"]), Path(path), route, "start-refused",
+                                  _route_module(), trigger="compose", now=time.time())
+    except Exception as exc:  # noqa: BLE001
+        print(f"route_close_unstarted error={type(exc).__name__}", file=sys.stderr)
+        return result
+    if command is None:
+        return result
+    kept = {key: value for key, value in result.items() if key not in ("parent_next", "parent_next_command")}
+    return {**kept, "required_action": "compose-again", "resume_command": command,
+            "next_step": "Nothing ran, and this record-free route is closed: a start refused inside a worker is "
+                         "not resumed. Do that work yourself or put the reason in your report; once the reason "
+                         "is cleared, resume_command composes the same unit again."}
+
+
 def start_work(route, path, jobs, *, wait=False, interview=None, answers=None,
-               decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time):
+               decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time, compose_argv=None):
     import route_parent_close
+    refusal = handed_route_refusal(route["route_id"], jobs)
+    if refusal:
+        return {"route_id": route["route_id"], "route_file": str(Path(path).resolve()), "launches": [],
+                "owner_started": False, **refusal, "state": "needs-attention"}
     closing = route_parent_close.intent(route, jobs)
     if not closing:
         for _, metadata in _rows(jobs).values():
@@ -3621,7 +4205,8 @@ def start_work(route, path, jobs, *, wait=False, interview=None, answers=None,
               file=sys.stderr)
     try:
         result = _advance(route, path, jobs, result, wait=wait, interview=interview,
-                          answers=answers, decision=decision, run=run, sleep=sleep, clock=clock)
+                          answers=answers, decision=decision, run=run, sleep=sleep, clock=clock,
+                          compose_argv=compose_argv)
     except (OSError, ValueError) as exc:
         preparation_failed = str(exc).startswith("source-worktree-preparation-failed:")
         result = {**result, "state": "needs-attention",
@@ -3693,7 +4278,10 @@ def start_work(route, path, jobs, *, wait=False, interview=None, answers=None,
             result["frame_closure"] = closure
             result["next_step"] = (str(result.get("next_step") or "") + " " + closure["next_step"]).strip()
     from start_receipt import save
-    return save(_arm_capacity_resume(result, path, jobs), jobs)
+    result = _arm_capacity_resume(result, path, jobs)
+    if compose_argv is not None:   # `compose --ephemeral`: settled here, so the saved receipt is the printed one
+        result = _close_unstarted_record_free(route, path, jobs, result, compose_argv)
+    return save(result, jobs)
 
 
 UNIT_SUMMARY_READS = 10          # the seal follows the route close by well under a second
@@ -3720,7 +4308,21 @@ def _arm_capacity_resume(result, path, jobs):
     except (OSError, ValueError):
         armed = None
     if not armed:
+        if result.get("reason") == "replacement-launch-not-started":
+            return {**result, "required_action": "inspect-preparation",
+                    "parent_next": "inspect-receipt", "parent_next_command": "",
+                    "next_step": "No automatic recheck was armed. Inspect the receipt; the refused "
+                                 "frame or unit replacement will not restart automatically, and a new compose may be needed."}
         return result
+    if (armed.get("cause") == "launch-not-started"
+            and result.get("reason") == "replacement-launch-not-started"):
+        return {**result, "state": "waiting-capacity", "retry_at": armed["resume_at"],
+                "auto_resume": armed, "required_action": "wait-for-auto-resume",
+                "parent_next": "end-turn", "parent_next_reason": "launch-auto-resume",
+                "next_step": ("The frame or unit replacement did not start. The runtime rechecks the route "
+                    f"at {armed['resume_at']} and reports the result; this does not automatically restart "
+                    "the refused replacement and a new compose may be needed. End this turn and wait for "
+                    "the notice.")}
     if armed.get("cause") == "launch-not-started":
         # A pause like a full start budget, not a refusal: the runtime starts the same owner
         # itself. Parallel starts that met a busy admission lock read as refused and were
@@ -3728,9 +4330,13 @@ def _arm_capacity_resume(result, path, jobs):
         return {**result, "state": "waiting-capacity", "retry_at": armed["resume_at"],
                 "auto_resume": armed, "required_action": "wait-for-auto-resume",
                 "parent_next": "end-turn", "parent_next_reason": "launch-auto-resume",
-                "next_step": ("Nothing failed: the owner did not start and nothing ran. " if not result.get("live_pids") else
-                    f"The answer is kept; the owner's {result.get('live_kind', 'process')} "
-                    f"{', '.join(result['live_pids'])} is still alive, so no replacement started. ")
+                "next_step": (f"The answer is kept; the owner's {result.get('live_kind', 'process')} "
+                    f"{', '.join(result['live_pids'])} is still alive, so no replacement started. " if result.get("live_pids") else
+                    "The answer is kept; the owner's exit cleanup is still being confirmed, so no replacement started. "
+                    if result.get("reason") == "replacement-process-unverifiable" else
+                    "Nothing failed: the owner did not start"
+                    + (f" ({result['launch_reason']})" if result.get("launch_reason") else "")
+                    + " and nothing ran. ")
                     + f"The runtime runs resume_command itself at {armed['resume_at']} and then leaves this session one "
                     "notice of the result; there is nothing to run now. resume_command stays valid to try earlier."}
     if armed.get("cause") == "launch-capacity":

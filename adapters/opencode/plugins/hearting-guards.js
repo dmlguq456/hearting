@@ -2,8 +2,11 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawnSync, spawn } from "node:child_process"
-import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync } from "node:fs"
+import { execFileSync } from "node:child_process" // selectPython only; the line above is what tests stub
+import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync, statSync } from "node:fs"
 import { createHash } from "node:crypto"
+import { createRequire } from "node:module"
+import http from "node:http"
 
 if (!process.env.PYTHONPYCACHEPREFIX && !process.env.PYTHONDONTWRITEBYTECODE) {
   const stateRoot = process.env.HARNESS_STATE_ROOT ||
@@ -14,13 +17,13 @@ if (!process.env.PYTHONPYCACHEPREFIX && !process.env.PYTHONDONTWRITEBYTECODE) {
 
 const pluginDir = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(pluginDir, "../../..")
-const python3 = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3"
 const envRoot = process.env.AGENT_HOME ? path.resolve(process.env.AGENT_HOME) : ""
 const isHarnessRoot = (candidate) =>
   candidate &&
   existsSync(path.join(candidate, "core", "CORE.md")) &&
   existsSync(path.join(candidate, "adapters", "opencode", "bin", "preflight.sh"))
 const root = isHarnessRoot(envRoot) ? envRoot : pluginRoot
+selectPython()
 const preflight = path.join(root, "adapters", "opencode", "bin", "preflight.sh")
 const summaryTrigger = path.join(root, "utilities", "session_summary_trigger.py")
 const checkpointTrigger = path.join(root, "utilities", "artifact_checkpoint_trigger.py")
@@ -29,6 +32,22 @@ const sessionTidy = path.join(root, "utilities", "session_tidy.py")
 const sessionTidyIdle = path.join(root, "utilities", "session_tidy_idle.py")
 const fleetInteractionState = path.join(root, "hooks", "fleet-interaction-state.py")
 const interactionWrites = new Map()
+
+// The one choice of Python (3.11 or newer) for every helper below and the harness shell scripts
+// they start: HEARTING_PYTHON is unset while PATH's own python3 is new enough, else a full path.
+function selectPython() {
+  delete process.env.HEARTING_PYTHON
+  try {
+    const selected = execFileSync("sh", ["-c",
+      '[ -f "$1" ] || exit 0; . "$1"; printf "%s\\n%s" "$HEARTING_PYTHON" "$HEARTING_PYTHON_ERROR"',
+      "sh", path.join(root, "utilities", "select-python.sh")],
+    { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] })
+    const [chosen, reason] = selected.split("\n")
+    // Without a new enough Python the session goes on; only the helpers that need it do not run.
+    if (reason) process.stderr.write(`hearting: ${reason}\n`)
+    if (chosen && chosen !== "python3") process.env.HEARTING_PYTHON = chosen
+  } catch { /* PATH's python3 stays the choice. */ }
+}
 
 function publishInteraction(action, sessionID, refs = {}, kind = null) {
   // Observation stays off the native event consumer. Serialize the existing
@@ -44,7 +63,7 @@ function publishInteraction(action, sessionID, refs = {}, kind = null) {
       if (!refs) { done(); return }
       const args = [fleetInteractionState, action, "--harness", "opencode"]
       if (kind) args.push("--kind", kind)
-      const child = spawn("python3", args, { stdio: ["pipe", "ignore", "ignore"], detached: true })
+      const child = spawn(process.env.HEARTING_PYTHON || "python3", args, { stdio: ["pipe", "ignore", "ignore"], detached: true })
       child.on("error", done)
       child.on("close", done)
       child.stdin?.on?.("error", () => {})
@@ -144,13 +163,14 @@ const runtimeStatusBySession = new Map()
 // fires once per model call (title generation, the answering turn, and every
 // tool-loop continuation), so a once-per-session injection is consumed by the
 // title call and never reaches the answering model at all.
-//   * memoryBySession — session memory briefing, computed once per session and
-//     re-emitted on every call so it persists the way Claude's SessionStart
+//   * memoryBySession — session memory briefing, computed once per session (again
+//     after a compaction) and re-emitted on every call so it persists the way Claude's SessionStart
 //     additionalContext does.
 //   * turnContextBySession — { turn, blocks } for the capsule candidate probe
 //     and the per-turn signals: recomputed when a new user turn arrives, then
 //     re-emitted on every model call of that turn.
 const memoryBySession = new Map()
+const compactedSinceMemory = new Set()
 const turnContextBySession = new Map()
 //   * cardBySession — { turn, text } for the session card / tidy notice. The
 //     card is consumed once per user turn in chat.message (independent of the
@@ -191,6 +211,7 @@ const v2SessionInfo = new Map()
 const v2WorkerSessions = new Set()
 const v2ContractSessions = new Set()
 const v2ActiveSession = new AsyncLocalStorage()
+const restartClaimsReleased = new Set()
 let terminalContract = ""
 let terminalContractRetryAt = 0
 
@@ -199,7 +220,7 @@ function workerTerminalContract() {
   // Render the short canonical kernel section once, never the full kernel or
   // main lifecycle context on every model request. A failed render is retried
   // later instead of disabling the contract for a long-lived shared service.
-  const result = spawnSync(python3, ["-B", "-c",
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", ["-B", "-c",
     "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.argv[1]) / 'utilities')); from worker_bootstrap import worker_terminal_contract; print(worker_terminal_contract(Path(sys.argv[1])))", root],
   { cwd: root, encoding: "utf8", timeout: 4000 })
   terminalContract = result.status === 0 ? (result.stdout || "").trim() : ""
@@ -279,7 +300,7 @@ async function latestAssistantUsage(ctx, sid) {
 
 function contextAlert(sid, latest) {
   if (!latest?.tokens) return ""
-  const result = spawnSync(python3, [path.join(root, "utilities", "context_alert.py")], {
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "context_alert.py")], {
     input: JSON.stringify({ session_id: sid, tokens: latest.tokens }) + "\n",
     encoding: "utf8", timeout: 1000,
   })
@@ -307,7 +328,7 @@ function tokenBudget(sid, latest) {
   const seen = latest && modelWindowBySession.get(sid)
   const window = seen && seen.providerID === latest.providerID && seen.modelID === latest.modelID
     ? seen.context : null
-  const result = spawnSync(python3, [path.join(root, "utilities", "token-budget.py"),
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "token-budget.py"),
     "--adapter", "opencode", "--session-id", sid, "--format", "hook",
     "--message-stdin", "--record-accounting"], {
     cwd: root, env: { ...process.env, AGENT_HOME: root }, encoding: "utf8", timeout: 1000,
@@ -449,7 +470,10 @@ function targetFiles(ctx, tool, args) {
 function specSyncNudgeText(ctx, input, output, harnessRoot) {
   const args = input.args || output.args || {}
   const toolName = typeof input.tool === "string" ? input.tool : input.tool?.name || ""
-  if ((toolName !== "edit" && toolName !== "apply_patch") || typeof output?.output !== "string") return Promise.resolve("")
+  // `write` replaces a file whole and names no old text: only a main session's once-per-session
+  // notes (the project's spec, a finished branch) can come from it. A failed call carries no text.
+  const session = isWorkerSession() || input.completed === false ? "" : input.sessionID || ""
+  if (!["edit", "apply_patch", ...(session ? ["write"] : [])].includes(toolName) || typeof output?.output !== "string") return Promise.resolve("")
   return new Promise((resolve) => {
     let settled = false
     let stdout = ""
@@ -474,7 +498,7 @@ function specSyncNudgeText(ctx, input, output, harnessRoot) {
         try { child.kill("SIGKILL") } catch { /* fail-open timeout */ }
         finish(null)
       }, 8000)
-      child.stdin.end(JSON.stringify({ hook_event_name: "PostToolUse", cwd, tool_name: toolName, tool_input: args }))
+      child.stdin.end(JSON.stringify({ hook_event_name: "PostToolUse", session_id: session, cwd, tool_name: toolName, tool_input: args }))
     } catch {
       finish(null)
     }
@@ -506,7 +530,7 @@ function runPreflight(command, args) {
 
 function runWorkerState(action, payload = {}) {
   const helper = path.join(root, "utilities", "worker-state-hook.py")
-  const result = spawnSync("python3", [helper, action], {
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [helper, action], {
     cwd: root,
     env: { ...process.env, AGENT_HOME: root },
     input: JSON.stringify(payload),
@@ -522,7 +546,7 @@ function runWorkerState(action, payload = {}) {
 function spawnSummary(sid, phase) {
   if (!sid || isWorkerSession()) return
   try {
-    const child = spawn("python3", [summaryTrigger, "--harness", "opencode",
+    const child = spawn(process.env.HEARTING_PYTHON || "python3", [summaryTrigger, "--harness", "opencode",
       "--sid", sid, "--phase", phase, "--wait", phase === "initial" ? "5" : "1"], {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root, AGENT_SESSION_ROLE: "worker" },
@@ -543,7 +567,7 @@ function spawnSummary(sid, phase) {
 function spawnCheckpoint(sid) {
   if (/^(off|0|false|no|disabled)$/i.test((process.env.AGENT_ARTIFACT_CHECKPOINT || "").trim())) return
   try {
-    const child = spawn("python3", [checkpointTrigger, "turn-end", "--harness", "opencode"], {
+    const child = spawn(process.env.HEARTING_PYTHON || "python3", [checkpointTrigger, "turn-end", "--harness", "opencode"], {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       detached: true,
@@ -655,7 +679,7 @@ function spawnTurnChangeRecord(phase, sid, cwd, at = (Date.now() / 1000).toFixed
   try {
     const args = [turnChangeRecord, phase, "--harness", "opencode", "--session", sid,
       "--cwd", cwd || root, ...(at ? ["--at", at] : [])]
-    const child = spawn("python3", args, {
+    const child = spawn(process.env.HEARTING_PYTHON || "python3", args, {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       detached: true,
@@ -674,7 +698,7 @@ function spawnTurnChangeRecord(phase, sid, cwd, at = (Date.now() / 1000).toFixed
 function spawnIdleObserver(sid, cwd) {
   if (!sid || isWorkerSession()) return
   try {
-    const child = spawn("python3", [sessionTidyIdle, "--harness", "opencode", "--detach"], {
+    const child = spawn(process.env.HEARTING_PYTHON || "python3", [sessionTidyIdle, "--harness", "opencode", "--detach"], {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       detached: true,
@@ -709,7 +733,7 @@ function paneHint() {
 
 function runCompactHook(action, payload = {}) {
   try {
-    const result = spawnSync("python3", [path.join(root, "utilities", "worker-state-hook.py"),
+    const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "worker-state-hook.py"),
       action, "--harness", "opencode"], {
       cwd: root, env: { ...process.env, AGENT_HOME: root }, input: JSON.stringify(payload),
       encoding: "utf8", timeout: action === "runtime-status" ? 750 : 4000, killSignal: "SIGKILL",
@@ -748,7 +772,7 @@ function recordNativeTurnStatus(ctx, sid, status) {
     : ["active", "busy", "pending", "retry", "running", "streaming", "working"].includes(lower) ? "working"
       : lower === "blocked" ? "blocked" : "unknown"
   try {
-    spawnSync("python3", [path.join(root, "utilities", "herdr_observation.py"), "record-native-turn"], {
+    spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "herdr_observation.py"), "record-native-turn"], {
       cwd: root, env: { ...process.env, AGENT_HOME: root },
       input: JSON.stringify({ endpoint, pane, harness: "opencode", session_id: sid,
         pid: identity.pid, pid_start: String(identity.start), status: normalized,
@@ -810,9 +834,18 @@ function isCompactSubSession() {
   return process.env.AGENT_DISPATCH_STAGE_AUTHORITY === "0" || Boolean(process.env.AGENT_DISPATCH_SUBSESSION_ID)
 }
 
-async function beforeCompact(ctx, input, output) {
-  if (isCompactSubSession()) runWorkerState("compact-before", input || {})
-  // Native summaries receive no main-session tidy instructions.
+async function beforeCompact(ctx, input, output, worker = false) {
+  if (isCompactSubSession()) { runWorkerState("compact-before", input || {}); return }
+  // Native summaries receive no main-session tidy instructions; the shared hook
+  // prints at most the declared reply language, for a main session only.
+  const sid = input?.sessionID || ""
+  if (!sid || worker || isWorkerSession()) return
+  const info = await compactSessionInfo(ctx, sid)
+  if (info?.parentID) return
+  const line = runCompactHook("compact-before", { sessionID: sid, cwd: baseDir(ctx), worker: false })
+  if (!line) return
+  if (!Array.isArray(output.context)) output.context = []
+  if (!output.context.includes(line)) output.context.push(line)
 }
 
 async function afterCompact(ctx, event) {
@@ -1227,6 +1260,41 @@ function v2DiagnosticLog(input) {
   } catch { /* Diagnostics never affect a callback. */ }
 }
 
+// Is this the registered dispatch's own `opencode run --standalone` process? The shared service
+// can inherit the marker from the shell that first started it, so its own pid excludes it.
+function registeredWorkerProcess() {
+  return process.env.AGENT_DISPATCH_REGISTERED_WORKER === "1" && !sharedServiceProcess()
+}
+
+// Every start of the shared service resumes the sessions still marked as working, so a worker that
+// died, was cancelled, or is still running here would run again outside Hearting. A child process
+// clears the mark: a synchronous write here could wait on a transaction this event loop holds.
+// A mark that stayed (a locked database, a slow host) is tried again at the next model request.
+function releaseRestartClaim(sessionID) {
+  restartClaimsReleased.add(sessionID)
+  return new Promise((resolve) => {
+    let output = "", timer
+    const finish = (problem) => {
+      clearTimeout(timer)
+      if (problem) {
+        restartClaimsReleased.delete(sessionID)
+        v2DiagnosticLog({ body: { service: "hearting", level: "warn",
+          message: "worker-restart-claim-kept", extra: { sessionID, problem } } })
+      }
+      resolve()
+    }
+    try {
+      const child = spawn(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "opencode_runtime.py"),
+        "release-restart-claim", "--session", sessionID],
+      { cwd: root, env: { ...process.env, AGENT_HOME: root }, stdio: ["ignore", "pipe", "ignore"] })
+      timer = setTimeout(() => { try { child.kill("SIGKILL") } catch {} }, 5000)
+      child.on("error", (error) => finish(String(error?.code || error)))
+      child.stdout.on("data", (chunk) => { output += chunk })
+      child.on("close", () => finish(/"state":"(released|absent)"/.test(output) ? "" : output.trim() || "no-result"))
+    } catch (error) { finish(String(error?.code || error)) }
+  })
+}
+
 async function setupOpenCodeV2(ctx) {
   const controller = new AbortController()
   const contextObservations = new Map()
@@ -1254,12 +1322,18 @@ async function setupOpenCodeV2(ctx) {
       }
     }
   }
+  // One marker per live registration. It invalidates an in-flight peer
+  // read, even if the session becomes idle or is restored in the meantime.
+  const armedSessions = new Map()
+  const noteArchive = entry => { if (entry) entry.lastArchive = Symbol() }
   const sessionInfo = async (sessionID) => {
     if (!sessionID || typeof ctx.session?.get !== "function") return null
     try {
+      const entry = armedSessions.get(sessionID)
       const result = await ctx.session.get({ sessionID })
       const value = result?.data ?? result
       if (value && typeof value === "object") {
+        if (value.id === sessionID && value.time?.archived) noteArchive(entry)
         v2SessionInfo.set(sessionID, value)
         return value
       }
@@ -1348,6 +1422,11 @@ async function setupOpenCodeV2(ctx) {
           if (result?.error) return { error: result.error }
           return { data: result?.data ?? result, response: { ok: true, status: 200 } }
         },
+        // No session list here: the v2.0.32 plugin ctx has no session.list (its session
+        // keys are hook/create/get/remove/switchAgent/switchModel/prompt/generate/
+        // command/compact/synthetic/interrupt/update/move/wait/context), and rearm
+        // enumerates owed peer recipients from the pending store itself (see
+        // peerRowCandidates), so nothing in the carrier reads a native list.
         wait: async ({ sessionID: sid }) => {
           // V2 has no session.status query. Its exact session.wait resolves
           // only after native execution is idle; the common carrier bounds it.
@@ -1372,6 +1451,9 @@ async function setupOpenCodeV2(ctx) {
       project: ctx.project,
     },
   }
+  // An arm belongs to this plugin instance and this lifetime of the session.
+  legacyContext.armedSessions = armedSessions
+  legacyContext.deliverySignal = controller.signal
   registerPaneContext(legacyContext)
   const hooks = await AgentHarnessGuards(legacyContext, { initialize: false })
 
@@ -1379,6 +1461,11 @@ async function setupOpenCodeV2(ctx) {
     const command = event.tool === "shell" && typeof event.input?.command === "string"
       ? event.input.command : ""
     if (command) rememberShellCommand(command, event.sessionID)
+    // A background subagent of a headless worker ends with that process, and the shared service
+    // would resume it and then its parent; run it in the foreground.
+    if (event.tool === "subagent" && event.input?.background && registeredWorkerProcess()) {
+      event.input.background = false
+    }
     try {
       await withSession(event.sessionID, async () => {
         const input = { tool: event.tool, sessionID: event.sessionID }
@@ -1456,15 +1543,19 @@ async function setupOpenCodeV2(ctx) {
   await ctx.session.hook("prompt", async (event) => withSession(event.sessionID, async () => {
     if (v2WorkerSessions.has(event.sessionID)) return
     const text = event.prompt?.text || ""
+    const files = Array.isArray(event.prompt?.parts) ? event.prompt.parts.filter(isPromptAttachment) : []
     await hooks["chat.message"]?.(
       { sessionID: event.sessionID, messageID: event.messageID },
       { message: { id: event.messageID, sessionID: event.sessionID, agent: event.agent },
-        parts: text ? [{ type: "text", text }] : [] })
+        parts: [...(text ? [{ type: "text", text }] : []), ...files] })
   }))
   await ctx.session.hook("context", async (event) => {
     // Snapshot selection before any SDK await. A late lookup must not attach
     // this request to a TUI that selected it only after the request began.
     const sid = event.sessionID
+    // The first turn starts before this plugin loads; the event stream below covers later ones.
+    const releasing = registeredWorkerProcess() && !restartClaimsReleased.has(sid)
+      ? releaseRestartClaim(sid) : null
     const selections = v2ContextSelections(sid)
     const observation = { sessionID: sid,
       model: { providerID: event.model?.providerID, id: event.model?.id },
@@ -1480,6 +1571,7 @@ async function setupOpenCodeV2(ctx) {
       writeContextPolicy(observation, {}, { pid: selected.pid, start: selected.start })
     }
     try { return await withSession(sid, async () => {
+      await releasing
       const worker = v2WorkerSessions.has(sid)
       observation.worker = worker
       void (async () => {
@@ -1529,8 +1621,16 @@ async function setupOpenCodeV2(ctx) {
       }
       return
     }
+    const output = { ...event, context: [] }
     await hooks["experimental.session.compacting"]?.(
-      { sessionID: event.sessionID }, { ...event })
+      { sessionID: event.sessionID }, output)
+    if (Array.isArray(event.system)) {
+      for (const text of output.context) {
+        if (!event.system.some((part) => part.type === "text" && part.text === text)) {
+          event.system.push({ type: "text", text })
+        }
+      }
+    }
   }))
   // A registered headless worker has no person to wait for a provider back-off: a long proposed
   // retry (a 429 with a one-hour retry-after) is vetoed, so `opencode run` reports the provider
@@ -1564,7 +1664,7 @@ async function setupOpenCodeV2(ctx) {
       const body = status >= 200 && status < 300
         ? new Uint8Array() : await responsePrefix(event.response)
       try {
-        const child = spawn("python3", [path.join(root, "utilities", "opencode_runtime.py"),
+        const child = spawn(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "opencode_runtime.py"),
           "record-provider-response", "--model", `${model.providerID}/${model.id}`,
           "--status", String(status)], {
           cwd: root, env: { ...process.env, AGENT_HOME: root },
@@ -1594,6 +1694,7 @@ async function setupOpenCodeV2(ctx) {
           || seq > observation.eventSeq)
         const stepStart = native.type === "session.step.started"
         const executionStart = native.type === "session.execution.started"
+        if (executionStart && registeredWorkerProcess()) void releaseRestartClaim(sessionID)
         if (observation?.sessionID && !observation.worker
             && ((advancing && !contiguous)
               || ((advancing || seq === null) && (stepStart || executionStart)
@@ -1652,7 +1753,14 @@ async function setupOpenCodeV2(ctx) {
           observation.contextRequest = { ...observation.contextRequest, observed_event_seq: seq }
           publishContext(observation)
         }
-        if (native.type === "session.deleted") contextObservations.delete(sessionID)
+        if (native.type === "session.archived" || (info?.id === sessionID && info.time?.archived)) {
+          noteArchive(armedSessions.get(sessionID))
+        }
+        if (native.type === "session.deleted") {
+          contextObservations.delete(sessionID)
+          // Invalidate at consumption time, before any awaited handler work below.
+          legacyContext.armedSessions.delete(sessionID)
+        }
         if (native.type === "session.deleted" && v2WorkerSessions.has(sessionID)) {
           v2WorkerSessions.delete(sessionID)
           v2ContractSessions.delete(sessionID)
@@ -1878,7 +1986,7 @@ async function projectPane(sid, ctx, retry = false) {
       try {
         // Same executable, argv and environment. The synchronous child is
         // bounded and owns this slot.
-        const result = spawnSync("python3", args, { ...options, encoding: "utf8",
+        const result = spawnSync(process.env.HEARTING_PYTHON || "python3", args, { ...options, encoding: "utf8",
           timeout: 10000, killSignal: "SIGKILL", maxBuffer: 1024 })
         if (result.error) {
           peerIdentityLog(ctx, "publisher", "publisher-sync-fallback-error", {
@@ -1905,7 +2013,7 @@ async function projectPane(sid, ctx, retry = false) {
     }
     let child
     try {
-      child = spawn("python3", args, options)
+      child = spawn(process.env.HEARTING_PYTHON || "python3", args, options)
     } catch (error) {
       peerIdentityLog(ctx, "publisher", "publisher-spawn-error", { sessionID: sid, ...publisherErrorFields(error) })
       fallback()
@@ -1952,31 +2060,21 @@ function scheduleInitialPaneProjection(ctx, binding, sid) {
   binding.startupTimer = timer
 }
 
-function collectPreflight(command, args) {
+function collectPreflight(command, args, kept = "") {
+  // This runs inside the shared `opencode serve` service: a stuck preflight
+  // must time out into "no preflight text", never freeze every window. The
+  // 3000 ms bound matches the neighbouring mem.py call below. `kept` is an
+  // earlier text of the same command, returned when this run fails or times out.
   const result = spawnSync(preflight, [command, ...args], {
     cwd: root,
     env: { ...process.env, AGENT_HOME: root },
     encoding: "utf8",
+    timeout: 3000,
+    killSignal: "SIGKILL",
   })
+  if (result.error || result.signal || (kept && result.status !== 0)) return kept
 
   return [result.stdout, result.stderr].filter(Boolean).join("\n").trim()
-}
-
-// A compacted session no longer holds the candidates memory showed it, so its
-// display history is emptied through the one shared mem.py helper (fail-open).
-// A brand-new session ID starts with an empty history on its own.
-function forgetShownCandidates(sessionID) {
-  if (!sessionID || isWorkerSession()) return
-  try {
-    spawnSync("python3", [path.join(root, "tools", "memory", "mem.py"),
-      "_seen-reset", "--session-id", sessionID], {
-      cwd: root,
-      env: { ...process.env, AGENT_HOME: root },
-      stdio: "ignore",
-      timeout: 3000,
-      killSignal: "SIGKILL",
-    })
-  } catch {}
 }
 
 function collectCandidates(args) {
@@ -1985,6 +2083,7 @@ function collectCandidates(args) {
     "--prompt", prompt, "--cwd", cwd, "--session-id", sid,
     "--runtime", "opencode", "--format", "hook-json"]
   if (turn) command.push("--turn-id", turn)
+  if (knownChildSession(sid)) command.push("--subagent")
   const result = spawnSync("bash", command, {
     cwd: root,
     env: { ...process.env, AGENT_HOME: root, MEM_CANDIDATE_DEFER_COMMIT: "1" },
@@ -2010,7 +2109,7 @@ function collectCandidates(args) {
 function commitDeferred(helper, command, pending) {
   if (!pending || isWorkerSession()) return
   try {
-    spawnSync("python3", [helper, command], {
+    spawnSync(process.env.HEARTING_PYTHON || "python3", [helper, command], {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       input: JSON.stringify(pending),
@@ -2038,6 +2137,10 @@ const CARRIER_INTERVAL_MS = 5000
 const CARRIER_ROOTS_RETRY_MS = 60000
 const CARRIER_RECIPIENT_CACHE_MS = 10000
 const CARRIER_NEGATIVE_CACHE_MS = 1200
+// OpenCode 2 service: how often the owed peer recipients are re-scanned from the
+// pending store (see rearmIdleOwed; the shared candidate cache keeps that scan to
+// directory-mtime changes only).
+const CARRIER_REARM_MS = 30000
 // A record sent this many times in a row (prompt accepted, exact text never seen in the
 // native history) opens no further turn: it stays owed and rides the session's next
 // natural turn instead (a user prompt or a completed tool of a running turn).
@@ -2045,10 +2148,21 @@ const CARRIER_UNOBSERVED_SEND_LIMIT = 2
 const sweepRel = path.join("utilities", "dispatch_session_sweep.py")
 const OWED_STATES = new Set(["pending", "claimed", "sent-ambiguous"])
 
-// Sessions this plugin instance has seen are another directory's or a child
-// (task) session: neither changes, so its carriers stop spawning helpers for it.
+// Sessions this plugin instance has *proved* are another directory's or a
+// child (task) session: neither changes, so its carriers stop spawning
+// helpers for it. A merely incomplete or transient native read proves
+// nothing and must never register here — one rejected read would otherwise
+// hide the session from every later tick and rearm.
 const v2ForeignSessions = new WeakMap()
 function v2ForeignSession(ctx, sid) { return !!v2ForeignSessions.get(ctx)?.has(sid) }
+function v2ForeignDefinite(info, origin) {
+  if (!info || typeof info !== "object" || Array.isArray(info)) return false
+  if (info.parentID !== undefined && info.parentID !== null) return true
+  const directory = typeof info.location?.directory === "string" ? info.location.directory
+    : typeof info.directory === "string" ? info.directory : null
+  if (!directory) return false
+  try { return realpathSync(directory) !== origin.directory } catch { return false }
+}
 function knownChildSession(sid) {
   return !!(sid && (sessionInfoById.get(sid)?.parentID || v2SessionInfo.get(sid)?.parentID))
 }
@@ -2077,7 +2191,7 @@ function stewardCommand(args, sid, timeoutMs = 8000) {
     const timer = setTimeout(() => { try { child?.kill("SIGKILL") } catch {} finish(null) }, timeoutMs)
     if (!existsSync(target.helper)) { finish(null); return }
     try {
-      child = spawn("python3", [target.helper, ...args], {
+      child = spawn(process.env.HEARTING_PYTHON || "python3", [target.helper, ...args], {
         cwd: target.root, stdio: ["ignore", "pipe", "ignore"],
         env: { ...process.env, AGENT_HOME: target.root, OPENCODE_SESSION_ID: sid,
           AGENT_DISPATCH_CALLER_HARNESS: "opencode" },
@@ -2111,6 +2225,173 @@ function watchReceiptWaiting(roots, sid) {
   return false
 }
 
+// Bound on the per-file parse caches below (peer rows), shared by every location
+// instance of this process.
+const REARM_SETTLED_MAX = 16384
+
+// The session a pending peer row is bound to, by the same binding the helper applies
+// (`peer-message.pending_delivery_recipient`): a valid `bound_to` replaces an unresolved or
+// pane-bound original only when the pane agrees; a valid original stands otherwise. Rows the
+// helper rebinds through a watch/request lineage are confirmed by the helper on the armed pass,
+// never guessed here (see `peerRowLineage`). "" when the row names no OpenCode session.
+const PEER_OWED_STATES = new Set(["pending", "queued", "unverified"])
+const rearmPeerSeen = new Map()   // peer row path -> {mtime, recipient, state} as last read
+function peerRowRecipient(row) {
+  const valid = (ep) => !!ep && typeof ep === "object" && !Array.isArray(ep)
+    && (ep.harness === "claude" || ep.harness === "codex" || ep.harness === "opencode")
+    && typeof ep.session_id === "string" && !!ep.session_id
+    && (ep.name === undefined || ep.name === null || typeof ep.name === "string")
+  const bound = row?.bound_to
+  const original = row?.to
+  if (valid(bound)) {
+    const unresolved = !!original && typeof original === "object"
+      && (original.harness === null || original.harness === undefined || original.harness === "unknown")
+      && original.session_id === null && typeof original.name === "string" && !!original.name
+    const paneBound = !!original && typeof original === "object"
+      && (original.harness === "claude" || original.harness === "codex" || original.harness === "opencode")
+      && original.session_id === null && typeof original.pane_id === "string"
+      && original.pane_id.length > 0 && original.pane_id.length <= 512
+      && !/[\u0000-\u001f\u007f-\u009f]/.test(original.pane_id)
+    const usable = unresolved || (paneBound && bound.harness === original.harness
+      && bound.pane_id === original.pane_id)
+    return usable && bound.harness === "opencode" ? bound.session_id : ""
+  }
+  return valid(original) && original.harness === "opencode" ? original.session_id : ""
+}
+
+// A row whose refs carry a watch/request lineage is delivered to whoever that lineage confirms now
+// (`pending_delivery_binding`: the successor B of the session A the row names), which this file never
+// guesses. The rearm look arms only the row's named recipient; the successor is armed by its own
+// natural events and the helper pass filters to the exact recipient.
+function peerRowLineage(row) {
+  if (!Array.isArray(row?.refs)
+      || !row.refs.some(ref => typeof ref === "string" && (ref.startsWith("peer-watch:") || ref.startsWith("peer-request:")))) return false
+  const endpoint = row?.bound_to && typeof row.bound_to === "object" ? row.bound_to : row?.to
+  return !!endpoint && typeof endpoint === "object" && endpoint.harness === "opencode"
+}
+
+// Owed recipients, enumerated from the pending store itself: every row whose
+// parsed recipient is an OpenCode session and
+// whose state is still owed names a candidate, whatever its recency - a peer row,
+// or a courier row for a registered completion (its `to` names the sid). One candidate
+// cache per pending directory lives at module level, shared by every location
+// instance of this process: a pass re-reads a directory only when its mtime changed
+// (a created/removed row bumps it; an in-place state rewrite does not, and a stale
+// candidate is harmless because the armed pass re-reads through the helper), and
+// re-parses only files whose own mtime changed (the rearmPeerSeen cache above).
+// Lineage rows contribute their named recipient only: the confirmed successor is
+// the helper's to name on the armed pass, never guessed here, so a successor is
+// armed by its own natural events, not by this look.
+// `unsentOnly` names only recipients of a pending row nobody has claimed: what may open an
+// unloaded project again (rearmIdleOwed). An old queued row waits for a receipt, not a send.
+const rearmPeerCandidateCache = new Map()   // pending dir -> {mtimeMs, sids:Set, unsent:Set}
+function peerRowCandidates(roots, unsentOnly = false) {
+  if (rearmPeerSeen.size > REARM_SETTLED_MAX) rearmPeerSeen.clear()
+  const bases = [...new Set([...(roots || []),
+    ...(process.env.AGENT_PEER_LEDGER_ROOT ? [process.env.AGENT_PEER_LEDGER_ROOT] : [])])]
+  const candidates = new Set()
+  for (const base of bases) {
+    const dir = path.join(base, "peer-messages", "pending")
+    let dirMtime
+    try { dirMtime = statSync(dir).mtimeMs } catch { rearmPeerCandidateCache.delete(dir); continue }
+    const cached = rearmPeerCandidateCache.get(dir)
+    if (cached && cached.mtimeMs === dirMtime) {
+      for (const sid of unsentOnly ? cached.unsent : cached.sids) candidates.add(sid)
+      continue
+    }
+    const sids = new Set()
+    const unsent = new Set()
+    // A row this pass could not stat or read (mid-replace, a transient I/O error) leaves the
+    // list incomplete; such a list is never cached, so the next pass reads the directory again.
+    let complete = true
+    let names = []
+    try { names = readdirSync(dir) } catch { continue }
+    for (const name of names) {
+      if (!/^[0-9a-f]{32}\.json$/.test(name)) continue
+      const file = path.join(dir, name)
+      let mtime
+      try { mtime = statSync(file).mtimeMs } catch { complete = false; continue }
+      let seen = rearmPeerSeen.get(file)
+      if (!seen || seen.mtime !== mtime) {
+        seen = { mtime, recipient: "", lineage: false, state: "", claimed: false }
+        try {
+          const row = JSON.parse(readFileSync(file, "utf8"))
+          // A courier row for a registered completion names its recipient sid in
+          // `to`, exactly like a peer row, so it is a candidate too; every other
+          // producer-bound row (a session-notice answer) stays out.
+          const recipientNamed = row?.producer_binding === undefined || row?.producer_binding === null
+            || row?.producer_binding?.schema === "registered-runtime-completion-v1"
+          seen.recipient = recipientNamed ? peerRowRecipient(row) : ""
+          seen.lineage = recipientNamed && peerRowLineage(row)
+          seen.state = typeof row?.state === "string" ? row.state : ""
+          seen.claimed = !!row?.rpc_claim
+        } catch { complete = false; continue }
+        rearmPeerSeen.set(file, seen)
+      }
+      if (seen.recipient && PEER_OWED_STATES.has(seen.state)) sids.add(seen.recipient)
+      if (seen.recipient && seen.state === "pending" && !seen.claimed) unsent.add(seen.recipient)
+    }
+    if (complete) rearmPeerCandidateCache.set(dir, { mtimeMs: dirMtime, sids, unsent })
+    else rearmPeerCandidateCache.delete(dir)
+    for (const sid of unsentOnly ? unsent : sids) candidates.add(sid)
+  }
+  return candidates
+}
+
+// Ownership gate for the rearm look: only the shared service process may arm resting
+// sessions. The service registers itself in <state>/opencode/service.json with its
+// pid; when that pid is not this process (a standalone or headless server), this
+// instance is not the owner and must not enumerate - the per-session get proof alone
+// cannot tell two servers sharing one store apart. Answers this process's own registration
+// (it holds the service password: never logged or returned further), or null.
+function sharedServiceProcess() {
+  try {
+    const home = process.env.HOME || ""
+    const base = process.env.XDG_STATE_HOME || (home ? path.join(home, ".local", "state") : "")
+    if (!base) return null
+    const registration = JSON.parse(readFileSync(path.join(base, "opencode", "service.json"), "utf8"))
+    return registration?.pid === process.pid ? registration : null
+  } catch { return null }
+}
+
+// Load a project again on the very server this code runs in, as a window's first request does.
+// The address is this process's own registration, so this can neither start a server nor reach
+// another one. node:http, not fetch: the host's fetch sends loopback requests, and with them the
+// password, through HTTP_PROXY (measured 2.0.32).
+function openLocation(directory) {
+  return new Promise((resolve) => {
+    const service = sharedServiceProcess()
+    if (!service) { resolve(false); return }
+    try {
+      const url = new URL("/api/location", service.url)
+      url.searchParams.set("location[directory]", directory)
+      const headers = { accept: "application/json" }
+      if (service.password) {
+        headers.authorization = "Basic " + Buffer.from(`opencode:${service.password}`).toString("base64")
+      }
+      const request = http.request(url, { headers, timeout: 10000 }, (response) => {
+        response.resume()
+        resolve(response.statusCode === 200)
+      })
+      request.on("timeout", () => request.destroy(new Error("open-location-timeout")))
+      request.on("error", () => resolve(false))
+      request.end()
+    } catch { resolve(false) }
+  })
+}
+
+// The one rearm timer of each project in this process: location directory -> timer. Kept on the
+// process, not this module, so the plugin of a newly installed release also takes over the timer
+// its predecessor left behind.
+const rearmTimers = (globalThis[Symbol.for("hearting.opencode.rearm-timers")] ??= new Map())
+
+// A native session that is one of Hearting's own workers (its title or agent says so): never a
+// recipient of a wake-up, however the record got addressed to it.
+function workerSessionInfo(info) {
+  return String(info?.title || "").startsWith("hearting-worker-")
+    || String(info?.agent || "").startsWith("hearting-")
+}
+
 // Is this exact text one of the session's own user messages in its native history?
 function userTextShown(messages, sid, text) {
   if (!Array.isArray(messages)) return false
@@ -2126,24 +2407,34 @@ function userTextShown(messages, sid, text) {
 
 function watchReceiptLine(row) {
   const agent = row?.agent && typeof row.agent === "object" ? row.agent : {}
-  return `state=${row?.receipt_state || row?.state || "unknown"} agent=${agent.harness || "-"} `
+  // What the notice adds (a panel watch's "one more" / last-notice line) comes made from the status row
+  // (`watch_notice_lines`), the same text the other harnesses' notices carry.
+  const added = Array.isArray(row?.notice_lines) ? row.notice_lines.filter(line => typeof line === "string" && line) : []
+  return [`state=${row?.receipt_state || row?.state || "unknown"} agent=${agent.harness || "-"} `
     + `session_id=${agent.session_id || "-"} name=${agent.name || row?.target || "-"} `
-    + `pane=${agent.pane || "-"} watch_id=${row?.watch_id || "-"} receipt=${row?.receipt || "-"}`
+    + `pane=${agent.pane || "-"} watch_id=${row?.watch_id || "-"} receipt=${row?.receipt || "-"}`, ...added].join("\n")
 }
 
 // One bounded sweep step; any failure is null. Ordinary steps are asynchronous;
 // the last effect check uses the same operation synchronously before the write.
 function carrierCommand(action, sid, handed, observe = () => {}, synchronous = false) {
+  // deliver runs the whole sweep entry (expectations plus the budgeted claim
+  // pass), measured past the old flat bound under load; only it gets 30 s and
+  // every other action keeps 10 s. A longer deliver cannot stack calls for one
+  // session: deliver() holds `busy` from its synchronous check until its
+  // finally, so interval ticks in between log delivery-in-flight and spawn
+  // nothing.
+  const timeoutMs = action === "deliver" ? 30000 : 10000
   if (synchronous) {
     // At the effect boundary, a Promise response would leave another event-loop
     // turn in which the returned authority could become stale. Reuse the same
     // settle operation synchronously, then call promptAsync without an await.
     const target = resolveRuntimeTarget(sweepRel)
     try {
-      const result = spawnSync("python3", [target.helper, action, "--recipient-kind", CARRIER_KIND,
+      const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [target.helper, action, "--recipient-kind", CARRIER_KIND,
         "--session", sid || ""], { cwd: target.root,
         env: { ...process.env, AGENT_HOME: target.root }, input: JSON.stringify(handed || {}),
-        encoding: "utf8", timeout: 10000, killSignal: "SIGKILL", maxBuffer: Infinity })
+        encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: Infinity })
       return !result.error && result.status === 0 ? JSON.parse(result.stdout || "null") : null
     } catch { return null }
   }
@@ -2163,12 +2454,12 @@ function carrierCommand(action, sid, handed, observe = () => {}, synchronous = f
     const timer = setTimeout(() => {
       try { child?.kill("SIGKILL") } catch {}
       finish(null, "helper-timeout")
-    }, 10000)
+    }, timeoutMs)
     if (!existsSync(target.root)) { finish(null, "directory-missing"); return }
     if (!existsSync(target.helper)) { finish(null, "helper-missing"); return }
     if (target.root !== root) observe("root-fallback", detail)
     try {
-      child = spawn("python3", [target.helper, action, "--recipient-kind", CARRIER_KIND, "--session", sid || ""], {
+      child = spawn(process.env.HEARTING_PYTHON || "python3", [target.helper, action, "--recipient-kind", CARRIER_KIND, "--session", sid || ""], {
         cwd: target.root, env: { ...process.env, AGENT_HOME: target.root }, stdio: ["pipe", "pipe", "ignore"],
       })
     } catch (error) { finish(null, "spawn-error", { code: error?.code || "" }); return }
@@ -2184,7 +2475,8 @@ function carrierCommand(action, sid, handed, observe = () => {}, synchronous = f
 }
 
 function createCompletionCarrier(ctx) {
-  const sessions = new Set()
+  // A fresh registration for the same id never inherits the former one's work.
+  const sessions = ctx.armedSessions ?? new Map()
   const status = new Map()
   const busy = new Set()
   const recipientCache = new Map()
@@ -2205,8 +2497,19 @@ function createCompletionCarrier(ctx) {
   let rootsAt = 0
   let timer = null
   let peerSweep = null
+  let rearmTimer = null
+  let rearming = false
+  let disposed = false
   const prompter = () => ctx.client?.session
-  const available = () => !isWorkerSession() && typeof prompter()?.promptAsync === "function"
+  const promptable = () => !isWorkerSession() && typeof prompter()?.promptAsync === "function"
+  const available = () => !disposed && promptable()
+  // False once a newer plugin instance of this project has taken the timer over.
+  const rearmArmed = () => !!rearmTimer && rearmTimers.get(ctx.directory) === rearmTimer
+  const stopRearm = () => {
+    if (rearmArmed()) rearmTimers.delete(ctx.directory)
+    if (rearmTimer) clearInterval(rearmTimer)
+    rearmTimer = null
+  }
   const skips = new Map()
   const command = (action, sid, handed) => carrierCommand(action, sid, handed,
     (reason, extra) => log("command", sid, reason, extra))
@@ -2238,10 +2541,11 @@ function createCompletionCarrier(ctx) {
   // Sessions whose completion carrier opened a turn; the timer's watch pass leaves those to it.
   const opened = new Set()
   async function watchWake(sid) {
-    if (!sid || busy.has(sid) || !available() || knownChildSession(sid)) return
+    const registration = sessions.get(sid)
+    if (!registration || busy.has(sid) || !available() || knownChildSession(sid)) return
     if (["busy", "retry", "blocked", "working"].includes(status.get(sid))) return
     await loadRoots(sid)
-    if (!watchReceiptWaiting(roots, sid)) return
+    if (sessions.get(sid) !== registration || !watchReceiptWaiting(roots, sid)) return
     busy.add(sid)
     let timeout
     try {
@@ -2253,7 +2557,8 @@ function createCompletionCarrier(ctx) {
         .slice(0, WATCH_MAX_ROWS)
       if (!rows.length) { log("skip", sid, "no-undelivered-watch"); return }
       // Read at the last moment: a turn the user started meanwhile carries it instead.
-      if (["busy", "retry", "blocked", "working"].includes(status.get(sid))) return
+      // A deleted/forgotten session must not be prompted on a stale status read.
+      if (sessions.get(sid) !== registration || ["busy", "retry", "blocked", "working"].includes(status.get(sid))) return
       const text = [WATCH_HEADER, ...rows.map(watchReceiptLine)].join("\n")
       for (const row of rows) watchSent.set(row.watch_id, (watchSent.get(row.watch_id) || 0) + 1)
       let taken = false
@@ -2369,7 +2674,8 @@ function createCompletionCarrier(ctx) {
     }
     const origin = carrierOrigin(ctx)
     const client = prompter()
-    const current = () => available() && sessions.has(sid) && !paused()
+    const registration = sessions.get(sid)
+    const current = () => available() && registration && sessions.get(sid) === registration && !paused()
       && prompter() === client && carrierOrigin(ctx) === origin && pendingPeerRoot(ctx, sid)
     // Use the peer carrier's exact root and native status interpretation. An
     // empty complete status map is idle; unavailable or malformed is unknown.
@@ -2554,9 +2860,9 @@ function createCompletionCarrier(ctx) {
   return {
     async activate(sid) {
       if (!sid || !available()) return false
+      const registration = sessions.get(sid)
       const result = await command("activate", sid)
-      if (result === null) return false
-      sessions.add(sid)
+      if (result === null || disposed || sessions.get(sid) !== registration) return false
       // The existing timer and idle callback deliver the retained receipt;
       // session creation by itself never acknowledges it.
       this.env(sid)
@@ -2568,41 +2874,147 @@ function createCompletionCarrier(ctx) {
       // A child (task) session's turn belongs to its parent; deliver() admits root
       // sessions only, so a launch from it must not be told this carrier will wake it.
       if (knownChildSession(sid)) return null
-      sessions.add(sid)
+      if (!sessions.has(sid)) sessions.set(sid, {})
       if (!timer) {
         timer = setInterval(() => {
           const v2 = ctx.nativeHost === "v2"
-          const idlePeers = []
-          for (const id of sessions) {
-            // OpenCode 2: every plugin instance of the shared service sees every
-            // session; one known to be another directory's or a child spawns nothing.
+          const peers = []
+          for (const [id, entry] of sessions) {
             if (v2 && v2ForeignSession(ctx, id)) continue
-            // The watch pass runs after the completion carrier has settled (deliver holds `busy`
-            // until then, so a pass started beside it would always turn back), and not at all
-            // when the carrier just opened this session's turn.
-            opened.delete(id)
-            deliver(id).catch(() => {}).finally(() => {
-              if (status.get(id) === "idle" && !opened.has(id)) watchWake(id).catch(() => {})
-            })
-            if (status.get(id) === "idle") idlePeers.push(id)
+            if (!v2) {
+              // V1 handles idle events directly and keeps its original timer order.
+              opened.delete(id)
+              deliver(id).catch(() => {}).finally(() => {
+                if (status.get(id) === "idle" && !opened.has(id)) watchWake(id).catch(() => {})
+              })
+              if (status.get(id) === "idle") peers.push(id)
+              continue
+            }
+            // Timers inherit the first session's async context. Even a normal
+            // completion check must use its own session's directory and role.
+            if (!entry.idle && !entry.chain) {
+              opened.delete(id)
+              entry.chain = v2ActiveSession.run(id, async () => {
+                await deliver(id).catch(() => {})
+                if (sessions.get(id) === entry && !entry.idle && status.get(id) === "idle" && !opened.has(id)) {
+                  await watchWake(id).catch(() => {})
+                }
+              }).finally(() => { entry.chain = null })
+            }
+            if (entry.idle || status.get(id) === "idle" || !status.has(id)) peers.push([id, entry])
           }
           if (!v2) {
-            for (const id of idlePeers) pendingPeerDelivery(ctx, id).catch(() => {})
+            for (const id of peers) pendingPeerDelivery(ctx, id).catch(() => {})
             return
           }
-          // One idle-peer pass at a time, one session after another: the helper
-          // children never pile up on the shared service, however many are idle.
-          if (peerSweep) return
+          if (peerSweep) return peerSweep
+          // One peer pass at a time across all sessions. Re-read the idle
+          // marker after earlier work: the event may still be projecting.
           peerSweep = (async () => {
-            for (const id of idlePeers) {
-              if (sessions.has(id) && status.get(id) === "idle") await pendingPeerDelivery(ctx, id).catch(() => {})
+            for (const [id, entry] of peers) {
+              await v2ActiveSession.run(id, async () => {
+                if (entry.chain) await entry.chain
+                if (sessions.get(id) !== entry) return
+                const idle = entry.idle
+                if (!idle) {
+                  if (!status.has(id) || status.get(id) === "idle") await pendingPeerDelivery(ctx, id)
+                  return
+                }
+                if (!idle.ready) return
+                // A later idle replaces this marker. Its follow-up belongs to
+                // the next sweep, even if it arrived during a history read.
+                const current = () => sessions.get(id) === entry && entry.idle === idle
+                try {
+                  await pendingPeerDelivery(ctx, id)
+                  if (current()) await deliver(id, false)
+                  if (current()) await watchWake(id)
+                } finally {
+                  if (current()) entry.idle = null
+                }
+              }).catch(() => {})
             }
           })().finally(() => { peerSweep = null })
+          return peerSweep
         }, CARRIER_INTERVAL_MS)
         timer.unref?.()
       }
       log("env", sid, "carrier-armed")
       return `${CARRIER_KIND}:${sid}`
+    },
+    // OpenCode 2 runs this plugin in the shared service, where a resting session raises no event
+    // and no tool command until its next turn: nothing else would arm it for a peer 글 that
+    // arrives meanwhile (or after this instance was set up again). So look, now and every
+    // CARRIER_REARM_MS, at the owed peer recipients in the pending store (peerRowCandidates).
+    // One is armed only when the native read proves it a root, non-worker session of this
+    // directory: another window, a child or a worker is never armed, so location instances
+    // cannot arm (and double-send) the same session. A bare completion record names
+    // no sid to enumerate and stays out, but a completion's courier row does (see
+    // peerRowCandidates), so a resting session owed only a completion still rearms
+    // here. Lineage successors stay out - they are confirmed only by the helper on
+    // an armed pass - and are reached by natural arming alone (created/idle/tool).
+    // One pass at a time; the scan itself is the shared cache.
+    //
+    // OpenCode unloads a project after 60 minutes without a turn, and this instance with it, while
+    // its windows stay open. Only this timer outlives that (dispose), and then its look sends
+    // nothing: when a row waits that nobody has claimed, it loads the project again, and the plugin
+    // instance that comes up takes the timer over and delivers through its own admission checks.
+    // OpenCode ends the turns still waiting on a question or a permission before it unloads
+    // (measured 2.0.32), so no open question is behind the project it loads.
+    async rearmIdleOwed() {
+      const unloaded = disposed
+      if (rearming || !rearmArmed() || !promptable()) return
+      const origin = carrierOrigin(ctx)
+      const client = prompter()
+      if (!origin || typeof client?.get !== "function") return
+      if (!sharedServiceProcess()) return
+      rearming = true
+      let timeout
+      const bounded = async call => {
+        try {
+          return await Promise.race([call, new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error("carrier-rearm-timeout")), 2000)
+          })])
+        } finally { clearTimeout(timeout) }
+      }
+      const live = () => rearmArmed() && disposed === unloaded && promptable()
+        && prompter() === client && carrierOrigin(ctx) === origin
+      try {
+        await loadRoots("")
+        if (!roots?.length || !live()) return
+        for (const sid of peerRowCandidates(roots, unloaded)) {
+          if (typeof sid !== "string" || !sid || sessions.has(sid) || busy.has(sid)
+              || knownChildSession(sid) || v2ForeignSession(ctx, sid)
+              || v2WorkerSessions.has(sid)) continue
+          let info = null
+          try { info = pendingPeerSdkData(await bounded(client.get({
+            path: { id: sid }, query: { directory: origin.directory } }))) } catch {}
+          if (!live() || !pendingPeerIsNativeRoot(info, sid, origin) || workerSessionInfo(info)
+              || info?.time?.archived) continue
+          if (unloaded) {
+            // The delivering pass's own listing leaves out a pending row whose duty has ended; such a
+            // row must not load the project every hour. An unreadable listing leaves it to that pass.
+            const rows = await pendingPeerCommandAsync(sid, ["--v2-window", "", ""])
+            if (!live()) return
+            if (Array.isArray(rows) && !rows.some(row => row?.state === "pending" && !row.rpc_claim)) continue
+            const opened = await openLocation(ctx.directory)
+            log("reopen", sid, opened ? "owed-after-unload" : "open-failed")
+            // Done once loaded, whether or not a plugin came up: one removed or switched off
+            // meanwhile leaves no timer asking for it again. A failed open is tried at the next look.
+            if (opened) stopRearm()
+            return
+          }
+          log("rearm", sid, "idle-owed-record")
+          this.env(sid)
+        }
+      } catch {} finally { clearTimeout(timeout); rearming = false }
+    },
+    startRearm() {
+      if (rearmTimer || ctx.nativeHost !== "v2") return
+      clearInterval(rearmTimers.get(ctx.directory))
+      rearmTimer = setInterval(() => { this.rearmIdleOwed().catch(() => {}) }, CARRIER_REARM_MS)
+      rearmTimer.unref?.()
+      rearmTimers.set(ctx.directory, rearmTimer)
+      this.rearmIdleOwed().catch(() => {})
     },
     // The natural-turn leg for deferred records: a user prompt or a completed tool of a
     // running turn carries them, as Claude's UserPromptSubmit/PostToolUse context does.
@@ -2640,6 +3052,15 @@ function createCompletionCarrier(ctx) {
       } finally { busy.delete(sid) }
     },
     status(sid, type) { if (sid && type) status.set(sid, type) },
+    // Mark synchronously; let the existing sweep take it after projection.
+    markIdle(sid) {
+      const entry = sessions.get(sid)
+      if (entry) entry.idle = { ready: false }
+    },
+    idleReady(sid) {
+      const idle = sessions.get(sid)?.idle
+      if (idle) idle.ready = true
+    },
     // A finished turn also looks past its own records (a seat handover stores them elsewhere).
     async idle(sid) {
       if (!sid) return
@@ -2648,8 +3069,20 @@ function createCompletionCarrier(ctx) {
       await deliver(sid, false)
       await watchWake(sid)
     },
-    forget(sid) { sessions.delete(sid); status.delete(sid); forgetDeferred(sid, [...deferredIds(sid)]) },
-    dispose(silent = false) { if (!silent) log("dispose", "", "context-disposed", { sessions: [...sessions] }); if (timer) clearInterval(timer); timer = null; sessions.clear() },
+    forget(sid) {
+      sessions.delete(sid); status.delete(sid); forgetDeferred(sid, [...deferredIds(sid)])
+      recipientCache.delete(sid)
+      opened.delete(sid)
+      skips.delete(sid)
+    },
+    dispose(silent = false) {
+      if (!silent) log("dispose", "", "context-disposed", { sessions: [...sessions.keys()] })
+      disposed = true
+      if (timer) clearInterval(timer); timer = null
+      // In the shared service the rearm timer stays, to load this project again (rearmIdleOwed).
+      if (rearmTimer && !sharedServiceProcess()) stopRearm()
+      sessions.clear()
+    },
   }
 }
 
@@ -2657,7 +3090,7 @@ function createCompletionCarrier(ctx) {
 // what this session is due, once. Every failure is empty (no card, no throw).
 function collectCard(event, sid, cwd, prompt = "", promptMeta = null) {
   if (!sid || isWorkerSession()) return { text: "", pending: null }
-  const result = spawnSync("python3", [sessionTidy, "hook", "--harness", "opencode",
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [sessionTidy, "hook", "--harness", "opencode",
     "--event", event, "--session-id", sid, "--cwd", cwd, "--format", "json"], {
     cwd: root,
     env: { ...process.env, AGENT_HOME: root },
@@ -2678,7 +3111,7 @@ function collectCard(event, sid, cwd, prompt = "", promptMeta = null) {
 
 function collectCardPayload(event, sid, cwd, prompt = "") {
   if (!sid || isWorkerSession()) return { additionalContext: "", humanNotice: "" }
-  const result = spawnSync("python3", [sessionTidy, "hook", "--harness", "opencode",
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [sessionTidy, "hook", "--harness", "opencode",
     "--event", event, "--session-id", sid, "--cwd", cwd, "--format", "json", "--human-only"], {
     cwd: root, env: { ...process.env, AGENT_HOME: root }, input: JSON.stringify({ prompt }),
     encoding: "utf8", timeout: 4000, killSignal: "SIGKILL",
@@ -2715,7 +3148,7 @@ function appendContext(output, text) {
 // `null` when the reader failed, so a caller keeps what it already holds.
 function peerGuidanceFor(sid, prompt, cwd) {
   const guidance = spawnSync(
-    "python3",
+    process.env.HEARTING_PYTHON || "python3",
     ["-c", "import importlib.util, json, sys; s=importlib.util.spec_from_file_location('peer', 'utilities/peer-message.py'); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); d=json.load(sys.stdin); print(json.dumps(m.receiver_guidance_parts(d.get('prompt', ''), d.get('recipient'), cwd=d.get('cwd'))))"],
     { cwd: root, env: { ...process.env, AGENT_HOME: root }, encoding: "utf8", timeout: 4000,
       input: JSON.stringify({ prompt, recipient: { harness: "opencode", session_id: sid }, cwd }) })
@@ -2747,7 +3180,7 @@ function spawnPeerNotice(sid, prompt, cwd) {
     "--to-harness", "opencode",
     "--to-session-id", sid]
   try {
-    const child = spawn("python3", args, {
+    const child = spawn(process.env.HEARTING_PYTHON || "python3", args, {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       stdio: ["pipe", "ignore", "ignore"],
@@ -2780,7 +3213,7 @@ function looksLikePeerPrompt(prompt) {
 // only persisted exact text followed by a completed assistant turn acknowledges.
 function pendingPeerCommand(sid, options = []) {
   if (!sid) return null
-  const result = spawnSync("python3", [path.join(root, "utilities", "peer-message.py"),
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "peer-message.py"),
     "pending", "--to-harness", "opencode", "--to-session-id", sid, ...options], {
     cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" }, encoding: "utf8", timeout: 1500,
   })
@@ -2790,7 +3223,7 @@ function pendingPeerCommand(sid, options = []) {
 
 function pendingPeerTransition(sid, options) {
   if (!sid) return false
-  const result = spawnSync("python3", [path.join(root, "utilities", "peer-message.py"),
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "peer-message.py"),
     "pending", "--to-harness", "opencode", "--to-session-id", sid, ...options], {
     cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" }, encoding: "utf8", timeout: 1500,
   })
@@ -2810,7 +3243,7 @@ function pendingPeerSpawn(sid, options, timeoutMs) {
     const finish = (code) => { if (finished) return; finished = true; clearTimeout(timer); resolve({ code, out }) }
     const timer = setTimeout(() => { try { child?.kill("SIGKILL") } catch {} finish(null) }, timeoutMs)
     try {
-      child = spawn("python3", [path.join(root, "utilities", "peer-message.py"),
+      child = spawn(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "peer-message.py"),
         "pending", "--to-harness", "opencode", "--to-session-id", sid, ...options], {
         cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" }, stdio: ["ignore", "pipe", "ignore"],
       })
@@ -2867,7 +3300,7 @@ function peerToolContextAsync(sid, timeoutMs = 2500, drainMs = 1000) {
       drain = setTimeout(finish, drainMs)
     }, timeoutMs)
     try {
-      child = spawn("python3", [path.join(root, "utilities", "peer-message.py"),
+      child = spawn(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "peer-message.py"),
         "context", "--to-harness", "opencode", "--to-session-id", sid,
         "--event", "PostToolUse", "--native-delivery"], {
         cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" }, stdio: ["ignore", "pipe", "ignore"],
@@ -2879,8 +3312,15 @@ function peerToolContextAsync(sid, timeoutMs = 2500, drainMs = 1000) {
   })
 }
 
+let darwinStart // macOS: one `ps` for this process; its start never changes
 function pendingPeerProcessIdentity() {
   try {
+    if (process.platform === "darwin") {
+      // No /proc there: the session shell's own reader gives the start utilities/process_row.py reads.
+      const reader = path.join(root, "utilities", "session-shell", "process-row.cjs")
+      darwinStart ||= createRequire(reader)(reader).processRow(process.pid)?.start
+      return darwinStart ? { pid: process.pid, start: darwinStart } : null
+    }
     const stat = readFileSync("/proc/self/stat", "utf8")
     const split = stat.lastIndexOf(") ")
     const start = stat.slice(split + 2).trim().split(/\s+/)[19]
@@ -2891,7 +3331,7 @@ function pendingPeerProcessIdentity() {
 function reconnectPeerObligations() {
   let lifecycleRoot = pluginRoot
   try { lifecycleRoot = realpathSync(pluginRoot) } catch {}
-  const child = spawn("python3", [path.join(root, "utilities", "peer-steward.py"),
+  const child = spawn(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "peer-steward.py"),
     "__ensure-obligations", "--lifecycle-root", lifecycleRoot], {
     cwd: root, env: { ...process.env, AGENT_HOME: root },
     stdio: "ignore", detached: true,
@@ -3032,6 +3472,32 @@ function nativeMessageTime(info) {
   return Number.isFinite(value) && value > 0 ? (value < 1e12 ? value * 1000 : value) : 0
 }
 
+// The text this courier sends for a row: the delay header fixed on the row at its
+// first send (by the python reserve/begin-write boundary) in front of the sealed
+// text, else the sealed text itself. History matching uses this same text, so a
+// late row's send and its receipt compare equal. The sealed text stays `row.text`
+// for the reserve byte check and for guidance parsing.
+// A row the shell window typed is listed with the text it typed (`window_text`).
+function peerSendText(row) {
+  if (row?.window_text) return row.window_text
+  return row && typeof row.delay_header === "string" && row.delay_header
+    && typeof row.text === "string" ? row.delay_header + row.text : row?.text
+}
+
+// The earliest native message (ms) that can be this row's. A one-line text can repeat in a
+// conversation, so a row the window typed counts only from its hand-over.
+function peerSentSince(row) {
+  return Number(row.window_text ? row.handed_over_at : row.created) * 1000 - 2000
+}
+
+// A row the shell window typed is received by the prompt callback of that message. When the
+// session ran without this plugin then, no callback came (12-21: an answer stayed `queued` and its
+// question open): the message found in the conversation goes to the same receive now.
+function receiveWindowTyped(ctx, sid, row, message) {
+  spawnPeerNotice(sid, promptText(message), baseDir(ctx))
+  pendingPeerTrace(ctx, sid, "receipt", "window-typed-receive", { refs: [row.ref] })
+}
+
 async function pendingPeerDelivery(ctx, sid) {
   const inFlight = !!sid && pendingPeerBusy.has(sid)
   const worker = isWorkerSession()
@@ -3156,7 +3622,7 @@ async function pendingPeerDelivery(ctx, sid) {
           || !binding.duty_id.startsWith("registered-batch-")
           || binding.claim_owner !== `retained-rewake:${binding.duty_id}`
           || !path.isAbsolute(binding.jobs)) return null
-      return { text: row.text, ...binding }
+      return { text: peerSendText(row), ...binding }
     }
     const expectedNativeMessages = rows.map(expectedDispatchMessage).filter(Boolean)
     const nativeReceiptCheck = async (nativeRows, expected = []) => {
@@ -3189,13 +3655,13 @@ async function pendingPeerDelivery(ctx, sid) {
         })
         continue
       }
-      const created = Number(row.created) * 1000
       const matches = messages.filter((m) => m?.info?.sessionID === sid && m.info.role === "user"
-        && promptText(m) === row.text
-        && (!row.no_trailer || (nativeMessageTime(m.info) > 0
-          && nativeMessageTime(m.info) >= created - 2000)))
+        && promptText(m) === peerSendText(row)
+        && (!(row.no_trailer || row.window_text) || (nativeMessageTime(m.info) > 0
+          && nativeMessageTime(m.info) >= peerSentSince(row))))
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {
+        if (row.window_text) { receiveWindowTyped(ctx, sid, row, matches[0]); continue }
         const mid = matches[0].info.id
         if (!mid || (row.actual_message_id && row.actual_message_id !== mid)) continue
         const consumed = messages.some((m) => m?.info?.sessionID === sid && m.info.role === "assistant"
@@ -3281,7 +3747,7 @@ async function pendingPeerDelivery(ctx, sid) {
       let persistenceResponseLost = false
       try {
         accepted = await bounded(client.prompt({ path: { id: sid }, query: { directory }, body: {
-          noReply: true, parts: [{ type: "text", text: claimed.text }],
+          noReply: true, parts: [{ type: "text", text: peerSendText(claimed) }],
         }}), 5000)
       } catch (error) {
         accepted = null
@@ -3295,7 +3761,7 @@ async function pendingPeerDelivery(ctx, sid) {
       const saved = pendingPeerSdkData(accepted)
       let savedInfo = saved?.info?.sessionID === sid && saved.info.role === "user"
         && typeof saved.info.id === "string" && saved.info.id
-        && promptText(saved) === claimed.text ? saved : null
+        && promptText(saved) === peerSendText(claimed) ? saved : null
       pendingPeerTrace(ctx, sid, "noReply-save", savedInfo ? "persisted-response-verified" : "persisted-response-unverified", {
         ...pendingPeerSdkMeta(accepted, sid),
         user_session_match: saved?.info?.sessionID === sid,
@@ -3309,7 +3775,7 @@ async function pendingPeerDelivery(ctx, sid) {
         let latest
         try { latest = pendingPeerSdkData(await bounded(client.messages({ path: { id: sid }, query: { directory } }))) } catch { latest = null }
         const reconciled = Array.isArray(latest) ? latest.filter((m) => m?.info?.sessionID === sid
-          && m.info.role === "user" && promptText(m) === claimed.text
+          && m.info.role === "user" && promptText(m) === peerSendText(claimed)
           && (!claimed.no_trailer || (nativeMessageTime(m.info) > 0
             && nativeMessageTime(m.info) >= Number(claimed.created) * 1000 - 2000))) : []
         pendingPeerTrace(ctx, sid, "noReply-reconcile", reconciled.length === 1 ? "one-exact-history-match" : "not-exact", {
@@ -3365,11 +3831,15 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     pendingPeerTrace(ctx, sid, "guard", "native-api-unavailable", { host: "v2" })
     return "native-api-unavailable"
   }
-  const local = pendingPeerStatus.get(sid)
-  if (["blocked", "working", "busy", "retry"].includes(local)) {
+  const locallyBlocked = () => {
+    const local = pendingPeerStatus.get(sid)
+    if (!["blocked", "working", "busy", "retry"].includes(local)) return false
     pendingPeerTrace(ctx, sid, "guard", "locally-blocked", { local_status: local, host: "v2" })
-    return "root-or-status-blocked"
+    return true
   }
+  if (locallyBlocked()) return "root-or-status-blocked"
+  const registration = ctx.armedSessions?.get(sid)
+  const initialArchive = registration?.lastArchive
   const origin = carrierOrigin(ctx)
   if (!origin) return "root-or-status-blocked"
   pendingPeerBusy.add(sid)
@@ -3388,25 +3858,40 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     } catch { return null }
   }
   const exact = (messages, row) => messages.filter((m) => m?.info?.sessionID === sid
-    && m.info.role === "user" && promptText(m) === row.text
-    && (!row.no_trailer || (nativeMessageTime(m.info) > 0
-      && nativeMessageTime(m.info) >= Number(row.created) * 1000 - 2000)))
+    && m.info.role === "user" && promptText(m) === peerSendText(row)
+    && (!(row.no_trailer || row.window_text) || (nativeMessageTime(m.info) > 0
+      && nativeMessageTime(m.info) >= peerSentSince(row))))
   try {
     // The in-process native read comes first: only this directory's root session
     // reaches the helper. A definite other-directory or child answer is kept.
     let info = null
     try { info = pendingPeerSdkData(await bounded(client.get({ path: { id: sid } }))) } catch {}
     if (!pendingPeerIsNativeRoot(info, sid, origin)) {
-      if (info && typeof info === "object" && info.id === sid) {
+      if (info && typeof info === "object" && info.id === sid && v2ForeignDefinite(info, origin)) {
         if (!v2ForeignSessions.has(ctx)) v2ForeignSessions.set(ctx, new Set())
         v2ForeignSessions.get(ctx).add(sid)
       }
       pendingPeerTrace(ctx, sid, "native-root", "rejected", { host: "v2" })
       return "not-root-session"
     }
-    const rows = await pendingPeerCommandAsync(sid)
+    // Each pass gets a fresh archive state. Keep history reconciliation
+    // independent of new sends and leave busy/form status untouched.
+    const newSendBlocked = () => {
+      if (!info.time?.archived && registration?.lastArchive === initialArchive) return locallyBlocked()
+      pendingPeerTrace(ctx, sid, "guard", "archived-held", { host: "v2" })
+      return true
+    }
+    // V1 still resumes existing native prompts in its original order.
+    // Only V2 rotates history checks, scoped to this registration.
+    const previous = registration?.pendingAfter
+    const rows = await pendingPeerCommandAsync(sid, [
+      "--v2-window", registration?.receiptAfter || "", previous?.prefix || "",
+    ])
     if (!Array.isArray(rows)) { pendingPeerTrace(ctx, sid, "pending", "pending-read-unavailable"); return "pending-read-unavailable" }
-    if (!rows.length) return "no-pending-rows"
+    if (!rows.length) {
+      if (registration) delete registration.pendingAfter
+      return "no-pending-rows"
+    }
     pendingPeerTrace(ctx, sid, "pending", "rows-found", { row_count: rows.length, host: "v2" })
     try { await bounded(client.wait({ sessionID: sid }), 1500) } catch {
       pendingPeerTrace(ctx, sid, "native-status", "not-idle", { host: "v2" })
@@ -3415,11 +3900,47 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     let messages = await history()
     if (!messages) { pendingPeerTrace(ctx, sid, "native-history", "unavailable", { host: "v2" }); return "history-unavailable" }
     let sent = false
+    let permissionHeld
+    // Keep only the matching text digests from the skipped prefix. A
+    // different user message cannot invalidate them. If any match is gone,
+    // recheck from the beginning next pass before starting a new send.
+    const textKey = text => createHash("sha256").update(JSON.stringify(text)).digest("hex")
+    let skipped = rows.some(row => row?.v2_continued) ? previous?.skipped : null
+    let restart = false
+    if (skipped) {
+      const missing = new Map(skipped)
+      for (const message of messages) {
+        if (message?.info?.sessionID !== sid || message.info.role !== "user") continue
+        const key = textKey(promptText(message))
+        const since = missing.get(key)
+        if (since === 0 || (since !== undefined && nativeMessageTime(message.info) >= since)) missing.delete(key)
+        if (!missing.size) break
+      }
+      restart = missing.size > 0
+    }
+    if (registration) delete registration.pendingAfter
+    let foundUnmatched = false
     for (const row of rows.slice(0, 5)) {
       if (!row || typeof row.ref !== "string" || !row.ref || typeof row.text !== "string") continue
+      if (registration && (row.state === "queued" || row.state === "unverified")) {
+        registration.receiptAfter = row.ref
+      }
       const matches = exact(messages, row)
+      if (row.state === "pending" && restart && !matches.length) continue
+      if (registration && row.state === "pending" && !foundUnmatched && !restart) {
+        foundUnmatched = matches.length === 0
+        if (foundUnmatched) delete registration.pendingAfter
+        else if (row.v2_prefix) {
+          skipped ??= new Map()
+          const key = textKey(peerSendText(row))
+          const since = row.no_trailer ? Math.max(1, Number(row.created) * 1000 - 2000) : 0
+          skipped.set(key, Math.max(since, skipped.get(key) || 0))
+          registration.pendingAfter = { prefix: row.v2_prefix, skipped }
+        }
+      }
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {
+        if (row.window_text) { receiveWindowTyped(ctx, sid, row, matches[0]); continue }
         const mid = matches[0].info.id
         if (typeof mid !== "string" || !mid || (row.actual_message_id && row.actual_message_id !== mid)) continue
         if (row.state === "queued") {
@@ -3433,6 +3954,27 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       }
       // One send per pass: the prompt starts a native turn, so the session is busy afterwards.
       if (sent || row.state !== "pending") continue
+      // The wait, history read or an earlier receipt may have yielded to a
+      // status change. Hold new sends but still reconcile later history matches.
+      if (newSendBlocked()) continue
+      // V2 session.wait can finish with a permission still open. Query only
+      // for new sends, once per pass. The native API returns an array directly.
+      if (permissionHeld === undefined && typeof ctx.permission?.list === "function") {
+        const controller = new AbortController()
+        let requests
+        try {
+          requests = await bounded(ctx.permission.list({ sessionID: sid }, { signal: controller.signal }), 1500)
+        } catch { controller.abort() }
+        permissionHeld = !Array.isArray(requests) || requests.length > 0
+        if (permissionHeld) {
+          pendingPeerTrace(ctx, sid, "guard",
+            Array.isArray(requests) ? "permission-pending" : "permission-unreadable", { host: "v2" })
+        }
+        // A same-session event may have arrived during the permission read.
+        if (newSendBlocked()) continue
+      }
+      if (permissionHeld) continue
+      if (ctx.deliverySignal?.aborted || ctx.armedSessions?.get(sid) !== registration) continue
       const identity = pendingPeerProcessIdentity()
       if (!identity) return "claim-unavailable"
       const reserved = pendingPeerCommand(sid, ["--reserve", row.ref,
@@ -3456,7 +3998,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       let accepted = false
       try {
         const result = await bounded(client.promptAsync({ path: { id: sid },
-          body: { parts: [{ type: "text", text: claimed.text }] } }), 5000)
+          body: { parts: [{ type: "text", text: peerSendText(claimed) }] } }), 5000)
         accepted = !!result && result.error == null && result.response?.ok !== false
       } catch {}
       messages = (await history()) || []
@@ -3469,7 +4011,8 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       const mid = saved.length === 1 ? saved[0].info.id : ""
       const queued = typeof mid === "string" && !!mid
         && await pendingPeerTransitionAsync(sid, ["--queued", row.ref, "--message-id", mid])
-      if (queued) pendingPeerStatus.set(sid, "submitted")
+      // The queued row records submission. Only native events own the V2
+      // status: even an identical idle value may be from a newer turn.
       pendingPeerTrace(ctx, sid, "prompt", queued ? "persisted-queued" : "persisted-unverified", {
         refs: [row.ref], prompt_accepted: accepted, match_count: saved.length, host: "v2",
       })
@@ -3486,10 +4029,15 @@ async function pendingPeerDeliveryV2(ctx, sid) {
 // What the prompt hook may know of a prompt beyond its text, for its timeline row only: a task
 // session's prompt is its parent agent's (no row), and the person's own lines leave out the
 // synthetic parts (attached files' text) that `promptText` joins in.
+function isPromptAttachment(part) {
+  return !!part && ["file", "image", "image_url", "document", "attachment"].includes(part.type)
+}
+
 function promptMeta(sid, output) {
   const meta = {}
   if (knownChildSession(sid)) meta.child = true
   if (Array.isArray(output?.parts)) {
+    if (output.parts.some(isPromptAttachment)) meta.attachments = true
     const own = output.parts
       .filter((part) => part && part.type === "text" && typeof part.text === "string" && !part.synthetic)
       .map((part) => part.text)
@@ -3674,6 +4222,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
   }
   const paneBinding = initialize ? registerPaneContext(ctx) : { ownsOrigin: false }
   const completionCarrier = createCompletionCarrier(ctx)
+  completionCarrier.startRearm()
   // Restoring an existing -s/--session TUI does not emit session.created.
   // Reuse the process-bound selector; a directory/SDK root cannot pick a recipient.
   if (initialize && paneBinding.ownsOrigin && paneNativeOrigin?.sid) {
@@ -3696,7 +4245,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
       contextPolicyRuntimeVersion = detectContextPolicyRuntimeVersion()
     }
     resolvedRuntimeConfig = config
-    const child = spawnSync(python3, [contextWindowHelper], {
+    const child = spawnSync(process.env.HEARTING_PYTHON || "python3", [contextWindowHelper], {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       input: JSON.stringify({ config }) + "\n",
@@ -3764,10 +4313,13 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     if (event && event.type === "session.compacted") {
       const sid = event.properties?.sessionID || ""
       await afterCompact(ctx, event)
-      // The compacted session no longer holds this turn's card or candidates.
+      // The compacted session no longer holds this turn's card or candidates, and its
+      // summary is built again, as Claude and Codex do at a compact start. The old one
+      // stays until the new one is there. The history of shown candidates stays too (D-55);
+      // a new session id starts with an empty one.
+      compactedSinceMemory.add(sid)
       turnContextBySession.delete(sid)
       cardBySession.delete(sid)
-      forgetShownCandidates(sid)
     }
     // session.idle fires after each turn (the session is waiting for the user).
     // It refreshes the summary and pane, starts the cycle checkpoint observation and
@@ -3803,12 +4355,18 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     if (event && event.type === "session.idle") {
       const eventSid = (event.properties && event.properties.sessionID) || ""
       if (eventSid) pendingPeerStatus.set(eventSid, "idle")
+      if (eventSid && ctx.nativeHost === "v2") completionCarrier.status(eventSid, "idle")
       // The turn ended: a secret answer's text a model call carried goes before this idle's delivery.
       if (eventSid) endPeerSecretTurn(eventSid)
       observeCompactRuntimeStatus(ctx, eventSid, "idle")
       observePaneCallback(ctx, "session.idle", eventSid)
       const exactCurrentRoot = eventSid && pendingPeerRoot(ctx, eventSid)
       if (exactCurrentRoot && (paneNativeOrigin?.bare || ctx.nativeHost === "v2")) completionCarrier.env(eventSid)
+      // V2: record this sid's idle follow-up before the first async work below.
+      // The timer slot runs it later, so this handler returns and the subscribe
+      // loop keeps consuming the next events in order instead of waiting behind
+      // the delivery (which would send before a following form/start is seen).
+      if (exactCurrentRoot && ctx.nativeHost === "v2") completionCarrier.markIdle(eventSid)
       if (eventSid && (exactCurrentRoot || paneNativeOrigin?.bare)) {
         const binding = paneContexts.get(ctx)
         pendingPeerTrace(ctx, eventSid, "idle-event", exactCurrentRoot
@@ -3831,8 +4389,15 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
         await projectPane(eventSid, ctx)
       }
       spawnCheckpoint(eventSid)
-      await pendingPeerDelivery(ctx, eventSid)
-      completionCarrier.idle(eventSid).catch(() => {})
+      if (ctx.nativeHost === "v2") {
+        // Peer -> completion -> watch sequencing for this sid is owned by the
+        // timer sweep (marked above); it becomes consumable only now that this
+        // handler's own work is queued. Do not await it here.
+        completionCarrier.idleReady(eventSid)
+      } else {
+        await pendingPeerDelivery(ctx, eventSid)
+        completionCarrier.idle(eventSid).catch(() => {})
+      }
       // Liveness side-channel: touch the heartbeat for the active dispatch slug
       // so dispatch-liveness.py can detect stale/crashed headless sessions even
       // when the OpenCode SQLite session mtime is inconclusive.
@@ -3841,15 +4406,18 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     if (event && event.type === "session.deleted") {
       const sid = event.properties?.sessionID || event.properties?.info?.id || ""
       if (sid) {
+        // Forget first, before any awaited cleanup: an in-flight pass for this
+        // sid must stop opening new sends from this moment on.
+        completionCarrier.forget(sid)
         if (!isWorkerSession()) {
           await publishInteraction("clear", sid, { scope: "session", hook_event_name: "SessionEnd",
             reason: "session.deleted" })
         }
         spawnSummary(sid, "final")
-        completionCarrier.forget(sid)
         promptBySession.delete(sid)
         turnBySession.delete(sid)
         memoryBySession.delete(sid)
+        compactedSinceMemory.delete(sid)
         turnContextBySession.delete(sid)
         cardBySession.delete(sid)
         historyNoticeSettledBySession.delete(sid)
@@ -3888,12 +4456,12 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     // Actual peer receipt is observed after persistence, not callback rendering.
     if (prompt && eventSid && looksLikePeerPrompt(prompt)) {
       setPeerGuidance(sid, peerGuidanceFor(eventSid, prompt, baseDir(ctx)))
-      // Ordinary manual sends retain their existing notice path. Pending refs
-      // are acknowledged by the persisted-context observation at normal idle.
-      const rows = pendingPeerCommand(eventSid)
-      if (Array.isArray(rows) && !rows.some((row) => row.text === prompt)) {
-        spawnPeerNotice(eventSid, prompt, baseDir(ctx))
-      }
+      // Every peer text starts its receiver's receipt, detached. A row this plugin's own pending
+      // transport wrote into this session keeps its receipt at the idle observation of the
+      // persisted text: the receive tells that one row by the ref its trailer names. No session
+      // list decides first: on a large retained state that list outlived its bound, and a
+      // window's first input was never received (12-14).
+      spawnPeerNotice(eventSid, prompt, baseDir(ctx))
     }
     if (turn) turnBySession.set(sid, turn)
     // `/autopilot-*` is a native command (no `skill` tool call): its generated body names the
@@ -3952,8 +4520,8 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     // (candidates, prompt-signal, briefing) — only the emission repeats, so the
     // caps in core/MEMORY.md are unchanged and no extra process is spawned per
     // tool-loop continuation.
-    if (!memoryBySession.has(sid)) {
-      memoryBySession.set(sid, collectPreflight("memory", [cwd]))
+    if (compactedSinceMemory.delete(sid) || !memoryBySession.has(sid)) {
+      memoryBySession.set(sid, collectPreflight("memory", [cwd, sid], memoryBySession.get(sid)))
     }
     appendContext(output, memoryBySession.get(sid))
 
@@ -4010,7 +4578,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
       const text = compactionWorkerContract(contract)
       if (!output.context.includes(text)) output.context.push(text)
     }
-    await beforeCompact(ctx, input || {}, output)
+    await beforeCompact(ctx, input || {}, output, Boolean(contract))
   },
   "shell.env": async (input, output) => {
     // A harness clears the inherited caller name and every other harness's session id from
@@ -4033,22 +4601,23 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
   },
   // The two kept write gates (hooks/core-write-guard.py): installed release copies
   // and the shared checkout seen from a linked worktree. Anything else is allowed.
+  // A refusal is exit 1 with its reason; a check that died (exit 1, no reason) refuses nothing.
   "tool.execute.before": async (input, output) => {
     for (const file of targetFiles(ctx, input.tool || {}, output.args || {})) {
-      const result = spawnSync("python3", [coreWriteGuard, "--check", file, "--cwd", baseDir(ctx)], {
+      const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [coreWriteGuard, "--check", file, "--cwd", baseDir(ctx)], {
         encoding: "utf8",
       })
-      if (result.status === 1) throw new Error((result.stdout || "").trim())
+      if (result.status === 1 && result.stdout?.trim()) throw new Error(result.stdout.trim())
     }
     // The route presence gate (utilities/route_presence_gate.py): a session's first source
     // edit, commit or long run in a folder needs a route there. Anything else passes.
     const toolName = typeof input.tool === "string" ? input.tool : input.tool?.name || ""
     if (routeGateTools.has(toolName)) {
-      const result = spawnSync("python3", [routePresenceGate, "--opencode"], {
+      const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [routePresenceGate, "--opencode"], {
         input: JSON.stringify({ tool: toolName, args: output.args || {}, sessionID: input.sessionID || "", cwd: baseDir(ctx) }),
         encoding: "utf8",
       })
-      if (result.status === 1) throw new Error((result.stdout || "").trim())
+      if (result.status === 1 && result.stdout?.trim()) throw new Error(result.stdout.trim())
     }
     // A native question becomes this session's Hearting question (utilities/native_question_redirect.py),
     // with its three outcomes: exit 1 + a line refuses the call (registered, unknown); exit 0 lets it
@@ -4058,7 +4627,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     // A child (task) session's question is its own: it is not the person's session, so it stays native.
     if (toolName === "question" && !knownChildSession(input.sessionID)
         && (await rootSessionId(ctx, input.sessionID || "")) === (input.sessionID || "")) {
-      const result = spawnSync("python3", [nativeQuestionRedirect, "--opencode"], {
+      const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [nativeQuestionRedirect, "--opencode"], {
         input: JSON.stringify({ tool: toolName, args: output.args || {}, sessionID: input.sessionID || "", cwd: baseDir(ctx) }),
         encoding: "utf8",
         timeout: 8000,
@@ -4103,7 +4672,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
         cwd,
         tool_response: { exit: nativeExit, output: output.output },
       }
-      const diagnosis = spawnSync("python3", [path.join(root, "utilities", "git_index_lock.py"),
+      const diagnosis = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "git_index_lock.py"),
         "--harness", "opencode"], {
         cwd: root, env: { ...process.env, AGENT_HOME: root },
         input: JSON.stringify(payload), encoding: "utf8", timeout: 2200,
@@ -4115,7 +4684,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
       } catch { /* Preserve the completed shell result if diagnosis is unavailable. */ }
     }
     if (input.sessionID && typeof output?.output === "string") {
-      const receipt = spawnSync("python3", [startReceipt, "--harness", "opencode", "--session-id", input.sessionID],
+      const receipt = spawnSync(process.env.HEARTING_PYTHON || "python3", [startReceipt, "--harness", "opencode", "--session-id", input.sessionID],
         { encoding: "utf8", timeout: 1000 })
       if (receipt.status === 0 && receipt.stdout?.trim()) output.output += "\n" + receipt.stdout.trim()
     }

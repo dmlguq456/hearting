@@ -48,8 +48,12 @@ class TextProviderContextTest(unittest.TestCase):
             self.assertFalse((runtime / "config.toml").exists())
             self.assertEqual(command.cwd, str(state))
             self.assertEqual((source / "config.toml").read_text(), 'model_reasoning_effort="xhigh"')
-            for feature in ("shell_tool", "unified_exec", "multi_agent", "apps", "plugins", "hooks"):
+            for feature in ("shell_tool", "unified_exec", "multi_agent", "apps", "plugins",
+                            "hooks", "view_image"):
                 self.assertIn("features.%s=false" % feature, command[0])
+            # Codex 0.177.4 rejects the old `tools.view_image` key outright (rc 1 before
+            # any model call); `features.view_image` is its accepted replacement.
+            self.assertNotIn("tools.view_image=false", command[0])
 
     def test_opencode_keeps_transport_without_inheriting_mcp_and_instructions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,6 +173,89 @@ class TextProviderContextTest(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["env"], {"CODEX_HOME": "isolated", "KEEP": "value"})
         self.assertEqual(env["CODEX_HOME"], "caller")
         self.assertIn("OPENCODE_CONFIG_CONTENT", env)
+
+    def test_cascade_second_provider_answers_after_first_fails(self):
+        commands = [(["codex", "exec"], "prompt", None), (["claude", "-p"], "prompt", None)]
+        results = [mock.Mock(returncode=1, stdout="",
+                             stderr="\nError: unknown configuration field `tools.view_image`\nignored"),
+                   mock.Mock(returncode=0, stdout="reply", stderr="")]
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", side_effect=results):
+            self.assertEqual(rt.run_provider_cascade(commands, timeout=10, env={},
+                                                     failures=failures), ("reply", 1))
+        self.assertEqual(failures, ["codex exit 1 (Error: unknown configuration field "
+                                    "`tools.view_image`)"])
+
+    def test_cascade_records_why_every_provider_failed_without_changing_shape(self):
+        commands = [(["codex", "exec"], "prompt", None), (["claude", "-p"], "prompt", None)]
+        results = [mock.Mock(returncode=1, stdout="", stderr="bad config"),
+                   rt.subprocess.TimeoutExpired("claude", 1)]
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", side_effect=results):
+            self.assertEqual(rt.run_provider_cascade(commands, timeout=10, env={},
+                                                     failures=failures), ("", None))
+        self.assertEqual(failures, ["codex exit 1 (bad config)", "claude timeout"])
+
+    def test_cascade_failure_lines_prefer_the_error_line_then_stdout(self):
+        commands = [(["codex", "exec"], "prompt", None), (["claude", "-p"], "prompt", None),
+                    (["opencode", "run"], "prompt", None)]
+        results = [mock.Mock(returncode=1, stdout="",
+                             stderr="WARNING: proceeding, even though PATH aliases failed\n"
+                                    "some context line\n"
+                                    "Error: unknown configuration field `tools.view_image`"),
+                   mock.Mock(returncode=1, stdout="Login required: run claude login\nignored",
+                             stderr=""),
+                   mock.Mock(returncode=0, stdout="", stderr="")]
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", side_effect=results):
+            self.assertEqual(rt.run_provider_cascade(commands, timeout=10, env={},
+                                                     failures=failures), ("", None))
+        self.assertEqual(failures, [
+            "codex exit 1 (Error: unknown configuration field `tools.view_image`)",
+            "claude exit 1 (Login required: run claude login)",
+            "opencode empty-output",
+        ])
+
+    def test_cascade_runtime_json_error_event_names_the_provider_error(self):
+        command = rt._ProviderCommand(["opencode", "run"], "prompt", None,
+                                      adapter="opencode", model="m/x", runtime_json=True)
+        result = mock.Mock(returncode=1, stderr="", stdout=json.dumps(
+            {"type": "error", "error": {"code": "rate_limit",
+                                        "message": "Usage limit reached"}}))
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", return_value=result), \
+                mock.patch.object(rt.opencode_runtime, "record_model_outcome") as record:
+            self.assertEqual(rt.run_provider_cascade([command], timeout=10, env={},
+                                                     failures=failures), ("", None))
+        self.assertEqual(failures, ["opencode Usage limit reached"])
+        record.assert_called_once()
+
+    def test_cascade_failure_line_never_quotes_the_sent_prompt(self):
+        sent = "첫 줄\nthis line mentions error rate\n끝"
+        result = mock.Mock(returncode=1, stdout="",
+                           stderr="user\n" + sent
+                                  + "\nERROR: You've hit your usage limit. Try again later.")
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", return_value=result):
+            self.assertEqual(rt.run_provider_cascade([(["codex", "exec"], sent, None)],
+                                                     timeout=10, env={}, failures=failures),
+                             ("", None))
+        self.assertEqual(failures, ["codex exit 1 (ERROR: You've hit your usage limit. "
+                                    "Try again later.)"])
+        for line in sent.splitlines():
+            self.assertNotIn(line, failures[0])
+
+    def test_cascade_runtime_json_failure_quotes_no_stdout(self):
+        command = rt._ProviderCommand(["opencode", "run"], "prompt", None,
+                                      adapter="opencode", model="m/x", runtime_json=True)
+        result = mock.Mock(returncode=1, stderr="", stdout=json.dumps(
+            {"type": "step_start", "sessionID": "ses_x"}))
+        failures = []
+        with mock.patch.object(rt.subprocess, "run", return_value=result), \
+                mock.patch.object(rt.opencode_runtime, "record_model_outcome"):
+            self.assertEqual(rt.run_provider_cascade([command], timeout=10, env={},
+                                                     failures=failures), ("", None))
+        self.assertEqual(failures, ["opencode exit 1"])
 
     def test_opencode_refreshes_existing_generated_agent(self):
         with tempfile.TemporaryDirectory() as tmp:

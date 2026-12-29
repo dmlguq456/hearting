@@ -10,10 +10,12 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import subprocess
 import tempfile
+from threading import Event
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,6 +42,7 @@ import dispatch_replacement as REPLACEMENT  # noqa: E402
 import dispatch_terminal_commit as DTC  # noqa: E402
 import codex_dispatch_terminal as TERMINAL  # noqa: E402
 import owner_route_binding as BINDING  # noqa: E402
+import unit_continue as UC  # noqa: E402
 import work_intent  # noqa: E402
 import work_start as W  # noqa: E402
 from capability_route_nodes import staged_unit_profile  # noqa: E402
@@ -223,6 +226,59 @@ class UnitStartTest(UnitLegBase):
                 self.assertEqual(self.commands, [])
 
 
+class UnitVerificationStartTest(UnitLegBase):
+    def test_review_unit_uses_review_pin_at_launch_selection(self):
+        import route_authority as authority
+        pins = {"worker": {"harness": "claude", "model": None, "effort": None},
+                "review": {"harness": "codex", "model": None, "effort": None}}
+        route, _ = self.unit_route(selection_pins=pins)
+        node = route["nodes"][0]
+        self.assertEqual(node["worker_type"], "review")
+        self.assertEqual(authority.pinned_launch_harness(route, worker_type=node["worker_type"],
+                                                       requested="claude", available=lambda _: True),
+                         ("codex", "claude"))
+
+    def test_verification_units_keep_the_loopback_projection_when_general_network_is_off(self):
+        from codex_permission_profile import code_stage_profile_config
+        from dispatch_contract_base import codex_worker_network_posture
+
+        for unit in ("qa/test", "qa/code-review", "qa/security-review"):
+            with self.subTest(unit=unit):
+                route, path = self.unit_route(unit, slug=unit.replace("/", "-"), field="code")
+                jobs = Path(self.root) / "jobs.log"
+                jobs.write_text("")
+
+                def launch(command, **kwargs):
+                    sealed = json.loads(path.read_text())
+                    node = sealed["nodes"][0]
+                    network = codex_worker_network_posture(
+                        dispatch_depth=node["dispatch_depth"], worker_type=node["worker_type"],
+                        sandbox="workspace-write")
+                    self.assertTrue(network)
+                    with mock.patch("verification_runtime.sys.platform", "linux"), \
+                         mock.patch("codex_permission_profile.local_verification_available", return_value=True):
+                        _, status = code_stage_profile_config(
+                            sealed["cwd"], [str(self.root)], "workspace-write", network,
+                            route=sealed, node_id=node["id"])
+                        self.assertEqual(status, "not-applicable")
+                        profile, status = code_stage_profile_config(
+                            sealed["cwd"], [str(self.root)], "workspace-write", False,
+                            route=sealed, node_id=node["id"])
+                    if unit == "qa/security-review":
+                        self.assertEqual(status, "not-applicable")
+                    else:
+                        self.assertEqual(status, "applied")
+                        body = profile["permissions"][profile["default_permissions"]]
+                        self.assertTrue(body["network"]["allow_local_binding"])
+                        self.assertEqual(body["network"]["domains"], {})
+                        self.assertFalse(body["network"]["dangerously_allow_all_unix_sockets"])
+                    return subprocess.CompletedProcess(command, 65, "check=failed\nreason=fixture\n", "")
+
+                with mock.patch.object(W, "default_parent_session_id", return_value="parent"), \
+                     mock.patch.object(W, "prepare_task_request", return_value=None):
+                    W.start_work(route, path, jobs, run=launch)
+
+
 class UnitAgainTest(UnitLegBase):
     def test_the_compose_again_command_of_an_autoclosed_unit_route_names_its_unit(self):
         route, _ = self.unit_route()
@@ -274,6 +330,389 @@ class UnitFailedLegTest(UnitLegBase):
         self.assertIsNone(REPLACEMENT.source_reservation(jobs, aid))
 
 
+class UnitInterruptedCorrectionTest(UnitLegBase):
+    correction = "The missing information is in the second input."
+    target_harness = "codex"
+
+    def setUp(self):
+        super().setUp()
+        import artifact_producer as producer
+        self.producer = producer
+        self.route, self.path = self.unit_route("general/explore")
+        self.aid = W.attempt_id(self.route, "unit")
+        self.artifacts = producer.prepare_route_artifact_env(self.path, start=True, jobs=self.jobs)
+        self.report = Path(self.artifacts["AGENT_ARTIFACT_OUTPUT_DIR"]) / "units/unit/report.md"
+        self.report.parent.mkdir(parents=True, exist_ok=True)
+        self.report.write_text("Partial findings from the original worker\n")
+        self.log = Path(self.root) / "unit.jsonl"
+        self.commands = []
+        self.source = dict(attempt_id=self.aid, jobs_path=self.jobs, worktree=self.route["cwd"],
+                           route_id=self.route["route_id"], route_node="unit", launch_lifecycle="detached",
+                           replacement_input_argv=["--start", "--prompt-text", BRIEF])
+        self.enterContext(mock.patch.object(W, "default_parent_session_id", return_value="parent"))
+        self.enterContext(mock.patch.object(W, "join_selected_attempts", side_effect=self.join))
+        self.enterContext(mock.patch.object(W, "_outcome", return_value={"classification": "failure"}))
+        self.enterContext(mock.patch("route_parent_close.owner_continuation_processes",
+                                     return_value=(DC.ProcessQuiescence("quiescent", "fixture-drained"), [])))
+        self.enterContext(mock.patch.object(REPLACEMENT, "_capacity_hold", return_value=None))
+        self.enterContext(mock.patch.object(REPLACEMENT, "_settle_terminal_cleanup"))
+
+    def join(self, *, expected_attempts, **kwargs):
+        status = next(W._rows(self.jobs)[attempt][0] for attempt in expected_attempts)
+        return {"state": "ready" if status == "done" else "pending", "children": []}
+
+    @staticmethod
+    def leg_row(route, path, status="open", **extra):
+        raw = UnitLegBase.leg_row(route, path, status, **{"fallback_hop": "same-harness-headless", **extra})
+        fields = raw.split("\t")
+        fields[2:4] = [route["cwd"], route["cwd"]]
+        return "\t".join(fields)
+
+    def interrupted(self, *, blocked=False, harness="codex", **extra):
+        messages = []
+        disposition = {"note": "dead-missing-result", "failure_class": "contract"}
+        if blocked:
+            disposition = {"note": "dead-worker-blocked", "failure_class": "blocked",
+                           "classifier_source": "completion-join-terminal-verdict-v1",
+                           "reconcile_reason": "typed-blocked", "terminal_event": "turn.completed"}
+            messages = [{"type": "item.completed", "item": {"type": "agent_message", "text":
+                         f"artifact: {self.report}\nverdict: BLOCKED\nblocker: Fixture answer needed"}},
+                        {"type": "turn.completed"}]
+        self.log.write_text("".join(json.dumps(message) + "\n" for message in messages))
+        sealed = REPLACEMENT.seal_launch_input(SimpleNamespace(**self.source), harness, BRIEF)
+        metadata = {**DC.parse_registry_metadata(sealed), **disposition, "attempt_id": self.aid, "harness": harness,
+                    "launch_started": "1", "launch_outcome": "spawned", "parent_harness": "codex",
+                    "log_file": str(self.log), "artifact_root": self.route["artifact_root"], **extra}
+        self.jobs.write_text(self.leg_row(self.route, self.path, status="done", **metadata))
+        if blocked:
+            fields, row = REPLACEMENT.registry_rows(self.jobs)[self.aid]
+            terminal = REPLACEMENT.terminal_observation(fields, row)
+            self.assertEqual((terminal["state"], terminal["verdict"]), ("valid", "BLOCKED"), terminal["reason"])
+        return metadata
+
+    def launch(self, command, *, start=True, **kwargs):
+        self.commands.append(command)
+        def option(flag):
+            return REPLACEMENT._argv_value(command, flag)
+        self.assertEqual(Path(option("--route-evidence")), self.path)
+        self.assertEqual(option("--route-node"), "unit")
+        prior = option("--automatic-retry-of")
+        status, predecessor = W._rows(self.jobs)[prior]
+        self.assertEqual((status, predecessor["route_id"]), ("done", self.route["route_id"]))
+        self.assertEqual(option("--continues-attempt-id"), prior)
+        turn = str(UC.turn_of(predecessor))
+        self.assertEqual(option("--turn"), turn)
+        self.assertEqual(Path(option("--prompt-file")).read_text(), BRIEF)
+        env = self.producer.prepare_route_artifact_env(self.path, start=True, jobs=self.jobs)
+        self.assertEqual(env["AGENT_ARTIFACT_CYCLE_ID"], self.artifacts["AGENT_ARTIFACT_CYCLE_ID"])
+        aid = option("--attempt-id")
+        options = [f"{flag}={option(flag)}" for flag in ("--continues-attempt-id", "--turn", "--continuation-text")]
+        candidate = {**self.source, "attempt_id": aid, "replacement_input_argv": options}
+        sealed = REPLACEMENT.seal_launch_input(SimpleNamespace(**candidate), self.target_harness, BRIEF)
+        session = UC.session_plan(self.jobs, prior, self.target_harness)
+        row = self.leg_row(self.route, self.path, status="open", attempt_id=aid, harness=self.target_harness,
+                           automatic_retry_of=prior, continues_attempt_id=prior, turn=turn,
+                           parent_harness="codex", artifact_root=self.route["artifact_root"],
+                           session=session.row_value, **DC.parse_registry_metadata(sealed))
+        if DC.claim_attempt_row(self.jobs, aid, row, launch=start) and start:
+            # No subprocess is started. Only the fixture launcher records that it crossed the fence.
+            with REPLACEMENT._locked(self.jobs) as lines:
+                DC._atomic_registry_replace(self.jobs, [line + ",launch_started=1"
+                    if DC.row_has_attempt(line.split("\t")[5], aid) else line for line in lines])
+        return subprocess.CompletedProcess(command, 0, "check=ok\nchild_spawned=1\n", "")
+
+    def assert_continued(self, source):
+        code, result = self.correct()
+        self.assertEqual((code, result["state"], result.get("retained")), (0, "running", False),
+                         {key: result.get(key) for key in ("reason", "detail", "replacement_attention")})
+        command, = self.commands
+        self.assertEqual(REPLACEMENT._argv_value(command, "--continuation-text"), self.correction)
+        self.assertEqual((result["turn"], result["continues_attempt_id"]), (1, self.aid))
+        self.assertEqual(len(W._rows(self.jobs)), 2)
+        self.assertEqual(W._rows(self.jobs)[self.aid][1]["failure_class"], source["failure_class"])
+        self.assertEqual(self.report.read_text(), "Partial findings from the original worker\n")
+        return result
+
+    def correct(self, *, run=None):
+        return W.correct_unit_route(self.route, self.path, self.jobs, self.correction, run=run or self.launch)
+
+    def test_a_typed_blocked_turn_continues_in_its_open_cycle(self):
+        self.interrupted(blocked=True)
+        before = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual((before["state"], before["required_action"], self.commands),
+                         ("needs-attention", "compose-again", []))
+        first = self.assert_continued(W._rows(self.jobs)[self.aid][1])
+        _, again = self.correct()
+        self.assertEqual((again["duplicate"], again["retained"], again["unit_attempt_id"]),
+                         (True, False, first["unit_attempt_id"]))
+        self.assertEqual(len(self.commands), 1)
+
+    def test_a_resultless_turn_continues_in_its_open_cycle(self):
+        self.assert_continued(self.interrupted())
+
+    def outage(self, attempt=None):
+        """The unit end of 2026-12-25 (att-decc58fa...): an API that could not be reached, closed as a bad envelope."""
+        disposition = {"note": "dead-invalid-envelope", "failure_class": "invalid-envelope",
+                       "classifier_source": "completion-join-invalid-envelope-v1",
+                       "reconcile_reason": "terminal-invalid:claude-result-runtime-error"}
+        if attempt is None:
+            self.target_harness = "claude"
+            source = self.interrupted(harness="claude", **disposition)
+        else:
+            self.assertTrue(DC.close_attempt_row(self.jobs, attempt, disposition.pop("note"), evidence=disposition))
+            with REPLACEMENT._locked(self.jobs) as lines:
+                DC._atomic_registry_replace(self.jobs, [line + f",log_file={self.log}"
+                    if DC.row_has_attempt(line.split("\t")[5], attempt) else line for line in lines])
+            source = W._rows(self.jobs)[attempt][1]
+        self.log.write_text(json.dumps({
+            "type": "result", "subtype": "success", "is_error": True, "api_error_status": None,
+            "api_error": "connection_failed",
+            "result": "API Error: Can't reach the API server \u2014 check your internet or DNS (EAI_AGAIN)"}) + "\n")
+        return source
+
+    def test_a_turn_that_never_reached_the_api_continues_on_the_next_start(self):
+        source = self.outage()
+        # No carrier replaces a unit by itself; its notice names the cause and the way on.
+        self.assertIsNone(REPLACEMENT.accept_terminal_delivery_duty(self.jobs, self.aid))
+        self.assertEqual(REPLACEMENT.advance_batch(self.jobs, {self.aid}, run=self.launch), ({self.aid}, [], []))
+        self.assertEqual(self.commands, [])
+        receipt = {"children": [{"attempt_id": self.aid, "required_action": "inspect-done-failure"}]}
+        notice = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+        line = (f"Cause for {self.aid}: network \u2014 its API server could not be reached (EAI_AGAIN). "
+                "`start` on the route continues this unit.")
+        self.assertEqual(notice.splitlines()[0], line)
+        # A receipt that carries why no replacement started says so beside the cause; still waiting says nothing.
+        for reason, shown in (("replacement-producer-not-open",
+                               " Its replacement did not start: replacement-producer-not-open."),
+                              (REPLACEMENT.NETWORK_WAIT, "")):
+            body = JOIN.completion_followup_text({**receipt, "replacement_attention": [
+                {"source_attempt_id": self.aid, "reason": reason}]}, jobs=str(self.jobs))
+            self.assertEqual(body.splitlines()[0], line + shown)
+        # `start` is what continues it, so the closing sentence says only that nothing started by itself.
+        closing = "This notice started nothing by itself, and no manual workflow/cycle finalization is implied."
+        self.assertTrue(notice.endswith(closing), notice)
+        self.assertNotIn("No replacement launch", notice)
+        # The body delivered before this line existed stays an exact match.
+        before = notice.removeprefix(line + "\n").replace(
+            closing, "No replacement launch or manual workflow/cycle finalization is implied.")
+        self.assertIn(before, JOIN.completion_match_followups(receipt, jobs=str(self.jobs)))
+
+        first = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual((first["state"], len(self.commands)), ("running", 1), first)
+        self.assertIn("after a network outage", REPLACEMENT._argv_value(self.commands[0], "--continuation-text"))
+        self.assertEqual(W._rows(self.jobs)[self.aid][1]["note"], source["note"])
+        self.assertEqual(self.report.read_text(), "Partial findings from the original worker\n")
+        # A second outage is again continued by the next explicit start.
+        self.outage(first["unit_attempt_id"])
+        second = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual((second["state"], len(self.commands)), ("running", 2), second)
+
+    def test_a_correction_still_continues_a_turn_that_never_reached_the_api(self):
+        self.assert_continued(self.outage())
+
+    def test_a_fresh_harness_receives_the_brief_correction_and_existing_report_context(self):
+        self.target_harness = "claude"
+        self.correction = "---\nUse the second input."
+        result = self.assert_continued(self.interrupted(blocked=True))
+        self.assertEqual(result["session"], "fresh:harness-changed")
+        plan = UC.session_plan(self.jobs, self.aid, self.target_harness)
+        args = SimpleNamespace(automatic_retry_of=self.aid, continues_attempt_id=self.aid,
+                               turn=1, continuation_text=self.correction)
+        prompt = UC.turn_prompt(args, plan, "", BRIEF, self.jobs)
+        self.assertIn(BRIEF.strip(), prompt)
+        self.assertIn(self.correction, prompt)
+        self.assertIn("If that file already exists, continue from what is there.", prompt)
+        self.assertNotIn("usage limit", prompt)
+
+    def run_correction(self, text):
+        self.correction = text
+        code, result = self.correct()
+        self.assertEqual((code, result["state"], result["retained"]), (0, "running", False), result)
+        return result["unit_attempt_id"]
+
+    def replacement_prompt(self, plan=None):
+        command = self.commands[-1]
+        prior = REPLACEMENT._argv_value(command, "--automatic-retry-of")
+        if plan is None:
+            plan = UC.session_plan(self.jobs, prior, self.target_harness)
+        args = SimpleNamespace(automatic_retry_of=prior, continues_attempt_id=prior,
+                               turn=REPLACEMENT._argv_value(command, "--turn"),
+                               continuation_text=REPLACEMENT._argv_value(command, "--continuation-text"))
+        return plan, UC.turn_prompt(args, plan, "", BRIEF, self.jobs)
+
+    def assert_request_order(self, prompt, *texts):
+        for text in texts:
+            self.assertEqual(prompt.count(text), 1, prompt)
+        positions = [prompt.index(text) for text in texts]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_two_corrections_in_the_first_turn_survive_a_harness_change(self):
+        answer_a, answer_b = "Fixture A requires the original region.", "Fixture B adds the alternate region."
+        self.interrupted(blocked=True)
+        corrected = self.run_correction(answer_a)
+        self.assertTrue(DC.close_attempt_row(self.jobs, corrected, "dead-worker-blocked",
+                                             evidence={"failure_class": "blocked"}))
+        self.target_harness = "claude"
+        self.run_correction(answer_b)
+        plan, prompt = self.replacement_prompt()
+        self.assertEqual(plan.row_value, "fresh:harness-changed")
+        self.assert_request_order(prompt, answer_a, answer_b)
+
+    def test_a_later_turn_carries_only_its_requests_after_a_missing_session_and_capacity_retry(self):
+        earlier, original = "Fixture from the completed first turn.", "Original request of turn two."
+        answer_a, answer_b = "Fixture A requires the original region.", "Fixture B adds the alternate region."
+        self.interrupted()
+        previous = self.run_correction(earlier)
+        self.assertTrue(DC.close_attempt_row(self.jobs, previous, "completed-marker",
+                                             evidence={"failure_class": "pass"}))
+        before = self.jobs.read_text()
+        entry = UC.submit(self.jobs, self.route["route_id"], original)["entry"]
+        self.aid = UC.attempt_id_for(self.route["route_id"], "unit", entry["id"])
+        self.source["attempt_id"] = self.aid
+        self.source["replacement_input_argv"] += ["--continues-attempt-id", previous, "--turn", "2",
+                                                  "--continuation-text", original]
+        self.interrupted(turn="2", continues_attempt_id=previous)
+        self.jobs.write_text(before + self.jobs.read_text())
+
+        corrected = self.run_correction(answer_a)
+        self.assertTrue(DC.close_attempt_row(self.jobs, corrected, "dead-worker-blocked",
+                                             evidence={"failure_class": "blocked"}))
+        latest = self.run_correction(answer_b)
+        plan, _ = self.replacement_prompt()
+        self.assertEqual(plan.row_value, "fresh:session-missing")
+        resumed = UC.SessionPlan("resumed", "", "fixture", "", "")
+        for plan in (plan, resumed):
+            with self.subTest(session=plan.row_value):
+                _, prompt = self.replacement_prompt(plan)
+                self.assert_request_order(prompt, original, answer_a, answer_b)
+                self.assertNotIn(earlier, prompt)
+
+        self.assertTrue(DC.close_attempt_row(self.jobs, latest, "dead-capacity",
+                                             evidence={"failure_class": "capacity"}))
+        result = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual(result["state"], "running", result)
+        _, retry = self.replacement_prompt()
+        with self.subTest(session="capacity retry"):
+            self.assert_request_order(retry, original, answer_a, answer_b)
+            self.assertNotIn(earlier, retry)
+
+    def test_an_unproven_outcome_is_preserved_when_the_corrected_turn_starts(self):
+        source = self.interrupted(blocked=True)
+        R.close_route(self.route, self.path, jobs=self.jobs)
+        outcome = self.path.with_suffix(".outcome.json")
+        history = outcome.read_bytes()
+        self.assertFalse(json.loads(history)["terminal_gate_proven"])
+        self.assert_continued(source)
+        retained, = self.path.parent.glob(f"{self.path.stem}.superseded-*.outcome.json")
+        self.assertEqual(retained.read_bytes(), history)
+        self.assertFalse(outcome.exists())
+
+    def archived(self):
+        """The route closed long ago: its settled row is in the registry archive only."""
+        import dispatch_registry_archive as ARCHIVE
+        source = self.interrupted(blocked=True)
+        R.close_route(self.route, self.path, jobs=self.jobs)
+        ARCHIVE._archive(self.jobs.parent, self.jobs, self.jobs.read_text().splitlines(), 1)
+        self.jobs.write_text("")
+        segment, = (self.jobs.parent / "archive").glob("registry-*/rows.jsonl")
+        return source, segment
+
+    def test_a_correction_of_an_archived_unit_route_starts_its_next_turn(self):
+        source, _segment = self.archived()
+        self.assert_continued(source)
+
+    def test_a_correction_never_says_not_started_while_the_archive_cannot_be_read(self):
+        source, segment = self.archived()
+        rows = segment.read_bytes()
+        segment.unlink()
+        segment.mkdir()                                  # reading it is an OSError
+        for text in (self.correction, None):
+            with self.subTest(text=text):
+                code, result = W.correct_unit_route(self.route, self.path, self.jobs, text, run=self.launch)
+                self.assertEqual((code, result["state"], result["reason"]),
+                                 (69, "not-admitted", "registry-archive-unreadable"))
+        self.assertEqual((self.commands, UC.entries(self.jobs, self.route["route_id"])), ([], []))
+        segment.rmdir()
+        segment.write_bytes(rows)
+        self.assert_continued(source)                    # the same command, once it reads again
+
+    def test_restart_reuses_the_claim_after_interruption_before_registration(self):
+        self.interrupted(blocked=True)
+        R.close_route(self.route, self.path, jobs=self.jobs)
+        outcome = self.path.with_suffix(".outcome.json")
+        previous = outcome.read_bytes()
+
+        def interrupt(command, **kwargs):
+            self.commands.append(command)
+            raise subprocess.TimeoutExpired(command, 1)
+
+        _, retained = self.correct(run=interrupt)
+        self.assertEqual((retained["reason"], retained["retained"]), ("replacement-launch-timeout", True))
+        self.assertEqual(outcome.read_bytes(), previous)
+        self.assertEqual(len(W._rows(self.jobs)), 1)
+        resume = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual(resume["state"], "running", resume.get("reason"))
+        self.assertEqual(len(self.commands), 2)
+        self.assertEqual(self.commands[0], self.commands[1])
+
+    def test_restart_claims_the_same_open_registration(self):
+        self.interrupted()
+        _, result = self.correct(run=lambda command, **kw: self.launch(command, start=False, **kw))
+        self.assertTrue(result["retained"])
+        resume = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual(resume["state"], "running", resume.get("reason"))
+        self.assertEqual(len(W._rows(self.jobs)), 2)
+        self.assertEqual(self.commands[0], self.commands[1])
+
+    def test_correct_and_start_share_one_successor_in_parallel(self):
+        self.interrupted(blocked=True)
+        entered, release = Event(), Event()
+        concurrent = []
+
+        def delayed_launcher(command, **kwargs):
+            concurrent.append(command)
+            entered.set()
+            self.assertTrue(release.wait(15))
+            return subprocess.CompletedProcess(command, 65, "check=failed\nchild_spawned=0\n", "")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            correction = pool.submit(self.correct, run=delayed_launcher)
+            try:
+                self.assertTrue(entered.wait(15), "correction did not reach the launcher")
+                resume = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+            finally:
+                release.set()
+            code, corrected = correction.result(timeout=15)
+        self.assertEqual((code, resume["state"], corrected["state"]), (0, "running", "running"))
+        self.assertEqual(concurrent, self.commands)
+        self.assertEqual(corrected["unit_attempt_id"], resume["unit_attempt_id"])
+        self.assertEqual(len(W._rows(self.jobs)), 2)
+
+    def test_a_correction_waits_for_quiescence_and_a_late_result(self):
+        self.interrupted()
+        with mock.patch("route_parent_close.owner_continuation_processes", return_value=(
+                DC.ProcessQuiescence("unverifiable", "fixture-unknown"), [])):
+            _, retained = self.correct()
+        self.assertEqual((retained["reason"], retained["retained"]), ("replacement-process-unverifiable", True))
+        self.log.write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text":
+                            f"artifact: {self.report}\nverdict: PASS\nblocker: none"}})
+                            + '\n{"type": "turn.completed"}\n')
+        resume = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual(resume.get("reason"), "replacement-result-settlement-required")
+        self.assertIsNone(REPLACEMENT.source_reservation(self.jobs, self.aid))
+        self.assertEqual(self.commands, [])
+
+    def test_a_marker_for_the_interrupted_attempt_still_owns_settlement(self):
+        self.interrupted()
+        marker = R.completion_dir(self.route["route_id"], jobs=self.jobs) / "unit.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"route_id": self.route["route_id"], "route_hash": self.route["route_hash"],
+                                      "node_id": "unit", "attempt_id": self.aid, "verdict": "PASS"}))
+        _, result = self.correct()
+        self.assertEqual(result.get("reason"), "replacement-result-settlement-required")
+        self.assertEqual(self.commands, [])
+
+
 class UnitCapacityStartTest(UnitLegBase):
     def test_governor_refusal_before_registration_keeps_the_original_slot(self):
         route, path = self.unit_route()
@@ -311,6 +750,104 @@ class UnitCapacityStartTest(UnitLegBase):
         self.assertEqual(receipt["source_attempt_id"], aid)
         self.assertEqual(receipt["retry_at"], hold["retry_at"])
         advance.assert_called_once()
+
+
+class UnitNeverStartedLegTest(UnitLegBase):
+    """2026-12-01: read-only legs went to OpenCode workers whose launcher closed them before the worker
+    spawned (its limit check got no answer from the runtime on a stalled NAS). Each start still said
+    `running`, so the calling session waited for an answer that could not come and closed the route by hand."""
+    REASON = "opencode-runtime-inspection-failed"
+
+    def setUp(self):
+        super().setUp()
+        self.route, self.path = self.unit_route()
+        self.jobs = Path(self.root) / "jobs.log"
+        self.jobs.write_text("")
+        self.commands = []
+
+    def closing_launch(self, command, **kwargs):
+        """The launcher registers the leg, then closes it before spawning (exit 69, as the OpenCode one does)."""
+        self.commands.append(command)
+        aid = command[command.index("--attempt-id") + 1]
+        with self.jobs.open("a") as stream:
+            stream.write(self.leg_row(self.route, self.path, status="done", harness="opencode",
+                                      launch_claimed="0", launch_outcome="never-launched",
+                                      note="dead-" + self.REASON))
+        return subprocess.CompletedProcess(command, 69, f"check=failed\nreason={self.REASON}\n"
+            "detail=cannot inspect installed OpenCode model limits: timed out after 30 seconds\n"
+            f"attempt_id={aid}\nchild_spawned=0\n", "")
+
+    def test_a_leg_closed_before_its_worker_spawned_is_reported_now_not_followed(self):
+        import native_subagent_redirect as redirect
+        join = mock.Mock(return_value={"state": "pending", "children": []})   # what the start saw that day
+        with mock.patch.object(W, "default_parent_session_id", return_value="parent"), \
+                mock.patch.object(W, "prepare_task_request", return_value=None), \
+                mock.patch.object(W, "join_selected_attempts", join):
+            first = W.start_work(self.route, self.path, self.jobs, run=self.closing_launch)
+            again = W.start_work(self.route, self.path, self.jobs, run=self.closing_launch)
+        for receipt in (first, again):
+            self.assertEqual((receipt["state"], receipt.get("reason"), receipt.get("launch_reason")),
+                             ("needs-attention", "unit-launch-not-started", self.REASON), receipt)
+            self.assertEqual((receipt["required_action"], receipt["parent_next"]), ("compose-again", "compose"))
+            self.assertIn("--unit qa/code-review", receipt["parent_next_command"])
+            self.assertIn("nothing ran", receipt["next_step"])
+            # A subagent call that started it is not held: it runs natively, for a person or a worker.
+            self.assertFalse(redirect.registered(receipt))
+            self.assertFalse(redirect.registered(receipt, worker=True))
+        self.assertEqual(len(self.commands), 1)          # the later start launches nothing
+        join.assert_not_called()
+        # The closed row's own notice names the same reason (the shared follow-up line, all three carriers).
+        row = W._rows(self.jobs)[W.attempt_id(self.route, "unit")][1]
+        self.assertEqual(JOIN.unit_leg_reason_line(row),
+                         f"Reason: the worker did not start ({self.REASON}); nothing ran.")
+        # Only that row gets the line: not a leg that ran, nor one somebody stopped.
+        self.assertEqual(JOIN.unit_leg_reason_line({k: v for k, v in row.items() if k != "launch_outcome"}), "")
+        self.assertEqual(JOIN.unit_leg_reason_line({**row, "failure_class": "cancelled"}), "")
+
+    def test_a_leg_stopped_before_its_worker_spawned_stays_a_stop(self):
+        # A person's stop can land while the launcher is still before spawn (the same slow check); the
+        # launcher then marks its own failure on the already closed row. That is a stop, not a failed
+        # start: the receipt stays `cancelled`, a subagent call is held, and nothing is offered to run again.
+        import native_subagent_redirect as redirect
+        import route_parent_close
+
+        def stopped_launch(metadata):
+            def launch(command, **kwargs):
+                self.commands.append(command)
+                aid = command[command.index("--attempt-id") + 1]
+                with self.jobs.open("a") as stream:
+                    stream.write(self.leg_row(self.route, self.path, status="done", harness="opencode",
+                                              launch_claimed="0", launch_outcome="never-launched", **metadata))
+                return subprocess.CompletedProcess(
+                    command, 69, f"check=failed\nreason={self.REASON}\nattempt_id={aid}\nchild_spawned=0\n", "")
+            return launch
+
+        cancelled = JOIN.CurrentDeliveryState(None, "", "", "", "done", "CANCELLED", True, 0, False,
+                                              cancelled=True, cancellation_requested=True)
+        stopped = JOIN.CurrentDeliveryState(None, "", "", "", "done", "", True, 0, False)
+        for end, state, metadata in (
+            ("parent close", cancelled, {"note": "cancelled-by-parent", "failure_class": "cancelled",
+                                         "parent_close_requested": "1", "parent_close_settled": "1"}),
+            ("Fleet stop", stopped, {"note": route_parent_close.STOP_NOTE, **route_parent_close.STOP_EVIDENCE}),
+        ):
+            with self.subTest(end=end):
+                self.jobs.write_text("")
+                self.commands.clear()
+                run = stopped_launch(metadata)
+                with mock.patch.object(W, "default_parent_session_id", return_value="parent"), \
+                        mock.patch.object(W, "prepare_task_request", return_value=None), \
+                        mock.patch.object(W, "join_selected_attempts", return_value={"state": "ready"}), \
+                        mock.patch.object(W, "current_delivery_state", return_value=state):
+                    first = W.start_work(self.route, self.path, self.jobs, run=run)
+                    again = W.start_work(self.route, self.path, self.jobs, run=run)
+                for receipt in (first, again):
+                    self.assertEqual((receipt["state"], receipt["parent_next"]), ("cancelled", "inspect-receipt"),
+                                     receipt)
+                    self.assertTrue(redirect.registered(receipt))
+                    self.assertTrue(redirect.registered(receipt, worker=True))
+                self.assertEqual(len(self.commands), 1)
+                row = W._rows(self.jobs)[W.attempt_id(self.route, "unit")][1]
+                self.assertEqual(JOIN.unit_leg_reason_line(row), "")
 
 
 class UnitTupleTest(UnitLegBase):
@@ -561,6 +1098,19 @@ class BlockingReviewEndTest(UnitLegBase):
         for frame_word in ("current frame results", "a failed frame", "start --route"):
             self.assertNotIn(frame_word, body)
 
+    def test_the_sealed_summary_shows_the_reviewed_commit_beside_the_verdict(self):
+        slot = DTC.terminal_slot(Path(self.route["artifact_root"]), self.route["route_id"], self.attempt)
+        slot.mkdir(parents=True)
+        self.jobs.write_text(self.leg_row(self.route, self.path, status="done", log_file=str(self.log())))
+        request = SimpleNamespace(route_file=self.path, jobs=self.jobs, owner_attempt_id=self.attempt)
+        with mock.patch.object(DTC, "_completion_cost", return_value=None):
+            DTC._seal_completion_summary(request, {**self.route, "seen": {"commit": "abc1234" + "0" * 33}},
+                                         str(self.report), slot)
+        t = work_intent.ui_translator()
+        lines = (slot / work_intent.SUMMARY_NAME).read_text(encoding="utf-8").splitlines()
+        verdict = lines.index(t("completion.verdict", verdict="changes requested — head abc1234"))
+        self.assertEqual(lines[verdict + 1], t("completion.seen", commit="abc1234", notes=""))
+
     def test_a_review_that_is_not_promoted_names_its_report_and_no_frame(self):
         self.write("# Review\n\nCould not perform the review: the diff was not available.\n")
         self.jobs.write_text(self.leg_row(self.route, self.path, status="done", log_file=str(self.log())))
@@ -631,11 +1181,14 @@ class UnitFinishTest(UnitLegBase):
         summary = ("[Completion summary] unit · route " + route["route_id"] + "\nVerdict: issues\n"
                    "Unverified / remaining: one blocking finding\nArtifact: /r/units/unit/report.md")
         (slot / work_intent.SUMMARY_NAME).write_text(summary + "\n")
-        text = JOIN.completion_followup_text(receipt, jobs=str(jobs))
         self.assertNotIn("Verdict: issues", before)
-        self.assertIn("\n" + summary, text)
-        self.assertIn("no harvest", text)
-        self.assertNotIn("start --route", text)     # a finished leg asks for no restart
+        # The first line follows the declared language; the sealed summary is carried as written.
+        for language, directive in (("en", "no harvest"), ("ko", "harvest는 하지 않습니다")):
+            with self.subTest(language=language), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+                text = JOIN.completion_followup_text(receipt, jobs=str(jobs))
+                self.assertIn("\n" + summary, text)
+                self.assertIn(directive, text)
+                self.assertNotIn("start --route", text)     # a finished leg asks for no restart
 
     def test_a_failed_leg_offers_the_route_start_not_a_summary(self):
         route, path = self.unit_route()
@@ -645,6 +1198,82 @@ class UnitFinishTest(UnitLegBase):
         text = JOIN.completion_followup_text(
             {"children": [{"attempt_id": attempt, "required_action": "inspect-done-failure"}]}, jobs=str(jobs))
         self.assertNotIn("Verdict", text)
+        self.assertIn("No replacement launch", text)
+        # A provider refusal: the same handle now runs the review once more without the refused pair.
+        jobs.write_text(self.leg_row(route, path, status="done", note="dead-missing-result",
+                                     provider_failure_kind="cyberPolicy"))
+        refused = JOIN.completion_followup_text(
+            {"children": [{"attempt_id": attempt, "required_action": "inspect-done-failure"}]}, jobs=str(jobs))
+        self.assertIn("Continue the existing work with its exact handle", refused)
+        self.assertIn("runs this review once more on this route without the refused harness and model", refused)
+        self.assertIn("pinned to that harness, how to move the pin", refused)
+        self.assertNotIn("No replacement launch", refused)
+        # The body a notice had before its row recorded the kind is rendered as it was (queue retirement).
+        self.assertEqual(JOIN.completion_followup_text(
+            {"children": [{"attempt_id": attempt, "required_action": "inspect-done-failure"}]}, jobs=str(jobs),
+            include_provider_failure=False), text)
+
+    # The refusal tail wording at 47729d417, and the tail main delivered before d94e5730d changed it.
+    _REFUSED_TAIL_NEW = ("The handle runs this review once more on this route without the refused harness "
+                         "and model, or its receipt says why not and what to run (for a route pinned to "
+                         "that harness, how to move the pin). No manual workflow/cycle finalization is implied.")
+    _REFUSED_TAIL_OLD = "No replacement launch or manual workflow/cycle finalization is implied."
+
+    def test_a_refused_leg_body_delivered_before_the_new_tail_stays_a_match_variant(self):
+        # Main at 47729d417 delivered "Provider failure ... cyberPolicy." + SAME_PROVIDER_REFUSAL with the
+        # old tail. Once the new tail ships, recovery must still match those exact bytes or the queue
+        # item and pending record strand and redeliver.
+        route, path = self.unit_route()
+        jobs = Path(self.root) / "jobs.log"
+        jobs.write_text(self.leg_row(route, path, status="done", note="dead-missing-result",
+                                     provider_failure_kind="cyberPolicy"))
+        attempt = W.attempt_id(route, "unit")
+        receipt = {"children": [{"attempt_id": attempt, "required_action": "inspect-done-failure"}]}
+        current = JOIN.completion_followup_text(receipt, jobs=str(jobs))
+        delivered = current.replace(self._REFUSED_TAIL_NEW, self._REFUSED_TAIL_OLD)
+        self.assertNotEqual(delivered, current)
+        self.assertIn(f"Provider failure for {attempt} was cyberPolicy.", delivered)
+        self.assertIn("Retrying with the same harness and model is likely to return the same refusal.",
+                      delivered)
+        self.assertTrue(delivered.endswith(self._REFUSED_TAIL_OLD), delivered)
+        variants = JOIN.completion_match_followups(receipt, jobs=str(jobs))
+        self.assertEqual(variants[0], current)        # the current body stays first
+        self.assertIn(delivered, variants)
+
+    def test_a_refused_leg_beside_a_blocked_owner_keeps_the_delivered_body_as_a_variant(self):
+        # A BLOCKED owner sibling must not push the delivered body out of the variants: the old tail
+        # variant has to be reachable through the blocked-owner recursion as well.
+        route, path = self.unit_route()
+        jobs = Path(self.root) / "jobs.log"
+        attempt = W.attempt_id(route, "unit")
+        # The blocked owner needs its own route file: with the leg's, both rows share one resume
+        # command string and the blocked-owner recursion would drop the leg as already covered.
+        from route_identity import route_hash, route_id_from_hash
+        owner_route = {"work_request": {"text": "owner task", "owner_harness": "codex"}}
+        owner_route["route_hash"] = route_hash(owner_route)
+        owner_route["route_id"] = route_id_from_hash(owner_route["route_hash"])
+        owner_path = Path(self.root) / "owner-route.json"
+        owner_path.write_text(json.dumps(owner_route))
+        jobs.write_text(
+            self.leg_row(route, path, status="done", note="dead-missing-result",
+                         provider_failure_kind="cyberPolicy")
+            + self.leg_row(route, path, status="done", note="dead-worker-blocked",
+                           attempt_id="att-blocked-owner", worker_type="owner",
+                           route_file=str(owner_path), route_id=owner_route["route_id"],
+                           route_hash=owner_route["route_hash"]))
+        receipt = {"children": [
+            {"attempt_id": attempt, "required_action": "inspect-done-failure"},
+            {"attempt_id": "att-blocked-owner", "required_action": "inspect-done-failure"},
+        ]}
+        current = JOIN.completion_followup_text(receipt, jobs=str(jobs))
+        self.assertIn("ended BLOCKED", current)
+        self.assertIn(self._REFUSED_TAIL_NEW, current)
+        delivered = current.replace(self._REFUSED_TAIL_NEW, self._REFUSED_TAIL_OLD)
+        self.assertNotEqual(delivered, current)
+        variants = JOIN.completion_match_followups(receipt, jobs=str(jobs))
+        self.assertEqual(variants[0], current)
+        self.assertIn(delivered, variants)
+        self.assertNotIn("Blocker reported by", "\n".join(variants))
 
 
 class ReviewSectionTest(unittest.TestCase):
@@ -868,7 +1497,7 @@ class UnitPromptTest(UnitLegBase):
             self.assertNotIn(owner_only, prompt)
         import worker_bootstrap
         self.assertLess(len(worker_bootstrap.unit_safety_prompt("review").encode()), 2048)
-        self.assertLess(len(prompt), 15_000)   # the unit's own text grew on main; the first instruction stays one short block
+        self.assertLess(len(prompt), 15_400)   # the unit's own text grew on main; the first instruction stays one short block
 
     def test_a_lookup_leg_is_not_told_how_to_start_another_worker_and_other_legs_are_unchanged(self):
         # `general/explore` says "no further workers" and `roles/worker-types/support.md` says a support worker

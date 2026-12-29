@@ -56,7 +56,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,9 +101,13 @@ def deadline_not_started_result(relpath: str, profile: str) -> "SuiteResult":
 # its own copy (tools/checkout-copy.sh), so none waits here for that reason.
 # hook_perf_budget measures wall-clock hook budgets; beside a parallel batch the
 # same code measured 3.4-3.6 s on CI against 2.15 s serially.
+# inline_finish keeps several cores busy. As the heaviest suite it started beside
+# three other heavy ones on whatever shard held it: 342-565 s over 16 CI runs, and
+# past the 600 s suite limit when a neighbor was busy too. Alone it took 319 s.
 SERIAL_SUITES = frozenset({
     "tools/install/projection-completeness.test.sh",
     "utilities/hook_perf_budget.test.py",
+    "utilities/inline_finish.test.py",
 })
 
 PRUNE_DIRS = {".git", ".dispatch", "__pycache__", "node_modules",
@@ -137,20 +141,46 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # ---------------------------------------------------------------------------
 
 
+def is_suite_name(name: str) -> bool:
+    return name.endswith(".test.py") or name.endswith(".test.sh") or (
+        name.startswith("test_") and name.endswith(".py")
+    )
+
+
 def collect_suites(root: Path) -> list[Path]:
     suites: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = [d for d in dirnames if d not in PRUNE_DIRS]
         for name in filenames:
-            if name.endswith(".test.py") or name.endswith(".test.sh") or (
-                name.startswith("test_") and name.endswith(".py")
-            ):
+            if is_suite_name(name):
                 p = Path(dirpath) / name
                 if p.is_symlink():
                     continue
                 suites.append(p)
     suites.sort()
     return suites
+
+
+def suites_named_by(root: Path, patterns: list[str]) -> list[Path] | None:
+    """The suites when every --select pattern is one suite file's own path, else None.
+
+    Workers run one suite at a time, and walking the tree to find a file they
+    already named was half of that run's requests on a NAS checkout. Anything
+    the walk would judge differently (a glob, a folder, a missing or linked
+    file, a pruned folder) returns None and takes the walk.
+    """
+    suites: set[Path] = set()
+    for pattern in patterns:
+        rel = PurePosixPath(pattern)
+        if (rel.is_absolute() or rel.as_posix() != pattern or not is_suite_name(rel.name)
+                or any(char in pattern for char in "*?[")
+                or any(part == ".." or part in PRUNE_DIRS for part in rel.parts[:-1])):
+            return None
+        suite = root / rel
+        if not suite.is_file() or any((root / part).is_symlink() for part in (rel, *rel.parents[:-1])):
+            return None
+        suites.add(suite)
+    return sorted(suites) or None
 
 
 def suite_relpath(root: Path, suite: Path) -> str:
@@ -161,6 +191,100 @@ def glob_match(relpath: str, pattern: str) -> bool:
     import fnmatch
 
     return fnmatch.fnmatch(relpath, pattern) or fnmatch.fnmatch(relpath, pattern.rstrip("/") + "/*")
+
+
+# --changed picks suites by file name only, so a worker can run the tests that
+# touch a change without guessing their names. Import graphs and other
+# inference stay out: a changed file with no paired test is listed, not guessed.
+CHANGED_DEFAULT_BASE = "origin/main"
+
+
+class ChangedFilesError(Exception):
+    """The changed-file list could not be read, so nothing runs."""
+
+
+def changed_files(root: Path, base: str) -> tuple[str, list[str]]:
+    """Return the merge-base of BASE and HEAD and every file changed since it.
+
+    The list holds committed, staged, unstaged and untracked (not ignored)
+    files, relative to ``root``. Old and new names of a rename both appear.
+    """
+    git = resolve_git_executable()
+    if git is None:
+        raise ChangedFilesError("git was not found (set RUN_TESTS_GIT to its path)")
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+
+    def git_out(*args: str) -> str:
+        try:
+            done = subprocess.run([git, "-C", str(root), *args], env=env,
+                                  capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ChangedFilesError(f"git {args[0]} did not finish: {exc}") from None
+        if done.returncode != 0:
+            reason = last_nonempty_line(done.stderr) or f"exit {done.returncode}"
+            raise ChangedFilesError(f"git {args[0]}: {reason}")
+        return done.stdout
+
+    try:
+        merge_base = git_out("merge-base", base, "HEAD").strip()
+    except ChangedFilesError as exc:
+        raise ChangedFilesError(
+            f"cannot find the base {base!r}: {exc} (pass another base: --changed <ref>)"
+        ) from None
+    diffed = git_out("diff", "--name-only", "--no-renames", "--relative", "-z", merge_base)
+    untracked = git_out("ls-files", "--others", "--exclude-standard", "-z")
+    paths = {p for p in (diffed + untracked).split("\0") if p}
+    return merge_base, sorted(paths)
+
+
+def _name_key(name: str) -> str:
+    return name.replace("-", "_")
+
+
+def _suite_stem(name: str) -> str:
+    """`a-b.test.py`, `a-b.test.sh` and `test_a-b.py` all read as `a_b`."""
+    if name.endswith((".test.py", ".test.sh")):
+        return _name_key(name[:-len(".test.py")])
+    return _name_key(name[len("test_"):-len(".py")])
+
+
+def select_changed_suites(root: Path, changed: list[str],
+                          relpaths: list[str]) -> tuple[list[str], list[str]]:
+    """Pick the suites a changed-file list touches, with one reason line each.
+
+    A changed suite runs itself. Any other changed file runs the suites beside
+    it -- in its folder or a `tests/` folder there -- named after it, alone or
+    followed by a dot (`run-tests.py` -> `run_tests.test.py`, `x.sh` ->
+    `x.case.test.sh`, `tests/test_x.py`); `-` and `_` read alike. A changed file
+    with neither is listed as having no paired test.
+    """
+    collected = set(relpaths)
+    stems_by_dir: dict[str, list[tuple[str, str]]] = {}
+    for rel in relpaths:
+        folder, name = rel.rpartition("/")[::2]
+        stems_by_dir.setdefault(folder, []).append((_suite_stem(name), rel))
+    chosen: list[str] = []
+    lines: list[str] = []
+    for path in changed:
+        folder, name = path.rpartition("/")[::2]
+        if is_suite_name(name):
+            if path in collected:
+                chosen.append(path)
+                lines.append(f"changed: run {path} (changed test)")
+            else:
+                state = "deleted" if not (root / path).exists() else "not collected"
+                lines.append(f"changed: no paired test for {path} ({state})")
+            continue
+        key = _name_key(os.path.splitext(name)[0])
+        beside = (folder, f"{folder}/tests" if folder else "tests")
+        pairs = [rel for d in beside for stem, rel in stems_by_dir.get(d, ())
+                 if stem == key or stem.startswith(key + ".")]
+        for rel in pairs:
+            chosen.append(rel)
+            lines.append(f"changed: run {rel} (same name as {path})")
+        if not pairs:
+            lines.append(f"changed: no paired test for {path}")
+    return list(dict.fromkeys(chosen)), lines
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +318,14 @@ _EXPLICIT_UNSET_KEYS = (
 # the runner writes it beside a failing suite's own output. It patches
 # `subprocess` only when that module is first imported and never changes what
 # the caller receives. A process started with `python -I` or `-s`, or under
-# another HOME, skips it; nothing else depends on it.
+# another HOME, skips it.
+#
+# The same file also makes a suite's own `tempfile.TemporaryDirectory` end the
+# detached helpers that work in the folder before removing it
+# (utilities/detached_lifetime.py). A command a test ran leaves such a helper
+# behind by design, and what it wrote during the removal (peer state, or the
+# byte-code a launcher keeps under a reduced environment's state root) failed the
+# test with `Directory not empty` until the retry passed (2026-12-17..23).
 CHILD_STDERR_ENV = "HEARTING_TEST_CHILD_STDERR_DIR"
 _CHILD_STDERR_LIMIT = 256 * 1024
 _CHILD_STDERR_HOOK = """\
@@ -229,7 +360,30 @@ def _keep(proc, err):
             record[1], os.getpid(), record[0], record[2]))
 
 
-def _patch(module):
+def _end_helpers(folder):
+    global _LIFETIME
+    if isinstance(_LIFETIME, str):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_hearting_detached_lifetime", _LIFETIME)
+        _LIFETIME = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_LIFETIME)
+    _LIFETIME.end_with_folder(folder)
+
+
+def _patch_tempfile(module):
+    cleanup = module.TemporaryDirectory.cleanup
+
+    def ending_cleanup(self):
+        try:
+            _end_helpers(self.name)
+        except Exception:
+            pass
+        return cleanup(self)
+
+    module.TemporaryDirectory.cleanup = ending_cleanup
+
+
+def _patch_subprocess(module):
     communicate = module.Popen.communicate
 
     def keeping_communicate(self, *args, **kwargs):
@@ -243,11 +397,16 @@ def _patch(module):
     module.Popen.communicate = keeping_communicate
 
 
-class _OnSubprocessImport:
+_PATCHES = {"subprocess": _patch_subprocess, "tempfile": _patch_tempfile}
+
+
+class _OnImport:
     def find_spec(self, name, path=None, target=None):
-        if name != "subprocess":
+        patch = _PATCHES.pop(name, None)
+        if patch is None:
             return None
-        sys.meta_path.remove(self)
+        if not _PATCHES:
+            sys.meta_path.remove(self)
         from importlib.machinery import PathFinder
         spec = PathFinder.find_spec(name, path)
         loader = getattr(spec, "loader", None)
@@ -258,7 +417,7 @@ class _OnSubprocessImport:
         def exec_and_patch(module):
             exec_module(module)
             try:
-                _patch(module)
+                patch(module)
             except Exception:
                 pass
 
@@ -268,10 +427,10 @@ class _OnSubprocessImport:
 
 if _DIR and os.path.isdir(_DIR):
     try:
-        if "subprocess" in sys.modules:
-            _patch(sys.modules["subprocess"])
-        else:
-            sys.meta_path.insert(0, _OnSubprocessImport())
+        for _name in [name for name in _PATCHES if name in sys.modules]:
+            _PATCHES.pop(_name)(sys.modules[_name])
+        if _PATCHES:
+            sys.meta_path.insert(0, _OnImport())
     except Exception:
         pass
 """
@@ -338,18 +497,20 @@ def _install_user_yaml(private_site: Path) -> None:
         return
 
 
-def _install_child_stderr_hook(home: Path, directory: Path) -> None:
+def _install_child_stderr_hook(home: Path, directory: Path, pycache: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     site_packages = _child_user_site(home)
     site_packages.mkdir(parents=True, exist_ok=True)
     hook = site_packages / "usercustomize.py"
-    hook.write_text(_CHILD_STDERR_HOOK, encoding="utf-8")
-    # Suites run with PYTHONDONTWRITEBYTECODE, so compile once here rather
-    # than in every Python process the suite starts. The cache path is the
-    # suite's own, not this runner's PYTHONPYCACHEPREFIX.
+    lifetime = ROOT / "utilities" / "detached_lifetime.py"
+    hook.write_text(f"_LIFETIME = {str(lifetime)!r}\n{_CHILD_STDERR_HOOK}", encoding="utf-8")
+    # Compile once here: a suite that sets PYTHONDONTWRITEBYTECODE would
+    # otherwise compile it in every Python process it starts. The cache path is
+    # the suite's own prefix, not this runner's PYTHONPYCACHEPREFIX.
     py_compile.compile(
         str(hook),
-        cfile=str(site_packages / "__pycache__" / f"usercustomize.{sys.implementation.cache_tag}.pyc"),
+        cfile=str(pycache.joinpath(*site_packages.absolute().parts[1:],
+                                   f"usercustomize.{sys.implementation.cache_tag}.pyc")),
         doraise=False,
     )
 
@@ -409,7 +570,11 @@ def build_isolated_env(tmpdir: Path, repo_root: Path = ROOT) -> dict[str, str]:
     for key in _PASSTHROUGH_ENV_KEYS:
         if key in os.environ:
             env[key] = os.environ[key]
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # Bytecode goes to this run's own root and is removed with it: nothing is
+    # written beside the sources, and a module is read from a checkout on a NAS
+    # once per suite instead of once per process.
+    pycache = tmpdir / "pycache"
+    env["PYTHONPYCACHEPREFIX"] = str(pycache)
     # A suite runs as `python3 <suite>`, so sys.path[0] is the suite's own
     # directory; suites that import `tools.fleet...` need the checkout root
     # (seven of them failed on import in every CI run until 2026-10-02).
@@ -458,7 +623,7 @@ def build_isolated_env(tmpdir: Path, repo_root: Path = ROOT) -> dict[str, str]:
     # next `git add` (2026-10-21, rt-0c8fb880abc841b7).
     env["GIT_OPTIONAL_LOCKS"] = "0"
     child_stderr = tmpdir / "child-stderr"
-    _install_child_stderr_hook(home, child_stderr)
+    _install_child_stderr_hook(home, child_stderr, pycache)
     # PyYAML is the sole dependency exposed from an enabled user site. The
     # parent site itself, its .pth files, and customization modules stay private.
     _install_user_yaml(_child_user_site(home))
@@ -652,6 +817,28 @@ def resolve_git_executable() -> str | None:
         if os.access(fallback, os.X_OK):
             return fallback
     return None
+
+
+def store_checkout_file_times(root: Path) -> None:
+    """Let one `git status` store the checkout's file times before the suites start.
+
+    Git trusts a file's stored time only when it is older than the index, in
+    whole seconds. A fresh checkout writes both within the same second or so,
+    and suites run with GIT_OPTIONAL_LOCKS=0, which never stores the answer:
+    each `git status` they start opened 3398 files again instead of 29
+    (0.053 s against 0.014 s, 2026-12-23). Best effort: a failure costs time only.
+    """
+    git_exe = resolve_git_executable()
+    if git_exe is None:
+        return
+    try:
+        subprocess.run(
+            [git_exe, "-C", str(root), "status", "--porcelain"],
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "1"}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def probe_git_containment(git_exe: str, candidate: Path) -> str:
@@ -908,7 +1095,7 @@ def test_failure_kind(result: SuiteResult, test_id: str) -> str:
 
 LIVE_STATE_ROOT = Path(os.path.expanduser("~")) / ".local" / "state" / "hearting"
 _LIVE_SAMPLER_INTERVAL = 0.2
-_LIVE_SAMPLER_MAX_SAMPLES = 3000  # bounded: interval * cap is well past any --timeout in practice
+_LIVE_SAMPLER_MAX_SAMPLES = 6000  # bounded: interval * cap (1200 s) is well past any --timeout in practice
 
 # Per-suite live-state paths a sampler positively attributed to that suite's
 # own process-group lineage, keyed by suite relpath. Populated only with
@@ -2437,6 +2624,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--select", action="append", default=[])
     p.add_argument("--exclude", action="append", default=[])
     p.add_argument(
+        "--changed", nargs="?", const=CHANGED_DEFAULT_BASE, default=None, metavar="BASE",
+        help="run only the tests that touch the files changed since the merge-base of BASE "
+             f"(default {CHANGED_DEFAULT_BASE}) and HEAD, uncommitted and untracked files "
+             "included: a changed test, and a test beside a changed file named after it "
+             "(x.py -> x.test.py, x.<case>.test.sh, test_x.py, also in a tests/ folder; "
+             "'-' and '_' alike). Prints one reason line per test and each changed file "
+             "with no paired test. With --select/--exclude only tests matching both run. "
+             "Without git or BASE nothing runs (exit 64); with no test to run it says so "
+             "and exits 0",
+    )
+    p.add_argument(
         "--jobs", type=int, default=DEFAULT_JOBS,
         help="parallel suite count (full repository runs are capped at 4)",
     )
@@ -2460,7 +2658,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="isolated",
         help="Explicit single-profile override (used by Phase 5 narrow_verify commands). "
         "Without this flag the per-suite profile is decided by tools/test-isolation.tsv. "
-        "ci-like is diagnostic-only, requires --select, and is not a local pre-CI gate.",
+        "ci-like is diagnostic-only, requires --select or --changed, and is not a local pre-CI gate.",
     )
     p.add_argument("--report-only", action="store_true")
     p.add_argument(
@@ -2532,12 +2730,13 @@ def execution_policy_errors(args: argparse.Namespace, root: Path) -> list[str]:
         errors.append("--jobs must be positive")
     if args.retries < 0:
         errors.append("--retries must be non-negative")
-    if args.isolation == "ci-like" and not args.select:
+    narrowed = bool(args.select) or args.changed is not None
+    if args.isolation == "ci-like" and not narrowed:
         errors.append(
-            "--isolation=ci-like is diagnostic-only and requires --select; "
+            "--isolation=ci-like is diagnostic-only and requires --select or --changed; "
             "it is not a supported local pre-CI gate"
         )
-    full_repository_run = root == ROOT.resolve() and not args.select
+    full_repository_run = root == ROOT.resolve() and not narrowed
     if full_repository_run:
         if args.retries < 1:
             errors.append("full repository runs require --retries 1 or greater")
@@ -2756,7 +2955,10 @@ def _run_main(argv: list[str]) -> int:
             "not a supported local pre-CI gate.",
             file=sys.stderr,
         )
-    suites = collect_suites(root)
+    # --changed pairs names against the whole corpus, so it always walks.
+    suites = suites_named_by(root, args.select) if args.changed is None else None
+    if suites is None:
+        suites = collect_suites(root)
 
     relpaths = [suite_relpath(root, s) for s in suites]
     selected = suites
@@ -2765,8 +2967,29 @@ def _run_main(argv: list[str]) -> int:
     if args.exclude:
         rel_selected = [suite_relpath(root, s) for s in selected]
         selected = [s for s, r in zip(selected, rel_selected) if not any(glob_match(r, g) for g in args.exclude)]
+    changed_scope: set[str] | None = None
+    if args.changed is not None:
+        try:
+            merge_base, changed = changed_files(root, args.changed)
+        except ChangedFilesError as exc:
+            print(f"run-tests: --changed: {exc}; no test was run", file=sys.stderr)
+            return 64
+        print(f"changed: base {args.changed}, merge-base {merge_base[:9]}, changed files {len(changed)}")
+        picked, reasons = select_changed_suites(root, changed, relpaths)
+        for line in reasons:
+            print(line)
+        sys.stdout.flush()
+        changed_scope = set(picked)
+        selected = [s for s in selected if suite_relpath(root, s) in changed_scope]
+        if len(selected) < len(picked):
+            print(f"changed: --select/--exclude leave {len(selected)} of {len(picked)} tests")
+        if not selected:
+            print("changed: no test to run")
+            if args.report:
+                write_report(args.report, [])
+            return 0
 
-    # Sharding splits what --select/--exclude left. STALE below is still judged
+    # Sharding splits what --select/--exclude/--changed left. STALE below is still judged
     # against the whole corpus, so it needs the pre-split view.
     shard_index = shard_count = 0
     durations: dict[str, float] | None = None
@@ -2797,6 +3020,10 @@ def _run_main(argv: list[str]) -> int:
 
     today = datetime.date.today().isoformat()
 
+    # A shard starts from a fresh checkout; a hand-picked run leaves the user's index alone.
+    if args.shard:
+        store_checkout_file_times(root)
+
     before_leak = set() if args.no_leak_sweep else live_state_snapshot()
     global_fd_stop_event = threading.Event()
     global_fd_observations: dict[str, set[int]] = {}
@@ -2815,12 +3042,15 @@ def _run_main(argv: list[str]) -> int:
     # suite from an otherwise-full run does not make other baseline rows
     # stale. --select is different: it expresses "only look at this narrow
     # subset", so a baseline row outside every --select glob is simply out of
-    # scope for this invocation, not evidence of staleness.
+    # scope for this invocation, not evidence of staleness. (When --select named
+    # existing files, `suites` holds just those, and no other row is in scope.)
     full_corpus_relpaths = {suite_relpath(root, s) for s in suites}
     stale_rows: list[dict[str, str]] = []
     for (suite_path, test_id) in baseline:
         if args.select and not any(glob_match(suite_path, g) for g in args.select):
             continue
+        if changed_scope is not None and suite_path not in changed_scope:
+            continue  # --changed narrows like --select
         if args.shard and shard_index != 1:
             continue  # shard 1 alone reports a stale row, so the merged report has it once
         if suite_path not in full_corpus_relpaths:

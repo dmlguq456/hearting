@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import NamedTuple
 
@@ -24,7 +25,7 @@ import resource_resume as RESOURCE_RESUME
 import route_form as ROUTE_FORM
 
 from capability_route_base import (
-    canonical_routes_dir, ORDER, route_hash, TOPO, UI_TEXT,
+    canonical_routes_dir, ORDER, ROOT, route_hash, TOPO, UI_TEXT,
 )
 
 from capability_route_dispatch import (
@@ -527,8 +528,6 @@ def compose_decision_lines(route, non_git_decision=None, t=None):
         legs = len(RP.frame_legs(route))
         lines = ["  " + t("route.intensity.framed", requested=requested or "default", legs=legs,
                            bootstrap=route["effective_intensity"], source=source)]
-    if source == "shape-default" and shape != "framed" and not unit_route:
-        lines.append("  " + t("route.intensity.hint"))
     capability = basis.get("compose-capability", {})
     if capability.get("source") == "compose-default":
         lines.append("  " + t("route.capability.compose_default", capability=route['capability']))
@@ -596,50 +595,26 @@ def _compose_field_line(route):
     return f"  field {field} ({source})\n" if field else ""
 
 
-def _is_hearting_checkout(path) -> bool:
-    """Whether `path` is a checkout of Hearting itself (a linked worktree included).
-
-    The advice below names Hearting's own protected paths (`core/`, `capabilities/`,
-    `roles/`, a PRD) and its own spec/ship kinds. In another project those names are
-    ordinary directories, and the ship kind is always a sign, so the line was noise
-    there. Three files every Hearting checkout carries decide it; nothing is read from
-    the project's own records."""
-    try:
-        root = Path(path).resolve()
-    except (OSError, TypeError, ValueError):
-        return False
-    return all((root / marker).is_file() for marker in
-               ("utilities/capability-route.py", "core/WORKFLOW.md", "capabilities/README.md"))
-
-
-def frame_advice(route) -> list:
-    """`[(kind, detail), ...]`: why a directly opened `solo` or `staged` route may be worth a frame first.
-
-    Advice only -- the route opens either way, and nothing reads this to allow or refuse anything.
-    It reuses the signals the frame width already reads (`route_plan.frame_signals`). A part's start
-    approval is not one: the card already shows it and the approval itself stops that step. A framed route, a route made from a proposal (its direction was
-    settled), a route that carries its own frame legs, a unit route and the inline `direct` shape get none.
-    Advice also stays inside a Hearting checkout: in another project the protected names are that
-    project's own directories and the spec/ship kinds do not make its direction Hearting's to settle."""
-    selection = route.get("selection") or {}
-    if (selection.get("shape") not in ("solo", "staged") or route.get("route_plan")
-            or route.get("capability") in (ROUTE_PLAN.CAPABILITY, TOPO.UNIT_CAPABILITY)
-            or ROUTE_PLAN.frame_legs(route)):    # a preset that carries its own frame settles the direction itself
-        return []
-    if not _is_hearting_checkout(route.get("cwd")):
-        return []
+def result_path(route) -> str | None:
+    """The first existing project file a design or research request names, for the one line that says how its
+    result can replace that file. The line decides nothing: the route is open either way. `direct`, a framed
+    route, a route made from a proposal and one that carries its own frame legs settle this elsewhere."""
+    if (route.get("capability") not in ("autopilot-design", "autopilot-research")
+            or (route.get("selection") or {}).get("shape") not in ("solo", "staged")
+            or route.get("route_plan") or ROUTE_PLAN.frame_legs(route)):
+        return None
     text = (route.get("work_request") or {}).get("text") or ""
-    # The path pattern runs to the next space, so a Korean particle ("core/x.md의") rides along; drop it.
-    signals = [(kind, re.sub(r"[가-힣]+$", "", detail) if kind == "protected-path" else detail)
-               for kind, detail in ROUTE_PLAN.frame_signals(text, route.get("capability"))]
-    return signals
-
-
-def frame_advice_reason(signals, t=None) -> str:
-    """The one-line reason for `signals`, in the operator's language (`t`) or machine form (no `t`)."""
-    if t is None:
-        return ",".join(f"{kind}:{detail}" for kind, detail in signals)
-    return " · ".join(t("route.advice." + kind, detail=detail) for kind, detail in signals)
+    pattern = r"(?<![\w/.-])[\w.-]+(?:/[\w.-]+)+\.[A-Za-z0-9]{1,8}(?![A-Za-z0-9_/])"
+    for match in list(re.finditer(pattern, text))[:3]:
+        path = re.sub(r"[가-힣]+$", "", match.group())
+        if any(part in ("", ".", "..") for part in path.split("/")):
+            continue
+        try:
+            if stat.S_ISREG((Path(route["cwd"]) / path).lstat().st_mode):
+                return path
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    return None
 
 
 def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
@@ -698,6 +673,11 @@ def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
     changed = work_intent.owner_change_line(route, launches, t=t)
     if changed:
         card += "\n  " + changed
+    # The harness lines: the owner automatic allocation places and why (planned until the start's
+    # receipt says what ran), a named harness automatic allocation would not pick now, or a review
+    # that would run one profile down (WORKFLOW §0.4).
+    for line in work_intent.harness_choice_lines(route, t=t, launches=launches):
+        card += "\n  " + line
     owner_harness = work_intent.launched_owner(launches).get("harness") or owner_harness
     observed = compose_observations(route, t)
     if include_decisions:
@@ -710,9 +690,9 @@ def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
                           origin=observed['confirmation']['origin'])
     for answer in observed["pre_execution_answers"]:
         card += f"\n  {answer['question']}. {answer['name']}: {answer['answer']}"
-    advice = frame_advice(route)
-    if advice:  # advice only: the route is already open, whatever the session does with it
-        card += "\n  " + t("route.card.frame_advice", reason=frame_advice_reason(advice, t))
+    replaces = result_path(route)
+    if replaces:
+        card += "\n  " + t("route.advice.result-path", detail=replaces)
     if framed:
         pair = len([n for n in route.get("nodes", []) if _frame_node(n)]) == 2
         card += ("\n  " + t("route.card.frame_proposes")
@@ -735,7 +715,7 @@ def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
     else:
         for row in route_start_approvals(route):
             card += "\n  " + t("route.card.start_approval", approval=row['start_approval'], part=row['part'])
-    from artifact_producer import route_cycle_for, cycle_dir, default_bucket, ProducerError
+    from artifact_producer import route_cycle_for, cycle_dir, default_bucket, read_cutover, ProducerError
     try:
         record = route_cycle_for(Path(route["artifact_root"]), route)
     except (ProducerError, OSError, ValueError):
@@ -743,6 +723,8 @@ def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
     if record is not None:
         folder = cycle_dir(Path(route["artifact_root"]), record["campaign_id"], record["cycle_id"], record)
         card += "\n  " + t("route.card.output", path=folder.resolve() / 'artifacts' / default_bucket(route['capability']))
+        if read_cutover(Path(route["artifact_root"])).get("opened_by_route_id") == route["route_id"]:
+            card += " · " + t("route.card.opened_records")
     if plan:
         suffix = t("route.card.plan_inherited") if plan_source == "inherited" else ""
         card += "\n  " + t("route.card.plan", plan=' › '.join(plan), suffix=suffix)

@@ -22,7 +22,7 @@ from peer_steward_base import (
 )
 
 from peer_steward_watch import (
-    _alive, _confirmed_watch_successor, _read_json, _utc_now, _watch_paths,
+    _alive, _confirmed_watch_successor, _read_json, _utc_now, _watch_paths, watch_notice_lines,
     _WATCH_SERVER_ENDPOINT_PREFIX, _WATCH_TRANSITION_LOCK_BUDGET_SEC, _WatchDeadlineExpired,
     _WatchTransitionLockBusy, _write_watch_observation,
 )
@@ -74,6 +74,9 @@ def _status_entry(watch_id, arm, root):
         "receipt": str(paths.receipt),
         "ack": str(paths.ack),
         "receipt_state": (receipt or {}).get("state"),
+        # What its notice adds (`watch_notice_lines`): written by its observer, else read from the arm and receipt.
+        "notice_lines": list(arm["notice_lines"]) if isinstance(arm.get("notice_lines"), list) else (
+            watch_notice_lines(arm, receipt) if receipt is not None else []),
         "agent": (receipt or {}).get("agent") or {},
         "server": (arm or {}).get("server") or (receipt or {}).get("server") or "default",
         "observation_state": observation.get("state", "pending" if receipt is None else "settled"),
@@ -141,9 +144,12 @@ def _peer_status_codex_observer():
 def _peer_recipient_state(row):
     """`bound` (an exact receiver), `retrying` (a registered name the runner looks up again), else `unresolved`.
 
-    The runner looks a name-only row up again on every pass; a window-bound row with no
-    session, or one already refused (`target-identity-changed`, ambiguous), is not delivered."""
+    The runner looks a name-only row up again on every pass, and gives a new window its first input
+    by the process it was sent to, before that window names a session. A window-bound row without
+    that process, or one already refused (`target-identity-changed`, ambiguous), is not delivered."""
     if peer_message.pending_delivery_recipient(row) is not None:
+        return "bound"
+    if peer_message.pending_first_input_process(row) and not row.get("first_input_closed"):
         return "bound"
     receipt = row.get("receipt") or ""
     if (peer_message._unresolved_target(row.get("to")) and not row.get("bound_to")

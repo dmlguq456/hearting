@@ -1,18 +1,18 @@
 {
  "capability_registry_digest": {
-  "analyze-project": "sha256:323f2a4577ca11b2a8ed0046732a4f2ffb79558a0d755cd49e15decc546a8c40",
-  "analyze-user": "sha256:ffd52aa06e867ea467abf339835b6bfba737847680b9a55ea1209bfc85c8b93c",
-  "audit": "sha256:4ce40b55d08a6c02eee2429dd03ae695c01ad288deb74772a2020399055327c0",
-  "autopilot-apply": "sha256:a98c9d9f61a8af75d3bb4693f41ce63e2054a89adbe05b44b75f3e28a607168c",
-  "autopilot-code": "sha256:1c9e252a586b8b164f1b0327b31fdab0f3fcd2dd793f21740d251eb797fa0c4b",
-  "autopilot-design": "sha256:575a8ec468590810c539c1102fb7056136f16f1723c4675954845228d5e4f00d",
-  "autopilot-draft": "sha256:ba2b597292214c4ed622e5d2b7122ebfb88a58f12aa65e3c923c2187e934f1ee",
-  "autopilot-lab": "sha256:f786218e5d2809e979c48dbe3eaea226074e930c3dad9c5b6d31481a9945def5",
-  "autopilot-refine": "sha256:67b2b68f5ab05f0a5ba2144703b9f8b0848cf4dcf58754ae0c3f56bd14fdc4ef",
-  "autopilot-research": "sha256:859a2b3b8ab0b2d84f20caa41ee9028ebfaa062d99f0e415312b5d74718b16c6",
-  "autopilot-ship": "sha256:3b772af74248ad572a7d1d6f63255ce5ceaab31f74f342fe29e48d90ee15a6a1",
-  "autopilot-spec": "sha256:2a9b3523da3120831198b42fda1838e700ce3c1be5730bf3d8fa995bc17d3446",
-  "route-frame": "sha256:02a25131b3bd58d81de6a80e1c77ab8c12d692d36a16a5df6ce60f5f001f2f04"
+  "analyze-project": "sha256:662fc02d291119c77c9b93bf8be2b7fe12c88d04c40ef1a333407b584d1ecb62",
+  "analyze-user": "sha256:f3861e58f342228729476c2c3f2ae74adede2558d35d0062e5c6cfab82f00efa",
+  "audit": "sha256:864129a7015a1597c75bba9a89ef098c0fd35be218e716c2d246ba6f0d2b2184",
+  "autopilot-apply": "sha256:e5d392dc81feefea6dc1e303ef8d95b5f272ddf72c50fd330f0693817752a674",
+  "autopilot-code": "sha256:f4849d62940f74ae592cd33d55c27569a6449fcf9955429fd8f654d91ea93d6b",
+  "autopilot-design": "sha256:8404f85374113a4ce58cc379711c48c5d9aebcb6777d0fb3a4af2242ef9626ad",
+  "autopilot-draft": "sha256:58acd4f751a209ab8a05dc06beff7f817675e67c8cd8c534e9fd82e101ce9d1f",
+  "autopilot-lab": "sha256:8fe434ab6a347435fdf4f056591fa494d2ee063c7f7c8ae18de613650d209933",
+  "autopilot-refine": "sha256:518ac2d39cdb317b244afab5d39f3b478d915808a88ab221dd7a6043c8b0fd68",
+  "autopilot-research": "sha256:9a9d6f5c47a6e9ca82d2aa0229f4686f8f284ee8a9b1275918dc2f41034fbc26",
+  "autopilot-ship": "sha256:8ac0fef484525f662f52ba9cd53f5b423a10eb919e5c8b56345f8905941a5aa6",
+  "autopilot-spec": "sha256:16dce01691a1070dba73b8e51ae833c1c332346bd41244fb47968fcfda88eb99",
+  "route-frame": "sha256:73cf71e71f9ea661bcb534838705cd2e2939335ed53ee04246dee33b528778c6"
  },
  "scenarios": {
   "framed:route-frame": {
@@ -20,7 +20,7 @@
     "frame": "f956d0db90b04a54d485",
     "frame-alternative": "40b21afb057a4dcae436"
    },
-   "card": "[경로] route-frame · framed(standard) frame→frame-alternative→route-decision · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 2개: sd165-lab, sd165-code\n  frame이 방향과 경로를 조립해 제안합니다\n  비용: 최상위 모델 두 갈래 · 방향 확인 질문 최대 1회",
+   "card": "[경로] route-frame · framed(standard) frame→frame-alternative→route-decision · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 2개: sd165-lab, sd165-code\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  frame이 방향과 경로를 조립해 제안합니다\n  비용: 최상위 모델 두 갈래 · 방향 확인 질문 최대 1회",
    "completion_gates": "31917371286f7b7174f7",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "750d5eab8cf92fa0eaca",
@@ -45,7 +45,7 @@
     "analyze": "9f42b556b4a4ffe10b73",
     "qa": "5cb7a6211989225f4a45"
    },
-   "card": "[경로] analyze-project · team(standard) analyze→qa · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] analyze-project · team(standard) analyze→qa · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "127a0acbc4890db1bfb0",
    "composed_recipe": "52c8e846219876efb763",
    "conditional_extensions": "4f53cda18c2baa0c0354",
@@ -69,7 +69,7 @@
     "profile": "ff982376d8cd37478a83",
     "verify": "837823a9efbbce0071ab"
    },
-   "card": "[경로] analyze-user · team(standard) profile→verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field other (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] analyze-user · team(standard) profile→verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field other (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "867b1d8f9c8edf23f5d7",
    "composed_recipe": "1f3a2c43fd27f149a7f9",
    "conditional_extensions": "4f53cda18c2baa0c0354",
@@ -93,7 +93,7 @@
     "inspect": "826d2ab829f2208d6091",
     "report": "7b60af3133bb5f5805ad"
    },
-   "card": "[경로] audit · team(standard) inspect→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] audit · team(standard) inspect→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "dce35550d538e4b1de2b",
    "composed_recipe": "57dddc65c2998e422391",
    "conditional_extensions": "4f53cda18c2baa0c0354",
@@ -118,7 +118,7 @@
     "handback": "29c3e4fa300dc2fdf950",
     "verify": "eb11a084071e1903729c"
    },
-   "card": "[경로] autopilot-apply · team(standard) apply→verify→handback · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 handback (autopilot-apply:handback)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-apply · team(standard) apply→verify→handback · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 handback (autopilot-apply:handback)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "f1594a0198f5d7628cca",
    "composed_recipe": "28dec39848afa6db083f",
    "conditional_extensions": "4f53cda18c2baa0c0354",
@@ -139,20 +139,20 @@
    "resume_retry_boundaries": "bb7db87ef08da493ad79",
    "workflow_contract": "803911889260563af32e"
   },
-  "full:autopilot-code:audit": {
+  "full:autopilot-code:dev": {
    "briefs": {
-    "execute": "169320765779a74b2430",
-    "frame": "899151d204b112c4fb58",
-    "frame-alternative": "1626889663b320cf9fdd",
-    "impl-review": "cdd2d40816a2d4baf703",
-    "plan": "83c4cefbe17a329f373f",
-    "plan-check": "0ddcc515dfadd83eda6e",
-    "report": "546c565ee919d334bcc3",
-    "test": "843bc09c1933578d4b05"
+    "execute": "fef4e4e1ddd03c6eb22c",
+    "frame": "f6c63d6245f144ce9242",
+    "frame-alternative": "b879546f6cf9cf7c1bd6",
+    "impl-review": "5e6d79a24847b246aff7",
+    "plan": "77e95d75424a69284afe",
+    "plan-check": "fb4a6d459dcc9fb42fc5",
+    "report": "10c5294152dffc0c174d",
+    "test": "f650478262b851dc4d72"
    },
-   "card": "[경로] autopilot-code · team(standard) frame→frame-alternative→plan→plan-check→execute→impl-review→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-code · team(standard) frame→frame-alternative→plan→plan-check→execute→impl-review→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "e5d55b4db5bd774a2f12",
-   "composed_recipe": "319c5a3c6747edaef35f",
+   "composed_recipe": "7b8692308b266e70a114",
    "conditional_extensions": "1c35f287e42041098273",
    "human_gate_bindings": "5c42bb7fed19a3bc080e",
    "human_gates": "5b005605a5f0ddb1dfdf",
@@ -187,14 +187,14 @@
     "critic-review": "e0d4125ed9442d07030d",
     "frame": "7c8d3e8fa3acf4f34a8e",
     "frame-alternative": "00547b15a7d09f81a17a",
-    "handoff": "909a8e04c7a61afe7546",
+    "handoff": "f0707561dea18e3f5a17",
     "refs": "09d2ecd431f293e84ae7",
     "refs-alternative": "f044d83bb49409a86090",
     "visual-verify": "f762b3a7bfc101811e4d"
    },
-   "card": "[경로] autopilot-design · team(standard) frame→frame-alternative→refs→refs-alternative→build→visual-verify→critic-review→handoff · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field design (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-design · team(standard) frame→frame-alternative→refs→refs-alternative→build→visual-verify→critic-review→handoff · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field design (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "38b9e69ad8dc899ec595",
-   "composed_recipe": "906ab9927d36c6f317f3",
+   "composed_recipe": "e554cff039e5256ceed5",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "2b60d578c2167df7eb77",
    "human_gates": "5b005605a5f0ddb1dfdf",
@@ -214,7 +214,7 @@
     "critic-review": "457a3367117d185e2249",
     "frame": "0f35fbcdf1606bfe2b2b",
     "frame-alternative": "ec2d18ca403cab0e1f98",
-    "handoff": "0e000c11ed4597de23f5",
+    "handoff": "535b8e46c2e72f222d24",
     "refs": "c7f6c64cd66a2f671e7c",
     "refs-alternative": "9531b31562d6260a3804",
     "visual-verify": "f6ebc8e8cee0739c5942"
@@ -235,7 +235,7 @@
     "quality-review": "775193712e2803f9f636",
     "strategy-review": "a34c0e9931a3535d8b25"
    },
-   "card": "[경로] autopilot-draft · team(standard) frame→frame-alternative→material-strategy→material-strategy-alternative→strategy-review→draft-production→quality-review→fact-verify→finalize · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-draft · team(standard) frame→frame-alternative→material-strategy→material-strategy-alternative→strategy-review→draft-production→quality-review→fact-verify→finalize · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "c817168192736db82e83",
    "composed_recipe": "7048d5f5cca070f68e08",
    "conditional_extensions": "b056b9625be214a20b3f",
@@ -270,17 +270,17 @@
   },
   "full:autopilot-lab:eval": {
    "briefs": {
-    "eval-run": "34bc1de5fdd29af87ff1",
+    "eval-run": "83aed90487aed1432d1c",
     "independent-verify": "a8bdf7b4b0c6596593fc",
-    "media": "d7a1ec30fe44d938b33f",
-    "metrics": "580cc90f22c9f175ef61",
+    "media": "7cfa5cc925ece70d3344",
+    "metrics": "bf54ad3c34aa8107b027",
     "publish": "52c851d5192cf4025716",
     "report": "f83bf68f0ae4fd5d7907",
     "sync": "0b5c4791b8a64412c1ee"
    },
-   "card": "[경로] autopilot-lab · team(standard) eval-run→metrics→media→report→independent-verify→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-lab · team(standard) eval-run→metrics→media→report→independent-verify→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "fe8d1120c6efbc775cbc",
-   "composed_recipe": "2e161cb0085b2eb7e78e",
+   "composed_recipe": "d1196b002ed4030a0e44",
    "conditional_extensions": "a72ac988a99a64e7987a",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -295,10 +295,10 @@
     "sync"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
+    "eval-run": "7b8e6c427c2c67d13b6a",
     "independent-verify": "1e8ece653945873d0352",
-    "media": "76d12982784a2a2b16a2",
-    "metrics": "b646e9c8ffef5599d29d",
+    "media": "e071bfc1edeb30cd5fcc",
+    "metrics": "31d340c43ff0f2df80c4",
     "publish": "9ce87d1c081d1cf44cd9",
     "report": "c5338d03cfaa2c36f993",
     "sync": "17fadd8b3141167375be"
@@ -315,7 +315,7 @@
     "scaffold": "e774b31ac4da498c2729",
     "smoke": "84e1a3236dfaa5a9b1f7"
    },
-   "card": "[경로] autopilot-lab · team(standard) scaffold→smoke→full-run→run-verify→handoff · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 full-run (autopilot-lab:full-run)",
+   "card": "[경로] autopilot-lab · team(standard) scaffold→smoke→full-run→run-verify→handoff · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 full-run (autopilot-lab:full-run)",
    "completion_gates": "37529aac6db024b7c26b",
    "composed_recipe": "a083739c3b968e567112",
    "conditional_extensions": "8eaf2f0bb49917e3599e",
@@ -347,7 +347,7 @@
     "review": "4eb9dda5f8ce9fb5ee9c",
     "transaction": "d4edf84572c47178d810"
    },
-   "card": "[경로] autopilot-refine · team(standard) frame→frame-alternative→review→transaction · route <rt> · origin compose · 사람 게이트 frame-review,preview-disposition\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 preview (autopilot-refine:transaction)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-refine · team(standard) frame→frame-alternative→review→transaction · route <rt> · origin compose · 사람 게이트 frame-review,preview-disposition\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 preview (autopilot-refine:transaction)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "7be6ed6dacc44f9abedd",
    "composed_recipe": "7ce62ff99de5b5b4e3a4",
    "conditional_extensions": "1c90d16dc25b0339d09a",
@@ -373,14 +373,14 @@
   "full:autopilot-research:academic": {
    "briefs": {
     "claim-verify": "97fcb53d5083ac686d64",
-    "report": "b92e489c8e4d062dd92f",
+    "report": "10630a434262a39f935f",
     "retrieval": "42cd19b5a9c653a5b563",
     "retrieval-alternative": "0bca4352f7dca3293d9a",
     "synthesis": "9d8ff0c31160f1ba778e"
    },
-   "card": "[경로] autopilot-research · team(standard) retrieval→retrieval-alternative→synthesis→report→claim-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-research · team(standard) retrieval→retrieval-alternative→synthesis→report→claim-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "001d6a372d8da666c2a7",
-   "composed_recipe": "f9caa7326e1b14345955",
+   "composed_recipe": "ef5d48026ace0cfd8d7f",
    "conditional_extensions": "3190e5c9e1ee25d039c9",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -394,7 +394,7 @@
    ],
    "nodes": {
     "claim-verify": "28416038dfb316da9bc9",
-    "report": "5ea219a2bd08d9be0e67",
+    "report": "20d7870e945b8bfe8c36",
     "retrieval": "5b5c0a171e667fc8f184",
     "retrieval-alternative": "f947cff3cb75ef9b4d6e",
     "synthesis": "13df7898d82a5243c305"
@@ -411,7 +411,7 @@
     "release-setup": "5ac999289585bb51342d",
     "security-review": "3a713a36ce62774b1b45"
    },
-   "card": "[경로] autopilot-ship · team(standard) release-setup→security-review→release-review→deploy→post-deploy-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  방향 잡기 권함: autopilot-ship 작업\n  시작 승인 deploy (autopilot-ship:deploy)",
+   "card": "[경로] autopilot-ship · team(standard) release-setup→security-review→release-review→deploy→post-deploy-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 deploy (autopilot-ship:deploy)",
    "completion_gates": "f33e71ea8f68a70600b1",
    "composed_recipe": "4326258b062590dab580",
    "conditional_extensions": "4f53cda18c2baa0c0354",
@@ -440,7 +440,7 @@
    "briefs": {
     "package": "c0934e18d94dbc42b3a4"
    },
-   "card": "[경로] autopilot-ship · team(standard) package · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  방향 잡기 권함: autopilot-ship 작업",
+   "card": "[경로] autopilot-ship · team(standard) package · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "e449a08ec812d99fb510",
    "composed_recipe": "56c2c054e6bd76b8e517",
    "conditional_extensions": "4f53cda18c2baa0c0354",
@@ -466,7 +466,7 @@
     "research-alternative": "c1d836ad538ab8be81c6",
     "review": "01eb217123e829c8086a"
    },
-   "card": "[경로] autopilot-spec · team(standard) frame→frame-alternative→research→research-alternative→review→prd-transaction · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field plan (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-spec · team(standard) frame→frame-alternative→research→research-alternative→review→prd-transaction · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field plan (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "d17fa400f1adf8ea0bd2",
    "composed_recipe": "3fb6ef7c902ba0ffd28d",
    "conditional_extensions": "4f53cda18c2baa0c0354",
@@ -498,7 +498,7 @@
     "inspect": "826d2ab829f2208d6091",
     "report": "7b60af3133bb5f5805ad"
    },
-   "card": "[경로] audit · team(standard) inspect→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] audit · team(standard) inspect→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "dce35550d538e4b1de2b",
    "composed_recipe": "57dddc65c2998e422391",
    "conditional_extensions": "4f53cda18c2baa0c0354",
@@ -523,9 +523,9 @@
     "report": "1b098fa76381a1275c50",
     "test": "222470c112f0461b1ea1"
    },
-   "card": "[경로] autopilot-code · team(standard) execute→test→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-code · team(standard) execute→test→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "066508ccd6fbc97d04a0",
-   "composed_recipe": "4b32652bbd49c3704b72",
+   "composed_recipe": "98bb3dc2b38d8882aae1",
    "conditional_extensions": "1c35f287e42041098273",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -549,9 +549,9 @@
     "execute": "09510d14c52f6a1e3d5a",
     "test": "222470c112f0461b1ea1"
    },
-   "card": "[경로] autopilot-code · team(standard) execute→test · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-code · team(standard) execute→test · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "9c2637bb7ed2a02f43b6",
-   "composed_recipe": "d9dd0bf4ceb94ba49a22",
+   "composed_recipe": "d44d62ff656959a14159",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -570,13 +570,13 @@
   },
   "partial:autopilot-lab:eval:eval-run,metrics,report:standard": {
    "briefs": {
-    "eval-run": "34bc1de5fdd29af87ff1",
-    "metrics": "580cc90f22c9f175ef61",
+    "eval-run": "83aed90487aed1432d1c",
+    "metrics": "bf54ad3c34aa8107b027",
     "report": "8d0f0d4933f88c463e71"
    },
-   "card": "[경로] autopilot-lab · team(standard) eval-run→metrics→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-lab · team(standard) eval-run→metrics→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "d3b2b79bceb4ebfca5b8",
-   "composed_recipe": "c2806e96ebc22cd3a0cb",
+   "composed_recipe": "313cbcb94074b6ada945",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -587,8 +587,8 @@
     "report"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
-    "metrics": "b646e9c8ffef5599d29d",
+    "eval-run": "7b8e6c427c2c67d13b6a",
+    "metrics": "31d340c43ff0f2df80c4",
     "report": "f0bb4cf31c2a6203ace2"
    },
    "parallel_groups": "4f53cda18c2baa0c0354",
@@ -603,7 +603,7 @@
     "report": "a76f10e3b3d300ad5ca3",
     "sync": "6475c28da93e3d36d00c"
    },
-   "card": "[경로] autopilot-lab · team(strong) report→independent-verify→independent-verify-alternative→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-lab · team(strong) report→independent-verify→independent-verify-alternative→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "10eb9737570429262dd8",
    "composed_recipe": "788faa5e4eea5ca8da6e",
    "conditional_extensions": "a72ac988a99a64e7987a",
@@ -634,7 +634,7 @@
     "run-verify": "f9cee8a900b02cd4cd2f",
     "smoke": "84e1a3236dfaa5a9b1f7"
    },
-   "card": "[경로] autopilot-lab · team(standard) smoke→full-run→run-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 full-run (autopilot-lab:full-run)",
+   "card": "[경로] autopilot-lab · team(standard) smoke→full-run→run-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 full-run (autopilot-lab:full-run)",
    "completion_gates": "a5bd215581785b14ac60",
    "composed_recipe": "9064034d3a427d588589",
    "conditional_extensions": "4f53cda18c2baa0c0354",
@@ -657,15 +657,15 @@
   },
   "partial:autopilot-research:technology:retrieval,synthesis,report:thorough": {
    "briefs": {
-    "report": "f9d686f061e244539387",
+    "report": "2a278737452c094efba8",
     "retrieval": "fd950525c4209e1891c1",
     "retrieval-alternative": "50785bfa9eeb0f6aee52",
     "retrieval-assumption": "99569a907dbdacab98be",
     "synthesis": "0b1b8f250ae67d94b206"
    },
-   "card": "[경로] autopilot-research · team(thorough) retrieval→retrieval-alternative→retrieval-assumption→synthesis→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-research · team(thorough) retrieval→retrieval-alternative→retrieval-assumption→synthesis→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "6ee3b4332fbd4edcf78e",
-   "composed_recipe": "7b378aaaa7a90a993e7f",
+   "composed_recipe": "2f9ec426e345426df564",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -678,7 +678,7 @@
     "report"
    ],
    "nodes": {
-    "report": "fb8064cbfb960803114a",
+    "report": "565eea0da1a72b2497f6",
     "retrieval": "a3c2b95fe9fab583e04e",
     "retrieval-alternative": "45747dfcc7dc3f8ee03a",
     "retrieval-assumption": "b71ad81362a390ed87f0",
@@ -693,7 +693,7 @@
     "analyze": "9f42b556b4a4ffe10b73",
     "qa": "5cb7a6211989225f4a45"
    },
-   "card": "[경로] analyze-project · team(standard) analyze→qa · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] analyze-project · team(standard) analyze→qa · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "34d2e1645d095787daf1",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -716,7 +716,7 @@
     "analyze": "522a0ec22075431fea5c",
     "qa": "ab89a388588d8411510e"
    },
-   "card": "[경로] analyze-project · team(strong) analyze→qa · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] analyze-project · team(strong) analyze→qa · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "34d2e1645d095787daf1",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -739,7 +739,7 @@
     "analyze": "47d86b30b971aff3c738",
     "qa": "122f14498cb5d629dfce"
    },
-   "card": "[경로] analyze-project · team(thorough) analyze→qa · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] analyze-project · team(thorough) analyze→qa · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "34d2e1645d095787daf1",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -762,7 +762,7 @@
     "profile": "ff982376d8cd37478a83",
     "verify": "837823a9efbbce0071ab"
    },
-   "card": "[경로] analyze-user · team(standard) profile→verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field other (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] analyze-user · team(standard) profile→verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field other (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "882ab1192e3b127b154f",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -785,7 +785,7 @@
     "profile": "cfc86b1342107de96c20",
     "verify": "8e7e13c29c5f6ce1dab1"
    },
-   "card": "[경로] analyze-user · team(strong) profile→verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field other (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] analyze-user · team(strong) profile→verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field other (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "882ab1192e3b127b154f",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -808,7 +808,7 @@
     "profile": "6bfd61603142d2495964",
     "verify": "d74f92f54239094c1f04"
    },
-   "card": "[경로] analyze-user · team(thorough) profile→verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field other (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] analyze-user · team(thorough) profile→verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field other (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "882ab1192e3b127b154f",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -831,7 +831,7 @@
     "inspect": "826d2ab829f2208d6091",
     "report": "7b60af3133bb5f5805ad"
    },
-   "card": "[경로] audit · team(standard) inspect→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] audit · team(standard) inspect→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "dce35550d538e4b1de2b",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -854,7 +854,7 @@
     "inspect": "048019ff412baa403efa",
     "report": "f33868415a40f590ea9c"
    },
-   "card": "[경로] audit · team(strong) inspect→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] audit · team(strong) inspect→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "dce35550d538e4b1de2b",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -877,7 +877,7 @@
     "inspect": "d814bcd28444635e379e",
     "report": "5fd84304b9eec0b41b33"
    },
-   "card": "[경로] audit · team(thorough) inspect→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] audit · team(thorough) inspect→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "dce35550d538e4b1de2b",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -901,7 +901,7 @@
     "handback": "29c3e4fa300dc2fdf950",
     "verify": "eb11a084071e1903729c"
    },
-   "card": "[경로] autopilot-apply · team(standard) apply→verify→handback · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 handback (autopilot-apply:handback)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-apply · team(standard) apply→verify→handback · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 handback (autopilot-apply:handback)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "461249f5ae79aa45cd39",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -928,7 +928,7 @@
     "verify": "ae7fdbd6eba9bc2879da",
     "verify-alternative": "38d97499ac72598ca5be"
    },
-   "card": "[경로] autopilot-apply · team(strong) apply→verify→verify-alternative→handback · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 handback (autopilot-apply:handback)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-apply · team(strong) apply→verify→verify-alternative→handback · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 handback (autopilot-apply:handback)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "461249f5ae79aa45cd39",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -957,7 +957,7 @@
     "verify": "20dc84f37d3eeff9778d",
     "verify-alternative": "3cdb06797476bd886974"
    },
-   "card": "[경로] autopilot-apply · team(thorough) apply→verify→verify-alternative→handback · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 handback (autopilot-apply:handback)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-apply · team(thorough) apply→verify→verify-alternative→handback · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 handback (autopilot-apply:handback)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "461249f5ae79aa45cd39",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -979,18 +979,18 @@
    "resume_retry_boundaries": "e85c1b13185c5ab84312",
    "workflow_contract": "c29cc3010fda1674b0ed"
   },
-  "preset:autopilot-code:audit:standard": {
+  "preset:autopilot-code:dev:standard": {
    "briefs": {
-    "execute": "169320765779a74b2430",
-    "frame": "899151d204b112c4fb58",
-    "frame-alternative": "1626889663b320cf9fdd",
-    "impl-review": "cdd2d40816a2d4baf703",
-    "plan": "83c4cefbe17a329f373f",
-    "plan-check": "0ddcc515dfadd83eda6e",
-    "report": "546c565ee919d334bcc3",
-    "test": "843bc09c1933578d4b05"
+    "execute": "fef4e4e1ddd03c6eb22c",
+    "frame": "f6c63d6245f144ce9242",
+    "frame-alternative": "b879546f6cf9cf7c1bd6",
+    "impl-review": "5e6d79a24847b246aff7",
+    "plan": "77e95d75424a69284afe",
+    "plan-check": "fb4a6d459dcc9fb42fc5",
+    "report": "10c5294152dffc0c174d",
+    "test": "f650478262b851dc4d72"
    },
-   "card": "[경로] autopilot-code · team(standard) frame→frame-alternative→plan→plan-check→execute→impl-review→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-code · team(standard) frame→frame-alternative→plan→plan-check→execute→impl-review→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "77b96d149e2aad4b1825",
    "conditional_extensions": "1c35f287e42041098273",
    "human_gate_bindings": "5c42bb7fed19a3bc080e",
@@ -1020,21 +1020,21 @@
    "resume_retry_boundaries": "58165fcf9a342bb1db4d",
    "workflow_contract": "bdf7b87120746579513d"
   },
-  "preset:autopilot-code:audit:strong": {
+  "preset:autopilot-code:dev:strong": {
    "briefs": {
-    "execute": "6035cd8ff76e419258db",
-    "frame": "bd30a0a056fafdd842dd",
-    "frame-alternative": "cb78d3b9b4763501f984",
-    "impl-review": "5943918c25b3e9831e98",
-    "impl-review-alternative": "441888fff30ad8312858",
-    "plan": "3947ec29b0805f4b6100",
-    "plan-alternative": "2b869bdf39a897eab128",
-    "plan-check": "9e6c753a06b06ccd4648",
-    "plan-check-alternative": "4ca1ebd754ec93501ffb",
-    "report": "5d7fbdae44ce9e653b53",
-    "test": "3d5e842c01aadf879bbc"
+    "execute": "e8d8fb96236149af43c1",
+    "frame": "2600db261d2918dc8345",
+    "frame-alternative": "2362f82c9adf789fe106",
+    "impl-review": "a916f05ad3ce9e3e7186",
+    "impl-review-alternative": "decdfe51c76ed30ce26f",
+    "plan": "36a4871b0572806ec1d8",
+    "plan-alternative": "3348b81e6bcba0556a1f",
+    "plan-check": "426d8e7955a8f217133f",
+    "plan-check-alternative": "94a2bdcf093416e7473b",
+    "report": "d01b5eaf933cd0ae4e73",
+    "test": "1961519a87023765ec22"
    },
-   "card": "[경로] autopilot-code · team(strong) frame→frame-alternative→plan→plan-alternative→plan-check→plan-check-alternative→execute→impl-review→impl-review-alternative→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-code · team(strong) frame→frame-alternative→plan→plan-alternative→plan-check→plan-check-alternative→execute→impl-review→impl-review-alternative→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "77b96d149e2aad4b1825",
    "conditional_extensions": "1c35f287e42041098273",
    "human_gate_bindings": "5c42bb7fed19a3bc080e",
@@ -1070,24 +1070,24 @@
    "resume_retry_boundaries": "58165fcf9a342bb1db4d",
    "workflow_contract": "75c1fdfbdf488979aa69"
   },
-  "preset:autopilot-code:audit:thorough": {
+  "preset:autopilot-code:dev:thorough": {
    "briefs": {
-    "execute": "32e5f045de807e04363d",
-    "frame": "4cf3dd15e641e50f18a1",
-    "frame-alternative": "25ba88b98c803c18b4a3",
-    "impl-review": "7a8ef11dc883a92be00a",
-    "impl-review-alternative": "f0ffa6518f4a5c8d5695",
-    "impl-review-failure-mode": "e13f6d7579a20a732d66",
-    "plan": "4ee5c3c5a685607726b8",
-    "plan-alternative": "20fd65ae7dc6241910ec",
-    "plan-check": "eb74e432be3efd5aeda1",
-    "plan-check-alternative": "48e329fd15b27abda13c",
-    "plan-check-simplicity": "3e4ea9a107555472dde6",
-    "plan-implementation-risk": "5b75bd46d9fd740311fd",
-    "report": "39b8ec3702d00334c04f",
-    "test": "69ae06fe22f6ba37ae42"
+    "execute": "3360208df9b756a85b92",
+    "frame": "b4e7c56a6e9f7ae53a76",
+    "frame-alternative": "3f0fc76d7379e496f388",
+    "impl-review": "d853554574a6e2148962",
+    "impl-review-alternative": "d34dfaf4a7b10ebf7df7",
+    "impl-review-failure-mode": "1785ce9339055d5200fd",
+    "plan": "cc64bd74b767f91b86b0",
+    "plan-alternative": "da9387102d3cbd292b40",
+    "plan-check": "044d41a5e8de195e91d3",
+    "plan-check-alternative": "8c8e08f3978f73517883",
+    "plan-check-simplicity": "e169fa2f6262195d3709",
+    "plan-implementation-risk": "64ff3efc77f7173eb7c9",
+    "report": "5ca6108c645eb5b14c89",
+    "test": "e6e692a21ca9344528a8"
    },
-   "card": "[경로] autopilot-code · team(thorough) frame→frame-alternative→plan→plan-alternative→plan-implementation-risk→plan-check→plan-check-alternative→plan-check-simplicity→execute→impl-review→impl-review-alternative→impl-review-failure-mode→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-code · team(thorough) frame→frame-alternative→plan→plan-alternative→plan-implementation-risk→plan-check→plan-check-alternative→plan-check-simplicity→execute→impl-review→impl-review-alternative→impl-review-failure-mode→test→report · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "77b96d149e2aad4b1825",
    "conditional_extensions": "1c35f287e42041098273",
    "human_gate_bindings": "5c42bb7fed19a3bc080e",
@@ -1135,12 +1135,12 @@
     "critic-review": "e0d4125ed9442d07030d",
     "frame": "7c8d3e8fa3acf4f34a8e",
     "frame-alternative": "00547b15a7d09f81a17a",
-    "handoff": "909a8e04c7a61afe7546",
+    "handoff": "f0707561dea18e3f5a17",
     "refs": "09d2ecd431f293e84ae7",
     "refs-alternative": "f044d83bb49409a86090",
     "visual-verify": "f762b3a7bfc101811e4d"
    },
-   "card": "[경로] autopilot-design · team(standard) frame→frame-alternative→refs→refs-alternative→build→visual-verify→critic-review→handoff · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field design (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-design · team(standard) frame→frame-alternative→refs→refs-alternative→build→visual-verify→critic-review→handoff · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field design (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "4fb32a3fc3c7c2f1a70f",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "2b60d578c2167df7eb77",
@@ -1161,7 +1161,7 @@
     "critic-review": "4aa7b8016e560305b742",
     "frame": "0f35fbcdf1606bfe2b2b",
     "frame-alternative": "ec2d18ca403cab0e1f98",
-    "handoff": "c2a6bb79069d9d72e9ac",
+    "handoff": "8505a0329973fce3f9b9",
     "refs": "5a741344a33df2ce8f18",
     "refs-alternative": "f9f91c6201ef39ff1006",
     "visual-verify": "75e4c94681519f6bf897"
@@ -1177,13 +1177,13 @@
     "critic-review-alternative": "b5d55065287e7a833863",
     "frame": "86dabd96cdcd32bd2569",
     "frame-alternative": "7165ec8e335a4036ad5a",
-    "handoff": "ee57c0c820b044fda892",
+    "handoff": "da6bafca3f00b9a8fa57",
     "refs": "9c3d300aac1cac610042",
     "refs-alternative": "90017b2ea46b67ffcb36",
     "visual-verify": "59f183af02618c2f5f88",
     "visual-verify-alternative": "21372a923d5ed609b2cb"
    },
-   "card": "[경로] autopilot-design · team(strong) frame→frame-alternative→refs→refs-alternative→build→visual-verify→visual-verify-alternative→critic-review→critic-review-alternative→handoff · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field design (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-design · team(strong) frame→frame-alternative→refs→refs-alternative→build→visual-verify→visual-verify-alternative→critic-review→critic-review-alternative→handoff · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field design (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "4fb32a3fc3c7c2f1a70f",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "2b60d578c2167df7eb77",
@@ -1207,7 +1207,7 @@
     "critic-review-alternative": "d568a080982746c04269",
     "frame": "0f35fbcdf1606bfe2b2b",
     "frame-alternative": "ec2d18ca403cab0e1f98",
-    "handoff": "088db96645c850112268",
+    "handoff": "aee6fe8a6e3ed4043e3d",
     "refs": "5a741344a33df2ce8f18",
     "refs-alternative": "f9f91c6201ef39ff1006",
     "visual-verify": "639c15bedb3b9fe8a727",
@@ -1224,13 +1224,13 @@
     "critic-review-alternative": "fbbed7cafb5bd5a6ccea",
     "frame": "976043675d9c40ec4636",
     "frame-alternative": "7a0801cde21afef44824",
-    "handoff": "7ffcf2a24b6ac2819c92",
+    "handoff": "c546190b2799b79b0a39",
     "refs": "f03c20dd416e56841a1b",
     "refs-alternative": "a478d6d164eef08c5a00",
     "visual-verify": "7ecbd42bf81d5e5a957e",
     "visual-verify-alternative": "eeaedb1397fd000c78ad"
    },
-   "card": "[경로] autopilot-design · team(thorough) frame→frame-alternative→refs→refs-alternative→build→visual-verify→visual-verify-alternative→critic-review→critic-review-alternative→handoff · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field design (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-design · team(thorough) frame→frame-alternative→refs→refs-alternative→build→visual-verify→visual-verify-alternative→critic-review→critic-review-alternative→handoff · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field design (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "4fb32a3fc3c7c2f1a70f",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "2b60d578c2167df7eb77",
@@ -1254,7 +1254,7 @@
     "critic-review-alternative": "d568a080982746c04269",
     "frame": "0f35fbcdf1606bfe2b2b",
     "frame-alternative": "ec2d18ca403cab0e1f98",
-    "handoff": "088db96645c850112268",
+    "handoff": "aee6fe8a6e3ed4043e3d",
     "refs": "5a741344a33df2ce8f18",
     "refs-alternative": "f9f91c6201ef39ff1006",
     "visual-verify": "639c15bedb3b9fe8a727",
@@ -1276,7 +1276,7 @@
     "quality-review": "775193712e2803f9f636",
     "strategy-review": "a34c0e9931a3535d8b25"
    },
-   "card": "[경로] autopilot-draft · team(standard) frame→frame-alternative→material-strategy→material-strategy-alternative→strategy-review→draft-production→quality-review→fact-verify→finalize · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-draft · team(standard) frame→frame-alternative→material-strategy→material-strategy-alternative→strategy-review→draft-production→quality-review→fact-verify→finalize · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "64b72e6172ef2c500741",
    "conditional_extensions": "b056b9625be214a20b3f",
    "human_gate_bindings": "53860b3d0e843b01a100",
@@ -1323,7 +1323,7 @@
     "strategy-review": "4974620c2ea7516426f3",
     "strategy-review-alternative": "674e58fdb4b55080bb85"
    },
-   "card": "[경로] autopilot-draft · team(strong) frame→frame-alternative→material-strategy→material-strategy-alternative→strategy-review→strategy-review-alternative→draft-production→quality-review→quality-review-alternative→fact-verify→fact-verify-alternative→finalize · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-draft · team(strong) frame→frame-alternative→material-strategy→material-strategy-alternative→strategy-review→strategy-review-alternative→draft-production→quality-review→quality-review-alternative→fact-verify→fact-verify-alternative→finalize · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "64b72e6172ef2c500741",
    "conditional_extensions": "b056b9625be214a20b3f",
    "human_gate_bindings": "53860b3d0e843b01a100",
@@ -1377,7 +1377,7 @@
     "strategy-review": "0d66303c62f19e833773",
     "strategy-review-alternative": "ad622b1770f7f37e87be"
    },
-   "card": "[경로] autopilot-draft · team(thorough) frame→frame-alternative→material-strategy→material-strategy-alternative→strategy-review→strategy-review-alternative→draft-production→quality-review→quality-review-alternative→quality-review-assumption→fact-verify→fact-verify-alternative→finalize · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-draft · team(thorough) frame→frame-alternative→material-strategy→material-strategy-alternative→strategy-review→strategy-review-alternative→draft-production→quality-review→quality-review-alternative→quality-review-assumption→fact-verify→fact-verify-alternative→finalize · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "64b72e6172ef2c500741",
    "conditional_extensions": "b056b9625be214a20b3f",
    "human_gate_bindings": "53860b3d0e843b01a100",
@@ -1419,15 +1419,15 @@
   },
   "preset:autopilot-lab:eval:standard": {
    "briefs": {
-    "eval-run": "34bc1de5fdd29af87ff1",
+    "eval-run": "83aed90487aed1432d1c",
     "independent-verify": "a8bdf7b4b0c6596593fc",
-    "media": "d7a1ec30fe44d938b33f",
-    "metrics": "580cc90f22c9f175ef61",
+    "media": "7cfa5cc925ece70d3344",
+    "metrics": "bf54ad3c34aa8107b027",
     "publish": "52c851d5192cf4025716",
     "report": "f83bf68f0ae4fd5d7907",
     "sync": "0b5c4791b8a64412c1ee"
    },
-   "card": "[경로] autopilot-lab · team(standard) eval-run→metrics→media→report→independent-verify→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-lab · team(standard) eval-run→metrics→media→report→independent-verify→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "304fc82d7682dab2b229",
    "conditional_extensions": "a72ac988a99a64e7987a",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1443,10 +1443,10 @@
     "sync"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
+    "eval-run": "7b8e6c427c2c67d13b6a",
     "independent-verify": "b6586f161117d77a3145",
-    "media": "4e8ec6a5d9e60bff5e6c",
-    "metrics": "f1821a60593f3b754814",
+    "media": "7e3ba1ac7f133f18d6cc",
+    "metrics": "09037ec6e7a3f70ce02e",
     "publish": "9ce87d1c081d1cf44cd9",
     "report": "cb1ba81f3560d810bf28",
     "sync": "17fadd8b3141167375be"
@@ -1457,16 +1457,16 @@
   },
   "preset:autopilot-lab:eval:strong": {
    "briefs": {
-    "eval-run": "ed9cba32be9f2ff938a7",
+    "eval-run": "d877534f0c20db37e589",
     "independent-verify": "c07640c5aa6953e39c64",
     "independent-verify-alternative": "e75b4ecd2e3d00985fdc",
-    "media": "a4c3f7d72284855e9820",
-    "metrics": "ae45436a96fc527a091b",
+    "media": "426b3be671e19517bd71",
+    "metrics": "6ddd487be054f63ad797",
     "publish": "69b568cfc2124e7febe8",
     "report": "6fdecc1ce9a68121b5b2",
     "sync": "6475c28da93e3d36d00c"
    },
-   "card": "[경로] autopilot-lab · team(strong) eval-run→metrics→media→report→independent-verify→independent-verify-alternative→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-lab · team(strong) eval-run→metrics→media→report→independent-verify→independent-verify-alternative→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "304fc82d7682dab2b229",
    "conditional_extensions": "a72ac988a99a64e7987a",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1483,11 +1483,11 @@
     "sync"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
+    "eval-run": "7b8e6c427c2c67d13b6a",
     "independent-verify": "4c18ca05dcd9da64c234",
     "independent-verify-alternative": "0de611dcdea4b63fd77f",
-    "media": "4e8ec6a5d9e60bff5e6c",
-    "metrics": "f1821a60593f3b754814",
+    "media": "7e3ba1ac7f133f18d6cc",
+    "metrics": "09037ec6e7a3f70ce02e",
     "publish": "d571845b3fa6c6c295ff",
     "report": "cb1ba81f3560d810bf28",
     "sync": "17fadd8b3141167375be"
@@ -1498,16 +1498,16 @@
   },
   "preset:autopilot-lab:eval:thorough": {
    "briefs": {
-    "eval-run": "2242ca3ce7dbb0e6da2b",
+    "eval-run": "9693eb73010ef8fa287f",
     "independent-verify": "4e084edde5e0686455e3",
     "independent-verify-alternative": "dde7db6aca8a670c4940",
-    "media": "182f6cb5af9a8d6a48e4",
-    "metrics": "74033a923450897e0a6c",
+    "media": "3e0cf3da2c1ddb9190cf",
+    "metrics": "22d4f8032f6cabed3f1b",
     "publish": "ab15dcfdba03eb8608ca",
     "report": "c4bf31cf3ebc5b5cb029",
     "sync": "110ae796bb18c0cfc3b9"
    },
-   "card": "[경로] autopilot-lab · team(thorough) eval-run→metrics→media→report→independent-verify→independent-verify-alternative→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-lab · team(thorough) eval-run→metrics→media→report→independent-verify→independent-verify-alternative→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "304fc82d7682dab2b229",
    "conditional_extensions": "a72ac988a99a64e7987a",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1524,11 +1524,11 @@
     "sync"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
+    "eval-run": "7b8e6c427c2c67d13b6a",
     "independent-verify": "4c18ca05dcd9da64c234",
     "independent-verify-alternative": "0de611dcdea4b63fd77f",
-    "media": "4e8ec6a5d9e60bff5e6c",
-    "metrics": "f1821a60593f3b754814",
+    "media": "7e3ba1ac7f133f18d6cc",
+    "metrics": "09037ec6e7a3f70ce02e",
     "publish": "d571845b3fa6c6c295ff",
     "report": "cb1ba81f3560d810bf28",
     "sync": "17fadd8b3141167375be"
@@ -1545,7 +1545,7 @@
     "scaffold": "e774b31ac4da498c2729",
     "smoke": "84e1a3236dfaa5a9b1f7"
    },
-   "card": "[경로] autopilot-lab · team(standard) scaffold→smoke→full-run→run-verify→handoff · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 full-run (autopilot-lab:full-run)",
+   "card": "[경로] autopilot-lab · team(standard) scaffold→smoke→full-run→run-verify→handoff · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 full-run (autopilot-lab:full-run)",
    "completion_gates": "902bca21725b7585bda7",
    "conditional_extensions": "8eaf2f0bb49917e3599e",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1579,7 +1579,7 @@
     "smoke": "749de089161d84e50ff2",
     "smoke-alternative": "fd8d2323e0b96610e3ca"
    },
-   "card": "[경로] autopilot-lab · team(strong) scaffold→smoke→smoke-alternative→full-run→run-verify→run-verify-alternative→handoff · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 full-run (autopilot-lab:full-run)",
+   "card": "[경로] autopilot-lab · team(strong) scaffold→smoke→smoke-alternative→full-run→run-verify→run-verify-alternative→handoff · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 full-run (autopilot-lab:full-run)",
    "completion_gates": "902bca21725b7585bda7",
    "conditional_extensions": "8eaf2f0bb49917e3599e",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1617,7 +1617,7 @@
     "smoke": "868c615832bddfa8c9fe",
     "smoke-alternative": "c84f2c82cf17f048f264"
    },
-   "card": "[경로] autopilot-lab · team(thorough) scaffold→smoke→smoke-alternative→full-run→run-verify→run-verify-alternative→handoff · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 full-run (autopilot-lab:full-run)",
+   "card": "[경로] autopilot-lab · team(thorough) scaffold→smoke→smoke-alternative→full-run→run-verify→run-verify-alternative→handoff · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 full-run (autopilot-lab:full-run)",
    "completion_gates": "902bca21725b7585bda7",
    "conditional_extensions": "8eaf2f0bb49917e3599e",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1652,7 +1652,7 @@
     "review": "4eb9dda5f8ce9fb5ee9c",
     "transaction": "d4edf84572c47178d810"
    },
-   "card": "[경로] autopilot-refine · team(standard) frame→frame-alternative→review→transaction · route <rt> · origin compose · 사람 게이트 frame-review,preview-disposition\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 preview (autopilot-refine:transaction)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-refine · team(standard) frame→frame-alternative→review→transaction · route <rt> · origin compose · 사람 게이트 frame-review,preview-disposition\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 preview (autopilot-refine:transaction)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "7be6ed6dacc44f9abedd",
    "conditional_extensions": "1c90d16dc25b0339d09a",
    "human_gate_bindings": "b017ed0c89377f6fbe31",
@@ -1682,7 +1682,7 @@
     "review-alternative": "f4ad5f9eb828e02f1cad",
     "transaction": "08e75147fdec0cd109d9"
    },
-   "card": "[경로] autopilot-refine · team(strong) frame→frame-alternative→review→review-alternative→transaction · route <rt> · origin compose · 사람 게이트 frame-review,preview-disposition\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 preview (autopilot-refine:transaction)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-refine · team(strong) frame→frame-alternative→review→review-alternative→transaction · route <rt> · origin compose · 사람 게이트 frame-review,preview-disposition\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 preview (autopilot-refine:transaction)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "7be6ed6dacc44f9abedd",
    "conditional_extensions": "1c90d16dc25b0339d09a",
    "human_gate_bindings": "b017ed0c89377f6fbe31",
@@ -1714,7 +1714,7 @@
     "review-alternative": "591a53644c0f0b072a5c",
     "transaction": "fe38c1c8a602e549ba2a"
    },
-   "card": "[경로] autopilot-refine · team(thorough) frame→frame-alternative→review→review-alternative→transaction · route <rt> · origin compose · 사람 게이트 frame-review,preview-disposition\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  시작 승인 preview (autopilot-refine:transaction)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-refine · team(thorough) frame→frame-alternative→review→review-alternative→transaction · route <rt> · origin compose · 사람 게이트 frame-review,preview-disposition\n  cwd <ROOT> · slug sd165\n  field docs (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 preview (autopilot-refine:transaction)\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "7be6ed6dacc44f9abedd",
    "conditional_extensions": "1c90d16dc25b0339d09a",
    "human_gate_bindings": "b017ed0c89377f6fbe31",
@@ -1741,12 +1741,12 @@
   "preset:autopilot-research:academic:standard": {
    "briefs": {
     "claim-verify": "97fcb53d5083ac686d64",
-    "report": "b92e489c8e4d062dd92f",
+    "report": "10630a434262a39f935f",
     "retrieval": "42cd19b5a9c653a5b563",
     "retrieval-alternative": "0bca4352f7dca3293d9a",
     "synthesis": "9d8ff0c31160f1ba778e"
    },
-   "card": "[경로] autopilot-research · team(standard) retrieval→retrieval-alternative→synthesis→report→claim-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-research · team(standard) retrieval→retrieval-alternative→synthesis→report→claim-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "6bdc481f4c654eca8905",
    "conditional_extensions": "3190e5c9e1ee25d039c9",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1761,7 +1761,7 @@
    ],
    "nodes": {
     "claim-verify": "100c2c9157f15c1a775b",
-    "report": "e44cf9cbfb67f5a75b5f",
+    "report": "78e532c6084ed1095903",
     "retrieval": "b8bb66a2cf3f726b0c19",
     "retrieval-alternative": "0134eeef535f08b22374",
     "synthesis": "25e60e5887aa6530cd97"
@@ -1774,12 +1774,12 @@
    "briefs": {
     "claim-verify": "2e11d6073acec584ca6b",
     "claim-verify-alternative": "9df65c61e53ae6236cc1",
-    "report": "c70221b5b6c744522c80",
+    "report": "e8fd21114c926f8aade2",
     "retrieval": "88293cf4db831cb8db56",
     "retrieval-alternative": "50a44a6a3df7064e0b6c",
     "synthesis": "c47c41179fa8b9ebc1da"
    },
-   "card": "[경로] autopilot-research · team(strong) retrieval→retrieval-alternative→synthesis→report→claim-verify→claim-verify-alternative · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-research · team(strong) retrieval→retrieval-alternative→synthesis→report→claim-verify→claim-verify-alternative · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "6bdc481f4c654eca8905",
    "conditional_extensions": "3190e5c9e1ee25d039c9",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1796,7 +1796,7 @@
    "nodes": {
     "claim-verify": "06e56309aed49054af61",
     "claim-verify-alternative": "97bcfcbe6dda84553316",
-    "report": "e44cf9cbfb67f5a75b5f",
+    "report": "78e532c6084ed1095903",
     "retrieval": "b8bb66a2cf3f726b0c19",
     "retrieval-alternative": "0134eeef535f08b22374",
     "synthesis": "25e60e5887aa6530cd97"
@@ -1809,13 +1809,13 @@
    "briefs": {
     "claim-verify": "53448c85b1f250b1099b",
     "claim-verify-alternative": "517315b2a6b002580cf2",
-    "report": "bff0bf48115ef07e584e",
+    "report": "8c2c0840f03551f4cbee",
     "retrieval": "494a7dddc6ad2d6cf288",
     "retrieval-alternative": "0388abbd6f1c0d028734",
     "retrieval-assumption": "a35ad8eedb11dafe8666",
     "synthesis": "69c0eb10e1d8fa26beef"
    },
-   "card": "[경로] autopilot-research · team(thorough) retrieval→retrieval-alternative→retrieval-assumption→synthesis→report→claim-verify→claim-verify-alternative · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-research · team(thorough) retrieval→retrieval-alternative→retrieval-assumption→synthesis→report→claim-verify→claim-verify-alternative · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "6bdc481f4c654eca8905",
    "conditional_extensions": "3190e5c9e1ee25d039c9",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1833,7 +1833,7 @@
    "nodes": {
     "claim-verify": "06e56309aed49054af61",
     "claim-verify-alternative": "97bcfcbe6dda84553316",
-    "report": "e44cf9cbfb67f5a75b5f",
+    "report": "78e532c6084ed1095903",
     "retrieval": "c60ecd6a1b6bf79bf7dc",
     "retrieval-alternative": "5c3c84cac3eda1dd5f2c",
     "retrieval-assumption": "7d84df66331ad8ecb6d3",
@@ -1851,7 +1851,7 @@
     "release-setup": "5ac999289585bb51342d",
     "security-review": "3a713a36ce62774b1b45"
    },
-   "card": "[경로] autopilot-ship · team(standard) release-setup→security-review→release-review→deploy→post-deploy-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  방향 잡기 권함: autopilot-ship 작업\n  시작 승인 deploy (autopilot-ship:deploy)",
+   "card": "[경로] autopilot-ship · team(standard) release-setup→security-review→release-review→deploy→post-deploy-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 deploy (autopilot-ship:deploy)",
    "completion_gates": "aedc0f6552c23e404645",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1885,7 +1885,7 @@
     "security-review": "f9e039ccc64b1e6ba411",
     "security-review-alternative": "4f90a1a186a22809fcb3"
    },
-   "card": "[경로] autopilot-ship · team(strong) release-setup→security-review→security-review-alternative→release-review→release-review-alternative→deploy→post-deploy-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  방향 잡기 권함: autopilot-ship 작업\n  시작 승인 deploy (autopilot-ship:deploy)",
+   "card": "[경로] autopilot-ship · team(strong) release-setup→security-review→security-review-alternative→release-review→release-review-alternative→deploy→post-deploy-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 deploy (autopilot-ship:deploy)",
    "completion_gates": "aedc0f6552c23e404645",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1923,7 +1923,7 @@
     "security-review": "9d97ea803c93f39e9b0e",
     "security-review-alternative": "3cfc2cd80ebbf13814d6"
    },
-   "card": "[경로] autopilot-ship · team(thorough) release-setup→security-review→security-review-alternative→release-review→release-review-alternative→deploy→post-deploy-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  방향 잡기 권함: autopilot-ship 작업\n  시작 승인 deploy (autopilot-ship:deploy)",
+   "card": "[경로] autopilot-ship · team(thorough) release-setup→security-review→security-review-alternative→release-review→release-review-alternative→deploy→post-deploy-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  시작 승인 deploy (autopilot-ship:deploy)",
    "completion_gates": "aedc0f6552c23e404645",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1955,7 +1955,7 @@
    "briefs": {
     "package": "c0934e18d94dbc42b3a4"
    },
-   "card": "[경로] autopilot-ship · team(standard) package · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  방향 잡기 권함: autopilot-ship 작업",
+   "card": "[경로] autopilot-ship · team(standard) package · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "e449a08ec812d99fb510",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1975,7 +1975,7 @@
    "briefs": {
     "package": "9353c190d5090b736875"
    },
-   "card": "[경로] autopilot-ship · team(strong) package · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  방향 잡기 권함: autopilot-ship 작업",
+   "card": "[경로] autopilot-ship · team(strong) package · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "e449a08ec812d99fb510",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -1995,7 +1995,7 @@
    "briefs": {
     "package": "de5e845e866998313e85"
    },
-   "card": "[경로] autopilot-ship · team(thorough) package · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  방향 잡기 권함: autopilot-ship 작업",
+   "card": "[경로] autopilot-ship · team(thorough) package · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "e449a08ec812d99fb510",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
@@ -2020,7 +2020,7 @@
     "research-alternative": "c1d836ad538ab8be81c6",
     "review": "01eb217123e829c8086a"
    },
-   "card": "[경로] autopilot-spec · team(standard) frame→frame-alternative→research→research-alternative→review→prd-transaction · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field plan (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-spec · team(standard) frame→frame-alternative→research→research-alternative→review→prd-transaction · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field plan (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "96bf3ba93e2efb023cc9",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "7df3a80b44df5c5f4921",
@@ -2056,7 +2056,7 @@
     "review": "9fb52c8be950a18b7342",
     "review-alternative": "9edfbf3e7e858f8d7d57"
    },
-   "card": "[경로] autopilot-spec · team(strong) frame→frame-alternative→research→research-alternative→review→review-alternative→prd-transaction · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field plan (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-spec · team(strong) frame→frame-alternative→research→research-alternative→review→review-alternative→prd-transaction · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field plan (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "96bf3ba93e2efb023cc9",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "7df3a80b44df5c5f4921",
@@ -2096,7 +2096,7 @@
     "review-alternative": "759231d68bb0d309af20",
     "review-test-gap": "310ec0e3f47812abe55b"
    },
-   "card": "[경로] autopilot-spec · team(thorough) frame→frame-alternative→research→research-alternative→research-assumption→review→review-alternative→review-test-gap→prd-transaction · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field plan (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
+   "card": "[경로] autopilot-spec · team(thorough) frame→frame-alternative→research→research-alternative→research-assumption→review→review-alternative→review-test-gap→prd-transaction · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field plan (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "96bf3ba93e2efb023cc9",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "7df3a80b44df5c5f4921",
@@ -2134,9 +2134,9 @@
     "report": "400bdd3096be215fd35f",
     "test": "57fc8d8e3afa08567222"
    },
-   "card": "[경로] autopilot-code · team(standard) execute→test→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 sd165-code (기존 합류) · 활성 캠페인 1개: sd165-code\n  입력 plan.md·checklist.md ← <cyc> <TMP>/campaigns/<date>_sd165-code/<date>_prior-1/artifacts\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
+   "card": "[경로] autopilot-code · team(standard) execute→test→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field code (preset)\n  캠페인 sd165-code (기존 합류) · 활성 캠페인 1개: sd165-code\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름\n  입력 plan.md·checklist.md ← <cyc> <TMP>/campaigns/<date>_sd165-code/<date>_prior-1/artifacts\n  자동 선택에서 Codex owner의 workspace-write가 선택되면: <WORKTREE-SCOPE-ADVISORY>.",
    "completion_gates": "066508ccd6fbc97d04a0",
-   "composed_recipe": "e6fb98d11487bbb3e0fe",
+   "composed_recipe": "a907bd30d77c638655dd",
    "conditional_extensions": "1c35f287e42041098273",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -2188,17 +2188,17 @@
   },
   "prior:lab-eval:full": {
    "briefs": {
-    "eval-run": "34bc1de5fdd29af87ff1",
+    "eval-run": "83aed90487aed1432d1c",
     "independent-verify": "a8bdf7b4b0c6596593fc",
-    "media": "d7a1ec30fe44d938b33f",
-    "metrics": "580cc90f22c9f175ef61",
+    "media": "7cfa5cc925ece70d3344",
+    "metrics": "bf54ad3c34aa8107b027",
     "publish": "52c851d5192cf4025716",
     "report": "f83bf68f0ae4fd5d7907",
     "sync": "0b5c4791b8a64412c1ee"
    },
-   "card": "[경로] autopilot-lab · team(standard) eval-run→metrics→media→report→independent-verify→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 sd165-lab (기존 합류) · 활성 캠페인 2개: sd165-lab, sd165-code",
+   "card": "[경로] autopilot-lab · team(standard) eval-run→metrics→media→report→independent-verify→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 sd165-lab (기존 합류) · 활성 캠페인 2개: sd165-lab, sd165-code\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "fe8d1120c6efbc775cbc",
-   "composed_recipe": "2e161cb0085b2eb7e78e",
+   "composed_recipe": "d1196b002ed4030a0e44",
    "conditional_extensions": "a72ac988a99a64e7987a",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -2213,10 +2213,10 @@
     "sync"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
+    "eval-run": "7b8e6c427c2c67d13b6a",
     "independent-verify": "1e8ece653945873d0352",
-    "media": "76d12982784a2a2b16a2",
-    "metrics": "b646e9c8ffef5599d29d",
+    "media": "e071bfc1edeb30cd5fcc",
+    "metrics": "31d340c43ff0f2df80c4",
     "publish": "9ce87d1c081d1cf44cd9",
     "report": "c5338d03cfaa2c36f993",
     "sync": "17fadd8b3141167375be"

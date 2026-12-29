@@ -271,6 +271,17 @@ class CompletionReadinessProjectionTest(unittest.TestCase):
         self.assertEqual((result.state, result.outcome, result.reason),
                          ("pending", "succeeded", "registered-follow-through-pending"))
 
+    def test_settled_cancellation_waits_for_executor_owner_completion(self):
+        work = POLICY.RegisteredWorkObservation(
+            "att-cancelled-owner",
+            POLICY.AttemptDecision("cancelled", "settle-cancellation", "execution-boundary",
+                                   "cancelled-by-parent"),
+            "quiescent", "cancelled-by-parent", owner_completion_state="pending",
+            pane_relation="executor", delivery_state="not-required", cancellation_settled=True,
+        )
+        result = POLICY.completion_readiness(self.pane(bound_work=(work,)))
+        self.assertEqual(result.state, "pending")
+
     def test_parent_readiness_follows_exact_delivery_and_not_closure(self):
         decision = POLICY.AttemptDecision(
             "succeeded", "advance", "completion-controller", "registry-closed")

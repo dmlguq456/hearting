@@ -116,18 +116,21 @@ class ResetAwareCapacityTests(unittest.TestCase):
         self.assertIsNone(C._headroom([expired], self.now))
 
     def test_gate_and_scarcity_fallback_use_actual_quota(self):
+        # ②: the gate reads the time-adjusted score -- a window resetting in
+        # minutes lifts proportionally instead of gating until the instant.
         late = C._headroom([(90, self.now + 600, 5 * self.hour)], self.now)
         early = C._headroom([(88, self.now + 6 * 24 * self.hour, self.week)], self.now)
         policy = {"primary": ["codex", "claude"], "relief": [], "last_resort": []}
         states = {"codex": "ok", "claude": "ok"}
         options = {"strategy": "balanced", "usage_gate_used_percent": 85}
         self.assertGreater(late, 15)
-        self.assertTrue(C.is_gated({"codex": late}, "codex", usage_gate_used_percent=85))
-        for claude in (60, early):
-            # A healthy peer wins first. When both candidates are gated, 12% of
-            # actual quota still beats 10%, regardless of their adjusted order.
+        self.assertEqual(C.raw_headroom({"codex": late}, "codex"), 10)
+        self.assertFalse(C.is_gated({"codex": late}, "codex", usage_gate_used_percent=85))
+        self.assertTrue(C.is_gated({"codex": early}, "codex", usage_gate_used_percent=85))
+        for claude in (60,):
+            # A healthy peer wins over a genuinely gated candidate.
             with self.subTest(claude_score=claude):
-                scores = {"codex": late, "claude": claude}
+                scores = {"codex": early, "claude": claude}
                 chosen, _, _, _ = C.select(policy, states, {}, C.HARNESSES, scores, **options)
                 self.assertEqual(chosen, "claude")
 
@@ -195,6 +198,17 @@ class SharedCacheFallbackTests(unittest.TestCase):
 
     def _cache(self):
         return C._usage_cache()
+
+    def test_cached_scores_read_the_cache_and_never_probe(self):
+        # The `[경로]` harness line reads what is already known: the manual setting and the cache.
+        with mock.patch.object(C.urllib.request, "urlopen", side_effect=AssertionError("probed")), \
+                mock.patch.object(C, "_claude_capacity_reading", return_value=(None, None)):
+            self.assertEqual(C.cached_scores(now=1000.0), {"claude": None, "codex": None, "opencode": None})
+            self._cache().record("codex", {"windows": [["5h", 76, None]]})
+            self.assertEqual(round(C.cached_scores()["codex"]), 24)
+            with mock.patch.dict(os.environ, {"HARNESS_CAPACITY_SCORES": "claude:93,opencode:0"}):
+                scores = C.cached_scores()
+        self.assertEqual((scores["claude"], scores["opencode"]), (93.0, 0.0))
 
     def test_live_probe_writes_through_and_reports_live(self):
         payload = {"rate_limit": {"primary_window": {"used_percent": 76.0},
@@ -599,7 +613,7 @@ class CapacityPolicyTests(unittest.TestCase):
         self.assertEqual((chosen, band, promoted), ("opencode", "relief", True))
 
     def test_unknown_gauges_are_excluded_from_every_band(self):
-        # Hardened after the 2026-08-10 incident: treating an absent/stale
+        # Treating an absent/stale
         # gauge as a neutral 50 silently redirected owners onto a
         # user-exhausted harness. rank_band excludes unknown gauges from
         # eligibility entirely, so with every gauge unknown no band has a

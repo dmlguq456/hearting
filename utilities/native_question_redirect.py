@@ -31,12 +31,15 @@ each hook carries it as it is:
 Registered workers and native subagents do nothing here.
 
 A Hearting question record holds one question, so a call's questions are registered one record
-each, with `origin: "native-question-tool"`. A single-choice question keeps its choices, its
-recommendation (a label ending `(권장)` or `(Recommended)`) and its secrecy, and each option's
-description goes with its choice (the board draws it under the choice's name; 11-27 design 가),
-not into the question's text. A multi-select question or one with a preview is written as a text
-question the person answers in words, with its options and their descriptions listed. A secret
-question keeps the secret answer form. One too large with its descriptions goes without them.
+each, with `origin: "native-question-tool"`. A question keeps its choices, its recommendation (a
+label ending `(권장)` or `(Recommended)`) and its secrecy, and each option's description goes with
+its choice (the board draws it under the choice's name; 11-27 design 가), not into the question's
+text. A multi-select question (Claude `multiSelect`, OpenCode `multiple`) keeps them too, with
+`multi` (12-11, the person: "복수선택 옵션도 가능하게"; several of its labels may be recommended);
+an earlier release wrote it as a text question, and that open record is still the same question.
+One with a preview is written as a text question the person answers in words, with its options and
+their descriptions listed. A secret question keeps the secret answer form. One too large with its
+descriptions goes without them.
 
 Usage (stdin: the harness payload):
   native_question_redirect.py --claude|--codex   print the PreToolUse deny JSON when refused
@@ -142,24 +145,34 @@ def _line(option: dict, number: int | None, *, detail: bool) -> str:
 
 
 def build(rows: list, *, detail: bool = True) -> dict:
-    """`{text, choices, recommend, descriptions, secret}` for one Hearting question (`recommend` is
-    1-based or None; `descriptions` maps a choice to its option's description, None when there is
-    none or `detail` is off). Several rows make the one text question an earlier release wrote."""
+    """`{text, choices, recommend, descriptions, secret, multi}` for one Hearting question (`recommend`
+    is 1-based or None, a list of them when a multi-select question recommends several; `descriptions`
+    maps a choice to its option's description, None when there is none or `detail` is off). Several
+    rows make the one text question an earlier release wrote."""
     only = rows[0] if len(rows) == 1 else None
     secret = bool(only and only["secret"])
     if not only and any(row["secret"] for row in rows):
         raise Unfit("question-secret-among-several")
-    if (only is not None and not only["multi"] and 1 <= len(only["options"]) <= MAX_CHOICES
+    if (only is not None and 1 <= len(only["options"]) <= MAX_CHOICES
             and not any(option["preview"] for option in only["options"])):
         labels = [_RECOMMENDED.sub("", option["label"]).strip() or option["label"]
                   for option in only["options"]]
         if len(set(labels)) == len(labels):
-            recommend = next((index + 1 for index, option in enumerate(only["options"])
-                              if _RECOMMENDED.search(option["label"])), None)
+            recommended = [index + 1 for index, option in enumerate(only["options"])
+                           if _RECOMMENDED.search(option["label"])]
+            # One recommendation, as always; a multi-select question keeps each of its several (12-11).
+            recommend = (recommended if only["multi"] and len(recommended) > 1
+                         else recommended[0] if recommended else None)
             described = {label: option["description"] for label, option in zip(labels, only["options"])
                          if detail and option["description"]}
             return {"text": only["question"], "choices": labels, "recommend": recommend,
-                    "descriptions": described or None, "secret": secret}
+                    "descriptions": described or None, "secret": secret, "multi": only["multi"]}
+    return _listed(rows, detail=detail, secret=secret)
+
+
+def _listed(rows: list, *, detail: bool, secret: bool = False) -> dict:
+    """The rows as one text question, its options listed (a multi-select one marked): a question with a
+    preview, several in one record (an earlier release), and a multi-select one as an earlier release wrote it."""
     blocks = []
     for index, row in enumerate(rows, 1):
         title = (f"Q{index}. " if len(rows) > 1 else "") + row["question"]
@@ -168,24 +181,29 @@ def build(rows: list, *, detail: bool = True) -> dict:
         lines = [title] + [_line(option, number, detail=detail)
                            for number, option in enumerate(row["options"], 1)]
         blocks.append("\n".join(lines))
-    return {"text": "\n\n".join(blocks), "choices": [], "recommend": None, "descriptions": None, "secret": secret}
+    return {"text": "\n\n".join(blocks), "choices": [], "recommend": None, "descriptions": None,
+            "secret": secret, "multi": False}
 
 
 def _key(built: dict) -> tuple:
     """`human_wait_state._question_key` of the record this build would register."""
     import human_wait_state as HWS
     return HWS._question_key({"detail": {"questions": [{
-        "question": built["text"], "choices": built["choices"], "is_other": True, "is_secret": built["secret"]}]}})
+        "question": built["text"], "choices": built["choices"], "is_other": True, "is_secret": built["secret"],
+        "multi": bool(built.get("multi"))}]}})
 
 
 def _keys(rows: list) -> set:
     """This call's same-question candidates: its record with and without the option descriptions, and
-    the text an earlier release wrote (each description a `- choice: words` line after the question)."""
+    the text an earlier release wrote (each description a `- choice: words` line after the question; a
+    multi-select question as a text question listing its options, 12-11)."""
     builds = [build(rows, detail=detail) for detail in (True, False)]
     words = builds[0]["descriptions"] or {}
     if words:
         builds.append(dict(builds[0], text="\n".join([builds[0]["text"]] + [
             f"- {choice}: {words[choice]}" for choice in builds[0]["choices"] if choice in words])))
+    if builds[0]["multi"]:
+        builds += [_listed(rows, detail=detail, secret=builds[0]["secret"]) for detail in (True, False)]
     return {_key(built) for built in builds}
 
 
@@ -221,9 +239,11 @@ def _item(row, same: set) -> dict:
         raise Unfit("question-shape")
     for detail in (True, False):
         built = build([row], detail=detail)
+        recommend = built["recommend"]
         item = {"text": built["text"], "choices": built["choices"], "descriptions": built["descriptions"],
-                "recommended": built["recommend"] - 1 if built["recommend"] else None,
-                "secret": built["secret"], "same": same}
+                "recommended": ([number - 1 for number in recommend] if isinstance(recommend, list)
+                                else recommend - 1 if recommend else None),
+                "secret": built["secret"], "multi": built["multi"], "same": same}
         try:
             HWS._message_detail(item)
             return item

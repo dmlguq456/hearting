@@ -36,7 +36,10 @@ service catalog observation and records the original request in the receipt.
 V2's shared service owns credentials, configuration,
 sessions, permissions, and tool execution. Dispatch clients use the normal
 service discovery path without linking or copying `opencode.db`; V1 retains
-its isolated worker home and read-only legacy auth link. For V2 Go usage,
+its isolated worker home and read-only legacy auth link. A V1 worker can seed a
+private copy of installed plugin packages whose declared dependencies match the
+lock. When the copy is unavailable, OpenCode sets up the packages in the worker
+home. For V2 Go usage,
 Hearting reads the active OpenCode OAuth first, then an OpenCode Go API key
 only when that OAuth credential is absent, with legacy auth.json as the
 compatibility tier. A present credential rejection is never bypassed.
@@ -111,8 +114,8 @@ no shim is installed at the harness root. Export `AGENT_HOME` to the installed
 root for release behavior, or to a checkout/worktree to use that tree as the
 active runtime.
 
-If the memory prompt hook is unavailable, record `recall` or `skip` with
-`preflight.sh recall-gate <cwd> ...`.
+If the memory prompt hook is unavailable, search memory with
+`preflight.sh recall <query> [cwd] [session-id]`.
 
 | Need | Command |
 |---|---|
@@ -206,14 +209,14 @@ runtime config is written.
 | research claim verify | Tool-contract check: `adapters/opencode/bin/preflight.sh claim-verify --check <claim>` verifies that `OPENCODE_CLAIM_VERIFY_CMD` or `AGENT_CLAIM_VERIFY_CMD` provides an external verification command before using `roles/units/research/claim-verify.md`. Exit 69 means no provider is configured |
 | design post-write verification | `core/HOOKS.md` defines the invariant; run `adapters/opencode/bin/preflight.sh design <file>` after design HTML writes |
 | design visual harness | Tool-contract check: `adapters/opencode/bin/preflight.sh visual-harness <file.html>` runs the adapter-owned render/screenshot/console wrapper. Inspect the reported screenshot before claiming visual completion. Do not project Claude Design MCP files into OpenCode |
-| memory injection | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh memory [cwd]` once per session and re-emits the cached block on every model call, because a system-transform block only lives for the one call it decorates; run it manually when plugins are unavailable |
-| memory candidate exposure and deeper retrieval | OpenCode captures the current user prompt in plugin memory, runs `preflight.sh candidates` once for that turn, and re-emits the result on every model call of the turn (see ADAPTATION "Delivery channel"). The result is capsule-only, active current-project/global, and bounded to three headlines/IDs and 600 UTF-8 bytes. The same-turn message ID flows into the mutation gate. The prompt is never written to disk and is dropped at `session.deleted`. The model decides relevance and reads full records; explicit `recall` remains available for deeper search and `recall-gate` for hook recovery |
+| memory injection | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh memory [cwd] [session-id]` once per session, again after a compaction, and re-emits the cached block on every model call, because a system-transform block only lives for the one call it decorates; run it manually when plugins are unavailable |
+| memory candidate exposure and deeper retrieval | OpenCode captures the current user prompt in plugin memory, runs `preflight.sh candidates` once for that turn, and re-emits the result on every model call of the turn (see ADAPTATION "Delivery channel"). The result is capsule-only, active current-project/global, and bounded to two headlines/IDs and 600 UTF-8 bytes. The same-turn message ID goes into the receipt, which no material change waits on. The prompt is never written to disk and is dropped at `session.deleted`. The model decides relevance and reads full records; explicit `recall` remains available for deeper search and after a hook failure; `recall-gate` can record that decision. |
 | oncall briefing injection | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh briefing [cwd]`; run it manually when plugins are unavailable |
 | loop guidance | `adapters/opencode/bin/preflight.sh loop-info <oncall|note|study|drill|runtime-watch>` reports whether a loop has an OpenCode manual contract, unsupported executable projection, or missing native implementation; `note` is application-owned and the harness exposes only the optional app-neutral `artifact-sink` port |
 | capability mapping | `adapters/opencode/bin/preflight.sh capability-info <capability>` reports OpenCode's native Skill/command realization and instruction-only or tool-contract status; root Skill compatibility references are not projected and report `compat_reference=not-projected` |
 | model role mapping | `adapters/opencode/bin/preflight.sh role <portable-role>` resolves portable model roles through OpenCode adapter environment variables |
 | mode mapping | `adapters/opencode/bin/preflight.sh mode-info <family/mode>` reports whether a mode is portable, tool-contract, or unsupported for OpenCode; tool-contract and unsupported adapter-coupled modes include machine-readable `tool_contract`, optional `tool_contract_check`, `runtime_surface`, and `fallback` fields |
-| memory sync | None at `session.idle` (D-82). `mem.py` exchanges in the background after writes and stale reads; `session.compacted` empties the candidate display history. No automatic distiller (D-78) |
+| memory sync | None at `session.idle` (D-82). `mem.py` exchanges in the background after writes and stale reads; A compaction keeps the candidate display history. No automatic distiller (D-78) |
 | memory store | `tools/memory/{mem.py,protocol_v2.py,git_exchange_v2.py,sync_v2.py}` are runtime-neutral |
 | permission model | OpenCode native `permission` config (`allow`/`ask`/`deny` per tool, per-agent override); adapter documents recommended rules, not a harness guard replacement |
 | statusline | OpenCode 2 TUI footer is native; outside the session shell the official `prompt.footer.status` slot adds Hearting's answer wait (`◑답 대기 N`), open route and waiting session-tidy result from `utilities/human_wait_state.py --statusline` (the helper Claude's status line reads); under the shell the panel shows them and the slot draws nothing. No user shell statusline script |
@@ -379,18 +382,17 @@ role`, while route-bound registered work carries one of these sealed profiles:
 
 | Model profile | OpenCode realization | Granularity |
 |---|---|---|
-| `deep` | configured **balanced-deep** tier (its declared variant, `xhigh`) | collapsed (`collapsed-deep-to-balanced-deep`): OpenCode declares no deep tier, and the shipped `dispatch-defaults.yaml` keeps OpenCode out of the deep band, so it takes deep work only when explicitly requested (`--owner opencode`, `--pin`) |
-| `balanced-deep` | configured balanced-deep tier (variant `xhigh`) | distinct |
-| `balanced` | configured light tier (variant `max`) | collapsed to `light` (`collapsed-balanced-to-light`) |
-| `light` | configured light tier (variant `max`) | distinct |
-| `mini` | configured mini tier (the light model, variant `high`, one step below light) | distinct variant; lifecycle/micro-only, substantive dispatch-depth-1/2 work is rejected |
-| `top` | configured balanced-deep tier | collapsed to `balanced-deep` (`collapsed-top-to-balanced-deep`): this account has no model above it, so a route that sealed the `top` exception profile for its owner (or, at `strong`+, a person-named depth-2 stage worker or review/verification leg) still runs here, typed as a demotion; the wrapper refuses `top` without that route, and no `--model` override runs under the `top` label. `--inherit-model-settings` follows the rule every adapter shares: it is refused while `CFG_MAIN_SESSION_ONLY_MODELS` names a model, and the shipped file declares none, so it is accepted here. A user copy that declares the key gets the same main-session-only refusal as Claude and Codex (receipt `main_session_only_policy=declared|absent`) |
+| `deep` | none | off: automatic choice passes OpenCode over and a start that names it is refused (`profile-not-set`). Only where no other harness is connected does it run, on `balanced-deep`, reported as `collapsed-deep-to-balanced-deep` |
+| `balanced-deep` | configured balanced-deep model / `max` | distinct |
+| `balanced` | configured balanced model / `max` | the same model and variant as `balanced-deep` |
+| `light` | configured light model / `max` | distinct |
+| `mini` | the light model / `high` (one step below light) | distinct variant; lifecycle/micro-only, substantive dispatch-depth-1/2 work is rejected |
+| `top` | none | off. The profile can collapse to `balanced-deep` when OpenCode runs alone. Pin a top model or `:top` only when the person names it (`profile-not-set` when off). A user-declared `CFG_MAIN_SESSION_ONLY_MODELS` reserves its models from ordinary background selection, capacity alternatives and inheritance, with the same sealed profile and named pin paths as the other adapters |
 
 The portable policy assigns `balanced-deep` to quick one-shot conduction and `deep` to
-every standard+ owner. OpenCode preserves those sealed labels, but its current
-runtime realization maps both to the configured balanced-deep tier and reports that
-reduced granularity explicitly. A route can choose another OpenCode model once with
-`compose --pin <owner|frame|worker>=opencode:<provider/model>[@<variant>]`; the
+every standard+ owner. The shipped OpenCode table runs the first and leaves the second
+to another harness. A route can choose another OpenCode model once with
+`compose --pin <owner|frame|worker|review>=opencode:<provider/model>[@<variant>]`; the
 wrapper then reports `model_source=pin`.
 
 Non-route role compatibility overrides remain explicit and config-derived:
@@ -515,7 +517,7 @@ records as live. See [V2 Shell](https://opencode.ai/v2/docs/tools/#shell) and
 
 ## Runtime compaction tidy
 
-Hearting records the exact native session's compaction boundary only. Native compact hooks add no card instructions, card or memory request, clear, or automatic continuation. Registered workers retain their separate stage-ledger flush and re-anchor behavior.
+Hearting records the exact native session's compaction boundary only. Native compact hooks add no card instructions, card or memory request, clear, or automatic continuation; a main session's compaction gets at most one line asking for the summary in the declared non-English language, when there is one. Registered workers retain their separate stage-ledger flush and re-anchor behavior.
 
 Manual `정리만` / `--no-clear` saves the card and queues memory work while retaining the conversation. It does not shrink context or prevent native automatic compaction.
 

@@ -64,7 +64,7 @@ class NativeSessionTest(unittest.TestCase):
     def test_v2_command_uses_cwd_and_provider_model_variant_syntax(self):
         with unittest.mock.patch.object(runtime.opencode_runtime, "is_v2", return_value=True):
             argv = runtime.command(self.args, "ses_native")
-        self.assertNotIn("--standalone", argv)
+        self.assertIn("--standalone", argv)
         self.assertIn("--session", argv)
         self.assertIn("ses_native", argv)
         self.assertEqual(argv[argv.index("--model") + 1], "opencode-go/glm-5.3-flash")
@@ -74,19 +74,6 @@ class NativeSessionTest(unittest.TestCase):
         with unittest.mock.patch.object(runtime.opencode_runtime, "is_v2", return_value=True):
             argv = runtime.command(self.args, "")
         self.assertEqual(argv[argv.index("--model") + 1], "opencode-go/glm-5.3-flash#high")
-        self.args.opencode_standalone = True
-        with unittest.mock.patch.object(runtime.opencode_runtime, "is_v2", return_value=True):
-            argv = runtime.command(self.args, "")
-        self.assertIn("--standalone", argv)
-        self.assertEqual(argv[argv.index("--model") + 1], "opencode-go/glm-5.3-flash#high")
-
-    def test_supervisor_accepts_the_internal_standalone_worker_mode(self):
-        args = fixture.supervisor.parser().parse_args([
-            "--runtime-harness", "opencode", "--opencode-standalone",
-            "--worktree", str(self.root), "--jobs", str(self.root / "jobs.log"),
-            "--parent-attempt-id", "att-native",
-        ])
-        self.assertTrue(args.opencode_standalone)
 
     def test_v2_stream_without_terminal_event_uses_native_wait_and_exact_session(self):
         self.program("event('step_start', part={})\n"
@@ -97,6 +84,21 @@ class NativeSessionTest(unittest.TestCase):
         self.assertEqual(result["session_id"], "ses_native")
         self.assertEqual(result["result"], "answer")
         self.assertEqual(result["subtype"], "success")
+
+    def test_the_first_model_part_is_announced_once_for_the_launchers_early_watch(self):
+        marker = {"type": "dispatch.supervisor.model-response", "parent_attempt_id": "att-native"}
+        self.program("event('step_start', part={})\n"
+                     "event('text', part={'text':'answer'})\n"
+                     "event('tool_use', part={'tool':'bash'})\n")
+        with unittest.mock.patch.object(runtime.opencode_runtime, "is_v2", return_value=True):
+            runtime.run_turn(self.args, "question", emit=self.events.append)
+        self.assertEqual([row for row in self.events if row.get("type") == marker["type"]], [marker])
+        self.events.clear()
+        self.args.model_answer_announced = False
+        self.program("event('step_start', part={})\nevent('step_finish', part={'reason':'stop'})\n")
+        with unittest.mock.patch.object(runtime.opencode_runtime, "is_v2", return_value=True):
+            runtime.run_turn(self.args, "question", emit=self.events.append)
+        self.assertEqual([row for row in self.events if row.get("type") == marker["type"]], [])
 
     def test_a_turns_steps_add_up_to_its_token_usage_counters_only(self):
         self.program("event('step_start', part={})\n"
@@ -370,7 +372,8 @@ event('step_finish', part={'reason':'stop'})
         self.assertEqual([json.loads(x) for x in (self.root/'trace').read_text().splitlines()],
                          [[None, 'first'], ['ses_native', 'second']])
         self.assertEqual([e['type'] for e in self.events],
-                         ['dispatch.supervisor.session', 'tool_use', 'dispatch.supervisor.session', 'tool_use'])
+                         ['dispatch.supervisor.session', 'dispatch.supervisor.model-response', 'tool_use',
+                          'dispatch.supervisor.session', 'tool_use'])  # announced once per supervisor process
         self.assertNotIn('private', json.dumps(self.events))
 
     def test_direct_and_resumed_native_processes_inherit_the_final_config_override(self):
@@ -807,6 +810,40 @@ paced('step_finish', part={'reason':'stop'})
                 self.turn(ordinary_owner_turn=True)
         self.assertGreater(time.monotonic() - started, self.WINDOW)
 
+    def test_zero_output_turn_times_out_even_when_activity_is_uncertain(self):
+        # No event ever binds a session, so the real monitor stays uncertain and
+        # its quiet window never opens; the turn must still end at turn_timeout.
+        from foreground_activity import ActivityObservation, ActivityWindow
+        self.program("from pathlib import Path\nimport os\nPath('pid').write_text(str(os.getpid()))\ntime.sleep(10)\n")
+        activity = ActivityWindow(
+            lambda: ActivityObservation(True, True, ("opencode-session-unobserved",)),
+            window_seconds=self.WINDOW, sample_seconds=0.05)
+        with mock.patch("foreground_activity.owner_turn_activity", return_value=activity):
+            started = time.monotonic()
+            with self.assertRaisesRegex(self.supervisor.SupervisorError, "opencode-turn-timeout"):
+                self.turn(ordinary_owner_turn=True)
+        self.assertLess(time.monotonic() - started, 5)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / "pid").read_text()), 0)
+
+    def test_periodic_payload_progress_survives_past_the_window_when_uncertain(self):
+        from foreground_activity import ActivityObservation, ActivityWindow
+        self.program(
+            "event('step_start', part={})\n"
+            "time.sleep(.3)\n"
+            "event('text', part={'text':'done'})\n"
+            "time.sleep(.3)\n"
+            "event('step_finish', part={'reason':'stop'})\n"
+        )
+        activity = ActivityWindow(
+            lambda: ActivityObservation(True, True, ("opencode-session-unobserved",)),
+            window_seconds=self.WINDOW, sample_seconds=0.05)
+        with mock.patch("foreground_activity.owner_turn_activity", return_value=activity):
+            started = time.monotonic()
+            result, code = self.turn(ordinary_owner_turn=True)
+        self.assertGreater(time.monotonic() - started, self.WINDOW)
+        self.assertEqual((result["result"], code), ("done", 0))
+
 
 class SharedControllerTest(unittest.TestCase):
     def setUp(self):
@@ -976,7 +1013,7 @@ assert owner['session_id'] == session, owner
 Path('resource-owner.json').write_text(json.dumps(owner))
 event('text', part={'text':'artifact: -\\nverdict: PASS\\nblocker: none'})
 event('step_finish', part={'reason':'stop'})
-""")
+""".replace('att-parent', fixture.PARENT))
         command = f.command() + ['--runtime-harness', 'opencode', '--opencode-command',
                                   shlex.join([sys.executable, str(native)])]
         result = subprocess.run(command, input='register full-run in this first turn',

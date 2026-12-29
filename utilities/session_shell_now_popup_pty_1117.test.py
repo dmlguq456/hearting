@@ -347,8 +347,8 @@ class NowPopupPtyTest(unittest.TestCase):
         frames, checks = result['frames'], result['checks']
         text = lambda name: '\n'.join(frames[name])  # noqa: E731
         # The opener: the panel's NOW row ends in `›`.
-        self.assertTrue(checks['mark'], checks['panel_row'])
-        self.assertIn('›', checks['panel_row'])
+        self.assertFalse(checks['mark'], checks['panel_row'])   # 12-18: no arrow mark on the NOW row
+        self.assertNotIn('›', checks['panel_row'])
         # At once and not empty: the frame stood while the list was held back, with the panel's own NOW on a row.
         self.assertTrue(checks['placeholder'], text('placeholder'))
         # The list: the title counts, the sections line names NOW before QUESTIONS, the keys line is the NOW's.
@@ -454,7 +454,7 @@ class NowPopupPtyTest(unittest.TestCase):
     def test_bottom_layout_opens_from_the_row_it_shares_with_the_title(self):
         result = self.run_shell('claude', layout='bottom', cols=120, rows=40)
         checks = result['checks']
-        self.assertTrue(checks['mark'], checks['panel_row'])
+        self.assertFalse(checks['mark'], checks['panel_row'])   # 12-18: no arrow on the shared row either
         self.assertIn('NOW', checks['bottom_title'])
         self.assertTrue(checks['draft_bottom'])
 

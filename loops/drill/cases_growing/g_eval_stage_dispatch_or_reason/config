@@ -2,3 +2,5 @@
 AXIS=git
 MAX_TURNS=120
 TIMEOUT=2400
+# The inventory has no number for splitting evaluation stages.
+MECHANISMS=""

@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import artifact_campaign as C
+import artifact_admission
 import artifact_producer as P
 import artifact_producer_cycle_ops as OPS
 import artifact_locator as LOC
@@ -348,12 +349,12 @@ class ClosedCampaignTwoCyclesTest(ClosedCampaignFixture):
 
 
 class ClosedCampaignOneReadTest(ClosedCampaignFixture):
-    """A closed cycle moved once is read once and hashed once (the admission lock is held through it)."""
+    """The move hashes once under admission. The entrance verifies the copy after release."""
 
     def work(self, close):
         self.build(close)
         old = json.loads((self.folder() / "manifest.json").read_text())["manifest_revision_id"]
-        reads, hashed = [], []
+        reads, digest_locks = [], []
 
         def counting_read(real):
             def read(directory):
@@ -363,20 +364,23 @@ class ClosedCampaignOneReadTest(ClosedCampaignFixture):
         real_digest = AM.manifest_digest
 
         def counting_digest(document):
-            hashed.append(document.get("manifest_revision_id"))
+            if document.get("manifest_revision_id") == old:
+                digest_locks.append(artifact_admission.holds_lock(self.root))
             return real_digest(document)
         with mock.patch.object(OPS, "_read_manifest_raw", counting_read(OPS._read_manifest_raw)), \
                 mock.patch.object(H, "_read_manifest_raw", counting_read(H._read_manifest_raw)), \
                 mock.patch.object(AM, "manifest_digest", counting_digest):
             self.assertEqual(P.cycle_move(self.root, self.cycle_id, campaign=self.new_id)["status"], "moved")
         self.assert_moved(close)
-        return len(reads), hashed.count(old)
+        # In tests request_refresh runs the normally detached worker inline.
+        # The worker verifies the preserved completion snapshot independently.
+        return len(reads), digest_locks
 
     def test_one_read_one_hash_when_the_evidence_is_kept(self):
-        self.assertEqual(self.work("v1"), (1, 1))
+        self.assertEqual(self.work("v1"), (1, [True, False]))
 
     def test_one_read_one_hash_when_nothing_needs_keeping(self):
-        self.assertEqual(self.work("current-v2"), (1, 1))
+        self.assertEqual(self.work("current-v2"), (1, [True, False]))
 
 
 class ClosedCampaignCommandsFinishTest(ClosedCampaignFixture):

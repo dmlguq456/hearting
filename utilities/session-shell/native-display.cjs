@@ -82,7 +82,7 @@ function observe(harness, lines, sid) {
 // under the lowest input box (a rule that may carry the session's name, a `❯` prompt row, a rule). A screen
 // without that box, such as the Ctrl+O transcript, conceals nothing, and only a
 // complete contiguous match counts; the previous record covers the paint in flight.
-function claudeStatusRows(lines,sid,record) {
+function claudeStatusRows(lines,sid,record,cellWidth=s=>s.length) {
   if(!sid||!record||record.session_id!==sid)return new Set();
   const rule=s=>/^─{8,}$/.test(String(s).trim());
   // A named session carries its name in the box's upper border: rule glyphs, one
@@ -91,10 +91,16 @@ function claudeStatusRows(lines,sid,record) {
     const m=String(s).trim().match(/^(─+) [^─]*\S[^─]* (─+)$/);
     return !!m&&m[1].length+m[2].length>=8;
   };
+  // A name as long as the box is wide (one Claude took from a long first message) leaves a rule glyph or
+  // two, or none before it: the row is the border by being as wide as the lower one, over the prompt row.
+  const filled=(s,bottom)=>{
+    const row=String(s).trimEnd();
+    return /^(?:─+)? [^─]*\S[^─]* ─+$/.test(row)&&cellWidth(row)+8>cellWidth(String(bottom).trimEnd());
+  };
   const upper=s=>rule(s)||named(s);
   let bottom=-1;
   for(let y=lines.length-2;y>=1&&bottom<0;y--)if(rule(lines[y])){
-    let top=y-1;while(top>=0&&!upper(lines[top]))top--;
+    let top=y-1;while(top>=0&&!upper(lines[top])&&!(/^❯/.test(String(lines[top+1]))&&filled(lines[top],lines[y])))top--;
     if(top>=0&&top<y-1&&/^❯/.test(String(lines[top+1])))bottom=y;
     else return new Set();
   }
@@ -175,18 +181,26 @@ function hiddenFooterRows(...args){return footerConcealment(...args).rows;}
 // OpenCode: its bottom bar is the row with `ctrl+p commands` among the last three, and the row right above it that
 // opens with the working folder; without that row nothing is covered.
 // Claude's rows are the ones its recorded status text fills (`claudeStatusRows`).
-function footerRows(harness,lines){
+function codexSeparator(line){return !line.trim()||/^─+$/.test(line.trim());}
+function footerRows(harness,lines,sid){
   const n=lines.length,from=Math.max(0,n-4);
   const help=s=>/(?:^|\s)\? for shortcuts(?:\s|$)/.test(s||'')||/(?:\^c|ctrl\+c) copy · enter copy & follow · esc clear/i.test(s||'');
   if(harness==='codex'){
-    const rows=Array.from({length:n},(_,y)=>lines[y]||''),filled=s=>/\S/.test(s);
+    const rows=Array.from({length:n},(_,y)=>lines[y]||'');
     const uuid='[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',idStatus=new RegExp('^ +'+uuid+'(?: [\\u2800-\\u28ff])? · ','i'),idFirst=new RegExp('^ +'+uuid,'i');
     let top=-1;for(let y=n-1;y>=0&&top<0;y--)if(/^›/.test(rows[y].trim()))top=y;
     if(top<0)return [];
-    const tail=[];for(let y=top+1;y<n;y++)if(filled(rows[y]))tail.push(y);
+    const tail=[];for(let y=top+1;y<n;y++)if(!codexSeparator(rows[y]))tail.push(y);
     // The footer block: the rows after the composer's closing blank row, when there is one.
     let first=tail.length;while(first>0&&(first===tail.length||tail[first]-tail[first-1]===1))first--;
     const block=tail.slice(first);
+    // A thread-id-only status line has no separator after the UUID.
+    // Require the selected ID and a gap after the draft before replacing it.
+    const y=block[0];
+    if(y>=from&&y>top+1&&codexSeparator(rows[y-1])&&idFirst.test(rows[y])&&
+       rows[y].trim().replace(/ [\u2800-\u28ff]$/u,'')===sid&&
+       (block.length===1||block.length===2&&(help(rows[y+1])||/^ +← for agents(?:\s|$)/.test(rows[y+1]))))
+      return [y];
     if(block.length===2&&block[0]>=from&&help(rows[block[1]])&&!help(rows[block[0]])
        &&/^ {2}[\p{L}\p{N}~.\/]/u.test(rows[block[0]])&&(!idFirst.test(rows[block[0]])||idStatus.test(rows[block[0]])))return [block[0]];
     if(block.length===1&&block[0]>=from&&idStatus.test(rows[block[0]]))return [block[0]];
@@ -201,6 +215,69 @@ function footerRows(harness,lines){
     return out;
   }
   return [];
+}
+
+// Codex paints the shortcut with the empty composer, even during an active
+// turn. Read the native rows, never the panel or the last idle observation.
+// A narrow footer can drop the hint. In that case require a dim placeholder
+// and a recognizable status line. A draft or a menu wins over stale help.
+function codexComposer(terminal) {
+  const buffer=terminal.buffer.active;
+  if(buffer.viewportY!==buffer.baseY)return null;
+  const row=y=>buffer.getLine(buffer.baseY+y);
+  const text=y=>row(y)?.translateToString(true)||'';
+  let y=terminal.rows-1;
+  const bottom=Math.max(0,y-5);
+  while(y>=bottom&&!text(y).trim())y--;
+  if(y<=bottom)return null;
+  const help=text(y),hint=/^ *← for agents(?: · |(?= +|$))/.exec(help);
+  const status=s=>/^ +[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?: |$)/i.test(s);
+  if(!hint&&!status(help)&&!/^ +\? for shortcuts(?: |$)/.test(help))return null;
+  // The prompt ends in one separator, followed by an optional status
+  // row and the help line. Do not treat a second draft line as status.
+  const p=codexSeparator(text(y-1))?y-2:y-3;
+  if(p<bottom||!codexSeparator(text(p+1))||!/^›(?: |$)/.test(text(p)))return null;
+  const prompt=row(p);
+  for(let col=1;col<terminal.cols;col++){
+    const cell=prompt.getCell(col);
+    if(cell?.getChars().trim()&&!cell.isDim())return {empty:false};
+  }
+  if(!hint&&!text(p).slice(1).trim())return null;
+  return {empty:true,y,mask:hint?.[0].length||0};
+}
+// The picker replaces the composer and ends with its own keyboard hints.
+function codexModelPicker(terminal, sessionOnly) {
+  const buffer=terminal.buffer.active;
+  if(buffer.viewportY!==buffer.baseY)return false;
+  const line=i=>buffer.getLine(buffer.baseY+i)?.translateToString(true)||'';
+  let last=terminal.rows-1;
+  while(last>0&&!line(last).trim())last--;
+  const hint=line(last).trim();
+  if(!/^enter (?:select|default|session)(?: · s session)? · esc back$/.test(hint)||sessionOnly&&!hint.includes(' · s session'))return false;
+  const lines=Array.from({length:last},(_,i)=>line(i));
+  const option=lines.findLastIndex(row=>/^› \d+\. /.test(row.trimStart()));
+  if(option<0)return false;
+  const title=lines.slice(0,option).findLastIndex(line=>/^(?:Select Model(?: and Effort)?|Select Reasoning Level for .+|Advanced Reasoning)$/.test(line.trim()));
+  if(title<0)return false;
+  const cell=buffer.getLine(buffer.baseY+title)?.getCell(lines[title].search(/\S/));
+  return !!cell?.isBold();
+}
+// /model also confirms the choice above the composer when the footer shows only the thread ID.
+function codexModelNotice(terminal, lines, sid) {
+  if(!sid)return null;
+  const prompt=lines.findLastIndex(line=>/^›(?: |$)/.test(line));
+  if(prompt<0)return null;
+  const last=lines.slice(0,prompt).findLastIndex(line=>!codexSeparator(line));
+  const pattern=/^• Model changed to ([\w./:-]{1,128})(?: (none|minimal|low|medium|high|xhigh|max|ultra|persistent|default))?(?: (?:standard|fast))?(?: for (?:this session only|this conversation))?$/;
+  const text=lines[last]?.trim()||'';
+  const at=text.startsWith('• ')?last:/^ {2,}\S/.test(lines[last]||'')?last-1:-1;
+  if(at<0)return null;
+  const match=(at===last?text:lines[at].trim()+' '+text).match(pattern);
+  if(!match||!codexComposer(terminal)?.empty)return null;
+  const [footer]=footerRows('codex',lines,sid);
+  if(footer===undefined||lines[footer].trim().split(/\s+/)[0]!==sid)return null;
+  const dot=terminal.buffer.active.getLine(terminal.buffer.active.baseY+at)?.getCell(lines[at].indexOf('•'));
+  return dot?.isDim()?{model:match[1],effort:match[2]||''}:null;
 }
 // Spec rule 49 (d): the one narrow-width judgment. Beside the native area an open panel
 // folds by itself when the native area would be left under NATIVE_MIN columns, and opens
@@ -273,6 +350,8 @@ function publisher(directory, identity) {
     const fields={};
     for(const key of ['model','effort'])if(values[key]===null||typeof values[key]==='string')
       fields[key]=values[key]===null?null:values[key].slice(0,128).replace(/[\x00-\x1f\x7f]/g,'');
+    if(values.upgrade_reason===null||typeof values.upgrade_reason==='string')
+      fields.upgrade_reason=values.upgrade_reason===null?null:values.upgrade_reason.slice(0,48).replace(/[^a-z-]/g,'');
     if(values.context_percent===null||Number.isFinite(values.context_percent)&&values.context_percent>=0&&values.context_percent<=100)
       fields.context_percent=values.context_percent;
     const raw=JSON.stringify({schema:'hearting-native-display-v1',
@@ -288,4 +367,4 @@ function titleSequence(title) {
   const text=[...String(title).replace(/[\x00-\x1f\x7f-\x9f]/g,'')].slice(0,1024).join('');
   return '\x1b]2;'+text+'\x07';
 }
-module.exports={layout,fold,foldRows,NATIVE_MIN,REOPEN_MARGIN,observe,firstLine,hiddenFooterRows,footerConcealment,footerRows,claudeStatusRows,blockHeight,titleSequence,publisher};
+module.exports={layout,fold,foldRows,NATIVE_MIN,REOPEN_MARGIN,observe,firstLine,hiddenFooterRows,footerConcealment,footerRows,codexComposer,codexModelPicker,codexModelNotice,claudeStatusRows,blockHeight,titleSequence,publisher};

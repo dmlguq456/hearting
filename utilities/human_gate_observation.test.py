@@ -439,9 +439,14 @@ class PendingWaitTest(unittest.TestCase):
         self.assertIs(H._generation_candidates(view), H._generation_candidates(candidate_view))
 
     def test_cached_generation_does_not_turn_damaged_handover_into_parent_authority(self):
+        """The seat's ledger still names who took over; once another session started there it no longer can."""
         state_home, instant, wait, candidate_view = self._handed_over_owner_fixture()
         snapshot_path = state_home / "hearting/session-tidy/handover/fixture-seat.json"
         original = snapshot_path.read_bytes()
+        ledger = state_home / "hearting/session-tidy/sessions/fixture-seat.jsonl"
+        recorded = ledger.read_bytes()
+        followed = recorded + (json.dumps({"ts": instant, "harness": "claude", "sid": "next-session",
+                                           "event": "start", "source": "clear"}) + "\n").encode()
         with mock.patch.dict("os.environ", {"XDG_STATE_HOME": str(state_home)}), \
                 mock.patch.object(H, "pending_human_waits", return_value=[wait]):
             self._assert_wait_owners(H.read_answer_waits(jobs_paths=[self.jobs], now=instant),
@@ -454,9 +459,10 @@ class PendingWaitTest(unittest.TestCase):
                     else:
                         del damaged["bindings"][0]["attempt"]
                     snapshot_path.write_text(json.dumps(damaged), encoding="utf-8")
-                    for offset in (1, 2):
+                    for offset, rows, owner in ((1, recorded, ("new-parent", "claude")), (2, followed, (None, None))):
+                        ledger.write_bytes(rows)
                         self._assert_wait_owners(
-                            H.read_answer_waits(jobs_paths=[self.jobs], now=instant + offset), None, None)
+                            H.read_answer_waits(jobs_paths=[self.jobs], now=instant + offset), *owner)
                     snapshot_path.write_bytes(original)
                     self._assert_wait_owners(
                         H.read_answer_waits(jobs_paths=[self.jobs], now=instant + 3), "new-parent", "claude")

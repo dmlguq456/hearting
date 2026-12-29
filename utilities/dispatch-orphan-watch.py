@@ -194,11 +194,12 @@ def _finish_recovery(args, *, clock=time.monotonic, sleep=time.sleep) -> bool:
     A failed cleanup hands the exact obligation to the existing parent queue;
     preserving supervisor state makes a failed handback recoverable on restart.
 
-    When every owned attempt ended normally with PASS and only Hearting's own
-    settlement remains, the notice waits for the same settling ceiling the join
-    uses (SETTLING_NOTICE_SECONDS), is never recorded when settlement finishes
-    first, and past that ceiling is the ordinary attention notice. Anything else -- an open row, a live or unknown process --
-    is noticed at once, as before.
+    When every attempt that still owes something handed over its own result and only
+    Hearting's own settlement remains -- its processes draining, the cleanup proof, the
+    completion record -- the notice waits for the same settling ceiling the join uses
+    (SETTLING_NOTICE_SECONDS), is never recorded when settlement finishes first, and past
+    that ceiling is the ordinary attention notice. Anything else -- an open row, a death
+    without a result, an unknown process -- is noticed at once, as before.
     """
     from dispatch_completion_join import SETTLING_NOTICE_SECONDS
     from dispatch_supervision import materialize, settlement_only
@@ -286,11 +287,14 @@ def recover_waiting_continuation(args) -> bool | None:
     if outcome not in {"closed", "already-terminal"}:
         materialize(Path(args.jobs), {args.attempt_id}, reason="supervisor-exited")
         return False
-    from parent_next_directive import entrypoint
+    from dispatch_seat_handover import holder_environment
+    from parent_next_directive import RUNTIME_READER_ENV, entrypoint
     result = subprocess.run([
         sys.executable, entrypoint(args.agent_home, "utilities/capability-route.py"),
         "start", "--route", binding.route_file, "--jobs", str(args.jobs),
-    ], text=True, capture_output=True, check=False, timeout=300)
+    ], text=True, capture_output=True, check=False, timeout=300,
+        # This watcher was started under the session that launched it; the holder may have changed.
+        env={**holder_environment(current, args.jobs), RUNTIME_READER_ENV: "1"})
     receipts = []
     for line in result.stdout.splitlines():
         try:
@@ -359,6 +363,36 @@ def reconcile_exact_exit(args) -> int:
     return orphan_result.returncode or 70
 
 
+def _park_unobservable_close(args, result) -> bool:
+    """End the close watch for children whose identity this observer cannot confirm.
+
+    Asking again only repeats the same answer, so the watch stops. Nothing is
+    signalled or changed; the reason goes to the existing parent notice
+    (`process-unverifiable`, which grants no action) and to this watch's log.
+    The notice is what lets the watch end: while it cannot be recorded, the
+    watch keeps its ordinary pass and records it on a later one, as a recovery
+    notice is retried.
+    """
+    import route_parent_close
+    if not route_parent_close.unobservable_pending(result):
+        return False
+    children = sorted(result["unobservable_attempts"])
+    try:
+        from dispatch_supervision import materialize
+        materialize(Path(args.jobs), {args.attempt_id, *children}, reason="process-unverifiable")
+    except Exception as exc:  # noqa: BLE001 -- named once, then retried on the next pass
+        if not getattr(args, "close_notice_failed", False):
+            print(f"orphan-close-notice-unrecorded attempt_id={args.attempt_id} reason={exc}",
+                  file=sys.stderr, flush=True)
+            args.close_notice_failed = True
+        return False
+    print(f"orphan-close-unobservable attempt_id={args.attempt_id} "
+          f"children={','.join(children)} reason=identity-unconfirmable-from-this-namespace",
+          file=sys.stderr, flush=True)
+    args.close_parked = True
+    return True
+
+
 def watch(args) -> int:
     import route_parent_close
     registry = RegistryObservation(args.jobs, args.attempt_id, attempt_record)
@@ -371,6 +405,8 @@ def watch(args) -> int:
             result = route_parent_close.recover_attempt(args.jobs, metadata)
             if result and result.get("state") == "cancelled":
                 _remove_supervisor_state(args)
+                return 0
+            if _park_unobservable_close(args, result):
                 return 0
             follow_installed_release(args)
             time.sleep(args.interval)
@@ -447,10 +483,14 @@ def main(argv=None) -> int:
         try:
             _resume_batch_duties(args.jobs)
             result = watch(args)
+            if getattr(args, "close_parked", False):
+                return result
             _status, metadata = attempt_record(args.jobs, args.attempt_id)
             import route_parent_close
             if route_parent_close.row_requested(metadata, args.jobs):
                 closing = route_parent_close.recover_attempt(args.jobs, metadata)
+                if _park_unobservable_close(args, closing):
+                    return result
                 if not closing or closing.get("state") != "cancelled":
                     follow_installed_release(args)
                     time.sleep(args.interval)

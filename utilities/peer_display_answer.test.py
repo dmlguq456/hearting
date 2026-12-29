@@ -16,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import human_wait_state as state  # noqa: E402
+import peer_obligations  # noqa: E402
 import work_intent  # noqa: E402
 
 SECRET_NOTE = "It answers a question asked as secret: use it, but do not repeat it in your replies or reports."
@@ -45,7 +46,7 @@ class QuestionAnswerLine(unittest.TestCase):
                 signal, envelope = self.f.ask(harness, "line-" + harness)
                 self.f.submit(envelope, "네, 그렇게 하세요")
                 calls, ref, row = self.f.courier(signal)
-                self.assertEqual(calls, ["↳ 질문에 답함: 네, 그렇게 하세요"])
+                self.assertEqual(calls, ["↳ 질문에 답함: 네, 그렇게 하세요 (PRIVATE-QUESTION-SENTINE…)"])
                 shown = calls[0]
                 for noise in ("HEARTING_RECEIPT", "runtime-from", "request=S4:", "ref=", "sid=", "pane=",
                               "Hearting notice", "required_action"):
@@ -81,14 +82,14 @@ class QuestionAnswerLine(unittest.TestCase):
         first, first_envelope = self.f.ask("claude", "same-line", text="첫 질문")
         self.f.submit(first_envelope, "네")
         calls, ref1, _row1 = self.f.courier(first)
-        self.assertEqual(calls, ["↳ 질문에 답함: 네"])
+        self.assertEqual(calls, ["↳ 질문에 답함: 네 (첫 질문)"])
         self.f.consume(first, calls[0])
         self.assertEqual(self.source(first)["completion"]["action_id"], "fixture-action")
         self.assertEqual(self.f.peer._read_pending(ref1)["state"], "received")
         second, second_envelope = self.f.ask("claude", "same-line", text="둘째 질문")
         self.f.submit(second_envelope, "네")
         calls, ref2, _row2 = self.f.courier(second)
-        self.assertEqual(calls, ["↳ 질문에 답함: 네"])
+        self.assertEqual(calls, ["↳ 질문에 답함: 네 (둘째 질문)"])
         self.assertNotEqual(ref1, ref2)
         self.assertEqual(self.f.peer._read_pending(ref2)["state"], "queued")
         recipient = {"harness": "claude", "session_id": "same-line"}
@@ -114,7 +115,7 @@ class QuestionAnswerLine(unittest.TestCase):
         plain, plain_envelope = self.f.ask("claude", "line-plain", text="토큰?")
         self.f.submit(plain_envelope, "공개 답")
         calls, _ref, _row = self.f.courier(plain)
-        self.assertEqual(calls, ["↳ 질문에 답함: 공개 답"])
+        self.assertEqual(calls, ["↳ 질문에 답함: 공개 답 (토큰?)"])
         context = self.f.consume(plain, calls[0])
         self.assertIn("공개 답", context)
         self.assertNotIn(SECRET_NOTE, context)
@@ -124,7 +125,7 @@ class QuestionAnswerLine(unittest.TestCase):
         signal, envelope = self.f.ask("claude", "line-unreadable", text="질문")
         self.f.submit(envelope, "SECRET-SENTINEL-VALUE")
         record = self.f.record(signal)
-        self.assertEqual(sweep.delivery_display_text([(self.f.root, [record])]), "↳ 질문에 답함: SECRET-SENTINEL-VALUE")
+        self.assertEqual(sweep.delivery_display_text([(self.f.root, [record])]), "↳ 질문에 답함: SECRET-SENTINEL-VALUE (질문)")
         self.assertFalse(sweep.delivery_holds_secret_answer([(self.f.root, [record])]))
         source = self.source(signal)
         for label, change in (("source gone", lambda: None),
@@ -204,7 +205,7 @@ class QuestionAnswerLine(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertNotIn(answer, calls[0])
             else:
-                self.assertEqual(calls, ["↳ 질문에 답함: " + ("•••" if secret else answer)])
+                self.assertEqual(calls, ["↳ 질문에 답함: " + ("•••" if secret else answer + " (첫 질문)")])
             self.assertEqual(self.f.peer._read_pending(first_ref)["state"], "queued")
             store = peer_obligations.ObligationStore(self.f.root)
             for duty in store.list(kinds={"run-notice"}):
@@ -236,7 +237,11 @@ class QuestionAnswerLine(unittest.TestCase):
                 patch.stop()
         self.assertEqual(len(calls), 1, calls)
         transfer = self.f.peer._read_transfer_record(ref)
-        self.assertNotIn("display", transfer)   # the full form's case: no one-line form was sealed
+        # The full form's case: no one-line form was sealed — except an ordinary
+        # same-line-waiting second answer, whose line now differs by its question
+        # head, so it seals its own one-line form (secret lines stay identical).
+        if secret or case != "same-line-waiting":
+            self.assertNotIn("display", transfer)
         return signal, calls[0], ref, transfer, self.f.bodies[-1]
 
     def assert_pointer(self, signal, window, ref, body, secret="SECRET-SENTINEL-VALUE"):
@@ -600,10 +605,65 @@ class QuestionAnswerLine(unittest.TestCase):
         # OpenCode 2 sends the pointer as a prompt; a person's message lands before that turn's model
         # call, and the call still carries the full text.
         signal, ref, row, body, _other = self.idle("v2-person")
-        result = self.f.opencode_plugin_session("v2-person", {"v2": True, "idles": 4, "deferTurn": True,
-                                                              "personBetween": "the person's message"})
+        # The V2 subscriber marks idle. The next carrier tick saves the pointer,
+        # then the deferred turn observes the person's message before the model call.
+        result = self.f.opencode_plugin_session("v2-person", {
+            "v2": True, "deferTurn": True, "personBetween": "the person's message",
+            "steps": ["idle", "tick", "turn", "idle", "tick"]})
+        self.assertEqual([step["promptAsync"] for step in result["log"]], [0, 1, 1, 1, 1])
+        self.assertEqual([m["text"] for m in result["history"] if m["role"] == "user"],
+                         [row["text"], "the person's message"])
         self.assert_model_calls(result, body, row["text"])
         self.settled(signal, ref)
+
+    def typed_without_the_plugin(self, sid, *, display=True):
+        """An answer the shell window typed into OpenCode while the session ran without this plugin:
+        the text is in the conversation and no prompt callback received it (12-21 10:24)."""
+        self.f.display = display
+        signal, envelope = self.f.ask("opencode", sid, text="질문")
+        self.f.submit(envelope, "적용 (권장)")
+        calls, ref, row = self.f.courier(signal)
+        self.assertEqual((len(calls), row["state"], row["receipt"]), (1, "queued", "claude-pty-prompt-submitted"))
+        # A later pass had already set the unconfirmed transfer aside, as it did that day.
+        store = peer_obligations.ObligationStore(self.f.root)
+        duty = next(item for item in store.list(kinds={"run-notice"})
+                    if (item.get("observation") or {}).get("transfer_ref") == ref)
+        store.update(duty["id"], state="complete", delivery="handed-over", cleanup="complete")
+
+        def said(name, seconds):
+            return {"info": {"id": name, "role": "user", "sessionID": sid,
+                             "time": {"created": (row["handed_over_at"] + seconds) * 1000}},
+                    "parts": [{"type": "text", "text": calls[0]}]}
+        return signal, envelope, ref, said
+
+    def test_an_answer_typed_while_the_plugin_was_absent_is_received_from_the_conversation(self):
+        for host in ("v1", "v2"):
+            for display in (True, False):
+                with self.subTest(host=host, display=display):
+                    sid = "typed-%s-%s" % (host, "line" if display else "full")
+                    signal, envelope, ref, said = self.typed_without_the_plugin(sid, display=display)
+                    # The same line an hour earlier answered another question: it is not this one.
+                    out = self.f.opencode_plugin_session(sid, {
+                        "v2": host == "v2", "steps": ["idle", "tick"],
+                        "history": [said("earlier", -3600), said("typed", 0.2)]})
+                    self.assertEqual(self.f.peer._read_pending(ref)["state"], "received")
+                    self.assertEqual(self.source(signal)["completion"]["action_id"], "fixture-action")
+                    self.assertEqual(state._selected_entry(envelope)["state"], "applied")
+                    self.assertEqual(self.f.record(signal)["state"], "acked")
+                    # Nothing was sent or resumed: the conversation is as it was.
+                    self.assertEqual(out["calls"], {"prompt": 0, "promptAsync": 0})
+                    self.assertEqual([m["id"] for m in out["history"]], ["earlier", "typed"])
+
+    def test_a_line_from_before_the_hand_over_does_not_receive_a_typed_answer(self):
+        for host in ("v1", "v2"):
+            with self.subTest(host=host):
+                sid = "typed-before-" + host
+                signal, _envelope, ref, said = self.typed_without_the_plugin(sid)
+                out = self.f.opencode_plugin_session(sid, {
+                    "v2": host == "v2", "steps": ["idle", "tick"], "history": [said("earlier", -3600)]})
+                self.assertEqual(self.f.peer._read_pending(ref)["state"], "queued")
+                self.assertEqual(self.source(signal)["lifecycle"], "open")
+                self.assertEqual(out["calls"], {"prompt": 0, "promptAsync": 0})
 
     def test_a_failed_guidance_read_keeps_the_saved_guidance_and_holds_a_recovery_resume(self):
         # The reader fails right before a resume. A row the pass just saved keeps the guidance its
@@ -785,6 +845,8 @@ class QuestionAnswerLine(unittest.TestCase):
     def test_an_ordinary_answers_full_form_is_unchanged(self):
         for harness, case in self.CASES:
             with self.subTest(harness=harness, case=case):
+                if case == "same-line-waiting":
+                    continue  # heads differ now: the second ordinary answer seals its own line form
                 signal, window, ref, transfer, body = self.deliver(harness, case, "공개 답", False)
                 self.assertNotIn("body_ref", transfer)
                 self.assertEqual(window, body + "\n\n(runtime-from: runtime [?] Hearting runtime ; ref=" + ref + ")")
@@ -792,6 +854,171 @@ class QuestionAnswerLine(unittest.TestCase):
                 context = self.f.consume(signal, window)
                 self.assertNotIn(SECRET_NOTE, context)
                 self.assertEqual(self.source(signal)["completion"]["action_id"], "fixture-action")
+
+
+class CodexQuestionAnswerDelivery(unittest.TestCase):
+    def setUp(self):
+        import codex_queue_delivery
+        import codex_queue_dispatch
+        from fixtures.message_questions import MessageQuestionFixture
+
+        self.f = self.enterContext(MessageQuestionFixture())
+        self.f.hold_projection_lock()
+        self.signal, self.envelope = self.f.ask("codex", "answer-thread", choices=["Proceed"])
+        self.turn_id = "fixture-turn"
+        self.turn_status = "inProgress"
+        self.queue_observed = False
+        self.queued = []
+        self.writes = []
+        self.steer_error = None
+        self.status_after_refusal = "inProgress"
+        self.fail_refusal_read = False
+        self.enterContext(mock.patch.object(codex_queue_delivery, "_rpc", side_effect=self.rpc))
+        self.enterContext(mock.patch.object(codex_queue_delivery, "_known_consumed", return_value=None))
+        self.enterContext(mock.patch.object(codex_queue_dispatch, "resolve_queue_socket",
+                                            return_value=self.f.root / "fixture.sock"))
+
+    def rpc(self, endpoint, method, params, **_kwargs):
+        self.assertEqual(endpoint, self.f.root / "fixture.sock")
+        self.assertEqual(params["threadId"], self.signal["session_id"])
+        if method == "thread/queue/list":
+            self.queue_observed = True
+            return {"data": self.queued}
+        if method == "thread/turns/list":
+            if self.fail_refusal_read and self.writes and self.writes[-1][0] == "turn/steer":
+                from codex_queue_delivery import QueueDeliveryError
+
+                self.fail_refusal_read = False
+                raise QueueDeliveryError("queue-rpc-transport-failed:thread/turns/list", ambiguous=True)
+            # A turn can begin after the courier assembles its bundle, before native submission.
+            status = self.turn_status if self.queue_observed else "completed"
+            return {"data": [{"id": self.turn_id, "status": status}]}
+        self.writes.append((method, params))
+        if method == "turn/steer":
+            self.assertEqual(params["expectedTurnId"], self.turn_id)
+            if self.steer_error is not None:
+                self.turn_status = self.status_after_refusal
+                raise self.steer_error
+            return {"turnId": self.turn_id}
+        if method == "thread/queue/add":
+            self.queued.append({"id": "queued-fixture", **params})
+            return {"queuedSubmission": self.queued[-1]}
+        self.fail("unexpected native write " + method)
+
+    def courier(self, *, answer=True, notice=False):
+        from session_notice import notify
+
+        if answer:
+            self.assertEqual(self.f.submit(self.envelope, "Proceed")["state"], "submitted")
+        delivery_id = None
+        if notice:
+            record = notify("codex", self.signal["session_id"], key="question-answer:unsealed-fixture",
+                            subject="Fixture notice", text="An ordinary notice", jobs=self.f.jobs)
+            if not answer:
+                delivery_id = record["delivery_id"]
+        _, ref, row = self.f.courier(self.signal, codex_rpc=self.rpc, delivery_id=delivery_id)
+        return ref, row
+
+    def assert_writes(self, ref, *methods):
+        self.assertEqual([method for method, _ in self.writes], list(methods))
+        for _, params in self.writes:
+            self.assertEqual(params["clientUserMessageId"], "delivery-peer-" + ref)
+
+    def test_active_answer_steers_once_and_only_exact_receipt_closes_question(self):
+        ref, row = self.courier()
+        self.assertEqual((row["state"], row["receipt"]), ("queued", "native-steer-accepted"))
+        self.assert_writes(ref, "turn/steer")
+        self.assertEqual(self.f.peer.deliver_pending_codex(ref)["reason"], "native-steer-accepted")
+        message = self.writes[0][1]["input"][0]["text"]
+        self.f.consume(self.signal, message, sid="another-thread")
+        self.assertEqual(state._find_message(self.signal["id"])["lifecycle"], "open")
+        self.assertEqual(state._selected_entry(self.envelope)["state"], "submitted")
+
+        self.f.consume(self.signal, message)
+        row = self.f.peer._read_pending(ref)
+        self.assertEqual((row["state"], row["receipt"]), ("received", "exact-peer-ref"))
+        self.assertEqual(self.f.record(self.signal)["state"], "acked")
+        self.assertEqual(state._find_message(self.signal["id"])["lifecycle"], "answered")
+        self.assertEqual(state._selected_entry(self.envelope)["state"], "applied")
+        self.assertEqual(self.f.peer.deliver_pending_codex(ref)["status"], "received")
+        self.assert_writes(ref, "turn/steer")
+
+    def test_ordinary_notice_keeps_the_active_turn_queue(self):
+        ref, row = self.courier(answer=False, notice=True)
+        self.assertEqual(row["receipt"], "native-queue-behind-active-turn")
+        self.assert_writes(ref, "thread/queue/add")
+
+    def test_mixed_batch_keeps_the_active_turn_queue(self):
+        ref, row = self.courier(notice=True)
+        self.assertEqual(len(row["producer_binding"]["records"]), 2)
+        self.assertEqual(row["receipt"], "native-queue-behind-active-turn")
+        self.assert_writes(ref, "thread/queue/add")
+
+    def test_batch_of_two_sealed_answers_steers_as_one_input(self):
+        second, envelope = self.f.ask("codex", self.signal["session_id"], text="Continue?")
+        self.assertEqual(self.f.submit(envelope, "Continue", action="fixture-second")["state"], "submitted")
+        ref, row = self.courier()
+        self.assertEqual(len(row["producer_binding"]["records"]), 2)
+        self.assert_writes(ref, "turn/steer")
+        self.f.consume(self.signal, self.writes[0][1]["input"][0]["text"])
+        for signal in (self.signal, second):
+            self.assertEqual(state._find_message(signal["id"])["lifecycle"], "answered")
+            self.assertEqual(self.f.record(signal)["state"], "acked")
+
+    def test_answer_to_idle_thread_keeps_the_queue_and_is_never_promoted_later(self):
+        self.turn_status = "completed"
+        ref, row = self.courier()
+        self.assertEqual(row["receipt"], "native-queue-accepted")
+        self.turn_status = "inProgress"
+        self.assertEqual(self.f.peer.deliver_pending_codex(ref)["reason"], "native-queue-behind-active-turn")
+        self.assert_writes(ref, "thread/queue/add")
+
+    def assert_refused_steer_queues_once(self, turn_status, reason):
+        from codex_queue_delivery import QueueDeliveryError
+
+        self.status_after_refusal = turn_status
+        self.steer_error = QueueDeliveryError("queue-rpc-refused:turn/steer:-32600:" + reason)
+        ref, row = self.courier()
+        self.assertEqual(row["state"], "queued")
+        self.assert_writes(ref, "turn/steer", "thread/queue/add")
+        self.assertEqual(self.writes[0][1]["input"], self.writes[1][1]["input"])
+        self.assertEqual(self.f.peer.deliver_pending_codex(ref)["status"], "queued")
+        self.assert_writes(ref, "turn/steer", "thread/queue/add")
+        self.assertEqual(state._find_message(self.signal["id"])["lifecycle"], "open")
+        self.f.consume(self.signal, self.queued[0]["input"][0]["text"])
+        self.assertEqual(self.f.peer._read_pending(ref)["receipt"], "exact-peer-ref")
+        self.assertEqual(state._find_message(self.signal["id"])["lifecycle"], "answered")
+        self.assertEqual(state._selected_entry(self.envelope)["state"], "applied")
+
+    def test_turn_ending_before_steer_queues_once(self):
+        self.assert_refused_steer_queues_once("completed", "no active turn")
+
+    def test_expected_turn_mismatch_queues_once(self):
+        self.assert_refused_steer_queues_once("inProgress", "expected turn mismatch")
+
+    def test_refused_steer_queues_once_when_the_turn_refresh_times_out(self):
+        self.fail_refusal_read = True
+        self.assert_refused_steer_queues_once("completed", "no active turn")
+
+    def test_fallback_rechecks_answer_authority_after_steer_refusal(self):
+        from codex_queue_delivery import QueueDeliveryError
+
+        self.steer_error = QueueDeliveryError("queue-rpc-refused:turn/steer:-32600:expected turn mismatch")
+        current = state.message_answer_submission_current
+        with mock.patch.object(state, "message_answer_submission_current",
+                               side_effect=lambda binding: not self.writes and current(binding)):
+            ref, row = self.courier()
+        self.assertEqual((row["state"], row["receipt"]), ("unverified", "native-steer-inflight"))
+        self.assert_writes(ref, "turn/steer")
+
+    def test_ambiguous_steer_does_not_add_a_queue_item(self):
+        from codex_queue_delivery import QueueDeliveryError
+
+        self.steer_error = QueueDeliveryError("response-lost", ambiguous=True)
+        ref, row = self.courier()
+        self.assertEqual((row["state"], row["receipt"]), ("unverified", "native-steer-inflight"))
+        self.f.peer.deliver_pending_codex(ref)
+        self.assert_writes(ref, "turn/steer")
 
 
 if __name__ == "__main__":

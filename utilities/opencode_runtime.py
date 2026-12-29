@@ -45,6 +45,10 @@ MAX_SHELL_TASK_REFRESH = 64
 # other provider's ``unknown`` stays unknown until a real request succeeds, so
 # automatic placement does not select it (an explicit choice still runs).
 PROBED_PROVIDERS = frozenset({"opencode-go"})
+# What `classify_usage_rejection` and a `provider.auth` error give: the account or
+# its key was refused, not one model.
+ACCOUNT_REFUSAL_REASONS = frozenset({"credential-expired", "authentication-rejected",
+                                     "subscription-missing"})
 # OpenCode 2 reports provider failures by type, without a numeric status.
 # Only an authentication type is a confirmed rejection; the rest are transient.
 TYPED_TRANSIENT_ERRORS = {
@@ -372,6 +376,42 @@ def _deadline_opener(deadline):
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), Handler, NoRedirect())
 
 
+def read_service_record(*, environ=None):
+    """Return ``(record, read_generation, generation)`` for the shared V2 service.json.
+
+    ``read_generation`` is the stat identity captured at the moment the record
+    was read; ``generation`` is a zero-argument callable returning the file's
+    current stat identity, so a caller can re-check after a later exchange
+    that the record did not change by comparing against ``read_generation``.
+    Raises FileNotFoundError when the file is absent and ValueError/OSError
+    when present but unusable (foreign uid, oversize, changed while reading,
+    not a JSON object). The record carries the service password: callers keep
+    it in-process only, never in returns or logs.
+    """
+    env = os.environ if environ is None else environ
+    home = Path(env.get("HOME") or Path.home())
+    state = Path(env.get("XDG_STATE_HOME") or home / ".local/state")
+    path = state / "opencode" / "service.json"
+
+    def generation():
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_size > MAX_AUTH_BYTES):
+            raise ValueError("service record unavailable")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    before = generation()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(MAX_AUTH_BYTES + 1)
+    if len(raw) > MAX_AUTH_BYTES:
+        raise ValueError("service record unavailable")
+    service = json.loads(raw)
+    if generation() != before or not isinstance(service, dict):
+        raise ValueError("service record unavailable")
+    return service, before, generation
+
+
 def read_model_catalog(*, directory=None, environ=None, deadline=None):
     """Read the existing V2 service's catalog without starting or refreshing it.
 
@@ -393,23 +433,8 @@ def read_model_catalog(*, directory=None, environ=None, deadline=None):
     unknown = {"state": "unknown", "source": source, "models": (), "variants": {},
                "observed_at": None}
 
-    def generation():
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_size > MAX_AUTH_BYTES):
-            raise ValueError("service record unavailable")
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
     try:
-        before = generation()
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            raw_service = stream.read(MAX_AUTH_BYTES + 1)
-        if len(raw_service) > MAX_AUTH_BYTES:
-            return unknown
-        service = json.loads(raw_service)
-        if generation() != before or not isinstance(service, dict):
-            return unknown
+        service, before, generation = read_service_record(environ=env)
     except FileNotFoundError:
         return unknown if is_v2(resolve_binary(environ=env), environ=env) else None
     except (OSError, ValueError):
@@ -1098,24 +1123,24 @@ def model_reference(model: str | None, variant: str | None) -> str | None:
 def run_argv(*, binary: str = "opencode", cwd: str | None = None,
              agent: str | None = None, model: str | None = None,
              variant: str | None = None, session: str | None = None,
-             title: str | None = None, pure: bool = False,
-             standalone: bool = False,
+             title: str | None = None, pure: bool = False, output: str = "json",
              version: tuple[int, int, int] | None = None) -> list[str]:
     """Build a run command while preserving the V1 spelling and V2 cwd contract.
 
     The caller supplies ``cwd`` to ``Popen``/the shell. V2 removed ``--dir`` and
     ``--variant``; a V2 model variant is part of ``provider/model#variant``.
-    ``standalone`` is opt-in and has no effect on V1 or existing callers.
+    A V2 run always gets its own private server: a run that finds no shared service starts it, and
+    that service keeps the run's config home and cwd for every window the person opens later.
     """
     modern = is_v2(binary, version=version)
     result = [binary, "run"]
-    if modern and standalone:
+    if modern:
         result.append("--standalone")
     if not modern and pure:
         result.append("--pure")
     if not modern and cwd:
         result += ["--dir", cwd]
-    result += ["--format", "json"]
+    result += ["--format", output]
     if agent:
         result += ["--agent", agent]
     if session:
@@ -1176,6 +1201,22 @@ def credential_store_present(*, db_path: str | Path | None = None, environ=None)
         return con.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='credential' LIMIT 1"
         ).fetchone() is not None
+    except (OSError, sqlite3.Error):
+        return False
+    finally:
+        if con is not None:
+            con.close()
+
+
+def credential_stored(*, environ=None) -> bool:
+    """Whether V2 holds any login, read without its value. ``opencode auth list`` answers the same,
+    but starts the person's shared service from the caller's environment when none is running."""
+    uri = "file:" + quote(str(opencode_db_path(environ).resolve()), safe="/:\\") + "?mode=ro"
+    con = None
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=0.5)
+        return con.execute(
+            "SELECT 1 FROM credential WHERE integration_id IS NOT NULL LIMIT 1").fetchone() is not None
     except (OSError, sqlite3.Error):
         return False
     finally:
@@ -1432,10 +1473,16 @@ def _model_observation(model: str, *, environ=None) -> dict:
         from fleet.collectors import usage_cache
         result = usage_cache.read_provider("opencode", provider, model_id, scope,
                                            credential_generation=generation)
-        if result.get("state") == "unavailable":
-            return result
         general = usage_cache.read_provider("opencode", provider, "*", scope,
                                             credential_generation=generation)
+        if result.get("state") == "unavailable":
+            if not _account_answered_since(result, general):
+                return result
+            # The key or subscription was refused, not this model, and the same
+            # account has answered since. No automatic start can reach the model to
+            # clear the line itself, so the later account answer ends it here.
+            result = {"state": "unknown", "reason": "account-answered-since",
+                      "observed_at": result.get("observed_at")}
         if general.get("state") == "unavailable":
             return general
         # An account-wide success proves authentication, not this model. Only a
@@ -1451,6 +1498,15 @@ def _model_observation(model: str, *, environ=None) -> dict:
         return result
     except Exception:
         return {"state": "unknown", "reason": "availability-cache-unavailable"}
+
+
+def _account_answered_since(refusal: Mapping, general: Mapping) -> bool:
+    """A refusal of the account on one model's line, older than that account's usable line."""
+    if refusal.get("reason") not in ACCOUNT_REFUSAL_REASONS or general.get("state") != "usable":
+        return False
+    refused, answered = refusal.get("observed_at"), general.get("observed_at")
+    return (isinstance(refused, (int, float)) and isinstance(answered, (int, float))
+            and answered > refused)
 
 
 def classify_model_error(error) -> dict:
@@ -1856,20 +1912,66 @@ def record_model_http_result(model: str, status: int, body: bytes | str | dict =
     return {"state": "unknown", "reason": "unclassified-http", "http_status": status}
 
 
-def _record_provider_command() -> int:
-    """Private plugin bridge; reads one bounded JSON value from stdin and prints no body."""
+def release_restart_claim(session_id: str, *, db_path: str | Path | None = None,
+                          environ=None) -> dict:
+    """Clear the mark that lets OpenCode's shared service resume one session by itself.
+
+    V2 sets ``session_v2.time_suspended`` when a session starts working and clears it when the
+    session settles; every start of the shared service resumes each root session still marked, even
+    while another process is running it. A Hearting worker is continued only by Hearting, so its own
+    process clears the mark right after it is set. This is the module's one write to the database:
+    that column of that session, the value OpenCode itself writes when a session settles.
+    """
+    if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(session_id):
+        return {"state": "unknown", "reason": "session-id-invalid"}
+    path = Path(db_path) if db_path is not None else opencode_db_path(environ)
+    connection = None
+    try:
+        # mode=rw never creates a database that is not there.
+        uri = "file:" + quote(str(path.resolve()), safe="/:\\") + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=2)
+        with connection:
+            changed = connection.execute(
+                "UPDATE session_v2 SET time_suspended=NULL WHERE id=? AND time_suspended IS NOT NULL",
+                (session_id,)).rowcount
+        return {"state": "released" if changed else "absent", "reason": None}
+    except (OSError, sqlite3.Error) as exc:
+        return {"state": "unknown", "reason": "database-write-failed", "detail": str(exc)}
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _command() -> int:
+    """Private bridge for the plugin and the loop runners.
+
+    ``run`` becomes the OpenCode run itself, with the prompt on stdin; a provider response is one
+    bounded value on stdin, never printed."""
     import argparse
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("action", choices=("record-provider-response",))
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--status", required=True, type=int)
+    actions = parser.add_subparsers(dest="action", required=True)
+    record = actions.add_parser("record-provider-response", add_help=False)
+    record.add_argument("--model", required=True)
+    record.add_argument("--status", required=True, type=int)
+    release = actions.add_parser("release-restart-claim", add_help=False)
+    release.add_argument("--session", required=True)
+    run = actions.add_parser("run", add_help=False)
+    run.add_argument("--binary", default="opencode")
+    run.add_argument("--model")
+    run.add_argument("--format", choices=("default", "json"), default="default")
     args = parser.parse_args()
+    if args.action == "run":
+        argv = run_argv(binary=args.binary, cwd=os.getcwd(), model=args.model or None, output=args.format)
+        os.execvp(argv[0], argv)
     try:
-        raw = sys.stdin.buffer.read(64 * 1024 + 1)
-        if len(raw) > 64 * 1024:
-            result = {"state": "unknown", "reason": "response-too-large"}
+        if args.action == "release-restart-claim":
+            result = release_restart_claim(args.session)
         else:
-            result = record_model_http_result(args.model, args.status, raw)
+            raw = sys.stdin.buffer.read(64 * 1024 + 1)
+            if len(raw) > 64 * 1024:
+                result = {"state": "unknown", "reason": "response-too-large"}
+            else:
+                result = record_model_http_result(args.model, args.status, raw)
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0
     except Exception:
@@ -1878,7 +1980,7 @@ def _record_provider_command() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_record_provider_command())
+    raise SystemExit(_command())
 
 
 def _table_columns(connection, table):
@@ -2141,12 +2243,23 @@ def _read_v2_shell_tasks(connection, session_id, after_seq=0, refresh_seqs=()):
                 continue
             state = part.get("state") if isinstance(part.get("state"), dict) else {}
             inputs = state.get("input") if isinstance(state.get("input"), dict) else None
-            if not isinstance(inputs, dict) or inputs.get("background") is not True:
+            if not isinstance(inputs, dict):
                 continue
+            # A foreground shell tool is the same native record minus the
+            # background mark: its invocation status is the execution itself
+            # (running, then completed/error with the exit in its metadata),
+            # while a background invocation completes at once and the
+            # session-message shell row owns the execution. Keep both, told
+            # apart by background_requested / the record kind.
+            background_requested = inputs.get("background") is True
             invocation_status = state.get("status")
             if invocation_status in ("streaming", "running"):
                 mutable_seqs.add(seq)
             times = part.get("time") if isinstance(part.get("time"), dict) else {}
+            metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+            exit_code = metadata.get("exit")
+            if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+                exit_code = None
             native_id = part.get("id") or part.get("callID")
             if not isinstance(native_id, str) or not native_id:
                 parse_reasons.append("assistant-shell-native-id-unavailable")
@@ -2155,11 +2268,14 @@ def _read_v2_shell_tasks(connection, session_id, after_seq=0, refresh_seqs=()):
             tasks[task_key] = {
                 "native_id": native_id,
                 "native_id_kind": "assistant-tool-part",
-                "native_record_kind": "assistant-shell-tool-part",
+                "native_record_kind": ("assistant-shell-tool-part" if background_requested
+                                       else "assistant-shell-tool-part-foreground"),
+                "background_requested": background_requested,
                 "call_id": part.get("callID"),
                 "name": "shell",
-                "input": {"command": inputs.get("command"), "background": True},
+                "input": {"command": inputs.get("command"), "background": background_requested},
                 "invocation_status": invocation_status,
+                "exit_code": exit_code,
                 "started_at_ms": times.get("ran") or times.get("created") or created,
                 "start_source": "assistant-shell-part.time.ran|created",
                 "invocation_completed_at_ms": times.get("completed"),
@@ -2244,7 +2360,7 @@ def _read_v1_messages(connection, session_id):
             text = "\n".join(visible)[-MAX_MESSAGE_TEXT:]
         else:
             text = str(data.get("content") or "")[-MAX_MESSAGE_TEXT:]
-        messages.append({"type": role, "seq": None, "text": text,
+        messages.append({"id": message_id, "type": role, "seq": None, "text": text,
                          "created": created, "updated": updated,
                          "completed": (data.get("time") or {}).get("completed")
                          if isinstance(data.get("time"), dict) else None,
@@ -2425,7 +2541,8 @@ def read_session_parts(session_id: str, *, db_path: str | Path | None = None,
     session_message sequence numbers. Each row also carries ``updated``, the
     row's native ``time_updated`` (``None`` when the column is absent), so a
     reader can re-read rows that changed after it saw them. The existing bounded
-    observation API is unchanged.
+    observation API is unchanged. ``created`` is the message's own ``time_created`` (V1: the
+    part's message; ``None`` when the column is absent).
 
     The optional budget arguments leave that default untouched: ``limit`` reads
     at most that many rows after ``after_cursor`` (oldest first; refreshed rows
@@ -2459,6 +2576,7 @@ def read_session_parts(session_id: str, *, db_path: str | Path | None = None,
             if not {"session_id", "type", "seq", "data"}.issubset(columns):
                 return {"state": "unknown", "reason": "session-message-schema-invalid", "parts": []}
             updated = "time_updated" if "time_updated" in columns else "NULL"
+            updated += ",time_created" if "time_created" in columns else ",NULL"
             refresh = sorted({int(v) for v in refresh_cursors if isinstance(v, int) and v >= 0})
             if limit is not None or before_cursor is not None:
                 rows = _bounded_rows(con, "SELECT type,seq,data," + updated + " FROM session_message WHERE session_id=?",
@@ -2472,10 +2590,10 @@ def read_session_parts(session_id: str, *, db_path: str | Path | None = None,
                 where += ")"
                 rows = con.execute("SELECT type,seq,data," + updated + " FROM session_message WHERE " + where +
                                    " ORDER BY seq", params).fetchall()
-            for typ, cursor, raw, changed in rows:
+            for typ, cursor, raw, changed, created in rows:
                 data = _decode_json(raw)
                 result.append({"cursor": cursor, "role": typ, "data": data,
-                               "raw": raw if data is None else None, "updated": changed})
+                               "raw": raw if data is None else None, "updated": changed, "created": created})
             return _parts_result("v2", result, [row[1] for row in rows], after_cursor, limit, before_cursor)
         if v1:
             part_cols = _table_columns(con, "part")
@@ -2488,6 +2606,8 @@ def read_session_parts(session_id: str, *, db_path: str | Path | None = None,
                          "CASE WHEN json_valid(m.data) THEN json_extract(m.data,'$.role') END"
                          if "data" in message_cols else "NULL")
             join = " LEFT JOIN message m ON m.id=p.message_id" if "id" in message_cols else ""
+            # When the message was made (its ``data.time.created``); a part's own times change as it streams.
+            updated += ",m.time_created" if join and "time_created" in message_cols else ",NULL"
             refresh = sorted({int(v) for v in refresh_cursors if isinstance(v, int) and v >= 0})
             if limit is not None or before_cursor is not None:
                 rows = _bounded_rows(con, "SELECT p.rowid," + role_expr + ",p.data," + updated + " FROM part p" + join +
@@ -2502,10 +2622,10 @@ def read_session_parts(session_id: str, *, db_path: str | Path | None = None,
                 where += ")"
                 rows = con.execute("SELECT p.rowid," + role_expr + ",p.data," + updated + " FROM part p" + join +
                                    " WHERE " + where + " ORDER BY p.rowid", params).fetchall()
-            for cursor, role, raw, changed in rows:
+            for cursor, role, raw, changed, created in rows:
                 data = _decode_json(raw)
                 result.append({"cursor": cursor, "role": role, "data": data,
-                               "raw": raw if data is None else None, "updated": changed})
+                               "raw": raw if data is None else None, "updated": changed, "created": created})
             return _parts_result("v1", result, [row[0] for row in rows], after_cursor, limit, before_cursor)
         return {"state": "missing", "reason": "exact-session-not-found", "parts": []}
     except (OSError, sqlite3.Error) as exc:

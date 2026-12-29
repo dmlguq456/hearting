@@ -1236,6 +1236,128 @@ print(json.dumps(out))
         self.assertEqual(observed["work_write"], "ok")
         self.assertIn(observed["git_config_write"], {"EPERM", "EROFS", "EACCES"})
 
+    def test_unit_overlay_preserves_non_git_settings_on_both_start_paths(self):
+        spec = importlib.util.spec_from_file_location(
+            "recordish_unit_supervisor", Path(__file__).with_name("codex-app-server-supervisor.py"))
+        supervisor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(supervisor)
+        folder = self.base / "documents"
+        folder.mkdir()
+        self.route.update(cwd=str(folder), source_commit="unversioned")
+        code_test = self.node("test")
+        cases = [
+            ("linux", "autopilot-code", code_test, False),
+            *[(platform, "unit", {
+                "id": "unit", "unit": unit, "completion_gate": "unit-complete", "commit_expected": False,
+            }, platform == "linux") for platform in ("linux", "darwin") for unit in ("qa/test", "qa/code-review")],
+        ]
+        for platform, capability, node, applies in cases:
+            with self.subTest(platform=platform, unit=node["unit"], capability=capability), \
+                 mock.patch("verification_runtime.sys.platform", platform), \
+                 split_patch("dispatch_contract.launch_repository_identity",
+                             return_value=(str(folder), "non-git")), \
+                 split_patch("dispatch_contract.validated_unversioned_route", return_value=self.route), \
+                 mock.patch.object(profiles, "named_profiles_available", return_value=True), \
+                 mock.patch.object(profiles, "local_verification_available", return_value=True):
+                self.route.update(capability=capability, nodes=[node])
+                self.save()
+                args = self.args("one-shot", worker_type="review", repository_kind="non-git",
+                                 worktree=str(folder), route_node=node["id"], route_file=str(self.route_path))
+                exec_args = shlex.split(self.build_with(args))
+                roots = [value for flag, value in zip(exec_args, exec_args[1:]) if flag == "--add-dir"]
+                expected = profiles.recordish_profile_config(str(folder), roots, str(self.route_path))
+                self.assertIsNotNone(expected)
+                if applies:
+                    expected["permissions"][profiles.RECORDISH_PROFILE_NAME]["network"] = {
+                        **profiles.LOCAL_NETWORK, "domains": {}, "dangerously_allow_all_unix_sockets": False,
+                    }
+                    expected["features"] = {"network_proxy": True}
+                expected_args = profiles.config_arguments(expected)[1::2]
+                actual_args = [value for flag, value in zip(exec_args, exec_args[1:])
+                               if flag == "-c" and value.startswith(("default_permissions=", "permissions.", "features."))]
+                self.assertEqual(actual_args, expected_args)
+
+                app_args = argparse.Namespace(**vars(args), writable_root=roots, network_access=False)
+                supervisor.configure_permission_profiles(app_args, ["codex", "app-server"])
+                self.assertEqual(profiles.config_arguments(app_args.native_permission_profile)[1::2], expected_args)
+
+                # The registered start passes the node through the environment, not an argument.
+                env_args = argparse.Namespace(**{key: value for key, value in vars(args).items()
+                                                 if key != "route_node"},
+                                              writable_root=roots, network_access=False)
+                with mock.patch.dict(os.environ, {"AGENT_ROUTE_NODE": node["id"]}):
+                    supervisor.configure_permission_profiles(env_args, ["codex", "app-server"])
+                self.assertEqual(profiles.config_arguments(env_args.native_permission_profile)[1::2], expected_args)
+
+    def test_darwin_git_unit_keeps_its_existing_profile(self):
+        import verification_runtime as V
+        route = {**self.route, "capability": "unit", "nodes": [
+            {"id": "unit", "unit": "qa/test", "completion_gate": "unit-complete", "commit_expected": False}]}
+        with mock.patch.object(V.sys, "platform", "darwin"), \
+             mock.patch.object(profiles, "local_verification_available", return_value=True):
+            self.assertIsNone(V.local_network_projection(route, "unit", "codex", sandbox="workspace-write"))
+            profile, state = profiles.code_stage_profile_config(
+                str(self.repo), [str(self.base / "art")], "workspace-write", False, route=route, node_id="unit")
+            self.assertIsNone(profile)
+            self.assertEqual(state, "not-applicable")
+
+    def test_native_unit_profile_allows_only_private_tcp_listeners(self):
+        require_native_runtime(self)
+        probe = r"""
+import errno, http.client, json, os, socket, sys, urllib.parse
+
+host_port = int(sys.argv[1])
+
+def connect(address):
+    try:
+        with socket.create_connection(address, timeout=2):
+            return "connected"
+    except OSError as exc:
+        return errno.errorcode.get(exc.errno, type(exc).__name__)
+
+host = connect(("127.0.0.1", host_port))
+outside = connect(("192.0.2.1", 443))
+proxy = urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
+client = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=2)
+client.request("GET", f"http://127.0.0.1:{host_port}/")
+proxy_status = client.getresponse().status
+client.close()
+
+with socket.socket() as server:
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+    with socket.create_connection(server.getsockname(), timeout=2) as caller, server.accept()[0] as peer:
+        caller.sendall(b"x")
+        loopback = peer.recv(1) == b"x"
+print(json.dumps(dict(host=host, outside=outside, proxy=proxy_status, loopback=loopback)))
+"""
+        env = {**os.environ, "CODEX_HOME": str(self.base / "codex-home"), "TMPDIR": str(self.base / "tmp")}
+        Path(env["CODEX_HOME"]).mkdir(mode=0o700)
+        Path(env["TMPDIR"]).mkdir(mode=0o700)
+        with socket.socket() as host_listener:
+            host_listener.bind(("127.0.0.1", 0))
+            host_listener.listen()
+            host_listener.settimeout(.2)
+            for unit in ("qa/test", "qa/code-review"):
+                with self.subTest(unit=unit):
+                    route = {**self.route, "capability": "unit", "nodes": [
+                        {"id": "unit", "unit": unit, "completion_gate": "unit-complete", "commit_expected": False}]}
+                    profile, status = profiles.code_stage_profile_config(
+                        str(self.repo), [str(self.base / "art")], "workspace-write", False, route=route, node_id="unit")
+                    self.assertEqual(status, "applied")
+                    result = subprocess.run(["codex", "sandbox", "-P", profile["default_permissions"],
+                        "-C", str(self.repo), *profiles.config_arguments(profile), "--", sys.executable,
+                        "-c", probe, str(host_listener.getsockname()[1])],
+                        env=env, text=True, capture_output=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    observed = json.loads(result.stdout.strip().splitlines()[-1])
+                    self.assertTrue(observed["loopback"])
+                    self.assertEqual(observed["host"], "ECONNREFUSED")
+                    self.assertIn(observed["outside"], {"ENETUNREACH", "EPERM"})
+                    self.assertEqual(observed["proxy"], 403)
+            with self.assertRaises(TimeoutError):
+                host_listener.accept()
+
 
 if __name__ == "__main__":
     unittest.main()

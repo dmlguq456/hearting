@@ -5,7 +5,9 @@
 # Any missing file, tool or failure is silent and exits 0.
 set -u
 
-HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# This hook has a 5 s limit and runs on every prompt: no dirname/cd subshells.
+HOOK_DIR=${BASH_SOURCE[0]:-$0}
+case $HOOK_DIR in */*) HOOK_DIR=${HOOK_DIR%/*} ;; *) HOOK_DIR=. ;; esac
 AGENT_HOME="${AGENT_HOME:-$("$HOOK_DIR/../utilities/agent-home.sh" 2>/dev/null || true)}"
 
 if [ "${AGENT_SESSION_ROLE:-}" = worker ] \
@@ -18,8 +20,13 @@ if [ "${AGENT_SESSION_ROLE:-}" = worker ] \
   exit 0
 fi
 
-HOOK_DIR="$HOOK_DIR" AGENT_HOME="$AGENT_HOME" python3 -c '
-import json, os, sys, time
+HOOK_DIR="$HOOK_DIR" AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" -c '
+import sys
+# -c puts the working directory (often a network project folder) first on
+# sys.path, so every module lookup would stat it; nothing is imported from it.
+if sys.path and sys.path[0] == "":
+    del sys.path[0]
+import json, os, time
 started = time.monotonic()
 try:
     payload = json.load(sys.stdin)
@@ -53,12 +60,14 @@ try:
     import session_tidy
     # An older session_tidy (a worktree pinned to its release) has no budget.
     budget = getattr(session_tidy, "HUMAN_NOTICE_BUDGET_SECONDS", None)
+    meta = getattr(session_tidy, "prompt_attachment_meta", lambda _: {})(payload)
     session_tidy.run_hook(
         "claude", event, sid, source=text("source"),
         transcript=text("transcript_path"), cwd=text("cwd") or os.getcwd(), emit=emit,
         emit_human=human.append, deferred=deferred,
         render_context=event == "prompt", startup_context=startup,
         prompt_text=text("prompt"),
+        **({"prompt_meta": meta} if meta else {}),
         **({"human_deadline": started + budget} if budget is not None else {}))
 except Exception:
     pass

@@ -148,6 +148,9 @@ campaign or parent does not prevent the next work from starting. Generated
 locator and producer records are bookkeeping, not locks on the files. Recorded
 completion remains a past result, distinct from new completion or execution
 authority. Cleanup leaves running work and deleted payloads alone.
+Deleting `.runtime/deliverables/` only rebuilds the deliverables list. Deleting
+the `deliverable-decisions*.jsonl` pieces drops a person's deliverable decisions
+(confirm, retire, move, add); deleting both rebuilds the list from surviving sources.
 
 Route-child and cycle-route lookups may keep a disposable on-disk index bound
 to the current directory listing digest. Writers maintain it as part of their
@@ -203,7 +206,7 @@ never orders a move or a delete.
 | Folder | Meaning | Disposition class |
 |---|---|---|
 | `analysis_project/` | project source analysis | `C-DUR` |
-| `research/` | topic research and external references | `C-DUR` |
+| `research/` | topic research and external references; `research/<date>_<title>/DISCUSSION.md` is the record of a discussion with the person (`hearting run discuss`) | `C-DUR` |
 | `spec/` | current product/code blueprint | `C-DUR` |
 | `plans/` | implementation cycles | `C-DUR` |
 | `documents/` | document drafts and refinement artifacts | `C-DUR` |
@@ -221,8 +224,9 @@ never orders a move or a delete.
 | `notes/`, `proposals/`, `spec-research-alternative/`, `research-alternative/` | present containers whose owner is not declared — recognized, not adopted | `C-LEG(undeclared-container)` |
 | `.git/`, `.agents/`, `.codex/`, `.probe-*/` | runtime residue that lives beside artifacts without being one | `C-LEG(runtime-residue)` |
 | `_scratch/` | the sole exact census exclusion | `C-SCR` |
-| `README.md`, `index.html`, `all-campaigns.md`, `all-campaigns.html`, `all-spec.md`, `all-spec.html`, `recent-route-reports.md`, `recent-route-reports.html` (files) | derived read entrance that Hearting rewrites (not canonical; not an admission, census or residue input; a same-named file without the generator's `<!-- hearting:artifact-entrance v1 -->` marker stays with its owner: the generator leaves it unchanged and in place) | `C-RT` |
-| `backlog.md`, `backlog-closed.md` (files) | root documents that a person or a session writes (what was put off, `core/ARTIFACT_META.md` `backlog.md`, and the record of the jobs that are done beside it, with the day and the evidence they closed); Hearting only reads them. Not canonical; not an admission, census or residue input, and not entrance files (Hearting does not rewrite them). The older `backlog-closed-*.md` files are read-only history and stay where they are | `C-RT` |
+| `README.md`, `index.html`, `all-deliverables.md`, `all-deliverables.html`, `all-campaigns.md`, `all-campaigns.html`, `all-spec.md`, `all-spec.html`, `recent-route-reports.md`, `recent-route-reports.html` (files) | derived read entrance that Hearting rewrites (not canonical; not an admission, census or residue input; a same-named file without the generator's `<!-- hearting:artifact-entrance v1 -->` marker stays with its owner: the generator leaves it unchanged and in place) | `C-RT` |
+| `backlog.md`, `backlog-closed.md` (files) | root documents that a person or a session writes (what was put off, `core/ARTIFACT_META.md` `backlog.md`, and the record of the jobs that are done beside it, with the day and the evidence they closed); Hearting's readers only read them, and `hearting run backlog add` writes a job into `backlog.md`. Not canonical; not an admission, census or residue input, and not entrance files (Hearting does not rewrite them). The older `backlog-closed-*.md` files are read-only history and stay where they are | `C-RT` |
+| `board.md` (file) | the project's memo board (12-08): a board to skim (12-09) the person and the agents keep together, one line per item under `## ` parts, 60 cells a line, five shown a part, the detail in a file linked at the line's end (`[›](path)`); its first line is that rule as a comment. `hearting run board` prints it as the person sees it, and its `add` and `done` write one line (a line past 60 cells is refused) through the line edits that keep every other byte; the panel's records tab shows its first items, its popup lists it under the summary lines (cut, folded and counted; the file stays as written) and writes the person's edit made with `e` (their copies wait in `.runtime/board-copies/` until saved, and the popup names one not saved). Every write holds `.runtime/board.lock` and keeps the bytes it replaced in `.runtime/board.md.bak`. The same standing as the backlog documents: not canonical, not an admission, census or residue input, not an entrance file | `C-RT` |
 
 The following paths are a sealed-evidence exception set. These exact prefixes
 (and their descendants) or exact files take precedence over their parent
@@ -242,15 +246,18 @@ locator to be declared here.
 | `spec/artifact-path-contract/_internal/research/` | retained artifact-path-contract research evidence | `C-LEG(sealed-evidence)` | `campaigns/2026-09-05_2026-08-24-artifact-knowledge-index-w7/2026-08-24_artifact-path-contract/` |
 | `research/hermes-agent/.gitignore` | retained research repository-control evidence | `C-LEG(sealed-evidence)` | `campaigns/2026-09-05_2026-08-24-artifact-knowledge-index-w7/2026-06-29_hermes-agent/` |
 
-**Write cutover.** The legacy `C-DUR` buckets above (`analysis_project/`, `research/`, `spec/`, `plans/`, `documents/`, `experiments/`, `designs/`) are writable only while the producer cutover is inactive (`.runtime/artifact-producer/v1/cutover.json` absent). Once activated by the approval package, normal process outputs, except small-work daily records, land under a cycle's `campaigns/<campaign-locator>/<cycle-locator>/artifacts/`; cycle-bound internal support may also use that exact cycle's `_internal/<non-empty-valid-relative-locator>`. These are actual cycle-relative paths, with no move or alias between them. IDs are issued by `begin` before the first write, and `artifact_producer.py check-write` is the location judgment (legacy top level, `shared/`, campaign records, unknown cycles, containment) a writer may call; no hook calls it. Finalizing a cycle records its completion at that moment and does not lock it: a finalized cycle's files can still be written, edited, moved or deleted (artifact-path-contract §45 D-123). The approval-gated follow-ups run through `utilities/artifact_cutover.py`: `migrate-delta`/`migrate-seal` copy the census-classified legacy delta into one sealed cycle and new shared revisions (sources preserved, journaled), `compat-close` records the map set legacy readers resolve through (`resolve-legacy`; the spec gate falls back to the latest `shared/spec/` revision), and `retire` deletes only digest-verified, backed-up sources. Existing legacy content stays readable; nothing is moved or deleted by activation. Readers resolve a bucket through `utilities/artifact_reader.py` (cycle dirs → latest shared revision → the legacy bucket as a read-only fallback, missing legacy paths via `resolve-legacy`); a reader that still opens `<root>/<bucket>/` directly sees only the retirement exclusions. A gated lump cycle from an earlier migration is retro-split into D-23-bounded cycles through `artifact_resplit.py resplit-legacy-cycle` (gates `r1`/`r2`/`r3`), never by editing the lump tree in place. `fleet_cutover_gate.py complete --require-resplit` additionally blocks a root that still has an unresplit lump remaining. The historical `campaigns/<camp-id>/cycles/<cyc-id>/` layout is moved into readable `<date>_<slug>` locators by `utilities/artifact_relayout.py` (`plan` is a pure read; `apply` is a journaled same-filesystem rename with per-operation inverse rows, D-92 retroactive naming, and a D-82 compat-map append so old ID locators keep resolving; `resume`/`rollback` replay the journal; a nonterminal run is a typed `relayout-in-progress` hold that `artifact_reader.py hold` reports). Completion closes the D-91 transition window for that root, after which `begin` refuses a slugless route (`route-slug-missing`), and `fleet_cutover_gate.py complete --require-relayout` blocks a root that still has a legacy-shaped campaign or cycle directory. What W7C/W7G left at the legacy top level (stage internals, project materials, route containers, sealed W7 evidence, trash) is disposed of by `utilities/artifact_residue.py` (`plan` pure read; `apply --route-file` derives one route per residue cycle, moves files by rename into sealed residue cycles that cite their origin, into `documents` cycles, or into `.runtime/routes/legacy/`, appends compat rows and re-points a moved map file; `retire-trash --approval` is the only deletion path and backs up first; a live symlink whose siblings already migrated rejoins them by rename — link bytes preserved, a `kind: symlink` compat row with `relocated_from`, the sealed manifest untouched — while a link with no mapped ancestor, a relative link that would not resolve at its new home, and a dangling link stay typed deferrals; `spec/` stays a typed deferral while consumers still read it, and moves as root support residue only under `--include-spec-top`); `fleet_cutover_gate.py complete --require-residue` blocks a root whose top level holds anything but typed deferrals.
-
-**Retired relocation tools.** The one-shot W6/W7 relocation planner and applier (`utilities/artifact-relocation.py`, `utilities/artifact-relocation-live.py`, and `utilities/artifact-knowledge-feed.py`, which only the planner loaded) finished their single run before the 2026-08-26 cutover and left the tree after commit `c6b61bf7f` (`git show c6b61bf7f:utilities/<name>`); their sealed W7 evidence stays in the artifact root.
+**Write cutover.** The legacy `C-DUR` buckets above (`analysis_project/`, `research/`, `spec/`, `plans/`, `documents/`, `experiments/`, `designs/`) are writable only while the producer cutover is inactive (`.runtime/artifact-producer/v1/cutover.json` absent). Once activated (by the approval package, or by `begin` as described below), normal process outputs, except small-work daily records, land under a cycle's `campaigns/<campaign-locator>/<cycle-locator>/artifacts/`; cycle-bound internal support may also use that exact cycle's `_internal/<non-empty-valid-relative-locator>`. These are actual cycle-relative paths, with no move or alias between them. IDs are issued by `begin` before the first write, and `artifact_producer.py check-write` is the location judgment (legacy top level, `shared/`, campaign records, unknown cycles, containment) a writer may call; no hook calls it. Finalizing a cycle records its completion at that moment and does not lock it: a finalized cycle's files can still be written, edited, moved or deleted (artifact-path-contract §45 D-123). The approval-gated follow-ups run through `utilities/artifact_cutover.py`: `migrate-delta`/`migrate-seal` copy the census-classified legacy delta into one sealed cycle and new shared revisions (sources preserved, journaled), `compat-close` records the map set legacy readers resolve through (`resolve-legacy`; the spec gate falls back to the latest `shared/spec/` revision), and `retire` deletes only digest-verified, backed-up sources. Existing legacy content stays readable; nothing is moved or deleted by activation. Readers resolve a bucket through `utilities/artifact_reader.py` (cycle dirs → latest shared revision → the legacy bucket as a read-only fallback, missing legacy paths via `resolve-legacy`); a reader that still opens `<root>/<bucket>/` directly sees only the retirement exclusions. A gated lump cycle from an earlier migration is retro-split into D-23-bounded cycles through `artifact_resplit.py resplit-legacy-cycle` (gates `r1`/`r2`/`r3`), never by editing the lump tree in place. `fleet_cutover_gate.py complete --require-resplit` additionally blocks a root that still has an unresplit lump remaining. The historical `campaigns/<camp-id>/cycles/<cyc-id>/` layout is moved into readable `<date>_<slug>` locators by `utilities/artifact_relayout.py` (`plan` is a pure read; `apply` is a journaled same-filesystem rename with per-operation inverse rows, D-92 retroactive naming, and a D-82 compat-map append so old ID locators keep resolving; `resume`/`rollback` replay the journal; a nonterminal run is a typed `relayout-in-progress` hold that `artifact_reader.py hold` reports). Completion closes the D-91 transition window for that root, after which `begin` refuses a slugless route (`route-slug-missing`), and `fleet_cutover_gate.py complete --require-relayout` blocks a root that still has a legacy-shaped campaign or cycle directory. What W7C/W7G left at the legacy top level (stage internals, project materials, route containers, sealed W7 evidence, trash) is disposed of by `utilities/artifact_residue.py` (`plan` pure read; `apply --route-file` derives one route per residue cycle, moves files by rename into sealed residue cycles that cite their origin, into `documents` cycles, or into `.runtime/routes/legacy/`, appends compat rows and re-points a moved map file; `retire-trash --approval` is the only deletion path and backs up first; a live symlink whose siblings already migrated rejoins them by rename — link bytes preserved, a `kind: symlink` compat row with `relocated_from`, the sealed manifest untouched — while a link with no mapped ancestor, a relative link that would not resolve at its new home, and a dangling link stay typed deferrals; `spec/` stays a typed deferral while consumers still read it, and moves as root support residue only under `--include-spec-top`); `fleet_cutover_gate.py complete --require-residue` blocks a root whose top level holds anything but typed deferrals.
 
 **Cutover 이전 상태.** 아직 cutover되지 않은 root는 두 상태로 갈린다. runtime-owned 이름
 (`.`-prefix, `_scratch/`) 밖에 내용이 하나도 없는 root의 첫 `begin`은 legacy로 떨어지지 않고
 `activation_kind: "bootstrap-empty-root"`(승인 receipt 없음)로 activation·campaign·cycle을 먼저
-발급한다. legacy 내용이 있는 root의 activation은 여전히 승인 package 경로만 쓰며, 그 root의
-`begin`/`check-write`/`resolve-output`은 typed `legacy_fallback` block(기본 `warn`,
+발급한다. legacy 내용이 있는 root는 맡긴 작업의 첫 `begin`(cycle이 필요한 `begin`)이 같은 방식으로
+`activation_kind: "bootstrap-legacy-root"`로 연다. 옛 파일은 옮기거나 지우지 않고, 공유 spec이
+아직 없으면 명세 작업은 옛 `spec/`에서 시작한다. 셋은 닫힌 채 `cutover-inactive`(또는 fallback
+거부)로 거절된다: 프로젝트의 다른 report 폴더가 이미 열린 경우, `deny`인 경우, `campaigns/`·
+`shared/`에 내용이 있는데 폴더 정체가 없거나 `campaign.json`이 다른 정체를 적은 경우. 정체가 이미
+있으면(손 작업 저널이 발급한 것 포함) 그 정체로 연다. cycle이 필요 없는 inline `begin`과
+`check-write`/`resolve-output`은 그 root를 열지 않고 typed `legacy_fallback` block(기본 `warn`,
 `AGENT_ARTIFACT_INACTIVE_FALLBACK=deny`로 거부 전환)을 싣는다. `deny`를 뒤집는 유일한 수단은
 root-specific·만료 필수 compatibility override
 `.runtime/artifact-producer/v1/compat-override.json` 하나뿐이다. 복수 root의 완료 판정은
@@ -363,8 +370,20 @@ directly under the artifact root. Inside a cycle, the first segment below
 exactly the keys of `BUCKET_TYPES` in `utilities/artifact_producer.py`, and
 `artifact_producer.test.py` fails when the two differ. Another first segment (for example `shards/`) is not a
 bucket. A file outside a bucket stays where it was written and carries type
-`file`; nothing moves it. A `raw-results` directory in the payload (a route-declared output or older data; new raw results otherwise go under `raw_data_dir`) and its ancestors also stay at their exact payload paths; first-seal finalize may register a non-empty tree with one directory-bundle descriptor, while `raw-results` is not a bucket. Compose shows the capability's default bucket as the
-output folder.
+`file`; nothing moves it. A `raw-results` directory in the payload (a route-declared output or older data; new raw results otherwise go under `raw_data_dir`) and its ancestors also stay at their exact payload paths; first-seal finalize may register a non-empty tree with one directory-bundle descriptor, while `raw-results` is not a bucket.
+The first close registers any other folder below `artifacts/` the same way when 2,000 or
+more of its files would each take a manifest row, counted from the innermost folder out;
+a folder below it that is already a bundle counts as one. Hidden and temporary files are
+not counted, and are in the bundle. A folder stays listed file by file while it holds a
+link, a self-excluded directory or a name no bundle can hold, a `raw-results` bundle, the
+primary, a file of `artifacts/spec/`, or a document (`.md`, `.html`, `.htm`, `.pdf`,
+`.docx`, `.pptx`). A document in a byproduct folder (`BYPRODUCT_SEGMENTS` in
+`utilities/artifact_producer_store.py`: `dev_logs/`, `test_logs/`, `evidence/`, `logs/`,
+`runs/`, `checkpoints*/` and the like) does not prevent it; nor does a primary there that
+the close picked by itself, as long as some other file keeps a row. A folder that cannot
+be read as one tree is listed file by file too, so this refuses no close. A cycle that
+is already closed keeps the rows it has.
+Compose shows the capability's default bucket as the output folder.
 Payload paths retain valid UTF-8 names, so report images and audio with Korean
 filenames remain in checkpoint and sealed manifests.
 The class is the display intent readers
@@ -381,6 +400,8 @@ remaining file; an explicit `--primary` is kept as given. A non-support row for 
 report, summary, status document or top or component PRD (`USER_DOCUMENT_NAMES`)
 outside work-record and copy folders carries the optional `audience: "user"`;
 other rows carry none, and readers keep their own rule for them.
+`audience` marks a document a person may open; it does not make the file a
+deliverable — a completion report stays a record.
 Exact cycle-root `_internal/**` rows have support role and no authority as an automatic or explicit primary or
 terminal evidence. Without another primary candidate, the outcome has no required
 primary role.
@@ -401,7 +422,7 @@ fallbacks continue to apply.
 | `analysis/` | analysis reports that are not a whole-project analysis, such as diagnoses and measurements | `C-DUR` |
 | `apply-log/` | the report of applying a draft cheatsheet to the real source and verifying it (`autopilot-apply`) | `C-DUR` |
 | `release-config/` | release configuration and ship checklist (`autopilot-ship`); a root-level `release-config/` stays wrong-base residue | `C-DUR` |
-| `user_profile/` | the evidence and report behind a cross-project user-preference profile (`analyze-user`) | `C-DUR` |
+| `user_profile/` | the evidence and report behind cross-project durable user preferences (`analyze-user`) | `C-DUR` |
 | `reviews/` | audit and review reports (`audit`, stage reviews); a root-level `reviews/` stays support material | `C-DUR` |
 
 **Cycle display titles.** Checkpoints publish human-readable display titles for
@@ -415,6 +436,36 @@ and republishes the declaration against the current interim manifest, without
 rescanning or moving outputs. A worker `begin --node`, an omitted title, or an
 unchanged title does not rewrite title metadata. Existing identities, locators,
 other cycles, and sealed records stay unchanged.
+
+**Deliverables, work material and records.** A deliverable is the finished
+result of the work the person requested, owned by the project. Work material
+helps make it; records describe what happened. Purpose follows the route's
+result nodes, sealed `delivers`, parent relation and approved plan. A named
+path comes first, then the project's existing place for that kind of result,
+then the kind's default. A tracked file is replaced only by a code task approved
+to do so through route `applies`; a design or research request may seal its
+requested replacements as `replaces`. `chosen` carries the person's choice.
+
+Journal result rows, sealed cycles with the cycle record's `completion`, route
+fields and the person’s decision ledger are the sources. `.runtime/deliverables/`
+is a rebuildable read copy. Versions and change decisions come only from
+evidence bound when work finished; a later checkout is current state only.
+IDs come from the first source's artifact IDs. A new version replaces the current
+one only on matching prior-version evidence; otherwise it waits for confirmation.
+Optional route fields carry existing handovers; a list failure leaves work running
+without another gate, input or flag. Hearting's runtime is read-only with respect
+to project files and deliverable moves or copies. Approved code work replaces a
+file in its own work tree after the read-only `deliverables apply-check`. See
+`ARTIFACT_META.md` for the row format.
+
+| Work | Deliverable | Work material | Record |
+|---|---|---|---|
+| document | the project document named by its target record; without one, changed files are candidates | strategy, analysis, pre-change copies | `pipeline_summary.md`, reviews, `target.json` |
+| code | the repository, one per repository; each work adds a commit | `plan.md`, `checklist.md` | `dev_logs/`, `test_logs/`, `final_report.md` |
+| design | components and requested exports; each option is a candidate until handed over with `--chosen`; approved code work applies tracked files | refs, tokens, unchosen options | handoff, reviews, receipts |
+| research | the report when requested as research (`delivers: deliverable`); an unstated standalone or mixed-plan purpose is a candidate | search shards, research started under non-research work, `delivers: reference` | claim verdicts, summaries |
+| experiment | the report bundle; for a run without a report, its outputs | configs, smoke runs, raw data | run records, summaries |
+| spec | the PRD, shown in the spec section | research shards | reviews, version history |
 
 **Campaign and cycle metadata.** `campaigns/<campaign-locator>/meta.json`
 (`artifact-meta/v1`) and `.runtime/artifact-producer/v1/project-meta.json`
@@ -612,6 +663,16 @@ origin-qualified route rows and every earlier manifest snapshot.
 An absent same-key target campaign is created from the source key/title through
 normal producer allocation; executing the move needs no extra route or output
 cycle. Dry-run only describes that creation and leaves its ID unknown.
+A campaign folder already carried to the target root by hand is taken as moved by
+the same command: the source holds no such campaign folder, the target holds the
+same campaign and cycle IDs, and each sealed manifest still has the digest the
+source recorded. No file is moved again; records and the two control files follow.
+A copy left in the source, a changed manifest or a target record that did not come
+from the source record is named and nothing is written. A cycle the target
+campaign lists but the source still holds, record and folder, leaves the target
+list; the receipt names it and the source cycle is untouched. Executions kept inside a
+request folder travel with it; their storage binding is checked against the route
+copy the move keeps as history, and no route is registered at the target.
 Whole workflow groups follow the moved members through the existing metadata
 validation. Partial selections, conflicts and unverified declarations are
 reported explicitly, with original declaration bytes retained in the move journal.
@@ -629,14 +690,19 @@ with one stable successor per exact predecessor. A join carries one bounded
 original-to-final projection while the registry retains every verified edge.
 Carriers use their verified jobs path when the sealed terminal receipt
 intentionally has an empty `job_registry`; a registered or merely claimed
-successor is not execution or consumption. Intermediate failure stays pending
-while a launched successor owns the result, and the final result or inability
-to continue follows the existing delivery path. Original rows and receipts,
+successor is not execution or consumption. Until the successor is launched the
+failure notice stays pending; the launch closes it, because the successor then
+owns the result, and the final result or inability to continue follows the
+existing delivery path. Original rows and receipts,
 completed stages, review ceilings, runtime pins, live or unknown work,
 unsettled cleanup, semantic FAIL or BLOCKED, and human decisions retain their
 existing handling. Automatic replacement currently follows the existing
-controller timing; no per-generation delay is persisted. A route paused only
-by the old replacement count resumes through its ordinary `start` surface.
+controller timing; no per-generation delay is persisted. One exception: when an
+attempt's own last error says its API server could not be reached, the parent's
+completion carrier holds that replacement inside its existing wait until the
+harness's known API host answers again. If the wait ends first, the failure goes to the
+parent as usual, with its cause on one line. A route paused only by the old
+replacement count resumes through its ordinary `start` surface.
 
 Artifacts move forward in one direction:
 
@@ -653,7 +719,13 @@ Each artifact should be changed through the capability that owns it:
 | `plans/` | code capability |
 | `documents/` | draft/refine capability |
 | `experiments/` | lab capability |
-| user profile records | analyze-user / mem profile-append |
+| user preference records | analyze-user / mem add durable preference |
+
+A project may keep what the person decided about it in `USER-DECISIONS.md`, tracked
+by Git in the folder of the source tree it applies to (not under the artifact root).
+The first instruction of a worker that plans, makes or code-reviews work there names
+every such file and keeps those decisions over older task text. The file is the
+project's own: Hearting only reads it.
 
 Where work runs is a separate axis from who owns its output. The installed
 `compute-hosts` command is the common PATH operator surface; the session host

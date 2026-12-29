@@ -24,8 +24,10 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from fixture_processes import unique_attempt_id  # noqa: E402
 SUPERVISOR = ROOT / "utilities" / "claude-session-supervisor.py"
-PARENT = "att-parent"
+PARENT = unique_attempt_id("att-parent")
 DELIVERY_TIMING_POINTS = (
     "last_child_terminal_ns", "join_completed_ns", "same_thread_resume_ns",
     "exact_harvest_ns", "next_stage_start_ns", "final_report_marker_ns",
@@ -80,6 +82,37 @@ def chain_successor_row(index: int) -> str:
         f"session_chain_id=ssc-fixture,subsession_mode=serial,subsession_index={index},"
         f"attempt_id=att-chain-{index},parent_attempt_id={PARENT}\n"
     )
+
+
+def quiet_child_row() -> str:
+    """Its process is gone and its row stays open: the terminal commit keeps being refused."""
+    return child_row().replace("note=RAW_CLAUDE_SENTINEL", "parent=owner,launch_outcome=reaped-before-publish") \
+        .replace("registered_worker=1,", "registered_worker=1,fallback_hop=same-harness-headless,")
+
+
+def quiet_join_script(base: Path, *, fail_after: int | None = None) -> Path:
+    """A join that never proves the children's end: each round is a timeout, or after
+    `fail_after` rounds a failed observer process. Each takes longer than the 0.05 s budget."""
+    counter = base / "quiet_join.count"
+    counter.write_text("0", encoding="utf-8")
+    script = base / "fake_quiet_join.py"
+    script.write_text(textwrap.dedent(f"""\
+        import json, sys, time
+        calls = int(open({str(counter)!r}, encoding='utf-8').read()) + 1
+        open({str(counter)!r}, 'w', encoding='utf-8').write(str(calls))
+        time.sleep(0.1)
+        parent = sys.argv[sys.argv.index('--parent-attempt-id') + 1]
+        attempts = [sys.argv[i + 1] for i, value in enumerate(sys.argv) if value == '--attempt-id']
+        if {fail_after!r} is not None and calls > {fail_after!r}:
+            print(json.dumps({{'schema_version': 2, 'state': 'contract-error', 'parent_attempt_id': parent,
+                               'children': [], 'reason': 'join-internal-error-OSError'}}))
+            raise SystemExit(69)
+        print(json.dumps({{'schema_version': 2, 'state': 'timeout', 'parent_attempt_id': parent,
+            'children': [{{'attempt_id': attempt, 'status': 'open', 'readiness': 'pending',
+                           'reason': 'terminal-commit-pending', 'required_action': 'complete-open'}}
+                         for attempt in attempts]}}))
+        """), encoding="utf-8")
+    return script
 
 
 class ClaudeSessionSupervisorTest(unittest.TestCase):
@@ -153,7 +186,8 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
                                      stderr=subprocess.DEVNULL, start_new_session=True)
                 final_first = os.environ.get('FAKE_NO_CHILD') == '1'
                 text = ('Started both children.' if launch_race and not resume
-                        else 'runtime_wait: registered-children' if dry_first and not delivered
+                        else os.environ.get('FAKE_WAIT_PREFIX', '') + 'runtime_wait: registered-children'
+                        if dry_first and not delivered
                         else 'artifact: -\\nverdict: PASS\\nblocker: none'
                         if resume or final_first else 'runtime_wait: registered-children')
                 if os.environ.get('FAKE_BREAK_STATE_AUDIT') == '1':
@@ -167,8 +201,7 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
                                   'private':'RAW_PARENT_CONTEXT_SENTINEL'}))
                 print(json.dumps({'type':'result','subtype':'success','is_error':False,
                                   'result':text}))
-                """
-            ),
+                """).replace("att-parent", PARENT),
             encoding="utf-8",
         )
         self.stream_claude.write_text(
@@ -1055,6 +1088,52 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
         self.assertIn("failure_class=pass", registry)
         self.assertIn("reconcile_reason=exact-final-handoff", registry)
 
+    def test_a_correction_during_the_closing_turn_is_told_undelivered_not_handed_over(self):
+        # The real main loop reaches its one reserved closing turn; only that turn's transport is replaced. Its
+        # tool end must leave a correction alone, because no later turn could act on it.
+        import io
+        import dispatch_owner_input as owner_input
+        import dispatch_terminal_commit as terminal
+        route = self.base / "closing-route.json"
+        route_value = dict(cwd=str(self.base), artifact_root=str(self.artifact_root),
+            nodes=[dict(id="report", terminal=True)],
+            workflow_contract=dict(terminal_nodes=["report"]),
+            runtime_support=dict(terminal_commit=True))
+        route_value["route_hash"] = supervisor.canonical_route_hash(route_value)
+        route_value["route_id"] = supervisor.route_id_from_hash(route_value["route_hash"])
+        route.write_text(json.dumps(route_value))
+        self.jobs.write_text(owner_row(self.lease) + child_row())
+        args = self.command()[2:] + ["--route-file", str(route),
+            "--route-id", route_value["route_id"], "--route-hash", route_value["route_hash"],
+            "--enable-terminal-commit", "--max-continuations", "1"]
+        turns, native = [], supervisor.run_turn
+
+        def run_turn(turn_args, session_id, prompt, **kwargs):
+            closing = kwargs.get("handoff_intent") is not None
+            turns.append("closing" if closing else "ordinary")
+            if not closing:
+                return native(turn_args, session_id, prompt, **kwargs)
+            owner_input.submit(self.jobs, PARENT, "the place is wrong", "late")
+            handed = owner_input.hand_over_in_turn(session_id, self.fail, deadline=time.monotonic() + 60)
+            self.assertFalse(handed)
+            self.assertEqual(owner_input.inspect(self.jobs, PARENT)["delivery_timing"], "next-owner-turn")
+            return {"type": "result", "is_error": False, "result": "closed"}, 0
+
+        env = self.child_env(FAKE_TRACE=str(self.trace), AGENT_DISPATCH_JOBS=str(self.jobs),
+                             AGENT_DISPATCH_ATTEMPT_ID=PARENT)
+        with mock.patch.dict(os.environ, env), \
+             mock.patch.object(supervisor.sys, "stdin", io.StringIO("initial assignment")), \
+             mock.patch.object(supervisor, "emit"), \
+             mock.patch.object(supervisor, "run_turn", side_effect=run_turn), \
+             mock.patch.object(supervisor, "terminal_commit_adapter",
+                               return_value=terminal.TerminalCommitResult("refused")), \
+             mock.patch.object(supervisor, "prepare_cleanup_handoff",
+                               return_value=("close the work", {"intent_id": "closing"})):
+            supervisor.main(args)
+        self.assertEqual(turns, ["ordinary", "closing"])
+        item = owner_input.inspect(self.jobs, PARENT)["requests"][0]
+        self.assertEqual([event["state"] for event in item["events"]], ["queued", "undelivered"])
+
     def test_main_checked_settlement_skips_reserved_prompt_after_exact_join(self):
         # Exercise the real main loop and fake transport/join processes. The
         # settlement adapter is stubbed; its authority proof has separate tests.
@@ -1388,7 +1467,7 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
         self.assertEqual(sum(row.get("type") == "result" for row in rows), 1)
 
     def test_premature_pass_resumes_same_owner_before_terminal_commit(self):
-        self.jobs.write_text(owner_row(self.lease).replace("attempt_id=att-parent", "workflow_completion=runtime-v1,attempt_id=att-parent"))
+        self.jobs.write_text(owner_row(self.lease).replace(f"attempt_id={PARENT}", f"workflow_completion=runtime-v1,attempt_id={PARENT}"))
         route = self.base / "workflow-route.json"
         value = seal_route({"schema_version": 2, "cwd": str(self.base),
             "nodes": [{"id": "report", "dispatch_depth": 2, "terminal": True}], "resume_retry_boundaries": []})
@@ -1474,6 +1553,21 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
             for row in rows
         ))
 
+    def test_a_wait_explained_first_gets_the_same_correction(self):
+        # An OpenCode owner whose GPU run had already ended wrote why it waits above the wait
+        # line, and ended dead-contract (final-handoff-invalid) instead of being corrected.
+        self.jobs.write_text(owner_row(self.lease), encoding="utf-8")
+        result = self.run_supervisor(
+            FAKE_DRY_RUN_FIRST="1", FAKE_JOBS=str(self.jobs),
+            FAKE_WAIT_PREFIX="The full run is still going, so I wait for its end.\n\n",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn("final-handoff-invalid", result.stdout)
+        trace = [json.loads(line) for line in self.trace.read_text().splitlines()]
+        turns = [row for row in trace if row["event"] == "turn-start"]
+        self.assertEqual(len(turns), 3)
+        self.assertIn("continue from the result of work that has ended", turns[1]["prompt"])
+
     def test_turn_without_the_sentinel_settles_the_launch_started_race(self):
         # Two children registered, their fenced start published just after the owner's turn
         # ended without `runtime_wait`: the runtime waits for them, as Codex does.
@@ -1556,8 +1650,7 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
                     text = 'artifact: report.md\\nverdict: PASS\\nblocker: none'
                 print(json.dumps({'type':'result','subtype':'success','is_error':False,
                                   'result':text}))
-                """
-            ),
+                """).replace("att-parent", PARENT),
             encoding="utf-8",
         )
         self.jobs.write_text(owner_row(self.lease), encoding="utf-8")
@@ -1572,7 +1665,7 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
             text=True,
             capture_output=True,
             env=self.child_env(FAKE_TRACE=str(self.trace), LONG_JOBS=str(self.jobs)),
-            timeout=20,
+            timeout=90,  # fourteen turns, each its own processes: 9 s on free CPUs, 27 s on a busy one
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         rows = [json.loads(line) for line in result.stdout.splitlines()]
@@ -1905,6 +1998,66 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
             result.stdout,
         )
 
+    def test_children_that_never_settle_end_the_owner_blocked_after_one_quiet_join_timeout(self):
+        # 12-01 (backlog "the supervisor may never end"): a child whose process is gone while its
+        # row stays open held this wait forever, on timeout rounds and on failed join rounds.
+        import dispatch_replacement
+        import dispatch_completion_join as completion_join
+        spec = importlib.util.spec_from_file_location("registry_quiet_cascade", ROOT / "utilities" / "dispatch-registry.py")
+        registry = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(registry)
+        for case, fail_after in (("timeout-rounds", None), ("failed-join-rounds", 1)):
+            with self.subTest(case=case):
+                if case != "timeout-rounds":
+                    self.setUp()
+                self.jobs.write_text(owner_row(self.lease) + quiet_child_row(), encoding="utf-8")
+                cmd = self.command_with_join(quiet_join_script(self.base, fail_after=fail_after))
+                cmd[cmd.index("--join-timeout") + 1] = "0.05"
+                result = subprocess.run(cmd, input="initial assignment", text=True, capture_output=True,
+                                        env=self.child_env(FAKE_TRACE=str(self.trace)), timeout=60)
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+                ends = [(event["terminal"]["note"], event["terminal"]["failure_class"],
+                         event["terminal"]["reconcile_reason"])
+                        for event in events if event.get("type") == "dispatch.supervisor.terminal"]
+                self.assertEqual(ends, [("dead-worker-blocked", "blocked", "watch-deadline:att-child")])
+                owner = completion_join.exact_attempt_row(self.jobs, PARENT)
+                self.assertEqual((owner.status, owner.metadata.get("note")), ("done", "dead-worker-blocked"))
+                # Not an automatic replacement: the same stuck child is not met again by a new owner.
+                self.assertIsNone(dispatch_replacement.death_kind(owner.raw.split("\t"), owner.metadata,
+                                                                  jobs=self.jobs))
+                self.assertNotIn('"watch-deadline"', "".join(
+                    path.read_text(errors="replace") for path in self.base.rglob("delivery-*.json")))
+                # The child is left as it was, and the owner's orphan cascade closes it without a signal.
+                self.assertEqual(completion_join.exact_attempt_row(self.jobs, "att-child").status, "open")
+                rows = registry.read_rows(self.jobs)
+                owner_entry = next(item for item in rows if item["meta"].get("attempt_id") == PARENT)
+                args = SimpleNamespace(jobs=self.jobs, agent_home=self.base, apply=True,
+                                       cascade_grace=0.0, cascade_kill_wait=0.0)
+                with mock.patch.object(registry, "_signal_exact_group") as signal_group:
+                    decisions = registry.cascade_orphan_children(owner_entry, None, args)
+                signal_group.assert_not_called()
+                self.assertEqual([(item["attempt_id"], item["closed"]) for item in decisions],
+                                 [("att-child", True)])
+                self.assertEqual(completion_join.exact_attempt_row(self.jobs, "att-child").metadata.get("note"),
+                                 "dead-parent-exited")
+
+    def test_opencode_rides_the_same_quiet_budget(self):
+        self.jobs.write_text(owner_row(self.lease).replace("harness=claude", "harness=opencode")
+                             + quiet_child_row(), encoding="utf-8")
+        cmd = self.command_with_join(quiet_join_script(self.base))
+        cmd[cmd.index("--join-timeout") + 1] = "0.05"
+        with mock.patch.object(supervisor, "run_turn", return_value=(
+                {"type": "result", "subtype": "success", "result": "runtime_wait: registered-children"}, 0)), \
+             mock.patch.object(supervisor, "reconcile", return_value=True) as reconcile, \
+             mock.patch.object(supervisor, "emit"), \
+             mock.patch("sys.stdin", io.StringIO("initial assignment")):
+            code = supervisor.main(cmd[2:] + ["--runtime-harness", "opencode", "--turn-transport", "resume-process"])
+        self.assertEqual(code, 3)
+        terminal = reconcile.call_args.args[1]
+        self.assertEqual((terminal.note, terminal.failure_class, terminal.reconcile_reason),
+                         ("dead-worker-blocked", "blocked", "watch-deadline:att-child"))
+
     def test_join_deadlines_preserve_owner_past_old_repark_bound(self):
         self.jobs.write_text(owner_row(self.lease) + child_row(), encoding="utf-8")
         # Deadlines cannot end a live dependency. The compatibility flag no
@@ -2195,6 +2348,22 @@ class TypedReceiptStageAdvanceNegotiationTest(unittest.TestCase):
                 }
             ],
         }
+
+    def test_timeout_deferred_child_is_accepted_as_pending(self):
+        value = self._join_value()
+        value["state"] = "timeout"
+        value["children"] = [
+            {
+                "attempt_id": "att-child",
+                "status": "done",
+                "readiness": "pending",
+                "reason": "completion-deferred",
+                "required_action": "complete-deferred",
+            }
+        ]
+        receipt = supervisor.typed_receipt(value, PARENT, {"att-child"})
+        self.assertEqual(receipt["state"], "timeout")
+        self.assertEqual(receipt["children"], value["children"])
 
     def test_default_call_is_byte_identical_to_pre_sd110(self):
         value = self._join_value()
@@ -3216,6 +3385,39 @@ class SubmitSettlementTest(unittest.TestCase):
 
 
 
+class ModelAnswerMarkerTest(unittest.TestCase):
+    """The launcher's early watch ends on the line a supervised owner leaves when its model answers."""
+
+    def test_an_owner_turn_says_once_that_the_model_answered(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        program = root / "turn.py"
+        answer = {"type": "assistant", "message": {"role": "assistant", "model": "claude-x-1", "content": []}}
+        records = [{"type": "system", "subtype": "init"}, answer, answer,
+                   {"type": "result", "subtype": "success", "result": "done"}]
+        program.write_text("import sys\nsys.stdin.read()\n"
+                           f"print({''.join(json.dumps(r) + chr(10) for r in records)!r}, end='')\n")
+        args = SimpleNamespace(jobs=str(root / "jobs.log"), parent_attempt_id="att-marker",
+                               worktree=str(root), state_file=None, turn_timeout=5,
+                               claude_command=shlex.join([sys.executable, str(program)]),
+                               add_dir=[], model=None, effort=None, disallowed_tool=[],
+                               permission_mode=None, allowed_tool=[])
+        emitted = []
+        with mock.patch.object(supervisor, "emit", emitted.append), \
+             mock.patch("foreground_activity.owner_turn_activity", return_value=supervisor.DECISIONS.OwnerTurnActivity(
+                 lambda: None, window_seconds=30, sample_seconds=0.05)):
+            result, _rc = supervisor.run_turn(args, "sess", "go", resume=False, ordinary_owner_turn=True)
+        self.assertEqual(result["result"], "done")
+        self.assertEqual([row for row in emitted if row.get("type") == "dispatch.supervisor.model-response"],
+                         [{"type": "dispatch.supervisor.model-response", "parent_attempt_id": "att-marker"}])
+
+    def test_the_marker_adds_no_line_to_the_log_view(self):
+        import attempt_view
+        self.assertEqual(attempt_view.format_record(
+            "claude", {"type": "dispatch.supervisor.model-response", "parent_attempt_id": "att-marker"}), [])
+
+
 class DurableHandoffTransportTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -3658,6 +3860,17 @@ class TurnTokenUsageTest(unittest.TestCase):
         self.assertIsNone(supervisor.turn_token_usage(args, 2, "resume-process", {"type": "result"}))
         self.assertIsNone(supervisor.turn_token_usage(
             args, 2, "resume-process", {"usage": {"input_tokens": True, "output_tokens": -1}}))
+
+
+# These subclasses reuse the parent's fixture for their own tests and override none of its
+# setUp, tearDown, class attributes or helpers: the inherited tests would only run again.
+for _klass, _parent in (
+    (EscapedTerminalCommitRegistryRegressionTest, ClaudeSessionSupervisorTest),
+):
+    for _name in dir(_parent):
+        if _name.startswith("test") and callable(getattr(_parent, _name)) and _name not in _klass.__dict__:
+            setattr(_klass, _name, None)
+del _klass, _parent, _name  # a module-level class alias would be collected again
 
 
 if __name__ == "__main__":

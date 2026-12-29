@@ -5,6 +5,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import argparse
 import importlib.util
 import json
+import sqlite3
 import os
 import tempfile
 import subprocess
@@ -83,14 +84,33 @@ class NestedEligibilityTest(unittest.TestCase):
              mock.patch.object(N.subprocess, "run", return_value=result):
             self.assertEqual(N.auth_check("codex"), (False, "auth-unavailable"))
 
-    def test_opencode_auth_accepts_v1_bullets_and_v2_stored_rows(self):
+    def test_opencode_v1_auth_accepts_the_provider_bullet(self):
         v1 = "\u250c  Credentials\n\u2502\n\u25cf  OpenCode Go api\n\u2514  1 credentials\n"
-        v2 = ("OpenCode Go       API key                     stored\n"
-              "OpenAI            OAuth                       stored\n")
-        for output in (v1, v2):
-            result = mock.Mock(returncode=0, stdout=output, stderr="")
-            with mock.patch.object(N.shutil, "which", return_value="/bin/opencode"), \
-                 mock.patch.object(N.subprocess, "run", return_value=result):
+        result = mock.Mock(returncode=0, stdout=v1, stderr="")
+        with mock.patch.object(N.shutil, "which", return_value="/bin/opencode"), \
+             mock.patch.object(N.opencode_runtime, "is_v2", return_value=False), \
+             mock.patch.object(N.subprocess, "run", return_value=result):
+            self.assertEqual(N.auth_check("opencode"), (True, ""))
+
+    def test_opencode_v2_auth_reads_the_store_without_running_the_cli(self):
+        # `auth list` would start the person's shared service from this environment.
+        with tempfile.TemporaryDirectory() as raw:
+            data = Path(raw) / "opencode"
+            data.mkdir()
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": raw}), \
+                 mock.patch.object(N.shutil, "which", return_value="/bin/opencode"), \
+                 mock.patch.object(N.opencode_runtime, "is_v2", return_value=True), \
+                 mock.patch.object(N.subprocess, "run", side_effect=AssertionError("no CLI")):
+                for name in ("OPENCODE_DB", "OPENCODE_DATA_DIR", "OPENCODE_DATA_HOME"):
+                    os.environ.pop(name, None)
+                self.assertEqual(N.auth_check("opencode"), (False, "auth-unavailable"))
+                con = sqlite3.connect(data / "opencode.db")
+                self.addCleanup(con.close)
+                con.execute("CREATE TABLE credential (integration_id TEXT, value TEXT)")
+                con.commit()
+                self.assertEqual(N.auth_check("opencode"), (False, "auth-unavailable"))
+                con.execute("INSERT INTO credential VALUES ('fixture', '{}')")
+                con.commit()
                 self.assertEqual(N.auth_check("opencode"), (True, ""))
 
     def test_opencode_auth_list_never_inherits_the_callers_session_shell(self):
@@ -105,7 +125,7 @@ class NestedEligibilityTest(unittest.TestCase):
                 "    sys.exit(2)\n"
                 f"with open({str(record)!r}, 'w', encoding='utf-8') as out:\n"
                 "    json.dump(dict(os.environ), out)\n"
-                "print('OpenCode Go  API key  stored')\n",
+                "print('\u25cf  OpenCode Go api')\n",
                 encoding="utf-8",
             )
             opencode.chmod(0o755)
@@ -126,7 +146,8 @@ class NestedEligibilityTest(unittest.TestCase):
                 "HEARTING_SHELL_DIRECTORY": str(base / "window"),
                 "HEARTING_SHELL_NATIVE_MODEL": "fixture-window-model",
             }
-            with mock.patch.dict(os.environ, caller, clear=True):
+            with mock.patch.dict(os.environ, caller, clear=True), \
+                 mock.patch.object(N.opencode_runtime, "is_v2", return_value=False):
                 self.assertEqual(N.auth_check("opencode", worktree), (True, ""))
                 self.assertEqual(dict(os.environ), caller)
             received = json.loads(record.read_text(encoding="utf-8"))
@@ -134,9 +155,10 @@ class NestedEligibilityTest(unittest.TestCase):
             self.assertEqual({key: received.get(key) for key in kept}, kept)
 
     def test_opencode_auth_rejects_listing_without_stored_credential(self):
-        for returncode, output in ((0, ""), (0, "No credentials\n"), (1, "OpenCode Go  API key  stored\n")):
+        for returncode, output in ((0, ""), (0, "No credentials\n"), (1, "\u25cf  OpenCode Go api\n")):
             result = mock.Mock(returncode=returncode, stdout=output, stderr="")
             with mock.patch.object(N.shutil, "which", return_value="/bin/opencode"), \
+                 mock.patch.object(N.opencode_runtime, "is_v2", return_value=False), \
                  mock.patch.object(N.subprocess, "run", return_value=result):
                 self.assertEqual(N.auth_check("opencode"), (False, "auth-unavailable"))
 

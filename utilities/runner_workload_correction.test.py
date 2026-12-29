@@ -928,15 +928,13 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
                 if monitoring[0] and phase[0] == "runner":
                     counts["message_cpu_seconds"] += time.process_time() - cpu_started
 
-        def checked_resume_registered(duty, store, *, read_context=None,
-                                      settlement_context=None):
+        def checked_resume_registered(duty, store, *, read_context=None):
             if monitoring[0] and phase[0] == "runner":
                 counts["registered_resumes"] += 1
             cpu_started = time.process_time()
             try:
                 return original_resume_registered(
-                    duty, store, read_context=read_context,
-                    settlement_context=settlement_context)
+                    duty, store, read_context=read_context)
             finally:
                 if monitoring[0] and phase[0] == "runner":
                     counts["registered_cpu_seconds"] += time.process_time() - cpu_started
@@ -996,11 +994,11 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
                 write_targets.add(str(target))
             return real_os_unlink(path, *args, **kwargs)
 
-        def checked_save_pending(row):
+        def checked_save_pending(row, **kwargs):
             assert_fixture_path(peer_message._pending_path(row["ref"]), "pending-row write")
             if monitoring[0] and phase[0] == "input":
                 counts["input_pending_writes"] += 1
-            return original_save_pending(row)
+            return original_save_pending(row, **kwargs)
 
         def checked_prepare_message(*args, **kwargs):
             result = original_prepare_message(*args, **kwargs)

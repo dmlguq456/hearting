@@ -90,15 +90,17 @@ def answer_text(path) -> str:
     return "\n".join(line.rstrip() for line in text.splitlines() if line.strip())
 
 
-def answer_summary(route, primary, *, head: str) -> str:
+def answer_summary(route, primary, *, head: str, seen: str = "") -> str:
     """The sealed summary of an ephemeral route: the answer, cut at `ANSWER_CHARS` with where to read it all.
 
-    One line per report line, no blank line (a sealed summary is one block). An answer with no text is
+    One line per report line, no blank line (a sealed summary is one block), after the `seen` line of a
+    review or test (`review_seen.summary_line`). An answer with no text is
     no answer: nothing is sealed, so the end reads as unfinished."""
     text = answer_text(primary)
     if not text:
         return ""
-    lines = [f"{head} {route.get('capability') or '-'} · route {route.get('route_id') or '-'} · ephemeral", "Answer:"]
+    lines = [f"{head} {route.get('capability') or '-'} · route {route.get('route_id') or '-'} · ephemeral",
+             *([seen] if seen else []), "Answer:"]
     if len(text) > ANSWER_CHARS:
         lines.append(text[:ANSWER_CHARS].rstrip())
         lines.append(f"[answer cut at {ANSWER_CHARS} of {len(text)} characters; read the rest in {primary}]")

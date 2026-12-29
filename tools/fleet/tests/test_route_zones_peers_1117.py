@@ -6,7 +6,8 @@ the shell panel's grammar.
   * `PEERS  [c7] ⚑ ─ [d4] [3b]` stands under the page title, before MODEL, the same order from every window; a window with no
     relation has no line; short of cells the last numbers go as `+N`; a number that is not this window's opens that page.
   * A route staged into one stage reads `code(team·standard) · 1/1: execute`, as the panel does.
-  * The supervision relation is the one the steward columns read (same repository, registered), and the panel's cache map.
+  * The supervision relation is the registered one between live sessions, wherever each is registered now (12-07), the one
+    the panel's cache map carries; an end is found by its harness and id together (two harnesses can hold one id).
   * `+N`: the numbers a group lost are counted inside that group; a group whose head does not fit goes whole, and no count is put
     on the groups left. The older PEERS row (the sessions a message links, and the `PEERS tab ›` link) stays under MESSAGES: whole
     in a window with no supervision, and in a window with one it leaves off the numbers the top line names.
@@ -98,7 +99,7 @@ def page(vm, tag, cols=120, lines=45):
 
 
 def tree():
-    """c7 supervises d4 and 3b (codex); 3b supervises a1; e9 stands alone; zz is a session of another repository c7 also lists."""
+    """c7 supervises d4 and 3b (codex); 3b supervises a1; e9 stands alone; zz, registered to another repository, c7 also watches."""
     return [session("c7", steward=True, steward_targets=[watch("d4"), watch("3b", "codex"), watch("zz")]),
             session("d4"), session("3b", "codex", steward=True, steward_targets=[watch("a1")]), session("a1"), session("e9"),
             session("zz", cwd="/synthetic/other")]
@@ -210,8 +211,9 @@ class PeersLine(unittest.TestCase):
         self.vm = model(tree())
 
     def test_the_three_windows_read_the_same_order_under_the_title_before_model(self):
-        for tag, want in (("c7", r"\[c7\] ⚑ ─ \[d4\] \[3b\]"), ("d4", r"\[c7\] ⚑ ─ \[d4\]"),
-                          ("3b", r"\[c7\] ⚑ ─ \[3b\] · \[3b\] ⚑ ─ \[a1\]"), ("a1", r"\[3b\] ⚑ ─ \[a1\]")):
+        for tag, want in (("c7", r"\[c7\] ⚑ ─ \[d4\] \[3b\] \[zz\]"), ("d4", r"\[c7\] ⚑ ─ \[d4\]"),
+                          ("3b", r"\[c7\] ⚑ ─ \[3b\] · \[3b\] ⚑ ─ \[a1\]"), ("a1", r"\[3b\] ⚑ ─ \[a1\]"),
+                          ("zz", r"\[c7\] ⚑ ─ \[zz\]")):
             lines = page(self.vm, tag)
             top = next(i for i, line in enumerate(lines) if line.startswith("── [" + tag + "]"))
             self.assertRegex(lines[top + 1], r"^  PEERS +" + want + r"(   PEERS tab ›)?$", (tag, lines[top + 1]))
@@ -225,11 +227,13 @@ class PeersLine(unittest.TestCase):
         top = next(i for i, line in enumerate(lines) if line.startswith("── [e9]"))
         self.assertTrue(lines[top + 1].lstrip().startswith("MODEL"))
 
-    def test_only_the_same_repository_counts_as_supervision(self):
-        self.assertEqual({k: list(v) for k, v in self.vm.peer_edges["supervision"].items()}, {"c7": ["d4", "3b"], "3b": ["a1"]})   # zz is another repository's
-        zz = page(self.vm, "zz")
-        self.assertFalse(any(" ⚑ ─ " in line for line in zz))
-        self.assertNotIn("[zz]", peers_line(page(self.vm, "c7")))
+    def test_a_target_registered_to_another_repository_keeps_both_lines(self):
+        # 12-07 (scene 6 · 7): zz's folder is registered to another repository; c7 still watches it, so both lines stand.
+        self.assertEqual({k: list(v) for k, v in self.vm.peer_edges["supervision"].items()},
+                         {"c7": ["d4", "3b", "zz"], "3b": ["a1"]})
+        self.assertRegex(peers_line(page(self.vm, "zz")), r"^  PEERS +\[c7\] ⚑ ─ \[zz\]")
+        self.assertIn("[zz]", peers_line(page(self.vm, "c7")))
+        self.assertNotIn("zz", [tag for column in self.vm.peer_edges["steward_columns"] for tag in column])   # its own frame
 
     def test_it_carries_the_harness_colors_the_own_number_bold_the_flag_pink_and_no_state(self):
         grid = draw(self.vm, NavState(scope="session:3b"), 120, 45, beat=1)
@@ -368,11 +372,12 @@ class RouteNowFeed(unittest.TestCase):
 class SupervisionFeed(unittest.TestCase):
     def test_the_panels_map_names_each_window_its_supervisors_and_the_ones_it_supervises(self):
         got = live.session_peers({"sessions": tree(), "resources": [], "observations": {}}, NOW)
-        self.assertEqual(got["claude\0sid-c7"], {"tag": "c7", "supervisors": [], "targets": [["d4", "claude"], ["3b", "codex"]]})
+        self.assertEqual(got["claude\0sid-c7"], {"tag": "c7", "supervisors": [],
+                                                  "targets": [["d4", "claude"], ["3b", "codex"], ["zz", "claude"]]})
         self.assertEqual(got["claude\0sid-d4"], {"tag": "d4", "supervisors": [["c7", "claude"]], "targets": []})
         self.assertEqual(got["codex\0sid-3b"], {"tag": "3b", "supervisors": [["c7", "claude"]], "targets": [["a1", "claude"]]})
         self.assertNotIn("claude\0sid-e9", got)                         # no relation: no entry
-        self.assertNotIn("claude\0sid-zz", got)                         # another repository: not supervision
+        self.assertEqual(got["claude\0sid-zz"], {"tag": "zz", "supervisors": [["c7", "claude"]], "targets": []})  # another repository
 
     def test_the_session_records_a_pass_worked_out_are_used_again_not_worked_out_twice(self):
         snapshot = {"sessions": tree(), "resources": [], "observations": {}}
@@ -382,6 +387,58 @@ class SupervisionFeed(unittest.TestCase):
         with mock.patch.object(live, "_session_records", side_effect=AssertionError("worked out again")):
             again = live.session_peers(snapshot, NOW, records=records[0])
         self.assertEqual(again, live.session_peers(snapshot, NOW))
+
+    @staticmethod
+    def shared(sid, harness="claude"):
+        return {**watch("x", harness), "session_id": sid, "name": None}
+
+    def test_one_id_in_two_harnesses_gives_each_line_its_own_harness_number(self):
+        # 12-07 (#2179 review 5, A1 · B9): a Claude and a Codex session both answer to `shared`; each watch names its harness.
+        sessions = [session("a1", steward=True, steward_targets=[self.shared("shared"), self.shared("shared", "codex")]),
+                    session("b2", "codex", steward=True, steward_targets=[self.shared("shared", "codex")]),
+                    session("c5", session_id="shared"), session("d6", "codex", session_id="shared")]
+        got = live.session_peers({"sessions": sessions, "resources": [], "observations": {}}, NOW)
+        self.assertEqual(got["claude\0sid-a1"]["targets"], [["c5", "claude"], ["d6", "codex"]])
+        self.assertEqual(got["codex\0sid-b2"]["targets"], [["d6", "codex"]])
+        self.assertEqual(got["claude\0shared"], {"tag": "c5", "supervisors": [["a1", "claude"]], "targets": []})
+        self.assertEqual(got["codex\0shared"], {"tag": "d6", "supervisors": [["a1", "claude"], ["b2", "codex"]], "targets": []})
+        vm = model(sessions)
+        self.assertRegex(peers_line(page(vm, "a1")), r"^  PEERS +\[a1\] ⚑ ─ \[c5\] \[d6\]")
+        self.assertRegex(peers_line(page(vm, "c5")), r"^  PEERS +\[a1\] ⚑ ─ \[c5\]   PEERS tab ›$")
+        # The Claude end has no row this pass: it stands by its own registered number, never the Codex session's.
+        alone = [session("a1", steward=True, steward_targets=[self.shared("shared")]), session("d6", "codex", session_id="shared")]
+        with mock.patch.object(live, "_registered_tag", side_effect=lambda harness, sid: {("claude", "shared"): "9z"}.get((harness, sid))):
+            got = live.session_peers({"sessions": alone, "resources": [], "observations": {}}, NOW)
+        self.assertEqual(got, {"claude\0sid-a1": {"tag": "a1", "supervisors": [], "targets": [["9z", "claude"]]}})
+        self.assertIsNone(peers_line(page(model(alone), "d6")))
+
+    def test_a_watched_target_whose_folder_moves_to_another_repository_keeps_both_lines(self):
+        # 12-07 (scene 6 · 7, review 5 B9 ②): b7's registered folder moves to another repository while a1 watches it.
+        for cwd in ("/synthetic/hearting", "/synthetic/other"):
+            with self.subTest(cwd=cwd):
+                sessions = [session("a1", steward=True, steward_targets=[watch("b7")]), session("b7", cwd=cwd), session("c8")]
+                got = live.session_peers({"sessions": sessions, "resources": [], "observations": {}}, NOW)
+                self.assertEqual(got["claude\0sid-a1"], {"tag": "a1", "supervisors": [], "targets": [["b7", "claude"]]})
+                self.assertEqual(got["claude\0sid-b7"], {"tag": "b7", "supervisors": [["a1", "claude"]], "targets": []})
+                self.assertNotIn("claude\0sid-c8", got)
+                vm = model(sessions)
+                for tag in ("a1", "b7"):
+                    self.assertRegex(peers_line(page(vm, tag)), r"^  PEERS +\[a1\] ⚑ ─ \[b7\]   PEERS tab ›$", tag)
+
+    def test_sessions_with_no_relation_read_as_before(self):
+        # The rows main drew for the same sessions (12-07, captured before the change): no supervision entry or line; the
+        # message links keep their older PEERS row.
+        sent = {"kind": "steer", "to_session_id": "sid-e2", "to_harness": "codex", "ts": iso(NOW - 600)}
+        sessions = [session("e1"), session("e2", "codex"), session("e3", "opencode", cwd="/synthetic/other"),
+                    session("e4", session_id="same"), session("e5", "codex", session_id="same"),
+                    session("e6", peer_last_sent=sent)]
+        self.assertEqual(live.session_peers({"sessions": sessions, "resources": [], "observations": {}}, NOW), {})
+        vm = model(sessions)
+        self.assertEqual(dict((vm.peer_edges or {}).get("supervision") or {}), {})
+        lines = {tag: [line for line in page(vm, tag) if line.lstrip().startswith("PEERS")]
+                 for tag in ("e1", "e2", "e3", "e4", "e5", "e6")}
+        self.assertEqual(lines, {"e1": [], "e2": ["  PEERS  [e6]   PEERS tab ›"], "e3": [], "e4": [], "e5": [],
+                                 "e6": ["  PEERS  [e2]   PEERS tab ›"]})
 
 
 if __name__ == "__main__":

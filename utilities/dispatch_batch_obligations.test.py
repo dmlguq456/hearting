@@ -30,6 +30,8 @@ from dispatch_terminal_commit import CompletionState  # noqa: E402
 
 PENDING = CompletionState("pending")
 COMPLETE = CompletionState("complete")
+# A finished owner is retried while it is recent (`completion_retry_over`).
+RECENT = time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime(time.time() - 86400))
 
 
 class BatchObligationTest(unittest.TestCase):
@@ -55,7 +57,7 @@ class BatchObligationTest(unittest.TestCase):
             f"attempt_id={attempt}", "workflow_completion=runtime-v1",
             "note=completed-supervisor",
         ))
-        return f"2026-10-18T00:00:00Z\t{status}\t/repo\t/wt\towner\t{metadata}"
+        return f"{RECENT}\t{status}\t/repo\t/wt\towner\t{metadata}"
 
     def test_done_runtime_owner_without_sidecar_remains_discoverable_and_retries(self):
         self.jobs.write_text(self._runtime_owner_row() + "\n", encoding="utf-8")
@@ -68,6 +70,39 @@ class BatchObligationTest(unittest.TestCase):
                           obligations.pending_observer_signature(self.jobs))
             obligations._resume_owner_settlements(self.jobs)
         settle.assert_called_once_with(self.jobs, "att-owner")
+
+    def _pass_over_an_old_owner(self, extra="", *, log_age_days=None):
+        """One pass over an unsettled owner launched long ago; how often it was tried."""
+        row = self._runtime_owner_row().replace(RECENT, "2026-10-01T00:00:00Z") + extra
+        if log_age_days is not None:
+            log = self.base / "owner.log"
+            log.write_text("{}\n", encoding="utf-8")
+            ended = time.time() - log_age_days * 86400
+            os.utime(log, (ended, ended))
+            row = row.replace("/fixture/owner.log", str(log))
+        self.jobs.write_text(row + "\n", encoding="utf-8")
+        with split_patch("dispatch_contract.supervisor_lease_is_held", return_value=False), \
+             mock.patch("dispatch_terminal_commit.owner_completion_state", return_value=PENDING), \
+             mock.patch("dispatch_completion_join.materialize_after_terminal_close") as settle:
+            unowned = obligations.has_unowned_work(self.jobs)
+            obligations._resume_owner_settlements(self.jobs)
+        self.assertEqual(unowned, settle.called)
+        return settle.call_count
+
+    def test_an_old_owner_with_nothing_left_to_deliver_is_not_settled_again(self):
+        import dispatch_pending_delivery as pending
+        delivery = ",delivery_intent=1,delivery_recipient_kind=claude-parent-runtime," \
+                   "parent_sid=sess-old,delivery_id=delivery-old"
+        self.assertEqual(self._pass_over_an_old_owner(), 0)              # no delivery was ever owed
+        self.assertEqual(self._pass_over_an_old_owner(delivery), 1)      # one is owed: tried, then closed
+        record = pending.record_path(self.base, "sess-old", "delivery-old")
+        record.parent.mkdir(parents=True)
+        pending.tombstone_path(record).write_text("{}", encoding="utf-8")
+        self.assertEqual(self._pass_over_an_old_owner(delivery), 0)      # it was delivered and pruned
+
+    def test_a_long_run_that_just_ended_is_settled_again_however_old_its_row_is(self):
+        self.assertEqual(self._pass_over_an_old_owner(log_age_days=1), 1)
+        self.assertEqual(self._pass_over_an_old_owner(log_age_days=8), 0)
 
     def test_a_pass_runs_unscoped_when_the_route_modules_cannot_be_imported(self):
         # A release without its tools cannot import owner_route_binding. The path-read
@@ -951,6 +986,59 @@ class BatchObligationTest(unittest.TestCase):
         self.assertTrue(any(item[:3] == (str(self.jobs), "owner-settlement", "att-owner")
                             for item in signatures))
 
+    def test_absent_marker_in_missing_route_dir_is_not_held_by_the_shared_directory(self):
+        # 2026-12-13: a settled proof that waited on `completion/<route>/<node>.json`, with the
+        # route's directory gone, depended on the shared `completion` directory, which changes
+        # whenever any route starts: 958 of 1,319 saved proofs dropped at once, again and again,
+        # so the owner scan never finished. Only its own marker appearing may drop it.
+        shared = self.base / "completion"
+        (shared / "rt-other").mkdir(parents=True)
+        evidence = self.base / "evidence.json"
+        evidence.write_text("sealed", encoding="utf-8")
+        marker = shared / "rt-gone" / "node.json"     # route directory missing too
+        near = shared / "rt-other" / "node.json"      # directory present: its parent, as before
+        self.jobs.write_text(self._runtime_owner_row() + "\n", encoding="utf-8")
+        registry_cache.clear_cache()
+        paths = obligations._observed_dependencies((evidence, marker, near), precise=(marker, near))
+        self.assertIn(marker, paths, "a marker whose route directory is missing is kept itself")
+        self.assertNotIn(shared, paths, "the shared directory is not its dependency")
+        self.assertIn(shared / "rt-other", paths, "a one-level miss still depends on its parent")
+        self.assertEqual(paths.absent, frozenset({str(marker)}))
+        plain = obligations._observed_dependencies((evidence, marker))
+        self.assertIn(shared, plain, "without ``precise`` the nearest existing parent stays")
+
+        context = obligations.OwnerSettlementReadContext()
+        with mock.patch.object(context, "_register_dependency_watch"):
+            self.assertTrue(context.remember_settled_owner(
+                self.jobs, "done", "row", {"attempt_id": "att-owner"}, (), paths,
+                observed=context.observe_dependencies(paths)))
+        self.assertTrue(context.settled_owner_current(
+            self.jobs, "done", "row", {"attempt_id": "att-owner"}, ()))
+
+        (shared / "rt-new-route").mkdir()             # another route starts: the shared directory changes
+        context.begin_dependency_pass()
+        self.assertTrue(context.settled_owner_current(
+            self.jobs, "done", "row", {"attempt_id": "att-owner"}, ()),
+            "a sibling route starting must not drop the proof")
+
+        proof = self.base / "settled-owners.json"
+        self.assertTrue(context.save_settled_proofs(proof))
+        restored = obligations.OwnerSettlementReadContext()
+        with mock.patch.object(restored, "_register_dependency_watch"):
+            self.assertEqual(restored.load_settled_proofs(proof), 1)
+        self.assertTrue(restored.settled_owner_current(
+            self.jobs, "done", "row", {"attempt_id": "att-owner"}, ()),
+            "the absent generation survives a restart")
+
+        marker.parent.mkdir()
+        marker.write_text("{}", encoding="utf-8")     # its own marker appears
+        context.begin_dependency_pass()
+        self.assertFalse(context.settled_owner_current(
+            self.jobs, "done", "row", {"attempt_id": "att-owner"}, ()))
+        restored.begin_dependency_pass()
+        self.assertFalse(restored.settled_owner_current(
+            self.jobs, "done", "row", {"attempt_id": "att-owner"}, ()))
+
     def test_initial_registration_snapshot_error_reaches_settlement(self):
         self.jobs.write_text(self._runtime_owner_row() + "\n", encoding="utf-8")
         registry_cache.clear_cache()
@@ -1365,311 +1453,6 @@ class BatchObligationTest(unittest.TestCase):
         self.assertEqual(settle.call_count, 2)
         run()
         self.assertEqual(settle.call_count, 2)
-
-    def test_registered_redrive_shares_retry_memory_with_external_settlement(self):
-        import dispatch_terminal_commit as terminal
-
-        self.jobs.write_text(self._runtime_owner_row() + "\n", encoding="utf-8")
-        slot = self.base / "slot"
-        slot.mkdir()
-        state_file = slot / "terminal-commit.json"
-        state_file.write_text('{"state":"owner-envelope-sealed"}\n', encoding="utf-8")
-        observed_dependencies = getattr(obligations, "_observed_dependencies", None)
-        dependencies = (observed_dependencies(
-            (state_file, slot / "campaign-goal.json"))
-            if observed_dependencies is not None else
-            (state_file, slot))
-        writes = []
-
-        def exclusive_replay():
-            writes.append(True)
-            try:
-                terminal._atomic_json(state_file, {"state": "claimed"}, exclusive=True)
-            except FileExistsError:
-                pass
-            return state_file
-
-        context_type = getattr(obligations, "OwnerSettlementReadContext", None)
-        if context_type is None:
-            with mock.patch("dispatch_terminal_commit.owner_completion_state",
-                            return_value=PENDING), \
-                 mock.patch("dispatch_contract.supervisor_lease_is_held", return_value=False), \
-                 mock.patch("dispatch_completion_join.materialize_after_terminal_close") as external_settle:
-                exclusive_replay()
-                obligations._resume_owner_settlements(self.jobs)
-            self.assertEqual(len(writes) + external_settle.call_count, 1,
-                             "R4_NO_REPLAY_BEFORE_DUE")
-            return
-
-        context, clock, state, external_settle, _lease = self._settlement_fixture(
-            PENDING, dependencies=dependencies)
-        related = ()
-        record = registry_cache.registry_view(self.jobs).settlement_owner_candidates()[0]
-        metadata, raw = record.completion_metadata(), record.raw
-
-        with mock.patch.object(obligations, "_owner_unsettled_dependency_paths",
-                               create=True,
-                               return_value=dependencies), \
-             mock.patch("dispatch_contract.supervisor_lease_is_held", return_value=False):
-            if not hasattr(context, "registered_owner_redrive"):
-                # Portable baseline path: model the existing registered
-                # materializer, then run its independent external consumer.
-                exclusive_replay()
-                obligations._resume_owner_settlements(self.jobs, context=context)
-                self.assertEqual(len(writes) + external_settle.call_count, 1,
-                                 "R4_NO_REPLAY_BEFORE_DUE")
-                return
-            deferred = context.registered_owner_redrive(
-                self.jobs, "done", raw, metadata, related, lease_held=False,
-                materialize=exclusive_replay)
-            self.assertFalse(deferred)
-            self.assertEqual(writes, [True])
-            # The external consumer sees the post-attempt generations and keeps
-            # the same owner visible without replaying the materializer.
-            signatures = obligations._resume_owner_settlements(self.jobs, context=context)
-            self.assertTrue(signatures)
-            self.assertEqual(external_settle.call_count, 0)
-            self.assertEqual(state.call_count, 1)
-            self.assertEqual(writes, [True])
-            self.assertTrue(context.registered_owner_redrive(
-                self.jobs, "done", raw, metadata, related, lease_held=False,
-                materialize=exclusive_replay), "R4_NO_REPLAY_BEFORE_DUE")
-            self.assertEqual(writes, [True])
-            clock[0] += 599.9
-            self.assertTrue(context.registered_owner_redrive(
-                self.jobs, "done", raw, metadata, related, lease_held=False,
-                materialize=exclusive_replay), "R4_NO_REPLAY_BEFORE_DUE")
-            self.assertEqual(writes, [True])
-            clock[0] += 0.1
-            self.assertFalse(context.registered_owner_redrive(
-                self.jobs, "done", raw, metadata, related, lease_held=False,
-                materialize=exclusive_replay))
-            self.assertEqual(writes, [True, True])
-
-    def test_registered_redrive_observes_same_pass_dependency_change(self):
-        rows = {attempt: self._runtime_owner_row(attempt) for attempt in ("att-a", "att-b")}
-        self.jobs.write_text("\n".join(rows.values()) + "\n", encoding="utf-8")
-        view = registry_cache.registry_view(self.jobs)
-        records = {record.completion_metadata()["attempt_id"]: record
-                   for record in view.settlement_owner_candidates()}
-        dependencies = {}
-        for attempt in rows:
-            path = self.base / attempt
-            path.write_text("before", encoding="utf-8")
-            dependencies[attempt] = (path,)
-        context = obligations.OwnerSettlementReadContext()
-        context._clock = lambda: 1000.0
-        self.addCleanup(context.close)
-        attempts = []
-
-        def replay(attempt):
-            attempts.append(attempt)
-
-        def run(attempt):
-            record = records[attempt]
-            return context.registered_owner_redrive(
-                self.jobs, record.status, record.raw, record.completion_metadata(), (),
-                lease_held=False, materialize=lambda: replay(attempt))
-
-        with mock.patch.object(obligations, "_owner_unsettled_dependency_paths",
-                               side_effect=lambda _jobs, _status, metadata:
-                                   dependencies[metadata["attempt_id"]]), \
-             mock.patch("dispatch_terminal_commit.owner_completion_state",
-                        return_value=PENDING):
-            self.assertFalse(run("att-a"))
-            self.assertFalse(run("att-b"))
-            obligations._resume_owner_settlements(self.jobs, context=context)
-            dependencies["att-a"][0].write_text("changed", encoding="utf-8")
-            self.assertFalse(run("att-a"))
-            self.assertTrue(run("att-b"))
-            obligations._resume_owner_settlements(self.jobs, context=context)
-
-        self.assertEqual(attempts, ["att-a", "att-b", "att-a"])
-
-    def test_materialization_exception_stays_unknown_until_retry_time(self):
-        self.jobs.write_text(self._runtime_owner_row() + "\n", encoding="utf-8")
-        dependency = self.base / "terminal-evidence.json"
-        dependency.write_text("sealed", encoding="utf-8")
-        context, clock, _state, _settle, _lease = self._settlement_fixture(
-            PENDING, dependencies=(dependency,))
-        record = registry_cache.registry_view(self.jobs).settlement_owner_candidates()[0]
-        metadata, raw = record.completion_metadata(), record.raw
-        retries = []
-
-        def fail_once():
-            raise OSError("temporary materialization failure")
-
-        with mock.patch.object(obligations, "_owner_unsettled_dependency_paths",
-                               return_value=(dependency,)), \
-             mock.patch("dispatch_contract.supervisor_lease_is_held", return_value=False):
-            with self.assertRaisesRegex(OSError, "temporary materialization failure"):
-                context.registered_owner_redrive(
-                    self.jobs, "done", raw, metadata, (), lease_held=False,
-                    materialize=fail_once)
-            self.assertTrue(context.registered_owner_redrive(
-                self.jobs, "done", raw, metadata, (), lease_held=False,
-                materialize=lambda: retries.append("too-early")))
-            self.assertEqual(retries, [])
-            clock[0] += 60.0
-            self.assertFalse(context.registered_owner_redrive(
-                self.jobs, "done", raw, metadata, (), lease_held=False,
-                materialize=lambda: retries.append("due")))
-
-        self.assertEqual(retries, ["due"])
-
-    def test_shared_owner_retry_observes_changed_inputs(self):
-        import dispatch_terminal_commit as terminal
-
-        if not hasattr(obligations, "_owner_unsettled_dependency_paths"):
-            self.skipTest("baseline has no unsettled dependency calculation")
-
-        cases = ("owner-row", "related-child", "lease-held-released",
-                 "terminal-claim", "campaign-goal", "parent-close-journal")
-        for case in cases:
-            for phase in ("same-pass", "between-passes"):
-                with self.subTest(input=case, phase=phase):
-                    self.jobs.write_text(self._runtime_owner_row() + "\n", encoding="utf-8")
-                    context = obligations.OwnerSettlementReadContext()
-                    context._clock = lambda: 1000.0
-                    self.addCleanup(context.close)
-                    row = registry_cache.registry_view(
-                        self.jobs).settlement_owner_candidates()[0]
-                    metadata, raw = row.completion_metadata(), row.raw
-                    related = (type("Related", (), {"order": 1, "status": "open",
-                                                      "raw": "child-before"})(),)
-                    dep_dir = self.base / ("dependency-" + case + "-" + phase)
-                    dep_dir.mkdir()
-                    if case == "parent-close-journal":
-                        dep = dep_dir / "journal.jsonl"
-                        dep.write_text('{"seq":1}\n', encoding="utf-8")
-                        paths = (dep,)
-                    elif case in {"terminal-claim", "campaign-goal"}:
-                        dep = dep_dir / ("terminal-claim.json" if case == "terminal-claim"
-                                         else "campaign-goal.json")
-                        paths = (dep_dir,)
-                    else:
-                        dep = dep_dir / "owner-state.json"
-                        dep.write_text("before", encoding="utf-8")
-                        paths = (dep,)
-                    materializations = []
-
-                    def attempt(current_raw=raw, current_related=related):
-                        return context.registered_owner_redrive(
-                            self.jobs, "done", current_raw, metadata, current_related,
-                            lease_held=False,
-                            materialize=lambda: materializations.append(case))
-
-                    with mock.patch.object(obligations, "_owner_unsettled_dependency_paths",
-                                           return_value=paths), \
-                         mock.patch.object(terminal, "owner_completion_state", return_value=PENDING):
-                        self.assertFalse(attempt())
-                        self.assertTrue(attempt(), "same pass must defer the second consumer")
-                        self.assertEqual(len(materializations), 1)
-                        if phase == "between-passes":
-                            context._end_unsettled_pass(self.jobs)
-                        next_raw, next_related = raw, related
-                        if case == "owner-row":
-                            next_raw = raw + ",updated=1"
-                        elif case == "related-child":
-                            next_related = (type("Related", (), {"order": 1, "status": "open",
-                                                                 "raw": "child-after"})(),)
-                        elif case == "lease-held-released":
-                            self.assertIsNone(context.unsettled_current(
-                                self.jobs, "done", raw, metadata, related,
-                                lambda _jobs, _meta: True))
-                        elif case in {"terminal-claim", "campaign-goal"}:
-                            dep.write_text("created", encoding="utf-8")
-                            stamp = dep_dir.stat()
-                            os.utime(dep_dir, ns=(stamp.st_atime_ns,
-                                                  stamp.st_mtime_ns + 1_000_000))
-                        elif case == "parent-close-journal":
-                            with dep.open("a", encoding="utf-8") as stream:
-                                stream.write('{"seq":2}\n')
-                            stamp = dep.stat()
-                            os.utime(dep, ns=(stamp.st_atime_ns,
-                                              stamp.st_mtime_ns + 1_000_000))
-                        else:
-                            dep.write_text("after", encoding="utf-8")
-                            stamp = dep.stat()
-                            os.utime(dep, ns=(stamp.st_atime_ns,
-                                              stamp.st_mtime_ns + 1_000_000))
-                        self.assertFalse(attempt(next_raw, next_related),
-                                         "changed inputs must release the next consumer")
-                        self.assertEqual(len(materializations), 2)
-                        self.assertTrue(attempt(next_raw, next_related),
-                                        "the unchanged owner remains deferred after retry")
-        import dispatch_contract
-        import workflow_state
-
-        route_id = "rt-dependency-fixture"
-        attempt_id = "att-dependency-fixture"
-        route_file = self.base / "route.json"
-        route_file.write_text(json.dumps({
-            "route_id": route_id,
-            "nodes": [{"id": "finish", "terminal": True}],
-        }), encoding="utf-8")
-        request = terminal.TerminalCommitRequest(
-            route_file, attempt_id, self.jobs, self.base / "artifacts")
-        slot = terminal.terminal_slot(request.artifact_root, route_id, attempt_id)
-        slot.mkdir(parents=True)
-        state_file = terminal._commit_state_path(request)
-        state_file.write_text('{"state":"pending"}\n', encoding="utf-8")
-        claim = dispatch_contract.terminal_claim_path(self.jobs, route_id, attempt_id)
-        claim.parent.mkdir(parents=True)
-        claim.write_text('{"state":"claimed"}\n', encoding="utf-8")
-        ledger_root, _source = workflow_state.ledger_root_for(self.jobs)
-        journal = ledger_root / route_id / "journal.jsonl"
-        journal.parent.mkdir(parents=True)
-        journal.write_text('{"seq":1}\n', encoding="utf-8")
-        metadata = {"attempt_id": attempt_id, "owner_route_id": route_id,
-                    "parent_close_route_id": route_id}
-
-        with mock.patch.object(terminal, "_historical_request", return_value=request):
-            paths = obligations._owner_unsettled_dependency_paths(
-                self.jobs, "done", metadata)
-
-        self.assertIn(claim, paths, "terminal claim must be observed")
-        self.assertIn(journal, paths, "parent-close journal must be observed")
-        self.assertIn(slot, paths, "missing goal must observe its nearest existing parent")
-        self.assertNotIn(terminal.campaign_goal_path(request), paths)
-
-        # The lifecycle files the resolution reads, as it reports them, and the bound
-        # route's own journal: an unfinished owner watches them too (never the registry).
-        attachment = self.base / "owner-route-bindings" / "attachment.json"
-        advances = self.base / "owner-route-advances" / "predecessor"
-        (self.base / "owner-route-bindings").mkdir()
-        attachment.write_text("{}", encoding="utf-8")
-        bound = "rt-bound-fixture"
-        bound_journal = ledger_root / bound / "journal.jsonl"
-        bound_journal.parent.mkdir(parents=True)
-        bound_journal.write_text('{"seq":1}\n', encoding="utf-8")
-        routed = json.loads(route_file.read_text(encoding="utf-8"))
-        routed["route_id"] = bound
-        route_file.write_text(json.dumps(routed), encoding="utf-8")
-
-        def resolving(jobs, status, meta, **kwargs):
-            watch = kwargs["observer"]
-            watch("file", self.jobs)
-            watch("file", attachment)
-            watch("members", advances)
-            return request
-
-        with mock.patch.object(terminal, "_historical_request", side_effect=resolving):
-            settlement = obligations._owner_settlement_dependency_paths(
-                self.jobs, "done", metadata)
-            watched = obligations._owner_unsettled_dependency_paths(
-                self.jobs, "done", metadata, settlement_paths=settlement)
-        self.assertEqual(settlement.route_id, bound)
-        self.assertIn(terminal.terminal_slot(request.artifact_root, bound, attempt_id) / "attempts",
-                      settlement.lifecycle,
-                      "the refusal records a route-closed verdict reads")
-        self.assertNotIn(attachment, settlement, "the settled cache does not watch lifecycle files")
-        self.assertIn(attachment, watched)
-        self.assertIn(self.base, watched,
-                      "the absent advance directory is watched through its nearest existing parent")
-        self.assertIn(bound_journal, watched)
-        self.assertIn(journal, watched)
-        self.assertNotIn(self.jobs, watched)
 
     def test_parent_ended_duty_waits_dormant_until_recipient_returns(self):
         args = Namespace(**vars(self.args))
@@ -2368,7 +2151,7 @@ class OwnerCandidateFloorProofTest(unittest.TestCase):
 
     @staticmethod
     def _owner(attempt, status="done", extra=""):
-        return ("2026-10-18T00:00:00Z\t" + status + "\t/repo\t/wt\towner\t"
+        return (RECENT + "\t" + status + "\t/repo\t/wt\towner\t"
                 "attempt_schema_version=2,worker_type=owner,launch_started=1,"
                 "supervisor_lease=flock-v1,attempt_id=" + attempt + extra).encode()
 
@@ -2727,7 +2510,7 @@ class OwnerScanResumeOrderProofTest(unittest.TestCase):
             f"launch_started={launched}", "supervisor_lease=flock-v1",
             "supervisor_lease_file=/fixture/owner.lease", "log_file=/fixture/owner.log",
             f"attempt_id={attempt}", "workflow_completion=runtime-v1", f"note={note}"))
-        return f"2026-11-13T00:00:00Z\t{status}\t/repo\t/wt\towner\t{metadata}"
+        return f"{RECENT}\t{status}\t/repo\t/wt\towner\t{metadata}"
 
     @staticmethod
     def _child(number):
@@ -3630,7 +3413,7 @@ class OwnerProofReuseTest(unittest.TestCase):
             "supervisor_lease_file=/fixture/owner.lease", "log_file=/fixture/owner.log",
             "attempt_id=att-owner", "workflow_completion=runtime-v1", f"note={self.row_note}",
             f"route_id={self.LAUNCH}", "route_hash=sha256:launch"))
-        rows = [f"2026-10-18T00:00:00Z\tdone\t/repo\t/wt\towner\t{md}"]
+        rows = [f"{RECENT}\tdone\t/repo\t/wt\towner\t{md}"]
         rows += [f"2026-10-18T00:00:01Z\tdone\t/repo\t/wt\tchild\t"
                  f"attempt_id=att-child-{n},parent_attempt_id=att-owner" for n in self.related]
         self.jobs.write_text("\n".join(rows) + "\n", encoding="utf-8")
@@ -3824,48 +3607,6 @@ class OwnerProofReuseTest(unittest.TestCase):
         restarted = obligations.OwnerSettlementReadContext()
         self.assertEqual(restarted.load_settled_proofs(proofs), 1)
         self.assertEqual(restarted.metrics()["owner_proofs"], 0, "counters are per runner")
-
-    def _redrive(self, materialized):
-        record = registry_cache.registry_view(self.jobs).settlement_owner_candidates()[0]
-        return self.context.registered_owner_redrive(
-            self.jobs, record.status, record.raw, record.completion_metadata(), (),
-            lease_held=False, materialize=lambda: materialized.append(1))
-
-    def test_a_redrive_that_read_a_process_not_stopped_leaves_no_entry_to_defer_by(self):
-        # The registered-owner redrive reads the verdict after its settlement attempt. It
-        # keeps no entry for a verdict the classify path would not hold either, so neither
-        # consumer is deferred by it: the next call proves and attempts again.
-        self.lease[0] = False
-        for answer in ("live", "unverifiable"):
-            with self.subTest(answer=answer):
-                self._fresh_context()
-                self.state[0], self.process = PENDING, answer
-                materialized = []
-                self.assertFalse(self._redrive(materialized))
-                self.assertEqual(self.context._unsettled, {})
-                self.assertFalse(self._redrive(materialized), "not deferred: tried again")
-                self.assertEqual(len(materialized), 2)
-                before = len(self.calls)
-                self._pass()
-                self.assertGreater(len(self.calls), before, "classify proves it again too")
-                self.assertFalse(self.context.is_deferred(self.jobs, "att-owner"))
-
-    def test_a_redrive_that_read_only_stopped_processes_keeps_its_entry(self):
-        self.lease[0] = False
-        self.state[0], self.stopped[0], self.process = PENDING, PENDING, "quiescent"
-        materialized = []
-        self.assertFalse(self._redrive(materialized))
-        self.assertTrue(self._redrive(materialized), "held on its signature")
-        self.assertEqual(len(materialized), 1)
-
-    def test_a_redrive_pending_verdict_without_an_input_list_leaves_no_entry(self):
-        self.lease[0] = False
-        self.deps[0] = None
-        materialized = []
-        self.assertFalse(self._redrive(materialized))
-        self.assertEqual(self.context._unsettled, {})
-        self.assertFalse(self._redrive(materialized))
-        self.assertEqual(len(materialized), 2)
 
     def test_a_not_stopped_owner_with_a_free_lease_makes_its_settlement_attempt_every_pass(self):
         self.process, self.lease[0] = "live", False

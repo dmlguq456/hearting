@@ -32,6 +32,7 @@ from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
+import notice_text  # noqa: E402
 from dispatch_recipient_receipt import IDENTITY_KEY  # noqa: E402
 
 SWEEP_LEASE_SECONDS = 30.0
@@ -75,6 +76,8 @@ def _append_self_instrumentation(
 
 
 DELIVER_LEASE_SECONDS = 120.0
+# The claim owner `dispatch-owner-rewake.py` puts on a completion before it sends; a reclaim clears it.
+CLAUDE_WAKE_OWNER = "claude-async-rewake:"
 # Claude cancels a prompt hook at 10 s and then nothing reaches the turn or is acked,
 # so the same records come back on every prompt. Records not reached within this
 # budget stay pending for the next prompt instead.
@@ -83,6 +86,9 @@ DELIVER_BUDGET_SECONDS = 6.0
 # 10 s prompt hook; no new work starts after it. Rendering and ACK of what the
 # pass already holds run after it, so the remaining 4 s is their reserve under
 # load (HOOK-LATENCY 7-4; 8 s left 2 s and was decided down on 2026-11-04).
+# The OpenCode carrier's `deliver` is the exception: its helper runs under a
+# 30 s limit (hearting-guards.js carrierCommand), so the expectations rebuild
+# and the claim pass each get this budget there (about 12 s in all).
 ACTION_BUDGET_SECONDS = 6.0
 STORAGE_KEY = "_storage_key"     # added to a returned copy only: the directory a record is stored under
 
@@ -130,7 +136,7 @@ def is_completion_record(record: object) -> bool:
     return receipt.get("kind") not in {"supervision", "notice", "human-gate"}
 
 
-def _bounded_receipt_text(record: dict) -> str:
+def _bounded_receipt_text(record: dict, lang: str | None = None) -> str:
     """One bounded line per pending record for `additionalContext`; never the
     receipt body, transcript, or artifact contents (SD-111 receipt policy).
 
@@ -146,7 +152,8 @@ def _bounded_receipt_text(record: dict) -> str:
         from dispatch_notice_state import NoticeReadContext
         context = record.get(NOTICE_CONTEXT_KEY)
         return render_text(receipt, continued=record.get(CONTINUED_KEY),
-            notice_context=context if isinstance(context, NoticeReadContext) else None) + _timestamp_note(record)
+            notice_context=context if isinstance(context, NoticeReadContext) else None,
+            lang=lang) + _timestamp_note(record)
     if receipt.get("kind") == "human-gate":
         return (f"delivery_id={record.get('delivery_id', '-')} route_id={receipt.get('route_id', '-')} "
                 f"route_file={receipt.get('route_file', '-')} attempt_id={receipt.get('owner_attempt_id', '-')} "
@@ -177,7 +184,34 @@ def _bounded_receipt_text(record: dict) -> str:
         f"delivery_id={record.get('delivery_id', '-')} route_id={record.get('route_id', '-')} "
         f"route_node={record.get('route_node', '-')} attempts={record.get('attempts', 0)} "
         + " ".join(parts)
-    )
+    ) + _supervised_line(record, lang)
+
+
+def _supervised(record: dict, storage_key: str, jobs, taker: tuple) -> dict:
+    """The mark of a completion ``taker`` gets as the supervisor of the session that held its job, or of a run's end
+    notice it gets as the supervisor of the session that started the run, else ``{}``."""
+    from dispatch_completion_join import JoinContractError, current_attempt_row
+    from dispatch_seat_handover import supervised_end, supervised_from
+    if storage_key == taker[1]:
+        return {}
+    if not is_completion_record(record):
+        return supervised_end(record, taker)
+    if jobs is None:
+        return {}
+    try:
+        row = current_attempt_row(Path(jobs), record["attempt_ids"][0])
+        return supervised_from(row.metadata, jobs, taker) if row is not None else {}
+    except (JoinContractError, OSError, ValueError, TypeError, KeyError, IndexError):
+        return {}
+
+
+def _supervised_line(record: dict, lang: str | None = None) -> str:
+    """Whose completion or run's end this was, under the receipt line of one its supervisor gets."""
+    from dispatch_seat_handover import SUPERVISED_KEY
+    ended = record.get(SUPERVISED_KEY)
+    return "\n  " + notice_text.text(
+        "notice.completion.supervised", "This was for {ended}, which has ended with no successor session; you get it as"
+        " its supervisor. It gives you no authority over that job.", lang, ended=ended) if ended else ""
 
 
 def _timestamp_note(record: dict) -> str:
@@ -211,14 +245,19 @@ class AddressedRecords(list):
     ``complete=False`` means the pass time budget ran out. Delivery keeps what
     it reached and leaves the rest pending; nothing publishes a partial scan as
     a current inbox.
+
+    ``settle_only`` are the open records of the same scopes this session does not
+    hold now: it neither takes nor sends them, but a receipt in its own native
+    record still settles one it received before its route was handed on.
     """
 
-    __slots__ = ("complete", "stale_inbox")
+    __slots__ = ("complete", "stale_inbox", "settle_only")
 
     def __init__(self, items=(), *, complete: bool = True, stale_inbox: bool = False):
         super().__init__(items)
         self.complete = complete
         self.stale_inbox = stale_inbox
+        self.settle_only = list(getattr(items, "settle_only", ()))
 
 
 def _inbox_root(root: Path) -> Path:
@@ -304,7 +343,7 @@ def _read_addressed(
     """
     from dispatch_seat_handover import record_for_session
 
-    addressed: list[dict] = []
+    addressed = AddressedRecords()
     open_entries: list[tuple[str, str, int]] = []
     seen: set[tuple[str, str]] = set()
     count = 0
@@ -334,13 +373,12 @@ def _read_addressed(
             if mtime_ns is not None:
                 open_entries.append((storage_key, delivery_id, mtime_ns))
             try:
-                if not record_for_session(record, None, session=session_id, harness=harness,
-                                          storage_key=storage_key, jobs=record_jobs(root, record),
-                                          read_context=read_context):
-                    continue
+                holds = record_for_session(record, None, session=session_id, harness=harness,
+                                           storage_key=storage_key, jobs=record_jobs(root, record),
+                                           read_context=read_context)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-                continue
-            addressed.append({**record, STORAGE_KEY: storage_key})
+                holds = False
+            (addressed if holds else addressed.settle_only).append({**record, STORAGE_KEY: storage_key})
     return addressed, open_entries, count, complete
 
 
@@ -564,8 +602,11 @@ def _registry_read_scope():
 
 def activate(root: Path, recipient_kind: str, session_id: str, *,
              request_recovery: bool = True, notice_context=None,
-             deadline_ns: int | None = None) -> list[dict]:
-    """Retain this session's duties and request maintenance from its existing runner."""
+             deadline_ns: int | None = None, evidence: dict | None = None) -> list[dict]:
+    """Retain this session's duties and request maintenance from its existing runner.
+
+    Returns the records its start may show: none that ``evidence``, the session's own conversation, holds already or
+    is about to (:func:`dispatch_recipient_receipt.settle_native_receipt`)."""
     records, _ = addressed_records(root, recipient_kind, session_id, deadline_ns=deadline_ns)
     from peer_obligations import retain_ordinary_notice, retain_registered_completion
     for record in records:
@@ -583,17 +624,60 @@ def activate(root: Path, recipient_kind: str, session_id: str, *,
                 retain_registered_completion(jobs, attempt, session_id, recipient_kind)
             except (OSError, ValueError):
                 continue
+    if recipient_kind == "opencode-turn":
+        # An OpenCode execution has no native hook to retain its runner duty at
+        # arm time, and one launched before this retention existed has none
+        # either. Activation is the moment this session next meets the runner,
+        # so retain the duty for every still-open or closed row a predecessor
+        # scope of this session owns; the runner then makes any missing record
+        # through the shared creator and follows the confirmed successor.
+        jobs = root / "jobs.log"
+        if jobs.is_file():
+            try:
+                from dispatch_contract import parse_registry_metadata
+                from dispatch_registry_cache import registry_view
+                from dispatch_seat_handover import storage_recipients
+                parent_sids = {session_id}
+                try:
+                    for storage_key, _allowed in storage_recipients(
+                            session_id, harness="opencode", deadline_ns=deadline_ns):
+                        if isinstance(storage_key, str) and storage_key:
+                            parent_sids.add(storage_key)
+                except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+                    pass
+                latest: dict[str, tuple[int, dict]] = {}
+                view = registry_view(jobs)
+                for parent_sid in parent_sids:
+                    for record in view.completion_parent_records(parent_sid):
+                        metadata = parse_registry_metadata(record.fields[5])
+                        attempt_id = metadata.get("attempt_id")
+                        if attempt_id and metadata.get("parent_completion_delivery") == recipient_kind:
+                            if attempt_id not in latest or record.order > latest[attempt_id][0]:
+                                latest[attempt_id] = (record.order, metadata)
+                for attempt_id, (_order, _metadata) in latest.items():
+                    try:
+                        retain_registered_completion(jobs, attempt_id, session_id, recipient_kind)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+            except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+                pass
     if request_recovery:
         _reconcile_canonical_dispatch_state(root)
     from dispatch_notice_state import NoticeReadContext, notice_is_current
     notice_context = notice_context or NoticeReadContext()
+    from dispatch_recipient_receipt import settle_native_receipt
+    harness = _recipient_harness(recipient_kind) or ""
     visible = []
     for record in records:
+        if evidence is not None and settle_native_receipt(
+                root, record.get(STORAGE_KEY) or session_id, harness, session_id, record, evidence,
+                acked_by=f"native-receipt:{harness}:{session_id}")["received"]:
+            continue
         try:
             if not notice_is_current(record, jobs=record_jobs(root, record), notice_context=notice_context):
                 continue
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-            pass  # Unknown is still pending; activation never claims/rejects/ACKs.
+            pass  # Unknown is still pending; activation never claims, rejects, or ACKs what it shows.
         visible.append({**record, NOTICE_CONTEXT_KEY: notice_context})
     return visible
 
@@ -713,7 +797,8 @@ def sweep_deliver(
     root: Path, recipient_kind: str, session_id: str, *, now_ns: int | None = None,
     native_evidence: dict | None = None, receipt_observer=None,
     notice_context=None, deadline_ns: int | None = None, read_context=None,
-    select=None, defer_completions: bool = False, received_out: list | None = None,
+    select=None, defer_completions: bool = False, defer_woken: bool = False,
+    received_out: list | None = None,
 ) -> tuple[list[dict], int]:
     """Claude carrier 2 -- deliver, not merely refuse (2026-08-29 decision,
     supersedes the A-21 "surface nothing" slice for Claude).
@@ -722,11 +807,10 @@ def sweep_deliver(
     whose lease (``claimed``/``sent-ambiguous``) has expired, WITHOUT a
     generation proof: Claude is measured-unsupported for that proof, and the
     accepted trade is at-least-once delivery on a real prompt. Expired claims
-    remain recoverable; the carrier emits at most once per prompt. Each record is then
-    acked by the caller once its bounded receipt has been injected into the
-    session's own turn -- an injection into ``additionalContext`` is
-    synchronous with the recipient's next inference, unlike the async rewake
-    carrier, so acking there is the recipient consuming the token.
+    remain recoverable; the carrier emits at most once per prompt. The caller then
+    holds each record its context showed (:func:`hold_stop_sends`) until a model
+    reply follows it: the inference that would read an ``additionalContext`` can
+    still die on an API error.
 
     ``select``, when given, is a predicate on an addressed record: a record it
     rejects is not claimed here and stays with its existing carriers.
@@ -734,7 +818,9 @@ def sweep_deliver(
     ``defer_completions`` (a Claude tool boundary): a registered completion is settled
     when the transcript already shows it received, but never claimed or carried here.
     The asyncRewake sends it; the turn's Stop and the next prompt carry what it did
-    not deliver. ``received_out`` collects the records the receipt observer showed
+    not deliver. ``defer_woken`` (a turn a Claude notification opened) keeps that rule for
+    the completions the rewake hook has claimed, sent or not; one it has not is carried here.
+    ``received_out`` collects the records the receipt observer showed
     received, so the caller can count them for the turn's follow-through (PG-44).
 
     Returns ``(claimed_records, entry_count)``; never raises.
@@ -760,8 +846,9 @@ def sweep_deliver(
     addressed, entry_count = addressed_records(
         root, recipient_kind, session_id, read_context=discovery_context,
         deadline_ns=deadline_ns)
+    settle_only = addressed.settle_only
     addressed = [{**record, NOTICE_CONTEXT_KEY: notice_context} for record in addressed]
-    from dispatch_recipient_receipt import settle_native_receipt
+    from dispatch_recipient_receipt import WAITING, settle_native_receipt
     harness = ("claude" if recipient_kind.startswith("claude") else
                "codex" if recipient_kind.startswith("codex") else
                "opencode" if recipient_kind.startswith("opencode") else "")
@@ -840,6 +927,8 @@ def sweep_deliver(
             except (OSError, pending_delivery.PendingDeliveryError):
                 pass
 
+    for record in settle_only:
+        settle_observed(record)
     # The session's own records, then the records of a cleared predecessor at the same pane
     # that the seat handover bound to it. Those stay stored (and acked) under the registered
     # parent; only the receiving session differs.
@@ -853,16 +942,24 @@ def sweep_deliver(
             continue
         if select is not None and not select(current):
             continue
+        # The budget stops a pass only after it has claimed something: the
+        # first record is attempted even when the budget is already spent
+        # reaching it (expectations, settled or held records ahead), so a
+        # pass under repeated load still makes minimal progress. Records
+        # not reached stay pending for the next pass; which records claim
+        # when reached is unchanged.
         if claimed and over_budget():
             break
         storage_key = current[STORAGE_KEY]
         delivery_id = current["delivery_id"]
         observed_evidence.clear()
-        if settle_observed(current)["received"]:
-            if received_out is not None:
+        seen = settle_observed(current)
+        if seen["received"]:
+            if received_out is not None and seen["reason"] != WAITING:
                 received_out.append(current)
             continue
-        if defer_completions and is_completion_record(current):
+        if is_completion_record(current) and (defer_completions or defer_woken and str(
+                current.get("claim_owner") or "").startswith(CLAUDE_WAKE_OWNER)):
             continue
         if not currently_addressed(current, storage_key):
             continue
@@ -955,6 +1052,7 @@ def sweep_deliver(
                                                 recipient_kind=recipient_kind)
                 group_output.append({**record, STORAGE_KEY: storage_key, IDENTITY_KEY: expected_identity,
                                      NOTICE_CONTEXT_KEY: notice_context,
+                                     **_supervised(record, storage_key, jobs, (harness, session_id)),
                                      **({CONTINUED_KEY: continued} if continued else {})})
             # A later native snapshot can contain an earlier member's exact receipt,
             # even when its claim/recipient changed or the ACK write must be retried.
@@ -981,12 +1079,11 @@ def sweep_deliver(
                     member_id = member["delivery_id"]
                     try:
                         final = pending_delivery.read(root, storage_key, member_id)
-                        deadline = final.get("claim_deadline_ns") if final is not None else None
                         if (final is None or pending_delivery.received_ack_identity(
                                 final, storage_key, member_id) != group_identities[member_id]
                                 or final.get("state") != "claimed"
                                 or final.get("claim_owner") != claim_owner
-                                or type(deadline) is not int or deadline <= time.monotonic_ns()
+                                or not pending_delivery.claim_is_live(final)
                                 or not unsubmitted(final, storage_key)):
                             group_ok = False
                             break
@@ -1189,7 +1286,7 @@ def _replace_runtime_v1_followups(text: str, roots: list[Path], records: list[di
     """Swap each record's exact current follow-up prefix for a frozen shipped one."""
     from dispatch_completion_join import RUNTIME_V1_FOLLOWUP_PREFIXES
     for root, record in zip(roots, records):
-        follow = _followup(root, record, include_provider_failure=False)
+        follow = _followup(root, record, include_provider_failure=False, lang="en")
         for has_summary, prefix in RUNTIME_V1_FOLLOWUP_PREFIXES.items():
             if has_summary in frozen and follow.startswith(prefix):
                 text = text.replace(follow, frozen[has_summary] + follow[len(prefix):], 1)
@@ -1227,7 +1324,8 @@ def _legacy_opencode_completion_body(text: str, roots: list[Path], records: list
         {False: _LEGACY_RUNTIME_V1_FOLLOWUP})
 
 
-def _followup(root: Path, record: dict, *, include_provider_failure: bool = True) -> str:
+def _followup(root: Path, record: dict, *, include_provider_failure: bool = True, ignore_answer: bool = False,
+              legacy_refusal_tail: bool = False, lang: str | None = None) -> str:
     """The exact next handle for one completion record (the queue carrier's text); never raises."""
     receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
     if receipt.get("kind") in {"supervision", "notice"} or not isinstance(receipt.get("children"), list):
@@ -1237,8 +1335,9 @@ def _followup(root: Path, record: dict, *, include_provider_failure: bool = True
         jobs = record_jobs(root, record)
         if jobs is None:
             return ""
-        return completion_followup_text(
-            receipt, jobs=str(jobs), include_provider_failure=include_provider_failure)
+        return completion_followup_text(receipt, jobs=str(jobs), include_provider_failure=include_provider_failure,
+                                        ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail,
+                                        lang=lang)
     except Exception:  # noqa: BLE001 -- the bounded receipt line still reaches the parent
         return ""
 
@@ -1412,8 +1511,9 @@ def _notice_text(root: Path, record: dict, cache: dict | None = None) -> str:
     from session_notice import render_text
     receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
     if "answer_binding" in receipt:
-        from session_notice import consumer_text
-        return consumer_text(receipt)
+        from session_notice import QUESTION_KEY, consumer_text
+        asked = record.get(QUESTION_KEY)
+        return (f"Question the session before you asked the person: {asked}\n" if asked else "") + consumer_text(receipt)
     original = render_text(receipt)
     refreshed = _refreshed_notice_text(root, record, {} if cache is None else cache)
     if refreshed is None or refreshed == receipt.get("text"):
@@ -1453,7 +1553,15 @@ ROUTINE_NAMES_SHOWN = 3
 _ATTENTION_CHECKPOINT_KEY_RE = re.compile(r"^experiment:[^:]+:attention-checkpoint:")
 
 
-def _notice_layout(notice_records: list[tuple[Path, dict]]) -> dict:
+def delivery_header_forms() -> tuple[str, ...]:
+    """Every language's block header and overflow pointer, for a reader of sent text."""
+    return tuple(form for key, english in (
+        ("notice.header.gate", GATE_DELIVERY_HEADER), ("notice.header.notice", NOTICE_DELIVERY_HEADER),
+        ("notice.header.completion", COMPLETION_DELIVERY_HEADER), ("notice.header.overflow", OVERFLOW_HEADER))
+        for form in notice_text.forms(key, english))
+
+
+def _notice_layout(notice_records: list[tuple[Path, dict]], lang: str | None = None) -> dict:
     """Where each notice goes in a delivery: `(0, …)` needs attention and is shown first,
     `(1, …)` keeps its own line, `(2, position)` is folded into the one routine line.
 
@@ -1548,27 +1656,42 @@ def _notice_layout(notice_records: list[tuple[Path, dict]]) -> dict:
             if name not in names:
                 names.append(name)
         checkpoints -= ended  # a run that also ended is counted once, as ended
+        lang = lang or notice_text.language()
+
+        def words(key, english, **fields):
+            return notice_text.text(key, english, lang, **fields)
+
         counts = []
         if ended:
-            counts.append(f"{len(ended)} ended normally")
+            counts.append(words("notice.routine.ended", "{count} ended normally", count=len(ended)))
         if checkpoints:
-            counts.append(f"{len(checkpoints)} still running normally")
+            counts.append(words("notice.routine.running", "{count} still running normally",
+                                count=len(checkpoints)))
         shown = ", ".join(names[:ROUTINE_NAMES_SHOWN])
         more = len(names) - ROUTINE_NAMES_SHOWN
-        line = (f"Routine, nothing to do ({len(runs)} run{'s' if len(runs) != 1 else ''}): "
-                + ", ".join(counts)
-                + (f" ({len(quiet)} short or without metrics)" if quiet else "")
-                + f" -- {shown}" + (f" and {more} more" if more > 0 else ""))
+        line = words(
+            "notice.routine.line", "Routine, nothing to do ({runs}): {counts}{quiet} -- {shown}{more}",
+            runs=(words("notice.routine.run", "{count} run", count=1) if len(runs) == 1
+                  else words("notice.routine.runs", "{count} runs", count=len(runs))),
+            counts=", ".join(counts),
+            quiet=(words("notice.routine.quiet", " ({count} short or without metrics)", count=len(quiet))
+                   if quiet else ""),
+            shown=shown,
+            more=words("notice.routine.more", " and {count} more", count=more) if more > 0 else "")
     return {"places": places, "routine": folded, "routine_line": line, "attached": attached}
 
 
-def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True) -> str:
+def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True,
+                     ignore_answer: bool = False, legacy_refusal_tail: bool = False,
+                     lang: str | None = None) -> str:
     """The one text a parent receives for its delivered records, whichever runtime carries it.
 
     ``batches`` pairs each state root with the records claimed there. Gate notices are
-    answered, completions are consumed, so they get separate instructions.
+    answered, completions are consumed, so they get separate instructions. Headings are in ``lang``
+    (default: the declared language); receipt lines are the same bytes in every language.
     """
 
+    lang = lang or notice_text.language()
     gate_lines: list[tuple[str, str]] = []
     notice_records: list[tuple[Path, dict]] = []
     lines: list[tuple[str, str]] = []
@@ -1577,7 +1700,7 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
     from dispatch_recipient_receipt import receipt_marker
 
     def bound_text(root, record):
-        text = _bounded_receipt_text(record)
+        text = _bounded_receipt_text(record, lang)
         storage_key = record.get(STORAGE_KEY)
         if not isinstance(storage_key, str) or not storage_key:
             return text
@@ -1587,7 +1710,7 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             return text
 
     def bound_notice_text(root, record):
-        text = _notice_text(root, record, run_state_cache)
+        text = _notice_text(root, record, run_state_cache) + _supervised_line(record, lang)
         storage_key = record.get(STORAGE_KEY)
         if not isinstance(storage_key, str) or not storage_key:
             return text
@@ -1606,15 +1729,17 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
                 continue
             text = bound_text(root, record)
             lines.append((str(record.get("delivery_id", "")), text))
-            follow = _followup(root, record, include_provider_failure=include_provider_failure)
+            follow = _followup(root, record, include_provider_failure=include_provider_failure,
+                               ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail,
+                               lang=lang)
             if follow and follow not in followups:
                 followups.append(follow)
     blocks: list[str] = []
     if gate_lines:
-        blocks.append(GATE_DELIVERY_HEADER + "\n" + "\n".join(
+        blocks.append(notice_text.text("notice.header.gate", GATE_DELIVERY_HEADER, lang) + "\n" + "\n".join(
             f"- {line}" for _delivery_id, line in sorted(gate_lines)))
     if notice_records:
-        layout = _notice_layout(notice_records)
+        layout = _notice_layout(notice_records, lang)
         attention: list[tuple[tuple, str]] = []
         individual: list[tuple[tuple, str]] = []
         held = {id(record) for members in layout["attached"].values() for _root, record in members}
@@ -1630,10 +1755,11 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             (attention if place[0] == 0 else individual).append((place, text))
         notice_lines: list[str] = []
         if attention:
-            notice_lines.append(f"Needs attention ({len(attention)}), shown first:")
+            notice_lines.append(notice_text.text(
+                "notice.needs_attention", "Needs attention ({count}), shown first:", lang, count=len(attention)))
             notice_lines.extend(f"- {line}" for _key, line in sorted(attention))
             if individual or layout["routine"]:
-                notice_lines.append("Other notices:")
+                notice_lines.append(notice_text.text("notice.other", "Other notices:", lang))
         notice_lines.extend(f"- {line}" for _key, line in sorted(individual))
         if layout["routine"]:
             markers = []
@@ -1641,12 +1767,16 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
                 text = bound_notice_text(root, record)
                 markers.extend(line for line in text.splitlines()
                                if line.startswith("HEARTING_RECEIPT_V1 "))
-            notice_lines.append("- " + layout["routine_line"]
+            # Whose they were, once per ended session, under the one line they share.
+            whose = dict.fromkeys(_supervised_line(record, lang) for _root, record in layout["routine"])
+            notice_lines.append("- " + layout["routine_line"] + "".join(whose)
                                 + "".join("\n" + marker for marker in markers))
         if notice_lines:
-            blocks.append(NOTICE_DELIVERY_HEADER + "\n" + "\n".join(notice_lines))
+            blocks.append(notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)
+                          + "\n" + "\n".join(notice_lines))
     if lines:
-        blocks.append(COMPLETION_DELIVERY_HEADER + "\n" + "\n".join(
+        blocks.append(notice_text.text("notice.header.completion", COMPLETION_DELIVERY_HEADER, lang)
+                      + "\n" + "\n".join(
             f"- {line}" for _delivery_id, line in sorted(lines))
                       + "".join("\n" + follow for follow in followups))
     return "\n\n".join(blocks)
@@ -1663,12 +1793,12 @@ def _answer_line(body: str, t) -> str:
 SECRET_ANSWER_LINE = "•••"  # the panel's own one-line form of a secret value (questions.py)
 
 
-def _answered_question_secret(binding) -> bool:
-    """Whether the question this answer belongs to was asked as a secret one.
+def _answered_question_info(binding):
+    """``(secret, head)`` for the question this answer belongs to, from its recorded signal.
 
-    Read from the question's own recorded signal (its ``is_secret``, the same field the panel line
-    and the answer record follow). Anything not plainly ``False`` (the signal gone, unreadable, of
-    another request, or without the field) counts as secret: a doubtful answer is hidden."""
+    ``head`` is that question's short first text for the window line's parenthesis, cut at a
+    fixed width; it is ``None`` exactly when the answer is hidden (secret or not plainly
+    readable as ordinary), so a doubtful question never shows its text either."""
     try:
         import human_wait_state as waits
         path = waits._signal_path(binding)
@@ -1676,10 +1806,23 @@ def _answered_question_secret(binding) -> bool:
         if (not signal or signal.get("id") != binding.get("request_id")
                 or signal.get("harness") != binding.get("harness")
                 or signal.get("session_id") != binding.get("session_id")):
-            return True
-        return signal["detail"]["questions"][0].get("is_secret") is not False
+            return True, None
+        first = signal["detail"]["questions"][0]
+        if first.get("is_secret") is not False:
+            return True, None
+        text = " ".join(str(first.get("question") or (signal.get("detail") or {}).get("title") or "").split())
+        return False, (text[:24].rstrip() + "…" if len(text) > 24 else text) or None
     except Exception:  # noqa: BLE001 -- not readable: hide
-        return True
+        return True, None
+
+
+def _answered_question_secret(binding) -> bool:
+    """Whether the question this answer belongs to was asked as a secret one.
+
+    Read from the question's own recorded signal (its ``is_secret``, the same field the panel line
+    and the answer record follow). Anything not plainly ``False`` (the signal gone, unreadable, of
+    another request, or without the field) counts as secret: a doubtful answer is hidden."""
+    return _answered_question_info(binding)[0]
 
 
 def delivery_holds_secret_answer(batches: list[tuple[Path, list[dict]]]) -> bool:
@@ -1727,8 +1870,13 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
                             return None
                         binding = receipt["answer_binding"]
                         # A secret question's answer never reaches the person's window line.
-                        shown = (SECRET_ANSWER_LINE if _answered_question_secret(binding)
+                        secret = _answered_question_secret(binding)
+                        shown = (SECRET_ANSWER_LINE if secret
                                  else _answer_line(waits.message_answer_body(binding), t))
+                        if not secret:
+                            question_head = _answered_question_info(binding)[1]
+                            if question_head:
+                                shown = f"{shown} ({question_head})"
                         answers.append((ident, t("delivery_line.answered", answer=shown)))
                         continue
                     lines = [work_intent.completion_line(summary, t)
@@ -1855,11 +2003,12 @@ def overflow_pointer(text: str, root: Path, max_size: int, *, measure=len,
     if keep_last_lines > 0:
         markers.extend(line for line in lines[-keep_last_lines:] if line not in markers)
     tail = f"\n[... {len(text)} characters in all; full text: {path}]\n" + "\n".join(markers)
-    head_budget = max(0, max_size - measure(OVERFLOW_HEADER + "\n") - measure(tail))
+    header = notice_text.text("notice.header.overflow", OVERFLOW_HEADER)
+    head_budget = max(0, max_size - measure(header + "\n") - measure(tail))
     head = text[:head_budget]
     while head and measure(head) > head_budget:
         head = head[:max(0, len(head) - max(1, (measure(head) - head_budget) // 3 + 1))]
-    return OVERFLOW_HEADER + "\n" + head + tail
+    return header + "\n" + head + tail
 
 
 def fit(batches, render, max_size: int, *, measure=len):
@@ -1946,6 +2095,8 @@ def release_claims(session_id: str, batches, recipient_kind: str, *, reason: str
 
 # The send source a Claude Stop `block` reason leaves on each record it showed.
 CLAUDE_STOP_SEND_SOURCE = "claude-stop-block"
+# The send source a tool hook's context leaves; a prompt hook's is ``PROMPT_SEND_SOURCE``.
+TOOL_SEND_SOURCE = "tool-context-rendered"
 # A handed-back record is claimable again after the courier retry base delay.
 STOP_RELEASE_SETTLE_SECONDS = pending_delivery.COURIER_RETRY_BASE_SECONDS
 
@@ -1963,17 +2114,21 @@ def claude_hook_evidence(payload, session_id: str):
     if not isinstance(transcript_path, str):
         return None
     from dispatch_recipient_receipt import claude_transcript_evidence
-    return claude_transcript_evidence(
+    evidence = claude_transcript_evidence(
         transcript_path=transcript_path, session_id=session_id,
         runtime_home=os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude"))
+    if evidence and payload.get("hook_event_name") == "Stop" and payload.get("last_assistant_message"):
+        # The turn ended on this reply, which the transcript may not hold yet; a turn an API error ends runs no Stop.
+        evidence = {**evidence, "bindings": sorted({*evidence["bindings"], *evidence["unanswered"]}), "unanswered": []}
+    return evidence
 
 
 def claude_receipt_observer(payload, session_id: str):
     """A ``sweep_deliver`` receipt observer for one Claude hook call, or ``None``.
 
     Re-reads the transcript only when it changed (size and mtime). On a prompt that
-    is itself a Stop-hook notification (the turn it woke), that prompt's receipts
-    count too: the model reads it in the same request as this hook's context.
+    is itself a delivery (a Stop-hook notification's turn, a copy the shell typed), that
+    prompt's receipts count too: the model is about to read it with this hook's context.
     """
     if not isinstance(payload, dict):
         return None
@@ -1981,7 +2136,7 @@ def claude_receipt_observer(payload, session_id: str):
     if not isinstance(transcript_path, str):
         return None
     from dispatch_recipient_receipt import claude_prompt_bindings
-    prompt = claude_prompt_bindings(payload.get("prompt"))
+    prompt = claude_prompt_bindings(payload.get("prompt"), session_id)
     cache = {"signature": object(), "evidence": None}
 
     def observe(_root=None, _storage=None, _record=None):
@@ -1996,22 +2151,24 @@ def claude_receipt_observer(payload, session_id: str):
             except (OSError, RuntimeError, TypeError, ValueError):
                 evidence = None
             if prompt and isinstance(evidence, dict):
-                evidence = {**evidence, "bindings": sorted(
-                    {*map(tuple, evidence.get("bindings") or ()), *prompt})}
+                evidence = {**evidence, "unanswered": sorted({*evidence["unanswered"], *prompt})}
             cache.update(signature=signature, evidence=evidence)
         return cache["evidence"]
 
     return observe
 
 
-def hold_stop_sends(session_id: str, batches, recipient_kind: str) -> None:
-    """Keep what a flushed Stop `block` reason showed open until it is taken.
+def hold_stop_sends(session_id: str, batches, recipient_kind: str, *,
+                    source: str = CLAUDE_STOP_SEND_SOURCE) -> None:
+    """Keep what a flushed Stop `block` reason, or a prompt or tool hook's context, showed open until it is taken.
 
     Claude Code may override a block and end the turn (its consecutive-Stop
-    cap), so printing the reason is not the model reading it. Each shown record
-    stays this process's open claim as ``sent-ambiguous`` with the Stop as its
-    send source; :func:`settle_stop_sends` ACKs it once the session's native
-    record holds its receipt, or hands it back at a new prompt. A record that cannot be held
+    cap), and the turn may die before the model replies (a usage limit), so printing
+    is not the model reading it. Each shown record
+    stays this process's open claim as ``sent-ambiguous`` with ``source`` as its
+    send source and the session in its send event; :func:`settle_stop_sends` ACKs it
+    once the session's native record holds its receipt and a reply after it, or hands it
+    back at a new prompt that finds it in no conversation. A record that cannot be held
     is handed back pending now (shown twice rather than marked unseen received).
     """
     owner_prefix = f"session-sweep:{recipient_kind}:{os.getpid()}:"
@@ -2028,8 +2185,8 @@ def hold_stop_sends(session_id: str, batches, recipient_kind: str) -> None:
                         or not isinstance(owner, str) or not owner.startswith(owner_prefix)):
                     continue
                 identity = pending_delivery.received_ack_identity(fresh, storage, delivery_id)
-                event_id = hashlib.sha256((delivery_id + "\0" + owner).encode("utf-8")).hexdigest()
-                pending_delivery.record_send(root, storage, delivery_id, source=CLAUDE_STOP_SEND_SOURCE,
+                event_id = session_id + ":" + hashlib.sha256((delivery_id + "\0" + owner).encode("utf-8")).hexdigest()[:32]
+                pending_delivery.record_send(root, storage, delivery_id, source=source,
                                              event_id=event_id, expected_identity=identity)
                 pending_delivery.mark_sent_ambiguous(root, storage, delivery_id, claim_owner=owner,
                                                      expected_identity=identity)
@@ -2040,15 +2197,16 @@ def hold_stop_sends(session_id: str, batches, recipient_kind: str) -> None:
 
 def settle_stop_sends(session_id: str, roots, recipient_kind: str, evidence, *,
                       new_prompt: bool = False, deadline_ns: int | None = None) -> int:
-    """Settle the records an earlier Stop `block` showed; returns how many.
+    """Settle the records an earlier Stop `block` or hook context showed; returns how many.
 
-    A record is ACKed only when its exact receipt is in ``evidence``, this
-    session's native Claude record read at this boundary: its body reached the
-    conversation. A record not found there stays held within the turn and is
+    A record is ACKed only when its exact receipt and a model reply after it are in
+    ``evidence``, this session's native Claude record read at this boundary: the model read
+    it. One without the reply stays held. A record not found there stays held within the turn and is
     looked for again at the next boundary; at a new prompt (``new_prompt``) it
-    is handed back pending so this boundary shows it again.
+    is handed back pending so this boundary shows it again. One a prompt's context showed is
+    handed back at any boundary once that prompt is known to be dropped; until then it waits there.
     """
-    from dispatch_recipient_receipt import settle_native_receipt
+    from dispatch_recipient_receipt import PROMPT_SEND_SOURCE, settle_native_receipt
     settled = released = 0
     for root in dict.fromkeys(roots):
         if deadline_ns is not None and time.monotonic_ns() >= deadline_ns:
@@ -2061,9 +2219,9 @@ def settle_stop_sends(session_id: str, roots, recipient_kind: str, evidence, *,
         except Exception:  # noqa: BLE001 - left for the lease
             continue
         for record in records:
-            timeline = record.get(pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}
+            source = (record.get(pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}).get("last_send_source")
             if (record.get("state") != "sent-ambiguous"
-                    or timeline.get("last_send_source") != CLAUDE_STOP_SEND_SOURCE):
+                    or source not in {CLAUDE_STOP_SEND_SOURCE, TOOL_SEND_SOURCE, PROMPT_SEND_SOURCE}):
                 continue
             storage = record.get(STORAGE_KEY) or session_id
             delivery_id = record["delivery_id"]
@@ -2071,7 +2229,7 @@ def settle_stop_sends(session_id: str, roots, recipient_kind: str, evidence, *,
                 if settle_native_receipt(root, storage, "claude", session_id, record, evidence,
                                          acked_by=f"native-receipt:claude:{session_id}")["received"]:
                     settled += 1
-                elif new_prompt:
+                elif new_prompt or source == PROMPT_SEND_SOURCE and evidence is not None:
                     pending_delivery.release_claim(
                         root, storage, delivery_id, claim_owner=record.get("claim_owner"),
                         failure_reason=f"claude-stop-not-received:{time.time_ns()}",
@@ -2193,7 +2351,8 @@ def _opencode_prior_delivery_bodies(rendered: str, members: list[tuple[Path, dic
 
 
 def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
-                                    session_id: str, messages=None, *, notice_context=None) -> list[dict]:
+                                    session_id: str, messages=None, *, notice_context=None,
+                                    deadline_ns: int | None = None) -> list[dict]:
     """Rebuild only batches named by native markers and verify their exact body.
 
     Markers select candidate records; the rendered body and each current immutable
@@ -2218,9 +2377,15 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
         native_rows.append((text, markers))
         candidate_ids.update(delivery_id for delivery_id, _digest in markers)
 
+    if not candidate_ids:
+        # No marker named a batch: the discovery below would only repeat the
+        # claim pass's own enumeration, at full lineage cost, on every tick.
+        return []
+
     for root in roots:
-        records, _count = addressed_records(root, recipient_kind, session_id, read_context=read_context)
-        for record in records:
+        records, _count = addressed_records(root, recipient_kind, session_id,
+                                            read_context=read_context, deadline_ns=deadline_ns)
+        for record in (*records, *records.settle_only):
             delivery_id = record.get("delivery_id")
             if delivery_id in candidate_ids:
                 by_id.setdefault(delivery_id, []).append((root, record))
@@ -2228,17 +2393,18 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
     # Open records are already enumerated above. Look up only marker-selected
     # terminal records so an ACKed member can validate the old complete batch.
     harness = _recipient_harness(recipient_kind)
-    recipients = storage_recipients(session_id, harness=harness, read_context=read_context)
+    recipients = storage_recipients(session_id, harness=harness, read_context=read_context,
+                                    deadline_ns=deadline_ns)
     for delivery_id in candidate_ids - by_id.keys():
         for root in roots:
             for storage, allowed in recipients:
                 try:
                     record = pending_delivery.read(root, storage, delivery_id)
                     if (record is None or record.get("state") != "acked"
-                            or (record.get("recipient_kind") != recipient_kind and storage == session_id)
-                            or not record_for_session(record, allowed, session=session_id,
-                                                      harness=harness,
-                                                      storage_key=storage, jobs=record_jobs(root, record), read_context=read_context)):
+                            or (record.get("recipient_kind") != recipient_kind if storage == session_id else
+                                not record_for_session(record, allowed, session=session_id, harness=harness,
+                                                       storage_key=storage, jobs=record_jobs(root, record),
+                                                       read_context=read_context))):
                         continue
                     by_id.setdefault(delivery_id, []).append(
                         (root, {**record, STORAGE_KEY: storage}))
@@ -2277,7 +2443,9 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
                 break
             try:
                 rendered_record = carrier_view(
-                    root, {**record, "attempts": historical_attempts},
+                    root, {**record, "attempts": historical_attempts,
+                           **_supervised(record, record.get(STORAGE_KEY) or session_id, record_jobs(root, record),
+                                         (harness, session_id))},
                     record.get(STORAGE_KEY) or session_id, identity, notice_context=notice_context)
             except (OSError, ValueError, RuntimeError):
                 valid = False
@@ -2296,8 +2464,14 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
         if native_text != rendered:
             # Before failure kinds were rendered, the same immutable receipt was sent
             # with this exact body. Compare whole messages under the existing bindings.
-            previous = delivery_context(batches, include_provider_failure=False)
-            if native_text != previous and native_text not in _opencode_prior_delivery_bodies(previous, selected):
+            from dispatch_completion_join import COMPLETION_MATCH_VARIANTS
+            # Every variant in every language it may have been sent in is an exact match
+            # candidate. The prior-delivery derivations are built from the English
+            # no-provider-line legacy body: earlier releases sent English only.
+            exact = (delivery_context(batches, lang=language, **options)
+                     for language in notice_text.LANGUAGES for options in COMPLETION_MATCH_VARIANTS)
+            if native_text not in exact and native_text not in _opencode_prior_delivery_bodies(
+                    delivery_context(batches, lang="en", **COMPLETION_MATCH_VARIANTS[1]), selected):
                 continue
         candidate = _opencode_expected_message(native_text, identities)
         key = (candidate["text"], tuple(candidate["bindings"]))
@@ -2314,6 +2488,7 @@ def ack_delivered(root: Path, session_id: str, records: list[dict], *, acked_by:
 
     acked = 0
     acknowledged: list[dict] = []
+    from dispatch_recipient_receipt import PROMPT_SEND_SOURCE
     for record in records:
         try:
             storage = record.get(STORAGE_KEY) or session_id
@@ -2321,7 +2496,7 @@ def ack_delivered(root: Path, session_id: str, records: list[dict], *, acked_by:
             try:
                 event_id = hashlib.sha256((delivery_id + "\0" + acked_by).encode("utf-8")).hexdigest()
                 pending_delivery.record_send(root, storage, delivery_id,
-                    source="prompt-context-rendered", event_id=event_id)
+                    source=PROMPT_SEND_SOURCE, event_id=event_id)
             except (pending_delivery.PendingDeliveryError, OSError):
                 pass  # Timestamp observation is advisory; it never withholds an exact ACK.
             updated = pending_delivery.ack(root, storage, delivery_id, acked_by=acked_by)
@@ -2331,28 +2506,40 @@ def ack_delivered(root: Path, session_id: str, records: list[dict], *, acked_by:
                 acknowledged.append({**updated, STORAGE_KEY: storage})
         except (pending_delivery.PendingDeliveryError, KeyError, OSError):
             continue
-    # ACK locks are all released before any queue RPC. The caller's exact
-    # session_id is the thread whose prompt rendered this batch.
     if acknowledged and len(acknowledged) == len(records):
-        try:
-            import codex_queue_delivery
-            from codex_queue_dispatch import resolve_queue_socket
-            endpoint = resolve_queue_socket()
-            deadline = time.monotonic() + 1.5
-            with codex_queue_delivery.DeliverySession(
-                    endpoint, timeout=1.0, deadline=deadline) as session:
-                by_storage: dict[str, list[dict]] = {}
-                for seed in acknowledged:
-                    storage = seed.get(STORAGE_KEY) or session_id
-                    by_storage.setdefault(storage, []).append(seed)
-                for storage, seeds in by_storage.items():
+        retire_queue_copies(root, session_id, [
+            (record.get(STORAGE_KEY) or session_id, record) for record in acknowledged])
+    return acked
+
+
+def retire_queue_copies(root: Path, session_id: str, acknowledged: list[tuple[str, dict]]) -> None:
+    """Remove the Codex queue's waiting copies of records this session was just acked for.
+
+    ``acknowledged`` holds ``(storage key, acked record)``. Call it with every ACK lock
+    released: it makes queue RPCs. ``session_id`` is the exact thread that received the
+    results; other harnesses' records have no queue copy. Best effort, bounded, silent."""
+    by_storage: dict[str, list[dict]] = {}
+    for storage, record in acknowledged:
+        if record.get("recipient_kind") == "codex-native-queue":
+            by_storage.setdefault(storage, []).append(record)
+    if not by_storage:
+        return
+    try:
+        import codex_queue_delivery
+        from codex_queue_dispatch import resolve_queue_socket
+        endpoint = resolve_queue_socket()
+        deadline = time.monotonic() + 1.5
+        with codex_queue_delivery.DeliverySession(
+                endpoint, timeout=1.0, deadline=deadline) as session:
+            for storage, seeds in by_storage.items():
+                # Its unread queue copy may still be in the thread that handed the work on.
+                for thread in dict.fromkeys((session_id, storage)):
                     codex_queue_delivery.retire_acked_completion(
-                        root, endpoint, session_id, seeds, storage,
+                        root, endpoint, thread, seeds, storage,
                         timeout=1.0, deadline=deadline, session=session,
                     )
-        except Exception:  # noqa: BLE001 - queue retirement never changes ACK outcome.
-            pass
-    return acked
+    except Exception:  # noqa: BLE001 - queue retirement never changes ACK outcome.
+        pass
 
 
 # A plain `/clear` starts another session in the same runtime and pane. The completion record of
@@ -2439,12 +2626,13 @@ def _replaced_notice_line(record: dict, row, previous_sid: str) -> str:
 
 
 def _receipt_shown_here(evidence, session_id: str, record: dict, storage_recipient: str) -> bool:
-    """Whether this session's own native transcript holds the record's exact receipt marker."""
+    """Whether this session's own native transcript holds the record's exact receipt marker, answered yet or not."""
     if (not isinstance(evidence, dict) or evidence.get("harness") != "claude"
             or evidence.get("session_id") != session_id):
         return False
     from dispatch_recipient_receipt import binding_digest
-    bindings = {tuple(item) for item in evidence.get("bindings") or () if isinstance(item, (list, tuple))}
+    bindings = {tuple(item) for key in ("bindings", "unanswered") for item in evidence.get(key) or ()
+                if isinstance(item, (list, tuple))}
     return (record.get("delivery_id"), binding_digest(record, storage_recipient)) in bindings
 
 
@@ -2453,8 +2641,9 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
     """Completions of the sessions a plain `/clear` replaced in this pane, which this runtime can no
     longer deliver.
 
-    Read-only. The earlier sessions are the ones `session_tidy.plain_clear_predecessors` reads from
-    the pane's seat ledger: this session must have started with `source == "clear"`, and the walk
+    Read-only, but for one receipt: a completion the earlier session's model had already answered when
+    `/clear` came is settled here instead of told again. The earlier sessions are the ones
+    `session_tidy.plain_clear_predecessors` reads from the pane's seat ledger: this session must have started with `source == "clear"`, and the walk
     goes back while each replaced session started with `clear` too; a `resume`, `select`, `fork` or
     `startup` start (or anything else) ends it, because that session may come back and take its own
     completions. Nothing is written to the ledger or to any lineage. A record qualifies only when it is still
@@ -2492,8 +2681,7 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
                     if (not isinstance(record, dict) or record.get("state") not in pending_delivery.OPEN_STATES
                             or record.get("recipient_kind") != "claude-parent-runtime"):
                         continue
-                    if (record.get("state") == "claimed"
-                            and int(record.get("claim_deadline_ns") or 0) > time.monotonic_ns()):
+                    if record.get("state") == "claimed" and pending_delivery.claim_is_live(record):
                         continue  # a carrier holds it right now; its own send settles it
                     attempts = record.get("attempt_ids") or []
                     jobs = record_jobs(Path(root), record)
@@ -2502,6 +2690,8 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
                     # Loaded only once an open completion of an earlier session exists: the common
                     # prompt has none, and this module is the heavier import.
                     from dispatch_completion_join import current_attempt_row, is_recorded_parent_runtime
+                    from dispatch_recipient_receipt import (
+                        UNANSWERED, WAITING, conversation_evidence, settle_native_receipt)
                     row = current_attempt_row(jobs, attempts[0])
                     meta = row.metadata if row is not None else {}
                     if (row is None or row.status != "done" or meta.get("parent_sid") != previous_sid
@@ -2516,6 +2706,14 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
                     if handover.effective_parent(meta, jobs) != previous_sid:
                         continue
                     carried = record.get("state") != "pending"
+                    if carried:
+                        read = settle_native_receipt(
+                            Path(root), previous_sid, "claude", previous_sid, record,
+                            conversation_evidence("claude", previous_sid, record, previous_sid,
+                                                  cwd=str(meta.get("parent_cwd") or "")),
+                            acked_by=f"native-receipt:claude:{previous_sid}")
+                        if read["received"] and read["reason"] not in {UNANSWERED, WAITING}:
+                            continue
                     received = carried and _receipt_shown_here(evidence, session_id, record, previous_sid)
                     found.append(ReplacedSessionNotice(
                         Path(root), jobs, dict(meta), record,
@@ -2824,7 +3022,8 @@ def main(argv: list[str] | None = None) -> int:
                 if expected["bindings"]:
                     expected_messages.append(expected)
             expected_messages.extend(_opencode_delivery_expectations(
-                roots, args.recipient_kind, args.session, handed.get("messages"), notice_context=notice_context))
+                roots, args.recipient_kind, args.session, handed.get("messages"), notice_context=notice_context,
+                deadline_ns=deadline_ns))
         else:
             supplied = handed.get("expected_native_messages")
             if isinstance(supplied, list):
@@ -2888,15 +3087,12 @@ def main(argv: list[str] | None = None) -> int:
                     settled_count += int(outcome["settled"])
                 elif isinstance(requested, list):
                     fresh = pending_delivery.read(root, storage, delivery_id)
-                    claim_deadline_ns = (fresh.get("claim_deadline_ns")
-                                         if fresh is not None else None)
                     if (fresh is None
                             or pending_delivery.received_ack_identity(
                                 fresh, storage, delivery_id) != original_identity
                             or fresh.get("state") != "claimed"
                             or fresh.get("claim_owner") != original_owner
-                            or type(claim_deadline_ns) is not int
-                            or claim_deadline_ns <= time.monotonic_ns()):
+                            or not pending_delivery.claim_is_live(fresh)):
                         unknown_ids.add(delivery_id)
                         continue
                     try:
@@ -2950,8 +3146,19 @@ def main(argv: list[str] | None = None) -> int:
             native_evidence = (opencode_messages_evidence(
                 handed.get("messages"), args.session,
                 _opencode_delivery_expectations(roots, args.recipient_kind, args.session,
-                                                handed.get("messages"), notice_context=notice_context))
+                                                handed.get("messages"), notice_context=notice_context,
+                                                deadline_ns=deadline_ns))
                                if args.action == "deliver" else None)
+            # The expectations rebuild above is preparation, not the claim pass:
+            # under load it can spend the action budget before discovery starts,
+            # and every tick then claimed nothing (measured 2026-12-13: OpenCode
+            # runtime notices waited ~2 days behind `nothing-claimed` ticks).
+            # The claim pass gets its own budget measured from here.
+            # Only the OpenCode carrier calls `deliver` under its 30 s limit; any
+            # other caller keeps the single pass-wide deadline.
+            sweep_deadline_ns = (time.monotonic_ns() + int(ACTION_BUDGET_SECONDS * 1_000_000_000)
+                                 if args.action == "deliver" and args.recipient_kind == "opencode-turn"
+                                 else deadline_ns)
             for root in roots:
                 if args.action == "activate":
                     records = activate(root, args.recipient_kind, args.session,
@@ -2961,7 +3168,7 @@ def main(argv: list[str] | None = None) -> int:
                     records, _entries = sweep_deliver(
                         root, args.recipient_kind, args.session,
                         native_evidence=native_evidence, notice_context=notice_context,
-                        deadline_ns=deadline_ns)
+                        deadline_ns=sweep_deadline_ns)
                 if records:
                     batches.append((root, records))
             import session_notice

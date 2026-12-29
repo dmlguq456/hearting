@@ -13,6 +13,8 @@ sys.path.insert(0,str(ROOT/"utilities"))
 import dispatch_contract as DC
 sys.path.insert(0,str(ROOT/"tools"))
 import fixture_processes  # noqa: E402
+sys.path.insert(0,str(ROOT/"tools"/"memory"/"tests"))
+from tidy_isolation import bytecode_env  # noqa: E402
 PARENT_FIXTURE=fixture_processes.unique_attempt_id("att-parent-fixture")
 from split_module_fixture import patch_split  # noqa: E402
 
@@ -28,10 +30,14 @@ ADAPTERS={
 FAKE_WORKER_TIMEOUT="30"
 
 
-def fake_shell(harness, payload):
+def fake_shell(harness, payload, app_server=None):
  # Version inspection is preparation, not a worker payload or counted spawn.
  version = ('[ "$1" = --version ] && { echo 1.19.0; exit 0; }\n'
             if harness == "opencode" else "")
+ # So is codex's `app-server --help` probe. A payload that sleeps also slept through it: for its
+ # whole nap (available), or up to the wrapper's 10 s limit (not). `app_server` is that answer at once.
+ if harness == "codex" and app_server is not None:
+  version = f'[ "$1 $2" = "app-server --help" ] && exit {app_server}\n'
  return "#!/bin/sh\n" + version + payload
 
 
@@ -176,7 +182,7 @@ class AdapterV11Test(unittest.TestCase):
       argv.extend(["--parent","owner","--parent-harness",harness,"--parent-transport","headless",
                    "--parent-sandbox","fixture","--nested-eligibility","supported","--eligibility-source","fixture"])
      if raw: argv.extend(["--route-file",str(root/"raw-route.json")])
-     env={"PATH":os.environ.get("PATH",""),"HOME":str(root),"AGENT_HOME":str(ROOT),
+     env={**bytecode_env(),"PATH":os.environ.get("PATH",""),"HOME":str(root),"AGENT_HOME":str(ROOT),
           "AGENT_ARTIFACT_ROOT":str(art),"AGENT_DISPATCH_JOBS":str(jobs),
           "OPENCODE_CONFIG_CONTENT":"{}","XDG_STATE_HOME":str(root/"state")}
      stream=io.StringIO()
@@ -249,7 +255,7 @@ class AdapterV11Test(unittest.TestCase):
   with tempfile.TemporaryDirectory() as td:
    root=Path(td); repo,art=self.fixture(root); jobs=root/"jobs.log"; logs=root/"logs"
    fakebin=root/"bin"; fakebin.mkdir(); fake=fakebin/harness
-   fake.write_text(fake_shell(harness,"exec sleep 60\n"),encoding="utf-8"); fake.chmod(0o755)
+   fake.write_text(fake_shell(harness,"exec sleep 60\n",app_server=69),encoding="utf-8"); fake.chmod(0o755)
    self.seed_parent(jobs,repo,harness=harness)
    wrapper=self.load_wrapper(harness)
    command=self.command(harness,"start",repo,jobs,logs)+["--foreground-timeout","5"]
@@ -298,7 +304,7 @@ class AdapterV11Test(unittest.TestCase):
      root=Path(td); repo,art=self.fixture(root); jobs=root/"jobs.log"; logs=root/"logs"
      fakebin=root/"bin"; fakebin.mkdir(); started=root/"payload-started"
      fake=fakebin/harness
-     fake.write_text(fake_shell(harness,f"echo started > '{started}'\nexec sleep 3\n"));fake.chmod(0o755)
+     fake.write_text(fake_shell(harness,f"echo started > '{started}'\nexec sleep 3\n",app_server=0));fake.chmod(0o755)
      wrapper=self.load_wrapper(harness)
      if kind=="orphan":
       argv=["dispatch-headless.py","--start","--worktree",str(repo),"--slug","watcher-owner",
@@ -474,7 +480,7 @@ class AdapterV11Test(unittest.TestCase):
    (agent_home/"core"/"CORE.md").write_text("fixture\n",encoding="utf-8")
    fakebin=root/"bin"; fakebin.mkdir()
    fake=fakebin/"claude"; fake.write_text("#!/bin/sh\nexec sleep 60\n",encoding="utf-8"); fake.chmod(0o755)
-   env={"PATH":str(fakebin)+os.pathsep+os.environ.get("PATH",""),
+   env={**bytecode_env(),"PATH":str(fakebin)+os.pathsep+os.environ.get("PATH",""),
         "AGENT_HOME":str(agent_home),"AGENT_ARTIFACT_ROOT":str(art),
         "OPENCODE_CONFIG_CONTENT":"{}","HOME":str(root/"home")}
    (root/"home").mkdir()
@@ -589,7 +595,7 @@ class AdapterV11Test(unittest.TestCase):
       (root/"a-worker").mkdir(); launcher_tmp=root/"current-tmp"; launcher_tmp.symlink_to(root/"a-worker")
      # The fallback base stands in for /tmp, so the real /tmp/hearting-<uid> is never made.
      fallback=root/"fallback"; fallback.mkdir()
-     base_env={"PATH":str(fakebin)+os.pathsep+os.environ.get("PATH",""),"HOME":str(home),
+     base_env={**bytecode_env(),"PATH":str(fakebin)+os.pathsep+os.environ.get("PATH",""),"HOME":str(home),
        "AGENT_HOME":str(ROOT),"AGENT_ARTIFACT_ROOT":str(artifact),
        "AGENT_DISPATCH_JOBS":str(jobs),"OPENCODE_CONFIG_CONTENT":"{}",
        "XDG_STATE_HOME":str(root/"xdg"),"TMPDIR":str(launcher_tmp)}
@@ -741,7 +747,7 @@ class AdapterV11Test(unittest.TestCase):
    wrapper=self.load_wrapper("claude")
    command=self.command("claude","start",repo,jobs,logs)+["--foreground-timeout","5"]
    argv=["dispatch-headless.py",*command[2:]]
-   env={"PATH":str(fakebin)+os.pathsep+os.environ.get("PATH",""),
+   env={**bytecode_env(),"PATH":str(fakebin)+os.pathsep+os.environ.get("PATH",""),
         "HOME":str(root/"home"),"CLAUDE_CONFIG_DIR":str(main_config),
         "AGENT_HOME":str(ROOT),"AGENT_ARTIFACT_ROOT":str(art),
         "AGENT_DISPATCH_JOBS":str(jobs),"AGENT_DISPATCH_CHILD":"1",
@@ -808,7 +814,7 @@ class AdapterV11Test(unittest.TestCase):
   wrapper=self.load_wrapper(harness)
   command=self.command(harness,"start",repo,jobs,logs)+["--foreground-timeout","5"]
   argv=["dispatch-headless.py",*command[2:]]
-  env={"PATH":str(fakebin)+os.pathsep+os.environ.get("PATH",""),
+  env={**bytecode_env(),"PATH":str(fakebin)+os.pathsep+os.environ.get("PATH",""),
        "HOME":str(home),"AGENT_HOME":str(ROOT),"AGENT_ARTIFACT_ROOT":str(art),
        "AGENT_DISPATCH_JOBS":str(jobs),"AGENT_DISPATCH_CHILD":"1",
        "AGENT_DISPATCH_ATTEMPT_ID":PARENT_FIXTURE,"XDG_STATE_HOME":str(root/"state"),
@@ -869,6 +875,26 @@ class AdapterV11Test(unittest.TestCase):
     self.assertEqual(child.get("FIXTURE_CARRIED"),"1")  # the record holds what the worker inherits
     self.assertEqual(sorted(key for key in child if key.startswith("HEARTING_SHELL_")),[])
     self.assertEqual({key:caller.get(key) for key in window},window)
+
+ def test_registered_children_never_inherit_the_callers_window_connection(self):
+  # A Claude window's own messaging socket, token and connection port stay with that
+  # window, as its session shell does: no worker of any harness carries them. The
+  # caller's session id and process id are not connection values and are left alone.
+  # Made-up values.
+  connection={"CLAUDE_CODE_MESSAGING_SOCKET":"/nonexistent/fixture-window/messaging.sock",
+              "CLAUDE_CODE_MESSAGING_TOKEN":"f"*64,
+              "CLAUDE_CODE_SSE_PORT":"1"}
+  for harness in ADAPTERS:
+   with self.subTest(harness=harness), tempfile.TemporaryDirectory() as td:
+    child,caller,_home=self.start_stage_recording_child_env(
+     harness,td,{**connection,"CLAUDE_PID":"1","CLAUDE_CODE_SESSION_ID":"fixture-session",
+                 "FIXTURE_CARRIED":"1"})
+    self.assertEqual(child.get("FIXTURE_CARRIED"),"1")
+    self.assertEqual(child.get("CLAUDE_PID"),"1")
+    self.assertEqual(child.get("CLAUDE_CODE_SESSION_ID"),"fixture-session")
+    self.assertEqual(sorted(key for key in child
+                            if key.startswith(("CLAUDE_CODE_MESSAGING_","CLAUDE_CODE_SSE_"))),[])
+    self.assertEqual({key:caller.get(key) for key in connection},connection)
 
  def test_launch_home_row_field_is_the_resolved_release_never_the_current_symlink(self):
   # SD-115 axis 4 (a): a wrapper launched under a mutable pointer (the real
@@ -959,8 +985,8 @@ class AdapterV11Test(unittest.TestCase):
    canonical_state_root=DC.dispatch_state_root(jobs)
    self.assertIn(f"--writable-root {canonical_state_root}",result.stdout)
    self.assertNotIn(f"--writable-root {ROOT / '.dispatch'}",result.stdout)
-   if (ROOT/".core-grounding").is_dir():
-    self.assertIn(f"--writable-root {ROOT / '.core-grounding'}",result.stdout)
+   # A legacy `.core-grounding` left in the release tree is never reopened.
+   self.assertNotIn(f"--writable-root {ROOT / '.core-grounding'}",result.stdout)
    self.assertIn(f"--writable-root {claude_config / 'session-env'}",result.stdout)
    self.assertIn("nested_owner_writable_dirs=",result.stdout)
    self.assertIn("nested_codex_home=",result.stdout)
@@ -1166,9 +1192,8 @@ class AdapterV11Test(unittest.TestCase):
    state=root/"dispatch"; state.mkdir(); jobs=state/"jobs.log"; jobs.write_text("")
    spec=importlib.util.spec_from_file_location("codex_dispatch_home",ROOT/"adapters/codex/bin/dispatch-headless.py")
    wrapper=importlib.util.module_from_spec(spec); spec.loader.exec_module(wrapper)
-   env={"PATH":os.environ.get("PATH",""),"HOME":str(fixture_home),
-        "AGENT_HOME":str(ROOT),"CODEX_HOME":str(source),"AGENT_DISPATCH_JOBS":str(jobs),
-        "PYTHONDONTWRITEBYTECODE":"1"}
+   env={**bytecode_env(),"PATH":os.environ.get("PATH",""),"HOME":str(fixture_home),
+        "AGENT_HOME":str(ROOT),"CODEX_HOME":str(source),"AGENT_DISPATCH_JOBS":str(jobs)}
    with mock.patch.dict(os.environ,env,clear=True):
     home=wrapper.prepare_nested_codex_home(worktree,source,jobs=jobs)
     # Without `jobs` the same inherited registry selects the same home; this
@@ -1201,9 +1226,8 @@ class AdapterV11Test(unittest.TestCase):
    pointer=root/"pointer"; pointer.symlink_to(ROOT)
    spec=importlib.util.spec_from_file_location("codex_dispatch_switch",ROOT/"adapters/codex/bin/dispatch-headless.py")
    wrapper=importlib.util.module_from_spec(spec); spec.loader.exec_module(wrapper)
-   env={"PATH":os.environ.get("PATH",""),"HOME":str(fixture_home),
-        "AGENT_HOME":str(pointer),"CODEX_HOME":str(source),"AGENT_DISPATCH_JOBS":str(jobs),
-        "PYTHONDONTWRITEBYTECODE":"1"}
+   env={**bytecode_env(),"PATH":os.environ.get("PATH",""),"HOME":str(fixture_home),
+        "AGENT_HOME":str(pointer),"CODEX_HOME":str(source),"AGENT_DISPATCH_JOBS":str(jobs)}
    with mock.patch.dict(os.environ,env,clear=True):
     self.assertEqual(wrapper.resolve_agent_home(),pointer)
     # What `main` sets: the release the pointer names now, for the whole tree.
@@ -1279,12 +1303,11 @@ class AdapterV11Test(unittest.TestCase):
   command=self.command("codex","start",repo,jobs,logs)
   self.seed_parent(jobs,repo,harness="codex")
   wrapper=self.load_wrapper("codex")
-  env={"PATH":str(fakebin)+os.pathsep+os.environ.get("PATH",""),"HOME":str(root/"home"),
+  env={**bytecode_env(),"PATH":str(fakebin)+os.pathsep+os.environ.get("PATH",""),"HOME":str(root/"home"),
        "AGENT_ARTIFACT_ROOT":str(art),"AGENT_DISPATCH_JOBS":str(jobs),"AGENT_DISPATCH_CHILD":"1",
        "AGENT_DISPATCH_ATTEMPT_ID":PARENT_FIXTURE,"AGENT_DISPATCH_ALLOW_NAMESPACED_SPAWN":"1",
        "XDG_STATE_HOME":str(root/"state"),"FAKE_CHILD_COUNT":str(count),
-       "CODEX_RUNTIME_PROJECTION_FAST":"1","CODEX_RUNTIME_PROJECTION_SKIP_CLI_DISCOVERY":"1",
-       "PYTHONDONTWRITEBYTECODE":"1"}
+       "CODEX_RUNTIME_PROJECTION_FAST":"1","CODEX_RUNTIME_PROJECTION_SKIP_CLI_DISCOVERY":"1"}
   (root/"home").mkdir()
   with mock.patch.dict(os.environ,{**env,"AGENT_HOME":str(ROOT),"CODEX_HOME":str(source)},clear=True):
    owner_home=wrapper.prepare_nested_codex_home(repo,source,jobs=jobs,projection_root=old)
@@ -1333,8 +1356,7 @@ class AdapterV11Test(unittest.TestCase):
    source=root/"codex-source"; source.mkdir(); (source/"auth.json").write_text("{}\n",encoding="utf-8")
    (root/"home").mkdir()
    wrapper=self.load_wrapper("codex")
-   env={"PATH":os.environ.get("PATH",""),"HOME":str(root/"home"),"AGENT_DISPATCH_JOBS":str(jobs),
-        "PYTHONDONTWRITEBYTECODE":"1","XDG_STATE_HOME":str(root/"state")}
+   env={**bytecode_env(),"PATH":os.environ.get("PATH",""),"HOME":str(root/"home"),"AGENT_DISPATCH_JOBS":str(jobs),"XDG_STATE_HOME":str(root/"state")}
    jobs.write_text("")
    with mock.patch.dict(os.environ,{**env,"AGENT_HOME":str(ROOT),"CODEX_HOME":str(source)},clear=True):
     built=wrapper.prepare_nested_codex_home(repo,source,jobs=jobs,projection_root=ROOT)
@@ -1392,14 +1414,14 @@ class AdapterV11Test(unittest.TestCase):
     if path in (preferred,worktree):
      fields=list(info); fields[4]=os.geteuid()+1; return os.stat_result(fields)
     return info
-   env={"PATH":os.environ.get("PATH",""),"HOME":str(home),"AGENT_HOME":str(ROOT),
-        "CODEX_HOME":str(source),"AGENT_DISPATCH_JOBS":str(jobs),"PYTHONDONTWRITEBYTECODE":"1"}
+   env={**bytecode_env(),"PATH":os.environ.get("PATH",""),"HOME":str(home),"AGENT_HOME":str(ROOT),
+        "CODEX_HOME":str(source),"AGENT_DISPATCH_JOBS":str(jobs)}
    with mock.patch.dict(os.environ,env,clear=True), mock.patch.object(Path,"stat",mapped_stat):
     predicted=wrapper.nested_codex_home_path(worktree,jobs,ROOT)
     chosen=wrapper.prepare_nested_codex_home(worktree,source,jobs=jobs)
     self.assertEqual(chosen,predicted)
     self.assertEqual(wrapper.prepare_nested_codex_home(worktree,source,jobs=jobs),chosen)
-    args=type("Args",(),{"nested_headless_network":True,"jobs_path":jobs})()
+    args=SimpleNamespace(worker_type="owner",nested_headless_network=True,jobs_path=jobs)
     self.assertTrue(any(chosen.is_relative_to(p) for p in wrapper.nested_owner_writable_dirs(args)))
    self.assertTrue(chosen.is_relative_to(state/"homes"/"codex"))
    self.assertEqual(chosen.stat().st_uid,os.geteuid())
@@ -1497,7 +1519,7 @@ class AdapterV11Test(unittest.TestCase):
           "--capability-mode","dev","--intensity","standard","--dispatch-depth","1","--worker-type","owner",
           "--unit","_kernel/owner","--assigned-contract","autopilot-code","--model","gpt-test",
           "--reasoning","low","--log-dir",str(logs),"--jobs",str(jobs)]
-    env={"PATH":os.environ.get("PATH",""),"HOME":str(root/"user"),"AGENT_HOME":str(ROOT),
+    env={**bytecode_env(),"PATH":os.environ.get("PATH",""),"HOME":str(root/"user"),"AGENT_HOME":str(ROOT),
          "AGENT_ARTIFACT_ROOT":str(art),"AGENT_DISPATCH_JOBS":str(jobs),"AGENT_DISPATCH_CALLER_HARNESS":"codex"}
     out=io.StringIO()
     with mock.patch.dict(os.environ,env,clear=True),mock.patch.object(Path,"stat",mapped_stat), \
@@ -1914,7 +1936,7 @@ class AdapterV11Test(unittest.TestCase):
     root=Path(td); repo,art=self.fixture(root); jobs=root/"jobs.log"; logs=root/"logs"
     fakebin=root/"bin"; fakebin.mkdir()
     fake=fakebin/harness
-    fake.write_text(fake_shell(harness,"exec sleep 60\n"),encoding="utf-8"); fake.chmod(0o755)
+    fake.write_text(fake_shell(harness,"exec sleep 60\n",app_server=69),encoding="utf-8"); fake.chmod(0o755)
     wrapper=self.load_wrapper(harness)
     import json
     from dispatch_capacity_evidence import launch_scope
@@ -1994,7 +2016,7 @@ class AdapterV11Test(unittest.TestCase):
     root=Path(td); repo,art=self.fixture(root); jobs=root/"jobs.log"; logs=root/"logs"
     fakebin=root/"bin"; fakebin.mkdir()
     fake=fakebin/harness
-    fake.write_text(fake_shell(harness,"exec sleep 60\n"),encoding="utf-8"); fake.chmod(0o755)
+    fake.write_text(fake_shell(harness,"exec sleep 60\n",app_server=69),encoding="utf-8"); fake.chmod(0o755)
     wrapper=self.load_wrapper(harness)
     if harness=="opencode":
      attempt_id=fixture_processes.unique_attempt_id("att-opencode-governor-transfer-never-launched")

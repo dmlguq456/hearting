@@ -163,7 +163,8 @@ seal. A seal starts no other judgement job.
   changes no metadata, vocabulary, number state, or history line. A write that stops
   after its commit point is finished by the next write. The short reason of a failed
   review (a code such as `json-invalid` or `empty-response`, never model text) is kept
-  in the record's `reason`.
+  in the record's `reason`, which may also carry one short error line from each
+  provider that failed — never the sent prompt and never model text.
 - **Record.** `.runtime/artifact-producer/v1/workflow-group-reviews.json` is
   producer-only and Cairn does not read it. Per cycle it keeps `verdict` (`titled`,
   `failed`, `withdrawn-empty`; the older `joined`, `new-group`, `unassigned`, `member`

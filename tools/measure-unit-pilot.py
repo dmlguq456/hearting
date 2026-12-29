@@ -403,7 +403,8 @@ def measure(rows, root: Path, cut, side, rendered, cap=MAX_ATTEMPTS) -> dict:
         totals = {"red": 0, "place": 0, "repro": 0, "unrun": 0, "handed": 0, "closed_fail": 0}
         read = missing = lost = failing_read = failing_with_red = failing_rows = failing_lost = 0
         writers = last_writers(rows, unit, root)
-        for when, meta in picked:
+        taken: set[Path] = set()   # a report file is read once; the latest row naming it owns it, an earlier one is overwritten
+        for when, meta in reversed(picked):
             note = meta.get("note", "")
             if not readable(meta):
                 continue
@@ -414,10 +415,15 @@ def measure(rows, root: Path, cut, side, rendered, cap=MAX_ATTEMPTS) -> dict:
                 lost += 1
                 failing_lost += failing
                 continue
+            if path in taken:
+                lost += 1
+                failing_lost += failing
+                continue
             text = read_text(path)
             if text is None:
                 missing += 1
                 continue
+            taken.add(path)
             read += 1
             order = sorted(verdict_order.get((meta.get("route_id"), meta.get("route_node"), unit), []))
             index = next((i for i, (_, a) in enumerate(order) if a == meta.get("attempt_id")), 0)

@@ -9,7 +9,7 @@ import select
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fixture_processes import unique_attempt_id  # noqa: E402
@@ -85,6 +85,19 @@ class OwnedExecutionTest(unittest.TestCase):
         tree = {100: (1, 3600, "codex"), 101: (100, 3599, "node")}
         with patch.object(procscan, "read_environ", return_value={}):
             self.assertIsNone(procscan.exec_child(100, tree, procscan.children_index(tree)))
+
+    def test_tui_exit_watcher_is_helper_but_other_python_children_are_work(self):
+        cases = [
+            (b"python3\x00/home/u/releases/v1/utilities/opencode_tui_exit.py\x00watch\x00ses_x\x00100\x005", True),
+            (b"python3\x00/usr/lib/hearting/codex_tui_exit.py\x00watch\x00ses_x", True),
+            (b"python3\x00-u\x00/home/u/opencode_tui_exit.py\x00watch\x00ses_x", True),
+            (b"python3\x00/home/u/tools/some_long_test_run.py\x00", False),
+            (b"python3\x00-c\x00import time; time.sleep(9)\x00", False),
+        ]
+        with patch.object(procscan, "read_environ", return_value={}):
+            for data, expected in cases:
+                with patch("builtins.open", mock_open(read_data=data)):
+                    self.assertEqual(procscan._exec_is_helper(4242, "python3"), expected, data)
 
     def test_no_native_status_or_timestamp_does_not_hide_owned_execution(self):
         ev = dict(harness="codex", pid=100, proc_start="200", pid_alive=True,

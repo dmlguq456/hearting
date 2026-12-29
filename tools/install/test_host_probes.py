@@ -7,6 +7,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import importlib.machinery
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from contextlib import ExitStack
@@ -18,6 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import host_probes  # noqa: E402
 import installer  # noqa: E402
+import verifier  # noqa: E402
 
 
 class HostProbesTest(unittest.TestCase):
@@ -210,6 +212,80 @@ class PyYamlProbeTest(unittest.TestCase):
             self.assertEqual((row["ok"], result["exit"]), (ok, code), row)
             if not ok:
                 self.assertIn("-m pip install --user pyyaml", row["detail"])
+
+
+def _fake_proc(root, limit, processes):
+    """A stand-in /proc: the limit file, and per pid the number of inotify descriptors."""
+    sysctl = root / "sys" / "fs" / "inotify"
+    sysctl.mkdir(parents=True)
+    (sysctl / "max_user_instances").write_text(f"{limit}\n")
+    for pid, count in processes.items():
+        fds = root / str(pid) / "fd"
+        fds.mkdir(parents=True)
+        for number in range(count):
+            (fds / str(number)).symlink_to("anon_inode:inotify")
+        (fds / str(count)).symlink_to("/dev/null")
+    return root
+
+
+class InotifyWarningTest(unittest.TestCase):
+    """The limit is lowered in a stand-in /proc only; the host's own limit is never touched."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="inotify-proc-")))
+
+    def test_over_80_percent_warns_and_counts_every_process(self):
+        row = verifier.inotify_warning(_fake_proc(self.root, 10, {101: 4, 102: 5}))
+        self.assertEqual((row["id"], row["ok"], row["warning"]), ("host.inotify-instances", True, True))
+        self.assertIn("at least 9 of 10", row["detail"])
+
+    def test_exactly_80_percent_says_nothing(self):
+        self.assertIsNone(verifier.inotify_warning(_fake_proc(self.root, 10, {101: 8})))
+
+    def test_another_users_instances_are_not_counted(self):
+        proc = _fake_proc(self.root, 10, {101: 9})
+        with mock.patch.object(verifier.os, "getuid", return_value=os.getuid() + 1):
+            self.assertIsNone(verifier.inotify_warning(proc))
+
+    def test_unreadable_process_is_left_out(self):
+        proc = _fake_proc(self.root, 10, {101: 9})
+        (proc / "102").mkdir()  # no fd directory, like a process that has just exited
+        self.assertIn("at least 9 of 10", verifier.inotify_warning(proc)["detail"])
+
+    def test_host_without_the_limit_file_says_nothing(self):
+        self.assertIsNone(verifier.inotify_warning(self.root))
+
+    def test_verify_prints_one_warning_line_only_when_nearly_full_and_keeps_its_exit(self):
+        args = SimpleNamespace(runtimes=["claude"], target=None, scope="global", plugin=False)
+        ok_config = {"ok": True, "status": "ok", "path": "x"}
+        real = verifier.inotify_warning
+        results = []
+        for name, used in (("full", 9), ("quiet", 2)):
+            proc = _fake_proc(self.root / name, 10, {101: used})
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.object(
+                    installer.verifier, "inotify_warning", side_effect=lambda: real(proc)))
+                stack.enter_context(mock.patch.object(
+                    installer.paths, "harness_state_dir", return_value=Path("/nonexistent/hearting-state")))
+                stack.enter_context(mock.patch.object(installer.verifier, "run", return_value=[]))
+                stack.enter_context(mock.patch.object(installer.routing_config, "validate", return_value=ok_config))
+                stack.enter_context(mock.patch.object(
+                    installer.report_bundle_config, "validate", return_value=ok_config))
+                stack.enter_context(mock.patch.object(
+                    installer.user_config, "status", return_value=[{"ok": True, "reading": "ok", "path": "x"}]))
+                stack.enter_context(mock.patch.object(
+                    installer.bootstrap, "compute_hosts_status", return_value={"status": "missing", "target": "x"}))
+                stack.enter_context(mock.patch.object(installer.bootstrap, "compute_hosts_expected", return_value=False))
+                stack.enter_context(mock.patch.object(installer, "_panel_off", return_value=None))
+                stack.enter_context(mock.patch.object(installer.design_tools_install, "gap", return_value=None))
+                stack.enter_context(mock.patch.object(installer, "_personal_setup", return_value=({}, [])))
+                results.append(installer.cmd_verify(args))
+        full, quiet = results
+        warned = [line for line in full["lines"] if "inotify" in line]
+        self.assertEqual(len(warned), 1, full["lines"])
+        self.assertTrue(warned[0].startswith("⚠ host.inotify-instances "), warned[0])
+        self.assertFalse([line for line in quiet["lines"] if "inotify" in line], quiet["lines"])
+        self.assertEqual(full["exit"], quiet["exit"])
 
 
 class HostProbesWarnOnlyContractTest(unittest.TestCase):

@@ -68,8 +68,8 @@ Keep these in their established form:
 - LaTeX commands, variable names, file paths, and BibTeX keys;
 - paper titles, author names, and venue names (e.g. `NeurIPS 2026`, `ICASSP 2025`,
   `Interspeech`, `T-ASLP`);
-- previously defined abbreviations, with `mem profile 05_domain_expertise` as the
-  terminology reference;
+- previously defined abbreviations, with the delivered domain-terminology
+  preferences as the terminology reference;
 - model, dataset, and metric names;
 - domain terms whose literal translation would be less natural (e.g. `attention`,
   `transformer`, `cross-attention`, `dual-path`);
@@ -123,10 +123,11 @@ item, severity-marked 🔴 or 🟡 per the semantics of
 ## Knowledge sources
 
 Before working, read the source and target artifacts supplied by the caller, then
-preload profiles per `_shared/profile-preload.md`: `02_paper_writing_style` for tone,
-argumentation, and terminology; `01_paper_figure_style` for captions;
-`03_presentation_strategy` for presentations; `04_analysis_methodology` for analytical
-prose; `05_domain_expertise` for abbreviations and domain terms.
+rely on the preferences delivered read-only by `mem bootstrap-context` with
+this task: writing style for tone, argumentation, and terminology; figure
+style for captions; presentation strategy for presentations; analysis
+methodology for analytical prose; domain expertise for abbreviations and
+domain terms.
 
 ## Return discipline (all editorial units)
 

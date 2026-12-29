@@ -592,6 +592,20 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
             self.assertIsNone(current)
             self.assertEqual(error, "target-identity-changed")
 
+    def test_korean_display_name_resolves_by_registered_slug(self):
+        # The receipt names the session "새 세션" but herdr registered it under
+        # its slug; prompt by the display name must still find it.
+        slug = peer_steward._herdr_agent_name("새 세션")
+        row = self._inventory_row(sid="sid-child", name=slug)
+        self._set_inventory([row])
+        with mock.patch.object(peer_steward, "_prompt_agent_inventory",
+                               return_value=([row], None)), \
+             mock.patch.object(peer_steward, "_retire_target", side_effect=self._target_for), \
+             mock.patch.object(peer_steward, "_retire_pane_info", side_effect=self._pane_info_for):
+            current, error, _panes = peer_steward._resolve_prompt_target("새 세션")
+        self.assertIsNone(error)
+        self.assertEqual((current["session_id"], current["pane"]), ("sid-child", "w1:pX"))
+
     def test_native_process_wins_over_stale_label_but_other_native_sid_is_protected(self):
         ident = {"harness": "claude", "session_id": "stale-label", "pane": "w1:pX", "name": "peer"}
         info = self._pane_info_for("w1:pX")
@@ -1730,6 +1744,38 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
         row = peer_steward.peer_message._read_pending(record["transfer_ref"])
         return rc, printed.call_args[0][0], row, sent, schedule
 
+    def test_a_completion_a_window_turns_away_keeps_its_duty_from_that_refusal(self):
+        import session_shell
+        for harness, carrier, answer, kept in (
+                ("claude", "claude-parent-runtime", {"reason": "not-idle-empty", "hold": "form"}, True),
+                ("opencode", "opencode-turn", {"reason": "not-idle-empty", "hold": "busy"}, True),
+                # Not the window's own reason: the registered duty decides again on the next pass.
+                ("claude", "claude-parent-runtime", {"reason": "attachment-changed"}, False)):
+            with self.subTest(harness=harness, answer=answer):
+                sid = f"sid-{harness}-{answer['reason']}"
+                producer = {
+                    "schema": peer_steward.peer_message._RUNTIME_PRODUCER_SCHEMA,
+                    "duty_id": "registered-batch-" + "c" * 32, "jobs": str(self.jobs_path),
+                    "attempt_id": "att-turned-away", "carrier": carrier,
+                    "delivery_id": "delivery-turned-away", "receipt_digest": "b" * 64,
+                    "recipient": {"harness": harness, "session_id": sid},
+                    "route_id": "rt-runtime", "route_node": "execute"}
+                args = peer_steward.build_parser().parse_args(["prompt", f"{harness}:{sid}", "body", *[
+                    word for key in ("duty_id", "attempt_id", "delivery_id") for word in ("--ref", producer[key])]])
+                binding = {"harness": harness, "sid": sid, "host_pid": 1}
+                with mock.patch.object(session_shell, "deliver_pending",
+                                       return_value={"ok": False, "not_started": True, **answer}), \
+                     mock.patch.object(peer_steward, "_current_shell_binding", return_value=(binding, "")), \
+                     mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"), \
+                     mock.patch("builtins.print"):
+                    peer_steward._cmd_prompt_native(
+                        args, "body", harness, sid, from_identity=(None, "runtime", "/fixture"),
+                        from_name="Hearting runtime", producer_binding=producer, binding=binding,
+                        sender_row={"harness": "runtime", "session_id": None, "name": "Hearting runtime"})
+                duties = [duty["intent"]["to"]["session_id"]
+                          for duty in peer_steward.peer_obligations.ObligationStore().list(kinds={"message"})]
+                self.assertEqual(duties.count(sid), int(kept))
+
     def test_registered_runtime_prompt_preserves_producer_through_sender_duty_and_receipt(self):
         import dispatch_pending_delivery as pending
         import dispatch_session_sweep as sweep
@@ -1808,6 +1854,65 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(row["state"], "pending")
         self.assertEqual(sent, [])
         schedule.assert_called_once()
+
+    def test_opencode_prompt_with_attachment_leaves_row_pending_for_native_callback(self):
+        # An OpenCode recipient with a shell attachment still does not take the
+        # screen inject: the row stays pending for the plugin callback, no shell
+        # control runs, and the receipt/via name that path, not session-shell.
+        import session_shell
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sid-steward"
+        self._set_inventory([self._inventory_row(harness="opencode", sid="sid-oc")])
+        binding = {"harness": "opencode", "sid": "sid-oc", "host_pid": 1}
+        with mock.patch.object(peer_steward, "_current_session_identity",
+                               return_value=("sid-steward", "claude")), \
+             mock.patch.object(peer_steward, "_from_name", return_value="steward"), \
+             mock.patch.object(peer_steward, "_project_of", return_value="/fixture"), \
+             mock.patch.object(session_shell, "exact_binding", return_value=(binding, "")), \
+             mock.patch.object(session_shell, "control",
+                               side_effect=AssertionError("no shell control")) as control, \
+             mock.patch.object(peer_steward, "_read_screen",
+                               side_effect=AssertionError("no window screen is read")), \
+             mock.patch.object(peer_steward, "_herdr_prompt",
+                               side_effect=AssertionError("no window input")), \
+             mock.patch.object(peer_steward, "_schedule_message_obligation") as schedule, \
+             mock.patch("builtins.print") as printed:
+            args = peer_steward.build_parser().parse_args(
+                ["prompt", "child", "[steer] exact private recipient ref"])
+            rc = peer_steward.cmd_prompt(args)
+        line = printed.call_args[0][0]
+        self.assertEqual(rc, 0, line)
+        self.assertIn("prompted=queued", line)
+        self.assertIn("via=opencode-native", line)
+        self.assertNotIn("via=session-shell", line)
+        self.assertIn("reason=awaiting-native-callback", line)
+        control.assert_not_called()
+        record = self._all_records()[-1]
+        row = peer_steward.peer_message._read_pending(record["transfer_ref"])
+        self.assertEqual(row["state"], "pending")
+        self.assertEqual(record["delivery"]["receipt"],
+                         "native-callback:awaiting-native-callback")
+        schedule.assert_called_once()
+
+    def test_opencode_runner_pass_without_attachment_holds_for_the_native_callback(self):
+        # An OpenCode row with no shell attachment is also taken by the plugin's own callback, not by a
+        # window: the courier's pass must say that, never "outside the shell, type once in that window".
+        import session_shell
+        sender = {"harness": "claude", "session_id": "sid-steward", "name": "steward"}
+        recipient = {"harness": "opencode", "session_id": "sid-oc", "name": None}
+        _text, ref = peer_steward.peer_message.prepare_peer_message(
+            "runner pass for an OpenCode row", sender, recipient, defer=True)
+        row = peer_steward.peer_message._read_pending(ref)
+        duty = peer_steward._schedule_message_obligation(row, "child")
+        self.assertIsNotNone(duty)
+        store = peer_steward.peer_obligations.ObligationStore()
+        with mock.patch.object(session_shell, "exact_binding", return_value=(None, "attachment-unavailable")), \
+             mock.patch.object(session_shell, "control", side_effect=AssertionError("no shell control")), \
+             mock.patch("peer_steward_native.native_lifetime", return_value="live"):
+            peer_steward._resume_message_obligation(store.get(duty["id"]), store)
+        held = peer_steward.peer_message._read_pending(ref)
+        self.assertEqual(held["state"], "pending")
+        self.assertEqual((held.get("held") or {}).get("reason"), "awaiting-native-callback")
+        self.assertEqual(store.get(duty["id"])["observation"].get("reason"), "awaiting-native-callback")
 
     def test_prompt_foreground_proof_requires_sid_pid_birth_and_namespace(self):
         pid = 424242
@@ -2148,6 +2253,35 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
                 self.assertIn("ref=" + ref, queued)
                 self.assertEqual([p["clientUserMessageId"] for p in fixture.adds], ["delivery-peer-" + ref])
                 self.assertNotIn("thread/queue/start", [method for method, _params in fixture.calls])
+
+    def test_empty_codex_first_input_by_name_or_sid_adds_once(self):
+        import peer_request as pr
+        cases = (("name", "child", "prompt"), ("sid", None, "prompt"),
+                 ("tag", "[3e]", "prompt"), ("name-request", "child", "request"))
+        for index, (label, target, command) in enumerate(cases):
+            sid = f"01000013-0000-7000-8000-00000000003{index}"
+            body = f"first input through the {label} address (case {index})"
+            with self.subTest(address=label), self._empty_codex_window(sid) as fixture:
+                fixture.history_visible = False
+                if label == "tag":
+                    self._tags["3e"] = ("codex", sid)
+                address = f"codex:{sid}" if label == "sid" else target
+                _code, line = fixture.run(command, address, body)
+                if command == "prompt":
+                    self.assertIn("prompted=queued", line)
+                    ref = re.search(r"ref=([0-9a-f]{32})", line)[1]
+                else:
+                    self.assertIn("delivery=queued-not-delivered", line)
+                    request = re.search(r"request=(rq-[a-f0-9]+)", line)[1]
+                    ref = pr.load(request)["revisions"][0]["transfer_ref"]
+                self.assertEqual([p["clientUserMessageId"] for p in fixture.adds],
+                                   ["delivery-peer-" + ref], line)
+                methods = [method for method, _params in fixture.calls]
+                self.assertLess(methods.index("thread/turns/list"), methods.index("thread/read"))
+                self.assertLess(methods.index("thread/read"), methods.index("screen"))
+                self.assertLess(methods.index("screen"), methods.index("thread/queue/add"))
+                self.assertEqual(methods.count("screen"), 1)
+                self.assertNotIn("thread/queue/start", methods)
 
     def test_sidless_start_and_missing_request_show_the_same_window_address(self):
         pane = "w1:pX"
@@ -2663,7 +2797,8 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
         identity = resumed["intent"]["identity"]
         self.assertEqual((resumed["state"], identity["server"], identity["session_id"]),
                          ("pending", "selected", "oc-original"))
-        self.assertEqual(resumed["observation"]["reason"], "awaiting-native-receiver")
+        # OpenCode waits for its plugin callback: that is the courier's recorded reason for it.
+        self.assertEqual(resumed["observation"]["reason"], "awaiting-native-callback")
         pending = peer_steward.peer_message._read_pending(ref)
         self.assertEqual((pending["state"], pending["to"]["session_id"]), ("pending", "oc-original"))
 
@@ -2699,7 +2834,9 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
             self.assertNotIn(obsolete, prompt)
         # Every address resolves from Hearting records and goes to the native carrier.
         # Only the guarded first-input queue add may read the composer.
-        self.assertIn("peer_address.resolve(", prompt)
+        # The display-name slug retry wraps the same resolver (_resolve_address_name).
+        self.assertIn("_resolve_address_name(", prompt)
+        self.assertIn("peer_address.resolve(", segments["_resolve_address_name"])
         self.assertIn("_cmd_prompt_native(", prompt)
         for path in ("cmd_prompt", "_cmd_prompt_native", "_prompt_unresolved"):
             for window_io in ("_herdr_prompt", "send-text", "send-keys", "_pane_send"):
@@ -2722,6 +2859,7 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
         metadata = {"attempt_schema_version": "2", "attempt_id": "att-owner", "parent_sid": sid, "parent_harness": "claude",
             "parent_completion_delivery": "claude-parent-runtime", "dispatch_depth": "1",
             "worker_type": "owner", "registered_worker": "1", "harness": "claude",
+            "pid": str(os.getpid()), "pid_start": peer_steward._proc_start_ticks(os.getpid()),
             "route_file": str(path), "route_id": route["route_id"],
             "route_hash": route["route_hash"], "route_node": "execute"}
         self.jobs_path.write_text("now\trunning\t/fixture\t/fixture\towner\t" +
@@ -3149,6 +3287,323 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
             after, original_sid, notice["delivery_id"]), frozen)
         self.assertEqual(store.get(duty["id"])["state"], "complete")
 
+    def _resource_prompt_file(self, body):
+        with tempfile.NamedTemporaryFile(dir=self.tmp_root, delete=False) as handle:
+            handle.write(body.encode())
+            return Path(handle.name)
+
+    def _assert_ambiguous_resource_prompt(self, outcome, delivery_id, state):
+        code, output, _ = outcome
+        self.assertEqual(code, 5, output)
+        self.assertIn("prompted=unverified", output)
+        self.assertIn(f"ref={delivery_id}", output)
+        self.assertIn(f"reason=run-notice-publication-ambiguous existing_state={state}", output)
+
+    @contextlib.contextmanager
+    def _resource_prompts(self):
+        """The real launcher runs downstream of an indexed fixture payload."""
+        import select
+        import resource_run_registry as registry
+
+        self.parent_row(self.sid)
+        route_file = self.tmp_root / "notice-parent.json"
+        route = json.loads(route_file.read_text())
+        registry_path = self.tmp_root / "resource-runs.json"
+        launcher = self.tmp_root / "hearting"
+        launcher.symlink_to(Path(__file__).resolve().parents[1] / "tools/install/harness.sh")
+        fixture = self.tmp_root / "cli-fixture"
+        fixture.mkdir()
+        (fixture / "sitecustomize.py").write_text(
+            "import peer_obligations\n"
+            "peer_obligations.ensure_normal_runner = lambda *args, **kwargs: False\n"
+            "peer_obligations.request_dispatch_reconciliation = lambda *args, **kwargs: False\n"
+            "import peer_address, peer_servers\n"
+            "peer_address.native_sessions = lambda *args, **kwargs: []\n"
+            "peer_servers.prompt = lambda *args, **kwargs: None\n"
+        )
+        env = {**os.environ, "AGENT_RUNTIME": "claude", "CLAUDE_CODE_SESSION_ID": self.sid,
+               "HEARTING_RESOURCE_RUN_ID": "fixture-run", "HEARTING_RESOURCE_REGISTRY": str(registry_path),
+               "PYTHONPATH": os.pathsep.join((str(fixture), str(Path(__file__).resolve().parent)))}
+        worker = """
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+
+def launch(caller):
+    argv, overrides = caller
+    result = subprocess.run(argv, env={**os.environ, **overrides}, capture_output=True, text=True, timeout=12)
+    return [result.returncode, result.stdout, result.stderr]
+
+for line in sys.stdin:
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        print(json.dumps(list(pool.map(launch, json.loads(line)))), flush=True)
+"""
+        with subprocess.Popen([sys.executable, "-c", worker], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, env=env) as payload:
+            identity = registry.launched_identity(payload)
+            self.assertIsNotNone(identity)
+            jobs = str(self.jobs_path)
+            run = {**identity, "pid_namespace": os.readlink("/proc/self/ns/pid"), "run_id": "fixture-run",
+                   "status": "running", "resource_policy": "supervised-owner", "route": str(route_file),
+                   "parent_attempt_id": "att-owner", "jobs": jobs,
+                   "owner_wait": {"parent_attempt_id": "att-owner", "jobs": jobs, "harness": "claude",
+                                  "session_id": "headless-fixture-owner", "route_id": route["route_id"],
+                                  "route_hash": route["route_hash"], "owner_pid": os.getpid(),
+                                  "owner_start": peer_steward._proc_start_ticks(os.getpid())}}
+            registry_path.write_text(json.dumps({"schema_version": 1, "runs": {"fixture-run": run}}))
+            registry.register_registry(registry_path)
+
+            def publish(target, body_file, *, count=1, descendant=True, overrides=None, options=()):
+                argv = [str(launcher), "run", "peer-steward", "prompt", target,
+                        "--body-file", str(body_file), *options]
+                args = [(argv, overrides or {})] * count
+                if not descendant:
+                    argv, values = args[0]
+                    result = subprocess.run(argv, capture_output=True, text=True, timeout=12, env={**env, **values})
+                    return [[result.returncode, result.stdout, result.stderr]]
+                payload.stdin.write(json.dumps(args) + "\n")
+                payload.stdin.flush()
+                self.assertTrue(select.select([payload.stdout], [], [], 20)[0], "fixture CLI did not return")
+                return json.loads(payload.stdout.readline())
+
+            try:
+                yield publish, registry_path, run
+            finally:
+                payload.stdin.close()
+                try:
+                    payload.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    payload.kill()
+                    payload.wait()
+
+    def _resource_prompt_handover(self, harness):
+        import codex_queue_delivery
+        import codex_queue_dispatch
+        import dispatch_pending_delivery as pending
+        import dispatch_seat_handover as handover
+        import human_gate_observation
+        import session_tidy
+
+        body = "\n" + ("  Phase one: café, 진행 중\r\n\n  Phase two: measuring\n" * 43) + "\n"
+        body_file = self._resource_prompt_file(body)
+        self.sid = "fixture-old-" + harness
+        successor = "fixture-successor-" + harness
+        def liveness(kind, sid):
+            return "ended" if (kind, sid) == ("claude", self.sid) else "live"
+        with mock.patch.object(human_gate_observation, "_session_liveness_probe",
+                               return_value=liveness), self._resource_prompts() as (publish, _, _run):
+            self.assertIsNotNone(handover.record_retire_handover(
+                self.sid, "claude", successor, harness, jobs=self.jobs_path,
+                successor_seat=session_tidy.Seat("pane", successor)))
+            address = "claude:" + self.sid
+            outcomes = publish(address, body_file, count=3)
+            self.assertTrue(all("via=run-notice" in stdout for _, stdout, _ in outcomes), outcomes)
+            store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+            duty, = (duty for duty in store.list(kinds={"run-notice"})
+                     if duty["intent"]["identity"]["storage_recipient"] == self.sid)
+            delivery_id = duty["intent"]["delivery_id"]
+            record = pending.read(self.tmp_root, self.sid, delivery_id)
+            self.assertEqual(record["receipt"]["text"], body)
+            self.assertIsNone(pending.read(self.tmp_root, successor, delivery_id))
+            self.assertEqual(list(peer_steward.peer_message._pending_rows()), [])
+
+            # The native input accepts it but the caller gets no useful acknowledgement.
+            # In the Claude case the exact receive happens and its ACK write is lost.
+            if harness == "codex":
+                sends = []
+
+                def accept_then_drop(_path, *, thread_id, message, allow_add, before_add, **_options):
+                    self.assertEqual(thread_id, successor)
+                    self.assertTrue(allow_add)
+                    before_add()
+                    sends.append(message)
+                    raise codex_queue_delivery.QueueDeliveryError("fixture-response-lost", ambiguous=True)
+
+                native_queue = peer_steward.peer_message.deliver_pending_codex
+                with mock.patch.object(codex_queue_dispatch, "resolve_queue_socket",
+                                       return_value=self.tmp_root / "fixture.sock"), \
+                     mock.patch.object(codex_queue_delivery, "send_at_least_once", side_effect=accept_then_drop):
+                    store, _ = self._run_notice_duty(harness, duty, target_sid=successor, native_queue_impl=native_queue)
+            else:
+                store, sends = self._run_notice_duty(harness, duty, target_sid=successor, fail_ack=True)
+            self.assertEqual(len(sends), 1)
+            self.assertIn(body, sends[0])
+            self.assertIn("fixture-run", sends[0])
+            self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "sent-ambiguous")
+
+            # A caller can reconstruct its file after losing the reply. The new
+            # inode is no evidence that it sent a different progress event.
+            replay, = publish(address, self._resource_prompt_file(body))
+            self._assert_ambiguous_resource_prompt(replay, delivery_id, "sent-ambiguous")
+            self.assertEqual([item["id"] for item in store.list(kinds={"run-notice"})], [duty["id"]])
+            accepted, = [output for code, output, _ in outcomes if code == 0]
+            self.assertIn("prompted=queued", accepted)
+            self.assertIn(f"ref={delivery_id}", accepted)
+            for outcome in outcomes:
+                if outcome[0] != 0:
+                    self._assert_ambiguous_resource_prompt(outcome, delivery_id, "pending")
+            if harness == "codex":
+                _, again = self._run_notice_duty(harness, store.get(duty["id"]), target_sid=successor)
+                self.assertEqual(again, [])
+            ref = store.get(duty["id"])["observation"]["transfer_ref"]
+            transfer = peer_steward.peer_message._read_pending(ref)
+            self.assertEqual((transfer["to"]["harness"], transfer["to"]["session_id"]), (harness, successor))
+            if harness == "codex":
+                self.assertEqual(peer_steward.peer_message.receive_peer_message(
+                    transfer["text"], {"harness": harness, "session_id": successor}), 0)
+            _, again = self._run_notice_duty(harness, store.get(duty["id"]), target_sid=successor)
+            self.assertEqual(again, [])
+            self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "acked")
+            replay, = publish(address, body_file)
+            self._assert_ambiguous_resource_prompt(replay, delivery_id, "acked")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
+    def test_registered_resource_prompt_survives_same_harness_handover(self):
+        self._resource_prompt_handover("claude")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
+    def test_registered_resource_prompt_survives_cross_harness_handover(self):
+        self._resource_prompt_handover("codex")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
+    def test_run_notice_reports_identical_submission_after_handover_and_delivers_fresh_body(self):
+        import dispatch_pending_delivery as pending
+        import dispatch_seat_handover as handover
+        import human_gate_observation
+        import session_tidy
+
+        successor = "fixture-new-window"
+        body = "fixture phase"
+        body_file = self._resource_prompt_file(body)
+        ended = False
+
+        def liveness(harness, sid):
+            return "ended" if ended and (harness, sid) == ("claude", self.sid) else "live"
+
+        with mock.patch.object(human_gate_observation, "_session_liveness_probe",
+                               return_value=liveness), self._resource_prompts() as (publish, _, _run):
+            self.assertIsNotNone(handover.record_retire_handover(
+                self.sid, "claude", successor, "codex", jobs=self.jobs_path,
+                successor_seat=session_tidy.Seat("pane", successor)))
+            address = "claude:" + self.sid
+            code, out, _ = publish(address, body_file)[0]
+            self.assertEqual(code, 0, out)
+            self.assertIn("via=run-notice", out)
+            store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+            duty, = store.list(kinds={"run-notice"})
+            delivery_id = duty["intent"]["delivery_id"]
+            store, sends = self._run_notice_duty("claude", duty, target_sid=self.sid)
+            self.assertEqual(len(sends), 1)
+            self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "acked")
+            ended = True
+
+            # The command can be newly issued with the very same input after
+            # handover. An older ACK says nothing about this invocation's intent.
+            submission, = publish(address, body_file)
+            self._assert_ambiguous_resource_prompt(submission, delivery_id, "acked")
+            _, sends = self._run_notice_duty("codex", store.get(duty["id"]), target_sid=successor)
+            self.assertEqual(sends, [])
+
+            fresh_body = "fixture phase advanced"
+            body_file = self._resource_prompt_file(fresh_body)
+            code, out, _ = publish(address, body_file)[0]
+            self.assertEqual(code, 0, out)
+            self.assertIn("prompted=queued", out)
+            newer, = (other for other in store.list(kinds={"run-notice"}) if other["id"] != duty["id"])
+            newer_id = newer["intent"]["delivery_id"]
+            self.assertNotEqual(newer_id, delivery_id)
+            self.assertIn(newer_id, out)
+            store, sends = self._run_notice_duty("codex", newer, target_sid=successor)
+            self.assertEqual(len(sends), 1)
+            self.assertIn(fresh_body, sends[0])
+            self.assertEqual(pending.read(self.tmp_root, self.sid, newer_id)["state"], "acked")
+            submission, = publish(address, body_file)
+            self._assert_ambiguous_resource_prompt(submission, newer_id, "acked")
+            _, sends = self._run_notice_duty("codex", store.get(newer["id"]), target_sid=successor)
+            self.assertEqual(sends, [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
+    def test_run_notice_does_not_follow_unconfirmed_or_conflicting_handover(self):
+        import dispatch_pending_delivery as pending
+        import dispatch_seat_handover as handover
+        import human_gate_observation
+        import session_tidy as tidy
+
+        successor = "fixture-possible-holder"
+        state = "unknown"
+        def liveness(harness, sid):
+            return state if (harness, sid) == ("claude", self.sid) else "live"
+
+        with mock.patch.object(human_gate_observation, "_session_liveness_probe",
+                               return_value=liveness), self._resource_prompts() as (publish, _, _run):
+            code, out, _ = publish("claude:" + self.sid, self._resource_prompt_file("fixture phase"))[0]
+            self.assertEqual(code, 0, out)
+            self.assertIn("via=run-notice", out)
+            store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+            duty, = store.list(kinds={"run-notice"})
+            delivery_id = duty["intent"]["delivery_id"]
+            _, sends = self._run_notice_duty("claude", duty, target_sid=successor)
+            self.assertEqual(sends, [])
+
+            seat = tidy.Seat("pane", successor)
+            self.assertIsNotNone(handover.record_retire_handover(
+                self.sid, "claude", successor, "claude", jobs=self.jobs_path, successor_seat=seat))
+            _, sends = self._run_notice_duty("claude", store.get(duty["id"]), target_sid=successor)
+            self.assertEqual(sends, [])  # A move with no proof that the original ended.
+            state = "ended"
+            for n, target in enumerate(("fork-one", "fork-two"), 1):
+                tidy._append_ledger_entry(seat, {"event": "succession", "source": "tidy-clear", "harness": "claude",
+                    "from": {"harness": "claude", "sid": successor}, "sid": target, "ts": n})
+            for target in (successor, "fork-one", "fork-two"):
+                record = pending.read(self.tmp_root, self.sid, delivery_id)
+                self.assertIsNone(handover.record_recipient_binding(record, self.sid, harness="claude"))
+                _, sends = self._run_notice_duty("claude", store.get(duty["id"]), target_sid=target)
+                self.assertEqual(sends, [])
+            self.assertEqual(pending.read(self.tmp_root, self.sid, delivery_id)["state"], "pending")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "detached local resource uses Linux procfs")
+    def test_resource_prompt_requires_registered_payload_and_the_original_supervisor_address(self):
+        import dispatch_seat_handover as handover
+        import session_tidy
+
+        successor = "fixture-new-window"
+        address = "claude:" + self.sid
+        other = "fixture-unrelated-window"
+        with self._resource_prompts() as (publish, registry_path, run):
+            self.assertIsNotNone(handover.record_retire_handover(
+                self.sid, "claude", successor, "claude", jobs=self.jobs_path,
+                successor_seat=session_tidy.Seat("pane", successor)))
+            copied = self.tmp_root / "copied-resource-runs.json"
+            copied.write_bytes(registry_path.read_bytes())
+            options = [
+                (address, self.sid, dict(descendant=False)),
+                (address, self.sid, dict(overrides={"HEARTING_RESOURCE_RUN_ID": "old-launch-id"})),
+                (address, self.sid, dict(overrides={"HEARTING_RESOURCE_REGISTRY": str(copied)})),
+                ("claude:" + other, other, {}),
+                (address, self.sid, dict(overrides={"CLAUDE_CODE_SESSION_ID": successor})),
+                (address, self.sid, dict(options=("--ref", "fixture-ref"))),
+            ]
+            for i, (target, expected, values) in enumerate(options):
+                with self.subTest(values=values, target=target):
+                    body_file = self._resource_prompt_file(f"ordinary fixture {i}")
+                    code, out, _ = publish(target, body_file, **values)[0]
+                    self.assertEqual(code, 0, out)
+                    ref = dict(word.split("=", 1) for word in out.split() if "=" in word)["ref"]
+                    transfer = peer_steward.peer_message._read_pending(ref)
+                    self.assertEqual(transfer["to"]["session_id"], expected)
+                    self.assertNotIn("via=run-notice", out)
+            for bad in (dict(run, starttime=str(int(run["starttime"]) - 1)),
+                        dict(run, owner_wait={**run["owner_wait"], "parent_attempt_id": "att-other"}),
+                        dict(run, owner_wait={**run["owner_wait"], "owner_start": "1"}),
+                        dict(run, owner_wait={**run["owner_wait"], "jobs": str(self.tmp_root / "other-jobs.log")})):
+                registry_path.write_text(json.dumps({"schema_version": 1, "runs": {"fixture-run": bad}}))
+                code, out, _ = publish(address, self._resource_prompt_file("unverified resource row"))[0]
+                self.assertEqual(code, 0, out)
+                self.assertIn("via=claude-native", out)
+        self.assertEqual(peer_steward.peer_obligations.ObligationStore(self.tmp_root).list(kinds={"run-notice"}), [])
+
 
 class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
     def test_external_duties_keep_the_runner_lease_until_they_settle(self):
@@ -3258,8 +3713,10 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
                     state_root=self.tmp_root, lock_fd=lock.fileno())), 0)
 
         self.assertEqual(len(waits), 4, "the actual runner completed four bounded passes")
-        transfer_lookup.assert_called_once_with(
-            "transfer-z-live", roots=[self.tmp_root], state_root=self.tmp_root)
+        # z's waiting transfer is read once on each pass after the one that sent it (12-11: a
+        # group that sends nothing is tried, not skipped for a pass), and never sent again.
+        self.assertEqual(transfer_lookup.call_args_list, [mock.call(
+            "transfer-z-live", roots=[self.tmp_root], state_root=self.tmp_root)] * 3)
         self.assertEqual(len(deliveries), 1, "queued fixture delivery is never sent twice")
         self.assertEqual(deliveries[0]["recipient"], ("claude", "sid-z-live"))
         self.assertIn("later notice: deliver through fixture courier", deliveries[0]["body"])
@@ -4467,10 +4924,10 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
         notice_ref = delay["observation"]["transfer_ref"]
         return store, delay, pm._read_pending(notice_ref), sender, original_ref
 
-    def _ordinary_message_duty(self, sid):
+    def _ordinary_message_duty(self, sid, harness="codex"):
         peer = peer_steward.peer_message
         sender = {"harness": "claude", "session_id": "exact-sender", "name": "sender"}
-        recipient = {"harness": "codex", "session_id": sid, "name": "worker"}
+        recipient = {"harness": harness, "session_id": sid, "name": "worker"}
         _text, ref = peer.prepare_peer_message("[request] sealed work", sender, recipient, defer=True)
         row = peer._read_pending(ref)
         store = peer_steward.peer_obligations.ObligationStore()
@@ -4497,6 +4954,83 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
                           settled["observation"]["reason"]),
                          ("cancelled","failed","recipient-session-ended"))
         sender_notice.assert_called_once()
+
+    def test_resumed_claude_hook_keeps_the_senders_already_received_delay_notice(self):
+        from fleet.collectors import steward
+
+        store, duty, row, recipient = self._ordinary_message_duty("resumed-recipient", "claude")
+        with mock.patch.object(peer_steward, "_current_shell_binding",
+                               return_value=(None, "attachment-missing")), \
+             mock.patch("peer_steward_native.native_lifetime", return_value="ended"), \
+             mock.patch.object(steward, "session_liveness", return_value="ended"), \
+             mock.patch("dispatch_seat_handover._chain_end", return_value=("resumed-recipient", "self")), \
+             mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"):
+            peer_steward._resume_message_obligation(duty, store)
+        self.assertEqual(store.get(duty["id"])["state"], "cancelled")
+        delay_id = "delay-" + row["ref"]
+        peer = peer_steward.peer_message
+        notice = peer._read_pending(store.get(delay_id)["observation"]["transfer_ref"])
+        sender = row["from"]
+        self.assertEqual(peer.receive_peer_message(notice["text"], sender), 0)
+        acknowledged_notice = store.get(delay_id)
+        self.assertEqual(acknowledged_notice["delivery"], "acknowledged")
+
+        peer.emit_peer_context(recipient, "UserPromptSubmit", stream=io.StringIO(), native_delivery=True)
+        self.assertEqual(peer._read_pending(row["ref"])["state"], "received")
+        self.assertEqual(store.get(duty["id"])["state"], "complete")
+        self.assertEqual(store.get(delay_id), acknowledged_notice)
+        stream = io.StringIO()
+        peer.emit_peer_context(sender, "UserPromptSubmit", stream=stream, native_delivery=True)
+        self.assertEqual(stream.getvalue(), "")
+
+    def test_a_queued_message_whose_recipient_ended_still_tells_the_sender_once(self):
+        # Handed to native I/O is not received: the one-hour warning stays quiet for such a row,
+        # the notice that its delivery was cancelled does not.
+        import peer_steward_native
+        import dispatch_seat_handover
+        from fleet.collectors import steward
+        pm = peer_steward.peer_message
+        for harness, receipt in (("claude", "claude-pty-prompt-submitted"),
+                                 ("codex", "native-queue-accepted")):
+            with self.subTest(harness=harness):
+                sender = {"harness": "claude", "session_id": "sender-" + harness, "name": "sender"}
+                recipient = {"harness": harness, "session_id": "ended-" + harness, "name": "worker"}
+                _text, ref = pm.prepare_peer_message("please do X", sender, recipient, defer=True)
+                with pm.pending_lock(ref):
+                    pm._save_pending(dict(pm._read_pending(ref), state="queued", receipt=receipt,
+                                          created=time.time() - 7200))
+                row = pm._read_pending(ref)
+                self.assertIn("handed_over_at", row)
+                store = peer_steward.peer_obligations.ObligationStore()
+                duty = peer_steward._schedule_message_obligation(row, recipient["session_id"])
+
+                def boundary():
+                    out = io.StringIO()
+                    pm.emit_peer_context(sender, "PostToolUse", stream=out, native_delivery=True)
+                    return out.getvalue()
+
+                self.assertIsNone(peer_steward._ensure_sender_delay_notice_if_due(row))
+                self.assertEqual(boundary(), "")
+                with mock.patch.object(peer_steward, "_current_shell_binding",
+                                       return_value=(None, "attachment-missing")), \
+                     mock.patch.object(peer_steward, "native_lifetime", return_value="ended"), \
+                     mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"), \
+                     mock.patch.object(steward, "session_liveness", return_value="ended"), \
+                     mock.patch.object(dispatch_seat_handover, "lineage_graph", return_value={}), \
+                     mock.patch.object(dispatch_seat_handover, "_chain_end",
+                                       return_value=(recipient["session_id"], "self")):
+                    peer_steward._resume_message_obligation(duty, store)
+                self.assertEqual(store.get(duty["id"])["observation"]["reason"], "recipient-session-ended")
+                # The runner's next pass finds the original cancelled; this notice is still owed.
+                with mock.patch.object(peer_steward, "_current_shell_binding",
+                                       return_value=(None, "attachment-missing")), \
+                     mock.patch.object(peer_steward_native, "native_lifetime", return_value="unknown"):
+                    peer_steward._reconcile_obligations(store, store.list(), retry_state={})
+                notice = "Your peer message ref %s is still pending delivery" % ref
+                self.assertEqual(boundary().count(notice), 1)
+                self.assertEqual(boundary(), "")
+                self.assertIsNotNone(store.get("delay-" + ref))
+                self.assertEqual(pm._read_pending(ref)["state"], "queued")
 
     def test_unknown_native_recipient_lifetime_keeps_pending_message(self):
         store,duty,row,_recipient=self._ordinary_message_duty("unknown-recipient")
@@ -4915,15 +5449,20 @@ class PromptDraftGuardTest(_TmpRootMixin, unittest.TestCase):
         self.harness, self.sid = "codex", "thread-exact"
         accepted = []
         gates = []
-        def queue(ref, *, start_interrupted=False):
+        first_gates = []
+        def queue(ref, *, start_interrupted=False, **options):
             accepted.append(peer_steward.peer_message._read_pending(ref))
             gates.append(start_interrupted)
+            first_gates.append("before_first_add" in options)
             return {"status": "queued", "reason": "native-queue-accepted"}
         # The queue path never reads or types into the composer (setUp fails any
         # screen read). Without a shell host's input status there is no start evidence.
+        # The name address proves the seat's pane, so the first-input gate is armed;
+        # it only runs inside real delivery on a materialized refusal (never here).
         with mock.patch.object(peer_steward.peer_message, "deliver_pending_codex", side_effect=queue):
             self.assertEqual(self.prompt("[steer] exact queue"), 0)
         self.assertEqual(gates, [False])
+        self.assertEqual(first_gates, [True])
         self.assertEqual(len(accepted), 1)
         self.assertEqual(accepted[0]["to"]["session_id"], "thread-exact")
         self.assertEqual(accepted[0]["state"], "pending")
@@ -4944,12 +5483,21 @@ class PromptDraftGuardTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(store.get(duty["id"])["state"], "pending")
 
     def test_no_trailer_and_no_verify_arguments_cannot_reinstate_screen_transport(self):
+        # `--no-trailer` came from typing into the pane. No receiver takes such a row, so the
+        # sender was told the runtime delivers it and the message stayed pending for good.
         parser = peer_steward.build_parser()
-        with self.assertRaises(SystemExit):
-            parser.parse_args(["prompt", "child", "body", "--no-verify"])
+        for flag in ("--no-verify", "--no-trailer"):
+            with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit):
+                parser.parse_args(["prompt", "child", "body", flag])
+            self.assertIn(flag, err.getvalue())
         self.assertEqual(self.prompt("ordinary native body"), 0)
         row = peer_steward.peer_message._read_pending(self._all_records()[-1]["transfer_ref"])
-        self.assertEqual(row["state"], "pending")
+        self.assertEqual((row["state"], row["no_trailer"]), ("pending", False))
+        peer_steward.peer_message.emit_peer_context(
+            {"harness": self.harness, "session_id": self.sid}, "UserPromptSubmit",
+            stream=io.StringIO(), native_delivery=True)
+        self.assertEqual(peer_steward.peer_message._read_pending(row["ref"])["state"], "received")
 
 
 class F100cStewardModeTest(_TmpRootMixin, unittest.TestCase):
@@ -4965,6 +5513,28 @@ class F100cStewardModeTest(_TmpRootMixin, unittest.TestCase):
         with mock.patch("builtins.print") as print_mock:
             self.assertEqual(peer_steward.main(["steward", "off"]), 0)
         self.assertIn("steward=off", print_mock.call_args[0][0])
+        self.assertEqual(peer_steward.peer_message.read_steward_markers(), {})
+
+    def test_steward_off_failure_is_not_reported_as_off(self):
+        """A release that fails (`steward-release-relation-unresolved`) keeps the role and
+        must not print `steward=off`; the same off without the failure clears it."""
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sid-steward"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(peer_steward.main(["steward", "on"]), 0)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(peer_steward.peer_message, "_release_role_relations",
+                               side_effect=RuntimeError("steward-release-relation-unresolved")), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = peer_steward.main(["steward", "off"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("steward=off", out.getvalue())
+        self.assertIn("steward=unchanged", out.getvalue())
+        self.assertIn("steward-release-relation-unresolved", err.getvalue())
+        self.assertIn(("claude", "sid-steward"), peer_steward.peer_message.read_steward_markers())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(peer_steward.main(["steward", "off"]), 0)
+        self.assertIn("steward=off", out.getvalue())
         self.assertEqual(peer_steward.peer_message.read_steward_markers(), {})
 
     def test_steward_on_without_identity_is_a_typed_failure(self):
@@ -5448,7 +6018,7 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
             path.write_text(json.dumps({"type": "user", "sessionId": sid}) + "\n", encoding="utf-8")
         return path
 
-    def book(self, harness="claude", sid="sid-A", pane="w1:pX", seq=0, deadline_in=600):
+    def book(self, harness="claude", sid="sid-A", pane="w1:pX", seq=0, deadline_in=600, *, no_continue=False):
         st, clear = self.st, self.clear
         if harness == "claude":
             self.claude_transcript(sid)
@@ -5460,7 +6030,7 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
                 "schema": 1, "nonce": "n0nce", "status": "reserved", "created": now, "deadline": now + deadline_in,
                 "seat": {"kind": "pane", "key": seat.key, "pane": pane, "harness": harness, "project_key": ""},
                 "harness": harness, "sid": sid, "cwd": str(self.tmp_root),
-                "card_generation": card["generation"], "prompt_seq": seq})
+                "card_generation": card["generation"], "prompt_seq": seq, "continue_off": no_continue})
         self.path = clear.reservation_path(seat.key)
         return seat
 
@@ -5472,6 +6042,20 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
              mock.patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))):
             rc = peer_steward.main(argv)
         return rc, (printed[-1] if printed else "")
+
+    def run_booked_clear(self, seat, world, sleep):
+        verdicts = []
+
+        def steward(_path, nonce, _pane):
+            _, line = self.clear_cmd(world, nonce)
+            verdict = dict(field.split("=", 1) for field in line.split())
+            verdicts.append(verdict)
+            return verdict
+
+        outcome = self.clear.run_helper(seat.key, "n0nce", wait=lambda *_: "idle", steward=steward,
+                                        continuer=mock.Mock(side_effect=AssertionError("unexpected continue")),
+                                        sleep=sleep)
+        return outcome, verdicts
 
     def rows(self):
         return [r for r in self._all_records() if r.get("kind") == "notice"]
@@ -5635,6 +6219,132 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual((held["status"], held["reason"]), ("cancelled", "explicit-cancelled"))
 
     # -- doubt is "not cleared": zero input ---------------------------------------------------
+
+    def test_manual_compact_retries_an_unreadable_screen_before_typing_once(self):
+        seat = self.book(no_continue=True)
+        world = self.compacts(_ClearWorld(screens=[None, CLAUDE_EMPTY], new_sid=None))
+        sleeps = []
+
+        def sleep(seconds):
+            self.assertEqual(world.typed(), [])
+            sleeps.append(seconds)
+
+        outcome, verdicts = self.run_booked_clear(seat, world, sleep)
+        self.assertEqual(outcome, "cleared", verdicts)
+        self.assertEqual([verdict.get("reason") for verdict in verdicts], ["screen-unknown", None])
+        self.assertEqual(sleeps, [self.clear.SCREEN_RETRY_SEC])
+        self.assertEqual(world.typed(), [["herdr", "agent", "prompt", world.pane, "/compact"]])
+
+    def test_manual_compact_stops_after_bounded_unreadable_screens_with_one_notice(self):
+        seat = self.book()
+        world = _ClearWorld(screens=[None])
+        sleeps = []
+        outcome, verdicts = self.run_booked_clear(seat, world, sleeps.append)
+        self.assertEqual(outcome, "skipped")
+        self.assertEqual([verdict["reason"] for verdict in verdicts],
+                         ["screen-unknown"] * self.clear.SCREEN_DOUBT_LOOKS)
+        self.assertEqual(sleeps, [self.clear.SCREEN_RETRY_SEC] * (self.clear.SCREEN_DOUBT_LOOKS - 1))
+        self.assertLessEqual(sum(sleeps), 60)
+        self.assertEqual(world.typed(), [])
+        held = self.clear.read_reservation(seat.key)
+        self.assertEqual((held["status"], held["reason"]), ("skipped", "screen-unknown"))
+        caller = self.st.session_seat(seat, "claude", "sid-A")
+        notices = self.st.read_json(self.st._notices_path(caller))
+        self.assertEqual([item["text"] for item in notices["items"]],
+                         [self.clear._notice_text("skipped", "screen-unknown", "claude")])
+
+    def test_manual_compact_stops_for_input_draft_or_form_during_screen_retry(self):
+        for reason, screen in (("draft", CLAUDE_DRAFT), ("form-open", CLAUDE_FORM), ("new-input", CLAUDE_EMPTY)):
+            with self.subTest(reason=reason):
+                seat = self.book()
+                world = _ClearWorld(screens=[None, None, screen])
+                sleeps = []
+
+                def sleep(seconds):
+                    sleeps.append(seconds)
+                    if reason == "new-input":
+                        with self.st.seat_lock(seat.key):
+                            self.st.bump_prompt_seq(seat, "claude", "sid-A", time.time())
+
+                outcome, verdicts = self.run_booked_clear(seat, world, sleep)
+                self.assertEqual(outcome, "skipped")
+                self.assertEqual([verdict["reason"] for verdict in verdicts], ["screen-unknown", reason])
+                self.assertEqual(sleeps, [self.clear.SCREEN_RETRY_SEC])
+                self.assertEqual(world.typed(), [])
+                self.assertEqual(self.clear.read_reservation(seat.key)["reason"], reason)
+
+    def shell_screen(self, held):
+        """A shell seat's pane whose own screen holds the keys while ``held["open"]``."""
+        real = peer_steward._read_screen_reason
+
+        def read(target, **kwargs):
+            return (None, "shell-editor-open") if held["open"] else real(target, **kwargs)
+        return mock.patch.object(peer_steward, "_read_screen_reason", side_effect=read)
+
+    def test_manual_compact_waits_for_the_shells_own_screen_to_close_then_types_once(self):
+        # 0: the screen is closed from the start; 20: far past the unreadable-screen looks.
+        for looks_open in (0, 2, self.clear.SCREEN_DOUBT_LOOKS + 8):
+            with self.subTest(looks_open=looks_open):
+                seat = self.book(no_continue=True)
+                world = self.compacts(_ClearWorld(screens=[CLAUDE_EMPTY], new_sid=None))
+                held = {"open": looks_open > 0}
+                sleeps = []
+
+                def sleep(seconds):
+                    self.assertEqual(world.typed(), [])
+                    sleeps.append(seconds)
+                    held["open"] = len(sleeps) < looks_open
+
+                with self.shell_screen(held):
+                    outcome, verdicts = self.run_booked_clear(seat, world, sleep)
+                self.assertEqual(outcome, "cleared", verdicts)
+                self.assertEqual([verdict.get("reason") for verdict in verdicts],
+                                 ["shell-editor-open"] * looks_open + [None])
+                self.assertEqual(sleeps, [self.clear.CONTINUE_INPUT_RETRY_SEC] * looks_open)
+                self.assertEqual(world.typed(), [["herdr", "agent", "prompt", world.pane, "/compact"]])
+
+    def test_manual_compact_ends_with_one_notice_when_the_shells_screen_outlasts_the_booking(self):
+        seat = self.book()
+        world = _ClearWorld()
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 3:
+                with self.st.seat_lock(seat.key):
+                    held = self.clear.read_reservation(seat.key)
+                    self.clear._write_reservation({**held, "deadline": time.time() - 1})
+
+        with self.shell_screen({"open": True}):
+            outcome, _verdicts = self.run_booked_clear(seat, world, sleep)
+        self.assertEqual(outcome, "skipped")
+        self.assertEqual(sleeps, [self.clear.CONTINUE_INPUT_RETRY_SEC] * 3)
+        self.assertEqual(world.typed(), [])
+        held = self.clear.read_reservation(seat.key)
+        self.assertEqual((held["status"], held["reason"]), ("skipped", "shell-editor-open"))
+        caller = self.st.session_seat(seat, "claude", "sid-A")
+        notices = self.st.read_json(self.st._notices_path(caller))
+        self.assertEqual([item["text"] for item in notices["items"]],
+                         [self.clear._notice_text("skipped", "shell-editor-open", "claude")])
+
+    def test_the_wait_for_the_shells_screen_never_types_over_the_person(self):
+        for reason, screen in (("draft", CLAUDE_DRAFT), ("form-open", CLAUDE_FORM), ("new-input", CLAUDE_EMPTY)):
+            with self.subTest(reason=reason):
+                seat = self.book()
+                world = _ClearWorld(screens=[screen])
+                held = {"open": True}
+
+                def sleep(_seconds):
+                    held["open"] = False
+                    if reason == "new-input":
+                        with self.st.seat_lock(seat.key):
+                            self.st.bump_prompt_seq(seat, "claude", "sid-A", time.time())
+
+                with self.shell_screen(held):
+                    outcome, _verdicts = self.run_booked_clear(seat, world, sleep)
+                self.assertEqual(outcome, "skipped")
+                self.assertEqual(world.typed(), [])
+                self.assertEqual(self.clear.read_reservation(seat.key)["reason"], reason)
 
     def test_working_blocked_unreadable_and_form_screens_get_no_input(self):
         cases = (({"status": "working"}, "not-idle-working"), ({"status": "blocked"}, "form-open"),
@@ -5846,7 +6556,7 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(draft("claude", lines(CLAUDE_EMPTY)), "empty")
         self.assertEqual(draft("claude", lines(RULE + "\n❯ typed\n")), "nonempty")   # no closing rule: still a draft
         self.assertEqual(draft("claude", lines(RULE + "\n❯\n")), "unknown")           # box never closes: unknown
-        self.assertEqual(draft("codex", lines("›\n")), "empty")
+        self.assertEqual(draft("codex", lines("›\n")), "unknown")                     # no placeholder: not all of an empty box
         self.assertEqual(draft("opencode", lines("  ┃  just text\n")), "unknown")      # a single bar line is no box
         self.assertEqual(draft("unheard-of", lines(CLAUDE_EMPTY)), "unknown")
         # A named session carries its name in the box's upper border (an invented name); only the
@@ -5977,12 +6687,18 @@ class TidyDeferredPeerTest(_TmpRootMixin, unittest.TestCase):
                         self.assertEqual(self.clear.read_reservation(seat.key)["status"], "compacted")
                         wake.assert_called_once_with(store.root)
                     # The completed booking releases the claim; the existing courier
-                    # delivers once through the session's own carrier.
+                    # delivers once through the session's own carrier. OpenCode has
+                    # no shell carrier: its row stays pending for the plugin callback.
                     peer_steward._resume_message_obligation(store.get(duty["id"]), store)
-                    self.assertEqual(self.sent, [text])
-                    self.assertEqual(store.get(duty["id"])["state"], "complete")
-                    peer_steward._resume_message_obligation(store.get(duty["id"]), store)
-                    self.assertEqual(self.sent, [text])
+                    if harness == "opencode":
+                        self.assertEqual(self.sent, [])
+                        self.assertEqual(
+                            peer_steward.peer_message._read_pending(row["ref"])["state"], "pending")
+                    else:
+                        self.assertEqual(self.sent, [text])
+                        self.assertEqual(store.get(duty["id"])["state"], "complete")
+                        peer_steward._resume_message_obligation(store.get(duty["id"]), store)
+                        self.assertEqual(self.sent, [text])
 
     def test_compact_claim_defers_all_three_existing_carriers(self):
         for harness in ("claude", "codex", "opencode"):
@@ -6061,7 +6777,13 @@ class TidyDeferredPeerTest(_TmpRootMixin, unittest.TestCase):
                 row, text, recipient = self.pending(harness, "ordinary-" + harness, "w1:p-normal")
                 with self.transport(recipient, text, state="idle"):
                     self.submit(row, recipient, "idle")
-                self.assertEqual(self.sent, [text])
+                if harness == "opencode":
+                    # No shell inject for OpenCode: the row waits for its plugin callback.
+                    self.assertEqual(self.sent, [])
+                    self.assertEqual(
+                        peer_steward.peer_message._read_pending(row["ref"])["state"], "pending")
+                else:
+                    self.assertEqual(self.sent, [text])
         # After compaction a busy session (new input) takes nothing from its host.
         seat, req = self.booking("claude")
         req.update(status="compacted", finished=time.time(), clear_claim={"command": "compact"})
@@ -6312,6 +7034,204 @@ class ContinueTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(row["state"], "queued")
         self.assertIsNone(peer_steward.peer_message.claim_pending_herdr(
             ref, {"harness": "claude", "session_id": "sid-B", "pane_id": "w1:pX"}))
+
+    def rebook(self, nonce, **kw):
+        """A later tidy of the same session: the same seat books again under a new nonce.
+
+        Unlike ``cleared()``, the ledger keeps what the earlier tidy wrote."""
+        booking = self.booking()
+        card = self.st.write_card(self.seat_obj, booking["harness"], booking["sid"],
+                                  "card body " + nonce, prompt_seq=booking["prompt_seq"])
+        self.clear._write_reservation({
+            **booking, "nonce": nonce, "card_generation": card["generation"],
+            "continued": {"state": "pending", "deadline": time.time() + 120}, **kw})
+
+    def test_claude_continue_types_on_every_tidy_of_the_same_session(self):
+        # /compact keeps the session id, so two tidies differ by their booking alone.
+        self.cleared(sid="sid-A", new="sid-A")
+        refs = []
+        with mock.patch.object(peer_steward, "_native_idle_prompt_guard",
+                               return_value=(None, {"pid": 202})), \
+             mock.patch.object(peer_steward, "_herdr_prompt", return_value=(0, {})) as send, \
+             self.empty_codex_box():
+            for nonce in ("n0nce", "n1nce"):
+                if refs:
+                    self.rebook(nonce)
+                rc, line = self.continue_cmd(nonce)
+                self.assertEqual(rc, 0, line)
+                self.assertIn("continued=true", line)
+                refs.append(line.split("transfer_ref=", 1)[1].split()[0])
+        self.assertEqual(len(set(refs)), 2, refs)
+        # The booking number never reaches the window: the same words are typed both times.
+        self.assertEqual([call.args for call in send.call_args_list],
+                         [("w1:pX", self.clear.CONTINUE_TEXT)] * 2)
+
+    def test_claude_continue_of_one_booking_is_typed_once_however_often_it_is_asked(self):
+        self.cleared(sid="sid-A", new="sid-A")
+        with mock.patch.object(peer_steward, "_native_idle_prompt_guard",
+                               return_value=(None, {"pid": 202})), \
+             mock.patch.object(peer_steward, "_herdr_prompt", return_value=(0, {})) as send, \
+             self.empty_codex_box():
+            rc, line = self.continue_cmd()
+            self.assertEqual(rc, 0, line)
+            ref = line.split("transfer_ref=", 1)[1].split()[0]
+            # The booking open again, with the ref still on it and with that binding lost.
+            for bound in ({"transfer_ref": ref}, {}):
+                self.rebook("n0nce", continued={"state": "pending", "deadline": time.time() + 120,
+                                                **bound})
+                rc, again = self.continue_cmd()
+                self.assertEqual(rc, 3, again)
+                self.assertIn("reason=peer-delivery-already-claimed", again)
+                self.assertIn("transfer_ref=" + ref, again)
+        send.assert_called_once()
+
+    def prompt_hook(self, sid, text):
+        """The session's own prompt hook, as Claude runs it, for one submitted ``text``."""
+        said = []
+        with mock.patch.object(self.st, "resolve_seat", return_value=self.seat_obj), \
+             mock.patch("human_wait_state._ensure_producer"):      # no background reader left behind
+            self.st.run_hook("claude", "prompt", sid, cwd=str(self.tmp_root), prompt_text=text,
+                             emit=said.append, emit_human=said.append)
+        return said
+
+    @contextlib.contextmanager
+    def typing(self, *, arrives="before", answer=(0, {})):
+        """The idle TUI takes the continue; its prompt hook runs ``before`` or ``after`` the pane
+        write returns its ``answer``, or never (None). ``after`` runs it on leaving."""
+        def send(_pane, text, **_kwargs):
+            if arrives == "before":
+                self.prompt_hook("sid-A", text)
+            return answer
+        with mock.patch.object(peer_steward, "_native_idle_prompt_guard", return_value=(None, {"pid": 202})), \
+             mock.patch.object(peer_steward, "_herdr_prompt", side_effect=send) as typed, \
+             self.empty_codex_box():
+            yield typed
+        if arrives == "after":
+            self.prompt_hook("sid-A", self.clear.CONTINUE_TEXT)
+
+    def typed_continue(self, nonce="n0nce", **kw):
+        """One booked continue typed into sid-A; (rc, its line, ref)."""
+        pending = {"state": "pending", "kind": "continue", "deadline": time.time() + 120}
+        if self.booking()["nonce"] == nonce:
+            self.clear._write_reservation({**self.booking(), "continued": pending})
+        else:
+            self.rebook(nonce, continued=pending, prompt_seq=self.st.read_prompt_seq(
+                self.st.session_seat(self.seat_obj, "claude", "sid-A")))
+        with self.typing(**kw):
+            rc, line = self.continue_cmd(nonce)
+        return rc, line, line.split("transfer_ref=", 1)[1].split()[0]
+
+    def test_claude_continue_row_closes_when_its_own_session_receives_it(self):
+        peer = peer_steward.peer_message
+        me = {"harness": "claude", "session_id": "sid-A", "pane_id": "w1:pX"}
+        for arrives in ("before", "after"):
+            with self.subTest(arrives=arrives):
+                self.fresh(sid="sid-A", new="sid-A")
+                rc, line, ref = self.typed_continue(arrives=arrives)
+                self.assertEqual(rc, 0, line)
+                self.assertIn("continued=true", line)
+                row = peer._read_pending(ref)
+                self.assertEqual((row["state"], row["rpc_claim"]), ("received", None))
+                # No hand takes it again: hook or shell window, listing, Codex queue, OpenCode plugin.
+                self.assertIsNone(peer.reserve_pending_herdr(ref, me, allow_hook_context_recovery=True))
+                self.assertEqual(self.listed("claude", "sid-A"), [])
+                self.assertEqual(peer.deliver_pending_codex(ref)["status"], "received")
+                self.assertNotEqual(self.opencode_pending("sid-A", reserve=ref)[0], 0)
+                self.assertEqual(peer._read_pending(ref)["state"], "received")
+
+    def test_closing_the_claude_continue_row_says_nothing_to_its_session(self):
+        # The sender is the receiver: neither the closing prompt nor any later boundary, an hour
+        # on as well, may show the session a word about it, or write a receipt or a duty for it.
+        peer = peer_steward.peer_message
+        self.fresh(sid="sid-A", new="sid-A")
+        with mock.patch.object(peer, "cmd_record", side_effect=AssertionError("ledger notice")):
+            _rc, _line, ref = self.typed_continue(arrives=None)
+            left_open = self.hook_context("sid-A")
+            said = self.prompt_hook("sid-A", self.clear.CONTINUE_TEXT)
+            self.assertEqual(peer._read_pending(ref)["state"], "received")
+            self.assertFalse([text for text in said if ref[:8] in text or "peer-message" in text], said)
+            self.assertEqual((left_open, self.hook_context("sid-A")), ("", ""))
+            peer._save_pending(dict(peer._read_pending(ref), created=time.time() - 7200))
+            self.assertEqual(self.hook_context("sid-A"), "")
+        self.assertNotIn("sender_notice_at", peer._read_pending(ref))
+        self.assertEqual(peer_steward._peer_status_rows("sid-A", "claude"), ([], 0))
+        store = peer_steward.peer_obligations.ObligationStore()
+        self.assertEqual([store.get(kind + ref) for kind in ("message-", "delay-")], [None, None])
+
+    def test_a_closed_claude_continue_is_not_typed_again_and_does_not_hold_the_next_tidy(self):
+        self.fresh(sid="sid-A", new="sid-A")
+        _rc, _line, ref = self.typed_continue()
+        self.assertEqual(peer_steward.peer_message._read_pending(ref)["state"], "received")
+        # The booking open again, with the ref still on it and with that binding lost.
+        for bound in ({"transfer_ref": ref}, {}):
+            with self.subTest(bound=bool(bound)):
+                self.rebook("n0nce", prompt_seq=1, continued={
+                    "state": "pending", "kind": "continue", "deadline": time.time() + 120, **bound})
+                with self.typing() as typed:
+                    _rc, again = self.continue_cmd()
+                typed.assert_not_called()
+                self.assertIn("transfer_ref=" + ref, again)
+        rc, line, later = self.typed_continue("n1nce")
+        self.assertEqual(rc, 0, line)
+        self.assertNotEqual(later, ref)
+        self.assertEqual(peer_steward.peer_message._read_pending(later)["state"], "received")
+
+    def test_only_a_typed_continue_closes_on_arrival(self):
+        peer = peer_steward.peer_message
+        # Not confirmed and never seen to arrive: as before.
+        self.fresh(sid="sid-A", new="sid-A")
+        rc, _line, ref = self.typed_continue(arrives=None, answer=(1, {"error": {"code": "timeout"}}))
+        self.assertEqual((rc, peer._read_pending(ref)["state"]), (5, "unverified"))
+        # Not typed yet: the person's own words do not close it, its carrier keeps it.
+        self.fresh(sid="sid-A", new="sid-A")
+        self.clear._write_reservation({**self.booking(), "continued": {
+            "state": "pending", "kind": "continue", "deadline": time.time() + 120}})
+        with mock.patch.object(peer_steward, "_native_idle_prompt_guard", return_value=("draft", None)), \
+             mock.patch.object(peer_steward, "_herdr_prompt", side_effect=AssertionError("typed")), \
+             self.empty_codex_box():
+            _rc, line = self.continue_cmd()
+        ref = line.split("transfer_ref=", 1)[1].split()[0]
+        self.prompt_hook("sid-A", self.clear.CONTINUE_TEXT)
+        self.assertEqual(peer._read_pending(ref)["state"], "pending")
+        # Another session's prompt closes nothing.
+        self.fresh(sid="sid-A", new="sid-A")
+        _rc, _line, ref = self.typed_continue(arrives=None)
+        self.prompt_hook("sid-Z", self.clear.CONTINUE_TEXT)
+        self.assertEqual(peer._read_pending(ref)["state"], "queued")
+
+    def test_a_closed_claude_continue_goes_with_the_seven_day_history(self):
+        peer = peer_steward.peer_message
+        self.fresh(sid="sid-A", new="sid-A")
+        _rc, _line, ref = self.typed_continue()
+        path, day = peer._pending_path(ref), 86400
+        for days, kept in ((6.9, True), (7.1, False)):
+            peer_steward._prune_received_peer_history(now=time.time() + days * day)
+            self.assertEqual(path.exists(), kept, days)
+
+    def test_codex_and_opencode_continue_get_a_ref_of_their_own_on_every_tidy(self):
+        for harness in ("codex", "opencode"):
+            with self.subTest(harness=harness):
+                self.cleared(harness=harness, sid="sid-A", new="sid-A")
+                queue = mock.Mock(return_value={"status": "queued", "reason": "native-queue-accepted"})
+                refs = []
+                with mock.patch.object(peer_steward.peer_message, "deliver_pending_codex", queue), \
+                     mock.patch.object(peer_steward, "_herdr_prompt",
+                                       side_effect=AssertionError("continue PTY send")), \
+                     self.empty_codex_box():
+                    for nonce in ("n0nce", "n1nce"):
+                        if refs:
+                            self.rebook(nonce)
+                        rc, line = self.continue_cmd(nonce)
+                        self.assertEqual(rc, 3, line)
+                        refs.append(line.split("transfer_ref=", 1)[1].split()[0])
+                self.assertEqual(len(set(refs)), 2, refs)
+                self.assertEqual([call.args for call in queue.call_args_list],
+                                 [(ref,) for ref in refs] if harness == "codex" else [])
+                for ref in refs:
+                    row = peer_steward.peer_message._read_pending(ref)
+                    # Both receivers build what they send from the stored row.
+                    self.assertEqual(peer_steward.peer_message.pasted_text(row, strict=True),
+                                     self.clear.CONTINUE_TEXT)
 
     def test_claude_continue_send_without_state_flip_is_never_retyped(self):
         self.cleared()

@@ -176,6 +176,11 @@ def _shared_tag(harness, sid):
         return None
 
 
+def _claimed_tag(session):
+    """The number this session's collector claimed before assignment overwrote it."""
+    return _text(_get(session, "claimed_tag")) or _text(_get(session, "session_tag", "tag"))
+
+
 def _tag_for(session, used):
     """The collector's tag, else the shared rule for the native session id, else ``None``.
 
@@ -425,6 +430,15 @@ def _session_records(snapshot, now, resolver):
     # A collector tag is authoritative wherever its row sits: a tag minted for an earlier row must
     # never take it, or the row that owns it is dropped as a duplicate below.
     reserved = {tag for tag in (_text(_get(session, "session_tag", "tag")) for session in sessions) if tag}
+    # Number mismatch is judged on the claimed numbers before dedup drops a
+    # second claim: every live session claiming a number another live session
+    # also claims is mismatched, even when only one row survives below.
+    claimed_sids = {}
+    for session in sessions:
+        claimed = _claimed_tag(session)
+        sid_value = _text(_get(session, "session_id", "sid", "id"))
+        if claimed and sid_value:
+            claimed_sids.setdefault(claimed, set()).add(sid_value)
     pending = 0
     for session in sessions:
         tag = _tag_for(session, used | reserved)
@@ -448,8 +462,22 @@ def _session_records(snapshot, now, resolver):
         age = _dur(elapsed) if _num(elapsed) is not None else _text(_get(session, "age"))
         model, effort = _session_model_effort(session, state)
         context, window = _context_gauge(session)
+        sid = _text(_get(session, "session_id", "sid", "id"))
+        claimed_tag = _claimed_tag(session)
+        shared_tag = _shared_tag(harness, sid) if sid else None
         record = {
             "tag": tag, "harness": harness, "model": model, "effort": effort,
+            "sid": sid, "cwd": _text(cwd),
+            # Old-shell fact comes from the collector's shell binding read; the
+            # number mismatch is claimed-vs-shared or a number claimed by
+            # another live session too (judged before dedup, above).
+            "old_shell": bool(_get(session, "old_shell")),
+            "shell_upgrade_reason": _text(_get(session, "shell_upgrade_reason")),
+            "number_mismatch": bool(
+                (claimed_tag is not None and shared_tag is not None
+                 and claimed_tag != shared_tag)
+                or (claimed_tag is not None
+                    and len(claimed_sids.get(claimed_tag, ())) > 1)),
             "state": state, "steward": bool(_get(session, "steward", default=False)),
             "title": _text(_get(session, "title", "name")),
             "context": context, "window": window,
@@ -467,6 +495,9 @@ def _session_records(snapshot, now, resolver):
             "tokens": _context_tokens(session),
             "rest_since": _num(_get(session, "mtime")) if state == "idle" else None,
         }
+        stage = _text(_get(session, "tidy_stage"))
+        if stage and state not in ("dead", "stale"):
+            record["tidy_stage"] = stage
         if (_get(session, "_resume_attention") == "stopped"
                 and state not in ("working", "dead", "stale") and not record["ask"]):
             record["restart"] = "stopped"
@@ -488,7 +519,26 @@ def _session_records(snapshot, now, resolver):
     for row in rows:
         row["received_inputs"] = _received_inputs(
             _get(by_key[row["tag"]]["session"], "_prompt_display"), tags)
+    _flag_duplicate_tags(rows)
     return rows, by_key
+
+
+def _flag_duplicate_tags(rows):
+    """Mark rows whose shown number is shared by another live row.
+
+    The dedup above drops a second claim on a collector tag, but the shown
+    number can still collide through the shared-tag rule or a restored
+    snapshot: every live row displaying a duplicated number is a mismatch,
+    on top of the claimed-vs-shared check made per row.
+    """
+    counts = {}
+    for row in rows:
+        tag = row.get("tag")
+        if tag:
+            counts[tag] = counts.get(tag, 0) + 1
+    for row in rows:
+        if counts.get(row.get("tag"), 0) > 1:
+            row["number_mismatch"] = True
 
 
 # -- routes -------------------------------------------------------------------------------
@@ -675,18 +725,19 @@ def _own_pid_alive(job):
 
 
 def _closed_at_route_file(job, record):
-    """Whether the outcome beside the route file this owner row records (an older route under
-    ``artifacts/routes`` too) closed the projection-validated route ``record``, read by the route
-    reader the work projection uses for its result. A route file gone or changed meanwhile cannot
-    confirm the route open, so it reads as closed: that route keeps the earlier rule."""
+    """Whether the matching outcome beside the owner's route file closed this route.
+
+    None when the file cannot confirm the route open. Keep that uncertainty in
+    the liveness check without treating it as a recorded closure.
+    """
     from .. import route as route_reader
     path = _text(_get(job, "owner_route_file")) or _text(_get(job, "route_file"))
     if not path or not os.path.isfile(path):
-        return True
+        return None
     try:
         outcome = route_reader.load_outcome(path, record.get("route_id"), record.get("route_hash"))
     except (AttributeError, TypeError, ValueError, OSError):
-        return True
+        return None
     return bool(outcome.get("present") and outcome.get("match") and outcome.get("closed_at"))
 
 
@@ -1151,6 +1202,26 @@ def _doer_activity(job, tool, live, now=None):
     return out
 
 
+_NOW_ROLE = {"owner": "owner", "review": "reviewer", "frame": "frame", "support": "unit"}
+
+
+def _now_target(rid, title, job, node=None, step=None, unit_route=False):
+    """The attempt a route row names, as ``지금 보기`` opens it, or None when the row names none."""
+    from .now_view import Target
+    node = node or {}
+    attempt = _text(_get(job, "attempt_id")) or _text(node.get("attempt_id"))
+    harness = _text(_get(job, "harness")) or _text(node.get("harness"))
+    if attempt is None or harness not in ("claude", "codex", "opencode"):
+        return None
+    role = _NOW_ROLE.get(_text(_get(job, "worker_type")), "worker")
+    model = _model_pair(_get(job, "resolved_model", "model") or node.get("model"), harness)
+    elapsed = _get(job, "elapsed_min")
+    return Target(rid, attempt, "unit" if unit_route and role == "worker" else role, harness,
+                  model[0] if model else "", _effort(_get(job, "effort") or node.get("effort")) or "",
+                  _text(_get(job, "route_node")) or _text(node.get("id")) or "", step or "", title or "",
+                  _dur(elapsed if elapsed is not None else node.get("elapsed_min")) or "")
+
+
 def _route_records(snapshot, session_rows, session_index, resolver, now):
     collected = _collect_routes(snapshot)
     resources = _records(_get(snapshot, "resources", default=()))
@@ -1158,6 +1229,7 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
     for tag, info in session_index.items():
         for known in info["ids"]:               # the live id and the ids it answers to after a resume
             tag_by_sid.setdefault(known, tag)
+    tag_by_holder = _owner_tags(session_index)
     by_tag = {row["tag"]: row for row in session_rows}
     routes, nodes = [], {}
     for rid, slot in collected.items():
@@ -1185,24 +1257,42 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
                               and _get(_work(session), "source") == "route-exact"]
             if len(exact_sessions) == 1:
                 owner = exact_sessions[0]
+        owner_attempts = _owner_jobs(owner_jobs)
+        # The route detail still names its original owner or the exact running retry.
+        candidate = _running_owner(owner, owner_attempts)
+        visibility, closed = _route_visibility_of(record, view, owner_jobs, owner, candidate)
+        file_closed = _closed_at_route_file(candidate, record) if record and candidate is not None else False
+        ended = closed or file_closed is not False
+        if ended and owner is None and candidate is not None:
+            visibility, closed = _route_visibility_of(record, view, owner_jobs, owner, None)
+        runner = owner if ended else candidate
+        route_closed = closed or file_closed is True
+
         owner_tag = None
-        holder = _get(owner, "_route_holder") if owner is not None else None
-        if holder:  # handed on with `request --route`: shown once, under the exact session holding it now
-            owner_tag = next((tag for tag, info in session_index.items() if holder[1] in info["ids"]
-                              and _text(_get(info["session"], "harness", "adapter", "h")) == holder[0]), None)
-        for session in slot["sessions"] if owner_tag is None else ():
-            tag = _text(_get(session, "session_tag"))
-            if tag in by_tag:
-                owner_tag = tag
-                break
-        if owner_tag is None:
-            owner_tag = next((tag for tag, info in session_index.items() if rid in info["chain"]), None)
-        if owner_tag is None and owner is not None:
-            for key in ("parent_sid", "caller_sid"):
-                tag = tag_by_sid.get(_text(_get(owner, key)))
-                if tag:
+        holders = {_get(job, "_current_route_holder") for job in ([candidate] if candidate else owner_attempts)}
+        holders.discard(None)
+        if holders and not route_closed:
+            # An unknown holder, a conflict, or a holder outside this view leaves
+            # the route in Fleet without attaching it to the starting session.
+            if len(holders) == 1:
+                owner_tag = tag_by_holder.get(next(iter(holders)))
+        else:
+            holder = _get(owner, "_route_holder")
+            if holder:
+                owner_tag = tag_by_holder.get(holder)
+            for session in slot["sessions"] if owner_tag is None else ():
+                tag = _text(_get(session, "session_tag"))
+                if tag in by_tag:
                     owner_tag = tag
                     break
+            if owner_tag is None:
+                owner_tag = next((tag for tag, info in session_index.items() if rid in info["chain"]), None)
+            if owner_tag is None and owner is not None:
+                for key in ("parent_sid", "caller_sid"):
+                    tag = tag_by_sid.get(_text(_get(owner, key)))
+                    if tag:
+                        owner_tag = tag
+                        break
         session_row = by_tag.get(owner_tag) if owner_tag else None
         view_nodes = [n for n in (view.get("nodes") or ()) if isinstance(n, Mapping)]
         frame_displays = _frame_leg_displays(jobs)
@@ -1231,15 +1321,6 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
         cwd = _text(view.get("cwd")) or _text(record.get("cwd")) or _text(_get(owner, "cwd"))
         repo = (session_row or {}).get("repo") or _repo_of(resolver, cwd)
         owner_state = (session_row or {}).get("state")
-        # The one live open owner attempt among several runs the route, and the route detail names
-        # it, unless the route is closed (its outcome's ``closed_at``): then everything reads as before.
-        candidate = _running_owner(owner, _owner_jobs(owner_jobs))
-        visibility, closed = _route_visibility_of(record, view, owner_jobs, owner, candidate)
-        # Closed where its own route file says so (an older route under ``artifacts/routes`` too), or unreadable.
-        ended = closed or bool(record and candidate is not None and _closed_at_route_file(candidate, record))
-        if ended and owner is None and candidate is not None:
-            visibility, closed = _route_visibility_of(record, view, owner_jobs, owner, None)
-        runner = owner if ended else candidate
         owner_live = _text(_get(runner, "liveness")) if runner is not None else None
         if owner_live in ("working", "idle", "blocked", "dead", "done"):
             state = owner_live                    # the route is as alive as the attempt that owns it
@@ -1362,7 +1443,7 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
         # Borrow a frame leg's identity only while the route has no owner job at all: several
         # owner attempts (a resumed route without a recorded owner_attempt_id) keep their own
         # display instead of borrowing a frame leg's harness.
-        borrowed_frame_identity = bool(framed_route and not _owner_jobs(owner_jobs)
+        borrowed_frame_identity = bool(framed_route and not owner_attempts
                                        and frame_displays)
         if borrowed_frame_identity:
             preferred = max(frame_displays.values(), key=lambda item: item.get("rank", ()))
@@ -1382,9 +1463,9 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
         # owner alive by any other evidence keeps the stage rule, so a finished route does not stay.
         owner_open = (bool(record) and not ended and runner is not None and _own_pid_alive(runner)
                       and _text(_get(runner, "status")) in ("open", "running"))
-        current = bool(run_children or worker_contexts
-                       or owner_live in _LIVE_OWNER
-                       and (owner_open or total and done != total and (active is not None or not failed)))
+        current = not route_closed and bool(
+            run_children or worker_contexts or owner_live in _LIVE_OWNER
+            and (owner_open or total and done != total and (active is not None or not failed)))
         running = current and (active is not None or state == "working" or run_children or worker_contexts)
         route = {
             "id": rid, "repo": repo, "session_tag": owner_tag, "title": title, "state": state,
@@ -1415,6 +1496,16 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
                 route["owner_note_target"] = target
         if worker_context_index is not None:
             route["worker_context_index"] = worker_context_index
+        # Each attempt a row of this route names, once: the running owner, the shown worker, the others.
+        place = {node.get("id"): f"{index}/{total}" for index, node in enumerate(view_nodes, 1)} if total > 1 else {}
+        shown_job = selected_worker if selected_worker is not None else (worker_node or {}).get("job")
+        shown_target = (_now_target(rid, title, shown_job, worker_node, place.get(worker_stage), short == "unit")
+                        if worker and worker[0] != "resource" else None)
+        found = [_now_target(rid, title, runner) if owner_open else None, shown_target,
+                 *(_now_target(rid, title, job, None, place.get(_text(_get(job, "route_node")))) for job in context_jobs)]
+        route["now_views"] = tuple({item.attempt: item for item in reversed(found) if item is not None}.values())[::-1]
+        if shown_target is not None:
+            route["worker_attempt"] = shown_target.attempt
         doer_job = (selected_worker if worker_context_index is not None
                     else context_jobs[0] if len(context_jobs) == 1 else None)
         doer = _route_doer(doer_job, owner, dead, now)
@@ -1425,7 +1516,7 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
             # A route its supervisor closed (``capability-route close``, the outcome sidecar's
             # ``closed_at``) is over even when its owner ended without a passed gate: it is
             # neither a stopped leg to count nor one to resume.
-            if closed:
+            if route_closed:
                 route["closed"] = True
                 route["resume"] = None
         if deferred or unread:
@@ -1587,6 +1678,9 @@ def _node_groups(view_nodes, route, rid, legs, now, done, leg_status, borrowed_i
     if not view_nodes:
         return []
     detail = _parallel_stage_details(view_nodes, now)
+    from .pages import current_leg_values
+    at, _stage, _done, total, _box = current_leg_values(detail) if detail else (None,) * 5
+    count = f"{at + 1}/{total}" if detail else None    # the stage line's count (12-01), a parallel pair spread out (12-02)
     short, mode = route.get("capability"), route.get("mode")
     unit_route = short == "unit"         # no owner and no mode: its leg band names neither
     mode = None if unit_route else mode
@@ -1610,7 +1704,7 @@ def _node_groups(view_nodes, route, rid, legs, now, done, leg_status, borrowed_i
         role = "frame" if borrowed_identity else "owner"
         return [{
             "kind": "frame", "n": frame_name, "st": leg_status,
-            "verdict": f"{done}/{len(view_nodes)}", "lines": lines, "detail": detail,
+            "verdict": count, "lines": lines, "detail": detail,
             "title": [[frame_name, "head"]] + _route_title_line(rid, route, route.get("resume"), role),
             "loops": [],
         }]
@@ -1623,7 +1717,7 @@ def _node_groups(view_nodes, route, rid, legs, now, done, leg_status, borrowed_i
     if route.get("age"):
         owner_line.append([" · " + route["age"], "dim"])
     return [{
-        "kind": "leg", "n": name, "st": leg_status, "verdict": f"{done}/{len(view_nodes)}",
+        "kind": "leg", "n": name, "st": leg_status, "verdict": count,
         "lines": [] if unit_route else [owner_line], "detail": detail,
         "title": [[name, "head"]] + _route_title_line(rid, route, route.get("resume"), "worker" if unit_route else "owner"),
         "loops": [],
@@ -2101,7 +2195,7 @@ def _finish_peers(nodes, edges, session_rows, session_index, routes, handovers, 
         tag = route.get("session_tag")
         if tag in linked:
             cards.setdefault(tag, {"owners": []})["owners"].append({
-                "state": route.get("state"), "label": route.get("tree_label") or route.get("capability") or "·",
+                "state": route_marker_state(route), "label": route.get("tree_label") or route.get("capability") or "·",
                 "stages": [{"name": stage["name"], "state": stage["st"]} for stage in route.get("stages") or ()]})
     for tag, label, job in jobs:
         if tag in linked:
@@ -2182,11 +2276,12 @@ def request_state_text(record, now):
 
 
 def _one_request_line(candidates, endpoint, observed, now):
-    """A request and its answers on one ``REQUEST`` link from the requester to the recipient.
+    """A request and its answers on one ``REQUEST`` link (``DISCUSSION`` for a discussion) from the requester to the recipient.
 
     With the request's record (the peer observation's) the link carries its work state in the
     shell panel's words and its title; without one, a ``request`` and its ``report`` still make
     one line. Every other link is kept as it was."""
+    from ..session_panel import discussion_anchor
     records = observed.get("requests") if isinstance(observed.get("requests"), Mapping) else {}
     built = {}
     for record in records.values():
@@ -2203,7 +2298,9 @@ def _one_request_line(candidates, endpoint, observed, now):
             continue
         title = " ".join(str(record.get("title") or "").split())
         note = " · ".join(part for part in (request_state_text(record, now), title) if part)
-        built[key] = (stamp, [src, dst, "REQUEST", when_text(stamp, now) or None, note,
+        # 12-16: a discussion between sessions reads `DISCUSSION` (each of a three-session one's two records, from its opener).
+        kind = "DISCUSSION" if discussion_anchor(dict(record)) else "REQUEST"
+        built[key] = (stamp, [src, dst, kind, when_text(stamp, now) or None, note,
                               {"request": record.get("id"), "state": record.get("state")}])
     pairs = {frozenset(key) for key in built}
     kept, pending = [], {}
@@ -2270,27 +2367,40 @@ def _peer_session_views(session_rows, session_index, now, snapshot):
             other = record.get("recipient" if request.get("side") == "out" else "requester") or {}
             request["harness"] = other.get("harness") if other.get("harness") in HARNESSES else ""
             request["opened"] = when_text(_num(record.get("created")), now)
+            request["since"] = _num(record.get("updated")) or 0       # what ``age`` counts from
             request["state_text"] = request_state_text(record, now)
         if messages or requests:
             views[row["tag"]] = {"messages": messages, "requests": requests}
     return views
 
 
-def _steward_targets(session_rows, session_index, tag_by_sid):
-    """``{steward tag: [watched tags]}``: the registered steward relations between two live sessions of
-    one repository, the one reading of "who supervises whom" (the steward columns and the panel's PEERS line)."""
+def _end_tags(session_rows, session_index, tag_by_sid):
+    """``tag_of(harness, session id)``: the Fleet number of a recorded end (a watch, a message). This pass's session of
+    that harness first, since two harnesses can hold one id (12-07: a Claude and a Codex session both ``shared``); then
+    the id alone (a record with no harness, a name a session had before it resumed), never a session of another harness."""
+    harness_of = {row["tag"]: (row["harness"] or "").lower() for row in session_rows}
+    by_key = {(harness_of.get(tag, ""), known): tag for tag, info in session_index.items() for known in info["ids"]}
+
+    def tag_of(harness, sid):
+        harness = (_text(harness) or "").lower()
+        tag = by_key.get((harness, sid)) or tag_by_sid.get(sid)
+        return None if harness and harness_of.get(tag) not in (None, "", harness) else tag
+    return tag_of
+
+
+def _steward_targets(session_rows, session_index, tag_of):
+    """``{steward tag: [watched tags]}``: the registered steward relations between two live sessions, wherever each is
+    registered now (12-07: a target whose folder moved to another repository stays watched), the one reading of "who
+    supervises whom" (the PEERS lines; the steward columns keep the ones within a repository)."""
     harness_of = {row["tag"]: row["harness"] for row in session_rows}
-    repo_of = {row["tag"]: row["repo"] for row in session_rows}
     steward_targets = {}
     for row in session_rows:
         tag = row["tag"]
         session = session_index[tag]["session"]
         targets = []
         for target in (_get(session, "steward_targets") or ()):
-            sid = _text(_get(target, "session_id"))
-            other = tag_by_sid.get(sid)
-            if (other and other in harness_of and other != tag
-                    and repo_of.get(other) == row["repo"] and other not in targets):
+            other = tag_of(_get(target, "harness"), _text(_get(target, "session_id")))
+            if other and other in harness_of and other != tag and other not in targets:
                 targets.append(other)
         if targets:
             steward_targets[tag] = targets
@@ -2328,7 +2438,8 @@ def session_peers(snapshot, now=None, records=None):
     tag_by_sid = {known: tag for tag, info in index.items() for known in info["ids"]}
     joined = _get(_get(snapshot, "observations", default={}) or {}, "replay_sources", default={}) or {}
     tag_by_sid.update(_get(joined, "historical_tags", default={}) or {})
-    targets = _steward_targets(rows, index, tag_by_sid)
+    tag_of = _end_tags(rows, index, tag_by_sid)
+    targets = _steward_targets(rows, index, tag_of)
     harness_of = {row["tag"]: row["harness"] for row in rows}
     supervisors = {}
     for steward, watched in targets.items():
@@ -2344,7 +2455,7 @@ def session_peers(snapshot, now=None, records=None):
         for entries, side in ((_get(session, "steward_targets"), below), (_get(session, "steward_parents"), above)):
             for item in entries or ():
                 sid, other_harness = _text(_get(item, "session_id")), (_text(_get(item, "harness")) or "").lower()
-                if not sid or tag_by_sid.get(sid) in harness_of or sid in info["ids"] or other_harness not in HARNESSES:
+                if not sid or other_harness not in HARNESSES or tag_of(other_harness, sid) in harness_of:
                     continue
                 if (other_harness, sid) not in registered:           # one registry read per end, not one per window
                     registered[(other_harness, sid)] = _registered_tag(other_harness, sid)
@@ -2365,13 +2476,14 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
     joined = _get(observations, "replay_sources", default={}) or {}
     tag_by_sid.update(_get(joined, "historical_tags", default={}) or {})
     harness_of = {row["tag"]: row["harness"] for row in session_rows}
+    tag_of = _end_tags(session_rows, session_index, tag_by_sid)
     candidates, linked = [], set()
 
     def add(link, stamp=None):
         candidates.append((float(stamp or 0), link))
 
     def endpoint(sid, harness, live_only=False):
-        tag = tag_by_sid.get(sid)
+        tag = tag_of(harness, sid)
         if tag and (not live_only or tag in harness_of):
             return [tag, harness_of.get(tag) or harness]
         return str(sid)[:8] if _text(sid) and _text(harness) else None      # an ended session: its short id
@@ -2412,7 +2524,7 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
             raw_ts = _get(target, "ts", "start_ts")
             stamp = _epoch_of(raw_ts)
             when = when_text(stamp, now) or None
-            live_tag = tag_by_sid.get(sid)
+            live_tag = tag_of(_get(target, "harness"), sid)
             live_tag = live_tag if live_tag in harness_of else None
             if live_tag:
                 linked.add(live_tag)
@@ -2481,7 +2593,10 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
     by_repo = {}
     for row in session_rows:
         by_repo.setdefault(row["repo"], []).append(row["tag"])
-    steward_targets = _steward_targets(session_rows, session_index, tag_by_sid)
+    steward_targets = _steward_targets(session_rows, session_index, tag_of)
+    in_repo = {steward: [t for t in targets if repo_of.get(t) == repo_of.get(steward)]   # a column stands in one repository
+               for steward, targets in steward_targets.items()}
+    in_repo = {steward: targets for steward, targets in in_repo.items() if targets}
     mutual = {(a, b) for (a, b) in sent if (b, a) in sent}
     nodes, steward_columns, ordered_lanes = [], [], []
     for repo, tags in by_repo.items():
@@ -2495,7 +2610,7 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
                 if tag in used or tag in column:
                     return                    # a placed tag never appears twice
                 column.append(tag)
-                for target in steward_targets.get(tag, ()):
+                for target in in_repo.get(tag, ()):
                     visit(target)
 
             visit(start)
@@ -2504,8 +2619,8 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
         # A column starts at a head (a steward nobody in this repo watches) and follows the
         # steward graph, so the stack does not depend on session order. A pure cycle has no
         # head; it starts at its lowest tag. Heads keep the sessions' own order.
-        watched = {target for targets in steward_targets.values() for target in targets}
-        heads = [tag for tag in tags if tag in steward_targets and tag not in watched]
+        watched = {target for targets in in_repo.values() for target in targets}
+        heads = [tag for tag in tags if tag in in_repo and tag not in watched]
         pending = []
         starts = list(heads)
         while True:
@@ -2515,7 +2630,7 @@ def _peer_records(session_rows, session_index, now, snapshot=None):
                 columns.append(column)
                 if len(column) > 1:
                     steward_columns.append(column)
-            pending = sorted(tag for tag in tags if tag not in used and tag in steward_targets)
+            pending = sorted(tag for tag in tags if tag not in used and tag in in_repo)
             if not pending:
                 break
             starts = [pending[0]]
@@ -2571,14 +2686,45 @@ def _gpu_key(name):
     return "gpu_legacy" if re.search(r"\b(gtx|titan)\b", text) else None
 
 
+def _owner_tags(session_index):
+    """``{(harness, id): row tag}`` for the processes a session owns: every session's own id first, then the ids it answers to
+    besides (a resumed session's earlier one), only where no session's own id is that id already (12-11: a later row's alias never
+    takes another session's own id). The GPU rows of a session (`_session_gpu_lines`) and RESOURCES (`_host_records`) read the same."""
+    tags = {}
+    for tag, info in session_index.items():
+        if info["sid"]:
+            tags[(_get(info["session"], "harness"), info["sid"])] = tag
+    for tag, info in session_index.items():
+        for known in info.get("ids") or ():
+            if known:
+                tags.setdefault((_get(info["session"], "harness"), known), tag)
+    return tags
+
+
 def _host_records(snapshot, session_index):
     hosts = _host_blocks(snapshot)
     if hosts is None:
         return [], []
-    owner_tag = {}
-    for tag, info in session_index.items():
-        if info["sid"]:
-            owner_tag[(_get(info["session"], "harness"), info["sid"])] = tag
+    # 12-11: every id a session answers to (a resumed session's earlier id too, as `_session_gpu_lines` reads them), and for a
+    # session the index has no row for (a pass that read only the displayed sessions: a headless worker, a window with no panel)
+    # the number Fleet's tag registry holds for it, read once for the pass and only where a number is missing, and not where
+    # another row of this pass already wears that number. A process no session owns, one whose session has no number yet (an
+    # unconfirmed row, `?1`), or one whose session has no number at all, holds no tag (the person: "[?] 대신 그냥 아무것도 띄우지마").
+    owner_tag = _owner_tags(session_index)
+    registry = []
+
+    def tag_of(owner):
+        key = (_get(owner, "harness"), _get(owner, "session_id", "id"))
+        if key not in owner_tag:
+            tag = None
+            if all(isinstance(part, str) and part for part in key):
+                if not registry:
+                    from ..session_tags import assigned_tags
+                    registry.append(assigned_tags())
+                tag = registry[0](*key)
+            owner_tag[key] = None if tag in session_index else tag
+        tag = owner_tag[key]
+        return tag if tag and not str(tag).startswith(PENDING_TAG) else None
     labels, compute = [], []
     for host in hosts:
         if not isinstance(host, Mapping):
@@ -2610,8 +2756,7 @@ def _host_records(snapshot, session_index):
             users = []
             for process in processes:
                 owner = process.get("session_owner")
-                tag = owner_tag.get((_get(owner, "harness"),
-                                     _get(owner, "session_id", "id"))) if owner else None
+                tag = tag_of(owner) if owner else None
                 if tag and tag not in users:
                     users.append(tag)
             used, total = _gib(gpu.get("memory_used_mib")), _gib(gpu.get("memory_total_mib"))
@@ -2639,10 +2784,7 @@ def _session_gpu_lines(snapshot, session_index):
     """
     hosts = sorted((h for h in _host_blocks(snapshot) or [] if isinstance(h, Mapping)),
                    key=lambda h: _text(h.get("host")) or "")
-    owner_tag = {}
-    for tag, info in session_index.items():
-        for known in info["ids"]:
-            owner_tag[(_get(info["session"], "harness"), known)] = tag
+    owner_tag = _owner_tags(session_index)
     lines = {}
     for host in hosts:
         if not isinstance(host, Mapping) or host.get("reachable") is False:
@@ -3205,7 +3347,7 @@ def _current_task_summary(accepted_detail, session_rows, session_index, routes):
                 "todo": [], "doing": [], "done": []}
     by_route, todo, doing, done = {}, [], [], []
     for route in routes:
-        if route.get("session_tag") != tag or route.get("state") in ("done", "dead"):
+        if route.get("session_tag") != tag or route.get("closed") or route.get("state") in ("done", "dead"):
             continue
         route_id = str(route.get("id") or "")
         stages = tuple(route.get("stages") or ())
@@ -3233,6 +3375,60 @@ def _current_task_summary(accepted_detail, session_rows, session_index, routes):
     health = _get(_get(focus, "health"), "state") or "success"
     return {"state": str(health), "session_tag": tag, "by_route": by_route,
             "todo": todo[:8], "doing": doing[:8], "done": done[:8]}
+
+
+def _sync_record(snapshot, now=None):
+    """``(system["sync"], system["sync_alert"])`` from the optional sync-status observation.
+
+    Neither exists when no sync setting is declared. A failed read keeps the last good rows
+    for the SYSTEM counts but pins only "status unread", never a calm or a fresh claim.
+    """
+    observations = _get(snapshot, "observations", default={}) or {}
+    seen = observations.get("optional:sync") if isinstance(observations, Mapping) else None
+    state = _text(_get(seen, "state"))
+    if state is None or state == "unconfigured":
+        return None, None
+    from ..collectors import sync_status
+    stamp = lambda epoch: _clock_or_date(epoch, now)  # noqa: E731
+    if state == "invalid":
+        return {"state": state}, {"kind": "config", "level": "unreadable", "reason": "config_invalid"}
+    rows = [row for row in (_get(seen, "jobs", default=()) or ()) if isinstance(row, Mapping)]
+    counts = sync_status.summarize(rows)
+    paused_at = max((_num(row.get("last_observed_at")) or 0 for row in rows if row.get("level") == "paused"),
+                    default=0) or None
+    truncated = _get(seen, "truncated")
+    sync = {"state": state, "counts": counts, "last_good": bool(_get(seen, "last_good", default=False)),
+            "paused_observed": stamp(paused_at),
+            "mismatch": sum(1 for row in rows if row.get("scheduled_mismatch")),
+            "truncated": truncated if isinstance(truncated, int) and not isinstance(truncated, bool) else 0,
+            "jobs": [{"job": _text(row.get("job")) or "?", "level": _text(row.get("level")) or "none",
+                      "last_observed": stamp(row.get("last_observed_at")),
+                      "scheduled": row.get("scheduled"),
+                      "scheduled_mismatch": bool(row.get("scheduled_mismatch"))} for row in rows]}
+    if state != "success":
+        # The read failed: say so and name the last time anything was seen; assert nothing else.
+        seen_at = _num(_get(seen, "last_good_observed_at"))
+        if seen_at is None:
+            seen_at = max((_num(row.get("last_observed_at")) or 0 for row in rows), default=0) or None
+        sync["observed"] = stamp(seen_at)
+        return sync, {"kind": "read_failed", "level": "unreadable", "reason": "read_failed",
+                      "observed": stamp(seen_at), "others": 0}
+    worst, others = sync_status.worst(rows)
+    if worst is None:
+        return sync, None
+    level = worst["level"]
+    reason = {"unobserved": "unobserved", "unreadable": "unreadable", "gap": "gap",
+              "warn": "remote_left"}.get(level)
+    if level == "unreadable" and worst.get("reason") == "time-budget":
+        reason = "time_budget"
+    if level == "alert":
+        reason = "stalled" if worst.get("stale") else "failed"
+    alert = {"kind": "job", "level": level, "reason": reason, "job": _text(worst.get("job")) or "?",
+             "others": others, "started": stamp(worst.get("started_at")),
+             "observed": stamp(worst.get("last_observed_at")),
+             "publish": {"publish-failed": "failed", "publish-pending": "pending",
+                         "clear-failed": "clear_failed"}.get(worst.get("alert"))}
+    return sync, alert
 
 
 def _system_record(snapshot, session_rows, compute, accepted_detail, usage, now=None):
@@ -3286,6 +3482,11 @@ def _system_record(snapshot, session_rows, compute, accepted_detail, usage, now=
     install = _install_record(snapshot)
     if install is not None:
         system["install"] = install
+    sync, sync_alert = _sync_record(snapshot, now)
+    if sync is not None:
+        system["sync"] = sync
+    if sync_alert is not None:
+        system["sync_alert"] = sync_alert
     runtimes = _get(_get(snapshot, "hearting"), "runtimes")
     if isinstance(runtimes, (list, tuple)) and runtimes:
         system["runtimes"] = [str(name) for name in runtimes]
@@ -3936,6 +4137,11 @@ def route_marker_state(route):
         return "stale"
     if route.get("activity") == "running":
         return "working"
+    if state == "done" and route.get("outcome"):
+        # 12-01: a finished route whose result did not pass reads ✕ in every route display, as the shell panel's row does.
+        from ..session_panel import PASSED
+        if not PASSED.fullmatch(" ".join(str(route["outcome"]).split())):
+            return "dead"
     return state if state in ("working", "blocked", "dead", "done") else "idle"
 
 
@@ -4164,13 +4370,69 @@ def _panel_bands(groups):
                 "title": pieces(group.get("title"), 10)}
         detail = group.get("detail") if isinstance(group.get("detail"), (list, tuple)) else ()
         if detail and all(isinstance(item, Mapping) for item in detail):
-            at, stage, done, total = current_leg_values(detail)
-            # (Fleet's own words for it, `str(n or name)` (`None` for a parallel pair, as Fleet writes it); a value of another shape is none)
+            at, stage, done, total, box = current_leg_values(detail)
+            # (Fleet's own words for it, `str(n or name)`; a value of another shape is none. `box`: its box's place, the hue)
             name = stage.get("n") or stage.get("name")
             band["stage"] = {"n": (str(name) if name is None or isinstance(name, (str, int, float)) else "")[:64],
-                             "st": stage.get("st") if isinstance(stage.get("st"), str) else "", "at": at, "done": done, "of": total}
+                             "st": stage.get("st") if isinstance(stage.get("st"), str) else "", "at": at, "done": done, "of": total,
+                             "box": box}
         bands.append(band)
     return bands
+
+
+def _attach_directions(records, session, collected, now, known_routes=()):
+    """12-16 (the panel's work tab): a framed route's direction check as ``direction`` on its record, read from the
+    records that check already writes (``frame_discussion``). A framed route the session's route chain closed
+    lately and that no row carries any more (its legs have left the list) is added as a ``direction_only``
+    record, so its ended box stands as long as a route result does; it is never a route row or counted.
+
+    ``collected`` gives the pass's routes (``_collect_routes``, worked out once a pass); ``known_routes`` are the ids of
+    this session's routes Fleet knows, which its ROUTE popup opens: the next work is marked ``open`` where it is one.
+    A check whose records cannot be read costs only its own box (the newest lately closed one gives way to the next)."""
+    from .. import frame_discussion
+    from .. import route as route_reader
+    from ..session_panel import RESULT_SECONDS
+    chain = _get(session, "route_chain")
+    nodes = [n for n in ((chain.get("nodes") or ()) if isinstance(chain, Mapping) else ()) if isinstance(n, Mapping)]
+
+    def document_of(rid):
+        node = next((n for n in nodes if n.get("route_id") == rid), None)
+        return route_reader.load(_text(node.get("route_file")), None, rid) if node else None
+
+    def read(rid, document=None):
+        try:
+            slot = collected().get(rid) or {}
+            document = document or slot.get("record") or document_of(rid)
+            found = frame_discussion.facts(document, tuple(slot.get("jobs") or ())) if document else None
+        except Exception:
+            return None
+        upcoming = (found or {}).get("next")
+        if isinstance(upcoming, dict) and upcoming.get("route_id"):
+            found = {**found, "next": {**upcoming, "open": upcoming["route_id"] in known_routes}}
+        return found
+
+    for record in records:
+        if record.get("shape") == FRAME_ROUTE_SHAPE:
+            found = read(record.get("id"))
+            if found:
+                record["direction"] = found
+    known = {record.get("id") for record in records}
+    for node in reversed(nodes):
+        rid, result = _text(node.get("route_id")), node.get("result")
+        if (node.get("capability") != FRAME_ROUTE_CAPABILITY or node.get("state") != "done" or not rid
+                or rid in known or not isinstance(result, Mapping)):
+            continue
+        at = _num(result.get("at"))
+        if at is None or not 0 <= now - at <= RESULT_SECONDS:
+            continue
+        document = document_of(rid)
+        found = read(rid, document) if document else None
+        if found and found["state"] == "done":
+            records.append({"id": rid, "title": (_route_subject(rid, document, {}, None, result, nodes) or "")[:320],
+                            "state": "done", "shape": FRAME_ROUTE_SHAPE, "capability": FRAME_ROUTE_CAPABILITY,
+                            "outcome": _text(result.get("result")) or "success", "result_at": at,
+                            "direction": found, "direction_only": True})
+            break                               # the latest closed direction check whose records read
 
 
 def session_route_status(snapshot, now=None, *, include_details=False, records_out=None):
@@ -4212,16 +4474,35 @@ def session_route_status(snapshot, now=None, *, include_details=False, records_o
     # Reuse this very interpretation for the shell. No second collection or
     # authority store: bounded display fields in the existing projection.
     details = {}
+    # 12-16: the direction checks' reading, once a pass (``frame_discussion.begin_pass``), with this pass's routes
+    # worked out at most once for every session (``_collect_routes``).
+    from .. import frame_discussion
+    frame_discussion.begin_pass()
+    pass_routes = []
+
+    def collected():
+        if not pass_routes:
+            pass_routes.append(_collect_routes(snapshot))
+        return pass_routes[0]
+    # 12-18: every finished result the retention rule keeps -- a passed one within its hour, any
+    # other until the person closes it -- newest first; the panel shows the newest two as rows and
+    # folds the rest into one `+N` button. A result the person closed is not sent again.
+    from ..session_panel import dismissed_results, result_kept
+    closed = dismissed_results()
     for tag, info in index.items():
         selected = [r for r in routes if r.get("session_tag") == tag and r.get("current") is True]
         recent = sorted((r for r in routes if r.get("session_tag") == tag and not r.get("current")
-                         and r.get("state") == "done" and r.get("outcome") and r.get("result_at") is not None),
-                        key=lambda r: r["result_at"], reverse=True)
-        selected += recent[:2]
+                         and r.get("state") == "done" and r.get("outcome")
+                         and result_kept(r.get("state"), r.get("outcome"), r.get("result_at"), now,
+                                         str(r.get("id") or "") in closed)),
+                        key=lambda r: r["result_at"] or 0, reverse=True)
+        selected += recent
         records = []
         # Spec rule 23: every current route (the panel shows them all, scrolling in place).
         for route in selected:
             records.append(_panel_route_record(route, route_nodes))
+        _attach_directions(records, info["session"], collected, now,
+                           {r.get("id") for r in routes if r.get("session_tag") == tag and r.get("id")})
         for sid in info["ids"]:
             details[str(_get(info["session"], "harness")) + "\0" + sid] = records
     return result, details

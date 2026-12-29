@@ -22,6 +22,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import process_row  # noqa: E402
 from dispatch_contract import resolve_agent_home as _resolve_agent_home  # noqa: E402
 from dispatch_contract import resolve_dispatch_state_root as _resolve_dispatch_state_root  # noqa: E402
 
@@ -209,6 +210,8 @@ def kernel_boot_id() -> str | None:
 
 def _read_kernel_boot_id() -> str | None:
     try:
+        if sys.platform == 'darwin':
+            return str(uuid.UUID(process_row.boot_session() or ''))
         return str(uuid.UUID(Path('/proc/sys/kernel/random/boot_id').read_text().strip()))
     except (OSError, ValueError):
         return None
@@ -224,6 +227,10 @@ def _read_boot_identity() -> dict:
         boot = kernel_boot_id()
         if not boot:
             return {}
+        if sys.platform == 'darwin':
+            # A Mac's host name follows the network it is on; its hardware identifier does not.
+            machine = process_row.machine_id()
+            return {'boot_id': boot, 'boot_host': machine + ':macos'} if machine else {}
         machine = Path('/etc/machine-id').read_text().strip()
         host = Path('/proc/sys/kernel/hostname').read_text().strip()
         if len(machine) != 32 or not all(c in '0123456789abcdef' for c in machine) or not host:
@@ -252,7 +259,8 @@ def local_boot_history(current_boot: str) -> frozenset[str]:
 
 
 def previous_boot_evidence(identity: dict) -> dict | None:
-    """The shared owner/resource/governor proof of this host's past kernel."""
+    """The shared owner/resource/governor proof of this host's past kernel, or of a host whose state was
+    restored here and that the person declared stopped (`restore --source-fenced`)."""
     if not isinstance(identity, dict):
         return None
     current = boot_identity()
@@ -263,11 +271,24 @@ def previous_boot_evidence(identity: dict) -> dict | None:
     if not current or old == current['boot_id']:
         return None
     if 'boot_host' in identity:
-        if identity['boot_host'] != current['boot_host']:
-            return None
-    elif old not in local_boot_history(current['boot_id']):
+        local = identity['boot_host'] == current['boot_host']
+    else:
+        local = old in local_boot_history(current['boot_id'])
+    if not local and not _stopped_source(identity, old):
         return None
     return {'previous_boot_id': old, **current}
+
+
+def _stopped_source(identity: dict, boot: str) -> bool:
+    """Only the boots the source had when its state was saved: work it starts after it returns is not dead."""
+    from dispatch_contract_roots import recovered_sources
+    try:
+        sources = recovered_sources(_resolve_dispatch_state_root(_resolve_agent_home()))
+    except (OSError, ValueError):
+        return False
+    return any(source.get('fenced') is True and boot in (source.get('boots') or ())
+               and identity.get('boot_host', source.get('boot_host')) == source.get('boot_host')
+               for source in sources)
 
 
 def recorded_governor_identity(worker: dict) -> dict | None:
@@ -489,6 +510,8 @@ def _detached_wrapper_exited(run, pid):
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except FileNotFoundError:
+        if sys.platform == "darwin":  # no /proc: the file says nothing about the process
+            return None if process_row.observed(pid)[0] == "missing" else False
         return None
     except (OSError, ValueError):
         return False
@@ -774,6 +797,69 @@ def indexed_paths(index_path=None) -> tuple[list[Path], list[dict]]:
             seen.add(marker)
             paths.append(path)
     return paths, diagnostics
+
+
+def supervised_caller():
+    """Return the indexed local supervised run whose payload started this process."""
+    run_id = os.environ.get("HEARTING_RESOURCE_RUN_ID")
+    raw_registry = os.environ.get("HEARTING_RESOURCE_REGISTRY")
+    if not run_id or not raw_registry:
+        return None
+    registry = Path(raw_registry)
+    try:
+        if (not registry.is_absolute() or str(registry) != raw_registry
+                or registry.resolve(strict=True) != registry or registry not in indexed_paths()[0]):
+            return None
+        source, data = read_registry_source(registry)
+        if not data or source.get("resolved_path") != raw_registry:
+            return None
+        document = strict_json_loads(data)
+        run = document["runs"][run_id]
+        if (document.get("schema_version") != REGISTRY_SCHEMA or run.get("run_id") != run_id
+                or run.get("resource_policy") != "supervised-owner" or run.get("status") != "running"
+                or type(run.get("pid")) is not int or not run.get("pid_namespace")
+                or not isinstance(run.get("jobs"), str) or not run["jobs"]
+                or classify_identity(run)[2] != "exact-identity-match"):
+            return None
+
+        # The environment locates a record. Only a live process chain reaching
+        # the recorded wrapper at its exact birth proves who called from it.
+        caller_pid = os.getpid()
+        pid = caller_pid
+        wrapper_pid = run["pid"]
+        expected_env = {
+            b"HEARTING_RESOURCE_RUN_ID=": os.fsencode(run_id),
+            b"HEARTING_RESOURCE_REGISTRY=": os.fsencode(raw_registry),
+            b"AGENT_DISPATCH_JOBS=": os.fsencode(run["jobs"]),
+        }
+        previous_start = None
+        for _ in range(64):
+            proc = process_row.row(pid)
+            if not proc or proc["state"] in {"Z", "X"} or proc["uid"] != os.geteuid():
+                return None
+            start = int(proc["start"])
+            if previous_start is not None and start > previous_start:
+                return None
+            if pid == wrapper_pid:
+                if (pid == caller_pid or proc["start"] != str(run["starttime"])
+                        or process_row.process_namespace_identity(pid) != run["pid_namespace"]):
+                    return None
+            if pid != caller_pid:
+                environ = process_row.environ(pid)
+                if environ is None:
+                    return None
+                for prefix, value in expected_env.items():
+                    entries = [entry for entry in environ if entry.startswith(prefix)]
+                    if (entries or pid == wrapper_pid) and entries != [prefix + value]:
+                        return None
+            if pid == wrapper_pid:
+                return (registry, run) if classify_identity(run)[2] == "exact-identity-match" else None
+            if proc["parent"] <= 1 or proc["parent"] == pid:
+                return None
+            pid, previous_start = proc["parent"], start
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        return None
+    return None
 
 
 _REGISTRY_GENERATIONS = {}

@@ -85,7 +85,7 @@ def launch(slug, body, watch, attempt=""):
     row(slug, wt, attempt)
     log_path = logs / f"{slug}.opencode.jsonl"
     proc = subprocess.Popen(["sh", "-c", f"( {body} ) >> {log_path} 2>&1"], start_new_session=True)
-    death = dh.watch_early_death(proc, log_path, watch)
+    death = dh.watch_early_death(proc, log_path, watch, jobs=jobs, attempt_id=attempt or None)
     if death:
         reason, reset = death
         dh.close_job_row(jobs, slug, wt, reason, reset, attempt or None)

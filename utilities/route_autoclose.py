@@ -8,7 +8,8 @@ idle routes from other campaigns can still be closed after the same protections
 are checked; `campaign-status` sweeps the whole root.  The rules:
 
 * session-ended -- this host holds positive evidence that the composing Claude
-  session is gone (its own session record, whose process is dead) and nothing
+  session (the one it was handed on to, after `request --route`) is gone (its
+  own session record, whose process is dead) and nothing
   wrote to the route or its cycle for `QUIET_SECONDS`;
 * idle -- otherwise (no such evidence, or Codex/OpenCode, which expose none),
   nothing wrote to the route, its cycle, its composer's route-chain ledger or
@@ -590,8 +591,10 @@ def _seal_cycle(root: Path, route: Mapping[str, Any], proven, *, record: Mapping
             result = artifact_producer.finalize(root, cycle_id=record["cycle_id"], state="completed",
                                                 lock_timeout=0, _scan_budget=budget)
             return "cycle-left-open:scan-in-progress" if result.get("status") == "deferred" else "cycle-completed"
-        except Exception:
-            pass
+        except Exception as exc:
+            busy = "cycle-left-open:" + str(exc)[:80]
+            if _transient(busy):
+                return busy     # finished work: a held lock is a later sweep's, never a reason to abandon it
     try:
         result = artifact_producer.finalize(root, cycle_id=record["cycle_id"], state="abandoned",
                                             abandon_reason="route-unrecoverable", lock_timeout=0,
@@ -1110,6 +1113,13 @@ def _pass(summary, root: Path, api, memory: _Memory, *, trigger, campaign_id, no
 
     _claude_state.cache_clear()   # one answer per session per sweep
     holders, activity = _composers(api)
+    # A route handed on is no longer its composer's: the end of that session says nothing about it.
+    from dispatch_seat_handover import handed_route_holders, lineage_graph
+    try:
+        lineage = lineage_graph()
+        holders.update(handed_route_holders(lineage))
+    except (OSError, ValueError, TypeError) as exc:
+        raise Unreadable("seat-lineage") from exc
     current = _current_identity()
     cycle_scope = scope[:2] if scope is not None else None
     records = _open_cycles(root, memory, scope=cycle_scope)
@@ -1146,6 +1156,9 @@ def _pass(summary, root: Path, api, memory: _Memory, *, trigger, campaign_id, no
                               **rules)
         if reason is None:
             kept(why)
+            continue
+        if holder and (holder["harness"], holder["session_id"]) in lineage.unread:
+            kept("handover-unreadable")   # its seat's handover file cannot be read: someone else may hold it now
             continue
         raw = None
         if scope is not None and route_id not in cycles and reason != "idle":

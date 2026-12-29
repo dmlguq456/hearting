@@ -2,6 +2,7 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import io
 import json
 import subprocess
 import sys
@@ -392,6 +393,93 @@ class IdleOwnerWatchTest(unittest.TestCase):
         self.assertEqual((self.reads.call_count, self.judged.call_count), (1, 1))
 
 
+class UnobservableCloseWatchTest(unittest.TestCase):
+    """A close that only waits on children whose identity cannot be confirmed ends the watch."""
+
+    ROW = ("2026-07-19T00:00:00Z\topen\t/r\t/w\towner\t"
+           "attempt_schema_version=2,dispatch_depth=1,worker_type=owner,attempt_id=att-idle,"
+           "parent_close_requested=1\n")
+    PARKED = {"state": "termination-pending", "reason": "parent-close",
+              "pending_attempts": ["att-child"], "unobservable_attempts": ["att-child"]}
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.jobs = Path(self.temp.name) / "jobs.log"
+        self.jobs.write_text(self.ROW, encoding="utf-8")
+        self.watch = load_watch_module()
+        requested = mock.patch("route_parent_close.row_requested", return_value=True)
+        requested.start()
+        self.addCleanup(requested.stop)
+
+    def args(self):
+        return SimpleNamespace(jobs=self.jobs, attempt_id="att-idle", pid=1, pid_start="1",
+                               interval=2.0, agent_home=Path(self.temp.name))
+
+    def run_watch(self, result):
+        args = self.args()
+        with mock.patch.object(self.watch, "process_start", return_value="1"), \
+             mock.patch.object(self.watch.time, "sleep") as slept, \
+             mock.patch.object(self.watch, "follow_installed_release"), \
+             mock.patch("route_parent_close.recover_attempt",
+                        side_effect=[result, {"state": "cancelled"}]) as recover, \
+             mock.patch("dispatch_supervision.materialize") as notice, \
+             mock.patch.object(self.watch, "_remove_supervisor_state"):
+            code = self.watch.watch(args)
+        return args, code, recover, notice, slept
+
+    def test_confirmed_unobservable_child_ends_the_watch_after_one_judgment(self):
+        args, code, recover, notice, slept = self.run_watch(dict(self.PARKED))
+        self.assertEqual(code, 0)
+        recover.assert_called_once()
+        slept.assert_not_called()
+        self.assertTrue(args.close_parked)
+        notice.assert_called_once_with(self.jobs, {"att-idle", "att-child"}, reason="process-unverifiable")
+
+    def test_a_notice_that_cannot_be_recorded_keeps_the_watch(self):
+        # The notice is what lets the watch end; a failed one is named once and retried.
+        args = self.args()
+        parked = [dict(self.PARKED), dict(self.PARKED), {"state": "cancelled"}]
+        with mock.patch.object(self.watch, "process_start", return_value="1"), \
+             mock.patch.object(self.watch.time, "sleep") as slept, \
+             mock.patch.object(self.watch, "follow_installed_release"), \
+             mock.patch("route_parent_close.recover_attempt", side_effect=parked) as recover, \
+             mock.patch("dispatch_supervision.materialize", side_effect=OSError("unbound")) as notice, \
+             mock.patch.object(self.watch, "_remove_supervisor_state"), \
+             mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            code = self.watch.watch(args)
+        self.assertEqual(code, 0)
+        self.assertEqual((recover.call_count, notice.call_count, slept.call_count), (3, 2, 2))
+        self.assertFalse(getattr(args, "close_parked", False))
+        self.assertEqual(err.getvalue().count("orphan-close-notice-unrecorded"), 1)
+
+    def test_transient_or_mixed_pending_is_judged_again(self):
+        for result in ({"state": "termination-pending", "pending_attempts": ["att-child"]},
+                       {**self.PARKED, "pending_attempts": ["att-child", "workflow:rt"]}):
+            with self.subTest(result=result):
+                args, code, recover, notice, slept = self.run_watch(result)
+                self.assertEqual(code, 0)
+                self.assertEqual(recover.call_count, 2)
+                slept.assert_called_once_with(2.0)
+                notice.assert_not_called()
+                self.assertFalse(getattr(args, "close_parked", False))
+
+    def test_main_does_not_restart_a_parked_watch(self):
+        def parked(args):
+            args.close_parked = True
+            return 0
+        with mock.patch.object(self.watch, "watch", side_effect=parked) as watched, \
+             mock.patch("route_parent_close.recover_attempt") as recover, \
+             mock.patch.object(self.watch, "_resume_batch_duties"), \
+             mock.patch.object(self.watch.time, "sleep") as slept:
+            self.assertEqual(self.watch.main(
+                ["--jobs", str(self.jobs), "--agent-home", self.temp.name,
+                 "--attempt-id", "att-idle", "--pid", "1", "--pid-start", "1"]), 0)
+        watched.assert_called_once()
+        recover.assert_not_called()
+        slept.assert_not_called()
+
+
 class SharedRunnerWakeTest(unittest.TestCase):
     """The watcher wakes the shared runner; it never runs the global observer sweep."""
 
@@ -732,14 +820,62 @@ class SettlingSupervisorExitNoticeTest(unittest.TestCase):
         self.assertGreaterEqual(notices[0], SETTLING_NOTICE_SECONDS)
         self.assertLess(notices[0], SETTLING_NOTICE_SECONDS + max(self.sleeps))
 
-    def test_a_real_loss_or_running_process_is_noticed_at_once(self):
+    def test_a_result_whose_processes_still_drain_waits_like_any_settlement(self):
+        """2026-12-20..22: 27 of 30 PASS Claude owners got this warning 3-18 s after their own end
+        because a process of the attempt was still leaving; so did owners that handed over a
+        FAIL or BLOCKED, whose completion notice says it. One that stays is noticed once."""
+        from dispatch_completion_join import SETTLING_NOTICE_SECONDS
+        results = {"pass": {}, "fail": {"failure_class": "fail", "note": "dead-worker-fail"},
+                   "blocked": {"failure_class": "blocked", "note": "dead-worker-blocked"}}
+        for name, extra in results.items():
+            with self.subTest(result=name):
+                self.write("done", **extra)
+                self.assertEqual(self.finish("live", "attempt-descendant-live", settled_after=30), (True, [], 1))
+                finished, notices, removed = self.finish("live", "attempt-descendant-live")
+                self.assertEqual((finished, len(notices), removed), (False, 1, 0))
+                self.assertGreaterEqual(notices[0], SETTLING_NOTICE_SECONDS)
+
+    def test_only_what_is_still_owed_decides_how_the_owner_ended(self):
+        """2026-12-22 13:20 (rt-db5898b9225acbd4): a PASS owner whose reviews had blocked and were
+        answered got "needs attention" at once, eight minutes before its completion."""
+        import dispatch_contract as contract
+        import dispatch_supervision
+        from split_module_fixture import patch_split
+        base = "attempt_schema_version=2,dispatch_depth={},worker_type={},attempt_id={},{}"
+        owner = base.format(1, "owner", "att-life", "workflow_completion=runtime-v1,"
+                            "failure_class=pass,note=completed-supervisor")
+        review = base.format(2, "review", "att-kid", "parent_attempt_id=att-life,note={}")
+
+        def finish(review_note, review_state):
+            self.jobs.write_text("".join(f"2026-12-22T00:00:00Z\tdone\t/r\t/w\tx\t{meta}\n" for meta in (
+                owner, review.format(review_note))), encoding="utf-8")
+            start, notices = self.now[0], []
+
+            def observed(_status, meta, **_kwargs):
+                child = meta["attempt_id"] == "att-kid"
+                live = review_state == "live" if child else self.now[0] - start < 20
+                return SimpleNamespace(process_state="live" if live else "quiescent",
+                                       process_reason="attempt-descendant-live" if live else "drained")
+
+            with patch_split(contract, "observed_attempt_liveness", side_effect=observed), \
+                    mock.patch("dispatch_notice_state.route_obligation_closed", return_value=False), \
+                    mock.patch("dispatch_terminal_commit.owner_completion_pending", return_value=False), \
+                    mock.patch.object(dispatch_supervision, "materialize",
+                                      side_effect=lambda *a, **k: notices.append(self.now[0] - start)), \
+                    mock.patch.object(self.watch, "_remove_supervisor_state"):
+                return self.watch._finish_recovery(self.args, clock=self.clock, sleep=self.sleep), notices
+
+        self.assertEqual(finish("completed-review-blocking", "quiescent"), (True, []))
+        # A child that died without a result and still runs is a real loss: at once, as before.
+        self.assertEqual(finish("dead-runtime", "live"), (False, [0.0]))
+
+    def test_a_real_loss_is_noticed_at_once(self):
         cases = {
             "no-terminal-signal": ("open", {"failure_class": "", "note": ""}, "unverifiable",
                                    "post-exit-receipt-incomplete"),
             "owner-alive-supervisor-gone": ("open", {"failure_class": "", "note": ""}, "live", "process-alive"),
-            "failed-owner": ("done", {"failure_class": "fail", "note": "dead-runtime"}, "unverifiable",
+            "dead-owner": ("done", {"failure_class": "fail", "note": "dead-runtime"}, "unverifiable",
                              "post-exit-receipt-incomplete"),
-            "pass-with-running-process": ("done", {}, "live", "attempt-descendant-live"),
             "pass-other-unknown": ("done", {}, "unverifiable", "process-boot-unverifiable"),
         }
         for name, (status, extra, state, reason) in cases.items():

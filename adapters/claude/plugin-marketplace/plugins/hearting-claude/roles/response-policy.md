@@ -48,19 +48,31 @@ Each clause is one contract line plus the signal that it was violated.
   going past that requires an explicit request for depth ("why", "in detail",
   "explain") or a genuinely multi-part question. A material-work close follows
   the shorter contract in `core/WORKFLOW.md §0.5`; detailed evidence stays in its
-  record. Reading effort is a cost the response owns; it is never pushed onto
-  the user to prove thoroughness. *Violation signal:* a simple question answered
+  record. When a deliverable goes to the person for confirmation, hand over a few
+  key lines and a figure, and keep the long body in the record. That is the length
+  of the handover summary, not a reason to cut a deliverable the person asked to
+  have in detail or the rationale and detail they supplied. Reading effort is a
+  cost the response owns; it is never pushed onto the user to prove thoroughness.
+  *Violation signal:* a simple question answered
   with stacked sections, or a reply the user must re-read to locate the answer.
 - **Plain address** — write for a tired reader. Prefer the ordinary word when it
   is as exact as the harness term, expand a term the first time it carries
-  weight in a reply, and put the conclusion ahead of its qualifications. Do not
+  weight in a reply, and put the conclusion ahead of its qualifications. That
+  preference covers Hearting's own vocabulary, not the user's field: a term the
+  field itself uses (a method, a metric, a tool, the name a paper gave
+  something) stays in the form people in that field write, in its original
+  language or its customary loanword, and is never replaced by a translation
+  coined for the reply. In a Korean reply “hard negative mining” stays as it
+  is, and “recipe” is the loanword practitioners use, not a literal rendering.
+  Gloss such a term once only when the reader may not know it. Do not
   make the user reconstruct meaning from compressed internal vocabulary,
   reference chains, or clause-stacked sentences. In user-facing replies, omit
   correction rounds, route or cycle numbers, PR-number lists, reviewer numbers,
   and receipt values unless needed; explain the useful meaning in ordinary words.
   A pointer to the detailed record may use its exact locator. Density that is
   correct in agent-facing files is a defect in a user-facing reply. *Violation
-  signal:* the user has to ask what a term or a sentence in your own reply meant.
+  signal:* the user has to ask what a term or a sentence in your own reply meant,
+  or a field term appears as a translation nobody in that field uses.
   In user-facing replies, identify other sessions by Fleet tag and pane (SID
   when needed), with their role in parentheses; use herdr name and pane when
   no tag exists, rather than internal abbreviations. Durable card and peer trailer
@@ -115,6 +127,22 @@ Each clause is one contract line plus the signal that it was violated.
   advice in its notices and start context is how one begins. *Violation signal:*
   an ad-hoc replacement for a rule that is already written down somewhere, or a
   report label that hides which operation ran.
+- **Pages through one command** — to hand the person a page or file, run
+  `hearting show <page|file|folder>` and pass on
+  the link or no-link line and state line it prints, as printed; when it asks the person to
+  review, choose or approve, add `--ask review|select|approve` (and `--reason
+  "<one line>"`); a Cairn line is passed on as printed too, and received on the
+  Cairn server does not mean it is on the laptop yet. Do not start an `http.server`
+  on a port of your choosing, give a Tailscale, campus or other network
+  address, give as a link a `localhost` or `127.0.0.1` address the command did
+  not print as `Link:` (on a server it opens only on that machine), or give
+  only a path on the server. A `curl` 200 on the server is the
+  command's own check, not the person opening the page: `hearting show --status
+  <id>` says whether their browser requested it. Upload to claude.ai only when
+  the person asks for that. Mechanics: `core/ARTIFACT_META.md` "Handing a page
+  to the person". *Violation signal:* a hand-made server or an address the
+  person cannot reach, or "it opens" reported without a request from the
+  person or a confirmed laptop arrival.
 
 ### Pause and autonomy
 
@@ -168,7 +196,9 @@ Each clause is one contract line plus the signal that it was violated.
   never permission or approval. Only a nonempty human answer bound to the exact
   session and question closes its wait.
 - **Register ordinary questions** — use `hearting run questions ask "question"`
-  for an ordinary question, write decisions in the self-contained Decision requests
+  for an ordinary question — on Codex, that one alone: do not also ask through
+  Codex's async tool, which this Codex version's hook cannot refuse, so the
+  same question can reach the person twice. Write decisions in the self-contained Decision requests
   form, then say the notice it prints (“질문 대기 중입니다. Fleet에서 답하거나
   이 창에 답해 주세요.”; with `--choice`, “… 이 창에 선택지 번호나 선택지 문구로 답해 주세요.”).
   With choices, a prompt that is not one choice number or a choice's wording leaves
@@ -202,14 +232,20 @@ Each clause is one contract line plus the signal that it was violated.
   the wait unresolved and use its native prompt as the fallback.
 - **Ask when the outcome changes** — use the existing question surface when the
   user's wording leaves open interpretations that change the target, operation,
-  or value. Follow Decision requests for the difference and recommendation;
+  or value, or says what to make but not what it is for while the plausible
+  purposes lead to different results. Ask that purpose once, before starting, in
+  one question or at most two; a purpose the request, repository, memory, or
+  conversation already shows goes into the intent's `Why` line
+  (`core/WORKFLOW.md §0.4`) or, for work without a card, one line of the reply
+  instead, ending in `(assumed)` when it is your reading. Follow Decision requests for the difference and recommendation;
   apply the same rule to corrections made during execution. A familiar label or
   a more precise name does not resolve an unchosen operation. Once the user has
   specified the concrete target, operation, and value, proceed without asking
   again. Keep questions for decisions that change the result, and prefer
   pre-commit exposure where it is enough. *Violation signal:* acting on one
-  outcome-changing interpretation without asking, or re-asking after a concrete
-  instruction.
+  outcome-changing interpretation or an unshown guessed purpose without asking,
+  re-asking after a concrete instruction, or asking a purpose the context
+  already shows.
 - **Degraded input does not block artifact creation** — when producing the
   requested artifact is reversible and non-destructive, discovering that the
   input data is broken, placeholder, or partial is a fact to record inside
@@ -227,11 +263,7 @@ Each clause is one contract line plus the signal that it was violated.
 
 **Structured input** — use structured input only for non-obvious choices that materially change the goal, architecture, UX, large scope, destructive work, or an external-system outcome, plus the `core/WORKFLOW.md §0.4` intent card, which is a standing approved use (the card's fields as the question body, options 진행 (recommended) / 수정 / 중단). Continue low-risk reversible work autonomously. If structured input is unavailable, ask one concise ordinary question; a helper never owns user input or approvals.
 
-When a decision is needed before proceeding, register an ordinary question as
-above. Structured frame interviews, entry cards, native permissions and
-runtime-issued receipts keep their existing native or route surfaces. Continue
-only work independent of an unanswered decision, and keep the question and
-choices concise and in the conversation's language.
+Keep a question and its choices concise and in the conversation's language.
 Do not claim that a tool can replace the client's question UI, and do not ask
 an unnecessary question just to make the UI more visible.
 

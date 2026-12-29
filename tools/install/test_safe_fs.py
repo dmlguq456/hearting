@@ -9,10 +9,17 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import multiprocessing
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows has no RLIMIT_NOFILE.
+    resource = None
 
 import safe_fs
 
@@ -216,6 +223,44 @@ class SafeFsTest(unittest.TestCase):
         self.assertEqual(root.parent, real_tmp)
         self.assertTrue(root.is_dir())
         self.assertFalse(root.is_symlink())
+
+    def _hold_locks_under_limit(self, count: int, soft: int, hard: int | None) -> subprocess.CompletedProcess:
+        # The limit is lowered in a child so this process keeps its own.
+        script = (
+            "import resource, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import safe_fs\n"
+            "soft, hard = int(sys.argv[3]), int(sys.argv[4])\n"
+            "if hard < 0:\n"
+            "    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))\n"
+            "targets = [f'{sys.argv[2]}/target-{index}' for index in range(int(sys.argv[5]))]\n"
+            "try:\n"
+            "    with safe_fs.TargetLocks(targets):\n"
+            "        print(resource.getrlimit(resource.RLIMIT_NOFILE)[0])\n"
+            "except safe_fs.SafetyError as exc:\n"
+            "    print(exc)\n"
+            "    sys.exit(3)\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", script, str(Path(safe_fs.__file__).parent), str(self.root),
+             str(soft), str(-1 if hard is None else hard), str(count)],
+            capture_output=True, text=True, timeout=60,
+        )
+
+    @unittest.skipIf(resource is None, "POSIX open-file limit required")
+    def test_lock_set_raises_a_low_soft_open_file_limit_within_the_hard_limit(self) -> None:
+        # macOS starts every process (launchd jobs too) at a soft limit of 256.
+        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        if hard != resource.RLIM_INFINITY and hard < 512:
+            self.skipTest("hard open-file limit too low to raise")
+        held = self._hold_locks_under_limit(150, 64, None)
+        self.assertEqual(held.returncode, 0, held.stdout + held.stderr)
+        self.assertGreaterEqual(int(held.stdout), 150)
+        # A limit that cannot be raised fails exactly as before.
+        capped = self._hold_locks_under_limit(150, 64, 64)
+        self.assertEqual(capped.returncode, 3, capped.stdout + capped.stderr)
+        self.assertIn("cannot open target lock", capped.stdout)
 
     @unittest.skipIf(safe_fs.fcntl is None, "POSIX flock required")
     def test_replaced_lock_path_is_rejected(self) -> None:

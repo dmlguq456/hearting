@@ -216,12 +216,13 @@ class WorkerBootstrapTest(unittest.TestCase):
             prompt = W.artifact_context_prompt({"AGENT_ARTIFACT_OUTPUT_DIR": "/out",
                                                "AGENT_RUNTIME_DIR": str(explicit)})
             self.assertIn(f"- runtime_dir: {explicit}", prompt)
-            # No separate raw_data_dir: the old runtime line, letter for letter.
-            self.assertIn("- Put environments, caches, external checkouts, and checkpoints under runtime_dir; "
-                          "keep reports and provenance in artifacts.\n", prompt)
+            # No separate raw_data_dir: the runtime line says so (no reason given here).
+            self.assertIn("- Put environments, caches, external checkouts, checkpoints, raw results under "
+                          "runtime_dir (no raw_data_dir); keep reports and provenance in artifacts.\n", prompt)
             prompt = W.artifact_context_prompt({"AGENT_ARTIFACT_OUTPUT_DIR": "/out",
                                                "AGENT_RUNTIME_DIR": str(explicit),
                                                "AGENT_RAW_DATA_DIR": "/raw/proj"})
+            # Outside any artifact root there is no cycle folder to name.
             self.assertIn("- Put environments, caches, external checkouts under runtime_dir; "
                           "checkpoints and raw results under raw_data_dir (/raw/proj); "
                           "reports and summaries in artifacts.\n", prompt)
@@ -757,7 +758,15 @@ class WorkerBootstrapTest(unittest.TestCase):
         self.assertIn(W.handoff_template(), contract)
         self.assertIn("runtime_wait: registered-children", contract)
         self.assertIn("assigned completion", contract)
-        self.assertIn("no judgment was reached", contract)
+        prose = " ".join(contract.split())
+        self.assertIn("Continue in the same attempt while you can make progress within the approved scope.", prose)
+        self.assertIn(
+            "Use `BLOCKED` only when no judgment was reached and missing authority, missing input, "
+            "an unresolved runtime condition, or a person's decision prevents further progress.",
+            prose,
+        )
+        self.assertIn("Name what blocks progress on the blocker line.", prose)
+        self.assertNotIn("assigned items left unfinished", prose)
         self.assertNotIn("Portable Worker Kernel", contract)
         self.assertNotIn("memory lifecycle", contract)
         self.assertNotIn("worker-terminal-contract:", W.render_worker_bootstrap(ROOT, "stage"))
@@ -929,6 +938,73 @@ class WorkerBootstrapTest(unittest.TestCase):
 
 
 class NodeScopeTest(unittest.TestCase):
+    def test_quick_owner_without_node_argument_gets_its_result_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            route_file = Path(tmp) / "route.json"
+            route = {"capability": "autopilot-design", "cwd": tmp, "nodes": [{"id": "one-shot",
+                     "kind": "capability-owner", "unit": "_kernel/owner", "dispatch_depth": 1,
+                     "write_scope": ["designs/**", "render-output"], "outputs": ["designs/**"]}]}
+            route_file.write_text(json.dumps(route))
+            args = SimpleNamespace(worker_type="owner", route_file=str(route_file), route_node=None)
+            prompt = W.declared_scope_prompt(args, {"AGENT_ARTIFACT_OUTPUT_DIR": tmp + "/artifacts"})
+            self.assertIn("project_output_root=", prompt)
+            route["capability"] = "autopilot-research"
+            route_file.write_text(json.dumps(route))
+            prompt = W.declared_scope_prompt(args, {"AGENT_ARTIFACT_OUTPUT_DIR": tmp + "/artifacts"})
+            self.assertNotIn("project_output_root=", prompt)
+
+    def test_owner_keeps_out_of_scope_research_and_design_results_in_the_cycle(self):
+        for capability, scope, filename in (
+            ("autopilot-research", "research/<topic>/**", "PC9-RESULT.md"),
+            ("autopilot-design", "designs/**", "NEWREC-DESIGN-RESULT.md"),
+        ):
+            with self.subTest(capability=capability), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                output = root / "campaigns/demo/cycle/artifacts"
+                requested = root / "campaigns/demo/APP-PC/PAR-1215" / filename
+                route = {"capability": capability, "cwd": str(root / "project"), "delivers": "deliverable",
+                         "nodes": [{"id": "one-shot", "kind": "capability-owner", "unit": "_kernel/owner",
+                                    "dispatch_depth": 1, "terminal": True, "write_scope": [scope, "render-output"]}]}
+                route_file = root / "route.json"
+                route_file.write_text(json.dumps(route), encoding="utf-8")
+                args = SimpleNamespace(worker_type="owner", route_file=str(route_file), route_node=None)
+                env = {"AGENT_ARTIFACT_OUTPUT_DIR": str(output)}
+                task = W.assignment_prompt(args, f"Write the result to {requested}", env)
+                self.assertIn(str(requested), task)
+                declared = W.declared_scope_prompt(args, env)
+                self.assertIn(str(output / scope), declared)
+                self.assertNotIn(str(requested), declared)
+                self.assertIn("target.json", declared)
+                contract = " ".join(W.render_worker_bootstrap(ROOT, "owner").split())
+                for clause in ("result path outside your declared write scope", "finish the result in the cycle",
+                               "record both paths in your report", "complete normally", "parent handles any shared copy"):
+                    self.assertTrue(clause in contract, f"missing owner instruction: {clause}")
+
+    def test_result_scope_uses_sealed_purpose_and_only_approved_applies(self):
+        recipes = json.loads((ROOT / "capabilities" / "topologies.json").read_text())["recipes"]
+        for name, node_id in (("autopilot-design", "handoff"), ("autopilot-research", "report")):
+            recipe = next(row for row in recipes if row["capability"] == name)
+            node = next(row for row in recipe["standard_plus"]["nodes"] if row["id"] == node_id)
+            for scopes in (node["write_scope"], recipe["quick"]["write_scope"]):
+                self.assertIn("render-output", scopes)
+                scope = W.NodeScope("/artifacts", "/project", ("report/**",), tuple(scopes), "env")
+                route = {"capability": name, "delivers": "deliverable"}
+                prompt = W.node_scope_prompt(scope, route)
+                self.assertIn("project_output_root=/project", prompt)
+                self.assertIn('"applied": false', prompt)
+                if name == "autopilot-research":
+                    for purpose in (None, "reference"):
+                        self.assertNotIn("project_output_root", W.node_scope_prompt(scope, {**route, "delivers": purpose}))
+        code = W.NodeScope("/artifacts", "/worktree", (), ("source-scoped",), "env")
+        route = {"capability": "autopilot-code", "applies": [
+            {"path": "assets/logo.svg", "copy": "copy/logo.svg", "sha256": "a" * 64}],
+            "chosen": [{"path": "option.html", "sha256": "b" * 64, "match": "changed-after-completion", "completed_sha256": "c" * 64}]}
+        prompt = W.node_scope_prompt(code, route, "/route.json")
+        self.assertIn("deliverables apply-check --route /route.json", prompt)
+        self.assertIn("normal edit", prompt)
+        self.assertIn("now differs from the finished design result", prompt)
+        self.assertNotIn("Approved to replace", W.node_scope_prompt(code, {"capability": "autopilot-code", "hands_over": ["assets/logo.svg"]}))
+
     """Item 7: a stage worker's prompt must carry the route node's resolved
     (absolute) scope -- env binding first, the owner's producer binding
     second, and an explicit unbound statement when neither is available."""
@@ -1166,8 +1242,18 @@ class NodeScopeTest(unittest.TestCase):
             self.assertEqual(wrong_output.exception.reason, "review-binding-locator-mismatch")
 
     def test_code_one_shot_owns_approved_cycle_deliverables_and_source_is_not_an_artifact(self):
+        recipes = json.loads((ROOT / "capabilities" / "topologies.json").read_text(encoding="utf-8"))["recipes"]
+        sealed = next(recipe for recipe in recipes if recipe["capability"] == "autopilot-code")["quick"]["write_scope"]
+        # what a quick code route seals today (read from the recipe, so a change there is seen here),
+        # and the two entries routes sealed before the recipe also published its spec
+        for write_scope in (sealed, ["source-scoped", "plans/<cycle>/**"]):
+            with self.subTest(write_scope=write_scope):
+                self._assert_code_one_shot_scope(write_scope)
+
+    def _assert_code_one_shot_scope(self, write_scope):
+        declared = ["/primary/cycle/artifacts/" + entry for entry in write_scope if entry != "source-scoped"]
         node = {"id": "one-shot", "kind": "capability-owner", "unit": "_kernel/owner",
-                "write_scope": ["source-scoped", "plans/<cycle>/**"]}
+                "write_scope": list(write_scope)}
         route = {"capability": "autopilot-code", "effective_intensity": "quick",
                  "cwd": "/task/worktree", "nodes": [node]}
         before = json.dumps(route, sort_keys=True)
@@ -1180,14 +1266,30 @@ class NodeScopeTest(unittest.TestCase):
         self.assertEqual(json.dumps(route, sort_keys=True), before)
         for changed in ({"capability": "autopilot-lab"},):
             narrow = W.resolve_node_scope({**route, **changed}, "one-shot", env)
-            self.assertEqual(W._resolved_write_scopes(narrow)[0], ["/primary/cycle/artifacts/plans/<cycle>/**"])
+            self.assertEqual(W._resolved_write_scopes(narrow)[0], declared)
         # the owner is the one that makes the work (a `one-shot` node), at any intensity: the middle cell's
         # owner (standard) holds the same wide scope; a team owner (no `one-shot` node) keeps the narrow one
         wide = W.resolve_node_scope({**route, "effective_intensity": "standard"}, "one-shot", env)
         self.assertEqual(W._resolved_write_scopes(wide)[0], ["/primary/cycle/artifacts/**"])
         team = {**route, "effective_intensity": "standard", "nodes": [{**node, "id": "execute"}]}
         narrow = W.resolve_node_scope(team, "execute", env)
-        self.assertEqual(W._resolved_write_scopes(narrow)[0], ["/primary/cycle/artifacts/plans/<cycle>/**"])
+        self.assertEqual(W._resolved_write_scopes(narrow)[0], declared)
+        # a scope that names anything else is not the one-shot's reporting default and stays as sealed
+        other = {**route, "nodes": [{**node, "write_scope": [*write_scope, "reviews/**"]}]}
+        self.assertEqual(W._resolved_write_scopes(W.resolve_node_scope(other, "one-shot", env))[0],
+                         [*declared, "/primary/cycle/artifacts/reviews/**"])
+        # nor is one without the cycle's plans
+        no_plans = {**route, "nodes": [{**node, "write_scope": ["source-scoped", "spec/**"]}]}
+        self.assertEqual(W._resolved_write_scopes(W.resolve_node_scope(no_plans, "one-shot", env))[0],
+                         ["/primary/cycle/artifacts/spec/**"])
+        # a sealed route (the only kind a real assignment sees) takes the shared resolver's branch
+        sealed_route = {**route, "route_id": "rt-" + "a" * 16, "route_hash": "sha256:" + "a" * 64,
+                        "artifact_root": "/primary"}
+        context = SimpleNamespace(node=node, cycle_record=None, output_dir=Path("/primary/cycle/artifacts"),
+                                  source_worktree=Path("/task/worktree"), inherited_cycle_mismatch=False)
+        with mock.patch("artifact_context.resolve_context", return_value=context):
+            sealed_scope = W.resolve_node_scope(sealed_route, "one-shot", env)
+        self.assertEqual(W._resolved_write_scopes(sealed_scope)[0], ["/primary/cycle/artifacts/**"])
         unbound = W.resolve_node_scope(route, "one-shot", {})
         self.assertIn("do not write durable artifacts", W.node_scope_prompt(unbound))
 
@@ -1353,6 +1455,8 @@ class WorkerEndingPromptTest(unittest.TestCase):
     WAIT = (
         "End an intermediate child-registration or resource-wait turn only with the "
         "standalone line `runtime_wait: registered-children`, without a three-line handoff. "
+        "That line must be your entire message — no receipt, summary, or other text before "
+        "or after it. Never write a completion receipt; the runtime supplies it. "
     )
 
     @classmethod
@@ -1406,9 +1510,11 @@ class WorkerEndingPromptTest(unittest.TestCase):
                 self.assertNotIn(self.WAIT, prompt)
                 # The full bootstrap must keep the wait directive conditional,
                 # even when the adapter's trailing ending is correctly gated.
+                # The kernel's terminal contract carries it once for every owner.
                 compact = " ".join(prompt.split())
                 self.assertIn(
-                    "For a supervised owner, end a child-registration, resource-wait, or parent-deploy-request turn with only",
+                    "A supervised owner's intermediate child-registration, resource-wait, or "
+                    "parent-deploy-request turn instead ends with the standalone line",
                     compact,
                 )
                 self.assertIn("polling fallback waits synchronously in the current turn.", compact)
@@ -1424,6 +1530,22 @@ class WorkerEndingPromptTest(unittest.TestCase):
                     prompt = self.render(harness, worker_type=worker_type)
                     self.assertTrue(prompt.endswith(self.TERMINAL))
                     self.assertNotIn(self.WAIT, prompt)
+
+    def test_supervised_owner_prompt_pins_sentinel_as_entire_message(self):
+        # A supervised owner once appended a forged receipt after the sentinel and
+        # read it back next turn; both shared clauses must forbid any text around it.
+        clause = W.supervised_owner_prompt()
+        self.assertIn(
+            "Yield exactly `runtime_wait: registered-children` as your entire message "
+            "— no receipt, summary, or other text before or after it.", clause)
+        self.assertIn("Never write a completion receipt; the runtime supplies it.", clause)
+        ending = W.worker_ending_prompt(supervised_owner=True)
+        self.assertIn("That line must be your entire message", ending)
+        self.assertIn("Never write a completion receipt; the runtime supplies it.", ending)
+        self.assertNotIn("Never write a completion receipt", W.worker_ending_prompt())
+        contract = " ".join(W.worker_terminal_contract(ROOT).split())
+        self.assertIn("as its entire message", contract)
+        self.assertIn("Never write a completion receipt; the runtime supplies it.", contract)
 
 
 class OwnerInlineMarkerPromptTest(OPA.OwnerRefineBase):
@@ -1712,7 +1834,7 @@ class OwnerRouteStepsPromptTest(unittest.TestCase):
             # An owner in another project must not miss its contract on a relative path.
             path = Path(owner.split("`")[1])
             self.assertTrue(path.is_absolute() and path.is_file(), owner)
-            self.assertIn("Route steps and the latest receipt print", owner)
+            self.assertIn("Run only the runtime commands your Route steps and the latest receipt print", owner)
             self.assertIn("never assemble a runtime command yourself", owner)
             self.assertNotIn("SKILL.md", owner)
             self.assertNotIn("OPERATIONS.md", owner)
@@ -1721,6 +1843,40 @@ class OwnerRouteStepsPromptTest(unittest.TestCase):
                                                            completion_gate=None), harness)
             self.assertNotIn("Route steps", stage)
         self.assertEqual(len(set(owners)), 1)
+
+    def test_an_opencode_stage_reads_its_skill_as_a_file_the_skill_list_withholds(self):
+        gates = json.loads((ROOT / "capabilities/topologies.json").read_text())["completion_gate_contracts"].values()
+        contracts = {Path(row["contract"]).stem for row in gates
+                     if isinstance(row, dict) and row.get("kind") == "capability-doc" and row.get("contract")}
+        contracts |= {"code-plan", "code-execute", "code-test", "code-report", "autopilot-spec", "autopilot-lab"}
+        for contract in sorted(contracts):
+            args = SimpleNamespace(worker_type="stage", assigned_contract=contract, completion_gate=None)
+            line = W.contract_read_prompt(args, "opencode")
+            path = Path(line.split("`")[1])
+            self.assertTrue(path.is_absolute() and path.is_file(), line)
+            self.assertEqual(path, ROOT / "adapters/opencode/skills" / contract / "SKILL.md")
+            self.assertIn("named artifact inputs", line)
+        # A contract with no Skill file keeps the general wording instead of naming a file that is not there.
+        args = SimpleNamespace(worker_type="stage", assigned_contract="no-such-contract", completion_gate=None)
+        self.assertIn("Read only the assigned no-such-contract Skill/mode", W.contract_read_prompt(args, "opencode"))
+
+    def test_a_unit_without_a_skill_is_told_its_instructions_are_complete(self):
+        unit = "ops/session-tidy-memory"
+        self.assertIn(f"# Unit: {unit}", W.render_worker_bootstrap(ROOT, "support", unit=unit))
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                line = W.contract_read_prompt(SimpleNamespace(
+                    worker_type="support", assigned_contract="session-tidy-memory", unit=unit,
+                    completion_gate=None), harness)
+                self.assertIn("Your unit instructions above are your whole contract", line)
+                self.assertNotIn("SKILL.md", line)
+                self.assertNotIn("Read only the exposed", line)
+                # A contract that has a Skill still names it, with or without a unit.
+                stage = W.contract_read_prompt(SimpleNamespace(
+                    worker_type="stage", assigned_contract="code-test", unit="qa/test",
+                    completion_gate=None), harness)
+                self.assertIn("code-test", stage)
+                self.assertNotIn("whole contract", stage)
 
     def test_a_space_in_the_route_path_is_quoted(self):
         command = W.route_start_command("/a b/route.json", "plan")
@@ -1807,6 +1963,17 @@ class LegPlanRoleTest(unittest.TestCase):
         self.assertIn("belongs to impl-review and the owner", no_test)
         self.assertIn("handed over to the owner", no_test)
 
+    def test_results_the_plan_leaves_for_later_are_told_to_every_stage_and_never_started(self):
+        import route_plan as RP
+        later = {"leg": {}, "later": ["the provenance tally", "cleanup"]}
+        for node in ("execute", "test", None):
+            with self.subTest(node=node), mock.patch.object(RP, "leg_plan", return_value=later):
+                text = W.plan_leg_prompt(code_leg_route(), node)
+                self.assertIn("Outside this plan (left for later in the approved plan; no leg starts them; "
+                              "report each as remaining, not done): the provenance tally; cleanup", text)
+        with mock.patch.object(RP, "leg_plan", return_value={"leg": {}, "later": []}):
+            self.assertEqual(W.plan_leg_prompt(code_leg_route(), "execute"), "")           # no plan text, as before
+
     def test_only_a_qa_verification_stage_gets_the_items_sidecar(self):
         with tempfile.TemporaryDirectory() as tmp:
             primary = str(Path(tmp) / "report.md")
@@ -1826,7 +1993,7 @@ class LegPlanRoleTest(unittest.TestCase):
         stage = W.render_worker_bootstrap(ROOT, "stage")
         self.assertIn("A producing stage's handed-over check is not\none of its unfinished items.",
                       W.worker_terminal_contract(ROOT))
-        self.assertIn("is not part\n  of a producing stage's portion", stage)
+        self.assertIn("the leg's wider\nverification belong to the later verification stage or the owner", stage)
         self.assertIn("a check that ran and failed is a `FAIL`, not a handed-over check", stage)
         self.assertIn("A verification\nstage runs the checks handed over to it", stage)
         self.assertIn("one your environment cannot run is handed over the same way, not left unfinished", stage)
@@ -2393,28 +2560,48 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
             cmds, section = self._cmds(args)
             self.assertEqual(len(cmds), 1)
             self.assertEqual(section, "")
-        with mock.patch("subprocess.run") as run, mock.patch.object(W, "_deliverable_exemplars") as scan:
+        with mock.patch("subprocess.run") as run:
             root = _fake_unit_root(self.tmp, "")
-            for args in (self._args(unit=None), self._args(unit="_kernel/owner", worker_type="owner"),
-                         self._args(unit=None, worker_type="stage")):
+            for args in (self._args(worker_type=None), self._args(worktree=None),
+                         self._args(unit="ops/session-tidy-memory", worker_type="support")):
                 self.assertEqual(W.unit_bootstrap_prompt(args, "t", {}, root=root), "")
         run.assert_not_called()
-        scan.assert_not_called()
+
+    def test_a_worker_without_any_label_still_asks_for_the_shared_rules(self):
+        body = "# The user's latest shared rules, title and ID only (x)\n- [durable/preference] i t · matched: latest\n"
+        for args in (self._args(unit=None), self._args(unit="_kernel/owner", worker_type="owner"),
+                     self._args(unit=None, worker_type="stage")):
+            cmds, section = self._cmds(args, body)
+            self.assertEqual((len(cmds), self._labels(cmds[0])), (1, []))
+            self.assertNotIn("--query", cmds[0])
+            self.assertIn("latest shared rules", section)
+
+    def test_workers_of_one_route_ask_with_the_same_turn(self):
+        def turn(**kw):
+            cmds, _ = self._cmds(self._args(**kw))
+            return [part for part in cmds[0] if part.startswith("--turn=")]
+        route = self._route()
+        stem = "--turn=" + Path(route).stem
+        self.assertEqual(turn(route_file=route), [stem])
+        self.assertEqual(turn(route_file=route, unit="qa/code-review", worker_type="review", attempt_id="att-2"), [stem])
+        bound = SimpleNamespace(route_file=route)
+        self.assertEqual(turn(owner_route_binding=bound, worker_type="owner", unit=None), [stem])
+        self.assertEqual(turn(attempt_id="att-3"), ["--turn=att-3"])
+        self.assertEqual(turn(), [])
 
     def test_every_unit_asks_for_its_unit_and_field_labels(self):
         body = "## [durable/preference] id1 (global)\nshort review comments\n"
         for worker_type, unit in (("stage", "editorial/report"), ("review", "qa/code-review"),
-                                  ("support", "ops/session-tidy-memory"), ("frame", None)):
+                                  ("support", "general/explore"), ("frame", None)):
             args = self._args(unit=unit, worker_type=worker_type, route_file=self._route())
             cmds, section = self._cmds(args, body)
             want = ["unit:" + (unit or "plan/frame"), "field:code"]
             self.assertEqual(self._labels(cmds[0]), want)
             self.assertNotIn("--query", cmds[0])
             self.assertIn("short review comments", section)
-            self.assertIn("Your user's working style for this work, from records tagged with its unit or field ("
-                          "after this turn's instruction and the project's conventions, before the unit's defaults; "
-                          "reference only; apply only what fits your assignment; "
-                          "do not write, curate, or sync memory):\n", section)
+            self.assertIn("Your user's saved rules and working style, from memory (after this turn's instruction and the "
+                          "project's conventions, before the unit's defaults; reference only; apply only what fits "
+                          "your assignment; do not write, curate, or sync memory):\n", section)
             self.assertEqual(section.count("working style"), 1)
             self.assertNotIn("come first", section)
             self.assertNotIn("format follows", section)
@@ -2433,7 +2620,7 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
             cmds, _ = self._cmds(self._args(route_file=route))
             self.assertEqual(self._labels(cmds[0]), ["unit:editorial/report"], route)
         cmds, _ = self._cmds(self._args(unit=None, worker_type="owner", route_file=str(broken)))
-        self.assertEqual(cmds, [])
+        self.assertEqual(self._labels(cmds[0]), [])
 
     def test_a_declared_unit_root_still_gives_frame_and_one_shot_owner_no_query_group(self):
         root = _fake_unit_root(self.tmp, "bootstrap:\n  memory: [report-format]\n")
@@ -2451,7 +2638,7 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
             self.assertNotIn("format follows", section)
             self.assertNotIn("come first", section)
 
-    def test_one_shot_owner_gets_the_field_label_and_a_conductor_none(self):
+    def test_one_shot_owner_asks_with_the_field_label_and_a_conductor_with_none(self):
         one_shot = self._route(nodes=[{"id": "one-shot", "dispatch_depth": 1, "unit": "_kernel/owner"}])
         args = self._args(unit="_kernel/owner", worker_type="owner", route_file=one_shot)
         cmds, section = self._cmds(args, "## [durable/preference] i (global)\nb\n")
@@ -2459,7 +2646,7 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
         self.assertIn("Unit bootstrap material", section)
         for route_file in (self._route(), None):
             cmds, section = self._cmds(self._args(unit=None, worker_type="owner", route_file=route_file))
-            self.assertEqual((cmds, section), ([], ""))
+            self.assertEqual((len(cmds), self._labels(cmds[0]), section), (1, [], ""))
 
     def test_declared_and_labelled_records_share_one_call(self):
         root = _fake_unit_root(self.tmp, "bootstrap:\n  memory: [report-format]\n")
@@ -2470,10 +2657,9 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
         self.assertEqual(cmds[0].count("--query"), 2)
         self.assertEqual(section.count("## [durable/preference] i"), 1)
         self.assertIn("format follows", section)
-        self.assertIn("Your user's working style and saved preferences from memory (after this turn's "
-                      "instruction and the project's conventions, before the unit's defaults; those tagged for "
-                      "this unit or field come first; reference only; apply only what fits your assignment; "
-                      "do not write, curate, or sync memory):\n", section)
+        self.assertIn("Your user's saved rules and working style, from memory (after this turn's instruction and the "
+                      "project's conventions, before the unit's defaults; reference only; apply only what fits "
+                      "your assignment; do not write, curate, or sync memory):\n", section)
 
     def test_failures_and_no_records_leave_the_prompt_unchanged(self):
         root = _fake_unit_root(self.tmp, "")

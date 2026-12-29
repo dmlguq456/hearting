@@ -11,8 +11,8 @@ One event is one file `.runtime/artifact-producer/v1/history/YYYY-MM/<event_id>.
 holding exactly one LF-terminated JSON line.  A published file is never
 modified, truncated, renamed, or deleted; a new UTC month starts a new
 directory.  File names and directory order do not define a global sequence.
-After a publish created new files, `history/LATEST.json` names the last one and the
-published count; it is a convenience signal, the event files stay canonical.
+After a publish created new files, `history/LATEST.json` names the last one; it is a
+convenience signal, the event files stay canonical.
 Nothing here is a gate, an input, or an obligation for an agent or a user.
 """
 from __future__ import annotations
@@ -386,14 +386,13 @@ def _publish_locked(root: Path, events: Sequence[Mapping[str, Any]], created: Li
 
 
 def _write_latest(root: Path, last: Mapping[str, Any]) -> None:
-    """`history/LATEST.json` = the last published event, its time, and the number of event files.
+    """`history/LATEST.json` = the last published event and its time.
 
-    The count comes from the files themselves, so one missed update is healed by the next.  Failure is
-    swallowed: the event files are canonical and Cairn also rescans on a timer."""
-    base = root / HISTORY_REL
+    It never lists the event files: the admission lock is held here, and a cold listing of a
+    large root's history on a network filesystem takes tens of seconds.  Failure is swallowed:
+    the event files are canonical and Cairn also rescans on a timer."""
+    payload = {"event_id": last["event_id"], "at": last["at"]}
     try:
-        count = sum(1 for month in base.iterdir() if month.is_dir() for _ in month.glob("hevt_*.jsonl"))
-        payload = {"event_id": last["event_id"], "at": last["at"], "count": count}
         producer._write_atomic(root / LATEST_REL, json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n")
     except OSError:
         return

@@ -7,6 +7,7 @@ from .grid import CellGrid, cell_width, clip_cells
 
 X = 34
 GAP = 3
+CONTEXT_CHOICES = ("400k", "600k", "800k", "1M")
 
 
 def _cut(text, width):
@@ -33,11 +34,23 @@ def _command_lines(command, width):
             line = line[:boundary]
         lines.append(line)
         command = command[len(line):].lstrip(" ")
-    return lines + [command]
+    return lines + [command] if command or not lines else lines
 
 
 def _dict(value):
     return value if isinstance(value, Mapping) else {}
+
+
+def model_efforts(data, harness, model):
+    """The choices shown by both the Fleet and session settings pickers."""
+    efforts = tuple(data.get("efforts", ()))
+    if harness != "opencode":
+        return efforts
+    source = _dict(_dict(data.get("catalog_sources")).get(harness))
+    variants = _dict(source.get("variants")).get(model)
+    if isinstance(variants, (list, tuple)) and variants:
+        efforts = tuple(variants)
+    return efforts + ("runtime-default",)
 
 
 def _profiles(data):
@@ -455,7 +468,7 @@ def _draw_context(grid, data, state, x, y, width):
         grid.put(bx + bar_width + 2, y, window_label, "soft", limit=right)
         y += 1
         grid.put(x + 3, y, "window", "label")
-        choices = ("400k", "600k", "800k", "1M")
+        choices = CONTEXT_CHOICES
         current = next((label for label in choices if units.get(label) == context.get(harness)), None)
         chip_end, y = _wrapped_chips(grid, bx, y, choices, current, selected,
                                      "ctx:" + harness, right - 1)
@@ -784,7 +797,7 @@ def _draw_steward_editor(grid, steward, state, x, y, right):
     folds = state.fold_map()
     values = _dict(steward.get("values"))
     notes = {"check_interval_seconds": "a supervising session checks its targets this often without a notice",
-             "max_supervisors_per_repo": "new supervisors allowed per repo; ended holders free their seats"}
+             "max_supervisors_per_repo": "new supervisors allowed per repo; only open sessions count"}
     for name, choices in _STEWARD_CHOICES.items():
         current = values.get(name)
         if current is None:
@@ -948,7 +961,6 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
     if draft:
         changed = False
         command = f"hearting model set {harness} {box['cell']['target']} {draft}"
-        command_lines = _command_lines(command, right - command_x)
     else:
         if clearing:
             command = f"hearting model set {harness} profile/{profile} off"
@@ -957,7 +969,7 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
             command_x = box_left + 3
         else:
             command = f"hearting model set {harness} profile/{profile} {model_choice}@{effort_choice}"
-        command_lines = [command]
+    command_lines = _command_lines(command, right - command_x)
     command_y = box_top + extra_rows + 6 + extra
     pool_y = command_y + len(command_lines)
     box_bottom = pool_y + 1
@@ -1013,13 +1025,7 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
     if missing_current:
         grid.put(box_left + 12, y + 2, "not in catalog · choose from the current list", "dim", limit=right)
     grid.put(box_left + 3, y + 4 + extra, "effort", "label")
-    effort_options = tuple(data.get("efforts", ()))
-    observed = catalog.get("variants")
-    if harness == "opencode" and isinstance(observed, Mapping):
-        model_variants = observed.get(model_choice)
-        if isinstance(model_variants, (list, tuple)) and model_variants:
-            effort_options = tuple(model_variants)
-    effort_options += (("runtime-default",) if harness == "opencode" else ())
+    effort_options = model_efforts(data, harness, model_choice)
     _chips(grid, box_left + 12, y + 4 + extra, effort_options, current_effort, values.get("ui:effort"), "effort",
            right - 2)
     if not assign_hint:
@@ -1027,8 +1033,8 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
     command_end = command_x + cell_width(command)
     dry_x = min(command_end + 3, right - 25)
     button_y = command_y
-    if (draft or clearing) and dry_x < command_end + 3:
-        # A follow draft has the full row when its buttons move above it.
+    if (draft or changed) and dry_x < command_end + 3:
+        # A command that does not fit beside its buttons has the full row when they move above it.
         dry_x, button_y = command_x, command_y - 1
     command_limit = dry_x - 2 if (changed or draft) and button_y == command_y else right
     for row, line in enumerate(command_lines, command_y):

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -210,7 +211,7 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
             read_contexts.append(kwargs["read_context"])
             reconcile_depth[0] += 1
             try:
-                real_reconcile(current, duties, **kwargs)
+                return real_reconcile(current, duties, **kwargs)
             finally:
                 reconcile_depth[0] -= 1
 
@@ -725,6 +726,280 @@ class ScannerInventoryObservationTest(peer._TmpRootMixin, unittest.TestCase):
                     self.assertEqual(steward.cmd_obligation_runner(SimpleNamespace(
                         state_root=self.tmp_root, lock_fd=lock.fileno())), 0)
                 sleep.assert_not_called()
+
+
+class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
+    """The rest between passes: as long as the pass took, cut into only by what a wake is about.
+
+    The loop, store, wake pipe and `select` are real. A long pass is one that moves the
+    runner's clock; the sessions running now are the fixture's own list."""
+
+    class Stop(BaseException):
+        """Ends the loop from inside; the loop's own handlers catch only `Exception`."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENT_HOME"] = str(ROOT)
+        self.store = steward.peer_obligations.ObligationStore(self.tmp_root)
+        self.old = self.duty("message-old", "message", {"ref": "0" * 32})
+        self.passes, self.rests, self.ran, self.published = [], [], [], []
+        self.running = []
+        self.resting = threading.Event()
+
+    def duty(self, duty_id, kind, intent):
+        # A second store, as another process has: only the record and the wake reach the runner.
+        return steward.peer_obligations.ObligationStore(self.tmp_root).create(
+            duty_id, kind, {"harness": "claude", "session_id": "sid-" + duty_id}, intent)
+
+    def message(self, session, *, state="pending"):
+        _text, ref = steward.peer_message.prepare_peer_message(
+            f"{state} for {session}", {"harness": "claude", "session_id": "sid-sender", "name": "sender"},
+            {"harness": "claude", "session_id": session, "name": session}, defer=True)
+        row = steward.peer_message._read_pending(ref)
+        if state != "pending":
+            steward.peer_message._save_pending(dict(row, state=state))
+        return self.duty("message-" + ref, "message", {"ref": ref})["id"]
+
+    def completion(self, name, parent_harness, *, closed=False):
+        """A registered duty over one real registry row; ``self.close(name)`` ends its attempt."""
+        from harness_capabilities import parent_completion
+        attempt, carrier = "att-" + name, parent_completion(parent_harness)["carrier"]
+        metadata = {
+            "attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
+            "execution_surface": "registered-headless", "registered_worker": "1",
+            "fallback_hop": "same-harness-headless", "attempt_id": attempt,
+            "parent_attempt_id": "att-parent", "worker_type": "stage", "harness": "codex",
+            "parent_sid": "sid-parent-" + name, "parent_harness": parent_harness,
+            "parent_completion_delivery": carrier, "route_id": "rt-" + "a" * 16,
+            "route_hash": "sha256:" + "a" * 64, "route_node": "execute",
+            "artifact_root": str(self.tmp_root / "artifacts")}
+        with self.jobs_path.open("a", encoding="utf-8") as jobs:
+            jobs.write(f"2026-12-23T00:00:00Z\topen\t{self.tmp_root}\t{self.tmp_root}\texecute\t"
+                       + ",".join(f"{key}={value}" for key, value in metadata.items()) + "\n")
+        if closed:
+            self.close(name)
+        return steward.peer_obligations.ObligationStore(self.tmp_root).create(
+            "registered-batch-" + name, "registered-batch",
+            {"jobs": str(self.jobs_path), "attempt_id": attempt, "harness": parent_harness,
+             "session_id": "sid-parent-" + name, "server": "default"}, {"carrier": carrier})["id"]
+
+    def close(self, name):
+        """What every close of an attempt does: the terminal row, then its completion record."""
+        import dispatch_completion_join as join
+        import dispatch_contract as contract
+        self.assertTrue(contract.close_attempt_row(self.jobs_path, "att-" + name, "fixture-complete"))
+        self.assertIsNotNone(join.materialize_after_terminal_close(self.jobs_path, "att-" + name))
+
+    def run_loop(self, *, took, on_rest, during_pass=None, on_duty=None, watch_waits=False,
+                 watched=None, rest_cap=4.0):
+        """Run the real loop until a hook raises `Stop`. ``took``: how long each pass is.
+
+        ``watched``: the native agent every armed watch reads; its publishing and waiting are
+        then the real ones."""
+        clock = SimpleNamespace(offset=0.0)
+        real_select = steward.select.select
+
+        class Clock:
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+            def monotonic(self):
+                return time.monotonic() + clock.offset
+
+        def discover(_store, **_kw):
+            self.passes.append(time.monotonic())
+            return True
+
+        def maintain(_store):
+            clock.offset += took
+            if during_pass:
+                during_pass()
+
+        def wait(fds, write, other, timeout):
+            self.rests.append(timeout)
+            self.resting.set()
+            on_rest(len(self.rests), timeout)
+            # A wake that never comes fails the assertions, not the suite's time limit.
+            return real_select(fds, write, other, min(timeout, rest_cap))
+
+        def resume(duty, _store, **_kw):
+            self.ran.append(duty["id"])
+            if on_duty:
+                on_duty(duty["id"], time.monotonic())
+
+        def notices(duties, _store, **_kw):
+            for duty in duties:
+                resume(duty, _store)
+
+        lock_path = self.store.root / steward.peer_obligations.RUNNER_LOCK_NAME
+        with lock_path.open("w") as lock, contextlib.ExitStack() as stack:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for patch in (
+                mock.patch.object(steward, "__name__", "__main__"),  # the running script owns the pipe
+                mock.patch.object(steward, "time", Clock()),
+                mock.patch.object(steward, "select", SimpleNamespace(select=wait)),
+                mock.patch.object(steward, "_runner_readiness_loop"),
+                mock.patch.object(steward, "_steward_check_module"),
+                mock.patch.object(steward, "_discover_session_notice_duties", side_effect=discover),
+                mock.patch.object(steward, "_pass_native_sessions", side_effect=lambda _context: self.running),
+                mock.patch.object(steward, "_resume_message_obligation", side_effect=resume),
+                mock.patch.object(steward, "_resume_registered_obligation", side_effect=resume),
+                mock.patch.object(steward, "_publish_run_states"),
+                mock.patch.object(steward, "_resume_session_notice_obligations", side_effect=notices),
+                mock.patch.object(steward, "_reconcile_external_obligations"),
+                *((mock.patch.object(steward, "native_agent",
+                                     side_effect=lambda *_a, **_kw: {"result": {"agent": dict(watched)}}),)
+                  if watched else
+                  (mock.patch.object(steward, "_watch_readiness_pending", return_value=watch_waits),
+                   mock.patch.object(steward, "_publish_watch_readiness",
+                                     side_effect=lambda *_a, **_kw: self.published.append(len(self.passes))))),
+                mock.patch.object(steward, "_runner_maintenance_pass", side_effect=maintain),
+            ):
+                stack.enter_context(patch)
+            with self.assertRaises(self.Stop):
+                steward.cmd_obligation_runner(SimpleNamespace(
+                    state_root=self.tmp_root, lock_fd=lock.fileno(), service_current=None))
+
+    def stop_after(self, count):
+        def on_rest(number, _timeout):
+            if number > count:
+                raise self.Stop
+        return on_rest
+
+    def test_a_duty_made_while_the_runner_rests_runs_within_a_second(self):
+        for kind in ("message", "session-notice"):
+            with self.subTest(kind=kind):
+                self.passes, self.rests, self.ran, self.published = [], [], [], []
+                self.resting = threading.Event()
+                made, seen = [], []
+                duty_id = kind + "-made-while-resting"
+
+                def produce():
+                    self.resting.wait(20)
+                    made.append(time.monotonic())
+                    self.duty(duty_id, kind, {"ref": "1" * 32})
+
+                def on_duty(ran, at):
+                    if ran == duty_id:
+                        seen.append(at)
+
+                producer = threading.Thread(target=produce)
+                producer.start()
+                self.run_loop(took=40.0, on_rest=self.stop_after(1), on_duty=on_duty)
+                producer.join(5)
+                self.assertEqual(self.rests[0], 30.0, "a long pass earns the longest rest")
+                self.assertEqual(len(seen), 1)
+                self.assertLess(seen[0] - made[0], 1.0)
+                self.assertEqual(len(self.passes), 1, "the wake ran the new duty, not a whole pass")
+                self.assertEqual(self.ran.count(self.old["id"]), 1,
+                                 "a duty whose recipient cannot take it waits for the next pass")
+                self.assertEqual(self.published, [1, 1], "a wake asks the armed watches again")
+                self.assertGreater(self.rests[1], 28.0, "the rest goes on after the wake")
+
+    def test_a_duty_made_during_a_long_pass_does_not_cost_the_rest_after_it(self):
+        made = []
+
+        def during_pass():
+            made.append(self.duty("message-made-in-pass", "message", {"ref": "2" * 32})["id"])
+
+        self.run_loop(took=40.0, during_pass=during_pass, on_rest=self.stop_after(1))
+        self.assertEqual(self.ran.count(made[0]), 1)
+        self.assertEqual(len(self.passes), 1)
+        self.assertGreater(self.rests[1], 28.0)
+
+    def test_a_wake_runs_the_waiting_message_of_a_session_that_runs_now(self):
+        waiting, gone = self.message("sid-running"), self.message("sid-gone")
+        taken = self.message("sid-running", state="queued")
+        batch = self.duty("registered-batch-old", "registered-batch", {"carrier": "fixture"})["id"]
+        self.running = [{"harness": "claude", "sid": "sid-running"}]
+
+        def on_rest(number, _timeout):
+            if number == 1:
+                self.ran.clear()
+                self.assertTrue(steward.shared_readiness.wake_runner(self.store.root))
+            else:
+                raise self.Stop
+
+        self.run_loop(took=40.0, on_rest=on_rest)
+        self.assertEqual(self.ran, [waiting], (gone, taken, batch))
+        # A table that cannot be read says nothing about who is gone: every waiting message is asked.
+        self.passes, self.rests, self.running = [], [], None
+        self.run_loop(took=40.0, on_rest=on_rest)
+        self.assertEqual(sorted(self.ran), sorted([waiting, gone]))
+
+    def test_the_rest_follows_the_pass_and_a_waiting_watch_shortens_it(self):
+        for took, watch_waits, expected in ((12.0, False, 12.0), (100.0, False, 30.0),
+                                            (0.0, False, 1.0), (40.0, True, 5.0)):
+            with self.subTest(took=took, watch_waits=watch_waits):
+                self.passes, self.rests = [], []
+                self.run_loop(took=took, on_rest=self.stop_after(0), watch_waits=watch_waits)
+                self.assertGreaterEqual(self.rests[0], expected)
+                self.assertLess(self.rests[0], expected + 5.0)
+
+    def test_a_watch_result_a_wake_loads_ends_the_rest_as_soon_as_one_a_pass_loads(self):
+        start = str(steward.process_start_ticks(os.getpid()))
+        namespace = os.readlink("/proc/self/ns/pid")
+        arm = {"watch_id": "w" * 24, "observer_protocol": 3, "server": "default", "target": "sid-target",
+               "initial_state": "working", "until": [],
+               "steward": {"harness": "claude", "session_id": "sid-steward", "project": "p"},
+               "agent": {"harness": "claude", "session_id": "sid-target", "pane": "w1:p9",
+                         "pid": os.getpid(), "pid_start": start, "pid_namespace": namespace}}
+        paths = steward._watch_paths(arm["watch_id"], steward._watch_root())
+        self.assertTrue(paths.arm.is_relative_to(self.tmp_root))
+        steward._write_json_atomic(paths.arm, arm)
+        target = {"agent": "claude", "agent_session": {"value": "sid-target"}, "pane_id": "w1:p9",
+                  "pid": os.getpid(), "pid_start": start, "pid_namespace": namespace,
+                  "agent_status": "working"}
+
+        def on_rest(number, _timeout):
+            if number == 3:
+                raise self.Stop
+            target["agent_status"] = "idle"  # its turn ends while the runner rests
+            self.assertTrue(steward.shared_readiness.wake_runner(self.store.root))
+
+        self.run_loop(took=40.0, on_rest=on_rest, watched=target)
+        native = steward._read_json(paths.observation)["native_wait"]
+        self.assertEqual((native["state"], native["agent_state"], paths.receipt.exists()),
+                         ("result", "idle", False))
+        self.assertEqual(self.rests[0], 30.0)
+        self.assertLessEqual(self.rests[1], 5.0)
+        self.assertLess(self.rests[2], self.rests[1], "a later wake does not start the five seconds again")
+
+    def test_a_completion_recorded_while_the_runner_rests_runs_within_a_second(self):
+        # OpenCode parents, and Claude ones whose hook is gone, have no other carrier.
+        ended = self.completion("ended", "opencode")
+        running = self.completion("running", "opencode")
+        asked = self.completion("asked", "claude", closed=True)
+        made, seen = [], []
+
+        def on_rest(number, _timeout):
+            if number > 1:
+                raise self.Stop
+            self.assertEqual({ended, running, asked} - set(self.ran), set(), "the pass ran all three")
+            self.ran.clear()
+            self.close("ended")
+            made.append(time.monotonic())
+
+        def on_duty(ran, at):
+            if made and ran == ended:
+                seen.append(at)
+
+        self.run_loop(took=40.0, on_rest=on_rest, on_duty=on_duty)
+        self.assertEqual(self.ran, [ended], "only the attempt that ended since the pass")
+        self.assertLess(seen[0] - made[0], 1.0)
+        self.assertEqual(len(self.passes), 1)
+        self.assertGreater(self.rests[1], 28.0)
+
+    def test_after_a_short_pass_a_wake_starts_the_next_pass(self):
+        def on_rest(number, _timeout):
+            if len(self.passes) > 1:
+                raise self.Stop
+            if number == 1:
+                self.assertTrue(steward.shared_readiness.wake_runner(self.store.root))
+
+        self.run_loop(took=0.0, on_rest=on_rest, rest_cap=60.0)
+        self.assertEqual(len(self.passes), 2)
+        self.assertLess(self.passes[1] - self.passes[0], 10.0)
 
 
 class FleetDuplicateObservationTest(peer._TmpRootMixin, unittest.TestCase):

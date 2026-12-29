@@ -1,0 +1,1 @@
+../../../../tools/design-mcp/browser.mjs

@@ -81,7 +81,7 @@ Write four flat files at the `code/` root. `autopilot-lab` reads them on every S
 
 ### 3.5.1 `experiment_conventions.md`
 
-This is the project's experiment-pattern source of truth. Project-local conventions take priority; `mem profile 07_coding_convention` fills only missing entries. autopilot-lab, autopilot-spec, and the `dev/new-lib` unit receive this file first and the cross-project profile second.
+This is the project's experiment-pattern source of truth. Project-local conventions take priority; the delivered coding-convention preferences fill only missing entries. autopilot-lab, autopilot-spec, and the `dev/new-lib` unit receive this file first and the cross-project preferences second.
 
 Extract the project's actual structure:
 
@@ -131,7 +131,7 @@ Check each item as ✅, ⚠️, or ❌ and add one autopilot-code cleanup recomm
 
 | Item | Status | Notes |
 |---|---|---|
-| Model folders | ✅ | model/TF_Enhancer/, model/SR_Separator/ |
+| Model folders | ✅ | model/RestorationModel/, model/SeparationModel/ |
 | Config | ⚠️ | yaml and argparse mixed |
 | Train/eval separation | ❌ | one main.py |
 | Prefix pattern | ⚠️ | _ft01_ appears once; inconsistent elsewhere |
@@ -177,12 +177,12 @@ Provide automatic `--ref` suggestions for autopilot-lab. Extract one-line descri
 
 | Model | Domain | Core layers | Dataset | Metrics | Similarity |
 |---|---|---|---|---|---|
-| TF_Enhancer | speech restoration / TF dual-path | TF dual-path attention, ConvFFN, LayerNorm+GLU | VCTK / URGENT | PESQ / LSD / SI-SNR / DNSMOS | itself |
-| SR_Separator | speech separation·CSS / TF dual-path | cross-channel attention, RMSNorm+SwiGLU | WSJ0-2mix / LibriCSS | SI-SNRi / SDRi (PIT) / PESQ | shares the complex-STFT front-end and TF dual-path blocks with TF_Enhancer |
+| RestorationModel | speech restoration / TF dual-path | TF dual-path attention, ConvFFN, LayerNorm+GLU | VCTK / URGENT | PESQ / LSD / SI-SNR / DNSMOS | itself |
+| SeparationModel | speech separation·CSS / TF dual-path | cross-channel attention, RMSNorm+SwiGLU | WSJ0-2mix / LibriCSS | SI-SNRi / SDRi (PIT) / PESQ | shares the complex-STFT front-end and TF dual-path blocks with RestorationModel |
 
 ## Reference Suggestion Logic
-- speech restoration / enhancement → TF_Enhancer
-- separation / CSS or correlation-based filtering → SR_Separator
+- speech restoration / enhancement → RestorationModel
+- separation / CSS or correlation-based filtering → SeparationModel
 - prefer dataset and metric matches
 ```
 

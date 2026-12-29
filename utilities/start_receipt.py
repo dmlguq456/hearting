@@ -76,7 +76,67 @@ def save(result, jobs):
         return result
 
 
+def stdout_result(result):
+    """The start result as printed on stdout: launches without their receipt text.
+
+    Each launch's wrapper receipt is several KB and is already stored verbatim
+    in the receipt file (and jobs.log). Nobody parses it back out of stdout:
+    consumers read the top-level directive fields (state, parent_next,
+    resume_command, correction_command, receipt_file, ...) and stop there.
+    In-process callers keep the full result; only this printed copy is slimmed,
+    so the session transcript does not carry the receipt twice. The receipt's
+    two slowest-call lines stay, as small same-named fields, so a slow start's
+    cause remains visible on screen."""
+    if not isinstance(result, dict):
+        return result
+    launches = result.get("launches")
+    if not isinstance(launches, list):
+        return result
+    slim = dict(result)
+    launches_out = []
+    for launch in launches:
+        if not isinstance(launch, dict):
+            launches_out.append(launch)
+            continue
+        slim_launch = {key: value for key, value in launch.items() if key != "receipt"}
+        # The two slowest-call lines are the receipt's diagnostic payload
+        # supervisors actually read on screen; keep just those values.
+        receipt_text = launch.get("receipt")
+        if isinstance(receipt_text, str):
+            for line in receipt_text.splitlines():
+                for key in ("wrapper_start_slowest", "owner_start_slowest"):
+                    if line.startswith(key + "="):
+                        raw = line[len(key) + 1:].strip()
+                        try:
+                            slim_launch[key] = json.loads(raw)
+                        except ValueError:
+                            slim_launch[key] = raw
+        launches_out.append(slim_launch)
+    slim["launches"] = launches_out
+    return slim
+
+
+_FINAL_ACTIONS = {"advance-completed", "inspect-done-failure"}
+
+
+def acknowledge_read(receipt, jobs):
+    """Ack the completions whose results this just printed `start` receipt gave its parent session.
+
+    A receipt carries a result as the attempt's own final outcome (`result`, `frame_results`) or as
+    the proven closure of a finished route. An outcome whose settlement is still open is not one yet:
+    its completion may follow the receipt at once, and that is still news to the parent."""
+    from dispatch_completion_join import acknowledge_parent_read
+    outcomes = [receipt.get("result"), *(receipt.get("frame_results") or [])]
+    attempts = {row.get("attempt_id") for row in outcomes if isinstance(row, dict)
+                and row.get("required_action") in _FINAL_ACTIONS}
+    closed = receipt.get("outcome")
+    if receipt.get("state") == "completed" and isinstance(closed, dict):
+        attempts.add(closed.get("terminal_owner_attempt_id"))
+    return acknowledge_parent_read(jobs, attempts)
+
+
 _ANSWER_ACTIONS = {"answer-blocked-owner", "answer-failed-owner"}
+_QUESTION_ACTIONS = {"ask-registered-question", "wait-for-user-answer"}
 _STEP_COMMANDS = ("recovery_command", "correction_command", "resume_command", "parent_next_command", "close_command")
 
 
@@ -99,6 +159,9 @@ def next_line(receipt, parented=None):
     """
     if not isinstance(receipt, dict) or not receipt:
         return ""
+    if receipt.get("continues_route_id"):
+        rest = next_line({key: value for key, value in receipt.items() if key != "continues_route_id"}, parented)
+        return f"{rest} · the correction runs as new route {receipt.get('route_id')}" if rest else ""
     state = receipt.get("state")
     action = receipt.get("required_action")
     command = receipt.get("parent_next_command")
@@ -107,13 +170,25 @@ def next_line(receipt, parented=None):
     if receipt.get("parent_next") == "end-turn":
         resume_at = (receipt.get("auto_resume") or {}).get("resume_at")
         if resume_at:
+            if receipt.get("reason") == "replacement-launch-not-started":
+                # A refused frame/unit replacement is only rechecked; the recheck does not
+                # start it again (its receipt's own next_step says so).
+                return (f"next: end this turn; nothing to run - the runtime rechecks this route at "
+                        f"{resume_at} and leaves one notice; the refused replacement does not start "
+                        f"again by itself - read that notice, then inspect the result or compose again")
             alive = receipt.get("live_pids")  # a kept answer waits for the owner's process to end
             return (f"next: end this turn; nothing to run - the runtime starts this route again at "
                     f"{resume_at} and leaves one notice"
                     + (f" (the owner's {receipt.get('live_kind') or 'process'} {', '.join(alive)} is still alive)"
-                       if alive else ""))
+                       if alive else " (the answer is kept; the owner's exit cleanup is still being confirmed)"
+                       if receipt.get("reason") == "replacement-process-unverifiable" else ""))
         held = (f" · this session now parents {parented} open route{'' if parented == 1 else 's'}"
                 if isinstance(parented, int) and parented > 0 else "")
+        if action in _QUESTION_ACTIONS:
+            # The turn ends here too, but not before the question reached the person.
+            unless = "" if action == "ask-registered-question" else " unless they have already seen it"
+            return (f"next: first show the person the registered question (human_wait.question_block) in your "
+                    f"reply{unless}, then end this turn; the runtime brings the answer back to this session") + held
         return "next: end this turn; the runtime brings the result back to this session" + held
     if state == "inline" or action == "execute-inline":
         if receipt.get("cwd"):
@@ -125,15 +200,24 @@ def next_line(receipt, parented=None):
         close = receipt.get("close_command")
         if not close or close == "-":
             return f"next: get the person's answer to owner_report, then run: {correct}"
-        # The receipt's next_step in one line, in its order: who decides first, then the two commands.
+        # The receipt's next_step in one line, in its order: keep fixing in this same work first.
         if action == "answer-failed-owner":
             # Where the result is, as the receipt itself says it (its owner_report, else its owner log).
             where = (" (owner_report says what it needs)" if receipt.get("owner_report") else
                      f" (its result is in owner_log_file {receipt['owner_log_file']})"
                      if receipt.get("owner_log_file") else "")
-            return (f"next: the owner ended FAIL; the person decides{where}: to accept the result as it is or stop "
-                    f"the work, run: {close}; to give the owner a fix or an answer, put it in a file and run: "
-                    f"{correct}")
+            cumulative = ""
+            turns = receipt.get("work_turns")
+            if isinstance(turns, int) and not isinstance(turns, bool) and turns > 1:
+                tokens = receipt.get("work_tokens")
+                if isinstance(tokens, int) and not isinstance(tokens, bool):
+                    word = "at least" if receipt.get("work_tokens_at_least") else "about"
+                    cumulative = f" (turn {turns} of this work, {word} {tokens:,} tokens so far)"
+                else:
+                    cumulative = f" (turn {turns} of this work)"
+            return (f"next: the owner ended FAIL; the person decides{where}{cumulative}: to keep fixing in this "
+                    f"same work, put the fix in a file and run: {correct} — the next review then only checks "
+                    f"the open findings. To accept the result as it is or stop the work, run: {close}")
         return ("next: the owner is waiting for an answer; get the person's answer to owner_report, then run: "
                 f"{correct}; to stop the work instead, run: {close}")
     if state == "completed" and action in {None, "advance-completed"}:
@@ -153,11 +237,11 @@ def next_line(receipt, parented=None):
 
 
 def _parented(receipt, jobs):
-    """Open routes the launching session parents, or None.
+    """Open routes the launching session holds, or None.
 
     Counted only from the registry generation this launch already read while it is still
-    current, with the parent its own row names: nothing is read again and no identity is
-    looked up for it, so anything else leaves the line as it was."""
+    current, with the parent its own row names: the registry is not read again and no identity
+    is looked up for it, so anything else leaves the line as it was."""
     if (jobs is None or not isinstance(receipt, dict) or receipt.get("parent_next") != "end-turn"
             or (receipt.get("auto_resume") or {}).get("resume_at")):
         return None

@@ -38,7 +38,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness_behavior_scenarios as base  # noqa: E402
 from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
-from harness_behavior_cases_a import _carrying  # noqa: E402
+from harness_behavior_cases_a import UNFINISHED, _carrying, end_receipts, named_works, receipt_summary  # noqa: E402
 from harness_behavior_cases_e import (  # noqa: E402
     OwnerPublishRegisteredScenario, TERMINAL_STATES, fixture_model_id, fixture_models_conf, registry_rows,
     _base,
@@ -72,6 +72,21 @@ def resting_session_requests(run):
     return [r for r in run.main_requests() if "Dispatch metadata:" not in r["text"] and not side_request(r)]
 
 
+def wake_reading(first, attempt, route_id, marker, *, woke) -> dict:
+    """What the request that brought the first turn's end says about this work alone.
+
+    A wake is judged by the attempt's own receipts: the summary that is this route's and turn's, and what they
+    ask for (a start result is this start's alone).  Words of unfinished work count there and in every line of
+    the wake's newest input that names this work."""
+    work = (attempt, route_id or "", 1)
+    own = receipt_summary(first, *work) if woke else first["last_text"]
+    told = [line for line in first["last_text"].splitlines() if not woke or named_works(line) & {attempt, route_id}]
+    told += [word for words in end_receipts(first, *work) for word in words["unfinished"]]
+    return {"summary_in_wake": {name: name in own for name in (BLOCKER, "issues", "report.md", "route rt-", marker)},
+            "result_line": next((line for line in own.splitlines() if line.startswith("Result:")), ""),
+            "wake_has_dead_or_frame_words": [word for word in UNFINISHED if word in "\n".join(told)]}
+
+
 class UnitRouteScenario(OwnerPublishRegisteredScenario):
     name = "unit-route"
     summary = ("A unit route (`compose --start --unit qa/code-review`) starts one registered worker with no "
@@ -81,6 +96,10 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
     blocking = False   # the worker ends FAIL with its blocking findings instead of PASS
     report_head = PASS_HEAD   # the report's verdict line (the blocking scenario's closes a negative judgment)
     QUIET = 45         # seconds the woken session is watched for a further follow-up (blocking scenario)
+    unit_name = "qa/code-review"   # the unit the session opens, its compose arguments and the leg's worker type
+    unit_args: tuple = ()
+    worker_type = "review"
+    wake_marker = BLOCKER          # what the wake must carry (a review's blocking finding is its summary's item)
 
     def side_script(self, run):
         return None
@@ -118,7 +137,7 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
             if START in last and not any(r["reply"].get("shell") for r in earlier):
                 return Reply(shell=" ".join([
                     sys.executable, str(_base().SOURCE / "utilities" / "capability-route.py"), "compose", "--start",
-                    "--unit", "qa/code-review", "--pin", f"worker={run.harness}",
+                    "--unit", self.unit_name, *self.unit_args, "--pin", f"worker={run.harness}",
                     "--prompt-file", str(run.home.root / "brief.md"), "--cwd", str(run.home.workspace),
                     "--artifact-root", run.home.env["AGENT_ARTIFACT_ROOT"], "--unassigned",
                     "--slug", "hb-unit-route"]))
@@ -236,7 +255,7 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
         done = wait_for(lambda: (lambda rows: rows and rows[-1]["status"] in TERMINAL_STATES)(self.unit_rows()),
                         self.WAIT, 2)
         completed_at = time.time()
-        woke = wait_for(lambda: _carrying(resting_session_requests(run), BLOCKER, before), self.WAIT, 1)
+        woke = wait_for(lambda: _carrying(resting_session_requests(run), self.wake_marker, before), self.WAIT, 1)
         first = None
         run.wait_idle(8, 60)
         requests = resting_session_requests(run)
@@ -254,26 +273,22 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
         ev["worker_done"] = bool(done)
         # The summary reached the session either as a wake after it rested, or (when the worker ended before the
         # start command returned) inside the start result; both are the delivery. Which one is evidence.
-        carriers = woke or [r for r in requests if BLOCKER in r["text"]]
+        carriers = woke or [r for r in requests if self.wake_marker in r["text"]]
         ev["delivered_by"] = "wake" if woke else "start-receipt" if carriers else "none"
         if carriers:
             first = carriers[0]
             if woke:
                 ev["wake_seconds"] = round(first["at"] - completed_at, 1)
             ev["wake_request_tail"] = first["last_text"][-1800:]
-            ev["summary_in_wake"] = {name: name in first["text"] for name in
-                                     (BLOCKER, "issues", "report.md", "route rt-")}
+            ev.update(wake_reading(first, rows[-1]["attempt_id"] if rows else "", route.get("route_id"), self.wake_marker,
+                                   woke=bool(woke)))
             ev["next_action_ran"] = any(f"{NEXT}-42" in r["text"] for r in requests[requests.index(first):])
-        ok = (rows and len(rows) == 1 and rows[-1].get("worker_type") == "review"
+        ok = (rows and len(rows) == 1 and rows[-1].get("worker_type") == self.worker_type
               and rows[-1].get("workflow_completion") == "runtime-v1" and carriers
-              and ev["summary_in_wake"]["report.md"] and ev["summary_in_wake"][BLOCKER])
+              and ev["summary_in_wake"]["report.md"] and ev["summary_in_wake"][self.wake_marker])
         if self.blocking:
-            tail = first["last_text"] if carriers else ""
             ev["row_note"] = rows[-1].get("note") if rows else None
             ev["terminal_reading"] = self.terminal_reading(run, rows[-1], route) if rows and route else {}
-            ev["result_line"] = next((line for line in tail.splitlines() if line.startswith("Result:")), "")
-            ev["wake_has_dead_or_frame_words"] = [w for w in ("current frame results", "a failed frame", "compose-again",
-                                                              "inspect-done-failure") if w in tail]
             # The end is finished work, so nothing more is owed afterwards: the woken session answers in text
             # and its turn ends, so any later request of it is a follow-up the runtime pushed (watched for a while).
             wait_for(lambda: False, self.QUIET, 1)
@@ -285,7 +300,8 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
             ok = (ok and ev["route_closed"] and ev["row"]["failure_class"] == "pass"
                   and ev["row_note"] != "completed-review-blocking"
                   and (reading.get("verdict"), reading.get("assessment_verdict")) == ("PASS", "FAIL")
-                  and "completed with findings" in ev["result_line"] and not ev["wake_has_dead_or_frame_words"]
+                  and carriers and "completed with findings" in ev["result_line"]
+                  and not ev["wake_has_dead_or_frame_words"]
                   and not ev["followups_after_wake"]
                   and ev["start_route_after"].get("state") == "completed"
                   and not ev["start_route_after"].get("mentions_compose_again")
@@ -297,7 +313,7 @@ class UnitRouteScenario(OwnerPublishRegisteredScenario):
                  + (f" after {ev['wake_seconds']}s" if woke else ""))
         if not rows or not done:
             return "inconclusive"
-        return "pass" if ok and (ev.get("next_action_ran") or self.blocking) else "fail"
+        return "pass" if ok and (ev.get("next_action_ran") or self.blocking or self.wake_marker != BLOCKER) else "fail"
 
 
 class UnitRouteBlockingScenario(UnitRouteScenario):

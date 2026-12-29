@@ -26,6 +26,8 @@ import sys
 import time
 from typing import Iterator, Mapping
 from route_authority import linked_worktree_slice as is_linked_worktree_slice
+import process_row
+from process_row import process_namespace_identity, same_start
 
 from dispatch_contract_base import (
     _cancellation_quiescence_receipt_record, ARTIFACT_PROOF_RECEIPT,
@@ -50,6 +52,12 @@ from dispatch_contract_policy import (
 
 
 PARENT_EXTINCTION_TERMINAL_STATUSES = frozenset(("done", "killed", "cancelled"))
+
+
+def _macos() -> bool:
+    """macOS has no ``/proc``: ``process_row`` reads one process there, and this module judges it."""
+
+    return sys.platform == "darwin"
 
 
 def resolve_parent_extinction(
@@ -281,10 +289,12 @@ def resolve_parent_extinction(
 
 
 def process_start_ticks(pid: int) -> str | None:
-    """Return Linux proc start ticks for an exact PID identity."""
+    """The start token of an exact PID identity: Linux clock ticks, macOS epoch seconds."""
 
     if pid <= 0:
         return None
+    if _macos():
+        return _proc_observation(pid)[1] or None
     try:
         raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
         tail = raw[raw.rfind(")") + 2 :].split()
@@ -345,21 +355,16 @@ def pidfd_open(pid: int, flags: int = 0) -> int:
     return fd
 
 
-def process_namespace_identity(pid: int | str = "self") -> str | None:
-    """Return the PID namespace inode without treating an unreadable link as absence."""
-
-    try:
-        return os.readlink(f"/proc/{pid}/ns/pid")
-    except OSError:
-        return None
-
-
-LAUNCH_CGROUP_METADATA_KEYS = ("launch_cgroup_b64", "launch_cgroup_ns")
+LAUNCH_CGROUP_METADATA_KEYS = ("launch_cgroup_b64", "launch_cgroup_ns", "launch_user_ns")
+# macOS: a launchd coalition stands where a cgroup does (`process_row.coalition`).
+_COALITION_NAMESPACE = "coalition"
 
 
 def process_cgroup_namespace_identity(pid: int | str = "self") -> str | None:
     """The cgroup namespace inode; a cgroup path is only comparable from the same one."""
 
+    if _macos():
+        return _COALITION_NAMESPACE
     try:
         return os.readlink(f"/proc/{pid}/ns/cgroup")
     except OSError:
@@ -374,6 +379,9 @@ def _unified_cgroup_path(text: str) -> str:
 
 
 def process_unified_cgroup(pid: int | str) -> str:
+    if _macos():
+        coalition = process_row.coalition(int(pid))
+        return f"/{coalition}" if coalition else ""
     try:
         return _unified_cgroup_path((Path("/proc") / str(pid) / "cgroup").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -390,9 +398,35 @@ def launch_cgroup_values(path: str, namespace: str) -> dict[str, str]:
 
 
 def process_launch_cgroup(pid: int) -> dict[str, str]:
-    """Where a fenced, not-yet-released leader runs: its unified cgroup and the observer's cgroup namespace."""
+    """Where a fenced, not-yet-released leader runs: its unified cgroup, the observer's cgroup
+    namespace, and its own user namespace."""
 
-    return launch_cgroup_values(process_unified_cgroup(pid), process_cgroup_namespace_identity() or "")
+    values = launch_cgroup_values(process_unified_cgroup(pid), process_cgroup_namespace_identity() or "")
+    user_namespace = process_user_namespace_identity(pid)
+    return {**values, "launch_user_ns": user_namespace} if user_namespace else values
+
+
+def process_user_namespace_identity(pid: int | str = "self") -> str:
+    """The user namespace inode, or "" (macOS, or a process outside this observer's namespace)."""
+
+    try:
+        return os.readlink(f"/proc/{pid}/ns/user")
+    except OSError:
+        return ""
+
+
+def _outside_observer_user_namespace(entry: Path) -> bool:
+    """Whether this process's user namespace is neither this observer's nor one below it.
+
+    `uid_map` stays readable where `environ` is refused, and names the ids a namespace stands on
+    as this observer sees them. A namespace below this one can stand only on ids mapped here, so
+    one that stands on an id unmapped here (it reads 4294967295) encloses this one or is beside it."""
+
+    try:
+        lines = (entry / "uid_map").read_text(encoding="utf-8").splitlines()
+        return any(line.split()[1] == "4294967295" for line in lines)
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def _recorded_launch_cgroup(metadata) -> tuple[str, str]:
@@ -419,6 +453,9 @@ def _runtime_ancestry_proc_stat(pid: int) -> dict[str, int] | None:
     primitive unchanged" cannot mean a Python import of it. See the P2 dev
     log for this plan/reality mismatch)."""
 
+    if _macos():
+        found = process_row.observed(pid)[1]
+        return None if found is None else {"ppid": found["parent"], "start": int(found["start"])}
     try:
         raw = Path("/proc") / str(pid) / "stat"
         text = raw.read_text(encoding="utf-8", errors="replace")
@@ -434,6 +471,9 @@ def _runtime_ancestry_harness_process(pid: int) -> str | None:
     reimplementation, not an import)."""
 
     names = {"claude": "claude", "codex": "codex", "opencode": "opencode"}
+    if _macos():
+        argv0 = (process_row.argv(pid) or [b""])[0]
+        return names.get(os.path.basename(os.fsdecode(argv0)).lower())
     try:
         comm = (Path("/proc") / str(pid) / "comm").read_text().strip().lower()
     except OSError:
@@ -483,6 +523,8 @@ def process_state(pid: int) -> str | None:
 
     if pid <= 0:
         return None
+    if _macos():
+        return _proc_observation(pid)[2] or None
     try:
         raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
         tail = raw[raw.rfind(")") + 2 :].split()
@@ -519,7 +561,7 @@ def process_identity_disposition(pid: int, expected_start: str) -> str:
         return "dead"
     if visibility != "present":
         return "unresolved"
-    if actual_start != expected_start or state == "Z":
+    if not same_start(expected_start, actual_start) or state == "Z":
         return "dead"
     return "live"
 
@@ -848,6 +890,8 @@ def _current_observer_is_host_like() -> bool:
     classification is needed, not the full evidence dict.
     """
 
+    if _macos():
+        return True  # one process table, no PID namespaces
     nested = False
     try:
         for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
@@ -1101,18 +1145,27 @@ def process_launch_identity(pid: int) -> dict[str, str]:
     return values
 
 
+def _proc_absent() -> str:
+    """'missing' only where procfs itself is there; without it (macOS) absence is unproven."""
+
+    return "missing" if (Path("/proc") / "self").is_dir() else "inaccessible"
+
+
 def _proc_observation(pid: int) -> tuple[str, str, str]:
     """Return (visibility,start,state) while distinguishing absence from denial."""
 
+    if _macos():
+        visibility, found = process_row.observed(pid)
+        return (visibility, "", "") if found is None else (visibility, found["start"], found["state"])
     try:
         raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
     except FileNotFoundError:
-        return "missing", "", ""
+        return _proc_absent(), "", ""
     except PermissionError:
         return "inaccessible", "", ""
     except OSError as exc:
         if exc.errno in {errno.ENOENT, errno.ESRCH}:
-            return "missing", "", ""
+            return _proc_absent(), "", ""
         return "inaccessible", "", ""
     try:
         tail = raw[raw.rfind(")") + 2 :].split()
@@ -1180,6 +1233,8 @@ def process_group_observation(pgid: int) -> ProcessGroupObservation:
         # Batch observer pass (`process_table_scan_scope`): same verdict, one
         # walk shared by every group of the pass instead of one per call.
         return _process_group_from_scan(scan, pgid)
+    if _macos():
+        return _process_group_from_scan(_macos_group_scan(), pgid)
     members: list[tuple[int, str, str]] = []
     incomplete_reason = ""
     try:
@@ -1270,6 +1325,17 @@ class ProcessTableScan:
     error: str = ""
     tag_access_errors: tuple[tuple[int, str, str], ...] = ()
     tag_access_cgroups: tuple[tuple[tuple[int, str], str], ...] = ()
+    tag_access_ancestors: tuple[tuple[tuple[int, str], _TaggedAncestor], ...] = ()
+    tag_access_outside: frozenset[int] = frozenset()   # denied pids `_outside_observer_user_namespace`
+    taken: int | None = None      # `process_start_ticks` of a process born as the walk began
+
+
+def _start_token_now() -> int:
+    """What `process_start_ticks` would answer for a process born now."""
+
+    if _macos():
+        return int(time.time())
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK"))
 
 
 _PROCESS_TABLE_SCAN: contextvars.ContextVar = contextvars.ContextVar(
@@ -1291,6 +1357,8 @@ def scan_process_table() -> ProcessTableScan:
     attempt and is applied later, in `_tagged_descendants_from_scan`.
     """
 
+    if _macos():
+        return _scan_macos_process_table()
     prefix = f"{ATTEMPT_DESCENDANT_ENV}=".encode()
     by_attempt: dict[str, list[tuple[int, str, str]]] = {}
     by_pgid: dict[int, list[tuple[int, str, str]]] = {}
@@ -1298,6 +1366,9 @@ def scan_process_table() -> ProcessTableScan:
     group_errors: list[tuple[int, int | None, str]] = []
     tag_access_errors: list[tuple[int, str, str]] = []
     tag_access_cgroups: list[tuple[tuple[int, str], str]] = []
+    tag_access_ancestors: list[tuple[tuple[int, str], _TaggedAncestor]] = []
+    tag_access_outside: set[int] = set()
+    taken = _start_token_now()
     try:
         entries = tuple(Path("/proc").iterdir())
     except OSError as exc:
@@ -1364,6 +1435,11 @@ def scan_process_table() -> ProcessTableScan:
                     cgroup = _denied_process_cgroup(entry, stable_start)
                     if cgroup:
                         tag_access_cgroups.append(((pid, stable_start), cgroup))
+                    ancestor = _readable_tagged_ancestor(entry, stable_start)
+                    if ancestor is not None:
+                        tag_access_ancestors.append(((pid, stable_start), ancestor))
+                    if _outside_observer_user_namespace(entry):
+                        tag_access_outside.add(pid)
                 continue
             incomplete_reason = f"procfs-environ:{entry.name}:{exc.errno or 'error'}"
             continue
@@ -1381,11 +1457,94 @@ def scan_process_table() -> ProcessTableScan:
         tuple(group_errors),
         tag_access_errors=tuple(tag_access_errors),
         tag_access_cgroups=tuple(tag_access_cgroups),
+        tag_access_ancestors=tuple(tag_access_ancestors),
+        tag_access_outside=frozenset(tag_access_outside),
+        taken=taken,
     )
 
 
+_ORPHAN_UNOBSERVABLE = ":orphan-unobservable"
+
+
+def _macos_group_scan() -> ProcessTableScan:
+    taken = _start_token_now()
+    groups = process_row.process_groups()
+    if groups is None:
+        return ProcessTableScan({}, {}, error="process-list-unreadable")
+    return ProcessTableScan({}, {pgid: tuple(sorted(rows)) for pgid, rows in groups.items()}, taken=taken)
+
+
+def _scan_macos_process_table() -> ProcessTableScan:
+    """`scan_process_table` on macOS: the same index, read through `process_row`.
+
+    The kernel withholds the environment of Apple's own programs, so a tag comes from the
+    process's lineage (`process_row.lineage_environ`): its nearest live ancestor that shows
+    one. An Apple program under launchd, an orphan or launchd's own, is the one that cannot be
+    told. It is a denied environment, judged for each attempt by its start and its coalition
+    (`_denied_process_outside_attempt`).
+    """
+
+    scan = _macos_group_scan()
+    if scan.error:
+        return scan
+    prefix = f"{ATTEMPT_DESCENDANT_ENV}=".encode()
+    by_attempt: dict[str, list[tuple[int, str, str]]] = {}
+    denied: list[tuple[int, str, str]] = []
+    coalitions: list[tuple[tuple[int, str], str]] = []
+    for pid, start, state in sorted(member for rows in scan.members_by_pgid.values() for member in rows):
+        if not start or state == "Z":
+            continue  # another user's process, or one that ended
+        try:
+            entries = process_row.lineage_environ(pid)
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            denied.append((pid, start, f"process-environ:{pid}{_ORPHAN_UNOBSERVABLE}"))
+            coalitions.append(((pid, start), process_unified_cgroup(pid)))
+            continue
+        for item in dict.fromkeys(entries):
+            if item.startswith(prefix):
+                by_attempt.setdefault(item[len(prefix):].decode("utf-8", "replace"), []).append((pid, start, state))
+    return ProcessTableScan(
+        {tag: tuple(rows) for tag, rows in by_attempt.items()}, scan.members_by_pgid,
+        tag_access_errors=tuple(denied), tag_access_cgroups=tuple(coalitions), taken=scan.taken)
+
+
+def orphan_unobservable(observation: ProcessGroupObservation) -> bool:
+    """Whether only a macOS orphan that shows no environment keeps this tag scan from `empty`."""
+
+    return observation.state == "unverifiable" and observation.reason.endswith(_ORPHAN_UNOBSERVABLE)
+
+
+class _LazyProcessTableScan:
+    """A `ProcessTableScan` walked on first use, for a scope that may observe nothing.
+
+    An observe-only pass that has no attempt to read (an idle runner pass) must not
+    walk every ``/proc`` entry just for having opened the scope.
+
+    Such a pass also reads rows after its walk. Neither a process born since nor its
+    children can be in that walk, so it would read a running child as an ended
+    attempt; asking about one walks again."""
+
+    def __init__(self):
+        self._scan = None
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if self._scan is None:
+            self._scan = scan_process_table()
+        return getattr(self._scan, name)
+
+    def walk_again_for_births(self, starts):
+        taken = self.taken
+        if taken is not None and any(
+                value.isdigit() and taken <= int(value) <= _start_token_now() for value in starts):
+            self._scan = scan_process_table()
+
+
 @contextmanager
-def process_table_scan_scope(*, fresh=False):
+def process_table_scan_scope(*, fresh=False, lazy=False):
     """Observe-only batch path: one ``/proc`` walk for observations in one scope.
 
     `attempt_tagged_descendants` and `process_group_observation` are single-shot
@@ -1396,19 +1555,42 @@ def process_table_scan_scope(*, fresh=False):
     with the same populated / unverifiable / empty verdict per attempt or group;
     the walk is dropped on exit, so the next pass reads ``/proc`` again. Only
     observe-only passes may hold this scope: a caller that waits for a process
-    to disappear must stay outside it, which every existing quiescence caller
-    does. A nested scope joins the enclosing pass unless it asks for a fresh
-    observation between cleanup effects.
+    to disappear must stay outside it (`process_table_scan_outside`). A nested
+    scope joins the enclosing pass unless it asks for a fresh observation between
+    cleanup effects. ``lazy`` takes the walk on the first observation instead of on
+    entry, so a pass that observes nothing walks nothing.
     """
 
     if not fresh and _PROCESS_TABLE_SCAN.get() is not None:
         yield
         return
-    token = _PROCESS_TABLE_SCAN.set(scan_process_table())
+    token = _PROCESS_TABLE_SCAN.set(_LazyProcessTableScan() if lazy else scan_process_table())
     try:
         yield
     finally:
         _PROCESS_TABLE_SCAN.reset(token)
+
+
+@contextmanager
+def process_table_scan_outside():
+    """Read ``/proc`` call by call, even when an observer's pass holds a shared walk.
+
+    For work that signals or closes on what it reads: it has to see a process that
+    ended, or was born, a moment ago."""
+
+    token = _PROCESS_TABLE_SCAN.set(None)
+    try:
+        yield
+    finally:
+        _PROCESS_TABLE_SCAN.reset(token)
+
+
+def _walk_again_for_births(*starts: str) -> None:
+    """Before a shared observer walk answers for a process: see `_LazyProcessTableScan`."""
+
+    scan = _PROCESS_TABLE_SCAN.get()
+    if isinstance(scan, _LazyProcessTableScan):
+        scan.walk_again_for_births(starts)
 
 
 def _tag_scan_authority(metadata: dict[str, str], host_complete: bool) -> bool:
@@ -1427,7 +1609,7 @@ def _tag_scan_authority(metadata: dict[str, str], host_complete: bool) -> bool:
 
 def _tagged_descendants_from_scan(
     scan: ProcessTableScan, metadata: dict[str, str], attempt_id: str,
-    *, host_complete: bool = False, preserved=frozenset(),
+    *, host_complete: bool = False, preserved=frozenset(), told=frozenset(),
 ) -> ProcessGroupObservation:
     if scan.error:
         return ProcessGroupObservation("unverifiable", reason=scan.error)
@@ -1445,13 +1627,20 @@ def _tagged_descendants_from_scan(
             "unverifiable", (), "observer-namespace-mismatch"
         )
     cgroups = dict(scan.tag_access_cgroups)
-    access_reason = next((reason for pid, start, reason in scan.tag_access_errors
-                          if pid not in excluded_pids and not _denied_process_outside_attempt(
-                              start, metadata, host_complete=host_complete,
-                              cgroup=cgroups.get((pid, start), ""))), "")
-    if access_reason:
-        return ProcessGroupObservation("unverifiable", (), access_reason)
+    ancestors = dict(scan.tag_access_ancestors)
+    blocking = [(pid, reason) for pid, start, reason in scan.tag_access_errors
+                if pid not in excluded_pids and (pid, start) not in told and not _denied_process_outside_attempt(
+                    start, metadata, host_complete=host_complete,
+                    cgroup=cgroups.get((pid, start), ""), ancestor=ancestors.get((pid, start)),
+                    outside=pid in scan.tag_access_outside)]
+    if blocking:
+        return ProcessGroupObservation("unverifiable", (), blocking[0][1], _blocker_word(blocking))
     return ProcessGroupObservation("empty")
+
+
+def _blocker_word(blocking: list[tuple[int, str]]) -> str:
+    """`blocker_pid=<pid>` of the first denied environment the verdict kept, `+<n>` for the rest."""
+    return f"blocker_pid={blocking[0][0]}" + (f"+{len(blocking) - 1}" if len(blocking) > 1 else "")
 
 
 def _process_group_from_scan(scan: ProcessTableScan, pgid: int) -> ProcessGroupObservation:
@@ -1510,7 +1699,8 @@ def _in_user_manager_scope(entry: Path) -> bool:
 
 def _tag_access_observation(entry: Path, start: str = "") -> tuple[str, str]:
     """Only another UID, a fork across a UID boundary, the user's service manager scope, or an
-    adjacent stable birth observation may exclude denial."""
+    adjacent stable birth observation may exclude denial here; the per-attempt rules of
+    `_denied_process_outside_attempt` read the stable birth, cgroup and nearest readable ancestor."""
     try:
         if entry.stat().st_uid != os.getuid():
             return "", ""
@@ -1553,13 +1743,129 @@ def _denied_process_cgroup(entry: Path, stable_start: str) -> str:
     return path if current == stable_start else ""
 
 
+_TAGGED_ANCESTOR_HOPS = 16
+# Hearting's own child subreapers. With a PID-namespace init they are the parents that may
+# hold an adopted orphan, whose environment came from a dead parent and not from them.
+# `tools/release/first-journey.py` also sets one, as `python3 -c`, so no name catches it;
+# it runs with `clean_env`, which carries no attempt tag, so the tag condition stops there.
+_SUBREAPER_SCRIPTS = frozenset({
+    "model-worker-governor.py", "verification-background-lease.py", "worktree-cleanup.py",
+    "gitinfo.py",
+})
+
+
+@dataclass(frozen=True)
+class _TaggedAncestor:
+    """The nearest readable ancestor of a denied same-UID process: start ticks, attempt tags, environment."""
+
+    start: int
+    tags: frozenset[str]
+    environ: bytes
+
+
+def _stat_fields(path: Path) -> list[str]:
+    raw = (path / "stat").read_text(encoding="utf-8")
+    return raw[raw.rfind(")") + 2:].split()
+
+
+def _walk_stat(path: Path) -> list[str]:
+    """`stat` fields of a process on the ancestor walk; a zombie or exiting one ends the walk.
+
+    Its environment reads EACCES like a denied process's, but it no longer holds its children."""
+
+    fields = _stat_fields(path)
+    if fields[0] == "Z" or int(fields[6]) & 0x4:  # PF_EXITING
+        raise ProcessLookupError(path.name)
+    return fields
+
+
+def _may_hold_adopted_orphan(path: Path) -> bool:
+    """A PID-namespace init or a Hearting subreaper may be a process's adopter instead of its forker."""
+
+    status = (path / "status").read_text(encoding="utf-8")
+    nspid = next(line.split()[1:] for line in status.splitlines() if line.startswith("NSpid:"))
+    if not nspid or nspid[-1] == "1":
+        return True
+    argv = (path / "cmdline").read_bytes().split(b"\0")
+    head = argv[:argv.index(b"--")] if b"--" in argv else argv
+    return any(Path(arg.decode("utf-8", "replace")).name in _SUBREAPER_SCRIPTS for arg in head)
+
+
+def _readable_tagged_ancestor(entry: Path, stable_start: str) -> _TaggedAncestor | None:
+    """The nearest readable ancestor of a denied same-UID process, or None.
+
+    Walks the live parent chain over denied same-UID parents only, at most 16 hops. Every hop
+    needs ppid > 1, a parent directory owned by this UID, a parent no younger than its child,
+    the child's start ticks unchanged, and neither of them a zombie or exiting
+    (`_walk_stat`). No parent on the walk, the readable one included, may be one that could
+    have adopted the child (`_may_hold_adopted_orphan`). The first readable parent counts only
+    if its start ticks and the child's ppid read the same again after its environment. Any
+    failed read or mismatch is None. It names no attempt; `_younger_other_attempt_ancestor`
+    judges it.
+    """
+
+    if not stable_start.isdigit():
+        return None
+    prefix = f"{ATTEMPT_DESCENDANT_ENV}=".encode()
+    child, child_start = entry, int(stable_start)
+    try:
+        for _hop in range(_TAGGED_ANCESTOR_HOPS):
+            fields = _walk_stat(child)
+            ppid = int(fields[1])
+            if int(fields[19]) != child_start or ppid <= 1:
+                return None
+            parent = entry.parent / str(ppid)
+            parent_start = int(_walk_stat(parent)[19])
+            if (parent_start > child_start or parent.stat().st_uid != os.getuid()
+                    or _may_hold_adopted_orphan(parent)):
+                return None
+            try:
+                environ = (parent / "environ").read_bytes()
+            except PermissionError:
+                child, child_start = parent, parent_start
+                continue
+            again = _walk_stat(child)
+            if (int(_walk_stat(parent)[19]) != parent_start or int(again[1]) != ppid
+                    or int(again[19]) != child_start):
+                return None
+            tags = frozenset(item[len(prefix):].decode("utf-8", "replace")
+                             for item in environ.split(b"\0") if item.startswith(prefix))
+            return _TaggedAncestor(parent_start, tags, environ)
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    return None
+
+
+def _younger_other_attempt_ancestor(ancestor: _TaggedAncestor | None, metadata: dict[str, str]) -> bool:
+    """The denied process hangs, over denied parents only, under another attempt's process born
+    after this exact local child.
+
+    An environment passes from parent to child only, and this child's own ancestors are older
+    than it, so the denied process cannot carry this attempt's tag. The ancestor must carry
+    only non-empty tags, none of them this attempt's, and name this attempt nowhere in its
+    environment, so a worker this attempt launched (`AGENT_DISPATCH_PARENT_ATTEMPT_ID`) is not
+    one."""
+
+    attempt_id = metadata.get("attempt_id", "")
+    origin = metadata.get("pid_start", "")
+    return bool(ancestor is not None and attempt_id and isinstance(origin, str) and origin.isdigit()
+                and ancestor.tags and all(ancestor.tags)
+                and attempt_id.encode() not in ancestor.environ
+                and ancestor.start > int(origin)
+                and attempt_scan_namespace_authority(metadata))
+
+
 def _service_cgroup_outside_launch(cgroup: str, metadata) -> bool:
-    """A denied process in a systemd service unit disjoint from the recorded launch cgroup is not a descendant."""
+    """A denied process in a systemd service unit disjoint from the recorded launch cgroup is not a descendant.
+
+    macOS: neither is one in another coalition; a descendant never leaves its launchd job's or application's."""
 
     launch, namespace = _recorded_launch_cgroup(metadata)
     if not (launch and cgroup.startswith("/") and namespace
             and process_cgroup_namespace_identity() == namespace):
         return False
+    if namespace == _COALITION_NAMESPACE:
+        return cgroup != launch
     if not cgroup.rstrip("/").rsplit("/", 1)[-1].endswith(".service"):
         return False
 
@@ -1569,11 +1875,32 @@ def _service_cgroup_outside_launch(cgroup: str, metadata) -> bool:
     return not inside(launch, cgroup) and not inside(cgroup, launch)
 
 
+def _outside_launch_user_namespace(outside: bool, metadata) -> bool:
+    """A process outside this observer's user namespace is no descendant of an attempt launched in that same one.
+
+    A process enters only namespaces below its own and never comes back up (user_namespaces(7)).
+    An attempt launched outside and judged from inside records another namespace, so it still waits."""
+
+    return bool(outside and metadata.get("launch_user_ns")
+                and metadata["launch_user_ns"] == process_user_namespace_identity())
+
+
+def _lineage_empty_fact(metadata: dict[str, str]) -> bool:
+    """The exact gone leader, a subreaper governor, saw no child left (ECHILD) and was never respawned."""
+    pid, start = metadata.get("pid", ""), metadata.get("pid_start", "")
+    return bool(pid.isdigit() and start.isdigit() and metadata.get("lineage_empty") == f"{pid}:{start}"
+                and not metadata.get("owner_identity_lineage") and attempt_scan_namespace_authority(metadata)
+                and local_identity_namespace_authority(metadata) and process_start_ticks(int(pid)) != start)
+
+
 def _denied_process_outside_attempt(
-    start: str, metadata: dict[str, str], *, host_complete=False, cgroup: str = ""
+    start: str, metadata: dict[str, str], *, host_complete=False, cgroup: str = "",
+    ancestor: _TaggedAncestor | None = None, outside: bool = False,
 ) -> bool:
-    """A denied process born before this exact local child, or running in a systemd service
-    unit disjoint from the cgroup recorded at launch, is not its descendant."""
+    """A denied process born before this exact local child, running in a systemd service
+    unit disjoint from the cgroup recorded at launch, living outside the user namespace recorded
+    at launch (`_outside_launch_user_namespace`), or hanging under another attempt's
+    process born after that child (`_younger_other_attempt_ancestor`), is not its descendant."""
     if not metadata.get('pid') and metadata.get('launch_outcome') in {'never-launched', 'reaped-before-publish'}:
         return True  # atomic fenced outcome: no payload could create a descendant
     if (metadata.get("launch_claimed") == "0"
@@ -1588,7 +1915,13 @@ def _denied_process_outside_attempt(
         # environment passes from parent to child only, so no process born since
         # can carry this attempt's tag. Readable tags still answer `live`.
         return True
+    if _lineage_empty_fact(metadata):
+        return True
     if _service_cgroup_outside_launch(cgroup, metadata):
+        return True
+    if _outside_launch_user_namespace(outside, metadata):
+        return True
+    if _younger_other_attempt_ancestor(ancestor, metadata):
         return True
     origin = metadata.get("pid_start", "")
     authority = attempt_scan_namespace_authority(metadata) or (
@@ -1599,7 +1932,7 @@ def _denied_process_outside_attempt(
 
 
 def attempt_tagged_descendants(
-    metadata: dict[str, str], *, host_complete: bool = False, preserved=frozenset()
+    metadata: dict[str, str], *, host_complete: bool = False, preserved=frozenset(), told=frozenset()
 ) -> ProcessGroupObservation:
     """Find live processes still tagged with this attempt, whatever group they left.
 
@@ -1613,26 +1946,35 @@ def attempt_tagged_descendants(
     from anywhere else the tagged processes may simply be invisible, so that
     case is ``unverifiable`` rather than a false death. Only a verified different
     UID, a fork by a live parent under another real UID (`_forked_across_uid_boundary`),
-    an adjacent stable birth earlier than this exact local child, or a systemd
+    an adjacent stable birth earlier than this exact local child, a systemd
     `.service` unit disjoint from the cgroup recorded at launch (`launch_cgroup_b64`,
-    same cgroup namespace), excludes a denied environment. Readable positive tags always win. ``host_complete`` is used only once the
+    same cgroup namespace), a user namespace outside the one recorded at launch when this observer
+    is in that same one (`launch_user_ns`), or a nearest readable ancestor, reached over denied same-UID
+    parents, that carries another attempt's tag, names this attempt nowhere and was born after
+    this exact local child, when no process on that walk, the ancestor included, is a zombie,
+    is exiting or could have adopted it (`_readable_tagged_ancestor`), excludes a denied environment. Readable positive tags always win. ``host_complete`` is used only once the
     recorded namespaces are extinct (`attempt_process_quiescence`): then a
     complete walk by a host-like observer, which sees every namespace, is the
     one that may answer ``empty``.
     ``preserved`` excludes only already classified exact PID/start positives;
     the existing completeness and denied-environment checks still prove absence.
     Whole-attempt callers leave it empty.
+    ``told`` (macOS) names exact members of this attempt's own process group: the group
+    already says whose they are, so an unread environment among them leaves nothing unknown.
     """
 
     attempt_id = metadata.get("attempt_id", "")
     if not attempt_id:
         return ProcessGroupObservation("unverifiable", reason="attempt-id-missing")
+    _walk_again_for_births(metadata.get("pid_start", ""), metadata.get("pid_host_start", ""))
     scan = _PROCESS_TABLE_SCAN.get()
+    if scan is None and _macos():
+        scan = scan_process_table()
     if scan is not None:
         # Batch observer pass (`process_table_scan_scope`): same verdict, one
         # walk shared by every attempt of the pass instead of one per call.
         return _tagged_descendants_from_scan(
-            scan, metadata, attempt_id, host_complete=host_complete, preserved=preserved
+            scan, metadata, attempt_id, host_complete=host_complete, preserved=preserved, told=told
         )
     tag = f"{ATTEMPT_DESCENDANT_ENV}={attempt_id}".encode()
     # SD-OPEN-47 (H7-b): a child's liveness is its own process set. The
@@ -1672,7 +2014,10 @@ def attempt_tagged_descendants(
                     continue
                 stable_start, reason = _tag_access_observation(entry, start)
                 if reason:
-                    access_errors.append((stable_start, reason, _denied_process_cgroup(entry, stable_start)))
+                    access_errors.append((int(entry.name), stable_start, reason,
+                                          _denied_process_cgroup(entry, stable_start),
+                                          _readable_tagged_ancestor(entry, stable_start),
+                                          _outside_observer_user_namespace(entry)))
                 continue
             incomplete_reason = f"procfs-environ:{entry.name}:{exc.errno or 'error'}"
             continue
@@ -1692,10 +2037,11 @@ def attempt_tagged_descendants(
         return ProcessGroupObservation(
             "unverifiable", (), "observer-namespace-mismatch"
         )
-    access_reason = next((reason for start, reason, cgroup in access_errors if not _denied_process_outside_attempt(
-        start, metadata, host_complete=host_complete, cgroup=cgroup)), '')
-    if access_reason:
-        return ProcessGroupObservation('unverifiable', (), access_reason)
+    blocking = [(pid, reason) for pid, start, reason, cgroup, ancestor, outside in access_errors
+                if not _denied_process_outside_attempt(
+                    start, metadata, host_complete=host_complete, cgroup=cgroup, ancestor=ancestor, outside=outside)]
+    if blocking:
+        return ProcessGroupObservation('unverifiable', (), blocking[0][1], _blocker_word(blocking))
     return ProcessGroupObservation("empty")
 
 
@@ -1706,6 +2052,26 @@ _ATTEMPT_CARRIER_SCRIPTS = frozenset({
     "dispatch-orphan-watch.py", "dispatch-progress.py", "dispatch-reap-watch.py",
     "dispatch-session-sweep.py", "dispatch-owner-rewake.py", "peer-steward.py",
 })
+
+
+def _process_command(pid: int) -> tuple[bytes, str]:
+    """``(argument words, kernel name)`` of one process; OSError when unread."""
+
+    if _macos():
+        argv = process_row.argv(pid)
+        if argv is None:
+            raise FileNotFoundError(pid) if process_row.observed(pid)[0] == "missing" else PermissionError(pid)
+        return b"\0".join(argv)[:8192], os.path.basename(os.fsdecode(argv[0])) if argv else ""
+    proc = Path("/proc") / str(pid)
+    return (proc / "cmdline").read_bytes()[:8192], (proc / "comm").read_text(encoding="utf-8").strip()
+
+
+def process_environ(pid: int) -> list[bytes]:
+    """One process's environment entries; FileNotFoundError when it is gone, OSError when unread."""
+
+    if _macos():
+        return process_row.lineage_environ(pid)
+    return Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
 
 
 def attempt_execution_observation(metadata: dict[str, str]) -> AttemptExecutionObservation:
@@ -1737,10 +2103,8 @@ def attempt_execution_observation(metadata: dict[str, str]) -> AttemptExecutionO
         if process_start_ticks(pid) != expected_start:
             uncertain = uncertain or "attempt-process-identity-changed"
             continue
-        proc = Path("/proc") / str(pid)
         try:
-            raw = (proc / "cmdline").read_bytes()[:8192]
-            comm = (proc / "comm").read_text(encoding="utf-8").strip()
+            raw, comm = _process_command(pid)
         except FileNotFoundError:
             uncertain = uncertain or "attempt-process-disappeared-during-observation"
             continue
@@ -2361,7 +2725,7 @@ def _attempt_process_quiescence(
                 _cleanup_receipt_reason(metadata) and not _settled_cleanup_receipt(metadata)))
         ):
             return result
-        return ProcessQuiescence("unverifiable", "attempt-descendant-unverifiable")
+        return ProcessQuiescence("unverifiable", "attempt-descendant-unverifiable", blocker=probe.blocker)
     return result
 
 
@@ -2492,6 +2856,7 @@ def _attempt_process_quiescence_impl(metadata: dict[str, str]) -> ProcessQuiesce
             if not group_is_owned:
                 unresolved.append(f"{source}-process-group-identity-unverifiable")
                 continue
+            _walk_again_for_births(expected_start)
             group = process_group_observation(group_id)
             live_members = [member for member in group.members if member[2] != "Z"]
             if live_members:
@@ -2522,6 +2887,7 @@ def _attempt_process_quiescence_impl(metadata: dict[str, str]) -> ProcessQuiesce
             if not group_is_owned:
                 unresolved.append(f"{source}-process-group-identity-unverifiable")
                 continue
+            _walk_again_for_births(expected_start)
             group = process_group_observation(group_id)
             live_members = [
                 member
@@ -2603,6 +2969,7 @@ def observed_attempt_liveness(
         reason=reason,
         process_state=process.state,
         process_reason=process.reason,
+        blocker=getattr(process, "blocker", ""),
     )
 
 

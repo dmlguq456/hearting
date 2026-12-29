@@ -6,10 +6,12 @@ person's own words and the one-line goal it was cut from reached no owner or
 worker unless a frame-review answer happened to sit on that same route. Two
 values now travel with every route, neither of them part of its identity:
 
-- `intent`, `scope`, `not_doing`, `done`: the agent's leading `의도:` / `범위:` /
-  `안 할 것:` / `완료:` lines (or `Intent:` / `Scope:` / `Not doing:` / `Done:`)
-  of the prompt file, read again from the sealed `work_request.text` whenever
-  needed. With no intent line the request's first sentence is a marked draft.
+- `intent`, `why`, `scope`, `not_doing`, `done`: the agent's leading `의도:` /
+  `왜:` / `범위:` / `안 할 것:` / `완료:` lines (or `Intent:` / `Why:` / `Scope:` /
+  `Not doing:` / `Done:`) of the prompt file, read again from the sealed
+  `work_request.text` whenever needed. With no intent line the request's first
+  sentence is a marked draft. `why` is what the result is for; the agent marks
+  it `(짐작)` / `(assumed)` when it is a reading and not the person's words.
 - `original`: the person's words explicitly quoted in this route's task, with
   credentials masked. A recent session utterance alone cannot establish that
   it belongs to this task. The optional quotation is stored once in
@@ -22,6 +24,7 @@ record and a carrier, never a gate or a required input.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -33,11 +36,10 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 MAX_ORIGINAL_CHARS = 600
-MAX_LINE_CHARS = 300
-MAX_NOT_DOING = 3
 RECORD_SCHEMA = "work_intent_original_v1"
 _LABELS = {
     "intent": ("의도", "intent", "goal"),
+    "why": ("왜", "이유", "목적", "why", "purpose"),
     "scope": ("범위", "scope"),
     "not_doing": ("안 할 것", "하지 않을 것", "not doing", "non-goals", "out of scope"),
     "done": ("완료", "done", "done when"),
@@ -49,6 +51,10 @@ _APPROVAL = re.compile(
     r"^\s*(?:진행(?:해|해요|하자|해\s*줘|해\s*주세요)?|계속(?:해)?|네|예|응|ㅇㅇ|좋아(?:요)?|그래|오케이"
     r"|ok(?:ay)?|yes|y|proceed|go(?:\s+ahead)?|continue|lgtm)\s*(?:[(（](?:권장|recommended)[)）])?\s*[.!~]*\s*$",
     re.I)
+_NOTICE_CONTINUATION = re.compile(
+    r"\s*(?:(?:하던\s*)?(?:일|작업)(?:을|은)?\s*|작업\s*하던\s*거\s*)?"
+    r"(?:이어서|재개|작업)\s*(?:해(?:요|\s*줘|\s*주세요)?|하자)\s*[.!~]*\s*"
+)
 # Credentials a pasted prompt may carry. URL userinfo and Bearer values are masked by
 # `attempt_view.sanitize`; `sk-` keys as in `codex_parent_completion_replay._stderr_summary`;
 # the token prefixes as in `tools/install/extensions.py` SECRET_PATTERNS.
@@ -86,9 +92,9 @@ _SECRET_ASSIGNMENT = re.compile(
     r"|((?:비밀번호|패스워드)\s*(?:는|은|:|=)\s*)[\x21-\x7e]{4,}")
 
 
-def _line(value, cap=MAX_LINE_CHARS) -> str:
+def _line(value, cap=None) -> str:
     text = " ".join(str(value or "").split())
-    return text if len(text) <= cap else text[:cap - 1].rstrip() + "…"
+    return text if cap is None or len(text) <= cap else text[:cap - 1].rstrip() + "…"
 
 
 def _label(raw: str) -> str | None:
@@ -107,32 +113,68 @@ def original_work_request(text: str) -> str:
     return text or ""
 
 
-def _split_header(text: str) -> tuple[dict, str]:
-    """The leading label lines of a prompt file and the text after them."""
-    text = original_work_request(text)
+# How far into a prompt file the header may start: a title or the person's
+# words can precede it, but a label block buried in the body is not a header.
+_HEADER_SEARCH_LINES = 40
+
+
+def _label_block(lines: list[str], start: int) -> tuple[dict, int]:
+    """The label lines of one block from `lines[start]`, and where its text resumes.
+
+    Blank lines between label lines do not end the block (a header written as
+    `의도:` / blank / `왜:` is still one block); the first other line does.
+    The returned index is just after the block's last label line, so the text
+    after the block keeps the blank lines that followed it.
+    """
     found: dict = {}
-    lines = (text or "").splitlines()
-    index = 0
-    for index, raw in enumerate(lines):
+    last = start - 1
+    index = start
+    while index < len(lines):
+        raw = lines[index]
         if not raw.strip():
-            if found:
-                break
+            index += 1
             continue
         match = _HEADER.match(raw)
         name = _label(match["label"]) if match else None
         if name is None:
             break
+        last = index
+        index += 1
         value = (match["value"] or "").replace("**", "").strip()
         if not value:
             continue
         if name == "not_doing":
             items = [_line(part) for part in re.split(r"\s*[;；]\s*", value) if part.strip()]
-            found["not_doing"] = (found.get("not_doing", []) + items)[:MAX_NOT_DOING]
+            found["not_doing"] = found.get("not_doing", []) + items
         elif name not in found:
             found[name] = _line(value)
-    else:
-        index = len(lines)
-    return found, "\n".join(lines[index:]) if found else (text or "")
+    return found, last + 1
+
+
+def _split_header(text: str) -> tuple[dict, str]:
+    """The label lines of a prompt file and the text around them.
+
+    A file that opens with its label lines keeps the reading it had. One that
+    opens with a title or the person's words keeps those lines in the returned
+    text, and its first label block starting within the first 40 lines is the
+    header instead. With no such block the whole text is the returned text.
+    """
+    text = original_work_request(text)
+    lines = (text or "").splitlines()
+    leading = next((i for i, raw in enumerate(lines) if raw.strip()), 0)
+    found, index = _label_block(lines, leading)
+    if found:
+        return found, "\n".join(lines[index:])
+    for start, raw in enumerate(lines[:_HEADER_SEARCH_LINES]):
+        if not raw.strip():
+            continue
+        match = _HEADER.match(raw)
+        if match and _label(match["label"]) is not None:
+            found, index = _label_block(lines, start)
+            if found:
+                return found, "\n".join(lines[:start] + lines[index:])
+            break
+    return {}, text or ""
 
 
 def parse_header(text: str) -> dict:
@@ -400,6 +442,164 @@ def read_original(route) -> str:
     return text if isinstance(text, str) and text == _task_quotation(route) else ""
 
 
+def _read_intent_record(route) -> dict:
+    path = record_path(route)
+    if path is None:
+        raise ValueError("unknown route intent record")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if not Path(route["artifact_root"]).is_dir():
+            raise
+        return {}
+    if record.get("schema") != RECORD_SCHEMA or record.get("route_id") != route["route_id"]:
+        raise ValueError("unbound route intent record")
+    return record
+
+
+def read_start_notice(route) -> dict:
+    if route.get("route_plan") or route.get("capability") in {"unit", "route-frame"}:
+        return {}
+    try:
+        notice = _read_intent_record(route).get("start_notice")
+        return notice if isinstance(notice, dict) and isinstance(notice.get("intent"), str) else {}
+    except (AttributeError, OSError, ValueError):
+        return {}
+
+
+def _prior_start_notice(who, route_id, turn_at):
+    """Return the previous turn's notice cutoff and the routes composed in this turn."""
+    from fleet import route_chain
+
+    first_compose = {}
+    for row in route_chain.read_tail(who.harness, who.session_id, max_bytes=None):
+        if row.get("event") == "compose" and -math.inf < row.get("ts", math.nan) < math.inf:
+            first_compose.setdefault(row["route_id"], row)
+    if route_id not in first_compose:
+        raise ValueError("compose history missing this route")
+    same_turn = {rid for rid, row in first_compose.items() if row["ts"] >= turn_at}
+    same_turn.add(route_id)
+    for row in sorted(first_compose.values(), key=lambda item: item["ts"], reverse=True):
+        if row["route_id"] in same_turn or row.get("capability") in {"unit", "route-frame"} or row.get("shape") == "direct":
+            continue
+        try:
+            notice = _read_intent_record(row).get("start_notice")
+            when = datetime.fromisoformat(notice["at"]).timestamp() if notice else 0
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            continue  # A past record can outlive its work folder.
+        if 0 < when < turn_at:
+            return when, same_turn
+    return 0, same_turn
+
+
+def _bare_start_approval(text):
+    return _APPROVAL.fullmatch(text) or _NOTICE_CONTINUATION.fullmatch(text)
+
+
+def unconfirmed_start_notice(route, started, jobs, *, writes_source, t=None):
+    """Observe a fresh launch after it finishes; return one replacement line and its stop guidance."""
+    import session_tidy
+    from route_plan import frame_legs
+    from session_identity import identity
+
+    if (session_tidy.is_worker() or os.environ.get("AGENT_DISPATCH_ATTEMPT_ID")
+            or route["capability"] in {"unit", "route-frame"} or route.get("route_plan") or frame_legs(route)
+            or started.get("route_id") != route["route_id"] or started.get("owner_started") is not True):
+        return "", {}
+    launch = next((leg for leg in started["launches"] if leg.get("attempt_id") == started.get("owner_attempt_id")
+                   and leg.get("exit_code") == 0 and "child_spawned=1" in leg["receipt"].splitlines()), None)
+    who = identity()
+    key = session_tidy._native_session_key(who.harness, who.session_id) if who.known else ""
+    if not launch or not key:
+        return "", {}
+
+    from fleet import titles
+    from human_wait_state import message_questions
+    turn = session_tidy.read_json(session_tidy.state_root() / "prompt-seq" / f"{key}.json")
+    if (not turn or (turn.get("harness"), turn.get("sid"), turn.get("source")) != (who.harness, who.session_id, "real")
+            or not turn.get("request_excerpt") or _bare_start_approval(turn["request_excerpt"])
+            or not 0 < turn["at"] <= launch["started_at"]):
+        return "", {}
+    prompts = [row for row in titles.read_timeline(who.session_id, harness=who.harness) if row["kind"] == "prompt"]
+    if not prompts or not (prompts[-1].get("seq") == turn["seq"] and prompts[-1]["at"] == turn["at"]
+                           and prompts[-1].get("said") is True and prompts[-1].get("answer") is False):
+        return "", {}
+    questions, state = message_questions(who.harness, who.session_id)
+    if state != "ok":
+        return "", {}
+    proceed = {"진행", "진행(권장)", "진행 (권장)", "proceed", "proceed (recommended)"}
+    approved_at = 0
+    for question in questions.values():
+        completion = question.get("completion") or {}
+        if question.get("lifecycle") != "answered" or completion.get("answer", "").casefold() not in proceed:
+            continue
+        choices = {choice.casefold() for choice in question["detail"]["questions"][0]["choices"]}
+        if {"수정", "중단"} <= choices or {"edit", "stop"} <= choices:
+            approved_at = max(approved_at, completion["at"])
+    request = (route.get("work_request") or {}).get("text")
+    if turn["at"] <= approved_at or not request:
+        return "", {}
+    try:
+        prior_notice, same_turn = _prior_start_notice(who, route["route_id"], turn["at"])
+        record = _read_intent_record(route)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return "", {}
+    if "start_notice" in record:
+        return "", {}
+    cutoff = max(approved_at, prior_notice)
+
+    def normalized(text):
+        return re.sub(r'''[\s"“”「」'*`.,!?~…]+''', "", text)
+
+    task = normalized(request)
+    quoted = False
+    for row in reversed(prompts):
+        if row["at"] <= cutoff:
+            break
+        if row.get("said") is not True or row.get("answer") is not False:
+            continue
+        text = turn["request_excerpt"] if row["seq"] == turn["seq"] else row["text"]
+        if _bare_start_approval(text):
+            continue
+        words = normalized(text)
+        size = 12 if len(words) >= 17 else max(5, (7 * len(words) + 9) // 10)
+        quoted = any(words[i:i + size] in task for i in range(len(words) - size + 1))
+        if quoted:
+            break
+    if not quoted:
+        from dispatch_supervision import open_route_count, registry_view
+        if open_route_count(registry_view(jobs), who.session_id, excluding=same_turn) != 0:
+            return "", {}
+
+    intent = _line(redact_secrets(draft(request).get("intent", "")), 300).rstrip(".。")
+    if not intent:
+        return "", {}
+    from capability_route_base import atomic_write
+    from work_start import _close_command
+    t = t or ui_translator()
+    folder = started.get("worktree") or {}
+    suffix = ""
+    other_write_roots = any(line.startswith("execution_access_roots=") and line != "execution_access_roots=0"
+                            for line in launch["receipt"].splitlines())
+    if (writes_source and not other_write_roots and folder.get("cwd") == route["cwd"]
+            and folder.get("state") in {"created", "reused"}):
+        suffix = " " + t("route.unconfirmed.separate")
+    elif writes_source and not folder:
+        from owner_write_advisory import git_topology
+        if git_topology(route["cwd"]) == "primary":
+            suffix = " " + t("route.unconfirmed.in_place")
+    line = t("route.unconfirmed.start", intent=intent, suffix=suffix)
+    guidance = {"close_command": started.get("close_command") or _close_command(
+                    started["route_file"], jobs, "--summary", "Stopped by the user after the start notice."),
+                "stop_instruction": t("route.unconfirmed.stop")}
+    if not record:
+        record = {"schema": RECORD_SCHEMA, "route_id": route["route_id"], "original": _task_quotation(route),
+                  "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    record["start_notice"] = {"at": datetime.now(timezone.utc).isoformat(), "intent": intent}
+    atomic_write(record_path(route), record)
+    return line, guidance
+
+
 # ---------------------------------------------------------------------------
 # Readers: the compose card and the owner/worker prompt
 # ---------------------------------------------------------------------------
@@ -413,34 +613,58 @@ def route_intent(route, *, original=None) -> dict:
     return {"original": words, **value} if words else value
 
 
-# The card labels when no translator is given; the same text as `route.intent.*` in
-# tools/i18n/messages.json.
+# The card labels when no translator is given; the same text as in tools/i18n/messages.json.
 _KO_LABELS = {
     "route.intent.line": "[의도] {intent}",
     "route.intent.drafted": " (요청 첫 문장)",
+    "route.intent.why": "왜 {why}",
     "route.intent.scope": "범위 {scope}",
     "route.intent.not_doing": "안 할 것 {items}",
     "route.intent.done": "완료 {done}",
     "route.intent.original": "원문 \"{original}\"",
+    "route.card.split_more": "; 외 {count}개(route·owner 지시문에 전부)",
+    "route.intent.more": "; 외 {count}개(route·owner 지시문에 전부)",
+    "goal.line": "목표: {end} (목표 글 {date} 고침 · {path})",
+    "goal.line_premise": "목표: {end} · 전제: {premise} (목표 글 {date} 고침 · {path})",
 }
 
 
+def goal_line_of(route, t) -> str:
+    """The one line of the goal document this route's request points at (the first one written), or ""."""
+    try:
+        import goal_line
+        request = route.get("work_request")
+        root = route.get("artifact_root")
+        goals = goal_line.task_goals(original_work_request(request["text"]), root)
+        return goal_line.line(goals[0], root, t) if goals else ""
+    except Exception:  # noqa: BLE001 -- the line is an aid; without it the text is as before
+        return ""
+
+
 def card_lines(route, *, original=None, t=None) -> list[str]:
-    """Two or three lines under compose's `[경로]` notice; `t` is the route card's UI-text
+    """Up to four lines under compose's `[경로]` notice; `t` is the route card's UI-text
     translator (Korean labels without one). The person's words and the intent stay as written."""
     value = route_intent(route, original=original)
-    if not value.get("intent") and not value.get("original"):
+    if not any(value.get(key) for key in ("intent", "why", "original")):
         return []
     label = t or (lambda key, **fields: _KO_LABELS[key].format(**fields))
     lines = []
     if value.get("intent"):
         drafted = label("route.intent.drafted") if value.get("basis") == "first-sentence" else ""
         lines.append("  " + label("route.intent.line", intent=_line(value["intent"], 160)) + drafted)
+    if value.get("why"):                                          # alone, it takes the `[의도]` line
+        why = label("route.intent.why", why=_line(value["why"], 160))
+        lines.append("    " + why if lines else "  " + label("route.intent.line", intent=why))
+    goal = goal_line_of(route, label)
+    if goal:
+        lines.insert(1 if lines else 0, "    " + goal)            # right under the `[의도]` line
     extra = []
     if value.get("scope"):
         extra.append(label("route.intent.scope", scope=_line(value["scope"], 80)))
-    if value.get("not_doing"):
-        extra.append(label("route.intent.not_doing", items="; ".join(_line(item, 80) for item in value["not_doing"])))
+    if value.get("not_doing"):                                    # three; the rest are counted
+        items, more = value["not_doing"][:3], len(value["not_doing"]) - 3
+        extra.append(label("route.intent.not_doing", items="; ".join(_line(item, 80) for item in items)
+                           + (label("route.intent.more", count=more) if more > 0 else "")))
     if value.get("done"):
         extra.append(label("route.intent.done", done=_line(value["done"], 100)))
     if extra:
@@ -453,7 +677,7 @@ def card_lines(route, *, original=None, t=None) -> list[str]:
 def prompt_block(route) -> str:
     """The route's intent as an owner/worker prompt section; empty when there is none."""
     value = route_intent(route)
-    if not value.get("intent") and not value.get("original"):
+    if not any(value.get(key) for key in ("intent", "why", "original")):
         return ""
     lines = ["Intent at the start of this work (scope reference, not a new task):"]
     if value.get("original"):
@@ -461,6 +685,8 @@ def prompt_block(route) -> str:
     if value.get("intent"):
         drafted = " (drafted from the request's first sentence)" if value.get("basis") == "first-sentence" else ""
         lines.append(f"- Intent: {value['intent']}{drafted}")
+    if value.get("why"):
+        lines.append(f"- Why: {value['why']}")
     if value.get("scope"):
         lines.append(f"- Scope: {value['scope']}")
     for item in value.get("not_doing") or []:
@@ -469,6 +695,23 @@ def prompt_block(route) -> str:
         lines.append(f"- Done when: {value['done']}")
     lines.append("Stay within this intent; the assignment below says which part is yours.")
     return "\n".join(lines) + "\n\n" + frame_corrections_text(route)
+
+
+# The request block's own first words and closing line; a reader of a kept input finds the request by them.
+REQUEST_PREFIX = "Work request as written, for reference: the whole task, including steps that belong to other stages "
+REQUEST_END = "(End of the work request.)"
+
+
+def request_block(route, node=None) -> str:
+    """The sealed request exactly as written, as the owner's assignment carries it, for another worker."""
+    request = route.get("work_request") if isinstance(route, dict) else None
+    text = request.get("text") if isinstance(request, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    part = f"node `{node}`'s part" if node else "this node's part"
+    return (REQUEST_PREFIX + f"or to the owner (publishing, merging, the final report). Do only {part}, as its "
+            f"assignment and declared scope below give it:\n{text}" + ("" if text.endswith("\n") else "\n")
+            + REQUEST_END + "\n\n" + frame_corrections_text(route))
 
 
 # ---------------------------------------------------------------------------
@@ -495,7 +738,9 @@ def launched_owner(launches) -> dict:
     """What the last owner launch receipt says ran; `{}` when no owner harness was selected.
 
     Reads the receipt lines the selector and the wrapper already print: `adapter`/`owner_harness`,
-    `model`, `model_profile`, `explicit_adapter` and each `rejected.<n>=<harness>:<state>`."""
+    `model`, `model_profile`, `explicit_adapter`, each `rejected.<n>=<harness>:<state>`, and the
+    selector's `allocation_reason`/`allocation_reason_against` with the usage it saw
+    (`capacity_raw_headroom.<h>`, else `capacity_headroom.<h>`)."""
     for launch in reversed(list(launches or [])):
         receipt = str((launch or {}).get("receipt") or "") if isinstance(launch, dict) else ""
         lines = receipt.splitlines()
@@ -520,6 +765,21 @@ def launched_owner(launches) -> dict:
                 found[name] = last[key]
         if first.get("explicit_adapter") not in (None, "", "none"):
             found["requested"] = first["explicit_adapter"]
+        if "allocation_reason" in first:
+            found["reason"] = first["allocation_reason"]
+            if first.get("allocation_reason_against"):
+                found["against"] = [name for name in first["allocation_reason_against"].split(",") if name]
+            if first.get("allocation_reason_reset_hours"):
+                from dispatch_allocation import parse_reset_hours
+                found["reset_hours"] = parse_reset_hours(first["allocation_reason_reset_hours"])
+            usage = {}
+            for name in _HARNESSES:
+                value = first.get(f"capacity_raw_headroom.{name}", first.get(f"capacity_headroom.{name}"))
+                try:
+                    usage[name] = None if value in (None, "", "unknown") else float(value)
+                except ValueError:
+                    usage[name] = None
+            found["usage"] = usage
         return found
     return {}
 
@@ -582,6 +842,302 @@ def owner_summary_line(route, owner, *, t=None) -> str | None:
     words = _owner_words(harness, owner.get("resolved_model") or owner.get("model"), owner.get("model_profile"),
                          route.get("owner_model_profile"), t)
     return t("completion.owner_changed", actual=words, requested=requested)
+
+
+# ---------------------------------------------------------------------------
+# `[경로]`: the harness setup, shown only where it is unclear (WORKFLOW §0.4)
+# ---------------------------------------------------------------------------
+
+_HARNESSES = ("claude", "codex", "opencode")
+# Two gauges this close (in points of usage left) say nothing about which harness is better now:
+# a named harness within it shows no line, so a tie broken by order never asks to drop a choice.
+NEAR_EQUAL_USAGE_POINTS = 10
+
+
+def harness_choice_lines(route, *, t=None, scores=None, launches=None, enabled=None, counts=None) -> list[str]:
+    """`[경로]` lines for the two unclear harness setups, and nothing else:
+
+    (a) a harness the person named (`--owner`, `--pin owner|frame|worker|review=`) that automatic
+        allocation would not pick now, when that pick is outside the usage gate and has at least
+        `NEAR_EQUAL_USAGE_POINTS` more usage left;
+    (b) a single review leg whose usage-first harness would judge with its producer's model, so
+        it would run one profile down there (`model_profile.review_model_choice`), when another
+        harness outside the usage gate keeps the tier on another model.
+
+    and (c) the owner automatic allocation places when none is named: which harness and why, as
+        the selection itself said (`harness-capacity.choose`), "(planned)" until the start's
+        owner receipt names the harness that ran (`_automatic_owner_line`).
+
+    Only harnesses the user enabled are candidates. Gauges are read from what is already cached
+    (`harness-capacity.cached_scores`); a gauge that is unknown leaves (a)'s line out. Never
+    raises and never asks: the session folds a line into the §0.4 card, and its answer goes back
+    through the existing flags."""
+    try:
+        return _harness_choice_lines(route, t or ui_translator(), scores, launches, enabled, counts)
+    except Exception:  # noqa: BLE001 -- a notice line never stops or changes the route
+        return []
+
+
+def _capacity():
+    from dispatch_capacity_evidence import _capacity_reader
+    return _capacity_reader()
+
+
+def _enabled_harnesses():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("work_intent_dispatch_defaults", HERE / "dispatch-defaults.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return tuple(module.current_enabled_harnesses())
+
+
+def _automatic_order(route, policy, depth, scores, *, enabled, profile=None,
+                     owner_like=False) -> list[tuple[str, str]]:
+    """`(band, harness)` in the order automatic allocation would take now for a launch under
+    ``policy`` at ``depth``, over the enabled harnesses only, from the given gauges and no recent
+    attempts; [] when it cannot be told."""
+    choice = automatic_choice(route, policy, depth, scores, enabled=enabled, profile=profile,
+                               owner_like=owner_like)
+    return choice[1] if choice else []
+
+
+def automatic_choice(route, policy, depth, scores, *, enabled, profile=None, owner_like=False, counts=None):
+    """`(choice, order)`: the shared selection (`harness-capacity.choose`, with its reason) and the
+    `(band, harness)` order automatic allocation would take now, over the enabled harnesses, from
+    the given gauges and `counts` recent attempts; None when it cannot be told. Without `counts`
+    the order assumes none and the choice carries no reason: what decided cannot be told."""
+    allocation = route.get("dispatch_allocation")
+    if (not isinstance(allocation, dict) or allocation.get("strategy") not in ("capacity-aware", "balanced")
+            or not isinstance(policy, dict)):
+        return None
+    from dispatch_allocation import allocation_for_profile, effective_harness_weights, light_reason
+    capacity = _capacity()
+    policy = {**policy, **{band: [name for name in policy.get(band) or () if name in enabled]
+                           for band in ("primary", "relief", "last_resort")}}
+    applied = allocation_for_profile(allocation, profile) if profile else allocation
+    gate = applied.get("usage_gate_used_percent", 90)
+    states = dict.fromkeys(_HARNESSES, "available")
+    recent = counts if counts is not None else dict.fromkeys(_HARNESSES, 0)
+    choice = capacity.choose(
+        policy, states, recent, applied.get("harness_order") or list(_HARNESSES), scores,
+        strategy=applied["strategy"], usage_gate_used_percent=gate,
+        preferred=capacity.preferred_for_depth(applied, depth),
+        affinity_weight=applied.get("depth_affinity_weight", 0.5),
+        headroom_exponent=applied.get("usage_headroom_exponent", 1),
+        harness_weights=effective_harness_weights(applied),
+        preference_order=applied.get("owner_order") if owner_like else None,
+        preferred_for="owner" if depth == 1 else "worker")
+    band_order = ("relief", "primary", "last_resort") if choice.promote else ("primary", "relief", "last_resort")
+    order = list(capacity.ordered_candidates(choice.ranks, band_order, scores, strategy=applied["strategy"],
+                                             usage_gate_used_percent=gate))
+    reason = None
+    if counts is not None:
+        # Light work leaves out the set shares: whether that decided is the same selection with them.
+        reason = light_reason(choice.reason, allocation, profile, lambda full: capacity.select(
+            policy, states, recent, full.get("harness_order") or list(_HARNESSES), scores,
+            strategy=full["strategy"], usage_gate_used_percent=full.get("usage_gate_used_percent", 90),
+            preferred=capacity.preferred_for_depth(full, depth),
+            affinity_weight=full.get("depth_affinity_weight", 0.5),
+            headroom_exponent=full.get("usage_headroom_exponent", 1),
+            harness_weights=effective_harness_weights(full),
+            preference_order=full.get("owner_order") if owner_like else None)[0])
+    return (type(choice)(choice.name, choice.band, choice.ranks, choice.promote, reason), order)
+
+
+def _recent_counts(route, profile):
+    """The registry's recent attempts the owner selection reads (`dispatch_allocation.attempt_counts`),
+    or None when the registry cannot be read. The rows this process already read
+    (`dispatch_registry_cache.held_registry_view`) are used when there are any; otherwise this
+    is the one read of the registry a card without a start makes."""
+    try:
+        from dispatch_allocation import allocation_for_profile, attempt_counts
+        from dispatch_contract import resolve_agent_home, resolve_dispatch_state_root
+        allocation = allocation_for_profile(route["dispatch_allocation"], profile)
+        jobs = resolve_dispatch_state_root(resolve_agent_home(), None) / "jobs.log"
+        lines = None
+        try:
+            import dispatch_registry_cache
+            held = dispatch_registry_cache.held_registry_view(jobs)
+            if held is not None and not held.completeness_reason:
+                lines = held.lines()
+        except Exception:  # noqa: BLE001 -- without the held rows the registry is read as before
+            lines = None
+        if lines is None and jobs.exists():
+            try:
+                lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                return None  # a registry that is there but unread is not "no recent attempts"
+        return attempt_counts(jobs, window=int(allocation["window"]), allocation=allocation, profile=profile,
+                              lines=lines)
+    except Exception:  # noqa: BLE001 -- a notice line never stops the route
+        return None
+
+
+def _automatic_owner_line(route, t, scores, launches, enabled, counts) -> str | None:
+    """`하네스: owner <harness> · <why> — 남은 사용량 …` for an owner automatic allocation places.
+
+    After the start, the owner receipt's own reason (the harness that ran, and why the selector
+    chose it, after any limit recheck); before it, the selection on today's gauges and recent
+    attempts, marked as planned. None for a named owner (its own line above), a route with no
+    launched owner, or when nothing can be told."""
+    if requested_owner(route) or route.get("capability") == "unit" or route.get("owner_dispatch_depth") == 0:
+        return None
+    from dispatch_allocation import automatic_line, parse_reason_value
+    launched = launched_owner(launches)
+    if launched.get("harness"):
+        if launched.get("source") in ("explicit", "route-pin") or "reason" not in launched:
+            return None
+        harness, against = launched["harness"], list(launched.get("against") or ())
+        reason = parse_reason_value(launched["reason"]) or {"codes": []}
+        reason["facts"] = {"against": against, "reset_hours": launched.get("reset_hours") or {},
+                           "usage": {name: (launched.get("usage") or {}).get(name) for name in [harness, *against]}}
+        return automatic_line("owner", harness, reason, t)
+    profile = route.get("owner_model_profile")
+    if counts is None:
+        counts = _recent_counts(route, profile)
+    choice = automatic_choice(route, route.get("owner_harness_policy"), 1, scores, enabled=enabled,
+                               profile=profile, owner_like=True, counts=counts)
+    if not choice or not choice[0].name:
+        return None
+    reason = choice[0].reason
+    if reason is None:  # what decided cannot be told: the harness and its usage, no reason
+        reason = {"codes": [], "facts": {"usage": {choice[0].name: _capacity().raw_headroom(scores, choice[0].name)}}}
+    return automatic_line("owner", choice[0].name, reason, t, planned=True)
+
+
+def _target_policy(route, target):
+    """The sealed harness policy automatic allocation reads for a pin target, or None."""
+    if target == "owner":
+        return route.get("owner_harness_policy")
+    for node in route.get("nodes") or ():
+        if not isinstance(node, dict) or not isinstance(node.get("harness_policy"), dict):
+            continue
+        review = node.get("kind") == "review-worker" or node.get("worker_type") == "review"
+        frame = node.get("worker_type") == "frame" or node.get("kind") == "frame"
+        if ((target == "review" and review) or (target == "frame" and frame)
+                or (target == "worker" and node.get("dispatch_depth") == 2 and not review and not frame)):
+            return node["harness_policy"]
+    return None
+
+
+def _usage_words(names, scores) -> str:
+    capacity = _capacity()
+    return " · ".join(f"{name} {round(float(capacity.raw_headroom(scores, name)))}%"
+                      for name in dict.fromkeys(names))
+
+
+def _harness_choice_lines(route, t, scores, launches, enabled, counts=None) -> list[str]:
+    if not isinstance(route, dict) or not isinstance(route.get("dispatch_allocation"), dict):
+        return []
+    from route_authority import selection_pin_rows
+    capacity = _capacity()
+    scores = capacity.cached_scores() if scores is None else scores
+    enabled = tuple(_enabled_harnesses() if enabled is None else enabled)
+    gate = route["dispatch_allocation"].get("usage_gate_used_percent", 90)
+    left = lambda name: capacity.raw_headroom(scores, name)
+    open_ = lambda name: (name in enabled and left(name) is not None
+                          and not capacity.is_gated(scores, name, usage_gate_used_percent=gate))
+    pins = selection_pin_rows(route)
+    named = {"owner": requested_owner(route),
+             **{target: (pins.get(target) or {}).get("harness") for target in ("frame", "worker", "review")}}
+    lines = []
+    try:
+        automatic = _automatic_owner_line(route, t, scores, launches, enabled, counts)
+    except Exception:  # noqa: BLE001 -- the reason line never takes the other lines with it
+        automatic = None
+    if automatic:
+        lines.append(automatic)
+    for target, harness in named.items():
+        if not harness or left(harness) is None:
+            continue
+        order = _automatic_order(route, _target_policy(route, target), 1 if target in ("owner", "frame") else 2,
+                                 scores, enabled=enabled, owner_like=target in ("owner", "frame"))
+        automatic = order[0][1] if order else None
+        if (automatic and automatic != harness and open_(automatic)
+                and float(left(automatic)) - float(left(harness)) >= NEAR_EQUAL_USAGE_POINTS):
+            lines.append(t("route.card.harness_choice", target=target, named=harness, automatic=automatic,
+                           usage=_usage_words([harness, automatic], scores)))
+    if not (pins.get("review") or pins.get("worker")):  # a person-placed review is not an automatic one
+        lines += _review_model_lines(route, t, scores, named.get("owner"), launched_owner(launches),
+                                     enabled=enabled, open_=open_)
+    return lines
+
+
+def _review_model_lines(route, t, scores, owner_named, owner_launched, *, enabled, open_) -> list[str]:
+    """(b): a single review leg that would run one profile down because its usage-first harness
+    would judge with its producer's model, shown only when another open harness keeps the tier on
+    another model (the choice `--pin review=` makes, for every review node of the route). A pair's
+    legs are placed together by the batch and are left out here."""
+    from model_config import resolve_config
+    from model_profile import resolve_profile_values, review_model_choice, review_producer_nodes, same_model
+    capacity = _capacity()
+    gate = route["dispatch_allocation"].get("usage_gate_used_percent", 90)
+    gated = lambda name: capacity.is_gated(scores, name, usage_gate_used_percent=gate)
+    configs: dict = {}
+
+    def config_for(harness):
+        if harness not in configs:
+            configs[harness] = resolve_config(harness)[0]
+        return configs[harness]
+
+    def model_of(harness, profile):
+        try:
+            return resolve_profile_values(harness, config_for(harness), str(profile))["model"]
+        except (ValueError, OSError):
+            return None
+
+    nodes = {node.get("id"): node for node in route.get("nodes") or () if isinstance(node, dict)}
+    owner_order = None
+    lines = []
+    for node in nodes.values():
+        if (node.get("kind") != "review-worker" or node.get("dispatch_depth") != 2
+                or node.get("parallel_group") or node.get("replica_group")):
+            continue
+        producers = []
+        for producer_id in review_producer_nodes(route, node):
+            producer = nodes.get(producer_id) or {}
+            if producer.get("worker_type") == "owner":
+                if owner_launched.get("model"):
+                    producers.append((producer_id, owner_launched["model"]))
+                    continue
+                if owner_order is None:
+                    owner_order = _automatic_order(route, route.get("owner_harness_policy"), 1, scores,
+                                                   enabled=enabled, owner_like=True)
+                harness = owner_launched.get("harness") or owner_named or (owner_order[0][1] if owner_order else None)
+                profile = route.get("owner_model_profile")
+            else:
+                order = _automatic_order(route, producer.get("harness_policy"), 2, scores, enabled=enabled,
+                                         profile=producer.get("model_profile"))
+                harness, profile = (order[0][1] if order else None), producer.get("model_profile")
+            model = model_of(harness, profile) if harness and profile else None
+            if model:
+                producers.append((producer_id, model))
+        if not producers:
+            continue
+        order = _automatic_order(route, node.get("harness_policy"), 2, scores, enabled=enabled,
+                                 profile=node.get("model_profile"))
+        if not order or capacity.raw_headroom(scores, order[0][1]) is None:
+            continue
+        head_band, head = order[0]
+        models = [model for _producer, model in producers]
+        choice = review_model_choice(
+            [name for _band, name in order], node.get("model_profile"), models, config_for=config_for,
+            movable=lambda name: gated(name) <= gated(head) and (head_band, name) in order)
+        if not choice or choice["status"] != "rotated" or choice["harness"] != head:
+            continue
+        keep = next((name for _band, name in order[1:] if open_(name)
+                     and model_of(name, node.get("model_profile")) is not None
+                     and not same_model(model_of(name, node.get("model_profile")), models)), None)
+        if not keep:
+            continue  # no harness keeps the tier: nothing to choose, so no line
+        lines.append(t(
+            "route.card.review_model", node=node.get("id"), harness=head,
+            producer=",".join(dict.fromkeys(producer for producer, _model in producers)),
+            model=model_of(head, node.get("model_profile")) or "-", rotated=choice["model"],
+            profile=choice["profile"],
+            keep=t("route.card.review_model_keep", harness=keep, model=model_of(keep, node.get("model_profile"))),
+            usage=_usage_words([head, keep], scores)))
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -721,7 +1277,47 @@ def _has_word(title: str, word: str) -> bool:
                      + r"(?=$|[^a-z0-9가-힣]|[과와](?:\s|$))", title) is not None
 
 
+# A heading that names what the work left ("재지 못한 것", "정리 · 남은 것", "Left unfixed / not verified"),
+# wherever in the title the phrase stands. It must close a part of the title: a sentence that only holds the
+# word ("등록부에서 하나도 못 지우던 문제") tells a story and names nothing left.
+_LEFT_PHRASE = re.compile(
+    r"(?<![가-힣])(?:"
+    r"(?:못\s?\S+(?:\s\S+)?|\S+지\s*못한|(?:확인|검증|입증|실행|재현|해결|고치|돌리|재|하|지키|끝내|닫히)\S*\s*않(?:은|고\s*(?:둔|남긴))"
+    r"|안\s?(?:한|돌린)|모르는|불확실한)\s*(?:것|일|점|곳|칸|길|화면|경우|범위|문장|판단|확인|검증|시험)"
+    r"|(?:남은|남는|남긴)\s*(?:\S+\s)?(?:것|일|점|틈|구석|경우|위험|한계|확인|검증|시험|검토|범위|조각|길|둘|셋|불확실함|판단\S*|제한|문제|이견|질문|항목|알림|의무)|받는\s*위험"
+    r"|(?:넘긴|넘기는|넘길|넘겨\s?(?:둔|준))\s*(?:\S+\s)?(?:것|일|확인|검증|검사|항목|목록)"
+    r"|(?:검증|확인|감독|부모)\s*인계|인계\s*(?:항목|사항)"
+    r"|미(?:확인|검증|실행|해결|완료|결|측정|관측)(?:\s*(?:것|항목|목록|범위|사항))?|(?:\S+지\s*|(?:확인|실행|증명|검증)\s*)못\s*함"
+    r"|(?:\S+\s*)?한계|(?:알려진|발견한|새로\s*생긴)\s*(?:문제|결함|예외|경합)|경고|주의(?:\s*사항)?"
+    r")(?=\s*(?:$|[·/,、;:()（）\[\]—–+&.]|-\s)|[과와]\s|\s+(?:및|and|or)\s)"
+    r"|미해소|\b[1-9]\d*\s*fail(?:ed|ures?|s)?\b|^(?:남음|실패하거나)(?![가-힣])|^open(?=\s*(?:$|[/·,(]))"
+    r"|\b(?:(?<!no )(?<!\d )issues|limits?|limitations?|handed[- ]?over|caveats?|warnings?|unfixed|unverified|unresolved"
+    r"|not\s+(?:yet\s+)?(?:fixed|measured|verified|resolved|done|doing|run|tested|covered)"
+    r"|open\s+(?:items?|questions?|points?|problems?|risks?))\b", re.I)
+# A line of such a section that itself says something is left. A section often opens with what was checked or
+# cleaned up ("확인한 검사와 한계", "정리 · 남은 것"), so these lines go first; none is dropped.
+_LEFT_LINE = re.compile(
+    r"못\s?[가-힣]|(?:확인|검증|실행|재현|측정|시험|해결|고치|돌리|재|보|하)\S*지(?:는|도)?\s*않|미(?:확인|검증|실행|해결|완료|측정|해소|관측)"
+    r"|남(?:는다|습니다|았|아|겨|긴|는|은(?!\s*(?:\S+\s)?프로세스))|한계|모르|모릅|모름|알 수 없|불확실|열림|넘[기긴겨]|해야|필요[하합]"
+    r"|실패|handed[- ]?over|\bnot\b|\bun(?:verified|resolved|known|tested|fixed)\b|\bfail|\bremain|\bpending\b|\blimit", re.I)
+_QUOTED = re.compile(r"`[^`]*`|「[^」]*」")   # code and quotations in a title are what it talks about
+_TITLE_LEAD = re.compile(r"^\W*(?:\d+(?:[.-]\d+)*[.)]?|\([0-9가-힣a-z]\))?\s*")
+
+
+def _names_left_work(title: str) -> bool:
+    """Whether a heading no field claims still names something left undone, unknown or handed over. Its lines are
+    shown as the report wrote them and never judged, so the result line reads the same with or without them."""
+    if re.match(r"\W*[🔴🟡🟢📋]|\W*`[^`]*[/:][^`]*`", title):
+        return False   # a review's own list or one finding of it: its verdict speaks for these
+    plain = _TITLE_LEAD.sub("", _QUOTED.sub(" x ", title[:400].replace("**", "")))   # a title, not a pasted blob
+    return not _NO_BLOCKING_HEADING.search(plain.lower()) and bool(_LEFT_PHRASE.search(plain))
+
+
 def _section_field(title: str, *, numbered: bool) -> str | None:
+    return _judged_field(title) or ("undone" if _names_left_work(title) else None)
+
+
+def _judged_field(title: str) -> str | None:
     number = _NUMBER.match(title)
     lowered = (title[number.end():] if number else title).lower()
     # A finding or historical narrative can mention checks without being the
@@ -755,6 +1351,7 @@ def report_sections(text: str, *, numbered: bool = False) -> dict[str, list[str]
     sections: dict[str, list[str]] = {}
     current = None
     blocking = False   # the open section is the review's blocking findings
+    titled = False     # the report's own title came: a `# ` before any other heading
     fence = None
     for raw in (text or "").splitlines():
         if raw.lstrip().startswith(('```', '~~~')):
@@ -766,12 +1363,17 @@ def report_sections(text: str, *, numbered: bool = False) -> dict[str, list[str]
         match = _SECTION.match(raw)
         if match:
             current = _section_field(match["title"].strip(), numbered=numbered)
+            if current == "undone" and not titled and raw.startswith("# "):
+                current = None   # what the whole report is about, not a list of what it left
+            titled = True
             blocking = current == "remaining" and bool(_blocking_heading(match["title"].strip()))
             continue
         bold = _BOLD_FIELD.match(raw)
         if bold:
             label = bold["title"].strip().rstrip(":：")
-            current = _section_field(label, numbered=numbered)
+            field = _section_field(label, numbered=numbered)
+        if bold and (field or current != "undone"):   # else: a bold lead is one more line of that section
+            current = field
             blocking = current == "remaining" and bool(_blocking_heading(label))
             value = bold["value"].strip()
             if current and value and not (blocking and _says_none(value)):
@@ -786,7 +1388,9 @@ def report_sections(text: str, *, numbered: bool = False) -> dict[str, list[str]
             # Only a two-cell `| label | value |` row is a field; a wider table's first cell is a row
             # name, and its other cells are data (`| 시험·점검 | 12% | 6% |` is not the checks).
             label = re.sub(r"[*:]", "", cells[0]).strip() if len(cells) == 2 else ""
-            field = _section_field(label, numbered=numbered) if label else None
+            field = _judged_field(label) if label else None
+            if not field and current is None and _LEFT_PHRASE.fullmatch(label):
+                field = "undone"   # the whole label says so; one that only holds the words is a table's data
             if field:
                 value = " · ".join(cell for cell in cells[1:] if cell and not re.fullmatch(r"[-: ]+", cell))
                 if value and not (field == "remaining" and _blocking_heading(label) and _says_none(value)):
@@ -992,9 +1596,9 @@ def _verified_summary(lines, t):
     commands = [line for line in lines if _COMMAND_LINE.search(line.strip())]
     prose = [line for line in lines if line not in commands]
     if not commands:
-        return _joined(lines, MAX_CHECKS_CHARS) or t("completion.no_checks")
+        return _joined(lines, MAX_CHECKS_CHARS)
     if any(_BEFORE_FIX.search(line) for line in commands):
-        return _joined([t("completion.no_checks"), *prose], MAX_CHECKS_CHARS)
+        return _joined([t("completion.command_checks_in_report", count=len(commands)), *prose], MAX_CHECKS_CHARS)
     passed = failures = 0
     for line in commands:
         words = [match.group(0).lower() for match in _COMMAND_RESULT.finditer(_unnegated(line))]
@@ -1008,15 +1612,17 @@ def _verified_summary(lines, t):
     return _joined([summary, *prose], MAX_CHECKS_CHARS)
 
 
-def _review_degraded(route_file) -> list[str]:
-    if not route_file:
-        return []
-    path = Path(route_file)
+def _route_outcome(route_file) -> dict:
     try:
+        path = Path(route_file)
         outcome = json.loads(path.with_name(path.stem + ".outcome.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
-        return []
-    nodes = outcome.get("review_independence_degraded") if isinstance(outcome, dict) else None
+        return {}
+    return outcome if isinstance(outcome, dict) else {}
+
+
+def _review_degraded(route_file) -> list[str]:
+    nodes = _route_outcome(route_file).get("review_independence_degraded")
     return [str(node) for node in nodes] if isinstance(nodes, list) else []
 
 
@@ -1088,40 +1694,65 @@ def _failure_kind(line, *, verified=False) -> str | None:
     return "failure"
 
 
-def _result_line(route, t, remaining=(), *, limits=(), follow_up=(), verified=()) -> str:
+_POINTS_BELOW = re.compile(r"\s*\((?:아래|below)\)")   # how a result line refers to the lines under it
+
+
+def _plan_position(route):
+    """`(index, legs, later)` of the approved plan this route is a leg of; `(None, None, [])` when it
+    is no leg or the decision cannot be read. `later`: requested results the plan leaves out."""
+    plan = route.get("route_plan")
+    if not isinstance(plan, dict):
+        return None, None, []
+    try:
+        record = json.loads((Path(route["artifact_root"]) / plan["decision"]).read_text(encoding="utf-8"))
+        proposal = record["decision"]["proposal"]
+        legs, index = len(proposal["legs"]), int(plan["index"])
+        later = [item for item in proposal.get("later") or [] if isinstance(item, str)]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None, []
+    return index, legs, later
+
+
+def _result_line(route, t, remaining=(), *, limits=(), follow_up=(), verified=(), items=None) -> str:
     """Name a failure only from the failed/skipped, unverified and remaining-work lines.
 
     Follow-ups never make a finished task read as failed. A line that cannot be told apart (a
     fixed past failure, a possible one), a limit or risk, and a failed check row or verification
-    line point at the report instead of asserting a failure or a clean close."""
+    line point at the report instead of asserting a failure or a clean close. `items` (the leg's
+    `done_when` states, `route_plan.leg_item_states`) turns an unmet item into a failure and an
+    unconfirmed one into "not confirmed"; neither reads as done. The plan's `later` results make
+    the last leg read as "done, with results left outside the plan"."""
     kinds = ({_failure_kind(item) for item in remaining}
              | {"check" for item in limits if _failure_kind(item)}
              | {_failure_kind(line, verified=True) for line in verified})
+    if items and items.get("unmet"):
+        kinds.add("failure")
+    unconfirmed = bool(items and items.get("unconfirmed"))
     has_failure = "failure" in kinds
     has_decision = any(word in str(item).casefold() for item in (*remaining, *limits, *follow_up)
                        if not _is_none_item(item) for word in _DECISION_WORDS)
     note = (t("completion.result_check") if "check" in kinds
             else t("completion.result_follow_up") if any(not _is_none_item(item) for item in follow_up)
             else "")
-    plan = route.get("route_plan")
-    if isinstance(plan, dict):
-        try:
-            record = json.loads((Path(route["artifact_root"]) / plan["decision"]).read_text(encoding="utf-8"))
-            legs = len(record["decision"]["proposal"]["legs"])
-            index = int(plan["index"])
-        except (OSError, ValueError, KeyError, TypeError):
-            legs = index = None
-        if legs is not None and index + 1 < legs:
-            result = t("completion.result_leg", index=index + 1, legs=legs)
-            if has_failure:
-                return result + " · " + t("completion.result_with_remaining")
-            if has_decision:
-                return result + " · " + t("completion.result_decision")
-            return result + " · " + note if note else result
+    index, legs, later = _plan_position(route)
+    if legs is not None and index + 1 < legs:
+        result = t("completion.result_leg", index=index + 1, legs=legs)
+        if has_failure:
+            return result + " · " + t("completion.result_with_remaining")
+        if has_decision:
+            return result + " · " + t("completion.result_decision")
+        if unconfirmed:
+            return result + " · " + t("completion.result_unconfirmed")
+        return result + " · " + note if note else result
     if has_failure:
         return t("completion.result_with_remaining")
     if has_decision:
         return t("completion.result_decision")
+    if unconfirmed:
+        return t("completion.result_unconfirmed")
+    if legs is not None and later:
+        outside = t("completion.result_outside_plan", count=len(later))
+        return outside + " — " + note if note else outside
     if "check" in kinds:
         return t("completion.result_done") + " — " + note
     return t("completion.result_done") + " · " + note if note else t("completion.result_done")
@@ -1149,8 +1780,12 @@ def cost_line(cost, t) -> str:
     sessions = count("sessions")
     unknown, partial = count("unknown", sessions), count("partial")
     tokens = cost.get("tokens")
+    # The token sum already covers every turn of this work; past the first turn the cost line
+    # only says so ("· N차례 합") instead of repeating the same sum on its own line.
+    turns = count("turns")
+    suffix = t("completion.cost_turns_suffix", turns=turns) if turns > 1 else ""
     if not isinstance(tokens, int) or isinstance(tokens, bool) or sessions <= unknown:
-        return t("completion.cost", elapsed=elapsed, tokens=t("completion.cost_tokens_unknown"))
+        return t("completion.cost", elapsed=elapsed, tokens=t("completion.cost_tokens_unknown")) + suffix
     detail = [t("completion.cost_detail_all", sessions=sessions) if not unknown
               else t("completion.cost_detail_some", known=sessions - unknown, sessions=sessions)]
     if unknown:
@@ -1159,7 +1794,7 @@ def cost_line(cost, t) -> str:
         detail.append(t("completion.cost_detail_partial", count=partial))
     words = t("completion.cost_tokens_at_least" if partial else "completion.cost_tokens",
               tokens=f"{tokens:,}", detail=", ".join(detail))
-    return t("completion.cost", elapsed=elapsed, tokens=words)
+    return t("completion.cost", elapsed=elapsed, tokens=words) + suffix
 
 
 def _entrance_line(route, primary, t):
@@ -1186,7 +1821,8 @@ def _entrance_line(route, primary, t):
 
 
 def completion_summary(route, primary, *, route_file=None, t=None, cost=None, corrections=None, assessment=None,
-                       publication=None, owner=None, tier_notes=None) -> str:
+                       publication=None, closed_before=False, owner=None, tier_notes=None, same_model=None, leg_items=None,
+                       seen="", review=None, correction=None, continued_failure=False) -> str:
     """The runtime's close text for one completed owner: intent, result, cost, changes, checks, the rest.
 
     Every value comes from the sealed route, the route outcome, the registered
@@ -1194,11 +1830,26 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     itself; a report whose headings cannot be matched is named, not summarised,
     so nothing is invented and nothing unverified reads as verified. The labels
     come from the shared UI-text catalog (`t`; English unless Korean is declared).
-    A shared-spec `publication` the settlement observed as pending is named on
-    one line right after the result: it does not hold the completion back.
-    `tier_notes` (`model_profile.top_stage_tier_notes`) name each stage the person selected at `top`
-    that ran below it, on one line beside the review-independence one. That line takes only the room
+    `spec_line` (from the shared-spec `publication` the settlement observed, or the report) goes right after the
+    result, on top of the summary's cap: every other line is as it would be without it.
+    `tier_notes` (`model_profile.top_stage_tier_notes`, `lowered_review_notes`) name each stage that ran
+    below its selected tier, on one line beside the review-independence one. That line takes only the room
     the summary leaves, so it never pushes the artifact path out; without it the summary is unchanged.
+    `same_model` (`[(node, model, status)]`) names each review leg that judged with its producer's
+    model and says only what was done: no other usable model was found, the person's tier was kept,
+    or (without that search) it simply ran on the same model.
+    `leg_items` (`route_plan.route_leg_items`) is what the leg's items files say about its `done_when`;
+    an unmet or unconfirmed item and a result the plan left to `later` lead the remaining-work line, and
+    the request's own `done` sentence is shown under the intent when the summary has room for it.
+    `seen` (`review_seen.summary_line`) is a review or test unit's line for the commit it looked at, shown
+    right after its verdict.
+    `review` (`dispatch_terminal_commit._review_need`) says whether an independent review is still called
+    for and `correction` is the command that gives this same work a fix. Both take only the room the
+    summary leaves, so neither pushes the artifact path out; what is not known adds no line.
+    A field the report does not state adds no line either; a report that yields neither checks nor a
+    remaining-work section, or whose result points at lines there are none of, is named as one to read.
+    The line of the goal document the request points at goes right under the intent, on top of the
+    summary's cap: every other line is as it would be without it.
     """
     t = t or ui_translator()
     request = route.get("work_request") if isinstance(route.get("work_request"), dict) else {}
@@ -1223,7 +1874,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     code_report = route.get("capability") == "autopilot-code" or Path(str(primary or "")).name == "final_report.md"
     sections = report_sections(text, numbered=code_report)
     result = _result_line(route, t, sections.get("remaining") or [], limits=sections.get("limits") or [],
-                          follow_up=sections.get("follow_up") or [], verified=sections.get("verified") or [])
+                          follow_up=sections.get("follow_up") or [], verified=sections.get("verified") or [],
+                          items=leg_items)
     if assessment == "FAIL":
         findings = t("completion.result_audit_findings")
         result = findings if result == t("completion.result_done") else result + " · " + findings
@@ -1231,27 +1883,41 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     verdict = report_verdict(text)
     if verdict:
         lines.append(t("completion.verdict", verdict=verdict))
-    if isinstance(publication, dict) and publication.get("status") == "pending":
-        reason = publication.get("detail") or publication.get("reason") or "-"
-        lines.append(t("completion.publication_pending", reason=_line(reason, 160)))
+    if continued_failure:
+        lines.append(t("completion.unchanged_failure_continued"))
+    if seen:
+        lines.append(seen)
+    spec, spec_at = spec_line(route, route_file, publication, primary, t, again=closed_before), len(lines)
     for state in ("undelivered", "unknown"):
         if (corrections or {}).get(state):
             lines.append(t("completion.corrections_" + state, count=corrections[state]))
     if cost is not None:
         lines.append(cost_line(cost, t))
     degraded = _review_degraded(route_file)
-    if sections:
-        if sections.get("changed"):
-            lines.append(t("completion.changed", items=_joined(sections["changed"])))
-        checks = _verified_summary(sections.get("verified") or [], t)
+    runtime_rest = _runtime_remaining(route, t, leg_items)
+    if sections.get("changed"):
+        lines.append(t("completion.changed", items=_joined(sections["changed"])))
+    checks = _verified_summary(sections.get("verified") or [], t)
+    if checks:
         lines.append(t("completion.checks", items=checks))
-        rest = [line for field in ("remaining", "limits", "follow_up") for line in sections.get(field) or []
-                if not is_publication_line(line)]
-        lines.append(t("completion.remaining", items=_joined(rest, MAX_REMAINING_CHARS) or t("completion.no_remaining")))
-    else:
+    judged, undone = ([line for field in fields for line in sections.get(field) or [] if not is_publication_line(line)]
+                      for fields in (("remaining", "limits", "follow_up"), ("undone",)))
+    undone.sort(key=lambda line: not _LEFT_LINE.search(line))
+    rest = _joined(runtime_rest + [line for line in judged + undone if not (runtime_rest and _is_none_item(line))],
+                   MAX_REMAINING_CHARS)
+    if not checks and not judged or not rest and _POINTS_BELOW.search(result):
         lines.append(t("completion.unreadable"))
+    if rest:
+        lines.append(t("completion.remaining", items=rest))
+    next_at = len(lines)
     if degraded:
         lines.append(t("completion.degraded", nodes=", ".join(degraded)))
+    if same_model:
+        lines.append(t("completion.review_same_model", items=", ".join(
+            t({"same-model-selected": "completion.review_same_model_selected",
+               "same-model": "completion.review_same_model_none"}.get(
+                  status, "completion.review_same_model_unchecked"), node=node, model=model)
+            for node, model, status in same_model)))
     tier_at = len(lines)
     asked = request.get("text")
     published = report_publication(text, asked)
@@ -1264,27 +1930,160 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     artifact = t("completion.artifact", path=primary) if primary else t("completion.no_artifact")
     lines.append(artifact + (" · PR " + " ".join(prs) if prs else ""))
     rendered = "\n".join(line for line in lines if line.strip())
+    for line in (_review_line(review, t), t("completion.correct", command=correction) if correction else ""):
+        if line and len(line) <= MAX_SUMMARY_CHARS - len(rendered) - 1:
+            lines.insert(next_at, line)
+            next_at, tier_at = next_at + 1, tier_at + 1
+            rendered = "\n".join(line for line in lines if line.strip())
     tier_line = _tier_note_line(tier_notes, t, MAX_SUMMARY_CHARS - len(rendered) - 1) if tier_notes else ""
     if tier_line:
         lines.insert(tier_at, tier_line)
         rendered = "\n".join(line for line in lines if line.strip())
-    return rendered[:MAX_SUMMARY_CHARS].rstrip() + "\n" + _results_tables(text)
+    asked_done = t("completion.intent_done", done=_line(intent["done"], 100)) if intent.get("done") else ""
+    if asked_done and len(asked_done) <= MAX_SUMMARY_CHARS - len(rendered) - 1:
+        lines.insert(1 + bool(goal), asked_done)       # right under the head and the intent
+        spec_at += 1
+    if spec:
+        lines.insert(spec_at, spec)
+    rendered = "\n".join(line for line in lines if line.strip())
+    rendered = rendered[:MAX_SUMMARY_CHARS + (len(spec) + 1 if spec else 0)].rstrip()
+    under = goal_line_of(route, t)
+    if under:
+        shown = rendered.split("\n")
+        rendered = "\n".join(shown[:1 + bool(goal)] + [under] + shown[1 + bool(goal):])
+    return rendered + "\n" + _results_tables(text)
+
+
+# ---------------------------------------------------------------------------
+# What finished code work did to the project's shared spec (stage-dispatch PRD)
+# ---------------------------------------------------------------------------
+
+# Where a report speaks of the spec: its `spec-significance` line first, else a sentence that judges it or leaves it alone.
+_SPEC_TALK = (re.compile(r"spec[-_ ]?significan\w*", re.I), re.compile(
+    r"(?:명세|스펙|PRD|(?<![\w/-])spec(?![A-Za-z_./-]))(?:에 미치는)?(?:\s*(?:판단|판정|영향)"
+    r"|[^.|]{0,40}(?:고치|바꾸|갱신하|수정하|변경하|건드리)지\s?않)", re.I))
+
+
+def _spec_words(texts) -> str:
+    """What the worker wrote about the spec, as written: from the start of that sentence, without the label."""
+    for pattern in _SPEC_TALK:
+        for line in (line for text in texts for line in text.splitlines()
+                     if not line.startswith("#") and not any(marker in line for marker in _CARRIER_MARKERS)):
+            found = pattern.search(line)
+            said = found and line[max(line.rfind(mark, 0, found.start()) for mark in (". ", "| ")) + 1:]
+            said = re.sub(r"\*\*|[`|]", "", said or "").strip(" \t->")
+            said = re.sub(r"^spec[-_ ]?significan\w*\s*[:：=—–-]\s*", "", said, flags=re.I)
+            if said:
+                return _line(redact_secrets(said), 110)
+    return ""
+
+
+def _published_prds(root, publication) -> str:
+    """`memory-system v79 · session-tidy`: each PRD the confirmed shared revision changed, with the version it newly states."""
+    from artifact_spec_storage import read_file, read_inventory
+    from spec_merge import _number_inventory
+    reference, revision = publication["shared_reference_id"], publication["shared_reference_revision_id"]
+    order = json.loads((root / "shared/spec" / reference / "reference.json").read_text(encoding="utf-8"))["revisions"]
+    prior = order[order.index(revision) - 1] if order.index(revision) else None
+    digests = lambda at: {row["path"]: row["sha256"] for row in read_inventory(root, reference, at)["files"]
+                          if Path(row["path"]).name == "prd.md" and "_internal" not in row["path"]} if at else {}
+    versions = lambda at, name: {number for kind, number in _number_inventory(
+        [name], {name: read_file(root, reference, at, name).data}) if kind == "v"}
+    names, (now, before) = [], (digests(revision), digests(prior))
+    for name in (name for name in now if now[name] != before.get(name)):
+        stated = versions(revision, name) - (versions(prior, name) if name in before else set())
+        names.append((name.removesuffix("prd.md").strip("/") or "PRD") + (f" v{max(stated)}" if stated else ""))
+    return " · ".join(names)
+
+
+def spec_line(route, route_file, publication, report, t, *, again=False) -> str:
+    """The one line on finished work and its project's shared spec, or "" (no shared spec, no code change, the spec's
+    own work, or nothing readable): the publication the runtime observed, else the worker's own words in the report or
+    its cycle's `pipeline_summary.md`, else `unknown` -- said once, not on a later close of the same route (`again`)."""
+    try:
+        publication = publication or {}
+        root, status, covered = Path(route["artifact_root"]), publication.get("status"), publication.get("coverage")
+        if status == "pending":
+            return t("completion.spec_pending", reason=_line(publication.get("detail") or publication.get("reason") or "-", 160))
+        head = _route_outcome(route_file).get("head_commit")
+        changed = route.get("capability") == "autopilot-code" and head and head != route.get("source_commit")
+        if status == "admitted":
+            proof = {} if covered else (publication.get("admission") or {}).get("spec_merge") or {}
+            moves = " · ".join(f"{row['path']} {row['from']} → {row['to']}"
+                               for row in (proof.get("evidence") or {}).get("renumbered") or ())
+            if not changed and not moves:
+                return ""
+            try:
+                names = t("completion.spec_covered") if covered else _published_prds(root, publication)
+            except Exception:  # noqa: BLE001 -- the revision is confirmed; only its name is missing
+                names = ""
+            return (t("completion.spec_published") + (" — " + _line(names, 120) if names else "")
+                    + (" · " + t("completion.spec_moved", moves=_line(moves, 220)) if moves else ""))
+        if not (changed and report and any((root / "shared/spec").glob("*/reference.json"))):
+            return ""
+        cycle = next((folder for folder in Path(report).parents if folder.name == "artifacts"), Path(report).parent)
+        said = _spec_words([path.read_text(encoding="utf-8") for path in (Path(report), cycle / "pipeline_summary.md")
+                            if path.is_file()])
+        return t("completion.spec_said", words=said) if said else "" if again else t("completion.spec_unknown")
+    except Exception:  # noqa: BLE001 -- the summary is the same without the line
+        return ""
+
+
+# Up to this many product lines made at one of these tiers, the tool itself says no independent review is
+# called for (the person's choice, 2026-12-24); a session says so only when it wants another.
+REVIEW_FREE_LINES = 50
+REVIEW_FREE_PROFILES = ("deep", "top")
+
+
+def review_free(review) -> bool:
+    """Whether a change this small, made at one of these tiers, goes without an independent review."""
+    return review["lines"] <= REVIEW_FREE_LINES and review.get("profile") in REVIEW_FREE_PROFILES
+
+
+def _review_line(review, t) -> str:
+    """The one line about an independent review: it passed inside this work, it is not run for a change
+    this small, or there is none yet. Where one already passed on this branch the count is what changed
+    after it (`since_pass`). "" when `review` is None (not known, or nothing to review)."""
+    if not isinstance(review, dict):
+        return ""
+    if review.get("passed"):
+        return t("completion.review_passed")
+    lines, profile = review.get("lines"), review.get("profile")
+    if not isinstance(lines, int) or isinstance(lines, bool):
+        return ""
+    since = "_since_pass" if review.get("since_pass") else ""
+    if review_free(review):
+        return t("completion.review_not_run" + since, count=lines, profile=profile)
+    return t("completion.review_none_yet" + since, count=lines)
+
+
+def _runtime_remaining(route, t, leg_items) -> list:
+    """What the runtime itself knows is not done, ahead of the report's own lines: each unmet or
+    unconfirmed `done_when` item of the leg (`id` and its sentence), then the plan's `later` results."""
+    rows = []
+    items = leg_items if isinstance(leg_items, dict) else {}
+    texts = items.get("texts") or {}
+    for key, field in (("unmet", "completion.item_unmet"), ("unconfirmed", "completion.item_unconfirmed")):
+        rows += [t(field, id=item, text=_line(texts.get(item) or "", 60)) for item in items.get(key) or []]
+    rows += [t("completion.outside_plan_item", item=_line(item, 60)) for item in _plan_position(route)[2]]
+    return rows
 
 
 def _tier_note_line(tier_notes, t, room) -> str:
-    """`Ran below the selected tier: <node> (selected top, ran <what ran> ×2 / <what ran>); ...` in at
+    """`Ran below the selected tier: <node> (selected <tier>, ran <what ran> ×2 / <what ran>); ...` in at
     most ``room`` characters: one item per stage, later stages folded into `+N more` when they do not
     fit; "" when there is nothing to say or no room for one whole item."""
-    from model_profile import TIER_NOTE_KEY, TOP_PROFILE, tier_note_ran
-    stages: dict[str, dict[str, int]] = {}
+    from model_profile import ANOTHER_MODEL, TIER_NOTE_KEY, tier_note_parts
+    stages: dict[tuple, dict[str, int]] = {}
     for item in tier_notes or ():
-        ran = tier_note_ran(item.get(TIER_NOTE_KEY)) if isinstance(item, dict) else ""
+        selected, ran = tier_note_parts(item.get(TIER_NOTE_KEY)) if isinstance(item, dict) else ("", "")
         if ran:
-            runs = stages.setdefault(str(item.get("node") or "-"), {})
+            runs = stages.setdefault((str(item.get("node") or "-"), selected, item.get("reason")), {})
             runs[ran] = runs.get(ran, 0) + 1
-    items = [t("completion.tier_note_item", node=node, selected=TOP_PROFILE,
+    items = [t("completion.tier_note_item_model" if reason == ANOTHER_MODEL else "completion.tier_note_item",
+               node=node, selected=selected,
                ran=" / ".join(ran + (f" ×{count}" if count > 1 else "") for ran, count in runs.items()))
-             for node, runs in stages.items()]
+             for (node, selected, reason), runs in stages.items()]
     for shown in range(len(items), 0, -1):
         rest = len(items) - shown
         line = t("completion.tier_note", items="; ".join(
@@ -1328,7 +2127,7 @@ def completion_line(summary: str, t=None) -> str | None:
         if not name:
             words = lines[0][len(head):].split(" · ")[0].strip()
             name = words if words and words != "-" else ""
-        result = re.sub(r"\s*\((?:아래|below)\)", "", result).strip()
+        result = _POINTS_BELOW.sub("", result).strip()
         if not name or not result:
             return None
         elapsed = cost.split(cost_between, 1)[0].strip()

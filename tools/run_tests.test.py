@@ -27,6 +27,8 @@ from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from fixture_processes import unique_attempt_id  # noqa: E402
 RUNNER = ROOT / "tools" / "run-tests.py"
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith((
     "AGENT_DISPATCH_", "AGENT_ROUTE_", "AGENT_REVIEW_", "AGENT_ARTIFACT_"))}
@@ -557,7 +559,9 @@ class DirectRunEntersIsolation(unittest.TestCase):
             "AGENT_ARTIFACT_ROOT", "AGENT_ARTIFACT_CYCLE_DIR", "AGENT_RAW_DATA_DIR", "AGENT_DISPATCH_JOBS",
             "AGENT_HOME", "AGENT_ROUTE_FILE", "REPORT_BUNDLE_ROOT", "HEARTING_MODEL_CONFIG_HOME",
             "HEARTING_WORKER_HOME", "HEARTING_SHELL_SOCKET", "HEARTING_SHELL_TOKEN", "CLAUDE_PLUGIN_DATA")}
-        worker.update(AGENT_DISPATCH_ATTEMPT_ID="att-real", AGENT_DISPATCH_PARENT_ATTEMPT_ID="att-parent",
+        real_attempt_id = unique_attempt_id("att-real")
+        parent_attempt_id = unique_attempt_id("att-parent")
+        worker.update(AGENT_DISPATCH_ATTEMPT_ID=real_attempt_id, AGENT_DISPATCH_PARENT_ATTEMPT_ID=parent_attempt_id,
                       HERDR_AGENT="claude", HERDR_TAB_ID="tab-real", HERDR_WORKSPACE_ID="ws-real",
                       TMUX_PANE="%0")
         (self.root / "fixture-tmp").mkdir()
@@ -586,7 +590,7 @@ class DirectRunEntersIsolation(unittest.TestCase):
                 for key in rewritten & seen.keys():
                     self.assertTrue(Path(seen[key]).is_relative_to(private), key)
                 self.assertFalse([key for key, value in seen.items()
-                                  if str(real) in value or value in ("att-real", "tab-real", "%0")])
+                                  if str(real) in value or value in (real_attempt_id, "tab-real", "%0")])
 
     def test_a_one_off_utility_follows_its_working_directory_not_the_callers_artifact_root(self):
         decoy = self.root / "decoy"
@@ -925,6 +929,60 @@ class SymlinkNotFollowedFixture(RunTestsFixtureBase):
         result = run_runner(["--census", "--root", str(self.root)])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("collected=1", result.stdout)
+
+
+class NamedSuiteSelectionFixture(unittest.TestCase):
+    """--select with suite files' own paths skips the tree walk and picks exactly
+    what the walk picks; every other selector still walks."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "repo"
+        self.mod = load_runner_module()
+        for rel in ("a.test.py", "lib/b.test.sh", "lib/deep/test_c.py", "lib-x/d.test.py",
+                    "lib/x[1].test.py", ".agent_reports/old.test.py", "lib/__pycache__/e.test.py"):
+            write_suite(self.root, rel, "raise SystemExit(0)\n")
+        (self.root / "lib" / "plain.py").write_text("x = 1\n", encoding="utf-8")
+        (self.root / "linked.test.py").symlink_to(self.root / "a.test.py")
+        (self.root / "linkdir").symlink_to(self.root / "lib", target_is_directory=True)
+
+    def walked(self, patterns):
+        return [s for s in self.mod.collect_suites(self.root)
+                if any(self.mod.glob_match(self.mod.suite_relpath(self.root, s), g) for g in patterns)]
+
+    def test_named_files_match_the_walk(self):
+        for patterns in (["a.test.py"], ["lib/b.test.sh"], ["lib/deep/test_c.py"],
+                         ["lib/deep/test_c.py", "lib-x/d.test.py", "a.test.py", "lib/b.test.sh", "a.test.py"]):
+            with self.subTest(patterns=patterns):
+                named = self.mod.suites_named_by(self.root, patterns)
+                self.assertEqual(named, self.walked(patterns))
+                self.assertEqual(len(named), len(set(patterns)))
+
+    def test_anything_else_is_left_to_the_walk(self):
+        for patterns in ([], ["lib/*.test.sh"], ["lib"], ["lib/"], ["a.test.py", "lib/*"], ["./a.test.py"],
+                         ["lib/../a.test.py"], [str(self.root / "a.test.py")], ["gone.test.py"],
+                         ["lib/plain.py"], ["lib/x[1].test.py"], ["linked.test.py"], ["linkdir/b.test.sh"],
+                         [".agent_reports/old.test.py"], ["lib/__pycache__/e.test.py"], ["a.test.py/"]):
+            with self.subTest(patterns=patterns):
+                self.assertIsNone(self.mod.suites_named_by(self.root, patterns))
+
+    def test_a_named_run_does_not_walk_the_tree(self):
+        def census(*selectors):
+            args = ["--census", "--root", str(self.root)]
+            for selector in selectors:
+                args += ["--select", selector]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.mod._run_main(args), 0)
+            return out.getvalue()
+
+        before = census("lib/*", "a.test.py")
+        with mock.patch.object(self.mod, "collect_suites", side_effect=AssertionError("walked")):
+            self.assertEqual(census("a.test.py", "lib/b.test.sh"), "collected=2 py=1 sh=1\n")
+            with self.assertRaisesRegex(AssertionError, "walked"):
+                census("lib/*")
+        self.assertEqual(before, census("lib/*", "a.test.py"))
 
 
 class CompareBaselineFixture(RunTestsFixtureBase):
@@ -1811,6 +1869,33 @@ class ChildStderrDiagnosticsFixture(RunTestsFixtureBase):
             self.assertIn("why", runner.collect_child_stderr(env))
             self.assertEqual(runner.collect_child_stderr(env), "")
 
+    def test_a_suites_temporary_folder_is_removed_while_its_helper_still_writes_there(self):
+        # A command a test runs leaves a detached helper that keeps writing under the fixture's
+        # folder; the folder's removal ends it first instead of failing with "Directory not empty".
+        (self.root / "utilities").mkdir(exist_ok=True)
+        lifetime = ROOT / "utilities" / "detached_lifetime.py"
+        (self.root / "utilities" / "detached_lifetime.py").symlink_to(lifetime)  # a Hearting tree
+        write_suite(self.root, "leftover.test.py", f"""
+            import os, subprocess, sys, tempfile, time
+            WRITER = ("import os, sys\\nn = 0\\nwhile True:\\n    n += 1\\n"
+                      "    d = os.path.join(os.environ['STATE'], 'pycache', str(n % 50))\\n"
+                      "    os.makedirs(d, exist_ok=True); open(os.path.join(d, 'f%d' % n), 'w').close()\\n")
+            COMMAND = ("import subprocess, sys; sys.path.insert(0, {str(lifetime.parent)!r}); "
+                       "import detached_lifetime; detached_lifetime.bind(subprocess.Popen("
+                       "[sys.executable, '-c', sys.argv[1]], start_new_session=True, "
+                       "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))")
+            for _ in range(3):
+                with tempfile.TemporaryDirectory() as folder:
+                    state = os.path.join(folder, "state")
+                    subprocess.run([sys.executable, "-c", COMMAND, WRITER], check=True,
+                                   env={{"PATH": os.environ["PATH"], "STATE": state}})
+                    while not os.path.isdir(os.path.join(state, "pycache", "49")):
+                        time.sleep(0.01)
+                assert not os.path.exists(folder), folder
+        """)
+        result, rows = self.run_fixture([], extra_args=["--retries", "0"])
+        self.assertEqual(rows[0]["verdict"], "PASS", result.stdout + result.stderr)
+
     def test_stderr_written_during_owned_process_settlement_is_in_the_result(self):
         runner = load_runner_module()
         with tempfile.TemporaryDirectory() as td:
@@ -1951,6 +2036,25 @@ class CiLikeProfileFixture(unittest.TestCase):
         repo = self.root / "repo"
         env = self.mod.build_isolated_env(self.root / "iso", repo)
         self.assertEqual(env["PYTHONPATH"], str(repo))
+
+    def test_isolated_env_keeps_bytecode_in_the_runs_own_root(self):
+        repo = self.root / "repo"
+        (repo / "pkg").mkdir(parents=True)
+        (repo / "pkg" / "mod.py").write_text("VALUE = 7\n", encoding="utf-8")
+        run_root = self.root / "iso"
+        env = self.mod.build_isolated_env(run_root, repo)
+        prefix = Path(env["PYTHONPYCACHEPREFIX"])
+        self.assertTrue(prefix.is_relative_to(run_root))
+        self.assertNotIn("PYTHONDONTWRITEBYTECODE", env)
+        # The runner's own hook is already compiled where a suite's Python looks for it.
+        self.assertEqual([p.name.split(".")[0] for p in prefix.rglob("*.pyc")], ["usercustomize"])
+        code = ("import importlib.util as u, pkg.mod, usercustomize as h; print(pkg.mod.__cached__); "
+                "print(u.cache_from_source(h.__file__))")
+        shown = subprocess.run([sys.executable, "-c", code], env=env, cwd=self.root,
+                               capture_output=True, text=True, check=True).stdout.splitlines()
+        for cached in map(Path, shown):
+            self.assertTrue(cached.is_file() and cached.is_relative_to(prefix), cached)
+        self.assertEqual([p for p in repo.rglob("*") if p.suffix == ".pyc"], [])
 
     def test_isolated_env_switches_the_workflow_group_review_off(self):
         # Sealing a cycle in a suite must not start a background model review.
@@ -3392,6 +3496,23 @@ class ShardCliFixture(RunTestsFixtureBase):
         result = run_runner(args + (extra or []))
         return result, out
 
+    def test_a_shard_stores_the_fresh_checkouts_file_times_and_a_picked_run_does_not(self):
+        git = ["git", "-C", str(self.root), "-c", "user.name=Fixture", "-c", "user.email=f@example.invalid"]
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "GIT_CONFIG_NOSYSTEM": "1"}
+        for args in (["init", "-q"], ["add", "a.test.py"], ["commit", "-q", "-m", "a"]):
+            subprocess.run(git + args, check=True, env=env)
+        index = self.root / ".git" / "index"
+        # Git compares whole seconds: put the file and the index in the same past one.
+        same = time.time() - 60
+        for path in (self.root / "a.test.py", index):
+            os.utime(path, (same, same))
+        self.assertEqual(run_runner(self.base_args() + ["--select", "a.test.py"]).returncode, 0)
+        self.assertEqual(int(index.stat().st_mtime), int(same))
+        result, _ = self.run_shard(1, 3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(int(index.stat().st_mtime), int(same))
+        self.assertFalse(index.with_name("index.lock").exists())
+
     def write_census(self, extra=None):
         census = self.root / "out" / "census-suite-list.tsv"
         census.parent.mkdir(parents=True, exist_ok=True)
@@ -3834,6 +3955,127 @@ class ShardExecutionPolicyFixture(unittest.TestCase):
             self.mod.ROOT.resolve(),
         )
         self.assertEqual(errors, [])
+
+
+class ChangedSelectionFixture(unittest.TestCase):
+    """--changed runs the tests named after what a branch changed, says why, and
+    never widens into a full run when it cannot tell what changed."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.mod = load_runner_module()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Fixture",
+                        "-c", "user.email=f@example.invalid", "-c", "commit.gpgsign=false", *args],
+                       check=True, capture_output=True, text=True, env=CLEAN_ENV)
+
+    def base_repo(self):
+        """A committed tree whose HEAD becomes origin/main."""
+        for rel in ("tools/run-thing.py", "tools/other.py", "lib/widget.py", "docs/guide.md"):
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / rel).write_text("x = 1\n", encoding="utf-8")
+        for rel in ("tools/run_thing.test.py", "tools/other.test.py",
+                    "lib/tests/test_widget.py", "lib/unrelated.test.py"):
+            write_suite(self.repo, rel, "import sys\nsys.exit(0)\n")
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def run_changed(self, *extra, root=None):
+        baseline = write_baseline(self.tmp, [])
+        isolation = write_isolation_tsv(self.tmp, [])
+        report = self.tmp / "report.tsv"
+        result = run_runner(["--root", str(root or self.repo), "--baseline", str(baseline),
+                             "--isolation-tsv", str(isolation), "--jobs", "2", "--timeout", "30",
+                             "--no-leak-sweep", "--report", str(report), *extra])
+        rows = []
+        if report.exists():
+            lines = [line for line in report.read_text(encoding="utf-8").splitlines()
+                     if line and not line.startswith("#")]
+            rows = [dict(zip(lines[0].split("\t"), line.split("\t"))) for line in lines[1:]]
+        return result, rows
+
+    def test_a_changed_source_and_a_changed_test_pick_their_tests_with_reasons(self):
+        self.base_repo()
+        (self.repo / "tools/run-thing.py").write_text("x = 2\n", encoding="utf-8")
+        self.git("commit", "-q", "-am", "change a source")
+        (self.repo / "lib/unrelated.test.py").write_text("import sys\nsys.exit(0)  # edited\n",
+                                                         encoding="utf-8")
+        (self.repo / "notes.txt").write_text("untracked\n", encoding="utf-8")
+        result, rows = self.run_changed("--changed")
+        out = result.stdout
+        self.assertEqual(result.returncode, 0, out + result.stderr)
+        self.assertIn("changed: base origin/main, merge-base ", out)
+        self.assertIn("changed files 3", out)
+        self.assertIn("changed: run tools/run_thing.test.py (same name as tools/run-thing.py)", out)
+        self.assertIn("changed: run lib/unrelated.test.py (changed test)", out)
+        self.assertIn("changed: no paired test for notes.txt", out)
+        self.assertEqual({row["suite_path"]: row["verdict"] for row in rows},
+                         {"tools/run_thing.test.py": "PASS", "lib/unrelated.test.py": "PASS"})
+        self.assertIn("collected=2", out)
+
+    def test_select_keeps_only_the_changed_tests_it_matches(self):
+        self.base_repo()
+        for rel in ("tools/other.py", "lib/widget.py"):
+            (self.repo / rel).write_text("x = 3\n", encoding="utf-8")
+        result, rows = self.run_changed("--changed", "--select", "lib/*")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("changed: run lib/tests/test_widget.py (same name as lib/widget.py)", result.stdout)
+        self.assertIn("changed: --select/--exclude leave 1 of 2 tests", result.stdout)
+        self.assertEqual([row["suite_path"] for row in rows], ["lib/tests/test_widget.py"])
+
+    def test_changes_with_no_paired_test_run_nothing_and_exit_zero(self):
+        self.base_repo()
+        (self.repo / "docs/guide.md").write_text("changed\n", encoding="utf-8")
+        result, rows = self.run_changed("--changed")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("changed: no paired test for docs/guide.md", result.stdout)
+        self.assertIn("changed: no test to run", result.stdout)
+        self.assertNotIn("collected=", result.stdout)
+        self.assertEqual(rows, [])
+
+    def test_a_base_that_cannot_be_found_runs_nothing(self):
+        self.base_repo()
+        result, rows = self.run_changed("--changed", "origin/missing")
+        self.assertEqual(result.returncode, 64, result.stdout + result.stderr)
+        self.assertIn("cannot find the base 'origin/missing'", result.stderr)
+        self.assertIn("no test was run", result.stderr)
+        self.assertNotIn("collected=", result.stdout)
+        self.assertEqual(rows, [])
+        # Outside any git repository the same refusal holds; it never widens to a full run.
+        plain = self.tmp / "plain"
+        write_suite(plain, "tools/run_thing.test.py", "import sys\nsys.exit(0)\n")
+        result, rows = self.run_changed("--changed", root=plain)
+        self.assertEqual(result.returncode, 64, result.stdout + result.stderr)
+        self.assertIn("no test was run", result.stderr)
+        self.assertNotIn("collected=", result.stdout)
+
+    def test_pairing_rule_by_name(self):
+        suites = ["adapters/bin/dispatch-headless.sd15.test.sh", "fleet/tests/test_route_chain.py",
+                  "fleet/test_route_chain_extra.py", "tools/run_tests.test.py", "x.test.py"]
+        picked, lines = self.mod.select_changed_suites(self.tmp, [
+            "adapters/bin/dispatch-headless", "fleet/route_chain.py", "tools/run-tests.py",
+            "tools/gone.test.py", "x.py", "x.test.py"], suites)
+        self.assertEqual(picked, ["adapters/bin/dispatch-headless.sd15.test.sh",
+                                  "fleet/tests/test_route_chain.py", "tools/run_tests.test.py",
+                                  "x.test.py"])
+        self.assertIn("changed: no paired test for tools/gone.test.py (deleted)", lines)
+        self.assertEqual(lines.count("changed: run x.test.py (same name as x.py)"), 1)
+        self.assertIn("changed: run x.test.py (changed test)", lines)
+
+    def test_changed_is_a_narrow_run_for_the_execution_policy(self):
+        args = self.mod.build_arg_parser().parse_args(["--changed", "--jobs", "8"])
+        self.assertEqual(args.changed, "origin/main")
+        self.assertEqual(self.mod.execution_policy_errors(args, self.mod.ROOT.resolve()), [])
+        self.assertIsNone(self.mod.build_arg_parser().parse_args([]).changed)
 
 
 class NoAmbientExecutionPathFixture(unittest.TestCase):

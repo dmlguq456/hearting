@@ -4,11 +4,16 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import importlib.util
+from contextlib import redirect_stdout
+import fcntl
+from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
@@ -342,8 +347,192 @@ raise SystemExit(rc)
         self.assertFalse((other/'new-project/payload.txt').exists())
         self.assertTrue((saved/'new-project/payload.txt').exists())
 
+
+class ReopenedRouteBinding(unittest.TestCase):
+    def setUp(self):
+        scratch = self.enterContext(TemporaryDirectory())
+        self.root = Path(scratch).resolve()
+        self.primary = self.root / "primary"
+        self.worktree = self.root / "worktrees" / "linked"
+        self.worktree.parent.mkdir()
+        self.route_file = self.root / "route.json"
+        self.git(self.root, "init", "-q", str(self.primary))
+        self.git(self.primary, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "--allow-empty", "-qm", "fixture")
+        self.git(self.primary, "worktree", "add", "-q", "--detach", str(self.worktree), "HEAD")
+        self.commit = self.git(self.worktree, "rev-parse", "HEAD")
+        self.source = B.capture_source(self.worktree)
+
+    @staticmethod
+    def git(cwd, *args):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+    def saved_source(self, *, legacy):
+        keys = ("parent", "worktree", "git_common_dir") if legacy else self.source
+        return {key: {field: value + 1 if field == "device" else value
+                      for field, value in self.source[key].items() if not legacy or field != "persistent"}
+                for key in keys}
+
+    def launch(self, source, expected):
+        route = {"route_id": "fixture", "cwd": str(self.worktree), "artifact_root": str(self.root),
+                 "source_commit": self.commit, "source_repository": source}
+        sealed = json.dumps(route).encode()
+        self.route_file.write_bytes(sealed)
+        payload = self.worktree / "payload"
+
+        @B.process_entry
+        def replacement_owner(argv):
+            # The inert adapter adopts the inherited FD, then resolves native and
+            # durable worktree labels through the same code as a live handoff.
+            code = '''import os, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import frame_repository as b
+
+@b.process_entry
+def launch():
+    origin = sys.argv[2]
+    alias = sys.argv[4]
+    assert b.current().fds['leaf'] == int(alias.rsplit('/', 1)[-1])
+    assert b.canonical_worktree(alias) == origin
+    server = SimpleNamespace(process=SimpleNamespace(pid=os.getpid(), poll=lambda: None))
+    assert b.rpc_worktree(origin, server) == origin
+    Path('payload').write_text('child-entry=reached')
+    return 0
+
+raise SystemExit(launch())
+'''
+            return O.run_owner_wrapper([sys.executable, "-c", code, str(ROOT / "utilities"),
+                                        str(self.worktree), "--worktree", str(self.worktree)], dict(os.environ))
+
+        output = StringIO()
+        with redirect_stdout(output):
+            result = replacement_owner(["--route-file", str(self.route_file)])
+        self.assertEqual(result, expected, output.getvalue())
+        self.assertEqual(self.route_file.read_bytes(), sealed)
+        if expected == 0:
+            self.assertEqual(payload.read_text(), "child-entry=reached")
+            payload.unlink()
+        else:
+            self.assertIn("child_spawned=0", output.getvalue())
+            self.assertFalse(payload.exists())
+
+    def test_replacement_owner_crosses_device_renumbering_with_new_and_legacy_seals(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.launch(self.saved_source(legacy=legacy), 0)
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "requires Linux descriptor paths")
+    def test_resumed_wrapper_builds_start_input_without_the_predecessor_fd(self):
+        route = {"route_id": "fixture", "cwd": str(self.worktree), "artifact_root": str(self.root),
+                 "source_commit": self.commit, "source_repository": self.source}
+        self.route_file.write_text(json.dumps(route), encoding="utf-8")
+        code = '''import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import frame_repository as b
+
+@b.process_entry
+def wrapper():
+    assert not Path(sys.argv[2]).exists(), "the predecessor FD must be closed here"
+    assert b.durable_argv(sys.argv[4:]) == ["--start", "--worktree", sys.argv[3]]
+    return 0
+
+raise SystemExit(wrapper())
+'''
+        with B.for_route(route, self.route_file) as predecessor:
+            fd = fcntl.fcntl(predecessor.fds["leaf"], fcntl.F_DUPFD_CLOEXEC, 64)
+            predecessor.opened.callback(os.close, fd)
+            previous_alias = f"/proc/self/fd/{fd}"
+            with B.for_route(route, self.route_file) as reopened:
+                reopened.verify(previous_alias)
+                rc = O.run_owner_wrapper([sys.executable, "-c", code, str(ROOT / "utilities"),
+                                          previous_alias, str(self.worktree),
+                                          "--start", "--worktree", previous_alias], dict(os.environ))
+        self.assertEqual(rc, 0)
+
+    def test_recreated_worktree_with_the_same_path_and_head_still_fails(self):
+        former = self.worktree.with_name("former")
+        self.worktree.rename(former)
+        shutil.copytree(former, self.worktree)
+        self.assertEqual(self.git(self.worktree, "rev-parse", "HEAD"), self.commit)
+        self.assertNotEqual(self.worktree.stat().st_ino, self.source["worktree"]["inode"])
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.launch(self.saved_source(legacy=legacy), 65)
+
+    def test_gitfile_redirection_to_a_different_repository_at_the_same_head_fails(self):
+        other = self.root / "other"
+        self.git(self.root, "clone", "-q", "--no-hardlinks", str(self.primary), str(other))
+        (self.worktree / ".git").write_text(f"gitdir: {other / '.git'}\n")
+        self.assertEqual(self.git(self.worktree, "rev-parse", "HEAD"), self.commit)
+        self.assertTrue(Path(self.source["git_common_dir"]["path"]).is_dir())
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.launch(self.saved_source(legacy=legacy), 65)
+
+    def test_new_seal_rejects_other_linked_metadata_in_the_same_repository(self):
+        other = self.root / "other-linked"
+        self.git(self.primary, "worktree", "add", "-q", "--detach", str(other), "HEAD")
+        (self.worktree / ".git").write_bytes((other / ".git").read_bytes())
+        self.assertEqual(self.git(self.worktree, "rev-parse", "HEAD"), self.commit)
+        self.assertEqual(self.git(self.worktree, "rev-parse", "--git-common-dir"),
+                         self.source["git_common_dir"]["path"])
+        self.launch(self.saved_source(legacy=False), 65)
+
+    def test_git_link_can_be_read_without_proc_fd_paths(self):
+        is_dir = Path.is_dir
+
+        def available(path):
+            return path != Path("/proc/self/fd") and is_dir(path)
+
+        with mock.patch.object(Path, "is_dir", available):
+            self.assertEqual(B.capture_source(self.worktree), self.source)
+
+    def test_persistent_identity_rejects_a_different_filesystem_or_object(self):
+        identity = {"filesystem": ["ext4", 11], "handle_type": 1, "handle": "ab"}
+        for changed in ({"filesystem": ["ext4", 12]}, {"handle": "ac"}):
+            with self.subTest(changed=changed):
+                self.source["parent"]["persistent"] = {**identity, **changed}
+                with mock.patch.object(B, "_persistent_identity", return_value=identity):
+                    self.launch(self.source, 65)
+
+    def governor_entry(self, recorded, live):
+        """The governor's own entry (`process_entry` reading `--route-file`), no child."""
+        source = {key: {**evidence, "persistent": recorded} for key, evidence in self.source.items()}
+        self.route_file.write_text(json.dumps({
+            "route_id": "fixture", "cwd": str(self.worktree), "artifact_root": str(self.root),
+            "source_commit": self.commit, "source_repository": source}))
+
+        @B.process_entry
+        def reserve(argv):
+            return 0
+
+        output = StringIO()
+        with mock.patch.object(B, "_persistent_identity", return_value=live), redirect_stdout(output):
+            return reserve(["--route-file", str(self.route_file)]), output.getvalue()
+
+    def test_nfs_bind_mount_subpath_is_the_same_object_both_ways(self):
+        # A Codex workspace-write sandbox bind-mounts the worktree and `.git`, so
+        # mountinfo shows the export plus a subpath for the very same handle.
+        export = {"filesystem": ["nfs", "srv:/vol"], "handle_type": 1, "handle": "ab"}
+        sandboxed = {**export, "filesystem": ["nfs", "srv:/vol/sub/worktree"]}
+        for recorded, live in ((export, sandboxed), (sandboxed, export)):
+            with self.subTest(recorded=recorded["filesystem"], live=live["filesystem"]):
+                rc, output = self.governor_entry(recorded, live)
+                self.assertEqual(rc, 0, output)
+        for changed in ({"filesystem": ["nfs", "other:/vol"]}, {"handle": "ac"},
+                        {"handle_type": 2}, {"filesystem": ["nfs4", "srv:/vol"]}):
+            with self.subTest(changed=changed):
+                rc, output = self.governor_entry(export, {**sandboxed, **changed})
+                self.assertEqual(rc, 65, output)
+                self.assertIn("reason=repository-preparation-manual:", output)
+
+
 if __name__=='__main__':
     names=[n for n in LaunchBinding.__dict__ if n.startswith('test_')]
     suite=unittest.TestSuite(LaunchBinding(n) for n in names)
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReopenedRouteBinding))
     if len(sys.argv)>1:suite=unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:],sys.modules[__name__])
     raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

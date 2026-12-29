@@ -23,6 +23,7 @@ import harness_behavior_cases_a as ca  # noqa: E402
 import harness_behavior_cases_b as cb  # noqa: E402
 import harness_behavior_cases_e as ce  # noqa: E402
 import harness_behavior_cases_unit_explore as cx  # noqa: E402
+import opencode_enabled_fixture  # noqa: E402
 
 
 def _post(base, path, payload):
@@ -126,6 +127,8 @@ class RegisteredOwnerTest(unittest.TestCase):
             for harness in ("claude", "codex", "opencode"):
                 with self.subTest(harness=harness):
                     shipped = (root / "adapters" / harness / "config" / "models.conf").read_text()
+                    if harness == "opencode":  # its off rows would hide the models they can be given
+                        shipped = opencode_enabled_fixture.enabled_text()
                     model = ce.fixture_model_id(harness)
                     path = Path(tmp) / f"{harness}.conf"
                     path.write_text(ce.fixture_models_conf(shipped, model))
@@ -139,6 +142,20 @@ class RegisteredOwnerTest(unittest.TestCase):
                             continue
                         for tier in tiers:
                             self.assertNotRegex(line, rf"(?<![\w./-]){tier}(?![\w./-])")
+
+    def test_an_off_profile_is_not_a_model_leaving_the_fixture(self):
+        model = ce.fixture_model_id("opencode")
+        shipped = (Path(__file__).resolve().parents[1] / "adapters/opencode/config/models.conf").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "opencode/agent-config/models.conf"
+            path.parent.mkdir(parents=True)
+            path.write_text(ce.fixture_models_conf(shipped, model))
+            run = SimpleNamespace(harness="opencode", home=SimpleNamespace(
+                env={**os.environ, "XDG_CONFIG_HOME": tmp}))
+            resolved = ce.OwnerPublishRegisteredScenario.resolved_models(run)
+        self.assertNotIn("deep", resolved)   # shipped off
+        self.assertNotIn("top", resolved)
+        self.assertEqual(set(resolved.values()), {model}, resolved)
 
     def test_fixture_replaces_the_model_of_a_quoted_direct_profile(self):
         source = "CFG_MODEL_PROFILE_LIGHT='model/provider/account-model:max' # comment\n"

@@ -225,17 +225,18 @@ def _answers_blocked_owner(row, live, jobs=None):
     return choice.allowed and choice.state == "retained"
 
 
-def _owner_phase(attempt):
-    """Read only the exact validated supervisor phase when its path is supplied."""
-    raw = os.environ.get("AGENT_DISPATCH_COMPLETION_STATE_FILE")
-    if not raw:
-        return "unknown"
-    try:
-        from dispatch_completion_join import read_supervisor_phase_state
-        state = read_supervisor_phase_state(Path(raw), attempt)
-        return state.phase if state is not None else "unknown"
-    except (OSError, ValueError, TypeError):
-        return "unknown"
+def _owner_phase(attempt, jobs=None):
+    """The exact validated phase the attempt's supervisor recorded beside its lease (or at the supplied path)."""
+    from dispatch_completion_join import read_supervisor_phase_state
+    recorded = supervisor_lease_path(jobs, attempt).with_suffix(".json") if jobs is not None else None
+    for path in (recorded, os.environ.get("AGENT_DISPATCH_COMPLETION_STATE_FILE")):
+        try:
+            state = read_supervisor_phase_state(Path(path), attempt) if path else None
+        except (OSError, ValueError, TypeError):
+            continue
+        if state is not None:
+            return state.phase
+    return "unknown"
 
 
 def bound_input_thread(jobs, attempt):
@@ -263,25 +264,26 @@ def _owner_waits_on_review(metadata):
         return False
 
 
-def _public(value, *, live=False, reachable=None, owner_phase=None, metadata=None):
+def _public(value, *, live=False, reachable=None, owner_phase=None, metadata=None, jobs=None):
     reachable = live if reachable is None else reachable
-    phase = owner_phase or _owner_phase(value["attempt_id"])
-    timing = ("active-turn" if value["transport"] == "codex-active-turn" and phase == "running-turn"
-              else "phase-unavailable" if value["transport"] == "codex-active-turn" and phase == "unknown"
-              else "next-owner-turn")
-    lead = {"active-turn": ("A queued correction goes into the owner's running turn; if that turn "
-                            "refuses it, it waits for the next owner turn."),
-            "phase-unavailable": "Queued corrections may wait for the next owner turn."}.get(
-                timing, "Queued corrections are delayed until the next owner turn.")
-    notice = (lead + " An owner parked on its children gets that turn at its next wait checkpoint, "
-              "within about 30 seconds, and the children keep running; an owner waiting only on "
-              "resources gets it within seconds. A serial sub-session chain starts no further "
-              "sub-session while a correction waits, so there it waits for the running sub-session. "
-              "A bound correction is never replayed after a sending or "
+    phase = owner_phase or _owner_phase(value["attempt_id"], jobs)
+    # A `-next-turn` transport hands nothing to a running turn: OpenCode, an owner started by an earlier
+    # release, and a turn that only closes the work.
+    in_turn = value["transport"].endswith("-active-turn")
+    timing = ({"running-turn": "active-turn", "unknown": "phase-unavailable"}.get(phase, "next-owner-turn")
+              if in_turn and live else "next-owner-turn")
+    lead = {"active-turn": ("A queued correction goes into the owner's running turn when its current tool call "
+                            "ends; with no call left, it waits for the next owner turn."),
+            "phase-unavailable": ("Delivery timing is unknown because the exact owner phase is unavailable. "
+                                  "Queued corrections may wait for the next owner turn.")}.get(timing, (
+                "Queued corrections are delayed until the next owner turn. "
+                "An owner parked on its children gets that turn at its next wait checkpoint, "
+                "within about 30 seconds, and the children keep running; an owner waiting only on "
+                "resources gets it within seconds. A serial sub-session chain starts no further "
+                "sub-session while a correction waits, so there it waits for the running sub-session."))
+    notice = (lead + " A bound correction is never replayed after a sending or "
               "delivery-unknown receipt; consumer recovery requires the effective parent and "
               "positive quiescence evidence.")
-    if timing == "phase-unavailable":
-        notice = ("Delivery timing is unknown because the exact owner phase is unavailable. " + notice)
     metadata = metadata or {}
     one_shot = (metadata.get("intensity") == "quick" or metadata.get("route_node") == "one-shot"
                 ) and not _owner_waits_on_review(metadata)
@@ -309,7 +311,7 @@ def inspect(jobs, attempt):
             raise InputError("owner-input-target-changed")
         live = supervisor_lease_is_held(jobs, row.metadata)
         reachable = _reachable(row, value, live)
-        result = _public(value, live=live, reachable=reachable, metadata=row.metadata)
+        result = _public(value, live=live, reachable=reachable, metadata=row.metadata, jobs=jobs)
         for item in result["requests"]:
             item["delivery_observation"] = (
                 "delivery-unknown" if not reachable and item["state"] == "sending" else
@@ -324,7 +326,7 @@ def inspect(jobs, attempt):
         return result
 
 
-def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_target=None):
+def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_target=None, runtime_notice=False):
     """Submit a correction, optionally restricted to the displayed live owner."""
     if not text.strip() or len(text.encode()) > 65536:
         raise InputError("correction-text-empty-or-oversized")
@@ -363,7 +365,8 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
         if expected_live_target is not None and not live:
             raise InputError("owner-input-owner-not-live")
         if duplicate_item is not None:
-            result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata),
+            result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata,
+                                jobs=jobs),
                       "request_id": request_id, "duplicate": True,
                       **_retained_fields(duplicate_item)}
             queued = duplicate_item.get("state") == "queued"
@@ -380,15 +383,24 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
             retain = choice.state == "retained"
             item = {"id": request_id, "digest": digest, "text": text, "events": [],
                     "source_session": route_authority.correction_source_session()}
+            try:
+                if not runtime_notice and not os.environ.get("AGENT_DISPATCH_ATTEMPT_ID") and route_authority.owns(
+                        row.metadata, route_authority.caller_identity()[1], jobs) is True:
+                    item["from_route_parent"] = True
+            except (OSError, ValueError):
+                pass
             # Read later by the main session's work-style record (memory_work_labels);
             # nothing here writes memory.
             item["route_id"] = row.metadata.get("owner_route_id") or row.metadata.get("route_id") or ""
             if unit:
                 item["unit"] = unit
+            if runtime_notice:
+                item["runtime_notice"] = True   # the runtime's own words, never a person's correction
             _transition(item, "retained" if retain else "queued")
             value["requests"].append(item)
             _write(path, value)
-            result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata),
+            result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata,
+                                jobs=jobs),
                       "request_id": request_id, "duplicate": False, **_retained_fields(item)}
             queued = not retain
 
@@ -684,23 +696,80 @@ def _retained_fields(item):
 UNCONSUMED_STATES = frozenset({"retained", "queued", "undelivered"})
 
 
-def retained(jobs, attempt):
+def correction_receipt(path, unreadable=None):
+    try:
+        if path.is_symlink():
+            raise ValueError("unsafe correction receipt")
+        value = json.loads(path.read_text())
+        if not isinstance(value.get("requests"), list) or any(
+                not isinstance(item, dict) or not all(isinstance(item.get(key), str)
+                    for key in ("id", "digest", "text")) for item in value["requests"]):
+            raise ValueError("invalid correction requests")
+        return value
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, AttributeError):
+        if unreadable is not None:
+            unreadable.add(str(path))
+        return {}
+
+
+def retained(jobs, attempt, *, full=False, unreadable=None):
     """Answers no owner turn consumed, oldest first. Read-only.
 
     Once the owner ended (BLOCKED, or a readable FAIL) these are the answers its continuation receives
     (dispatch_replacement 'corrected'), including one queued just before it ended."""
-    path = _path(jobs, attempt)
-    if path.is_symlink():
+    value = correction_receipt(_path(jobs, attempt), unreadable)
+    if value.get("schema_version") != 1 or value.get("attempt_id") != attempt:
         return []
-    try:
-        value = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return []
-    if not isinstance(value, dict) or value.get("schema_version") != 1 or value.get("attempt_id") != attempt:
-        return []
-    return [{"id": item["id"], "digest": item["digest"], "text": item["text"]}
+    return [item if full else {key: item[key] for key in ("id", "digest", "text")}
             for item in value.get("requests", [])
-            if isinstance(item, dict) and item.get("state") in UNCONSUMED_STATES]
+            if item.get("state") in UNCONSUMED_STATES]
+
+
+def correction_refs(path, items):
+    return [[str(path), item["id"], item["digest"]] for item in items]
+
+
+def unreadable_corrections(paths):
+    return f"\nUnreadable correction records ({len(paths)}): {json.dumps(sorted(paths))}\n" if paths else ""
+
+
+def child_correction_text(jobs, attempt, metadata, refs):
+    unreadable, sources, rows, overflow = set(), {}, [], set()
+    path = _path(jobs, attempt)
+    current = correction_receipt(path, unreadable)
+    if current.get("target") == target_identity(metadata) and current.get("attempt_id") == attempt:
+        live = [item for item in current["requests"] if item.get("from_route_parent") is True
+                and item.get("state") in ("accepted", "turn-completed")]
+        refs = [*refs, *correction_refs(path, live)]
+        sources[str(path)] = {(item["id"], item["digest"]): item for item in live}
+    remaining = 32 * 1024  # Leave room in the native launch argument for the rest of the prompt.
+    for source, request_id, digest in reversed(list(dict.fromkeys(map(tuple, refs)))):
+        if source not in sources:
+            value = correction_receipt(Path(source), unreadable)
+            sources[source] = {(item["id"], item["digest"]): item for item in value.get("requests", [])}
+        item = sources[source].get((request_id, digest))
+        if item is None or _digest(item["text"]) != digest:
+            unreadable.add(source)
+            continue
+        line = json.dumps({"id": request_id, "text": item["text"]}, ensure_ascii=False) + "\n"
+        try:
+            size = len(line.encode("utf-8"))
+        except UnicodeError:
+            unreadable.add(source)
+            continue
+        if size > remaining:
+            overflow.add(source)
+            remaining = 0
+        else:
+            rows.append(line)
+            remaining -= size
+    text = ("\n<owner-corrections>\nThe newest correction is last.\n" + "".join(reversed(rows))
+            + "</owner-corrections>\n") if rows else ""
+    if overflow:
+        text += f"\nAdditional correction records: {json.dumps(sorted(overflow))}\n"
+    return text + unreadable_corrections(unreadable)
 
 
 # How often the owner-input decision ran for an owner that held a kept answer (``owner_decisions``)
@@ -759,6 +828,48 @@ def initialize_owner_input(jobs, attempt, transport):
                       "transport": transport, "accepting": True})
 
 
+def _claim(path, value, mode, thread_id):
+    """Take every queued correction for one send; the state names it `sending` before anything goes out."""
+    items = [item for item in value["requests"] if item["state"] == "queued"]
+    for item in items:
+        _transition(item, "sending", mode=mode, thread_id=thread_id)
+    if items:
+        _write(path, value)
+    return items
+
+
+def hand_over_in_turn(session_id, write, *, deadline):
+    """The queued corrections of the Claude owner whose tool call just ended, given to that running turn once.
+
+    Called inside the owner's own process tree by its ``PostToolUse`` hook. Only the native session its
+    supervisor bound takes them: a stage worker or a helper is another session, and the hook drops a
+    subagent's call. ``write(text)`` prints the hook context, which Claude keeps beside the tool result and in
+    the session's history, and returns once it is flushed. Claim, write and receipt share the input lock, so a
+    hook stopped in between leaves ``sending``, which the supervisor closes as ``delivery-unknown`` and nothing
+    sends again. Past ``deadline`` (``time.monotonic()``) nothing is claimed: it waits for the next call or turn.
+    """
+    jobs, attempt = os.environ["AGENT_DISPATCH_JOBS"], os.environ["AGENT_DISPATCH_ATTEMPT_ID"]
+    row, target = _target(jobs, attempt)
+    if not supervisor_lease_is_held(jobs, row.metadata):
+        return False
+    with _locked(jobs, attempt) as (path, value):
+        if (not _bound(value, target) or value["thread_id"] != session_id or not value["accepting"]
+                or not value["transport"].endswith("-active-turn")):
+            return False
+        text = OwnerInput.text([item for item in value["requests"] if item["state"] == "queued"])
+        from dispatch_session_sweep import CLAUDE_CONTEXT_CHARS, overflow_pointer
+        if len(text) > CLAUDE_CONTEXT_CHARS:   # Claude cuts a longer hook context itself
+            text = overflow_pointer(text, path.parent.parent, CLAUDE_CONTEXT_CHARS)
+        if not text or time.monotonic() >= deadline:
+            return False
+        items = _claim(path, value, "active-turn", session_id)
+        write(text)
+        for item in items:
+            _transition(item, "accepted", thread_id=session_id)
+        _write(path, value)
+    return True
+
+
 class OwnerInput:
     def __init__(self, jobs, attempt, thread_id, transport, emit):
         self.jobs, self.attempt, self.emit = Path(jobs), attempt, emit
@@ -799,6 +910,13 @@ class OwnerInput:
             value["accepting"] = True
             _write(path, value)
 
+    def closing_turn(self):
+        """The turn that starts now only closes the work and can act on no correction: none is handed to it,
+        and what arrives stays queued until ``close`` tells the sender it was not delivered."""
+        with self.state() as (path, value):
+            value["transport"] = value["transport"].replace("-active-turn", "-next-turn")
+            _write(path, value)
+
     def bind_initial_thread(self, thread):
         if not thread or thread == self.thread_id:
             return
@@ -815,12 +933,7 @@ class OwnerInput:
 
     def take(self, mode):
         with self.state() as (path, value):
-            items = [item for item in value["requests"] if item["state"] == "queued"]
-            for item in items:
-                _transition(item, "sending", mode=mode, thread_id=self.thread_id)
-            if items:
-                _write(path, value)
-            return items
+            return _claim(path, value, mode, self.thread_id)
 
     @staticmethod
     def text(items):
@@ -828,7 +941,13 @@ class OwnerInput:
             return ""
         return ("\n<owner-corrections>\nUser corrections relayed by the parent/operator. "
                 "Acknowledge what changes in the current work and preserve valid prior work; "
-                "do not duplicate active children, forge completed gates, or widen permissions.\n" +
+                "do not duplicate active children, forge completed gates, or widen permissions. "
+                # core/WORKFLOW.md §0.4: a mid-run request is held against the approved scope first.
+                "Hold each against the approved scope: work inside it continues. A new choice one opens "
+                "that changes the result, cost, or compatibility is not applied silently: finish what does "
+                "not depend on it and return only that choice, with its impact, options, and recommendation, "
+                "on the blocker line of a BLOCKED final response. An answer to an open decision, or a "
+                "restatement of what is already agreed, is no new choice.\n" +
                 "\n".join(json.dumps({"id": i["id"], "text": i["text"]}, ensure_ascii=False)
                           for i in items) + "\n</owner-corrections>")
 
@@ -855,8 +974,9 @@ class OwnerInput:
 
     def completed(self, turn):
         with self.state() as (_, value):
+            # One a tool-end hook handed over carries no turn id: this is the turn that got it.
             ids = [i["id"] for i in value["requests"]
-                   if i["state"] == "accepted" and i.get("turn_id") == turn]
+                   if i["state"] == "accepted" and i.get("turn_id", turn) == turn]
         self.record(ids, "turn-completed", turn_id=turn)
         self.active_turn = ""
 

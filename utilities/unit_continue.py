@@ -4,10 +4,9 @@ A unit route (`compose --start --unit <unit> …`) runs one registered leg. Afte
 closes, `capability-route.py correct --route <id> --message-file <text>` asks for another turn: a new
 attempt of the same route and node that wakes the previous turn's harness session when it can and starts
 a fresh one (with the original brief and the previous result) when it cannot. The turn begins its own
-artifact cycle, a child of the previous turn's (`artifact_producer.begin(fresh_cycle=…)`): each turn has its
-own report folder and terminal evidence. This module holds the meaning those callers share: the kept text, the chain of turns, the one
-question "may the next turn start now", the session decision, the one-file session transplant and the
-turn's prompt. It owns no process, no poller and no new state beyond the text store.
+artifact cycle, a child of the previous turn's (`artifact_producer.begin(fresh_cycle=…)`). A correction
+after an interrupted attempt can finish its existing turn and report through replacement. This module
+holds the kept text, turn chain, session decision, session transplant and prompt.
 """
 from __future__ import annotations
 
@@ -19,18 +18,18 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
+import stat
 import tempfile
 import time
 from typing import NamedTuple, Optional
 
 from dispatch_contract_roots import dispatch_state_root
-from environment_inheritance import inherited_environment
+from context_alert import THRESHOLDS, claude_usage, codex_usage, input_tokens
 
 STORE = "unit-continue"
 TEXT_BYTES = 65536                                   # the same limit an owner's answer has
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")     # the same id shape an owner's answer has
-REASONS = ("session-missing", "harness-changed", "store-unsupported", "resume-refused")
+REASONS = ("session-missing", "harness-changed", "store-unsupported", "resume-refused", "context-boundary")
 
 
 class ContinueError(ValueError):
@@ -48,25 +47,28 @@ def _digest(value) -> str:
 
 
 def entries(jobs, route_id) -> list:
-    path = _store_path(jobs, route_id)
-    try:
-        return json.loads(path.read_text(encoding="utf-8")).get("requests", [])
-    except (OSError, ValueError):
-        return []
+    from dispatch_owner_input import correction_receipt
+    return correction_receipt(_store_path(jobs, route_id)).get("requests", [])
 
 
-def submit(jobs, route_id, text, request_id=None, *, source_session=None, unit=None) -> dict:
+def request_id_for(route_id, text) -> str:
+    """The id a text has on a route when its sender names none: sending it twice is one request."""
+    return "input-" + _digest([route_id, _digest(text)])[:32]
+
+
+def submit(jobs, route_id, text, request_id=None, *, source_session=None, unit=None, seen=None) -> dict:
     """Keep `text` for the route's next turn: `{"entry": …, "duplicate": bool}`.
 
     `source_session` and `unit` (the `unit:<family/name>` label) are only noted on a new entry, for the sender's
-    work-style record (`memory_work_labels`); they never decide anything here and a duplicate keeps its first.
+    work-style record (`memory_work_labels`), and `seen` is the commit the text asks a review to look at
+    (`review_seen`); they never decide anything here and a duplicate keeps its first.
 
     The same id with the same text is a duplicate (nothing new is kept); the same id with other text is
     refused. Without `request_id` the id is a digest of the text, so sending a file twice is one request."""
     if not isinstance(text, str) or not text.strip() or len(text.encode()) > TEXT_BYTES:
         raise ContinueError("correction-text-empty-or-oversized")
     digest = _digest(text)
-    request_id = request_id or "input-" + _digest([route_id, digest])[:32]
+    request_id = request_id or request_id_for(route_id, text)
     if not REQUEST_ID.fullmatch(request_id):
         raise ContinueError("correction-id-invalid")
     path = _store_path(jobs, route_id)
@@ -88,6 +90,8 @@ def submit(jobs, route_id, text, request_id=None, *, source_session=None, unit=N
             entry["source_session"] = source_session
         if unit:
             entry["unit"] = unit
+        if seen:
+            entry["seen"] = seen
         value["requests"].append(entry)
         handle, name = tempfile.mkstemp(prefix=".unit-continue-", dir=path.parent)
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
@@ -143,15 +147,42 @@ def recorded_leg(meta) -> bool:
                 and meta.get("artifact_root") and not is_scratch_root(meta["artifact_root"]))
 
 
-def capacity_turn_options(source, argv) -> dict:
-    """A replacement finishes the same logical turn, carrying its original request text."""
-    text = "Continue the unfinished work after the usage limit. Preserve any earlier completed findings."
-    for index, token in enumerate(argv[:-1]):
-        if token == "--continuation-text":
+def request_bound(route, cycle=None) -> bool:
+    return (route.get("route_plan") is not None or "parent_cycle_id" in route
+            or bool((cycle or {}).get("request_binding")))
+
+
+def interrupted_end(status, meta) -> bool:
+    """A launched recorded attempt a parent's correction could continue after settlement."""
+    from dispatch_attempt_policy import (committed_outcome, deferred_completion, finished_verdict,
+                                         readable_result, terminal_conflict_pending, verdict_pass)
+    return (status == "done" and meta.get("launch_started") == "1" and recorded_leg(meta)
+            and all(meta.get(key) for key in ("route_id", "route_hash", "route_file"))
+            and meta.get("failure_class") not in {"cancelled", "fail"}
+            and meta.get("parent_close_requested") != "1" and not verdict_pass(meta)
+            and deferred_completion(meta) != "pending" and not terminal_conflict_pending(meta)
+            and (readable_result(meta) == "BLOCKED" and meta.get("note") == "dead-worker-blocked"
+                 or not finished_verdict(status, meta) and committed_outcome(status, meta) != "succeeded"))
+
+
+def interrupted_turn_options(source, argv, *, correction=None) -> dict:
+    """A replacement keeps the logical turn and uses its request or the parent's correction."""
+    from dispatch_attempt_policy import content_refusal
+    from dispatch_supervisor_terminal import api_unreachable
+    text = ("Do the requested work. Preserve any earlier completed findings."
+            if content_refusal(source.get("provider_failure_kind")) else
+            "Continue the unfinished work after a network outage. Preserve any earlier completed findings."
+            if api_unreachable(source) else
+            "Continue the unfinished work after the usage limit. Preserve any earlier completed findings.")
+    for index, token in enumerate(argv):
+        if token.startswith("--continuation-text="):
+            text = token.split("=", 1)[1]
+            break
+        if token == "--continuation-text" and index + 1 < len(argv):
             text = argv[index + 1]       # The interrupted turn's own request, even across another capacity stop.
             break
     return {"--continues-attempt-id": source["attempt_id"], "--turn": str(turn_of(source)),
-            "--continuation-text": text}
+            "--continuation-text": text if correction is None else correction}
 
 
 def continued_by_later_turn(jobs, meta, *, launched=False) -> bool:
@@ -174,10 +205,16 @@ def continued_by_later_turn(jobs, meta, *, launched=False) -> bool:
                for record in registry_view(Path(jobs)).route_alias_candidates(route_id))
 
 
-def superseded_count(path) -> int:
-    """How many closure records of this route were set aside (each reopening sets one aside)."""
+def superseded_count(path, *, unit=False) -> int:
+    """How many finished turns set their closure aside."""
     route_file = Path(path)
-    return len(list(route_file.parent.glob(f"{route_file.stem}.superseded-*.outcome.json")))
+    paths = route_file.parent.glob(f"{route_file.stem}.superseded-*.outcome.json")
+    count = 0
+    for path in paths:
+        with contextlib.suppress(FileNotFoundError):  # a refused launch can restore the closure
+            if not unit or json.loads(path.read_text()).get("terminal_gate_proven") is not False:
+                count += 1
+    return count
 
 
 class Turn(NamedTuple):
@@ -188,30 +225,56 @@ class Turn(NamedTuple):
     request_id: str
 
 
+def request_attempts(jobs, route_id, node, rows, requests) -> dict:
+    """Use an ordinary turn's deterministic id or the launched replacement's pinned request."""
+    from dispatch_replacement import unit_correction_attempts
+    replacements = unit_correction_attempts(jobs, chain(rows, route_id, node)) if node != OWNER else {}
+    started = {}
+    for item in requests:
+        aid = replacements.get((item["id"], item["digest"])) or attempt_id_for(route_id, node, item["id"])
+        if aid in rows:
+            started[item["id"]] = aid
+    return started
+
+
+def pending_requests(jobs, route_id, node, rows, *, requests=None) -> list:
+    if requests is None:
+        requests = entries(jobs, route_id)
+    if not requests:
+        return []
+    started = request_attempts(jobs, route_id, node, rows, requests)
+    return [item for item in requests if item["id"] not in started and _digest(item["text"]) == item["digest"]]
+
+
 def next_turn(jobs, route, node, rows) -> Optional[Turn]:
     """The oldest kept request no turn has started yet, as the turn it would start (None when none)."""
     turns = chain(rows, route["route_id"], node)
     if not turns:
         return None
-    for entry in entries(jobs, route["route_id"]):
-        aid = attempt_id_for(route["route_id"], node, entry["id"])
-        if aid not in rows:
-            return Turn(aid, turns[-1][0], last_turn(turns) + 1, entry["text"], entry["id"])
-    return None
+    entry = next(iter(pending_requests(jobs, route["route_id"], node, rows)), None)
+    if entry is None:
+        return None
+    aid = attempt_id_for(route["route_id"], node, entry["id"])
+    return Turn(aid, turns[-1][0], last_turn(turns) + 1, entry["text"], entry["id"])
+
+
+def route_rows(jobs, route_id) -> dict:
+    from dispatch_registry_cache import registry_view
+    rows = {}
+    for record in registry_view(Path(jobs)).route_alias_candidates(route_id):
+        meta = record.completion_metadata()
+        if meta.get("route_id") == route_id and meta.get("attempt_id"):
+            rows[meta["attempt_id"]] = (record.status, meta)
+    return rows
 
 
 def waiting_request(jobs, meta) -> bool:
     """Whether a request kept for this unit leg's route has no turn yet (the end notice then names `start`)."""
-    from dispatch_completion_join import exact_attempt_row
     route_id, node = meta.get("route_id"), meta.get("route_node")
     if not route_id or not node:
         return False
-    for entry in entries(jobs, route_id):
-        try:
-            exact_attempt_row(Path(jobs), attempt_id_for(route_id, node, entry["id"]))
-        except Exception:  # noqa: BLE001 -- no row for it: it still waits
-            return True
-    return False
+    requests = entries(jobs, route_id)
+    return bool(requests and pending_requests(jobs, route_id, node, route_rows(jobs, route_id), requests=requests))
 
 
 def notice_lines(jobs, meta, agent_home=None) -> tuple:
@@ -239,7 +302,8 @@ def notice_lines(jobs, meta, agent_home=None) -> tuple:
         note = ("A request kept for this unit route is waiting for its next turn; run "
                 + resume_command(Path(meta["route_file"]), jobs, agent_home=agent_home or Path(__file__).resolve().parents[1])
                 + " to start it.")
-    return head, note
+    import discussion_guest      # a temporary member of a discussion (12-22): its answer is taken into the record here
+    return head, "\n".join(filter(None, (note, discussion_guest.notice(meta))))
 
 
 def ready_to_continue(jobs, route, path, node, rows) -> Optional[Turn]:
@@ -261,6 +325,8 @@ def ready_to_continue(jobs, route, path, node, rows) -> Optional[Turn]:
     if closed:
         if closed.get("autoclose") or closed.get("finish_pending"):
             return None
+        if node != OWNER and closed.get("terminal_gate_proven") is False:
+            return None   # a corrected interruption still belongs to this turn
         if node == OWNER and closed.get("terminal_gate_proven") is not True:
             return None
         from dispatch_terminal_commit import owner_completion_state
@@ -269,13 +335,23 @@ def ready_to_continue(jobs, route, path, node, rows) -> Optional[Turn]:
         if owner_completion_state(jobs, last_status, last_meta).state not in settled:
             return None
         return turn
-    return turn if superseded_count(path) >= last_turn(turns) else None
+    return turn if superseded_count(path, unit=node != OWNER) >= last_turn(turns) else None
 
 
-def reopen(path) -> Optional[Path]:
+def reopen(path, *, expected=None) -> Optional[Path]:
     """Set the closure record aside so the route can start its next turn (never deletes it); the set-aside path."""
-    from capability_route_close import retire_stale_closure
-    return retire_stale_closure(Path(path))
+    from capability_route_close import _exclusive_lock, outcome_path, retire_stale_closure
+    path = Path(path)
+    if expected is None:
+        return retire_stale_closure(path)
+    # Share the lock used to promote an unproven outcome to a proven terminal result.
+    with _exclusive_lock(path.with_name(f".{path.stem}.outcome.lock")):
+        try:
+            if json.loads(outcome_path(path).read_text()) == expected:
+                return retire_stale_closure(path)
+        except FileNotFoundError:
+            pass
+    return None
 
 
 def restore_closure(path, set_aside) -> bool:
@@ -304,13 +380,6 @@ class SessionPlan(NamedTuple):
         return "resumed" if self.kind == "resumed" else f"fresh:{self.reason}"
 
 
-def _log_text(meta) -> str:
-    try:
-        return Path(meta.get("log_file") or meta.get("log") or "").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-
-
 # The session a supervised owner announces before its first turn (Claude and OpenCode supervisors).
 SUPERVISOR_SESSION = re.compile(r'"type"\s*:\s*"dispatch\.supervisor\.session"[^\n]*?"session_id"\s*:\s*"([^"]+)"')
 
@@ -319,15 +388,27 @@ def session_id_of(meta) -> str:
     """The harness session a finished turn ran in ('' when it cannot be read)."""
     if meta.get("session_id"):
         return meta["session_id"]
-    text = _log_text(meta)
-    announced = SUPERVISOR_SESSION.search(text) if meta.get("worker_type") == "owner" else None
-    if announced:
-        return announced.group(1)
-    harness = meta.get("harness")
     pattern = {"codex": r'"thread_id"\s*:\s*"([^"]+)"', "opencode": r'"sessionID"\s*:\s*"([^"]+)"',
-               "claude": r'"session_id"\s*:\s*"([^"]+)"'}.get(harness)
-    found = re.search(pattern, text) if pattern else None
-    return found.group(1) if found else ""
+               "claude": r'"session_id"\s*:\s*"([^"]+)"'}.get(meta.get("harness"))
+    owner = meta.get("worker_type") == "owner"
+    fallback = ""
+    # A retained chain may span large JSONL logs. Stop at the native ID unless an
+    # owner announcement can supersede it, and never read a pipe or linked file.
+    try:
+        fd = os.open(meta.get("log_file") or meta.get("log") or "", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as log:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return ""
+            for line in log:
+                if owner and (announced := SUPERVISOR_SESSION.search(line)):
+                    return announced.group(1)
+                if pattern and not fallback and (found := re.search(pattern, line)):
+                    fallback = found.group(1)
+                    if not owner:
+                        return fallback
+    except OSError:
+        return ""
+    return fallback
 
 
 def session_file(meta, session_id) -> Optional[Path]:
@@ -344,13 +425,10 @@ def session_file(meta, session_id) -> Optional[Path]:
 
 
 def opencode_session_exists(session_id) -> bool:
-    """OpenCode keeps sessions in one shared store; `session export` answers whether the id is in it."""
-    try:
-        done = subprocess.run(["opencode", "session", "export", session_id], capture_output=True,
-                              stdin=subprocess.DEVNULL, timeout=30, check=False, env=inherited_environment())
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return done.returncode == 0
+    """OpenCode keeps sessions in one shared store; read it, because `session export` starts the person's
+    shared service from this environment when none is running."""
+    import opencode_runtime
+    return opencode_runtime.read_session_observation(session_id, generation="v2")["state"] == "observed"
 
 
 def ended_without_result(meta) -> bool:
@@ -409,6 +487,37 @@ def owner_predecessor(args) -> str:
     return getattr(args, "automatic_retry_of", None) or getattr(args, "continues_attempt_id", None) or ""
 
 
+def owner_last_context(jobs, prev, plan, harness) -> Optional[int]:
+    """Last request input from the exact previous owner, bounded and unknown on missing evidence."""
+    try:
+        if harness == "claude":
+            return claude_usage(plan.source, plan.session_id)
+        if harness != "codex":
+            return None  # OpenCode's existing context reader includes output, so it is not this measure.
+        from dispatch_completion_join import exact_attempt_row
+        meta = exact_attempt_row(Path(jobs), prev).metadata
+        path = Path(meta.get("log_file") or meta.get("log") or "")
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            start = max(0, stream.tell() - 8 * 1024 * 1024)
+            stream.seek(start)
+            if start:
+                stream.readline()
+            lines = stream.read().splitlines()
+        for line in reversed(lines):
+            try:
+                row = json.loads(line)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(row, dict) and row.get("type") == "dispatch.supervisor.token_usage":
+                usage = row.get("token_usage")
+                last = usage.get("last") if isinstance(usage, dict) else None
+                return input_tokens(last, ("input_tokens",))
+    except Exception:  # unreadable evidence falls back to the exact Codex rollout
+        pass
+    return codex_usage(plan.source, plan.session_id) if harness == "codex" else None
+
+
 def owner_plan_for_args(args, jobs, harness, *, keeps_session=True) -> Optional[SessionPlan]:
     """The same session decision a unit turn uses, for an owner that takes over from an earlier owner.
 
@@ -420,6 +529,13 @@ def owner_plan_for_args(args, jobs, harness, *, keeps_session=True) -> Optional[
         plan = session_plan(jobs, prev, harness)
         if plan.kind == "resumed" and not keeps_session:
             plan = SessionPlan("fresh", "resume-refused", "", "")
+        if (plan.kind == "resumed" and getattr(args, "continues_attempt_id", None)
+                and not getattr(args, "automatic_retry_of", None)):
+            tokens = owner_last_context(jobs, prev, plan, harness)
+            if tokens is not None and tokens > THRESHOLDS[1]:
+                args.owner_previous_result = previous_result(jobs, prev)
+                if args.owner_previous_result:
+                    plan = SessionPlan("fresh", "context-boundary", "", "")
         args.session_plan = plan
     return args.session_plan
 
@@ -472,27 +588,85 @@ def previous_result(jobs, prev_attempt_id, *, after_capacity=False) -> str:
     return ""
 
 
+def _interruption_context(jobs, args, number):
+    """Use the observed stop and the requests of this logical turn in launch order."""
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
+    from dispatch_attempt_policy import content_refusal
+    from dispatch_replacement import UNIT_CORRECTED, death_kind, verified_unit_turn_claims
+    requests = []
+    opening = "The earlier attempt ended before completing the turn."
+    try:
+        row = exact_attempt_row(Path(jobs), args.continues_attempt_id)
+        meta = row.metadata
+        if content_refusal(meta.get("provider_failure_kind")):
+            opening = "The earlier attempt ended without a result."
+        elif death_kind(row.raw.split("\t"), meta, jobs=jobs) == "capacity":
+            opening = "The worker stopped at a usage limit."
+        scope = ("route_id", "route_hash", "route_node")
+        if (meta.get("capability") != "unit" or turn_of(meta) != number
+                or args.automatic_retry_of != row.attempt_id
+                or any(getattr(args, key, meta[key]) != meta[key] for key in scope)):
+            return opening, requests
+        route_id, node = meta["route_id"], meta["route_node"]
+        kept = {(item["id"], item["digest"]): item["text"] for item in entries(jobs, route_id)
+                if _digest(item["text"]) == item["digest"]}
+        if kept:
+            origin, claims = verified_unit_turn_claims(jobs, row.attempt_id)
+            refs = [ref for ref in kept if origin.get("launch_started") == "1"
+                    and attempt_id_for(route_id, node, ref[0]) == origin["attempt_id"]]
+            for claim in claims:
+                proof = claim["proof"]
+                if proof.get("death_kind") == UNIT_CORRECTED:
+                    ref = proof["unit_correction"]
+                    refs.append((ref["id"], ref["digest"]))
+            requests = [kept[ref] for ref in dict.fromkeys(refs) if ref in kept]
+    except (OSError, ValueError, KeyError, JoinContractError):
+        pass  # Unverifiable history does not become instructions for this attempt.
+    return opening, requests
+
+
+def _resume_memory_metadata(args, jobs, predecessor, metadata_block):
+    import worker_bootstrap as wb
+
+    block = wb.memory_changes_block(jobs, predecessor, attempt_id=getattr(args, "attempt_id", ""),
+                                    labels=list(wb._work_style_labels(args)),
+                                    worktree=getattr(args, "worktree", None),
+                                    owner_field_only=bool(owner_predecessor(args)))
+    if block:
+        return metadata_block.rstrip("\n") + f"\n\n{block}\n"
+    return metadata_block
+
+
 def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
     """What the continued turn is told. A woken session already holds the brief and the kernel's rules:
-    it gets this turn's dispatch facts and text. A capacity retry finishes the existing report.
+    it gets this turn's dispatch facts and text. A replacement finishes the existing report.
     A fresh session gets the original brief and the previous result with the text."""
     number = int(getattr(args, "turn", 0) or 2)
     text = getattr(args, "continuation_text", "") or ""
-    after_capacity = bool(getattr(args, "automatic_retry_of", None))
-    previous = previous_result(jobs, args.continues_attempt_id, after_capacity=after_capacity)
+    interrupted = bool(getattr(args, "automatic_retry_of", None))
+    resumed = plan is not None and plan.kind == "resumed"
+    if resumed:
+        metadata_block = _resume_memory_metadata(args, jobs, args.continues_attempt_id, metadata_block)
+    previous = previous_result(jobs, args.continues_attempt_id, after_capacity=interrupted)
     carried = f"Previous turn's result (turn {number - 1}):\n{previous}\n\n" if previous else ""
-    if after_capacity:
-        opening = "The worker stopped at a usage limit. Resume the interrupted turn"
+    if interrupted:
+        stop, earlier = _interruption_context(jobs, args, number)
+        opening = f"{stop} Resume the interrupted turn"
         report = ("Finish the interrupted turn's report under artifact_output_dir. "
                   "If that file already exists, continue from what is there. Keep earlier findings.")
+        if earlier and earlier[-1] == text:  # a capacity retry carries the last request again
+            earlier.pop()
+        if earlier:
+            history = "\n\n".join(request.rstrip() for request in earlier)
+            carried += f"Earlier requests for this turn, in order:\n{history}\n\n"
         request = f"{carried}Request for the interrupted turn:\n{text.rstrip()}\n"
-        if plan is not None and plan.kind == "resumed":
+        if resumed:
             return (f"{opening} in this session within the same scope. {report} End as before.\n\n"
                     f"{metadata_block}\n{request}")
         reason = plan.reason if plan else "session-missing"
         return (f"{brief.rstrip()}\n\n{opening} in a fresh session ({reason}) within the same scope. "
                 f"{report}\n\n{request}")
-    if plan is not None and plan.kind == "resumed":
+    if resumed:
         return (f"This is turn {number} of the same assignment, in the same session. The dispatch facts below "
                 f"are this turn's: write this turn's report under its artifact_output_dir, and keep the "
                 f"earlier report as it is. End as before.\n\n{metadata_block}\n{carried}"
@@ -561,6 +735,181 @@ OWNER_SCOPE = ("This launch applies its own permissions and write scope; nothing
                "carries over. Stay within the approved scope of the original assignment.")
 
 
+HISTORY_BYTES = TEXT_BYTES + 32 * 1024      # earlier requests and corrections together
+UNCONFIRMED_BYTES = 16 * 1024
+RUNTIME_NOTICE_ID = re.compile(r"resource-[0-9a-f]{32}")
+
+
+def _newest_within(items, budget) -> tuple:
+    """The longest newest run of `(time, line)` items that fits, and how many older ones it leaves out.
+
+    It stops at the first item that does not fit: an older item is never shown without the newer ones,
+    or it would read as the latest word."""
+    kept = []
+    for _, line in reversed(items):
+        budget -= len(line.encode("utf-8", errors="replace"))
+        if budget < 0:
+            break
+        kept.append(line)
+    return "".join(reversed(kept)), len(items) - len(kept)
+
+
+def _owner_lineage(jobs, route_id, previous) -> tuple:
+    """`(attempts, rows by attempt, unreadable attempts)` of the owners before this one, along their pointers.
+
+    An attempt whose row cannot be read stays listed: its input record is a file of its own. Its
+    pointers are lost, so the route's other owner rows stand in for the rest of the chain."""
+    from dispatch_completion_join import exact_attempt_row
+    attempts, metas, gaps, attempt = [], {}, [], previous
+    while attempt and attempt not in attempts:
+        attempts.append(attempt)
+        try:
+            meta = exact_attempt_row(Path(jobs), attempt).metadata
+            if (meta.get("owner_route_id") or meta.get("route_id")) != route_id:
+                raise ValueError("attempt of another route")
+        except Exception:  # noqa: BLE001 -- a missing, doubled or invalid row is a gap the prompt names
+            gaps.append(attempt)
+            break
+        metas[attempt] = meta
+        attempt = (meta.get("automatic_retry_of") or meta.get("replacement_original_attempt_id")
+                   or meta.get("continues_attempt_id"))
+    if gaps:
+        try:
+            from dispatch_registry_cache import registry_view
+            rows = {}       # not `route_rows`: an owner row may name its route in `owner_route_id` only
+            for record in registry_view(Path(jobs)).route_alias_candidates(route_id):
+                meta = record.completion_metadata()
+                if meta.get("attempt_id"):
+                    rows[meta["attempt_id"]] = (record.status, meta)
+            for aid, _, meta in chain(rows, route_id, OWNER):
+                if aid not in metas:
+                    metas[aid] = meta
+                    if aid not in attempts:
+                        attempts.append(aid)
+        except Exception:  # noqa: BLE001 -- the gap is already named
+            pass
+    return attempts, metas, gaps
+
+
+def owner_prior_context(jobs, route_id, previous, current, route_entries, *, own="", replaced=None,
+                        carried=()) -> str:
+    """What a fresh owner does not hold of this route: earlier turns' requests and its owners' corrections.
+
+    One list, oldest first, so that the later of two differing items is plain. A correction is listed as one
+    only when an owner is recorded to have received it; an uncertain delivery is listed apart as not an
+    instruction, and anything left out or unreadable is named. `current` is the attempt whose request the
+    caller gives itself (with `replaced`, the replaced turn's request stays in the list, in its place).
+    `own` is this launch's attempt; `replaced` and `carried` are the replaced attempt and the refs this launch's
+    recovery context holds."""
+    from dispatch_owner_input import UNCONSUMED_STATES, _path, correction_receipt
+    from dispatch_replacement import delivered_correction_refs
+    attempts, metas, gaps = _owner_lineage(jobs, route_id, previous)
+    attempts = [aid for aid in attempts if aid != own]     # a row already registered is not an earlier owner
+    bad_requests, unreadable = set(), set()
+    correction_receipt(_store_path(jobs, route_id), bad_requests)
+    turn_ids = [attempt_id_for(route_id, OWNER, item["id"]) for item in route_entries]
+    if current in turn_ids:
+        earlier = route_entries[:turn_ids.index(current) + bool(replaced)]
+    elif gaps or replaced:
+        earlier = [item for item, aid in zip(route_entries, turn_ids) if aid != current]
+    else:
+        # Legacy launch metadata can omit the current attempt; only established predecessors are safe.
+        earlier = [item for item, aid in zip(route_entries, turn_ids) if aid in attempts]
+    confirmed, unconfirmed = [], []      # (time, order, line)
+
+    def add(target, at, source, **fields):
+        line = json.dumps(fields, ensure_ascii=False) + "\n"
+        try:
+            line.encode("utf-8")
+        except UnicodeError:
+            unreadable.add(source)
+            return
+        at = at if isinstance(at, (int, float)) else 0
+        target.append(((at, len(confirmed) + len(unconfirmed)), line))
+
+    for item in earlier:
+        if _digest(item["text"]) != item["digest"]:
+            bad_requests.add(str(_store_path(jobs, route_id)))
+            continue
+        add(confirmed, item.get("at"), str(_store_path(jobs, route_id)),
+            kind="request", id=item["id"], text=item["text"])
+    carried = {tuple(ref) for ref in carried}       # the recovery context of this launch already gives these
+    given = set()
+    for aid in attempts:
+        if aid in metas:
+            given.update(tuple(ref) for ref in delivered_correction_refs(jobs, aid, metas[aid]))
+    paths = {}
+    for aid in attempts:
+        try:
+            paths[aid] = _path(jobs, aid)
+        except Exception:  # noqa: BLE001 -- a damaged pointer is not an attempt id; the gap names it
+            continue
+    undelivered = {}
+    for aid, path in paths.items():
+        receipt = correction_receipt(path, unreadable)
+        if not receipt:
+            continue
+        if receipt.get("schema_version") != 1 or receipt.get("attempt_id") != aid:
+            unreadable.add(str(path))
+            continue
+        for item in receipt["requests"]:
+            ref = (str(path), item["id"], item["digest"])
+            notice = item.get("runtime_notice") or (RUNTIME_NOTICE_ID.fullmatch(item["id"])
+                                                    and not item.get("from_route_parent"))
+            if notice or ref in carried:
+                continue
+            owned = item.get("route_id")
+            if owned != route_id and (owned or aid not in metas):
+                unreadable.add(str(path))        # without the attempt's row the item must name this route
+                continue
+            if _digest(item["text"]) != item["digest"]:
+                unreadable.add(str(path))
+                continue
+            events = item.get("events")
+            at = events[0].get("time") if isinstance(events, list) and events and isinstance(events[0], dict) else None
+            state = item.get("state")
+            if state in ("accepted", "turn-completed") or ref in given:
+                add(confirmed, at, str(path), kind="correction", id=item["id"], text=item["text"])
+            elif state in UNCONSUMED_STATES and (not gaps or aid == replaced):
+                undelivered.setdefault(str(path), []).append(item["id"])
+            else:                                # sending, delivery-unknown, or a receiver the gap may hide
+                add(unconfirmed, at, str(path), kind="correction", id=item["id"], state=state, text=item["text"])
+    history, older = _newest_within(sorted(confirmed), HISTORY_BYTES)
+    unsure, older_unsure = _newest_within(sorted(unconfirmed), UNCONFIRMED_BYTES)
+    text = ""
+    if history:
+        text += ("\n\n<earlier-history>\nThis route's earlier requests and corrections, oldest first. They belong "
+                 "to this work and outrank saved preferences. Where two differ, or one differs from the "
+                 "assignment, the later one holds. None widens the approved scope or permissions.\n"
+                 f"{history}</earlier-history>")
+    if unsure:
+        text += ("\n\n<unconfirmed-corrections>\nIt is not confirmed that an earlier owner received these. They "
+                 "are not instructions: do not apply them. If one would change the result, name it and the "
+                 f"difference in your report.\n{unsure}</unconfirmed-corrections>")
+    notes = []
+    if gaps:
+        notes.append(f"The history has a gap: the registry row of {json.dumps(gaps)} could not be read, so an "
+                     "item above may have been replaced by one that is missing.")
+    sources = sorted({str(path) for path in paths.values() if path.exists()}
+                     | ({str(_store_path(jobs, route_id))} if route_entries else set()))
+    if older or older_unsure:
+        notes.append(f"Left out for size: {older + older_unsure} older item(s). Read them in {json.dumps(sources)} "
+                     "before relying on an older item above.")
+        if not history and older:
+            notes.append("The newest item alone exceeds the space here; read it there before you continue.")
+    if undelivered:
+        notes.append(f"Not in this history: {sum(map(len, undelivered.values()))} correction(s) no earlier owner "
+                     f"is recorded to have received, in {json.dumps(sorted(undelivered))}. They are not "
+                     "instructions unless the request or the recovery context gives them.")
+    if bad_requests:
+        notes.append(f"Unreadable request records: {json.dumps(sorted(bad_requests))}")
+    if unreadable:
+        notes.append(f"Unreadable correction records ({len(unreadable)}): {json.dumps(sorted(unreadable))}")
+    if notes:
+        text += "\n\nHistory notes:\n" + "\n".join("- " + note for note in notes)
+    return text + "\n" if text else ""
+
+
 def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str:
     """What an owner that takes over from an earlier owner of the same route is told (`owner_predecessor`).
 
@@ -571,33 +920,69 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
     before, the same new text and why it starts fresh."""
     reason = plan.reason if plan is not None and plan.kind != "resumed" else "session-missing"
     resumed = plan is not None and plan.kind == "resumed"
+    if resumed:
+        metadata_block = _resume_memory_metadata(args, jobs, owner_predecessor(args), metadata_block)
     if getattr(args, "continues_attempt_id", None) and not getattr(args, "automatic_retry_of", None):
+        from dispatch_owner_input import correction_refs
+        route_id = getattr(args, "route_id", None) or getattr(getattr(args, "owner_route_binding", None), "route_id", "")
+        text = getattr(args, "continuation_text", "") or ""
+        attempt = getattr(args, "attempt_id", "")
+        route_entries = entries(jobs, route_id)
+        args.child_correction_refs = correction_refs(_store_path(jobs, route_id), [
+            entry for entry in route_entries if entry["text"] == text
+            and attempt_id_for(route_id, OWNER, entry["id"]) == attempt])
         number = int(getattr(args, "turn", 0) or 2)
-        previous = previous_result(jobs, args.continues_attempt_id)
+        previous = (args.owner_previous_result if hasattr(args, "owner_previous_result")
+                    else previous_result(jobs, args.continues_attempt_id))
         carried = f"Previous turn's result (turn {number - 1}):\n{previous}\n\n" if previous else ""
         request = (f"{carried}Request for this turn, from the session that opened this work. It is a follow-up "
                    f"within the same scope, not an approval of work beyond it:\n"
-                   f"{(getattr(args, 'continuation_text', '') or '').rstrip()}\n")
+                   f"{text.rstrip()}\n")
         kept = "The earlier turn ended PASS; its report, review records and closure stay as they are."
         if resumed:
             return (f"This is turn {number} of the same assignment on the same route, in the same session. {kept} "
                     f"{OWNER_SCOPE} The dispatch facts below are this turn's: write this turn's report under its "
                     f"artifact_output_dir. End with the final handoff as before.\n\n{metadata_block}\n{request}")
-        return (f"{prompt.rstrip()}\n\nThis is turn {number} of this assignment. {kept} Its session could not be "
-                f"woken ({reason}), so you start fresh; write this turn's report under your artifact_output_dir."
-                f"\n\n{request}")
+        prior_context = owner_prior_context(jobs, route_id, args.continues_attempt_id, attempt, route_entries,
+                                            own=attempt)
+        why = ("The earlier session ended above the 700K work boundary, so you start fresh from the "
+               "assignment and the previous turn's result" if reason == "context-boundary" else
+               f"Its session could not be woken ({reason}), so you start fresh")
+        # The request comes after the history: it is the latest instruction.
+        return (f"{prompt.rstrip()}\n\nThis is turn {number} of this assignment. {kept} {why}; "
+                f"write this turn's report under your artifact_output_dir."
+                f"{prior_context}\n\n{request}")
     if resumed:
+        if getattr(args, "automatic_retry_of", None):
+            # The woken session holds the later request itself, but its children read this
+            # launch's refs: carry that request's ref through the replacement lineage too.
+            taken_over_turn(jobs, args.automatic_retry_of, args=args)
+        # A retry without a recovery brief still needs a request after the dispatch facts.
+        if not recovery:
+            recovery = "\n\nRequest for the interrupted turn:\nContinue the existing assignment.\n"
         return (f"This continues the earlier owner's work on the same route, in its own session, as a new attempt. "
                 f"{OWNER_SCOPE} The dispatch facts below are this attempt's. Read the context that follows, then "
                 f"continue; end with the final handoff as before.\n\n{metadata_block}{recovery}")
-    number, asked = taken_over_turn(jobs, args.automatic_retry_of)
+    number, asked = taken_over_turn(jobs, args.automatic_retry_of, args=args)
     later = (f"The earlier owner was turn {number} of this route, a later request after the first turn ended PASS; "
              f"that turn's request:\n{asked.rstrip()}\n") if asked else ""
-    return (f"{prompt}{recovery}{later}\nThe earlier owner's session could not be woken ({reason}), so this attempt "
-            "starts fresh from the assignment and the recovery context above.\n")
+    route_id = getattr(args, "route_id", None) or getattr(getattr(args, "owner_route_binding", None), "route_id", "")
+    route_entries = entries(jobs, route_id) if route_id else []
+    prior_context = ""
+    # The store exists only once the route took later requests; unreadable, it is named and corrections still go.
+    if route_id and _store_path(jobs, route_id).exists():
+        prior_context = owner_prior_context(
+            jobs, route_id, args.automatic_retry_of, getattr(args, "turn_attempt_id", None), route_entries,
+            own=getattr(args, "attempt_id", ""), replaced=args.automatic_retry_of,
+            carried=getattr(args, "child_correction_refs", ()))
+    if asked and (prior_context or recovery):
+        later += ("If the recovery context or a later history entry confirms a correction to this request, "
+                  "follow the latest confirmed correction. Otherwise follow the request as written.\n")
+    return (f"{prompt}{prior_context}{recovery}{later}\nThe earlier owner's session could not be woken ({reason}), "
+            "so this attempt starts fresh from the assignment and the recovery context above.\n")
 
 
-def taken_over_turn(jobs, attempt) -> tuple:
+def taken_over_turn(jobs, attempt, *, args=None) -> tuple:
     """`(turn, request text)` of the later owner turn `attempt` belongs to, through its replacements;
     `(1, "")` for a route's first turn or an unreadable row."""
     from dispatch_completion_join import exact_attempt_row
@@ -608,9 +993,14 @@ def taken_over_turn(jobs, attempt) -> tuple:
             meta = exact_attempt_row(Path(jobs), attempt).metadata
             if meta.get("continues_attempt_id"):
                 route_id = meta.get("owner_route_id") or meta.get("route_id")
-                text = next((entry["text"] for entry in entries(jobs, route_id)
-                             if attempt_id_for(route_id, OWNER, entry["id"]) == attempt), "")
-                return turn_of(meta), text
+                entry = next((item for item in entries(jobs, route_id)
+                              if attempt_id_for(route_id, OWNER, item["id"]) == attempt), None)
+                if entry and args is not None:
+                    from dispatch_owner_input import correction_refs
+                    args.turn_attempt_id = attempt
+                    args.child_correction_refs = (correction_refs(_store_path(jobs, route_id), [entry])
+                                                  + list(getattr(args, "child_correction_refs", [])))
+                return turn_of(meta), entry["text"] if entry else ""
             attempt = meta.get("automatic_retry_of") or meta.get("replacement_original_attempt_id")
     except Exception:  # noqa: BLE001 -- an unreadable lineage carries no later request
         pass

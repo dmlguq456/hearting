@@ -138,6 +138,29 @@ class QueueDeliveryTest(unittest.TestCase):
                          separators=(",", ":"), ensure_ascii=False) + "\nfollow up\n" +
                          recipient.receipt_marker(record, THREAD))
 
+    def test_native_completion_bodies_accepts_every_match_variant(self):
+        # The match variants grow whenever a shipped wording changes; every one of them (current
+        # first) must stay a candidate body instead of failing an exact-count unpack.
+        import dispatch_pending_delivery as pending
+
+        record = {
+            "delivery_id": "delivery-variants-test", "recipient_kind": "codex-native-queue",
+            "recipient_digest": pending.recipient_digest(THREAD), "attempt_ids": ["att-one"],
+            "receipt": {"kind": "completion", "children": []}, "receipt_digest": "0" * 64,
+            "row_revisions": {}, "session_generation": "", "session_generation_supported": "0",
+        }
+        record["receipt_digest"] = pending._canonical_receipt_digest(record["receipt"])
+        followups = ("current follow-up", "legacy follow-up", "unanswered follow-up",
+                     "Provider failure for att-one was cyberPolicy.\n"
+                     "Retrying with the same harness and model is likely to return the same refusal.")
+        bodies = QUEUE.native_completion_bodies(THREAD, [record], record["receipt"], followups)
+        for followup in followups:
+            self.assertIn(QUEUE.native_completion_body(THREAD, [record], record["receipt"], followup),
+                          bodies)
+        self.assertEqual(bodies[0],
+                         QUEUE.native_completion_body(THREAD, [record], record["receipt"], followups[0]))
+        self.assertEqual(QUEUE.native_completion_bodies(THREAD, [record], record["receipt"], ()), [])
+
     def test_producer_variants_match_pre_refactor_byte_formulas(self):
         import dispatch_pending_delivery as pending
         import dispatch_recipient_receipt as recipient
@@ -762,6 +785,31 @@ class PeerSteerAndInterruptPolicyTest(unittest.TestCase):
         self.assertIn("turn/steer", result["steer_refusal"])
         self.assertEqual(server.methods().count("thread/queue/add"), 1)
         self.assertEqual(server.methods().count("thread/turns/list"), 2)
+
+    def test_failed_turn_read_fallback_requires_opt_in_and_a_server_refusal(self):
+        refused = "queue-rpc-refused:turn/steer:-32600:no active turn"
+        timeout = "queue-websocket-timeout"
+        for opt_in, steer_error, read_error, queues in (
+                (False, refused, timeout, False),
+                (True, refused, timeout, True),
+                (True, "queue-endpoint-unavailable", timeout, False),
+                (True, refused, "queue-session-endpoint-changed", False)):
+            with self.subTest(opt_in=opt_in, steer_error=steer_error, read_error=read_error):
+                server = _FakeServer(turn_status="inProgress", errors={
+                    "turn/steer": QUEUE.QueueDeliveryError(steer_error),
+                    "thread/turns/list": [None, QUEUE.QueueDeliveryError(read_error)],
+                })
+                if queues:
+                    result = self.send(server, steer=True, queue_on_steer_refusal_read_failure=opt_in)
+                    self.assertEqual(result["status"], "queued")
+                    self.assertIsNone(result["latest_turn_status"])
+                    self.assertFalse(result["started_after_interrupt"])
+                    self.assertEqual(server.methods().count("thread/queue/add"), 1)
+                    self.assertNotIn("thread/queue/start", server.methods())
+                else:
+                    with self.assertRaisesRegex(QUEUE.QueueDeliveryError, read_error):
+                        self.send(server, steer=True, queue_on_steer_refusal_read_failure=opt_in)
+                    self.assertNotIn("thread/queue/add", server.methods())
 
     def test_ambiguous_steer_is_raised_and_never_added(self):
         server = _FakeServer(turn_status="inProgress", errors={

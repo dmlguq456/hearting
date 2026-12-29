@@ -143,6 +143,12 @@ def _quick_candidates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "probe_source": row.get("probe_source") or "dispatch-readiness",
             "probe_time": row.get("probe_time") or "",
         }
+        # Carry the probe's own failure word beside the candidate so a
+        # no-supported refusal can name why each harness was refused; a
+        # supported candidate keeps the plain six-field shape.
+        cause = " ".join(str(row.get("failure_class") or row.get("reason") or "").split())
+        if cause:
+            candidate["reason"] = cause
         held = projected.get(harness)
         if held is None or (held["status"] != "supported" and status == "supported"):
             projected[harness] = candidate

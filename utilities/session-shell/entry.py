@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in, single-start ingress; the original argv and permission ingress survive."""
 from __future__ import annotations
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,12 @@ try:
 except OSError:
     _CODE_ROOT_FD = None
 sys.path.insert(0, str(ROOT / "utilities"))
+from node_lookup import (
+    MIN_NODE as MIN_NODE,
+    _below_minimum as _below_minimum,
+    find_node,
+    node_record as node_record,
+)
 import session_shell
 
 
@@ -35,6 +42,16 @@ def interactive(harness, args):
     spec = importlib.util.spec_from_file_location("shell_codex_launcher", ROOT / "utilities/codex-launcher.py")
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
     return module.should_manage(args)
+
+
+def real_node(node):
+    """``node`` past its links and version-manager shims, for the record."""
+    import subprocess
+    try:
+        real = subprocess.check_output([node, "-p", "process.execPath"], timeout=5, text=True).strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return node
+    return real if os.path.isabs(real) and os.access(real, os.X_OK) else node
 
 
 def asset_key(node):
@@ -93,18 +110,49 @@ def _exit_on_signal(signum, _frame):
     raise SystemExit(128 + signum)
 
 
+# Set in this process's environment once the route takeover has been detached,
+# so the Herdr re-exec below (same pid, same argv) does not detach it twice.
+# Popped before the native CLI execs, on every path, so it never reaches it.
+ROUTE_RESUME_SPAWNED = "HEARTING_ROUTE_RESUME_SPAWNED"
+
+
+def _spawn_route_resume(harness, native_args):
+    """A reopening command detaches its route takeover here, before any exec.
+
+    This entry is the one place every harness's window passes through, at the
+    moment the window opens: no hook timeout and no first-turn delay can lose
+    it. The child does the lookup and the once-mark; a failure here is
+    swallowed and the session still opens normally.
+    """
+    if os.environ.get(ROUTE_RESUME_SPAWNED):
+        return
+    with contextlib.suppress(Exception):
+        import session_route_resume
+        if session_route_resume.spawn_from_entry(harness, native_args, env=os.environ,
+                                                 parent_pid=os.getpid()):
+            os.environ[ROUTE_RESUME_SPAWNED] = "1"
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) < 2 or args[0] not in session_shell.HARNESSES:
         raise SystemExit("internal session shell ingress requires a native executable")
     harness, executable, *native_args = args
     command = [executable, *native_args]
+    _spawn_route_resume(harness, native_args)
     def original():
-        os.execvpe(executable, command, os.environ)
+        os.environ.pop(ROUTE_RESUME_SPAWNED, None)
+        try:
+            os.execvpe(executable, command, os.environ)
+        except OSError as exc:
+            # The CLI file itself cannot run (gone in an update, not executable): one line, and
+            # 127 as a shell ends a command it could not start.
+            sys.stderr.write(f"hearting: cannot run {executable}: {exc.strerror or exc}\n")
+            raise SystemExit(127) from None
     if (os.environ.get("HEARTING_SHELL_SOCKET") or not sys.stdin.isatty() or not sys.stdout.isatty()
             or not session_shell.policy()[0] or not interactive(harness, native_args)):
         original()
-    node = shutil.which("node")
+    node = find_node(probe=False)
     if not node:
         original()
     # The launcher owns the PTY. A display worker only borrows its descriptor.
@@ -120,6 +168,7 @@ def main(argv=None):
         # The path stays as the launcher named it (the installed link, not the release it
         # points at today): the host's launch path is how it sees the next release installed.
         os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *args], hinted)
+    os.environ.pop(ROUTE_RESUME_SPAWNED, None)
     with tempfile.TemporaryDirectory(prefix="hearting-shell-", dir="/tmp") as directory:
         # A closed window (SIGHUP) or a stop request (SIGTERM) ends this owner
         # through the normal unwind, so the per-session directory is removed.
@@ -130,10 +179,16 @@ def main(argv=None):
                    HEARTING_SHELL_TOKEN=os.urandom(32).hex(),
                    HEARTING_SHELL_PYTHON=sys.executable,
                    HEARTING_SHELL_LAYOUT=json.dumps(session_shell.display_policy(), separators=(",", ":")))
+        if not shutil.which("node"):
+            # Last on PATH: what the window already finds stays first.
+            env["PATH"] = os.pathsep.join(p for p in (env.get("PATH"), os.path.dirname(node)) if p)
         try:
             return pty_owner.run(harness, command, wrapped_command(harness, command), node,
                                  Path(__file__).with_name("host.cjs"), env, directory)
         except pty_owner.BeforeStartError:
+            # No native CLI ran (before the fork, or its child failed before exec): the original CLI
+            # takes the window. Its exec skips this block's own removal, so the session directory goes first.
+            shutil.rmtree(directory, ignore_errors=True)
             original()
 
 

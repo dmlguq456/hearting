@@ -488,6 +488,63 @@ class BoundTerminalArtifactTest(PRODUCER_FIXTURE.ProducerTestBase):
             artifact_binding=self.binding if binding is None else binding,
         )
 
+    def test_cycle_result_and_requested_path_are_enough_to_complete_research_and_design(self):
+        for capability, relative, role in (
+            ("autopilot-research", "research/pc9/PC9-RESULT.md", "research-report"),
+            ("autopilot-design", "designs/new-record/NEWREC-DESIGN-RESULT.md", "design-output"),
+        ):
+            with self.subTest(capability=capability):
+                fixture = PRODUCER_FIXTURE
+                requested = self.root / "campaigns/demo/APP-PC/PAR-1215" / Path(relative).name
+                route = fixture.R.compose_route(
+                    capability=capability, capability_mode=None, shape="solo", graph=None, intensity="quick",
+                    slug=Path(relative).stem, cwd=self.source, artifact_root=self.root, unassigned=True,
+                    registered_headless_evidence=fixture.registered_headless(),
+                    delivers="deliverable" if role == "research-report" else None,
+                    work_request={"text": f"Write the result to {requested}", "owner_harness": None})
+                route_file = Path(fixture.L.admit_runtime_route(self.root, route).route_file)
+                begun = P.begin(self.root, route_file=route_file, capability=capability, intensity="quick")
+                context = C.resolve_context(route=route, route_file=route_file, node_id="one-shot", environ={})
+                result = context.output_dir / relative
+                result.parent.mkdir(parents=True)
+                escape = result.parent / "escape.md"
+                escape.symlink_to(requested)
+                tracked = self.source / "README.md"
+                before = tracked.read_bytes()
+                for outside in (requested, self.output, self.root / "spec/design/prd.md", escape, tracked):
+                    with self.subTest(outside=outside), self.assertRaises(C.ArtifactContextError) as blocked:
+                        context.resolve_output(role, explicit=outside)
+                    self.assertEqual(blocked.exception.code, "artifact-output-outside-node-scope")
+                with mock.patch.dict(os.environ, {**begun["env"], "AGENT_ROUTE_ID": route["route_id"]}):
+                    self.assertEqual(P.check_write(self.root, result)["verdict"], "allow")
+                    for outside in (requested, self.output, self.root / "spec/design/prd.md"):
+                        self.assertEqual(P.check_write(self.root, outside)["verdict"], "deny")
+                escape.unlink()
+                self.assertEqual(context.resolve_output(role, explicit=result).path, result)
+                result.write_text(f"# Finished result\n\nCycle result: {result}\nRequested copy: {requested}\n")
+
+                # A real untracked project result still has the existing target declaration.
+                project_copy = self.source / Path(relative).name
+                relative_copy = result.parent.relative_to(context.output_dir) / "project-copy.md"
+                payload = b"Independent project deliverable\n"
+                (context.output_dir / relative_copy).write_bytes(payload)
+                project_copy.write_bytes(payload)
+                (result.parent / "target.json").write_text(json.dumps({"path": str(project_copy),
+                                                                       "from": str(relative_copy)}))
+                node = route["nodes"][0]
+                fixture.R.write_completion_marker(route, node, "one-shot", result, attempt_id="att-" + role,
+                    attempt_metadata={"attempt_schema_version": 2, "dispatch_depth": 1, "transport": "headless",
+                                      "execution_surface": "registered-headless", "registered_worker": "1",
+                                      "fallback_hop": "same-harness-headless"})
+                outcome, _ = fixture.R.close_route(route, route_file, commit="a" * 40, summary="fixture")
+                self.assertTrue(outcome["terminal_gate_proven"])
+                self.assertEqual(P.finalize(self.root, cycle_id=begun["cycle_id"])["status"], "sealed")
+                completion = P.read_cycle_record(self.root, begun["cycle_id"])["completion"]
+                self.assertEqual([target["path"] for target in completion["targets"]], [str(project_copy)])
+                self.assertIn(str(requested), result.read_text())
+                self.assertFalse(requested.exists())
+                self.assertEqual(tracked.read_bytes(), before)
+
     def test_three_harness_logs_reconcile_the_exact_cycle_relative_frame_output(self):
         reconciled = None
         for harness in ("claude", "codex", "opencode"):

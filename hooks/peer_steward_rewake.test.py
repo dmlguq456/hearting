@@ -9,6 +9,8 @@ watch reads the target's native state and the shared runner publishes the change
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -382,8 +384,9 @@ class DeliveryTest(_HookMixin, unittest.TestCase):
 
     def test_second_death_is_attention_not_another_rearm(self):
         # The hook's own rule, driven through its real `main` with a scripted utility:
-        # the watcher dies, the hook rearms once, the rearmed watcher dies too, and the
-        # hook stops at attention instead of rearming again.
+        # the watcher dies, the hook rearms once (a new observer, or the restarted observer
+        # of an ending watch: `pending`), that watcher dies too, and the hook stops at
+        # attention instead of rearming again.
         spec = importlib.util.spec_from_file_location("rewake_second_death", str(_HOOK))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -391,35 +394,88 @@ class DeliveryTest(_HookMixin, unittest.TestCase):
         status = {"watch_root": str(self.root), "watches": [{
             "recipient": {"harness": "claude", "session_id": self.session},
             "receipt": str(self.root / f"{watch_id}.receipt.json"), "target": "peer-a"}]}
-        calls = []
+        for answer, rearmed in ((f"watch_id={new_id} state=rearmed", " rearmed=1"),
+                                (f"watch_id={watch_id} state=pending reason=retired receipt=-", " — ")):
+            calls = []
 
-        def fake_run(command, **kwargs):
-            args = command[2:]
-            calls.append(args[0])
-            if args[0] == "status":
-                return subprocess.CompletedProcess(command, 0, json.dumps(status), "")
-            if args[0] == "join":
-                return subprocess.CompletedProcess(
-                    command, 5, "state=watcher-dead agent=claude session_id=sid-fixture "
-                    "name=peer-a pane=w1:p9", "")
-            if args[0] == "rearm":
-                return subprocess.CompletedProcess(
-                    command, 0, f"watch_id={new_id} state=rearmed", "")
-            if args[0] == "ack":
-                return subprocess.CompletedProcess(command, 0, "ack=created", "")
-            self.fail(f"unexpected hook utility command: {args!r}")
+            def fake_run(command, **kwargs):
+                args = command[2:]
+                calls.append(args[0])
+                if args[0] == "status":
+                    return subprocess.CompletedProcess(command, 0, json.dumps(status), "")
+                if args[0] == "join":
+                    return subprocess.CompletedProcess(
+                        command, 5, "state=watcher-dead agent=claude session_id=sid-fixture "
+                        "name=peer-a pane=w1:p9", "")
+                if args[0] == "rearm":
+                    return subprocess.CompletedProcess(command, 0, answer, "")
+                if args[0] == "ack":
+                    return subprocess.CompletedProcess(command, 0, "ack=created", "")
+                self.fail(f"unexpected hook utility command: {args!r}")
 
-        hook_sys = types.SimpleNamespace(
-            stdin=io.StringIO(json.dumps(self._payload(f"state=armed wake=hook watch_id={watch_id}"))),
-            stdout=io.StringIO(), stderr=io.StringIO(), executable=sys.executable)
-        with mock.patch.object(module, "sys", hook_sys), \
-                mock.patch.object(module, "subprocess", types.SimpleNamespace(run=fake_run)):
-            result = module.main()
-        self.assertEqual(result, 2)
-        self.assertEqual(calls.count("rearm"), 1, calls)
-        self.assertEqual(calls.count("join"), 2, calls)
-        self.assertIn("state=watcher-dead", hook_sys.stderr.getvalue())
-        self.assertIn("rearmed=1", hook_sys.stderr.getvalue())
+            hook_sys = types.SimpleNamespace(
+                stdin=io.StringIO(json.dumps(self._payload(f"state=armed wake=hook watch_id={watch_id}"))),
+                stdout=io.StringIO(), stderr=io.StringIO(), executable=sys.executable)
+            with self.subTest(answer=answer), mock.patch.object(module, "sys", hook_sys), \
+                    mock.patch.object(module, "subprocess", types.SimpleNamespace(run=fake_run)):
+                self.assertEqual(module.main(), 2)
+                self.assertEqual((calls.count("rearm"), calls.count("join"), calls.count("ack")), (1, 2, 0), calls)
+                self.assertIn("state=watcher-dead", hook_sys.stderr.getvalue())
+                self.assertIn(f"pane=w1:p9 receipt=-{rearmed}", hook_sys.stderr.getvalue())
+
+    def test_rearm_pending_on_an_ending_watch_is_joined_again_for_its_real_receipt(self):
+        # The hook's join saw the observer dead; before its rearm, observer recovery restarted
+        # it (here the live observer, stopped) and the steward's `unwatch` landed. The real
+        # `rearm` answers `pending`; the hook joins once more for the real receipt the observer
+        # then writes and acks it. That receipt is the steward's own release, already in its
+        # `unwatch` output, so the hook ends without a wake (12-07). Only that first join is scripted.
+        armed = self._arm(mode="held")
+        watch_id = self._fields(armed)["watch_id"]
+        root, env = self._watch_root(), {**self._env(), "AGENT_PEER_STEWARD_REWAKE_MAX_SECONDS": "60"}
+        observer = int(json.loads((root / f"{watch_id}.json").read_text())["watcher"]["pid"])
+        observation, deadline = root / f"{watch_id}.observation.json", time.monotonic() + 30
+        while ((json.loads(observation.read_text()) if observation.exists() else {})
+               .get("native_wait") or {}).get("state") != "armed":  # its startup write is done
+            self.assertLess(time.monotonic(), deadline, "the observer never published")
+            time.sleep(0.02)
+        lock = os.open(root / f"{watch_id}.observation.lock", os.O_RDWR | os.O_CREAT)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # never stopped mid-write
+            os.kill(observer, signal.SIGSTOP)
+        finally:
+            os.close(lock)
+        try:
+            ended = subprocess.run([sys.executable, str(_PEER_STEWARD), "unwatch", "claude:sid-fixture"],
+                                   capture_output=True, text=True, env=env, timeout=30)
+            self.assertIn("steward-target=released", ended.stdout, ended.stderr)
+            spec = importlib.util.spec_from_file_location("rewake_pending", str(_HOOK))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            calls = []
+
+            def run(command, **kwargs):
+                calls.append(command[2])
+                if calls.count("join") == 1 and command[2] == "join":
+                    return subprocess.CompletedProcess(command, 5, f"state=watcher-dead watch_id={watch_id} pid=-", "")
+                result = subprocess.run(command, **kwargs)
+                if command[2] == "rearm":
+                    self.assertIn(f"watch_id={watch_id} state=pending reason=target-released", result.stdout)
+                    os.kill(observer, signal.SIGCONT)
+                return result
+
+            hook_sys = types.SimpleNamespace(stdin=io.StringIO(json.dumps(self._payload(armed))),
+                                             stdout=io.StringIO(), stderr=io.StringIO(), executable=sys.executable)
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(module, "sys", hook_sys), \
+                    mock.patch.object(module, "subprocess", types.SimpleNamespace(
+                        run=run, SubprocessError=subprocess.SubprocessError)):
+                self.assertEqual(module.main(), 0)
+        finally:
+            with contextlib.suppress(ProcessLookupError):  # it settles and exits once continued
+                os.kill(observer, signal.SIGCONT)
+        self.assertEqual([call for call in calls if call != "status"], ["join", "rearm", "join", "ack"])
+        self.assertEqual((hook_sys.stdout.getvalue(), hook_sys.stderr.getvalue()), ("", ""))
+        ack = json.loads((root / f"{watch_id}.ack.json").read_text())
+        self.assertEqual((ack["harness"], ack["session_id"]), ("claude", self.session))
 
     def test_join_outlives_the_short_subprocess_cap(self):
         # B1 regression: the join must not be cut by the utility subprocess cap.

@@ -176,18 +176,13 @@ class OpenCodeRunCodecTest(unittest.TestCase):
                               model="opencode-go/model", variant="high", session="ses_exact",
                               title="hearting-worker-att-x", pure=True, version=(2, 0, 32))
         self.assertNotIn("--pure", v2)
-        self.assertNotIn("--standalone", v2)
+        self.assertIn("--standalone", v2)
         self.assertNotIn("--dir", v2)
         self.assertNotIn("--variant", v2)
         self.assertEqual(v2[v2.index("--model") + 1], "opencode-go/model#high")
         self.assertEqual(v2[v2.index("--session") + 1], "ses_exact")
         self.assertEqual(v2[v2.index("--title") + 1], "hearting-worker-att-x")
-        private_v2 = runtime.run_argv(binary="opencode", model="fixture/model",
-                                      standalone=True, version=(2, 0, 32))
-        self.assertIn("--standalone", private_v2)
-        self.assertEqual(private_v2[private_v2.index("--model") + 1], "fixture/model")
-        self.assertNotIn("--standalone", runtime.run_argv(
-            binary="opencode", model="fixture/model", standalone=True, version=(1, 19, 0)))
+        self.assertNotIn("--standalone", v1)
 
     def test_database_generation_never_selects_cli_generation(self):
         with unittest.mock.patch.dict(os.environ, {"OPENCODE_RUNTIME_VERSION": "1.19.0"}), \
@@ -322,18 +317,13 @@ class OpenCodeRunCodecTest(unittest.TestCase):
                               model="opencode-go/model", variant="high", session="ses_exact",
                               title="hearting-worker-att-x", pure=True, version=(2, 0, 32))
         self.assertNotIn("--pure", v2)
-        self.assertNotIn("--standalone", v2)
+        self.assertIn("--standalone", v2)
         self.assertNotIn("--dir", v2)
         self.assertNotIn("--variant", v2)
         self.assertEqual(v2[v2.index("--model") + 1], "opencode-go/model#high")
         self.assertEqual(v2[v2.index("--session") + 1], "ses_exact")
         self.assertEqual(v2[v2.index("--title") + 1], "hearting-worker-att-x")
-        private_v2 = runtime.run_argv(binary="opencode", model="fixture/model",
-                                      standalone=True, version=(2, 0, 32))
-        self.assertIn("--standalone", private_v2)
-        self.assertEqual(private_v2[private_v2.index("--model") + 1], "fixture/model")
-        self.assertNotIn("--standalone", runtime.run_argv(
-            binary="opencode", model="fixture/model", standalone=True, version=(1, 19, 0)))
+        self.assertNotIn("--standalone", v1)
 
     def test_database_generation_never_selects_cli_generation(self):
         with unittest.mock.patch.dict(os.environ, {"OPENCODE_RUNTIME_VERSION": "1.19.0"}), \
@@ -894,6 +884,94 @@ class OpenCodeSessionObservationTest(unittest.TestCase):
             self.assertFalse(task["native_output_truncated"])
             self.assertNotIn("private output omitted", repr(task))
 
+    def test_v2_foreground_assistant_shell_running_then_done_other_tools_excluded(self):
+        # 12-11: a foreground shell tool carries no background mark and its own
+        # invocation status is the execution; a background invocation completes
+        # at once. Both reach the panel, told apart, other tools never do.
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "opencode.db"
+            session_id = "ses_fgfixture"
+            ran, done = 1792456543000, 1792456548000
+
+            def assistant(parts):
+                return {"content": parts}
+
+            def shell_part(part_id, status, command, *, background=None, completed=None, exit_code=None):
+                inputs = {"command": command}
+                if background is not None:
+                    inputs["background"] = background
+                state = {"status": status, "input": inputs}
+                if exit_code is not None:
+                    state["metadata"] = {"status": status, "exit": exit_code}
+                times = {"created": ran, "ran": ran}
+                if completed is not None:
+                    times["completed"] = completed
+                return {"type": "tool", "id": part_id, "callID": "call-" + part_id, "name": "shell",
+                        "state": state, "time": times}
+
+            with sqlite3.connect(db) as con:
+                con.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, "
+                            "time_created INTEGER, time_updated INTEGER)")
+                con.execute("CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, "
+                            "type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT)")
+                con.execute("INSERT INTO session_v2 VALUES (?, ?, ?, ?)", (session_id, tmp, ran, ran))
+                con.execute("INSERT INTO session_v2 VALUES (?, ?, ?, ?)",
+                            ("ses_otherfg", tmp, ran, ran))
+                rows = [
+                    ("m1", session_id, "assistant", 1, ran, ran, assistant([
+                        shell_part("fg-running", "running", "sleep 30 --token=fgsecret"),
+                        {"type": "tool", "id": "read-1", "name": "read",
+                         "state": {"status": "running", "input": {"path": "/x"}},
+                         "time": {"created": ran, "ran": ran}}])),
+                    ("m2", session_id, "assistant", 2, ran, done, assistant([
+                        shell_part("fg-done", "completed", "make build", completed=done, exit_code=3)])),
+                    ("m3", session_id, "assistant", 3, ran, ran, {"content": [
+                        dict(shell_part("bg-invocation", "completed", "bgcmd", background=True,
+                                        completed=ran + 10),
+                             state={"status": "completed",
+                                    "input": {"command": "bgcmd", "background": True},
+                                    "metadata": {"status": "running", "shellID": "sh-bg"}})]}),
+                    ("m4", "ses_otherfg", "assistant", 1, ran, ran, assistant([
+                        shell_part("fg-other-session", "running", "echo elsewhere")])),
+                ]
+                con.executemany("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                [(mid, sid, kind, seq, created, updated, json.dumps(payload))
+                                 for mid, sid, kind, seq, created, updated, payload in rows])
+
+            first = runtime.read_session_observation(session_id, db_path=db, generation="v2",
+                                                     shell_after_seq=0)
+            tasks = {task["native_id"]: task for task in first["shell_tasks"]}
+            self.assertEqual(set(tasks), {"fg-running", "fg-done", "bg-invocation"})
+            running = tasks["fg-running"]
+            self.assertFalse(running["background_requested"])
+            self.assertEqual(running["native_record_kind"], "assistant-shell-tool-part-foreground")
+            self.assertEqual(running["input"]["background"], False)
+            self.assertEqual(running["invocation_status"], "running")
+            self.assertIsNone(running["exit_code"])
+            self.assertIn(1, first["shell_cursor"]["mutable_seqs"])
+            finished = tasks["fg-done"]
+            self.assertEqual((finished["background_requested"], finished["exit_code"],
+                              finished["invocation_completed_at_ms"]), (False, 3, done))
+            background = tasks["bg-invocation"]
+            self.assertEqual((background["background_requested"], background["native_record_kind"],
+                              background["input"]["background"], background["exit_code"]),
+                             (True, "assistant-shell-tool-part", True, None))
+
+            with sqlite3.connect(db) as con:
+                con.execute("UPDATE session_message SET data=?, time_updated=? WHERE id='m1'",
+                            (json.dumps(assistant([
+                                shell_part("fg-running", "completed", "sleep 30 --token=fgsecret",
+                                           completed=done, exit_code=0)])), done))
+            second = runtime.read_session_observation(
+                session_id, db_path=db, generation="v2",
+                shell_after_seq=first["shell_cursor"]["next_seq"],
+                shell_refresh_seqs=first["shell_cursor"]["mutable_seqs"])
+            refreshed = {task["native_id"]: task for task in second["shell_tasks"]}
+            self.assertEqual(refreshed["fg-running"]["invocation_status"], "completed")
+            self.assertEqual(refreshed["fg-running"]["exit_code"], 0)
+            self.assertEqual(refreshed["fg-running"]["invocation_completed_at_ms"], done)
+            self.assertFalse(refreshed["fg-running"]["background_requested"])
+
     def test_same_sid_in_both_generations_is_unknown_without_runtime_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "opencode.db"
@@ -1285,6 +1363,69 @@ class OpenCodeAutomaticEligibilityTest(unittest.TestCase):
         self.assertEqual((model, evidence["state"]), ("opencode-go/primary", "unavailable"))
         # An eligible primary stays first.
         self.assertEqual(select("opencode-go/other")[0], "opencode-go/other")
+
+    def clock(self, seconds):
+        """Record and read at a set moment, so two lines have an order that does not depend on speed."""
+        patcher = unittest.mock.patch("time.time", return_value=self.started + seconds)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return patcher
+
+    def test_an_account_refusal_on_a_model_line_ends_when_the_account_answers_later(self):
+        # The incident: one Go model got 401 api_key_expired. The same key answered
+        # afterwards, but an unpinned start stayed refused, and so nothing unpinned
+        # could reach the model to clear its line.
+        self.started = time.time() - 600
+        expired = {"type": "provider.auth", "code": "api_key_expired"}
+        first = self.clock(0)
+        self.assertTrue(runtime.record_model_outcome("opencode-go/model-a", error=expired))
+        self.assertTrue(runtime.record_model_outcome("openai/model-a", error=INCIDENT_ERROR))
+        refused = runtime.model_availability("opencode-go/model-a")
+        self.assertEqual((refused["state"], refused["reason"]),
+                         ("unavailable", "credential-expired"))
+        first.stop()
+        later = self.clock(60)
+        # Another model answers on each account: only the account line is rewritten.
+        self.assertTrue(runtime.record_model_outcome("opencode-go/model-b", success=True))
+        self.assertTrue(runtime.record_model_outcome("openai/model-b", success=True))
+        self.assertEqual(self.rows("opencode-go")["model-a"]["state"], "unavailable")
+        go = runtime.model_availability("opencode-go/model-a")
+        self.assertEqual((go["state"], go["automatic_eligible"]), ("usable", True))
+        self.assertEqual(runtime.select_automatic_model(
+            "opencode-go/model-a", "max", config_path=self.config)[0], "opencode-go/model-a")
+        # An unprobed provider's model is no longer a confirmed refusal, and stays unverified.
+        openai = runtime.model_availability("openai/model-a")
+        self.assertEqual((openai["state"], openai["observation_reason"],
+                          openai["automatic_eligible"]),
+                         ("unknown", "account-answered-since", False))
+        later.stop()
+
+    def test_a_refusal_newer_than_the_account_answer_or_of_the_model_itself_stays(self):
+        self.started = time.time() - 600
+        first = self.clock(0)
+        self.assertTrue(runtime.record_model_outcome("opencode-go/model-b", success=True))
+        self.assertTrue(runtime.record_model_outcome(
+            "opencode-go/model-c", error=INCIDENT_ERROR, reason_override="model-unavailable"))
+        first.stop()
+        later = self.clock(60)
+        # The account answered before this refusal: nothing has contradicted it yet.
+        go = runtime.selected_go_usage_observation()
+        sys.path.insert(0, str(Path(runtime.__file__).resolve().parents[1] / "tools"))
+        from fleet.collectors import usage_cache
+        self.assertTrue(usage_cache.record_provider(
+            "opencode", "opencode-go", "model-a", go.provider_scope, "unavailable",
+            reason="credential-expired", credential_generation=go.credential_generation))
+        self.assertEqual(runtime.model_availability("opencode-go/model-a")["reason"],
+                         "credential-expired")
+        later.stop()
+        last = self.clock(120)
+        # The account answers again. That ends the refusal of the key, not the one of the model.
+        self.assertTrue(usage_cache.record_provider(
+            "opencode", "opencode-go", "*", go.provider_scope, "usable"))
+        self.assertEqual(runtime.model_availability("opencode-go/model-a")["state"], "usable")
+        kept = runtime.model_availability("opencode-go/model-c")
+        self.assertEqual((kept["state"], kept["reason"]), ("unavailable", "model-unavailable"))
+        last.stop()
 
     def test_catalog_variant_mismatch_fits_the_row_and_keeps_it_eligible(self):
         self.fallbacks("opencode-go/fallback:max")

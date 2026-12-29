@@ -38,12 +38,6 @@ Units carry one portable role name each; per-invocation escalation/downgrade is
 route/node-owned. Topology (WS B) must decide whether these become branch-level role
 overrides or drop.
 
-## 3. Router frontmatter that dies with the team file
-
-`design-team.md:1-11`: native tool list (Glob…WebFetch), adapter-configured model,
-`color: pink`, `memory: project`, `metadata.modes`. Not portable; concrete
-tool grants and memory scope are node/surface-owned. Nothing re-homed by design.
-
 ## 4. Language rule second clause
 
 `design-team.md:15-18`: "keep design tokens, color names, font families, component
@@ -61,13 +55,6 @@ in `maker.md` (creation is where they bind). Review whether critic/verifier need
 surface's memory tooling"; also the updates-flow note "updates via /analyze-user or
 /post-it --scope user" (`design-team.md:59`) was not restated (surface-owned).
 
-## 6. Critic plan-review call-site coupling
-
-KO `critic.md:28,32`: trigger named as "autopilot-code Step 2, task_type=ui/visual" and
-log path `{log_dir}/_internal/plan_reviews/design_review.md` consumed by code-refine.
-The unit keeps the log path and `[<axis>]` prefix but names the seat generically
-("autopilot-code plan stage"); exact step wiring belongs to the recipe/topology (WS B).
-
 ## 7. Verifier provenance/history not restated (semantics preserved)
 
 KO `verifier.md:8` (V7 intent, M4 §7 OCD parity, 2026-06-23 — 12 `*_match` items
@@ -78,29 +65,11 @@ The behavioral rules (derived score, always-full table, unanswered=false, lean-f
 drill floor = production fallback floor) are all in the unit; the OCD/drill provenance
 lives only here.
 
-## 8. Verifier caller naming
-
-KO `verifier.md:28,74-82`: iterate cap and `needs_review` reason-surfacing are assigned
-to caller "design-review" (Step 5 verdict key). Unit says "the caller" generically;
-WS B must wire the design-review recipe to own the cap and the needs_review exposure.
-
-## 9. Verifier postwrite-hook linkage
-
-KO `verifier.md:38`: `console.errors_zero` MCP-free path noted as "same script as the
-postwrite hook". Adapter-hook linkage not restated in the portable unit; keep in
-adapter docs.
-
 ## 10. Maker figure-policy provenance
 
 KO `maker.md:20`: the layout-guide-only rule is date-stamped "2026-05-28 policy" with
 rationale (LLM element-level recomposition also falls under the user-craft limit —
 infinite regress). Rule preserved in the unit; date/rationale only here.
-
-## 11. EN/KO iteration-count phrasing
-
-EN `_design_rules.md:22` "three to five useful iterations" vs KO "최대 3-5 회전"
-(hard cap). Unit bodies follow the LAW fragment (EN, "up to"); no semantic conflict
-judged, recorded for completeness.
 
 ## Two-layer move, turn 9-3 (2026-11-25) — placement log: design/verifier
 

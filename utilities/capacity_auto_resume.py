@@ -6,12 +6,15 @@ A `start` that stops because the owner's harness is at a usage limit returns
 time and run `resume_command` itself; nothing woke it. `arm()` now leaves one
 record per route and reset time and starts one detached process that sleeps
 until then and runs the same `start` once, from the parent's own environment,
-so the resumed owner is the parent's as before.
+so the resumed owner is the parent's as before. A route handed on meanwhile is
+started as, and reported to, the session that holds it when the time comes.
 
 An owner whose launch did not start (`resume-later`: the admission lock stayed
 busy, or the launcher closed the row before spawning) is the same kind of pause:
 its receipt's own remedy is to run `resume_command` again after about a minute,
-so the same record runs it `LATER_SECONDS` from now.
+so the same record runs it `LATER_SECONDS` from now. A kept answer behind an
+ended owner whose process is still alive, or whose exit cleanup is still being
+confirmed, waits the same way (`work_start` sets `resume-later` only then).
 
 A worker-class start budget that is still full after the parent's one bounded
 wait (`launch-capacity-wait`, `report-capacity-wait`) is a pause too: nothing
@@ -53,6 +56,7 @@ record name is freed after its one resume so a later pause may arm again.
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -78,7 +82,8 @@ LATER_SECONDS = 60
 MAX_FLOOR_DOUBLINGS = (MAX_SLEEP_SECONDS // LATER_SECONDS).bit_length()
 # The usage gate's own probe interval (dispatch_capacity_evidence.PROBE_INTERVAL).
 RECHECK_SECONDS = 600
-LATER_REASONS = ("owner-launch-not-admitted", "owner-launch-not-started", "replacement-process-live")
+LATER_REASONS = ("owner-launch-not-admitted", "owner-launch-not-started", "replacement-process-live",
+                 "replacement-process-unverifiable", "replacement-launch-not-started")
 LAUNCH_CAPACITY_REASON = "launch-capacity-wait"
 UNIT_CAPACITY_PAUSE = "unit-capacity-wait"
 ANSWER_REASON = "answer-awaiting-parent"
@@ -91,6 +96,10 @@ def _epoch(retry_at: str) -> float | None:
         return datetime.strptime(retry_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
     except (TypeError, ValueError):
         return None
+
+
+def _resume_epoch(record: dict) -> float | None:
+    return _epoch(record.get("retry_at")) if record.get("state") == "armed" else None
 
 
 def _waited_to_cap(record: dict) -> bool:
@@ -224,17 +233,30 @@ def arm(result: dict, route_file, jobs, *, environ=None, spawn=subprocess.Popen,
         record["unit_route_hash"] = eligibility["route_hash"]
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("x", encoding="utf-8") as handle:
-            json.dump(record, handle, sort_keys=True)
+        reservation = path.open("x", encoding="utf-8")
     except FileExistsError:
         return {"record": str(path), "resume_at": retry_at, "state": "already-armed", "cause": cause}
     except OSError:
         return None
-    log = path.with_suffix(".log")
-    with open(os.devnull, "rb") as stdin, log.open("ab") as out:
-        end_with_test(spawn([sys.executable, str(Path(__file__).resolve()), "run", "--record", str(path)],
-              stdin=stdin, stdout=out, stderr=subprocess.STDOUT, env={**env, CHAIN_ENV: str(chain + 1)},
-              start_new_session=True, close_fds=True))
+    try:
+        with reservation:
+            json.dump(record, reservation, sort_keys=True)
+    except OSError:
+        path.unlink(missing_ok=True)
+        return None
+    started = False
+    try:
+        with open(os.devnull, "rb") as stdin, path.with_suffix(".log").open("ab") as out:
+            child = spawn([sys.executable, str(Path(__file__).resolve()), "run", "--record", str(path)],
+                          stdin=stdin, stdout=out, stderr=subprocess.STDOUT,
+                          env={**env, CHAIN_ENV: str(chain + 1)}, start_new_session=True, close_fds=True)
+            started = True
+    except OSError:
+        # The exclusive name is ours until a child starts and can move it.
+        if not started:
+            path.unlink(missing_ok=True)
+        raise
+    end_with_test(child)
     return {"record": str(path), "resume_at": retry_at, "state": "armed", "cause": cause}
 
 
@@ -289,26 +311,89 @@ def follow_installed_release(path: Path) -> None:
         pass
 
 
-def _route_finished(record: dict) -> bool:
-    """Whether the waited route is closed as proven finished work.
+def _finished_route(route, closed) -> bool:
+    """Only an exact, proven closure without a pending continuation settles the wait."""
+    import route_plan
+    return bool(isinstance(closed, dict) and closed.get("terminal_gate_proven") is True
+                and not closed.get("autoclose") and not closed.get("finish_pending")
+                and not route_plan.is_framed_route(route))
 
-    Only a closure whose terminal gate is proven, with no inline finish
-    pending, not closed automatically and not a framed route qualifies;
-    anything unreadable does not.
-    """
+
+def _route_finished(record: dict) -> bool:
     try:
         route_file = Path(record["route_file"])
         route = json.loads(route_file.read_text(encoding="utf-8"))
         if not isinstance(route, dict) or route.get("route_id") != record.get("route_id"):
             return False
         from dispatch_notice_state import closed_outcome
-        import route_plan
-        closed = closed_outcome(route_file, route)
+        return _finished_route(route, closed_outcome(route_file, route))
     except Exception:  # noqa: BLE001 -- unknown keeps the existing start
         return False
-    return bool(isinstance(closed, dict) and closed.get("terminal_gate_proven") is True
-                and not closed.get("autoclose") and not closed.get("finish_pending")
-                and not route_plan.is_framed_route(route))
+
+
+def _unit_resume_pending(record: dict) -> bool:
+    if not record.get("unit_route_hash"):
+        return True  # Owner timers resume the route even after its owner changes.
+    from dispatch_replacement import unit_capacity_pause
+    pending = unit_capacity_pause(Path(record["jobs"]), record["source_attempt_id"])
+    return bool(pending and pending["route_hash"] == record["unit_route_hash"]
+                and pending["route_file"] == record["route_file"])
+
+
+def _record_runner_alive(path: Path) -> bool | None:
+    """Whether a process runs this exact resume record: True (its runner is
+    visible in /proc), False (a whole process table read shows none), or None
+    (the table could not be read whole enough to say). The runner is the
+    detached `capacity_auto_resume.py run --record <path>` this module spawned;
+    a release follow keeps the same PID and record path."""
+    target = str(Path(path).resolve())
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    complete = True
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            raw = Path(f"/proc/{name}/cmdline").read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            complete = False
+            continue
+        argv = [part.decode(errors="surrogateescape") for part in raw.split(b"\0") if part]
+        if not any(part.endswith("capacity_auto_resume.py") for part in argv):
+            continue
+        for index, part in enumerate(argv[:-1]):
+            if part == "--record" and str(Path(argv[index + 1]).resolve()) == target:
+                return True
+    return False if complete else None
+
+
+def pending_capacity_resume(jobs: Path, route_file: Path, route: dict, closed) -> bool:
+    """Observe usage-limit work for this bound route, without starting its timer."""
+    if _finished_route(route, closed):
+        return False
+    route_id = route["route_id"]
+    resolved_file = str(route_file.resolve())
+    with suppress(FileNotFoundError):
+        for timer in (jobs.parent / "capacity-resume").iterdir():
+            if not timer.name.startswith(route_id + "-") or timer.suffix != ".json":
+                continue
+            with suppress(FileNotFoundError):
+                record = json.loads(timer.read_text(encoding="utf-8"))
+                if (record["schema"] == "capacity-resume-v1" and record.get("cause") == "capacity"
+                        and record.get("route_id") == route_id and record.get("route_file") == resolved_file
+                        and record.get("jobs") == str(jobs) and _resume_epoch(record) is not None
+                        and record.get("unit_route_hash", route["route_hash"]) == route["route_hash"]
+                        and _unit_resume_pending(record)
+                        # An armed record no process will ever run (its caller died
+                        # between the reservation and the spawn) holds nothing;
+                        # only a certainly-dead runner frees retirement here.
+                        and _record_runner_alive(timer) is not False):
+                    return True
+    return False
 
 
 def _handoff_unit_completion(record: dict, receipt: dict) -> bool:
@@ -337,8 +422,8 @@ def _handoff_unit_completion(record: dict, receipt: dict) -> bool:
 def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cleared=_cleared,
         follow=follow_installed_release) -> int:
     record = json.loads(path.read_text(encoding="utf-8"))
-    epoch = _epoch(record.get("retry_at"))
-    if record.get("state") != "armed" or epoch is None:
+    epoch = _resume_epoch(record)
+    if epoch is None:
         return 0
     slack = 0 if record.get("cause") in {"answer", "replacement"} else SLACK_SECONDS
     deadline = now() + min(MAX_SLEEP_SECONDS, max(0.0, epoch + slack - now()))
@@ -363,13 +448,9 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
     record = json.loads(path.read_text(encoding="utf-8"))
     if record.get("state") != "armed":
         return 0
-    if record.get("unit_route_hash"):
-        from dispatch_replacement import unit_capacity_pause
-        pending = unit_capacity_pause(Path(record["jobs"]), record["source_attempt_id"])
-        if (not pending or pending["route_hash"] != record["unit_route_hash"]
-                or pending["route_file"] != record["route_file"]):
-            _write(path, {**record, "state": "resumed", "notice": "skipped-unit-no-longer-pending"})
-            return 0
+    if not _unit_resume_pending(record):
+        _write(path, {**record, "state": "resumed", "notice": "skipped-unit-no-longer-pending"})
+        return 0
     capped = (record.get("cause") in {"capacity", "launch-capacity"}
               and path != record_path(Path(record["jobs"]), record.get("route_id") or "", record["retry_at"]))
     if early or capped:
@@ -382,10 +463,13 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
             pass
     # The installed release at resume time, not the one that armed this wait hours
     # earlier (the printed-command rule, `parent_next_directive.entrypoint`).
-    from parent_next_directive import entrypoint
+    from parent_next_directive import RUNTIME_READER_ENV, entrypoint
     argv = [sys.executable, entrypoint(ROOT, "utilities/capability-route.py"), "start",
             "--route", record["route_file"], "--jobs", record["jobs"]]
-    done = call(argv, text=True, capture_output=True, check=False)
+    # Armed by whoever held the route then; it starts, and is told, as whoever holds it now.
+    env = _holder_environment(record)
+    done = call(argv, text=True, capture_output=True, check=False,
+                env={**env, RUNTIME_READER_ENV: "1"})
     lines = [line for line in (done.stdout or "").splitlines() if line.strip()]
     try:
         receipt = json.loads(lines[-1]) if lines else {}
@@ -399,6 +483,22 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
                          and receipt.get("continues_attempt_id") == record["source_attempt_id"]
                          and receipt.get("state") in {"running", "completed"})
     handed_off = unit_advanced and _handoff_unit_completion(record, receipt)
+    continued_failure = False
+    if record.get("cause") == "replacement" and record.get("source_attempt_id"):
+        from dispatch_replacement import unchanged_failure_continuation
+        jobs = Path(record["jobs"])
+        continuation = unchanged_failure_continuation(
+            jobs, source_attempt_id=record["source_attempt_id"])
+        # The parent already received the continuation notice. The launched
+        # owner's own completion record carries its result, including FAIL.
+        if continuation and continuation["state"] == "started":
+            from peer_obligations import retain_registered_completion
+            from session_identity import identity
+            # A timer can launch after the original parent's native hook has
+            # finished. Retain the successor through the same completion carrier.
+            with suppress(OSError, ValueError, RuntimeError):
+                retain_registered_completion(jobs, continuation["replacement_attempt_id"], identity(env).session_id)
+                continued_failure = True   # a carrier that was not kept leaves the ordinary notice below
     quiet = (done.returncode == 0 and receipt.get("state") == "completed"
              and not receipt.get("next_leg") and _route_finished(record)
              and (not unit_advanced or handed_off))
@@ -409,33 +509,52 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
     if receipt.get("unit_attempt_id"):
         record["unit_attempt_id"] = receipt["unit_attempt_id"]
     _write(path, record)
-    if not quiet:
-        _notify(record, receipt, capped=capped and not early)
+    if not quiet and not continued_failure:
+        _notify(record, receipt, capped=capped and not early, env=env)
     return 0
 
 
-def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
+def _holder_environment(record: dict) -> dict:
+    try:
+        from dispatch_seat_handover import holder_environment, latest_rows, route_job
+        rows = latest_rows(Path(record["jobs"]))
+        return holder_environment(route_job(rows, record.get("route_id")), Path(record["jobs"]))
+    except Exception:  # noqa: BLE001 -- a hand-off that cannot be read leaves the resume as it was armed
+        return dict(os.environ)
+
+
+def _notify(record: dict, receipt: dict, capped: bool = False, env=None) -> None:
     """One notice to the session that owns the route; a resume that paused again says so, and
     one whose `start` failed or left no receipt carries the command to run it again."""
     try:
         from parent_next_directive import resume_command
         from session_identity import identity
-        from session_notice import notify
-        caller = identity()
+        from session_notice import CAPACITY_SETTLING_SUBJECT, notify
+        caller = identity(env)
         if not caller.known or not caller.session_id:
             return
         state = receipt.get("state") or "unknown"
-        live = (receipt.get("live_pids") if state in {"needs-attention", "waiting-capacity"}
-                and receipt.get("required_action") in {"resume-later", "wait-for-auto-resume"} else None)
+        waiting = (state in {"needs-attention", "waiting-capacity"}
+                   and receipt.get("required_action") in {"resume-later", "wait-for-auto-resume"})
+        live = receipt.get("live_pids") if waiting else None
+        # A kept answer behind an owner whose exit cleanup is still being confirmed (`work_start` sets
+        # `resume-later` for this reason only then) is told like a live process, without pids.
+        settling = waiting and receipt.get("reason") == "replacement-process-unverifiable"
+        held = (f"{receipt.get('live_kind', 'process')} {', '.join(live)} is still alive" if live
+                else "the owner's exit cleanup is still being confirmed" if settling else "")
         again = state == "waiting-capacity"
         failed = not again and (record.get("exit_code") not in (None, 0) or not receipt.get("state"))
-        kept_live = (not failed and receipt.get("reason") == "replacement-process-live" and live
+        kept_wait = (not failed and ((receipt.get("reason") == "replacement-process-live" and live) or settling)
                      and ((again and receipt.get("required_action") == "wait-for-auto-resume")
                           or (state == "needs-attention" and receipt.get("required_action") == "resume-later"
                               and record.get("chain", 0) >= MAX_CHAIN)))
         why = {"launch-not-started": "started again after a launch that did not start",
                "launch-capacity": "started again after the worker start budget freed",
                "answer": "continued with the answer another session sent"}.get(record.get("cause"))
+        if (record.get("cause") == "launch-not-started" and receipt.get("reason") in {
+                "frame-outcome-needs-inspection", "unit-outcome-needs-inspection"}):
+            why = ("rechecked the route; the replacement did not restart; "
+                   "inspect the result or compose again")
         if record.get("cause") == "replacement":
             why = ("the parent took over the remaining replacement work" if state in {"running", "completed"}
                    else "the parent's replacement start paused again" if again
@@ -449,30 +568,39 @@ def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
                    else "resumed after the usage limit reset")
         if live and record.get("cause") == "launch-not-started":
             why = "started again while the owner's process was still alive"
+        elif settling and record.get("cause") == "launch-not-started":
+            why = "started again while the owner's exit cleanup was still being confirmed"
         text = (f"route {record['route_id']} {why}: state {state}"
                 + (f", owner {receipt['owner_attempt_id']}" if receipt.get("owner_attempt_id") else "")
                 + (f", reason {receipt['reason']}" if state == "needs-attention" and receipt.get("reason") else "")
                 + (f", a question is waiting for the person: required action {receipt['required_action']}"
                    if state == "needs-interview" and receipt.get("required_action") else "")
                 + (f"; paused again until {receipt.get('retry_at', 'an unknown time')}" if again else "")
-                + (f"; no replacement started: {receipt.get('live_kind', 'process')} {', '.join(live)} is still alive"
-                   if live else "")
+                + (f"; no replacement started: {held}" if held else "")
                 + (f"; start exited {record.get('exit_code')}, run it again: "
                    f"{resume_command(record['route_file'], record['jobs'], agent_home=ROOT)}" if failed else ""))
-        if kept_live and not again:
+        if (record.get("cause") == "launch-not-started"
+                and receipt.get("reason") == "unit-outcome-needs-inspection"
+                and receipt.get("parent_next") == "compose" and receipt.get("parent_next_command")):
+            command = "; compose: " + str(receipt["parent_next_command"])
+            if len(text + command) <= 600:
+                text += command
+        if kept_wait and not again:
             text = "Report this to the user now and end this turn. " + text
-        if live and not again:  # the last notice: what is alive, and the command once it has ended (a notice holds 600 characters)
-            command = f"; when it ends, run: {resume_command(record['route_file'], record['jobs'], agent_home=ROOT)}"
-            text += command if len(text + command) <= 600 else "; when it ends, run this route's start again"
+        if held and not again:  # the last notice: what it waits on, and the command once that is over (a notice holds 600 characters)
+            when = "when it ends" if live else "once it is confirmed"
+            command = f"; {when}, run: {resume_command(record['route_file'], record['jobs'], agent_home=ROOT)}"
+            text += command if len(text + command) <= 600 else f"; {when}, run this route's start again"
         if state == "completed" and receipt.get("unit_attempt_id") and receipt.get("summary"):
             summary = receipt["summary"]
             report = next((line for line in summary.splitlines() if line.startswith("Artifact: ")), "")
             text = f"{text}. {report} {summary}"
         action = ("report-pause" if again else "run-resume-command" if failed
-                  else "resume-later" if live else "report-to-user")
+                  else "resume-later" if held else "report-to-user")
         subject = "capacity resume"
-        if kept_live:
+        if kept_wait:
             subject = "capacity resume: live process waiting" if again else "capacity resume: report live process"
+            subject = subject if live else CAPACITY_SETTLING_SUBJECT[subject]
             action = "read-notice" if again else "report-to-user"
         notify(caller.harness, caller.session_id, key=f"capacity-resume:{record['route_id']}:{record['retry_at']}",
                subject=subject, text=text, route_id=record["route_id"], jobs=record["jobs"],

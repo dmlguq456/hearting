@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -167,6 +168,13 @@ class PinParserTest(unittest.TestCase):
         self.assertEqual(pins["worker"], {"harness": "opencode", "model": None, "effort": None})
         self.assertEqual(pins["frame"], {"harness": "claude", "model": "fable", "effort": None})
 
+    def test_review_and_worker_pin_parse_separately(self):
+        pins = self.parse(["worker=claude", "review=codex"])
+        self.assertEqual(pins["worker"]["harness"], "claude")
+        self.assertEqual(pins["review"]["harness"], "codex")
+        with self.assertRaisesRegex(ValueError, "compose-pin-invalid"):
+            self.parse(["unknown=codex"])
+
     def test_model_may_contain_a_colon_and_the_effort_is_the_last_at(self):
         pin = self.parse(["worker=opencode:provider/model:tag@max"])["worker"]
         self.assertEqual((pin["model"], pin["effort"]), ("provider/model:tag", "max"))
@@ -192,25 +200,21 @@ class PinParserTest(unittest.TestCase):
         self.assertEqual(self.parse([]), {})
         self.assertEqual(self.parse(None), {})
 
+    def test_frame_top_shorthand_needs_the_concrete_model_name(self):
+        with self.assertRaisesRegex(ValueError, "compose-pin-invalid:.*a frame pin needs the concrete model name"):
+            self.parse(["frame=claude:top"])
 
-class TopPinTest(unittest.TestCase):
-    def test_owner_and_worker_lose_a_main_session_only_model_but_keep_the_tool(self):
-        pins = R._parse_selection_pins(
-            ["owner=claude:fable@xhigh", "worker=claude:claude-fable-5-1", "frame=claude:fable"])
-        with patch_split(R, "_main_session_only_models", return_value="fable"):
-            kept, warnings = R._filter_top_pins(pins)
-        self.assertEqual(kept["owner"], {"harness": "claude", "model": None, "effort": None})
-        self.assertEqual(kept["worker"], {"harness": "claude", "model": None, "effort": None})
-        self.assertEqual(kept["frame"]["model"], "fable")
-        self.assertEqual(len(warnings), 2)
-        self.assertTrue(all(w.startswith("warning=pin-dropped:") and "main-session-only" in w for w in warnings))
 
-    def test_an_ordinary_model_is_untouched_and_a_harness_only_pin_needs_no_lookup(self):
-        pins = R._parse_selection_pins(["owner=claude:sonnet", "worker=opencode"])
-        with patch_split(R, "_main_session_only_models", return_value="fable"):
-            kept, warnings = R._filter_top_pins(pins)
-        self.assertEqual(kept, pins)
-        self.assertEqual(warnings, [])
+class TopPinTest(IsolatedCase):
+    def test_top_uses_the_selected_config_and_can_keep_runtime_default_variant(self):
+        import model_config
+        config = {"CFG_MODEL_PROFILE_TOP": "model/fixture/summit:runtime-default"}
+        with mock.patch.object(model_config, "resolve_config", return_value=(config, None)):
+            pins = R._parse_selection_pins(["worker=opencode:top", "review=opencode:top@max"])
+        self.assertEqual(pins["worker"], {
+            "harness": "opencode", "model": "fixture/summit", "effort": "runtime-default"})
+        self.assertEqual(pins["review"], {
+            "harness": "opencode", "model": "fixture/summit", "effort": "max"})
 
 
 def reseal(route):
@@ -220,6 +224,16 @@ def reseal(route):
 
 
 class ComposeSealTest(IsolatedCase):
+    def test_review_and_worker_pins_select_their_own_nodes(self):
+        self.config(ALL_ENABLED)
+        pins = R._parse_selection_pins(["worker=claude", "review=codex"])
+        route = self.compose(pins=pins, graph="execute,impl-review,test,report")
+        nodes = {node["id"]: node for node in route["nodes"]}
+        self.assertEqual(nodes["execute"]["harness_affinity"], "claude")
+        self.assertEqual(nodes["impl-review"]["harness_affinity"], "codex")
+        self.assertEqual(nodes["test"]["harness_affinity"], "claude")
+        self.assertEqual(route["selection_pins"]["review"]["harness"], "codex")
+
     def test_pinned_owner_is_probed_as_conductor_for_new_and_frame_inherited_routes(self):
         self.config(ALL_ENABLED)
         for harness in ("claude", "codex", "opencode"):
@@ -475,9 +489,20 @@ class RouteSelectionPinHelperTest(unittest.TestCase):
         with self.assertRaises(MP.ModelProfileError):
             MP.route_selection_pin("/nonexistent/route.json", worker_type="owner", adapter="claude")
 
+    def test_review_model_pin_precedes_worker_and_falls_back(self):
+        pins = {"worker": {"harness": "claude", "model": "worker-model"},
+                "review": {"harness": "codex", "model": "review-model"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write(tmp, pins)
+            self.assertEqual(MP.route_selection_pin(path, worker_type="review", adapter="codex")["model"], "review-model")
+            self.assertEqual(MP.route_selection_pin(path, worker_type="stage", adapter="claude")["model"], "worker-model")
+            del pins["review"]
+            path = self.write(tmp, pins)
+            self.assertEqual(MP.route_selection_pin(path, worker_type="review", adapter="claude")["model"], "worker-model")
+
     def test_targets(self):
         self.assertEqual([MP.pin_target(t) for t in ("frame", "owner", "stage", "review", None)],
-                         ["frame", "owner", "worker", "worker", "worker"])
+                         ["frame", "owner", "worker", "review", "worker"])
 
 
 def _wrapper(adapter):
@@ -553,22 +578,47 @@ class WrapperPinTest(IsolatedCase):
                     self.args(adapter, route, worker_type="owner", depth=1))
                 self.assertEqual((owner["source"], owner["model"]), ("pin", model))
 
-    def test_main_session_only_model_is_refused_for_a_worker_but_not_for_frame(self):
-        for adapter in ("claude", "codex"):
+    def test_registered_model_pins_can_name_a_reserved_model_on_each_harness(self):
+        for adapter in ("claude", "codex", "opencode"):
             wrapper = _wrapper(adapter)
             with self.subTest(adapter=adapter):
-                # The main-only pin is configuration, not a literal: read the shipped
-                # policy the wrapper itself reads so a model rename needs no test edit.
-                top = wrapper.resolve_config(adapter, source_root=ROOT)[0]["CFG_MAIN_SESSION_ONLY_MODELS"].split()[0]
-                pins = {"worker": {"harness": adapter, "model": top, "effort": None},
-                        "frame": {"harness": adapter, "model": top, "effort": None}}
-                route = self.route(adapter, **pins)
-                with self.assertRaises(wrapper.ModelSelectionError) as ctx:
-                    wrapper.resolve_model_settings(self.args(adapter, route))
-                self.assertEqual(ctx.exception.reason, "headless-main-session-only-model")
-                frame = wrapper.resolve_model_settings(
-                    self.args(adapter, route, worker_type="frame", depth=1))
-                self.assertEqual((frame["source"], frame["pin_status"]), ("pin", "applied"))
+                config = wrapper.resolve_config(adapter, source_root=ROOT)[0]
+                top = config.get("CFG_MAIN_SESSION_ONLY_MODELS", "fixture-summit").split()[0]
+                policy = {**config, "CFG_MAIN_SESSION_ONLY_MODELS": top}
+                pin = {"harness": adapter, "model": top, "effort": "high"}
+                route = self.route(adapter, owner=pin, worker=pin, review=pin, frame=pin)
+                with mock.patch.object(wrapper, "_model_policy", return_value=policy):
+                    for worker_type, depth in (("owner", 1), ("stage", 2), ("review", 2), ("support", 1), ("frame", 1)):
+                        args = self.args(adapter, route, worker_type=worker_type, depth=depth)
+                        selected = wrapper.resolve_model_settings(args)
+                        self.assertEqual((selected["source"], selected["model"], selected["pin_status"]),
+                                         ("pin", top, "applied"))
+                        self.assertEqual(selected[self.EFFORT_FIELD[adapter]], "high")
+                    args = self.args(adapter, route, retry=True)
+                    with self.assertRaises(wrapper.ModelSelectionError) as ctx:
+                        wrapper.resolve_model_settings(args)
+                    self.assertEqual(ctx.exception.reason, "profile-top-override-forbidden")
+                    args = self.args(adapter, route)
+                    args.registered_worker = False
+                    with self.assertRaises(wrapper.ModelSelectionError) as ctx:
+                        wrapper.resolve_model_settings(args)
+                    self.assertEqual(ctx.exception.reason, "headless-main-session-only-model")
+
+    def test_opencode_top_pin_supplies_the_model_when_the_portable_tier_is_off(self):
+        wrapper = _wrapper("opencode")
+        model = "fixture/summit"
+        policy = {"CFG_MAIN_SESSION_ONLY_MODELS": model}
+        route = self.route("opencode", worker={"harness": "opencode", "model": model, "effort": "high"})
+        args = self.args("opencode", route)
+        args.model_profile = "deep"
+        with mock.patch.object(wrapper, "_model_policy", return_value=policy), \
+             mock.patch("model_profile._connected_alone", return_value=False):
+            selected = wrapper.resolve_model_settings(args)
+            self.assertEqual((selected["profile"], selected["model"], selected["variant"]), ("deep", model, "high"))
+            args.route_file = None
+            with self.assertRaises(wrapper.ModelSelectionError) as refused:
+                wrapper.resolve_model_settings(args)
+        self.assertEqual(refused.exception.reason, "profile-not-set")
 
     def test_a_capacity_retry_model_that_is_main_session_only_is_refused_for_a_worker(self):
         for adapter in ("claude", "codex"):
@@ -661,16 +711,59 @@ class CliComposeTest(IsolatedCase):
         self.assertIn("warning=dispatch-defaults:profiles.deep.primary includes opencode", result.stderr)
         self.assertIsNotNone(route)
 
-    def test_a_top_model_pin_on_the_owner_warns_and_keeps_the_tool(self):
+    def test_a_pin_on_a_tier_turned_off_is_said_at_compose(self):
+        self.config(ALL_ENABLED)
+        runtime = self.home / "opencode-runtime"
+        path = runtime / "agent-config" / "models.conf"
+        path.parent.mkdir(parents=True)
+        shipped = (ROOT / "adapters/opencode/config/models.conf").read_text(encoding="utf-8")
+        path.write_text(re.sub(r"^(CFG_MODEL_PROFILE_(?:TOP|DEEP|BALANCED_DEEP))=.*$", r"\1=off",
+                               shipped, flags=re.MULTILINE), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HEARTING_MODEL_CONFIG_HOME": str(runtime)}):
+            os.environ.pop("HEARTING_WORKER_HOME", None)
+            result, route = self.run_cli("--intensity", "strong", "--pin", "owner=opencode")
+            other, _ = self.run_cli("--intensity", "strong", "--pin", "owner=claude")
+            worker, _ = self.run_cli("--intensity", "strong", "--pin", "worker=opencode")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNotNone(route)   # said, not refused: the launcher still decides
+        self.assertIn(route["owner_model_profile"], {"deep", "balanced-deep"})
+        self.assertEqual(
+            [line for line in result.stderr.splitlines() if line.startswith("warning=pin-tier-off:")],
+            [f"warning=pin-tier-off:owner: opencode profile '{route['owner_model_profile']}' has no model set "
+             "(that tier is off in its models.conf); a start with this pin is refused -- turn the tier on, "
+             "or move the pin with `start --pin owner=<harness>`"])
+        self.assertNotIn("pin-tier-off", other.stderr)
+        self.assertIn("warning=pin-tier-off:worker: opencode profile", worker.stderr)
+
+    def test_compose_keeps_exact_and_top_alias_pins_without_changing_portable_profiles(self):
         self.config(ALL_ENABLED)
         import model_config
-        codex_top = model_config.resolve_config("codex", source_root=ROOT)[0].get(
-            "CFG_MAIN_SESSION_ONLY_MODELS", "").split()
-        model = codex_top[0] if codex_top else "gpt-6-astra"
-        result, route = self.run_cli("--pin", f"owner=codex:{model}@xhigh")
+        codex = model_config.resolve_config("codex", source_root=ROOT)[0]
+        claude = model_config.resolve_config("claude", source_root=ROOT)[0]
+        model = codex["CFG_MAIN_SESSION_ONLY_MODELS"].split()[0]
+        expected = MP.resolve_profile_values("claude", claude, "top")
+        old, baseline = self.run_cli("--pin", "owner=codex", "--pin", "worker=claude", "--pin", "review=claude")
+        self.assertEqual(old.returncode, 0, old.stderr)
+        result, route = self.run_cli("--pin", f"owner=codex:{model}@xhigh",
+                                     "--pin", "worker=claude:top", "--pin", "review=claude:top@high")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(route["selection_pins"]["owner"], {"harness": "codex", "model": None, "effort": None})
-        self.assertIn("warning=pin-dropped:owner:", result.stderr)
+        self.assertEqual(route["selection_pins"]["owner"], {"harness": "codex", "model": model, "effort": "xhigh"})
+        self.assertEqual(route["selection_pins"]["worker"], {
+            "harness": "claude", "model": expected["model"], "effort": expected["budget"]})
+        self.assertEqual(route["selection_pins"]["review"], {
+            "harness": "claude", "model": expected["model"], "effort": "high"})
+        self.assertEqual(route["owner_model_profile"], baseline["owner_model_profile"])
+        self.assertEqual([n["model_profile"] for n in route["nodes"]],
+                         [n["model_profile"] for n in baseline["nodes"]])
+        self.assertEqual(route["dispatch_allocation"], baseline["dispatch_allocation"])
+        self.assertNotIn("warning=pin-dropped:", result.stderr)
+
+    def test_top_on_a_harness_without_a_declared_model_does_not_collapse(self):
+        self.config(OPENCODE_ONLY)
+        bad, route = self.run_cli("--pin", "owner=opencode:top")
+        self.assertEqual(bad.returncode, 64)
+        self.assertIn("profile-not-set:opencode profile 'top' has no model set", bad.stderr)
+        self.assertIsNone(route)
 
 
 class DispatchNodePinRowTest(unittest.TestCase):
@@ -700,8 +793,8 @@ class DispatchNodePinRowTest(unittest.TestCase):
         self.jobs.write_text("", encoding="utf-8")
         self.home = base / "home"
         self.home.mkdir()
-        # A runtime wrapper may create these empty ignored folders under the source tree it runs from.
-        for name in (".core-grounding", ".spec-grounding"):
+        # A runtime wrapper may create this empty ignored folder under the source tree it runs from.
+        for name in (".spec-grounding",):
             if not (ROOT / name).exists():
                 self.addCleanup(lambda path=ROOT / name: path.is_dir() and not any(path.iterdir()) and path.rmdir())
         self.env = {key: value for key, value in os.environ.items()

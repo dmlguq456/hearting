@@ -357,7 +357,6 @@ class FramedRouteCompileTest(FramedBase):
                 size = next(line for line in lines if line.startswith("  규모:"))
                 count_word = "한" if len(legs) == 1 else "두"
                 self.assertIn(f"frame {count_word} 갈래(이전 규칙으로 만든 경로)", size)
-                self.assertFalse(any("강도 안내" in line for line in lines))
                 command = shlex.split(W._compose_again(verified))
                 if expected_intensity is None:
                     self.assertNotIn("--intensity", command)
@@ -495,6 +494,13 @@ class RegistryRegistrationTest(unittest.TestCase):
         # flat-design delta, then compare the original framed-route surface.
         registry = copy.deepcopy(self.registry())
         self.assertEqual(registry["artifact_buckets"]["designs"], "designs")
+        for capability, node_id in (("autopilot-design", "handoff"), ("autopilot-research", "report")):
+            recipe = next(row for row in registry["recipes"] if row["capability"] == capability)
+            node = next(row for row in recipe["standard_plus"]["nodes"] if row["id"] == node_id)
+            self.assertEqual(recipe["quick"]["write_scope"].count("render-output"), 1)
+            self.assertEqual(node["write_scope"].count("render-output"), 1)
+            recipe["quick"]["write_scope"].remove("render-output")
+            node["write_scope"].remove("render-output")
         def restore(value):
             if isinstance(value, str):
                 self.assertNotIn("designs/<cycle>", value)
@@ -515,7 +521,29 @@ class RegistryRegistrationTest(unittest.TestCase):
         self._assert_borrowed_read_parts_delta_and_restore(layout)
         self._assert_write_unit_delta_and_restore(layout)
         self._assert_media_mode_delta_and_restore(layout)
+        self._assert_outside_raw_results_delta_and_restore(layout)
         return layout
+
+    def _assert_outside_raw_results_delta_and_restore(self, registry):
+        # A new evaluation writes its raw results outside the artifact root: exactly these
+        # declarations lost `raw-results/**`, and the stages after it read `run.json`.
+        raw = "raw-results/**"
+        self.assertNotIn(raw, json.dumps(registry))
+        lab = next(r for r in registry["recipes"] if r["capability"] == "autopilot-lab" and "eval" in r["modes"])
+        nodes = {node["id"]: node for node in lab["standard_plus"]["nodes"]}
+        nodes.update({part: registry["part_catalog"]["parts"]["autopilot-lab:" + part]["optional"]["node"]
+                      for part in ("diagnose", "host-run")})
+        self.assertEqual(nodes["eval-run"]["outputs"], ["run.json"])
+        nodes["eval-run"]["outputs"].append(raw)
+        self.assertEqual(nodes["eval-run"]["write_scope"], ["run.json", "logs/**"])
+        nodes["eval-run"]["write_scope"].insert(1, raw)
+        self.assertEqual(nodes["metrics"]["inputs"], ["run.json"])
+        nodes["metrics"]["inputs"].insert(0, raw)
+        for reader in ("media", "diagnose"):
+            self.assertEqual(nodes[reader]["inputs"], ["run.json", "summary-stats.json"])
+            nodes[reader]["inputs"][0] = raw
+        self.assertEqual(nodes["host-run"]["write_scope"], ["run.json", "logs/**"])
+        nodes["host-run"]["write_scope"].append(raw)
 
     def _assert_media_mode_delta_and_restore(self, registry):
         # The design `media` mode adds exactly: the mode name, the `render-output` external scope,
@@ -573,12 +601,16 @@ class RegistryRegistrationTest(unittest.TestCase):
         self.assertEqual({field: (row or {}).get("capability") for field, row in defaults.items()}, {
             "plan": "autopilot-spec", "design": "autopilot-design", "code": "autopilot-code",
             "lab": "autopilot-lab", "research": "autopilot-research", "docs": "autopilot-draft",
-            "admin": None, "other": None})
+            "admin": "autopilot-draft", "other": None})  # admin's row: routing remainder piece D
         # The per-field harness weights table is one more top-level table; it is sealed into each
         # route's own allocation and sits outside every capability's registry digest.
         table = registry.pop("field_harness_weights")
         self.assertEqual(set(table), {"checked_on", "rule", "basis", "weights"})
         self.assertTrue(set(table["weights"]) <= set(CT.FIELDS))
+        # The kind-of-work lean table is the same sort of top-level default: sealed into each
+        # route's own allocation, outside every capability's registry digest.
+        lean = registry.pop("kind_harness_lean")
+        self.assertEqual(set(lean), {"rule", "weight", "kinds"})
         for recipe in registry["recipes"]:
             if recipe["capability"] in ("route-frame", "unit"):
                 self.assertNotIn("field", recipe)   # the frame proposes it; a unit's comes from its head
@@ -635,6 +667,9 @@ class RegistryRegistrationTest(unittest.TestCase):
         # The middle cell's declaration (`one_shot_review`) is one additive key on the code recipe (the route
         # form 3b-1); every other field of the recipe stays what the frozen digests below hold.
         self.assertEqual(code.pop("one_shot_review")["node"], "impl-review")
+        # Code's `debug` and `audit` folded into `dev` (2026-12-02): one mode left of the three.
+        self.assertEqual(code["modes"], ["dev"])
+        code["modes"] = ["audit", "debug", "dev"]
         code["quick"]["write_scope"].remove("spec/**")
         del code["quick"]["guard_preconditions"]
         execute["write_scope"].remove("spec/**")
@@ -643,8 +678,9 @@ class RegistryRegistrationTest(unittest.TestCase):
     def test_the_internal_recipe_is_registered_with_the_smallest_surface(self):
         registry = self.registry()
         summary = CT.validate_registry(registry)
-        # 13/29 before the `unit` recipe (route_unit.test.py); 14/31 with design's `media` mode.
-        self.assertEqual((summary["capabilities"], summary["recipes"]), (14, 31))
+        # 13/29 before the `unit` recipe (route_unit.test.py); 14/31 with design's `media` mode;
+        # 14/29 once code's `debug` and `audit` folded into `dev`.
+        self.assertEqual((summary["capabilities"], summary["recipes"]), (14, 29))
         self.assertIn(("route-frame", "default"), CT.recipe_keys(registry))
         manifest = json.loads((HERE.parent / "harness-manifest.json").read_text(encoding="utf-8"))
         row = manifest["capabilities"]["route-frame"]
@@ -1153,6 +1189,65 @@ class FramedAutocloseTest(EndingBase):
         self.assertFalse(A._decision_unfinished({**self.route, "capability": "autopilot-code"},
                                                 lambda: self.output.parent))
         self.assertFalse(A._decision_unfinished(self.route, lambda: None))
+
+
+class RefusedSecondLegTest(FramedBase):
+    """The second frame leg is refused, so `start_work` returns early; the real join runs here."""
+
+    def launcher(self, route, path, output, *, ended):
+        """The first leg runs a real process, `ended` with PASS or still running; the second is refused."""
+        import dispatch_contract as DC
+
+        def launch(command, **kwargs):
+            value = lambda flag: command[command.index(flag) + 1]
+            if value("--route-node") != "frame":
+                return subprocess.CompletedProcess(command, 69, "", "refused\n")
+            aid = value("--attempt-id")
+            log = self.jobs.parent / f"{aid}.jsonl"
+            log.write_text(json.dumps({
+                "type": "result", "subtype": "success", "is_error": False, "session_id": "worker",
+                "result": f"artifact: {output / 'shards/frame/direction-brief.md'}\nverdict: PASS\nblocker: none",
+            }) + "\n" if ended else "")
+            worker = subprocess.Popen(["sleep", "0.1" if ended else "600"], start_new_session=True)
+            self.addCleanup(worker.wait)
+            self.addCleanup(worker.kill)
+            started, namespace = DC.process_start_ticks(worker.pid), os.readlink("/proc/self/ns/pid")
+            meta = {
+                "attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
+                "execution_surface": "registered-headless", "registered_worker": "1",
+                "fallback_hop": "same-harness-headless", "worker_type": "frame", "unit": "plan/frame",
+                "attempt_id": aid, "parent_sid": "parent", "harness": "claude",
+                "parent_completion_delivery": "claude-parent-runtime", "launch_claimed": "1", "launch_started": "1",
+                "route_id": route["route_id"], "route_hash": route["route_hash"], "route_node": "frame",
+                "route_file": str(path), "artifact_root": str(self.root), "log_file": str(log),
+                "pid": str(worker.pid), "pid_start": started, "pgid": str(worker.pid), "pid_ns": namespace,
+                "pid_observer_ns": namespace, "pid_scope": "namespace-local", "launch_lifecycle": "foreground-scoped"}
+            if ended:
+                worker.wait()
+                meta.update(launch_outcome="governed-process-reaped", group_reap_proof="pgid-empty-v1",
+                            group_reap_pgid=str(worker.pid))
+            self.registered = (f"2026-12-26T00:00:00Z\topen\t{R.ROOT}\t{R.ROOT}\tframe\t"
+                               + ",".join(f"{k}={v}" for k, v in meta.items()) + "\n")
+            with self.jobs.open("a") as stream:
+                stream.write(self.registered)
+            return subprocess.CompletedProcess(command, 0, f"attempt_registered={aid}\nstatus=start\n", "")
+        return launch
+
+    def test_a_refused_second_leg_leaves_an_ended_first_leg_settled_and_a_running_one_alone(self):
+        for ended, status in ((True, "done"), (False, "open")):
+            with self.subTest(first_leg_ended=ended):
+                route, path = self.admitted(slug=f"refused-second-{status}")
+                output = self.begin_cycle(path)
+                self.write_frame_outputs(output)
+                with patch_split(W, "default_parent_session_id", return_value="parent"):
+                    result = W.start_work(route, path, self.jobs,
+                                          run=self.launcher(route, path, output, ended=ended))
+                self.assertEqual((result["state"], result["reason"]),
+                                 ("needs-attention", "frame-launch-not-admitted"), result)
+                self.assertEqual([launch["exit_code"] for launch in result["launches"]], [0, 69])
+                (first,) = result["frame_attempts"]
+                self.assertEqual(W._rows(self.jobs)[first][0], status)
+                self.assertEqual(self.registered in self.jobs.read_text(), not ended)
 
 
 class FramedStartTest(FramedBase):

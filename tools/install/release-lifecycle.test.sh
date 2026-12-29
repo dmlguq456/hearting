@@ -10,7 +10,17 @@ TMP=$(mktemp -d)
 # destructive-ok: reason=clean one mktemp release fixture; boundary=TMP returned by the immediately preceding mktemp call
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
+# fixture_env drops the caller's bytecode folder. The test runner's own folder is
+# private to this suite and removed with it, so children keep bytecode there
+# instead of compiling every module again.
+RUNNER_BYTECODE=${PYTHONPYCACHEPREFIX:-}
+keep_runner_bytecode() {
+  [ -n "$RUNNER_BYTECODE" ] || return 0
+  export PYTHONPYCACHEPREFIX="$RUNNER_BYTECODE"
+  unset PYTHONDONTWRITEBYTECODE
+}
 eval "$(python3 "$ROOT/tools/install/fixture_env.py" shell "$TMP" "$ROOT")"
+keep_runner_bytecode
 HARNESS_BIN_DIR="$HOME/.local/bin"
 HARNESS_ALLOW_FILE_RELEASES=1
 HARNESS_SCHEDULER_NO_ACTIVATE=1
@@ -793,6 +803,7 @@ PY
 
 OUTER_TMP=$TMP
 eval "$(python3 "$ROOT/tools/install/fixture_env.py" shell "$INTEGRATION" "$ROOT")"
+keep_runner_bytecode
 # The lifecycle's outer mktemp root owns the EXIT trap; keep its shell variable
 # stable while TEMP/TMPDIR and every runtime selector remain in INTEGRATION.
 TMP=$OUTER_TMP
@@ -807,8 +818,10 @@ export HARNESS_BIN_DIR HARNESS_RELEASE_INDEX_URL
 # duplicated launcher implementation inside distribution.py.
 VENDOR_BIN="$INTEGRATION/vendor-bin"
 mkdir -p "$VENDOR_BIN"
-printf '%s\n' '#!/bin/sh' 'exit 0' > "$VENDOR_BIN/codex"
-chmod +x "$VENDOR_BIN/codex"
+printf '%s\n' '#!/bin/sh' '[ "$*" != "login status" ] || echo "Logged in using ChatGPT"' 'exit 0' > "$VENDOR_BIN/codex"
+# A stand-in Herdr, so a first install has one to connect and never asks this computer's own.
+printf '%s\n' '#!/bin/sh' '[ "$1" != --version ] || echo "herdr 0.9.5"' > "$VENDOR_BIN/herdr"
+chmod +x "$VENDOR_BIN/codex" "$VENDOR_BIN/herdr"
 PATH="$VENDOR_BIN:$PATH"
 export PATH
 
@@ -925,6 +938,12 @@ assert installed["status"] == "installed"
 assert installed["version"] == "v0.0.0-integration"
 assert state["repository"] == "example/harness"
 assert set(installed["runtimes"]) == {"claude", "codex", "opencode"}
+# Of the runtimes just installed, the new policy file connects the one that is signed in; Herdr comes along.
+assert any(line.endswith(": codex, herdr") for line in installed["report_lines"]), installed["report_lines"]
+assert "# BEGIN hearting previous-conversation" in open(os.path.join(os.environ["XDG_CONFIG_HOME"], "herdr/config.toml")).read()
+assert not os.path.exists(os.path.join(os.environ["XDG_CONFIG_HOME"], "systemd/user/hearting-herdr.service"))  # no scheduler here
+policy = open(os.path.join(os.environ["XDG_CONFIG_HOME"], "hearting/dispatch-defaults.yaml")).read()
+assert "  enabled: [codex]\n" in policy, policy
 assert doctor["exit"] == 0
 assert updated["release"]["status"] == "up-to-date"
 
@@ -1344,9 +1363,8 @@ echo "ok - chain-(3) dispatch state survives release rotation via _cleanup_relea
 # In-use release preservation (installer-probes-dispatch-fixes plan item 2, P0):
 # a live registered dispatch attempt with an open row whose launch_home= names a
 # release must survive rotation even when its retention floor and succession
-# would otherwise let _cleanup_releases rmtree it. Reproduces the real incident:
-# v2.57.1 was live, v2.57.2 -> v2.57.3 rotated past it, and the directory was
-# deleted out from under a registered owner whose route was sealed to it.
+# would otherwise let _cleanup_releases rmtree it. A registered owner must retain
+# the release to which its route was sealed.
 python3 - "$ROOT" <<'PY'
 import os, sys, time
 from pathlib import Path

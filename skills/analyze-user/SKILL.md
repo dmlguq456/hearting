@@ -8,7 +8,7 @@ metadata:
   fam: pre
   invocation_class: entry-router
   modes: ["init", "update"]
-  blurb: "Create or update a cross-project user-preference profile from coding, writing, and analysis patterns."
+  blurb: "Create or update cross-project durable user preferences from coding, writing, and analysis patterns."
   use_when: "Use when durable cross-project user preferences must be inferred from coding, writing, or analysis evidence and stored as a profile. Owns profile; default preset."
   not_for: "Not for one-project context recovery, casual preference acknowledgment, or ordinary task execution."
 ---

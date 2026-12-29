@@ -30,6 +30,7 @@ if sys.argv[1:2] == ["status"]:
     rows = [] if os.path.exists(os.path.join(watches, "%(watch)s.ack.json")) else [{
         "watch_id": "%(watch)s", "state": "receipt", "receipt_state": "idle", "target": "worker",
         "agent": {"harness": "codex", "session_id": "s2", "name": "worker", "pane": "p1"},
+        "notice_lines": json.loads(os.environ.get("STUB_NOTICE_LINES") or "[]"),
         "receipt": "/r/%(watch)s.receipt.json"}]
     print(json.dumps({"watch_root": watches, "watches": rows}))
 elif sys.argv[1:2] == ["ack"]:
@@ -115,7 +116,7 @@ class OpenCodeWatchWakeTest(unittest.TestCase):
         for path, text in files:
             path.write_text(text)
 
-    def run_plugin(self, *, accept=True, rounds=2, store=True, ack="ok", gap=300, until_acked=False):
+    def run_plugin(self, *, accept=True, rounds=2, store=True, ack="ok", gap=300, until_acked=False, notice_lines=()):
         js = JS.replace("PLUGIN", json.dumps(str(self.rt / "adapters/opencode/plugins/hearting-guards.js"))
                         ).replace("ACCEPT", "true" if accept else "false").replace(
             "STORE", "true" if store else "false").replace("GAP", str(gap)).replace(
@@ -123,7 +124,8 @@ class OpenCodeWatchWakeTest(unittest.TestCase):
             "SID", json.dumps(SID)).replace("ROUNDS", str(rounds)).replace(
             "ACK_FILE", json.dumps(str(self.state / "peer-watches" / f"{WATCH}.ack.json") if until_acked else ""))
         env = dict(os.environ, HARNESS_STATE_ROOT=str(self.state), AGENT_DISPATCH_JOBS=str(self.state / "jobs.log"),
-                   AGENT_HOME=str(self.rt), STUB_STATE=str(self.state), STUB_ACK=ack)
+                   AGENT_HOME=str(self.rt), STUB_STATE=str(self.state), STUB_ACK=ack,
+                   STUB_NOTICE_LINES=json.dumps(list(notice_lines)))
         for key in ("AGENT_SESSION_ROLE", "AGENT_DISPATCH_CHILD", "AGENT_DISPATCH_DEPTH",
                     "OPENCODE_DISPATCH_SLUG", "FLEET_TITLE_REFRESH"):
             env.pop(key, None)
@@ -150,6 +152,18 @@ class OpenCodeWatchWakeTest(unittest.TestCase):
         acks = [call for call in self.calls() if call["argv"][:1] == ["ack"]]
         self.assertEqual([call["argv"] for call in acks], [["ack", WATCH, "--carrier", "opencode-turn"]])
         self.assertTrue(all(call["session"] == SID and call["harness"] == "opencode" for call in self.calls()))
+
+    def test_the_lines_a_watch_notice_adds_follow_its_receipt_line(self):
+        """(12-10, rv-2240 🟡1) A panel watch's notice adds lines (`notice_lines` of its status row, made where the other
+        harnesses' notices are made): the prompt carries them under that watch's receipt line, word for word."""
+        self.arm_receipt()
+        added = ["No more notices come on their own; to keep watching the target, run "
+                 "`hearting run peer-steward watch codex:s2`."]
+        result = self.run_plugin(until_acked=True, notice_lines=added)
+        self.assertEqual(len(result["prompts"]), 1)
+        lines = result["prompts"][0]["body"]["parts"][0]["text"].splitlines()
+        receipt = next(index for index, line in enumerate(lines) if f"watch_id={WATCH}" in line)
+        self.assertEqual(lines[receipt + 1:receipt + 2], added)
 
     def test_a_receipt_written_after_the_session_went_idle_wakes_it_on_the_timer(self):
         """RV-PR1645-R2-1115 follow-up 1: the timer ran the completion carrier first, which holds the

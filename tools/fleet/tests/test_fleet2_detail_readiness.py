@@ -319,7 +319,7 @@ class Fleet2DetailReadinessTests(unittest.TestCase):
         work_titles.assert_called_once()
         deliveries.assert_called_once()
         peers.assert_called_once()
-        panes.assert_called_once()
+        panes.assert_not_called()   # the numbering collection redraws pane headers, not this pass
         self.assertTrue(result.snapshot.required_details_ready)
 
     def test_failed_steward_judgment_is_recorded_not_reported_as_clear(self):

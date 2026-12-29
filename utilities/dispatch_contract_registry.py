@@ -29,7 +29,7 @@ from dispatch_contract_base import (
     ATTEMPT_CANCELLATION_QUIESCENCE_RECEIPT, ATTEMPT_DESCENDANT_PROOF,
     ATTEMPT_MUTABLE_METADATA, ATTEMPT_TERMINAL_EVIDENCE_KEYS, DispatchContractError,
     FOREGROUND_OUTCOME_KEYS, FOREGROUND_OUTCOME_SOURCE, foreground_review_eligible,
-    GROUP_REAP_PROOF, parse_registry_metadata, QuiescenceProof, ROUTE_IDENTITY_METADATA_KEYS,
+    GROUP_REAP_PROOF, line_may_hold, parse_registry_metadata, QuiescenceProof, ROUTE_IDENTITY_METADATA_KEYS,
     SealedForegroundOutcome,
 )
 
@@ -80,6 +80,13 @@ class _RegistryParse:
             out.append(entry)
         return out
 
+    def naming(self, lines, *values):
+        """``rows(lines)`` for a look that wants rows holding every one of ``values``: a line that
+        cannot hold them keeps its place as None and is not parsed."""
+        for value in values:
+            lines = [line if line_may_hold(line, value) else "" for line in lines]
+        return self.rows(lines)
+
 
 def _immutable_attempt_identity(fields: list[str]) -> tuple[object, ...]:
     if len(fields) != 6:
@@ -123,8 +130,8 @@ def _atomic_registry_replace(jobs: Path, lines: list[str]) -> None:
     unreadable/racing parent, a missing temp fd, or a broken sidecar simply
     leaves no entry and the next reader does the full read it always did.
     """
-    from dispatch_registry_cache import (common_prefix_line_aligned, record_lineage,
-                                         registry_key)
+    from dispatch_registry_cache import (common_prefix_line_aligned, hold_registry_write,
+                                         record_lineage, registry_key)
     data = ("\n".join(lines) + "\n").encode("utf-8")
     parent_key = child_key = anchor = None
     prefix = 0
@@ -158,6 +165,7 @@ def _atomic_registry_replace(jobs: Path, lines: list[str]) -> None:
         # would never match the path key a later reader observes.
         try:
             child_key = registry_key(fd)
+            hold_registry_write(jobs, parent_key, child_key, data, fd, appended=False)
         finally:
             os.close(fd)
             fd = -1
@@ -182,7 +190,7 @@ def _atomic_registry_replace(jobs: Path, lines: list[str]) -> None:
 
 def _append_registry_rows(jobs: Path, rows: list[str]) -> None:
     """Append complete rows under the existing writer protocol and record lineage."""
-    from dispatch_registry_cache import record_lineage, registry_key
+    from dispatch_registry_cache import hold_registry_write, record_lineage, registry_key
     if not rows:
         return
     parent_key = child_key = anchor = None
@@ -213,6 +221,9 @@ def _append_registry_rows(jobs: Path, rows: list[str]) -> None:
         os.fsync(registry.fileno())
         try:
             child_key = registry_key(os.fstat(registry.fileno()))
+            hold_registry_write(jobs, parent_key, child_key,
+                                "".join(row + "\n" for row in rows).encode("utf-8"),
+                                registry.fileno(), appended=True)
         except OSError:
             child_key = None
     if parent_key is not None and child_key is not None and anchor is not None:
@@ -407,6 +418,8 @@ def _foreground_row(
 ) -> list[tuple[int, list[str], dict[str, str]]]:
     matches: list[tuple[int, list[str], dict[str, str]]] = []
     for index, line in enumerate(lines):
+        if not line_may_hold(line, attempt_id):
+            continue
         fields = line.split("\t")
         if len(fields) != 6:
             continue

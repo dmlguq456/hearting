@@ -121,7 +121,7 @@ class LegacyRouteCompatibilityTest(unittest.TestCase):
         markers = {}
         for node, (aid, _) in zip(nodes, rows):
             evidence = self.root / (node['id'] + '.md')
-            evidence.write_text('PASS: isolated compatibility fixture\n')
+            evidence.write_text('## Verdict: PASS\n\nisolated compatibility fixture\n')
             marker, result = R._complete_node_locked(route, node, node['id'], evidence,
                                                      jobs=self.jobs, attempt_id=aid)
             self.assertEqual(result['status'], 'closed')

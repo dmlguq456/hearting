@@ -333,6 +333,14 @@ class OpenCodeSupervisedOwner(unittest.TestCase):
     def command(self, **overrides):
         return WH.shell_command(self.args(**overrides), Path("/tmp/p.txt"), Path("/tmp/l.log"))
 
+    def test_one_shot_prompt_rides_stdin_not_an_argv_slot(self):
+        # A prompt pasted into one argv string dies at the kernel's 128 KiB
+        # per-string limit (a long task text failed to launch at all);
+        # `opencode run` with no message reads the prompt from stdin.
+        command = self.command(dispatch_depth=2)
+        self.assertIn("< /tmp/p.txt", command)
+        self.assertNotIn("$(cat", command)
+
     def test_selection_covers_bound_and_quick_depth_one_owners_only(self):
         binding = types.SimpleNamespace(route_file="/tmp/b.json", route_id="rt-b", route_hash="sha256:b")
         self.assertTrue(WH._supervised_owner(self.args()))
@@ -889,6 +897,56 @@ class OpenCodeFrameCapacityDowngrade(unittest.TestCase):
 
     def test_undeclared_top_collapses_without_config_rewrite_and_keeps_launch_guards(self):
         self.flow(self).run_opencode_undeclared_profile()
+
+
+class OpenCodeLaunchRetainsRunnerDuty(unittest.TestCase):
+    """The pre-spawn sidecar point leaves the runner duty for an OpenCode parent."""
+
+    def test_the_sidecar_point_retains_one_duty_for_the_execution(self):
+        import argparse
+        import tempfile
+        import peer_obligations
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = root / "jobs.log"
+            attempt = "att-opencode-launch-duty"
+            sid = "ses-opencode-launch-duty"
+            jobs.write_text(
+                "t\topen\t/repo\t/wt\tchild\t"
+                "attempt_schema_version=2,dispatch_depth=1,transport=headless,"
+                "execution_surface=registered-headless,registered_worker=1,"
+                "fallback_hop=same-harness-headless,worker_type=stage,unit=qa/test,"
+                "launch_claimed=1,launch_outcome=never-launched,"
+                "parent_completion_delivery=opencode-turn,"
+                f"attempt_id={attempt},parent_sid={sid},harness=opencode\n")
+            import dispatch_registry_cache
+            dispatch_registry_cache.clear_cache()
+            self.addCleanup(dispatch_registry_cache.clear_cache)
+            args = argparse.Namespace(
+                attempt_id=attempt, parent_session_id=sid,
+                parent_completion_delivery="opencode-turn")
+            WH.launch_parent_completion_sidecar(args, jobs)
+            duties = [duty for duty in peer_obligations.ObligationStore(root).list()
+                      if (duty.get("intent") or {}).get("kind") == "registered-batch"
+                      and (duty.get("intent") or {}).get("identity", {}).get("attempt_id") == attempt]
+            self.assertEqual(len(duties), 1)
+            self.assertEqual(duties[0]["intent"]["carrier"], "opencode-turn")
+            # Reaching the launch point again retains the same duty, not a second one.
+            WH.launch_parent_completion_sidecar(args, jobs)
+            duties = [duty for duty in peer_obligations.ObligationStore(root).list()
+                      if duty["id"] == duties[0]["id"]]
+            self.assertEqual(len(duties), 1)
+
+    def test_other_deliveries_still_take_the_shared_sidecar(self):
+        import argparse
+        from unittest import mock
+        args = argparse.Namespace(
+            attempt_id="att-opencode-launch-duty", parent_session_id="ses-x",
+            parent_completion_delivery="poll-fallback")
+        with mock.patch.object(WH, "launch_codex_queue_completion_sidecar") as launch, \
+                mock.patch.object(WH, "annotate_attempt_row"):
+            WH.launch_parent_completion_sidecar(args, Path("/tmp/jobs.log"))
+        launch.assert_not_called()
 
 
 class ForegroundActivityWiring(unittest.TestCase):

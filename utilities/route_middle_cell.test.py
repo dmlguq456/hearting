@@ -231,15 +231,22 @@ class Cell(FORM.FormFixtures):
         # the owner changed nothing: no round is spent
         same = self.decide(route, node, [first], "d1")
         self.assertEqual((same.allowed, same.reason), (False, "review-subject-unchanged"))
-        # the closure check also blocked and the owner fixed again: no third round, whatever the digest
+        # the closure check also blocked and its report shows no progress (no review-ledger): the owner
+        # re-examines the cause and gets one last check; when that blocks too, no more, whatever the digest
         third = self.decide(route, node, [first, second], "d3")
-        self.assertEqual((third.allowed, third.state, third.reason, third.budget.verdict_rounds),
-                         (False, "exhausted", "review-round-budget-exhausted", 2))
-        # a team route's review keeps the per-content budget: a new digest is a new budget (unchanged)
+        self.assertEqual((third.allowed, third.state, third.budget.cause_check, third.budget.verdict_rounds),
+                         (True, "admit", True, 2))
+        last = row(BLOCKING, "d3", "att-3")
+        fourth = self.decide(route, node, [first, second, last], "d4")
+        self.assertEqual((fourth.allowed, fourth.state, fourth.reason, fourth.budget.verdict_rounds),
+                         (False, "exhausted", "review-round-budget-exhausted", 3))
+        # a team route's review follows the same convergence: a new digest no longer mints a new budget
         team = self.preset("autopilot-code", "dev", "standard")
         team_node = next(n for n in team["nodes"] if n["id"] == "impl-review")
         again = self.decide(team, team_node, [first, second], "d3")
-        self.assertTrue(again.allowed, again)
+        self.assertEqual((again.allowed, again.budget.cause_check), (True, True))
+        ended = self.decide(team, team_node, [first, second, last], "d4")
+        self.assertEqual((ended.allowed, ended.budget.state), (False, "exhausted"))
         # a round that produced no verdict is not counted; two in a row bind the node to the sealed fallback
         dead = ("done", {"attempt_id": "att-d", "note": "dead-capacity", "failure_class": "capacity",
                          "worker_type": "review", "review_subject_digest": "d1"})
@@ -263,8 +270,11 @@ class Cell(FORM.FormFixtures):
         # a team conductor keeps both (unchanged)
         team = self.preset("autopilot-code", "dev", "standard")
         team_node = next(n for n in team["nodes"] if n["id"] == "impl-review")
-        same_bytes = [row(BLOCKING, "d2", "att-1"), row(BLOCKING, "d2", "att-2")]
-        self.assertTrue(self.decide(team, team_node, same_bytes, "d2", action="owner-closure").allowed)
+        # once the list's convergence ended (two corrections without a ledger, then the last check blocked)
+        ended = [row(BLOCKING, "d0", "att-0"), row(BLOCKING, "d1", "att-1"), row(BLOCKING, "d2", "att-2")]
+        self.assertTrue(self.decide(team, team_node, ended, "d2", action="owner-closure").allowed)
+        # while one last check is still open to it, the conductor corrects instead of closing
+        self.assertFalse(self.decide(team, team_node, ended[:2], "d1", action="owner-closure").allowed)
         self.assertTrue(self.decide(team, team_node, [], "d1", action="complete-inline").allowed)
 
 
@@ -370,7 +380,7 @@ class CellTexts(Cell):
         self.assertNotIn("Start now", text)
         self.assertNotIn("conductor", text)
 
-    def test_the_other_owners_hear_what_they_always_heard(self):
+    def test_quick_code_and_staged_owners_get_their_own_route_steps(self):
         team = self.preset("autopilot-code", "dev", "standard")
         args = self.owner_args(team)
         steps = W.owner_route_steps_prompt(args, {})
@@ -378,7 +388,10 @@ class CellTexts(Cell):
         self.assertNotIn("independent review (", steps)
         quick = self.compose(shape="solo", slug="texts-quick")
         quick_args = self.owner_args(quick)
-        self.assertEqual(W.owner_route_steps_prompt(quick_args, {}), "")
+        quick_steps = W.owner_route_steps_prompt(quick_args, {})
+        transaction = W.spec_transaction_command(quick, quick_args.route_file, "one-shot", quick["cwd"])
+        self.assertEqual(quick_steps.count(f"`{transaction}`"), 1)
+        self.assertNotIn("stage-dispatch-fallback.py", quick_steps)
         self.assertEqual(W.owner_inline_marker_prompt(quick_args), "")
         # a route with a depth-2 stage run by an owner that is no maker keeps the inline-completion advice
         refine = self.preset("autopilot-refine", "default", "standard")
@@ -474,7 +487,7 @@ class CellTexts(Cell):
 
     def test_the_task_states_the_review_limit_and_the_next_ready_line_does_not_contradict_a_block(self):
         text = W.owner_route_steps_prompt(self.owner_args(self.cell()), {})
-        self.assertIn("The review gets 2 rounds in all: if the closure check blocks too, correct no further, write "
+        self.assertIn("when a notice says no further check is admitted, correct no further, write "
                       "the remaining findings in your report, and end with `verdict: FAIL`.", text)
         import dispatch_completion_join as JOIN
         import dispatch_stage_advance as ADVANCE
@@ -555,11 +568,25 @@ class CellTexts(Cell):
             self.assertTrue(tuples and candidates)           # both: the owner's candidates, the review's tuples
             tuples, candidates = COMPOSE._pin_change_probe(route, "/jobs.log", "worker", "claude", "claude")
             self.assertTrue(tuples and not candidates)       # the review's tuples alone
+            tuples, candidates = COMPOSE._pin_change_probe(route, "/jobs.log", "review", "claude", "claude")
+            self.assertTrue(tuples and not candidates)
             quick = self.compose(shape="solo", slug="pin-quick")
             self.assertEqual(COMPOSE._pin_change_probe(quick, "/jobs.log", "worker", "claude", "claude"), ([], []))
+            self.assertEqual(COMPOSE._pin_change_probe(quick, "/jobs.log", "review", "claude", "claude"), ([], []))
             tuples, candidates = COMPOSE._pin_change_probe(quick, "/jobs.log", "owner", "codex", "claude")
             self.assertEqual((tuples, bool(candidates)), ([], True))
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
+
+
+# These subclasses reuse the parent's fixture for their own tests and override none of its
+# setUp, tearDown, class attributes or helpers: the inherited tests would only run again.
+for _klass, _parent in (
+    (CellTexts, Cell),
+):
+    for _name in dir(_parent):
+        if _name.startswith("test") and callable(getattr(_parent, _name)) and _name not in _klass.__dict__:
+            setattr(_klass, _name, None)
+del _klass, _parent, _name  # a module-level class alias would be collected again
 
 
 if __name__ == "__main__":

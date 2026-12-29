@@ -150,7 +150,7 @@ family (maker); editorial wording polish belongs to the editorial family.
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 Invocation: `figure <name> <spec>` or an equivalent natural-language request.
@@ -174,11 +174,11 @@ Sans-serif treatment (Noto Sans / DejaVu Sans), larger figsize sized for 16:9 sl
 
 ### Spectrogram Integrity (domain LAW — speech/signal)
 
-Panel layout and label patterns follow `mem profile 01_paper_figure_style`
-(`python3 <agent-home>/tools/memory/mem.py profile 01_paper_figure_style`); run it and
-treat its body as the default, overridden by explicit current-turn instructions.
-Presentation-asset structure follows `mem profile 03_presentation_strategy`; caption and
-label terminology follows `mem profile 05_domain_expertise`.
+Panel layout and label patterns follow the delivered figure-style preferences
+(`mem bootstrap-context`); treat them as the default, overridden by explicit
+current-turn instructions. Presentation-asset structure follows the delivered
+presentation preferences; caption and label terminology follows the delivered
+domain-terminology preferences.
 
 ### Script Convention
 

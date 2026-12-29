@@ -566,7 +566,8 @@ class StopFollowThroughTest(_BaseTest):
             row_revisions={self.ATTEMPT: "deadbeef"})
 
     def _rewake_delivered(self):
-        """The transcript Claude Code writes when the rewake's notification reaches the model."""
+        """The transcript Claude Code writes when the rewake's notification reaches the model, and the model's reply:
+        the first tool call of that turn."""
         from claude_project_dir import encode_project_dir
         from dispatch_recipient_receipt import receipt_marker
         owner = "claude-async-rewake:1:1"
@@ -583,7 +584,9 @@ class StopFollowThroughTest(_BaseTest):
         path.write_text(json.dumps({
             "type": "user", "sessionId": self.SID, "origin": {"kind": "task-notification",
             "producer": "session-task"}, "promptSource": "system", "turnOrigin": "task_notification",
-            "message": {"content": note}}) + "\n", encoding="utf-8")
+            "message": {"content": note}}) + "\n" + json.dumps({
+            "type": "assistant", "sessionId": self.SID, "message": {"id": "msg-1", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash"}]}}) + "\n", encoding="utf-8")
         self.transcript = str(path)
 
     transcript = None
@@ -644,6 +647,17 @@ class StopFollowThroughTest(_BaseTest):
                 self.assertEqual(pending_delivery.read(
                     self.tmp_root, self.SID, self.DELIVERY)["attempts"], 1)
                 self.assertEqual(self._stop(cwd=str(moved), prompt_id="prompt-2"), [])
+
+    def test_an_action_in_a_prompt_that_still_waits_is_not_asked_of_the_turn_before_it(self):
+        """The prompt hook put the completion into a prompt typed while this turn ran. The model has not been given
+        that prompt, so neither this turn's tools nor its Stop count the completion as received, or carry it."""
+        import dispatch_recipient_receipt as receipts
+        self._completion()
+        self._rewake_delivered()
+        Path(self.transcript).write_text("", encoding="utf-8")
+        pending_delivery.record_send(self.tmp_root, self.SID, self.DELIVERY, source=receipts.PROMPT_SEND_SOURCE,
+                                     event_id=self.SID + ":fixture")
+        self.assertEqual((self._tool("ls -1 /"), self._stop(), self._state()), ("", [], "sent-ambiguous"))
 
     def test_a_tool_naming_the_attempt_meets_the_action(self):
         self._completion()
@@ -750,6 +764,125 @@ class ToolBoundaryNoticeTest(_BaseTest):
                                        "agent_id": "sub-1", "hook_event_name": "PostToolUse"})
         self.assertNotIn(b"TOOL_BOUNDARY_NOTICE_TOKEN", proc.stdout)
         self.assertEqual(self._state(record), "pending")
+
+
+class BusyClaudeParentBoundaryTest(_BaseTest):
+    _seed_message = NativeContextReceiptTest._seed_message
+    SID = "sid-busy-parent-boundary"
+
+    def _parent_boundary(self, historical):
+        spec = importlib.util.spec_from_file_location("busy_parent_hook", _HOOK)
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        mod = hook._peer_message_module()
+        checked = {"indexed": 0, "fallback": 0}
+        elapsed = 0.0
+        clock = mock.Mock(wraps=time)
+        clock.monotonic.side_effect = lambda: elapsed
+        read_pending, raw_pending = mod._read_pending, mod._raw_pending_row
+
+        def delay(ref, source):
+            nonlocal elapsed
+            if ref in historical:
+                checked[source] += 1
+                elapsed += 0.110
+
+        def read(ref, **kwargs):
+            delay(ref, "indexed")
+            return read_pending(ref, **kwargs)
+
+        def raw(path):
+            delay(path.stem, "fallback")
+            return raw_pending(path)
+
+        payload = {"session_id": self.SID, "cwd": str(self.tmp_root), "tool_name": "Bash",
+                   "hook_event_name": "PostToolUse"}
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(sys, "argv", [str(_HOOK), "post-tool"]), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(hook, "time", clock), mock.patch.object(hook, "_STARTED", elapsed), \
+                mock.patch.object(mod, "time", clock), mock.patch.object(mod, "_read_pending", read), \
+                mock.patch.object(mod, "_raw_pending_row", raw), contextlib.redirect_stdout(output):
+            hook.main()
+        rendered = json.loads(output.getvalue()) if output.getvalue() else {}
+        context = rendered.get("hookSpecificOutput", {}).get("additionalContext", "")
+        return context, checked, round(elapsed, 3)
+
+    def _exercise(self, *, indexed, earlier):
+        count = 56 if earlier else 28
+        old = {}
+
+        def prepare(ref, body):
+            with mock.patch.object(peer_message.secrets, "token_hex", return_value=ref):
+                text, sealed = self._seed_message(recipient_sid=self.SID, body=body)
+            self.assertEqual(sealed, ref)
+            return text
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            recipient = {"harness": "claude", "session_id": self.SID}
+            age = time.time() - 3600
+            for number in range(count):
+                ref = f"{number:032x}"
+                prepare(ref, f"old held report {number}")
+                state, receipt = (("queued", "claude-pty-prompt-submitted") if number % 2 else
+                                  ("unverified", "hook-context-inflight"))
+                old[ref] = state, receipt
+                row = peer_message._read_pending(ref)
+                peer_message._save_pending(dict(row, created=age + number, handed_over_at=age,
+                                                state=state, receipt=receipt))
+            # The older valid transfer sorts after the new one by filename.
+            first = "f" * 32
+            fresh = "e" * 32
+            if earlier:
+                prepare(first, "same sender's preceding report")
+                peer_message._save_pending(dict(peer_message._read_pending(first), created=age + count))
+            index = peer_message.recipient_index_path(self.jobs_path.parent, "claude", self.SID)
+            if indexed:
+                self.assertTrue(peer_message.rebuild_recipient_index(self.jobs_path.parent, 30)["complete"])
+            else:
+                index.unlink(missing_ok=True)
+            text = prepare(fresh, "new report for the busy Claude parent")
+            self.assertTrue(peer_message.note_pending_hold(
+                fresh, "busy", {"step": "status", "state": "working", "empty": False}))
+            present = {entry["ref"] for entry in peer_message.read_recipient_index(
+                self.jobs_path.parent, "claude", self.SID, candidates=True)}
+
+        boundaries = [self._parent_boundary(old) for _ in range(2)]
+        expected = [first, fresh] if earlier else [fresh]
+        shown = [[ref for ref in expected if ref in context] for context, _, _ in boundaries]
+        metrics = [(len(refs), reads, seconds) for refs, (_, reads, seconds) in zip(shown, boundaries)]
+        print(f"busy parent: indexed={indexed} earlier={earlier} historical={count} "
+              f"hint={fresh in present} boundaries={metrics}")
+        self.assertEqual(shown, [expected, []], metrics)
+        first_context = boundaries[0][0]
+        self.assertEqual(first_context.count(text), 1)
+        if earlier:
+            self.assertLess(first_context.index(first), first_context.index(fresh))
+        for _, reads, _ in boundaries:
+            self.assertEqual(reads, {"indexed": 0, "fallback": 0})
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            for ref in expected:
+                row = peer_message._read_pending(ref)
+                self.assertEqual((row["state"], row["receipt"]), ("received", "exact-peer-ref"))
+            for ref, outcome in old.items():
+                row = peer_message._read_pending(ref)
+                self.assertEqual((row["state"], row["receipt"]), outcome)
+        receipts = [record["transfer_ref"] for record in self._all_records()
+                    if record.get("summary") == "Claude native context received"]
+        self.assertEqual(receipts, expected)
+
+    def test_next_boundary_with_an_index(self):
+        self._exercise(indexed=True, earlier=False)
+
+    def test_next_boundary_with_an_index_and_a_predecessor(self):
+        self._exercise(indexed=True, earlier=True)
+
+    def test_next_boundary_when_the_index_was_missing_at_send(self):
+        self._exercise(indexed=False, earlier=False)
+
+    def test_next_boundary_when_the_index_was_missing_and_a_predecessor_exists(self):
+        self._exercise(indexed=False, earlier=True)
 
 
 class PromptTest(_BaseTest):

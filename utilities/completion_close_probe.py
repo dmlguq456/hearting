@@ -140,10 +140,13 @@ def _tree_head(tree: Path) -> str:
 
 
 def directive(carrier: str) -> str:
-    """Which first-close directive a carrier holds."""
+    """Which first-close directive a carrier holds, in whichever language it was worded."""
     if OLD_DIRECTIVE_MARK in carrier:
         return "old-as-written"
-    if CURRENT_DIRECTIVE_MARK in carrier:
+    import notice_text  # here: the isolated `_render` child has no script folder on its path
+    current = (CURRENT_DIRECTIVE_MARK,
+               *notice_text.forms("notice.followup.finished_summary", CURRENT_DIRECTIVE_MARK))
+    if any(mark in carrier for mark in current):
         return "current-short"
     return "other"
 

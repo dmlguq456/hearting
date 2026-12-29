@@ -2,15 +2,22 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import datetime
 import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from tools.fleet import session_view as view, titles
-from tools.fleet.collectors import procscan, usage_cache
+from tools.fleet.collectors import claude, procscan, usage_cache
+from tools.fleet.model import Session
+from tools.fleet.native_refresh import NativeDisplayReader
+
+if str(Path(__file__).resolve().parents[2]) not in sys.path:  # Fleet's collection imports `fleet` lazily
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 class SessionViewTest(unittest.TestCase):
@@ -73,6 +80,61 @@ class SessionViewTest(unittest.TestCase):
                 values, _ = view.observe("claude", os.getpid(), self.start, self.sid)
                 self.assertIsNone(values["model"])
                 self.assertIsNone(values["ctx_pct"])
+
+    # RC-PANEL-MODEL-LINE-STALE-1207: a statusline tap not rewritten after `/model` kept the
+    # panel MODEL line on the old model while the transcript's replies came from the new one.
+    # The tap's own text; Fleet's board draws the native cell without the parenthetical.
+    TAP = {"panel": ("Opus 5.5 (1M context)", "xhigh"), "fleet": ("Opus 5.5 (1M context)", "xhigh"),
+           "native": ("Opus 5.5", "xhigh")}
+
+    def stale_tap(self, *replies, tap_at, file_at=None, tail=()):
+        """Replies (model, epoch) under a tap claiming this process (Opus 5.5, xhigh) written at
+        `tap_at`; returns the (model, effort) of the panel, Fleet and Fleet's native reader."""
+        stamp = lambda at: datetime.datetime.fromtimestamp(at, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        transcript = self.root / "claude/projects/test" / (self.sid + ".jsonl")
+        self.write(transcript, *({"type": "assistant", "sessionId": self.sid, "timestamp": stamp(at), "effort": "high",
+                                  "message": {"model": model}} for model, at in replies), *tail)
+        tap = self.root / "claude/.statusline" / (self.sid + ".json")
+        self.write(tap, {"session_id": self.sid, "pid": os.getpid(), "proc_start": self.start, "effort": {"level": "xhigh"},
+                         "model": {"id": "claude-opus-5-5[1m]", "display_name": "Opus 5.5 (1M context)"}})
+        file_at = file_at or max(at for _model, at in replies)
+        os.utime(transcript, (file_at, file_at))
+        os.utime(tap, (tap_at, tap_at))
+        panel, _ = view.observe("claude", os.getpid(), self.start, self.sid)
+        sess = Session("claude", os.getpid(), cwd=os.getcwd(), session_id=self.sid)
+        sess.proc_start, sess.liveness = self.start, "idle"
+        claude.enrich(sess)
+        native = NativeDisplayReader._read(sess, ("claude", self.sid, str(os.getpid()), self.start), None, tap, None, None)
+        return {"panel": (panel["model"], panel["effort"]), "fleet": (sess.model, sess.effort),
+                "native": (native["model"][0], native["effort"])}
+
+    def test_a_reply_after_the_tap_by_another_model_shows_that_model_and_its_effort(self):
+        t = time.time() - 1000
+        seen = self.stale_tap(("claude-opus-5-5", t), ("claude-fable-5-2", t + 200), tap_at=t + 100)
+        self.assertEqual(seen, dict.fromkeys(("panel", "fleet", "native"), ("Fable 5.2", "high")))
+
+    def test_a_tap_newer_than_the_last_reply_keeps_its_model(self):
+        # `/model` just rewrote the tap and the new model has not answered yet.
+        t = time.time() - 1000
+        seen = self.stale_tap(("claude-fable-5-2", t + 100), tap_at=t + 200)
+        self.assertEqual(seen, self.TAP)
+
+    def test_a_prompt_typed_after_the_tap_does_not_revert_to_the_older_reply(self):
+        # The file is newer than the tap only because of the prompt: the reply's time decides.
+        t = time.time() - 1000
+        seen = self.stale_tap(("claude-fable-5-2", t + 100), tap_at=t + 200, file_at=t + 300,
+                              tail=({"type": "user", "sessionId": self.sid, "message": {"role": "user", "content": "next"}},))
+        self.assertEqual(seen, self.TAP)
+
+    def test_a_synthetic_reply_is_not_the_session_model_answering(self):
+        t = time.time() - 1000
+        seen = self.stale_tap(("claude-fable-5-2", t), ("<synthetic>", t + 200), tap_at=t + 100)
+        self.assertEqual(seen, self.TAP)
+
+    def test_the_same_model_after_the_tap_keeps_the_tap_text(self):
+        t = time.time() - 1000
+        seen = self.stale_tap(("claude-opus-5-5", t + 200), tap_at=t + 100)
+        self.assertEqual(seen, self.TAP)
 
     def test_observed_non_git_is_distinct_from_unavailable_git(self):
         with patch.object(view.gitinfo, "branch", return_value=None), patch.object(view.gitinfo, "resolve_gitdir", return_value=(None, None)):

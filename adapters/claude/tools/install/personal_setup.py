@@ -1,0 +1,1 @@
+../../../../tools/install/personal_setup.py

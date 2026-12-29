@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 import commit_policy  # noqa: E402
 from split_module_fixture import patch_split  # noqa: E402
+import opencode_enabled_fixture  # noqa: E402
 
 ADAPTER_FLAGS = {
     "claude": ["--model", "claude-fixture", "--effort", "low"],
@@ -57,6 +58,8 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
         self.fakebin.mkdir()
         self.home = self.root / "home"
         self.home.mkdir(mode=0o700)
+        # These owners resume on a `deep` route on every adapter; OpenCode ships `deep` off.
+        opencode_enabled_fixture.write_config_home(self.home / ".config")
         self.runtime = self.root / "runtime"
         self.runtime.mkdir(mode=0o700)
         self.claude_home = self.root / "claude"
@@ -169,7 +172,8 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
             "CODEX_HOME": str(self.codex_home),
             "OPENCODE_RUNTIME_VERSION": "1.19.0",
             "OPENCODE_CONFIG_CONTENT": json.dumps({"permission": {"bash": "allow", "edit": "allow"}}),
-            "PYTHONDONTWRITEBYTECODE": "1",
+            # Without the runner's bytecode folder a child writes into the checkout's __pycache__.
+            "PYTHONPYCACHEPREFIX": sys.pycache_prefix or "",
         }
         return env
 
@@ -421,9 +425,9 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
 
     def test_claude_carried_allow_list_keeps_its_publication_rules_only_for_the_branch_it_names(self):
         # A carried list is never grown, and the network grant that follows the publication
-        # rules is kept only when the list already holds them. A branch changed after a release
-        # move therefore gets neither rules nor network; it is not refused, which a lineage
-        # that never left its release still is (`require_recovery_work` is not changed).
+        # rules is kept only when the list already holds them. A replacement launch computes that
+        # scope for the branch its predecessor was sealed with, not the one checked out now
+        # (`dispatch_replacement.sealed_publish_branch`).
         wrapper, carried = self._carried_claude_rules()
         (self.repo / ".git" / "MERGE_HEAD").unlink()
         projection = commit_policy.runtime_permission_projection(argparse.Namespace(
@@ -607,7 +611,6 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
         self.assertEqual(len(resolved_settings), 1)
         self.assertEqual(len(launch_envs), 1)
         self.assertEqual(len(worker_commands), 1)
-        self.assertIn("--opencode-standalone", worker_commands[0])
         selected_model = resolved_settings[0]["model"]
         selected_variant = resolved_settings[0]["variant"]
         provider, model_id = selected_model.split("/", 1)
@@ -652,7 +655,6 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
             runtime_harness="opencode", parent_attempt_id=attempt,
             jobs=str(self.jobs["opencode"]), worktree=str(self.repo), turn_timeout=10,
             model=selected_model, variant=selected_variant, opencode_agent="build",
-            opencode_standalone=True,
             opencode_command=shlex.join([sys.executable, str(fake)]),
             owner_input=None, owner_runtime_turn_ordinal=1,
         )

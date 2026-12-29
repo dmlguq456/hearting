@@ -42,6 +42,7 @@ sys.path.insert(0, str(ROOT/"utilities"))
 from hearting_gates import note_same_work_drift
 from dispatch_allocation import with_light_history
 import artifact_locator as ARTIFACT_LOCATOR
+import dispatch_registry_cache
 import harness_state_roots as HARNESS_STATE_ROOTS
 import git_index_lock
 import route_format
@@ -161,7 +162,8 @@ from capability_route_continuation import (  # noqa: F401
     _registered_marker_fence, _scope_touches_spec, _sha256_record, _single_owner_nodes,
     _source_evidence_prefix, _source_evidence_snapshot, _source_lineage_unverifiable,
     _terminal_owner_for_revised_ancestor, _validate_tracking_evidence,
-    _validate_tuple_parent_identity, _verified_ancestor_plan_refresh,
+    _ancestor_refresh_boundary, _reused_pass_superseded, _validate_tuple_parent_identity,
+    _verified_ancestor_plan_refresh, ancestor_refresh_review_ids,
     _verify_continuation_gate_release_proofs, _verify_continuation_route,
     bind_continuation_cycle, partial_group_continuation, publish_continuation_route,
     source_evidence_digest, SOURCE_LINEAGE_GIT_TIMEOUT, source_lineage_verdict, SourceLineage,
@@ -189,9 +191,9 @@ from capability_route_compose import (  # noqa: F401
     _compose_default_children, _compose_default_jobs, _compose_default_owners,
     _compose_graph_order_violation, _compose_inputs, _compose_preparation_key,
     _compose_readiness, _compose_shared_spec_prds, _compose_spec_read_notice,
-    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _filter_top_pins,
+    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _off_tier_pin_warnings,
     _frame_brief_finder, _frame_pin_rows, _inherited_selection_pins, _inherits_frame_worktree,
-    _kept_dependencies, _leg_compose_kwargs, _leg_evidence, _main_session_only_models,
+    _kept_dependencies, _leg_compose_kwargs, _leg_evidence,
     _parse_selection_pins, _pin_change_probe, _record_access_change,
     _route_plan_preparation_key, _seal_framed_worktree, _spec_reads_recorded,
     _turn_peer_source, _unarbitrated_auxiliary_legs, _validate_compose_owner_close,
@@ -205,7 +207,7 @@ from capability_route_scope import (  # noqa: F401
     _bind_entry_execution_scope, _CAMPAIGN_ROWS_UNSET, _compose_campaign_line,
     _project_entry_scope_nodes, compose_campaign_hint, COMPOSE_CAMPAIGN_LIST_CAP,
     compose_campaign_default, compose_campaign_selection, compose_campaign_summaries, compose_card,
-    frame_advice, frame_advice_reason,
+    result_path,
     compose_decision_lines, compose_default_slug, compose_observations, compose_omission_lines,
     compose_resolve_campaign_key, COMPOSE_SLUG_WORDS, cwd_campaign_keys,
     CWD_CAMPAIGN_KEYS_SHOWN, CWD_CAMPAIGN_SCAN_ROUTES, declared_start_approvals,
@@ -259,7 +261,7 @@ from capability_route_completion import (  # noqa: F401
     validate_continuation_owner_closure,
 )
 from capability_route_worktree import (  # noqa: F401
-    _allocate_branch_ref, _archived_metadata, _attach_prepared_branch,
+    _allocate_branch_ref, _archived_metadata, _attach_prepared_branch, attach_detached_branch,
     _branch_candidate_available, _branch_checked_out, _branch_namespaces, _branch_ref_oid,
     _classify_non_git_task, _cleanup_failed_worktree_branch, _close_route_argument,
     _compose_artifact_root, _compose_git_diagnosis, _continue_after_answer,
@@ -269,7 +271,7 @@ from capability_route_worktree import (  # noqa: F401
     _prepared_record_worktree, _primary_worktree, _read_preparation_record,
     _record_route_chain, _recorded_preparation_roots, _ref_namespace_conflict, _registry_rows,
     _release_owned_branch, _remote_default_base, _resolve_compose_plan, _result_location_line,
-    _session_campaign_key, _session_latest_route, _stage_route_owner, _worktree_collision,
+    _direct_work_text, _session_campaign_key, _session_latest_route, _stage_route_owner, _worktree_collision,
     _worktree_cwd, _worktree_git, attempt_route_file, caller_open_route,
     compose_campaign_snapshot, compose_command_snapshot, compose_receipt,
     prepare_isolated_worktree, publish_composed_route, resolve_route_argument,
@@ -589,9 +591,13 @@ def build_continuation_route(
     source_route,*,resume_from_node,requested_boundary,reason,
     artifact_root,lineage_operation="resume",thread_id=None,new_thread_id=None,
     forked_from_id=None,last_turn_id=None,ephemeral=False,
-    partial_group=None,dispatch_evidence=None,
+    partial_group=None,dispatch_evidence=None,correction=None,
 ):
-    """Generate one official route suffix without invoking the generic compiler."""
+    """Generate one official route suffix without invoking the generic compiler.
+
+    `correction` ({"work_request", "parent_cycle_id"}) makes it a later request on work that closed PASS, not
+    the rest of unfinished work: the suffix carries that request and works in a cycle of its own, a child of
+    the closed one, so the earlier report and reviews stay as they were written."""
     source_nodes=source_route.get("nodes") or []
     node_ids=[str(node.get("id")) for node in source_nodes]
     requested_blocker=(
@@ -664,7 +670,7 @@ def build_continuation_route(
             "to_continuation_id":continuation_id,
             "reason":reason,
         }),
-        "operation":"continuation",
+        "operation":"continuation" if correction is None else ROUTE_LINEAGE.CORRECTION,
         "from_route_id":source_route.get("route_id"),
         "from_route_hash":source_route.get("route_hash"),
         "to_continuation_id":continuation_id,
@@ -701,6 +707,10 @@ def build_continuation_route(
         return result
     route_nodes=[]
     descriptors=[]
+    refresh_review_ids=()
+    if (inherited_refresh is not None
+            and source_route["route_id"]==inherited_refresh["source_route_id"]):
+        refresh_review_ids=(_ancestor_refresh_boundary(source_route) or ((),()))[1]
     for offset,source_node in enumerate(source_nodes[resume_index:]):
         source_contract_hash=_continuation_contract_hash(source_node)
         node=_continuation_node_projection(source_node,reused)
@@ -710,12 +720,15 @@ def build_continuation_route(
                 expected_worktree=source_route.get("cwd"),require_scope=True)
         if (inherited_refresh is not None
                 and source_route["route_id"]==inherited_refresh["source_route_id"]
-                and node["id"]=="plan-check"):
+                and node["id"] in refresh_review_ids):
+            # Only the corrected `plan` row moves to its new marker; an uncorrected
+            # `plan-alternative` row stays exactly as the review already read it.
             dependencies=node.get("reused_dependencies") or []
-            if (len(dependencies)!=1 or dependencies[0].get("node_id")!="plan"
-                    or dependencies[0].get("marker_digest")!=inherited_refresh["old_marker_digest"]):
+            corrected=[row for row in dependencies if row.get("node_id")=="plan"]
+            if (len(corrected)!=1
+                    or corrected[0].get("marker_digest")!=inherited_refresh["old_marker_digest"]):
                 raise ValueError("ancestor-revision-review-dependency-invalid")
-            dependencies[0]["marker_digest"]=inherited_refresh["current_marker_digest"]
+            corrected[0]["marker_digest"]=inherited_refresh["current_marker_digest"]
         route_nodes.append(node)
         descriptors.append({
             "node_id":str(source_node["id"]),
@@ -757,7 +770,7 @@ def build_continuation_route(
         # live inside `selection`, inherited above.)
         "composed","composed_recipe",
         # An approved route plan's leg keeps pointing at its plan when it resumes.
-        "route_plan", "framed_worktree",
+        "route_plan", "framed_worktree", "delivers", "replaces", "applies", "chosen", "repository_paths",
     )
     inheritance=ROUTE_AUTHORITY.route_in_force(source_route)
     route={key:json.loads(json.dumps(inheritance[key]))
@@ -765,6 +778,8 @@ def build_continuation_route(
     pins=ROUTE_AUTHORITY.selection_pin_rows(source_route)
     if pins:
         route["selection_pins"]={"contract_version":SELECTION_PIN_CONTRACT_VERSION,**pins}
+    if correction is not None:
+        route.update({key:json.loads(json.dumps(value)) for key,value in correction.items() if value})
     route.update(result)
     if route.get("profile_selection_contract_version") in (1, *PROFILE.SHARED_ONE_SHOT_CONTRACTS):
         retained = {node["id"] for node in route_nodes} | {"__owner__"}
@@ -865,7 +880,17 @@ def _note_warning(line):
         DISPATCH_DEFAULTS_WARNINGS.append(line)
 
 
-def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, field_table=None):
+def _route_kinds(table, unit, form):
+    """The kinds of work (`kind_harness_lean`) a route is, in table order, read only from
+    facts it already seals: a unit route's unit, a team route's owner."""
+    rows = (table or {}).get("kinds") if isinstance(table, dict) else None
+    return [name for name, row in (rows or {}).items() if isinstance(row, dict) and (
+        (unit is not None and unit in row.get("units", ()))
+        or (row.get("owner_of") is not None and ROUTE_FORM.SHAPE_ALIASES.get(row["owner_of"]) == form))]
+
+
+def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, field_table=None,
+                            kinds=(), kind_table=None):
     """Return defaults digest/allocation and stamp each dispatch-depth-2 node's
     harness_affinity, BEFORE route_hash is computed. Absent config -> all
     'unspecified' + digest None. Structurally corrupt config -> fail-loud
@@ -877,7 +902,9 @@ def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, f
     separate field and is never touched here. A route with a field seals that
     field's applied weight row beside the allocation (`field_weights`, from the
     registry's default table plus the user's override); a neutral row or no
-    field seals no key, so those routes keep their bytes."""
+    field seals no key, so those routes keep their bytes. A route of a kind
+    (`kind_harness_lean`) seals its preferred cells (`kind_lean`) the same way;
+    frame legs read the owner cell, so a route carrying them leans the worker only."""
     config_path = DEFAULTS.default_config_path()
     if not os.path.exists(config_path):
         for node in nodes:
@@ -909,6 +936,12 @@ def _seal_dispatch_defaults(nodes, capability, owner_profile=None, field=None, f
     field_weights = DEFAULTS.query_field_weights(cfg, field, field_table)
     if field_weights:
         allocation["field_weights"] = field_weights
+    kind_lean, kind_weight = DEFAULTS.query_kind_lean(
+        cfg, kinds, kind_table, ("worker",) if ROUTE_PLAN.frame_legs({"nodes": nodes}) else ("owner", "worker"))
+    if kind_lean:
+        allocation["kind_lean"] = kind_lean
+        if kind_weight is not None:
+            allocation["depth_affinity_weight"] = kind_weight
     return (
         "sha256:" + hashlib.sha256(canonical(cfg)).hexdigest(),
         allocation,
@@ -985,7 +1018,7 @@ def _compose_slug_field(a, shape, route_plan_binding=None):
                   and r["capability"] not in TOPO.COMPILER_INTERNAL_CAPABILITIES]
     if not candidates:
         return None
-    mode = a.capability_mode or _compose_default_mode(candidates)
+    mode = TOPO.current_mode(a.capability, a.capability_mode or _compose_default_mode(candidates))
     recipe = next((r for r in candidates if mode in r["modes"]), None)
     return TOPO.recipe_field(recipe, mode) if recipe is not None else None
 
@@ -995,8 +1028,9 @@ def _compose_unit_arguments(registry, unit, *, capability, capability_mode, shap
     """What `--unit <family/name>` means for compose: the kind `unit`, one quick solo leg, the unit's field.
 
     `--unit` names the kind itself, so nothing else has to be typed. An argument that contradicts it
-    is refused by name. A unit the catalog lacks, a unit that writes (v1 opens read-only units only)
-    and a unit with no default field (and no `--field`) are refused the same way."""
+    is refused by name. A unit the catalog lacks, a unit that writes the source (a unit route opens read-only
+    units and units that write only their own output folder, head `writes: output`) and a unit with no
+    default field (and no `--field`) are refused the same way."""
     given = [("--capability", capability, (None, TOPO.UNIT_CAPABILITY)),
              ("--capability-mode", capability_mode, (None, "default")),
              ("--shape", shape, (None, "solo")),
@@ -1018,9 +1052,10 @@ def _compose_unit_arguments(registry, unit, *, capability, capability_mode, shap
         head = None
     if head is None:
         raise ValueError(f"compose-unit-unknown:{unit} (units: {','.join(TOPO.unit_names())})")
-    if head["read_only"] != "true":
-        raise ValueError(f"compose-unit-writes:{unit} (this unit writes; a unit route opens read-only units "
-                         "only for now, and a writing unit runs inside a team route)")
+    if head["read_only"] != "true" and head.get("writes") != "output":
+        raise ValueError(f"compose-unit-writes:{unit} (this unit writes; a unit route opens read-only units and units "
+                         "that write only their own output folder, and this one writes the source: open it with "
+                         "--shape solo --capability <kind>)")
     if field is not None:
         return TOPO.UNIT_CAPABILITY, "default", "solo", field, "explicit"
     if head["field"] is None:
@@ -1038,7 +1073,8 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
                   campaign_key=None, parent_cycle_id=None, profile=None, work_request=None, unassigned=False,
                   selection_pins=None, route_plan=None, frameless=False, execution_scope=None,
                   extra_stages=None, selection_only=False, capability_source=None, field=None, unit=None,
-                  campaign_default=None, shape_word=None):
+                  campaign_default=None, shape_word=None, delivers=None, preparation_key=None, replaces=None, applies=None,
+                  chosen=None):
     """Resolve every default, then compile through the ordinary sealer.
 
     `route_plan` (a binding read by `route_plan.read_route_plan`) seals `{decision, digest, index}`
@@ -1074,6 +1110,18 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
             intensity=intensity, field=field, graph=graph, route_plan=route_plan, signals=signals,
             execution_scope=execution_scope)
         capability_source = capability_source or "explicit"
+        if selection_pins and "owner" in selection_pins:
+            # A unit route has no owner: its one leg is a worker, so an owner pin (`--owner H`, the same
+            # statement as `--pin owner=H`) would seal unused and the work would run elsewhere than the
+            # caller believes. Refuse it by name and point at the worker pin instead of converting silently.
+            owner_pin = selection_pins["owner"] or {}
+            target = str(owner_pin.get("harness") or "")
+            if owner_pin.get("model"):
+                target += f":{owner_pin['model']}"
+            if owner_pin.get("effort"):
+                target += f"@{owner_pin['effort']}"
+            raise ValueError(f"compose-unit-conflict:--owner {owner_pin.get('harness') or ''} "
+                             f"(a unit route has no owner; pin the worker instead: --pin worker={target})")
     if route_plan is not None and field is None:
         # A frame proposal's leg may name its field; otherwise the proposed kind's default one.
         leg_field = route_plan["leg"].get("field")
@@ -1127,7 +1175,7 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
                   and (capability != TOPO.UNIT_CAPABILITY or unit is not None)]
     if not candidates:
         raise ValueError(f"compose-capability-unknown:{capability}")
-    capability_mode = capability_mode or _compose_default_mode(candidates)
+    capability_mode = TOPO.current_mode(capability, capability_mode or _compose_default_mode(candidates))
     base = next((r for r in candidates if capability_mode in r["modes"]), None)
     if base is None:
         modes = sorted({mode for r in candidates for mode in r["modes"]})
@@ -1342,6 +1390,78 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
             request = dict(route.get("work_request") or {})
             request["text"] = request.get("text", "").rstrip() + f"\n\nExecution scope: {execution_scope}\n"
             route["work_request"] = request
+    if delivers is not None and delivers not in ("deliverable", "reference"):
+        raise ValueError("compose-delivers-invalid")
+    if route_plan is not None:
+        approved = (route_plan.get("leg") or {}).get("delivers")
+        if delivers is not None and delivers != approved:
+            print(f"approved leg value kept: delivers={approved or 'none'}", file=sys.stderr)
+        requested_purpose = approved
+    else:
+        requested_purpose = delivers
+    if route.get("capability") == "autopilot-research":
+        import deliverables
+        requested_purpose = deliverables.derive_research_delivers(
+            artifact_root, {**route, **({"delivers": requested_purpose} if requested_purpose else {})}, route_plan)
+    if requested_purpose is not None:
+        route["delivers"] = requested_purpose
+    if replaces:
+        if route.get("capability") not in ("autopilot-design", "autopilot-research"):
+            raise ValueError("compose-replace-capability-invalid")
+        import deliverables
+        route["replaces"] = deliverables.check_replaces(replaces, cwd=route["cwd"])
+    scopes = [value for node in route.get("nodes") or [] for value in node.get("write_scope") or []]
+    import artifact_context
+    if route.get("source_repository") and any(artifact_context.classify_scope(value) in ("source", "target")
+                                              for value in scopes):
+        import deliverables
+        paths = deliverables.repository_paths(route["cwd"], route["source_repository"], artifact_root=artifact_root,
+                                               preparation_key=preparation_key,
+                                               source_commit=route.get("source_commit"),
+                                               parent_cycle_id=parent_cycle_id)
+        if paths is not None:
+            route["repository_paths"] = paths
+    leg_applies = (route_plan.get("leg") or {}).get("applies") if route_plan is not None else None
+    if route_plan is not None and applies is not None and applies != leg_applies:
+        print(f"approved leg value kept: applies={leg_applies or []}", file=sys.stderr)
+    requested_applies = leg_applies if route_plan is not None else applies
+    if requested_applies:
+        if route.get("capability") != "autopilot-code":
+            raise ValueError("compose-apply-capability-invalid")
+        import deliverables
+        if not parent_cycle_id and route_plan is None:
+            raise ValueError("compose-apply-parent-required")
+        if parent_cycle_id:
+            try:
+                resolved, missing = deliverables.resolve_applies(artifact_root, parent_cycle_id, requested_applies, cwd=route["cwd"])
+            except ValueError:
+                if route_plan is None:
+                    raise
+                resolved, missing = [], requested_applies
+        else:
+            resolved, missing = [], requested_applies
+        if route_plan is None and (missing or any(not item.get("copy") or not item.get("sha256") for item in resolved)):
+            raise ValueError("compose-apply-target-missing: no matching completed unapplied copy in parent cycle")
+        by_path = {item["path"]: item for item in resolved}
+        prefix = (route.get("repository_paths") or {}).get("prefix")
+        route["applies"] = []
+        for path in requested_applies:
+            item = by_path.get(path, {"path": path, "copy": None, "sha256": None, "cycle_id": parent_cycle_id})
+            item["repo_path"] = prefix + path if prefix is not None else None
+            route["applies"].append(item)
+    if chosen:
+        import deliverables
+        try:
+            route["chosen"] = deliverables.read_chosen(artifact_root, chosen, cwd=route["cwd"],
+                                                        parent_cycle_id=parent_cycle_id)
+        except (OSError, ValueError) as exc:
+            raise ValueError("compose-chosen-path-invalid") from exc
+    if work_request is not None:
+        import review_seen
+        # Beside `source_commit` (the folder's tip at the start), never in its place.
+        seen = review_seen.read(work_request.get("text"), route["cwd"]) if unit in review_seen.UNITS else None
+        if seen:
+            route["seen"] = seen
     # The compose input provenance also participates in the route seal.
     route["route_hash"] = route_hash(route)
     route["route_id"] = ROUTE_IDENTITY.route_id_from_hash(route["route_hash"])
@@ -1405,6 +1525,8 @@ def _compile_first_leg(leg, *, frame_route, frame_cycle_id, context, binding, wo
         raise ValueError(UI_TEXT.translator()("route.error.not_git_worker"))
     frame_preparation = frame_route.get("framed_worktree") or {}
     inherit_frame_allocation = _inherits_frame_worktree(frame_route, leg, index, kwargs["cwd"])
+    if inherit_frame_allocation:
+        kwargs["preparation_key"] = frame_preparation.get("preparation_key")
     use_new_repository = repository.active
     if _isolates_worktree(selection) and not inherit_frame_allocation and not use_new_repository:
         worktree = prepare_isolated_worktree(
@@ -1415,6 +1537,8 @@ def _compile_first_leg(leg, *, frame_route, frame_cycle_id, context, binding, wo
                              + (":" + worktree["detail"] if worktree.get("detail") else ""))
         if worktree.get("cwd"):
             kwargs["cwd"] = worktree["cwd"]
+        kwargs["preparation_key"] = worktree.get("preparation_key")
+    attach_detached_branch(kwargs["cwd"])   # a leg that stays in a detached linked worktree
     # The probe is collected only after preparation, against the exact cwd that will be sealed.
     route = compose_route(**kwargs, **_leg_evidence(leg, lambda: readiness(kwargs["cwd"])),
                           work_request=work_request, route_plan=binding, parent_harness=owner or "claude")
@@ -1496,9 +1620,7 @@ def _compile_from_recipe(registry, recipe, capability, capability_mode, requeste
     slug_fields={}
     if slug is not None:
         # A caller-typed leading date is dropped once, here at the origin: every
-        # locator built from this slug prefixes the record's own date, so KWS_Net
-        # 2026-09-10 accumulated names like `2026-09-10_2026-09-10-r5-...` and one
-        # `2026-09-09_2026-09-10-r4-...` whose two dates disagreed. Migration
+        # locator built from this slug prefixes the record's own date. Migration
         # naming does not pass through here and keeps both dates by design.
         canonical_slug,slug_truncated=ARTIFACT_LOCATOR.slugify(
             ARTIFACT_LOCATOR.strip_leading_date(slug))
@@ -1731,6 +1853,8 @@ def _compile_from_recipe(registry, recipe, capability, capability_mode, requeste
     dispatch_defaults_digest,dispatch_allocation,owner_harness_policy=_seal_dispatch_defaults(
         nodes, capability, owner_model_profile,
         field=route_field, field_table=registry.get("field_harness_weights"),
+        kinds=_route_kinds(registry.get("kind_harness_lean"), unit, form),
+        kind_table=registry.get("kind_harness_lean"),
     )
     spec_touch=any(_scope_touches_spec(scope) for node in nodes for scope in node["write_scope"])
     # Seal the same finite workload derivation used by legacy bound routes.
@@ -1861,21 +1985,15 @@ def _route_autoclose(artifact_root, trigger, route=None):
         print(f"route_autoclose error={type(exc).__name__}",file=sys.stderr)
 
 
-def _close_unstarted_record_free(route, path, started):
-    """A record-free route a worker started and the start refused (the governor's wait, or a root the governor
-    does not accept) has a route file and an open cycle and no row; nothing will start it (no resume is armed
-    for a worker, which is told not to ask again). Close it the way the runtime closes any route nobody works
-    on, so none is left open in the scratch root."""
-    if (started.get("state") not in ("waiting-capacity", "needs-attention") or started.get("registered_attempts")
-            or started.get("auto_resume") or os.environ.get("AGENT_DISPATCH_CHILD") != "1"):
-        return
-    try:
-        import time
-        import route_autoclose
-        route_autoclose.close_one(Path(route["artifact_root"]), Path(path), route, "start-refused",
-                                  sys.modules[__name__], trigger="compose", now=time.time())
-    except Exception as exc:  # noqa: BLE001
-        print(f"route_close_unstarted error={type(exc).__name__}", file=sys.stderr)
+def _held_elsewhere(route_id, jobs):
+    """Whether another session holds this handed-on route; the caller's answer is then printed."""
+    from work_start import handed_route_refusal
+    refusal=handed_route_refusal(route_id,jobs)
+    if refusal:
+        print(json.dumps(refusal))
+        from start_receipt import print_next_line
+        print_next_line(refusal)
+    return bool(refusal)
 
 
 @compose_command_snapshot
@@ -1909,10 +2027,10 @@ def main():
     cp.add_argument("--prompt-file",type=Path,help="the user's task, stored with the route for frame and owner execution; `-` (and `./-`) reads it once from standard input (a pipe or a heredoc), with no file to write first; a file named `-` cannot be given here")
     cp.add_argument("--owner",choices=("claude","codex","opencode"),help="explicit owner runtime; otherwise use normal selection (same as --pin owner=<harness>)")
     cp.add_argument("--pin",action="append",default=[],metavar="TARGET=HARNESS[:MODEL[@EFFORT]]",
-                    help="choose the tool (and optionally model and effort) once; the route seals it for the owner, "
-                         "frame legs or depth-2 workers and every resume/replacement reuses it. TARGET is owner|frame|worker, "
-                         "e.g. --pin owner=opencode:<provider/model>@<effort> --pin worker=opencode. "
-                         "Top models are accepted for frame only (owner/worker keep the tool and drop the model with a warning)")
+                    help="seal the tool and optional model and effort for owner|frame|worker|review. "
+                         "A worker pin applies to every stage and to reviews without their own pin. "
+                         "Use a top model name or :top (owner|worker|review) only when the person asked for it. "
+                         "Resumes and replacements reuse the pin.")
     cp.add_argument("--campaign-key", help="the work stream this route joins, creates, or reopens. "
                     "Defaults check this session's latest route in the same artifact root and the current "
                     "folder's sole active stream, skipping closed campaigns. A folder name or near spelling "
@@ -1920,6 +2038,10 @@ def main():
                     "Give the stream a one-sentence closing condition.")
     cp.add_argument("--unassigned",action="store_true",help="explicit opt-out: keep this work in the root's degraded _unassigned container, proposing no stream")
     cp.add_argument("--parent-cycle",help="open or sealed predecessor cycle; causal link, not input approval")
+    cp.add_argument("--delivers", choices=("deliverable", "reference"), help="optional purpose of research or design")
+    cp.add_argument("--replace", action="append", default=None, metavar="PATH", help="existing project path requested for replacement")
+    cp.add_argument("--apply", action="append", default=None, metavar="PATH", help="parent result approved for replacement")
+    cp.add_argument("--chosen", action="append", default=None, metavar="PATH", help="the design chosen for this work")
     cp.add_argument("--plan",default=None,help="optional declared capability sequence for this session's route chain, e.g. research,draft,apply; shown in Fleet, not sealed into the route")
     cp.add_argument("--route-plan",default=None,metavar="RECORD#INDEX",help="runtime-generated: leg INDEX of an approved route decision record; compiles without frame nodes and seals its reference")
     cp.add_argument("--profile-demands", help="JSON file mapping node ids and __owner__ to full SD-88 demands")
@@ -1931,9 +2053,9 @@ def main():
     cp.add_argument("--execution-scope", choices=("complete", "report"), default=None,
                     help="optional scope already selected in the existing start confirmation; it is not approval evidence")
     cp.add_argument("--capability",default=None,help="the kind (preset recipe); a direct, solo or team shape names it, --field, or both; a hint only when --shape is omitted"); cp.add_argument("--capability-mode",default=None)
-    cp.add_argument("--unit",default=None,metavar="FAMILY/NAME",help="open one read-only unit as a route of its own (the kind unit, one leg, no owner, no intensity); its field is the unit head's `field:`, or name --field; with --start --prompt-file the unit's one worker starts with the brief and its end closes the route")
+    cp.add_argument("--unit",default=None,metavar="FAMILY/NAME",help="open one unit that writes nothing or only its own output folder as a route of its own (the kind unit, one leg, no owner, no intensity); its field is the unit head's `field:`, or name --field; with --start --prompt-file the unit's one worker starts with the brief and its end closes the route")
     cp.add_argument("--ephemeral",action="store_true",help="with --unit: leave nothing in the project's artifact folder or campaign records; the route's files stay in a scratch root under the runtime directory and the worker's answer comes back with its completion")
-    cp.add_argument("--field",default=None,help="the field of the work (plan, design, code, lab, research, docs, admin, other); alone it opens that field's default recipe, and admin or other also need --capability; a hint only when --shape is omitted")
+    cp.add_argument("--field",default=None,help="the field of the work (plan, design, code, lab, research, docs, admin, other); alone it opens that field's default recipe, and other also needs --capability; a hint only when --shape is omitted")
     cp.add_argument("--intensity",default=None,help="default by shape: direct/quick/standard (direct, solo, team); with --shape omitted the frame legs propose it, and explicit quick/direct may use one frame leg for unprotected work; solo accepts standard and higher where the kind declares a one-shot review; team accepts standard and higher")
     cp.add_argument("--cwd",default=None,help="default: current directory"); cp.add_argument("--artifact-root",default=None,help="default: utilities/artifact-root.sh for cwd")
     cp.add_argument("--signal",action="append",default=[],
@@ -2064,6 +2186,7 @@ def main():
     sg.add_argument("--capability",default=None,help="default: every capability")
     sg.add_argument("--json",action="store_true")
     a=p.parse_args()
+    if a.command in {"compose","start"}: dispatch_registry_cache.hold_registry()
     if a.command not in {"verify", "node", "status", "close", "finish", "stages"} and not (a.command == "complete" and a.check):
         dispatch_terminal_commit.require_current_cleanup("route-" + a.command)
     if a.command=="stages":
@@ -2219,7 +2342,9 @@ def main():
         if not slug_named:
             a.slug=compose_default_slug(compose_task,field=_compose_slug_field(a, shape, route_plan_binding),
                                         shape=shape)
-        pins,pin_warnings=_filter_top_pins(pins)
+        if shape == "direct" and a.prompt_file is None and route_plan_binding is None:
+            # A direct record opened without a task (the commit refusal's command) still names its work.
+            compose_task = _direct_work_text(a.slug, cwd)
         owner_pin=(pins.get("owner") or {}).get("harness")
         compose_args=dict(
             capability=a.capability,field=a.field,unit=a.unit,
@@ -2239,9 +2364,9 @@ def main():
             profile_demands=json.loads(Path(a.profile_demands).read_text()) if a.profile_demands else None,
             explicit_profiles=json.loads(Path(a.explicit_profiles).read_text()) if a.explicit_profiles else None,
             profile=a.profile,
-            work_request={"text":compose_task,"owner_harness":owner_pin} if a.prompt_file else None,
+            work_request={"text":compose_task,"owner_harness":owner_pin} if a.prompt_file or compose_task else None,
             selection_pins=pins or None,route_plan=route_plan_binding,
-            execution_scope=a.execution_scope,
+            execution_scope=a.execution_scope, delivers=a.delivers, replaces=a.replace, applies=a.apply, chosen=a.chosen,
             capability_source=capability_source,
         )
         if capability_unresolved and a._non_git_mode_hint:
@@ -2255,6 +2380,12 @@ def main():
             if non_git_worker and _isolates_worktree(selection):
                 raise ValueError(f"{non_git_decision['cause']}; source-mutating worker route; "
                                  f"{non_git_decision['next']}")
+            # An empty task refuses in the sealed request's own word, before a
+            # worktree or branch is prepared for a start that will not happen.
+            _request = compose_args.get("work_request")
+            if _request is not None and (not isinstance(_request.get("text"), str)
+                                          or not _request["text"].strip()):
+                raise ValueError("work-request-empty")
             if _isolates_worktree(selection) or is_framed:
                 approved_leg_cwd = bool((route_plan_binding or {}).get("leg", {}).get("cwd"))
                 prep_key = _compose_preparation_key(compose_args, route_plan_binding, a.prompt_file)
@@ -2292,10 +2423,14 @@ def main():
                     # Candidate evidence has no checked-worktree binding. Recollect it after a move.
                     compose_args["registered_headless_evidence"] = None
                     DISPATCH_DEFAULTS_WARNINGS.clear()
+            # Work that stays in a detached linked worktree gets a branch: its first stage needs one.
+            attach_detached_branch(compose_args["cwd"])
+        if worktree is not None:
+            compose_args["preparation_key"] = worktree.get("preparation_key")
         route=compose_route(**compose_args)
         if worktree is not None and selection.get("shape") == "framed":
             route = _seal_framed_worktree(route, worktree)
-        for line in (*DISPATCH_DEFAULTS_WARNINGS,*pin_warnings):
+        for line in (*DISPATCH_DEFAULTS_WARNINGS,*_off_tier_pin_warnings(route)):
             print(line,file=sys.stderr)
         _plan_for_card, _plan_source_for_card = a._route_chain_plan
         # Starting this route may create its campaign. Keep this invocation's
@@ -2306,9 +2441,8 @@ def main():
                 raise ValueError(f"{non_git_decision['cause']}; source-mutating worker route; "
                                  f"{non_git_decision['next']}")
             import work_intent
-            _advice = frame_advice(route)
-            if _advice:
-                print("frame_advice=" + frame_advice_reason(_advice), file=sys.stderr)
+            if result_path(route):
+                print("result-path=" + result_path(route), file=sys.stderr)
             print(compose_card(route, _plan_for_card, _plan_source_for_card, owner_harness=owner_pin,
                                campaign_selection=_campaign_for_card,
                                intent_original=(None if route.get("route_plan") else
@@ -2337,14 +2471,14 @@ def main():
                 print(f"prior_turn_evidence={promotion}", file=sys.stderr)
         except Exception:
             pass  # supplementary evidence never owns starting the workflow
+        start_notice = ""
         if a.start:
             from work_start import start_work
             jobs=Path(a.jobs or _compose_default_jobs())
             access_change=_record_access_change(route,jobs)
             print("\n".join(compose_decision_lines(route, non_git_decision)), file=sys.stderr, flush=True)
-            started=start_work(route,path,jobs)
-            if a.ephemeral:
-                _close_unstarted_record_free(route,path,started)
+            started=(start_work(route,path,jobs,compose_argv=sys.argv[1:]) if a.ephemeral
+                     else start_work(route,path,jobs))
             if access_change is not None:
                 started={**started,"access_change":access_change}
             if worktree is not None and worktree.get("cwd"):
@@ -2356,14 +2490,27 @@ def main():
                     'Dirty edits remain in the original worktree. Read the evidence for original/prepared paths; '
                     'reapply only task-scoped changes when a new worktree was prepared, preserving user data.')
             started={**started, **compose_observations(route)}
-            print(json.dumps(started,ensure_ascii=False),flush=True)
+            try:
+                from work_intent import unconfirmed_start_notice
+                start_notice, stop = unconfirmed_start_notice(
+                    route, started, jobs, writes_source=_isolates_worktree(route))
+                started.update(stop)
+            except Exception:  # supplemental display cannot affect a completed start
+                pass
+            from start_receipt import stdout_result
+            print(json.dumps(stdout_result(started),ensure_ascii=False),flush=True)
         # Bookkeeping runs after the work has started: the start does not depend on it (the sweep
         # never closes this route, and a cycle it seals is never the one this route begins or continues).
         _route_autoclose(artifact_root,"compose",route)
-        _advice = frame_advice(route)
-        if _advice:  # one machine-readable line beside the card's own; the route is already open
-            print("frame_advice=" + frame_advice_reason(_advice), file=sys.stderr)
-        print(compose_card(route, _plan_for_card, _plan_source_for_card, owner_harness=owner_pin,
+        if route.get("chosen"):
+            try:
+                import artifact_entrance
+                artifact_entrance.request_refresh(Path(artifact_root))
+            except Exception:  # a sealed choice is read on the next refresh
+                pass
+        if result_path(route):  # one machine-readable line beside the card's own; the route is already open
+            print("result-path=" + result_path(route), file=sys.stderr)
+        print(start_notice or compose_card(route, _plan_for_card, _plan_source_for_card, owner_harness=owner_pin,
                            campaign_selection=_campaign_for_card, include_decisions=not a.start,
                            non_git_decision=non_git_decision,
                            launches=started.get("launches") if a.start else None),file=sys.stderr)
@@ -2389,6 +2536,8 @@ def main():
             given=found
         frame_path = resolve_route_argument(given, jobs)
         frame_raw = json.loads(frame_path.read_text()) if Path(frame_path).is_file() else None
+        if a.message_file and isinstance(frame_raw,dict) and _held_elsewhere(frame_raw.get("route_id"),jobs):
+            return 69
         if isinstance(frame_raw,dict) and frame_raw.get("capability")=="unit":
             # A unit route has no owner to answer: the text is the route's next turn (work_start.correct_unit_route).
             from work_start import correct_unit_route
@@ -2399,11 +2548,20 @@ def main():
             print_next_line(result)
             return code
         if isinstance(frame_raw,dict) and a.message_file and not ROUTE_PLAN.is_framed_route(frame_raw):
-            # A closed one-shot route its owner finished PASS takes the text as its next owner turn
-            # (work_start.correct_owner_route); any other state keeps the owner input path below.
-            from work_start import correct_owner_route
+            # A closed route its owner finished PASS takes the text as its next owner turn, or a team route as
+            # a new route from its making stage (work_start.correct_owner_route); any other state keeps the
+            # owner input path below.
+            from work_start import correct_owner_route, corrected_as
             try:
                 verified=verify_route(frame_raw)
+                newest=corrected_as(verified,message,a.request_id)
+                if newest["route_id"]!=verified["route_id"]:
+                    # An earlier correction already continued this route: the text belongs to that newer route.
+                    print(f"route_followed={newest['route_id']} from={verified['route_id']}",file=sys.stderr)
+                    given=newest["route_id"]
+                    frame_path=canonical_route_path(newest["artifact_root"],given)
+                    frame_raw=newest
+                    verified=verify_route(newest)
             except (ValueError, KeyError, TypeError, OSError):
                 verified=None   # an unverifiable record keeps the owner input path, which reports it
             taken=(correct_owner_route(verified,frame_path,jobs,message,a.request_id)
@@ -2414,7 +2572,11 @@ def main():
                 from start_receipt import print_next_line
                 print_next_line(result)
                 return code
-        if ROUTE_PLAN.is_framed_route(frame_raw):
+        from work_start import ARCHIVE_UNREAD, _restore_archived_route
+        _framed = ROUTE_PLAN.is_framed_route(frame_raw)
+        # An attempt id whose archived row cannot be read names no route file: the id itself is looked up then.
+        _owner_route = frame_raw.get("route_id") if isinstance(frame_raw,dict) else str(given)
+        if _framed:
             from work_start import _framed_cycle
             _first = {}
             try:
@@ -2423,8 +2585,16 @@ def main():
                 _first = (ROUTE_PLAN.read_record(_decision_path).get("first_leg") or {}) if _decision_path.exists() else {}
             except ValueError:
                 pass   # conditions can precede the frame's first start/cycle
-            _leg_id = (_first.get("route") or {}).get("route_id")
-            _leg_owner = route_owner_attempt(_leg_id, jobs) if _leg_id else None
+            _owner_route = (_first.get("route") or {}).get("route_id")
+        # An archived owner is an owner, not "none": its rows come back before it is looked up.
+        if _owner_route and not _restore_archived_route(jobs, _owner_route):
+            refusal = {"state": "not-admitted", **ARCHIVE_UNREAD}
+            print(json.dumps(refusal, ensure_ascii=False))
+            from start_receipt import print_next_line
+            print_next_line(refusal)
+            return 69
+        if _framed:
+            _leg_owner = route_owner_attempt(_owner_route, jobs) if _owner_route else None
             if _leg_owner:
                 given = _leg_owner
             else:
@@ -2482,6 +2652,10 @@ def main():
             # queued): the answer continues the route now, in the same call, through the
             # one shared start (a replacement owner receives it).
             result=_continue_after_answer(jobs,attempt,result)
+        if a.message_file and isinstance(frame_raw,dict):
+            from parent_next_directive import new_role_route
+            if line:=new_role_route(frame_raw,agent_home=ROOT):
+                result["new_role_route"]=line   # another role starts its own route; shown, never run here
         print(json.dumps(result,ensure_ascii=False))
         from start_receipt import print_next_line
         print_next_line(result)
@@ -2512,9 +2686,12 @@ def main():
         if access_change is not None:
             result={**result,"access_change":access_change}
         result={**result, **compose_observations(route)}
-        print(json.dumps(result,ensure_ascii=False))
-        from start_receipt import print_next_line
+        from start_receipt import stdout_result
+        print(json.dumps(stdout_result(result),ensure_ascii=False))
+        from start_receipt import acknowledge_read, print_next_line
         print_next_line(result, jobs=jobs)
+        sys.stdout.flush()
+        acknowledge_read(result, jobs)
         return 0
     if a.command=="compile":
         spec_read=(compose_spec_read(a.cwd,a.artifact_root,None) if a.spec_read is None else
@@ -2693,7 +2870,7 @@ def main():
         for row in rows:
             if not row["closed"] and not row.get("read_only"):
                 row["resume_command"]=resume_command(row["route_file"],agent_home=ROOT)
-        print(json.dumps(rows,sort_keys=True,indent=2))
+        print(json.dumps(rows,sort_keys=True,indent=2,ensure_ascii=False))
     elif a.command=="finish":
         a.route=Path(_close_route_argument(a))
         raw=json.loads(a.route.read_text(encoding="utf-8"))
@@ -2729,13 +2906,23 @@ def main():
             chain=""
         if chain:
             print(chain,file=sys.stderr)
+        # Open backlog jobs whose last memo names this route or branch, each with its close command; read-only.
+        try:
+            import backlog
+            for line in backlog.route_close_notices(route):
+                print(line,file=sys.stderr)
+        except (Exception, SystemExit, KeyboardInterrupt):
+            pass
     else:
         if a.command=="close":
             a.route=_close_route_argument(a)
+            import route_parent_close
+            # Before anything of it is stopped or written.
+            if _held_elsewhere(json.loads(Path(a.route).read_text()).get("route_id"),route_parent_close.jobs_path()):
+                return 69
             if getattr(a,"named_attempt",None):
                 # An attempt that is not its route's owner (a stage worker, one frame leg) is
                 # stopped alone; its route, owner and every other attempt keep running.
-                import route_parent_close
                 stopped=route_parent_close.stop_attempt(a.named_attempt)
                 if stopped is not None:
                     print(json.dumps(route_parent_close.explain_stop(stopped,UI_TEXT.translator()),sort_keys=True))
@@ -2824,11 +3011,14 @@ def main():
                 return
             if legs:
                 print("stopped_attempts="+",".join(legs["stopped_attempts"]),file=sys.stderr)
+            from dispatch_completion_join import acknowledge_parent_read, parent_reader_session
             outcome=route_parent_close.close(route, a.route, stop_resources=a.stop_resources,
                                             summary=a.summary, commit=a.commit)
             if outcome is None:
                 outcome,created=close_route(route,a.route,a.commit,a.summary,allow_unproven=True,
-                                            registry_current=route["_registry_current"])
+                                            registry_current=route["_registry_current"],
+                                            record_parent_acceptance=True,
+                                            closed_by_session=parent_reader_session())
                 if outcome.get("terminal_gate_proven") is not True:
                     # No running owner to stop: the owner had ended without a PASS. The unproven closure
                     # ends the ledger and the cycle as stopping a running owner does; the same close run
@@ -2847,7 +3037,9 @@ def main():
                     outcome=route_parent_close.explain_pending(outcome,UI_TEXT.translator())
                 print(json.dumps(outcome,sort_keys=True))
                 return
-            print(json.dumps(outcome,sort_keys=True))
+            print(json.dumps(outcome,sort_keys=True),flush=True)
+            # Closed: the parent went on from this ended attempt, so no carrier brings it later.
+            acknowledge_parent_read(route_parent_close.jobs_path(),{route_parent_close.latest_attempt(route)})
             if not created: print("capability-route: route already closed",file=sys.stderr)
             if outcome.get("review_independence_degraded"):
                 print(

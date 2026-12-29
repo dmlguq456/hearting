@@ -177,7 +177,7 @@ class QuestionCaretTest(unittest.TestCase):
   x=setup();x.keys('ab'+LEFT+RIGHT+LEFT);assert.deepEqual(x.sections,[]);assert.equal(place(x).front,'› a');
   // ↑ leaves the answer row for the choices and keeps the text; coming back down the place is the end.
   x.keys('\x1b[A');assert(!x.b.typing);x.keys('\x1b[B'.repeat(3));assert(x.b.typing);assert.equal(place(x).front,'› ab');
-  x.keys('2');assert.deepEqual((await x.send())?.answers.q,['v2','ab2']);   // ↓ marked the second choice on its way
+  x.keys('2');assert.deepEqual((await x.send())?.answers.q,['ab2']);   // 12-02: ↓ on its way back marks no choice
   // A number picks a choice before writing; Enter sends the highlighted one; digits are text once writing.
   x=setup();assert.deepEqual((await x.send('2\r'))?.answers.q,['v2']);
   x=setup();x.keys('ab'+LEFT+'1');assert.equal(place(x).row,'› a1b');

@@ -46,6 +46,7 @@ import json
 import os
 import re
 import stat
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -416,10 +417,13 @@ def _main_runtime_state(row: _Row) -> str:
         return "unknown"
     current_namespace = ""
     try:
-        from dispatch_contract import process_namespace_identity
+        from dispatch_contract import process_identity_disposition, process_namespace_identity
         current_namespace = process_namespace_identity()
         if not current_namespace or current_namespace != namespace:
             return "unknown"
+        if sys.platform == "darwin":
+            state = process_identity_disposition(int(pid), start)
+            return "unknown" if state == "unresolved" else state
         raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
         fields = raw[raw.rfind(")") + 2:].split()
         if len(fields) <= 19:
@@ -3306,7 +3310,10 @@ def _detach(ctx: _Context, key: str, ident: list[int], attempt: str | None, raw:
                     if current.admission_scan is not None:
                         return _late_outcome(current.admission_scan, "delivery-reread-budget")
                     final_deadline = max(final_deadline, min(deadline, time.monotonic() + 0.05))
-                    if not _legacy_inventory_fresh(current):
+                    # The whole-folder stamps guard only an identity-less home, which
+                    # has no name to re-read; any write by any attempt moves them.
+                    # A named home's own records are re-read per file around here.
+                    if binding.identity is None and not _legacy_inventory_fresh(current):
                         return "late-evidence-changed"
                     # Process-table observation stays outside the registry lock.
                     # Recheck only the exact existing lease and owner/provider

@@ -6,10 +6,11 @@ One JSON record per ``(recipient_digest, delivery_id)`` under
 module is a pure state machine: it never reads ``jobs.log``, never inspects a
 live process, and never decides *whether* a delivery is owed. P2's terminal
 writer computes the intent (``dispatch_contract._delivery_intent_values``);
-the carrier-independent materializer
-(``dispatch_completion_join.materialize_pending_delivery``) is the sole
-caller of :func:`create`. Carriers (P3/P4) only call :func:`claim` and the
-emit/ack helpers on a record that already exists.
+the shared materializer
+(``dispatch_completion_join.materialize_pending_delivery``) is the only
+caller of :func:`create`; the terminal close and the carrier waiting for that
+execution (``ensure_completion_record``) both reach it. Carriers (P3/P4) call
+:func:`claim` and the emit/ack helpers on a record that exists.
 
 Base claim/emission state machine (SD-111 §13.33.1-(4)):
 
@@ -96,6 +97,8 @@ EXPIRY_REASONS = frozenset({
     "receipt-row-superseded",
 })
 EXPIRY_ACTOR = "dispatch-reconcile"
+# Why a replaced execution's failure notice was closed: its launched successor owes the result.
+REPLACEMENT_LAUNCHED = "replacement-launched"
 # SD-111 §13.33.1-(7) v67: terminal records are kept for a retention window and
 # then pruned by one bounded prune (``prune_bounded``) that the HOME retention
 # pass (post-exit reaper tail, selector-less reconcile) and the reconcile actor
@@ -103,7 +106,7 @@ EXPIRY_ACTOR = "dispatch-reconcile"
 # Open-state records are never pruned whatever their age. Ages are file mtimes:
 # the terminal transition is the record's last write. A pruned record leaves a
 # binding-bearing tombstone (`<record>.json.pruned`, never deleted) so the
-# materialize backstop cannot resurrect it from the append-only jobs.log row
+# later materialize call cannot resurrect it from the append-only jobs.log row
 # (review round 1, B1).
 TERMINAL_STATES = frozenset({"acked", "expired", "rejected"})
 TERMINAL_RETENTION_SECONDS = 7 * 86400
@@ -135,6 +138,8 @@ TIMESTAMP_PROVENANCE_KEYS = frozenset({
     "last_send_event_id",
     "receive_at_utc", "receive_source", "observed_send_count", "observed_redelivery_count",
 })
+_SEND_WITHDRAWAL_PENDING = "withdrawing:"
+_SEND_WITHDRAWAL_CONFIRMED = "withdrawn:"
 COURIER_RETRY_FIELD = "courier_retry"
 COURIER_RETRY_FIELDS = frozenset({
     "schema_version", "context_digest", "failure_digest", "failure_count",
@@ -727,6 +732,14 @@ def _utc_now() -> str:
         timespec="milliseconds").replace("+00:00", "Z")
 
 
+def made_at(record: dict) -> float | None:
+    """When this record was made (``time.time()``); None for one that predates the stamp."""
+    stamp = (record.get(TIMESTAMP_PROVENANCE_FIELD) or {}).get("record_materialized_at_utc")
+    if stamp is None:
+        return None
+    return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
 def _timestamp_provenance(*, materialized: str | None = None,
                           materialized_source: str | None = None) -> dict:
     return {
@@ -921,6 +934,22 @@ def read(root: Path, recipient_key: str, delivery_id: str) -> dict | None:
     return _public_record(value)
 
 
+def claim_is_live(record: dict, now_ns: int | None = None) -> bool:
+    """Whether a carrier still holds this record's claim. The one judgment every carrier uses.
+
+    Claim times count from the host's boot. A claim time this boot has not reached yet was
+    written before a reboot, so its carrier is gone however far ahead the deadline reads.
+    (A boot already past that claim time waits at most the rest of one lease, as after any
+    carrier's death.) ``now_ns`` is the caller's own clock reading for the deadline; the claim
+    time is compared with a fresh one, because a carrier may have claimed after that reading.
+    """
+    current = time.monotonic_ns()
+    claimed_at, deadline = record.get("claimed_at_ns"), record.get("claim_deadline_ns")
+    if type(claimed_at) is int and claimed_at > current:
+        return False
+    return type(deadline) is int and (current if now_ns is None else now_ns) < deadline
+
+
 def submission_fence_identity(record: dict, target_thread_id: str) -> dict:
     """Bind one native queue destination to the immutable delivery identity."""
     if (not isinstance(record, dict) or not isinstance(target_thread_id, str)
@@ -992,8 +1021,7 @@ def prepare_submission_fence(root: Path, recipient_key: str, delivery_id: str, *
         if value.get("state") != "claimed" or value.get("claim_owner") != claim_owner:
             raise PendingDeliveryError("pending-delivery-claim-refused", "submission-fence-claim")
         _check_submission_identity(value, expected_identity)
-        deadline = value.get("claim_deadline_ns")
-        if type(deadline) is not int or deadline <= time.monotonic_ns():
+        if not claim_is_live(value):
             raise PendingDeliveryError("pending-delivery-claim-refused", "submission-lease-expired")
         old = value.get(SUBMISSION_FENCE_FIELD)
         if old is None:
@@ -1111,10 +1139,16 @@ def create(
     receipt_digest: str,
     row_revisions: dict[str, str],
     lineage: list[str] | None = None,
+    undelivered: str = "",
+    materialized: list[str] | None = None,
 ) -> dict:
     """Create one record, or -- idempotently -- verify identity of the
     existing one (O_EXCL semantics: N materializer triggers converge on one
-    file, round 2 C-1)."""
+    file, round 2 C-1). ``materialized`` receives the delivery id only when
+    this call writes a new record.
+
+    ``undelivered`` is the last refusal of a result nobody may be told any more: the
+    record is then written already expired, so no carrier ever holds it open."""
 
     if recipient_kind not in RECIPIENT_KINDS:
         raise PendingDeliveryError("delivery-persistence-refused", "recipient-kind-unknown")
@@ -1133,7 +1167,11 @@ def create(
         json.dumps(receipt, separators=(",", ":"), sort_keys=True).encode("utf-8")
     )
     limit = MAX_RECEIPT_BYTES
-    if receipt.get("replacement_lineage") or receipt.get("replacement_attention"):
+    if ordinary_notice and "resource_run_id" in receipt:
+        from session_notice import validate
+        validate(receipt)  # Literal payload and every other field have their own bounds.
+        limit = body_bytes
+    elif receipt.get("replacement_lineage") or receipt.get("replacement_attention"):
         try:
             from dispatch_replacement import adopt_receipt, validate_attention
             jobs = Path(receipt["job_registry"])
@@ -1185,6 +1223,10 @@ def create(
         TIMESTAMP_PROVENANCE_FIELD: _timestamp_provenance(
             materialized=_utc_now(), materialized_source="dispatch_pending_delivery.create"),
     }
+    if undelivered:
+        candidate.update(state="expired", expiry_reason="pending-delivery-ttl-exceeded",
+                         expiry_actor=EXPIRY_ACTOR, expiry_detail=undelivered[:1024],
+                         expired_at_ns=time.time_ns())
     with _record_reference_lock(path, candidate=candidate):
         existing = _read_unlocked(path)
         if existing is not None:
@@ -1193,6 +1235,8 @@ def create(
         if tombstone_path(path).exists():
             raise PendingDeliveryError("pending-delivery-identity-conflict", "record-pruned")
         _write_unlocked(path, candidate)
+        if materialized is not None:
+            materialized.append(delivery_id)
         return _public_record(candidate)
 
 
@@ -1248,34 +1292,54 @@ def _gateway_consumed(root: Path, recipient_key: str, aid: str) -> bool:
     return aid in _verified_gateway_consumption(json.loads(path.read_text()), recipient_key)
 
 
-def _handed_over_recipient(recipient_key: str, storage: str, value: dict,
-                           metadata: dict) -> bool:
-    """Whether a successor's parent is this record's recipient after a confirmed seat handover.
+def _closed_unlaunched_notice(jobs, rows, record, aid, recipient):
+    """An accepted retry can outlive its workflow. Only retire its exact obsolete failure.
 
-    The source's notice stays stored under the seat that existed at its terminal
-    commit. A successor launched after that seat handed over (session-tidy,
-    compaction) reports to the new seat, so its acked completion is read from its
-    own storage. Only the same carrier on the recipient's confirmed same-harness
-    seat chain counts; an unresolved or unreadable chain keeps the deferral.
+    effective_attempts has already checked the claim, successor and parent
+    lineage in this registry read scope. A missing or live target is no proof.
     """
-    carrier = value.get("recipient_kind")
-    if not storage or not carrier or metadata.get("parent_completion_delivery") != carrier:
+    from dispatch_contract import DispatchContractError
+    from dispatch_notice_state import notice_is_current, route_obligation_outcome
+    from dispatch_replacement import _gate_snapshot, never_started, source_binding, source_reservation
+
+    fields, source = rows[aid]
+    if (source.get("workflow_completion") != "runtime-v1" or source.get("parent_sid") != recipient
+            or source.get("delivery_id") != record["delivery_id"]
+            or source.get("delivery_receipt_digest") != record["receipt_digest"]
+            or source.get("route_id") != record.get("route_id")
+            or not never_started(fields[1], source)):
+        return False
+    children = record["receipt"].get("children") or []
+    if (len(children) != 1 or children[0].get("attempt_id") != aid
+            or children[0].get("required_action") != "inspect-done-failure"):
+        return False
+    binding = source_binding(jobs, source)
+    if not binding or (source_reservation(jobs, aid) or {}).get("family_id") != binding[0]:
+        return False
+    target_fields, target = rows[binding[1]]
+    if (not never_started(target_fields[1], target)
+            or any(target.get(k) != source[k] for k in ("route_id", "route_hash"))
+            or any(m.get("terminal_conflict") or m.get("terminal_conflict_pending")
+                   for m in (source, target))):
+        return False
+    outcome = route_obligation_outcome(source, jobs)
+    if (not outcome or outcome.get("terminal_gate_proven") is not False
+            or outcome.get("autoclose") or not outcome.get("closed_at")):
         return False
     try:
-        from harness_capabilities import HARNESSES, parent_completion
-        from dispatch_seat_handover import seat_chain_contains
-    except ImportError:
-        return False
-    harness = next((name for name in HARNESSES
-                    if parent_completion(name).get("carrier") == carrier), None)
-    return bool(harness) and seat_chain_contains(harness, recipient_key, storage)
+        _gate_snapshot(jobs, outcome)
+    except DispatchContractError as exc:
+        return exc.reason == "replacement-workflow-not-open" and not notice_is_current(record, jobs=jobs)
+    return False
 
 
 def _replacement_disposition(root: Path, recipient_key: str, value: dict,
                              jobs: Path | str | None = None) -> str:
-    """Original completion is deferred until its proven successor is consumed.
+    """Whose notice this is once its execution may be replaced.
 
-    This never treats a replacement claim as a launch or an async emit as ack.
+    A reserved successor defers it: nothing runs yet, and the failure may still be all
+    there is to tell. A launched one ends it: every hop is a checked parent lineage, and
+    the successor's own row owes its parent the result. A replacement claim is not a launch.
     Human gates retain their original delivery contract and are never retired.
     One ``registry_read_scope`` is opened here, inside the claim's record lock,
     so the disposition and every projection it calls share one fresh
@@ -1335,29 +1399,59 @@ def _replacement_disposition(root: Path, recipient_key: str, value: dict,
             effective, edges = effective_attempts(selected_jobs, selected)
             if not edges:
                 states = [recovery_delivery_state(selected_jobs, aid) for aid in selected]
+                if states == ["accepted"] and _closed_unlaunched_notice(
+                        selected_jobs, rows, value, next(iter(selected)), recipient_key):
+                    return "resolved"
                 if any(state in {"accepted", "unknown"} for state in states):
                     return "defer"
                 return ""
             if all(_gateway_consumed(root, recipient_key, edge["original_attempt_id"]) for edge in edges):
                 return "consumed"
-            rows = _rows(registry_text(selected_jobs))
-            # Mixed aggregate records require every effective completion to be
-            # consumed; a successful sibling never makes a dead leg disappear.
-            consumed = True
-            for aid in effective:
-                metadata = rows[aid][1]
-                storage = metadata.get("parent_sid") or ""
-                if storage != recipient_key and not _handed_over_recipient(
-                        recipient_key, storage, value, metadata):
-                    return "defer"
-                target_id = metadata.get("delivery_id")
-                target = read(root, storage, target_id) if target_id else None
-                if target is None or target.get("state") != "acked" or aid not in target.get("attempt_ids", []):
-                    consumed = False
-            return "consumed" if consumed else "defer"
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            if selected & effective or any(
+                    rows[aid][1].get("parent_completion_delivery") not in RECIPIENT_KINDS
+                    for aid in effective):
+                # A member nobody replaced still reports here, and a successor that
+                # owes no notice of its own leaves this one the only record.
+                return "defer"
+            return "launched"
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
         # An unreadable lineage cannot grant delivery of a stale failure.
         return "defer"
+
+
+_RETIRED_REASONS = {
+    "consumed": "replacement-consumed",
+    "superseded": "replacement-successor-not-launched",
+    "resolved": "notice-obligation-resolved",
+    "launched": REPLACEMENT_LAUNCHED,
+}
+
+
+def _retire_unlocked(path: Path, value: dict, disposition: str) -> bool:
+    """Close a notice whose disposition says it has nothing left to tell."""
+    reason = _RETIRED_REASONS.get(disposition)
+    if reason is None:
+        return False
+    _write_unlocked(path, dict(value, state="rejected", expiry_reason=reason))
+    return True
+
+
+def retire_replaced(root: Path, recipient_key: str, delivery_id: str, *,
+                    jobs: Path | str) -> bool:
+    """Close one pending failure notice where its replacement is launched.
+
+    The judgment is the one the next carrier's claim makes. Making it here keeps the notice
+    from waiting for a carrier that may never look again (a seat handed over or gone).
+    """
+    path = record_path(root, recipient_key, delivery_id)
+    if not path.is_file():
+        return False
+    with _record_reference_lock(path):
+        value = _read_unlocked(path)
+        if value is None or value["state"] != "pending":
+            return False
+        return _retire_unlocked(
+            path, value, _replacement_disposition(root, recipient_key, value, jobs=jobs))
 
 
 def claim(
@@ -1454,7 +1548,7 @@ def claim(
                 leader = read(root, recipient_key, leader_id)
                 if (leader is None or leader.get("state") != "claimed"
                         or leader.get("claim_owner") != batch_owner
-                        or leader.get("claim_deadline_ns", 0) <= time.monotonic_ns()):
+                        or not claim_is_live(leader)):
                     raise PendingDeliveryError("pending-delivery-claim-refused", "batch-hold")
         elif batch and batch["held"]:
             raise PendingDeliveryError("pending-delivery-claim-refused", "batch-hold")
@@ -1481,11 +1575,7 @@ def claim(
         retry = dict(retry, base_delay_ns=retry_base_ns)
         disposition = _replacement_disposition(root, recipient_key, value, jobs=jobs)
         if disposition:
-            if disposition in {"consumed", "superseded"}:
-                reason = ("replacement-consumed" if disposition == "consumed"
-                          else "replacement-successor-not-launched")
-                retired = dict(value, state="rejected", expiry_reason=reason)
-                _write_unlocked(path, retired)
+            _retire_unlocked(path, value, disposition)
             raise PendingDeliveryError("pending-delivery-claim-refused", "replacement-" + disposition)
         now = time.monotonic_ns()
         updated = dict(value)
@@ -1567,7 +1657,7 @@ def _claim_ready_batch_snapshot(root: Path, recipient_key: str, delivery_id: str
                 raise PendingDeliveryError("pending-delivery-claim-refused", "batch-member-unavailable")
             expected_claims += 1
             if member["state"] in {"claimed", "sent-ambiguous"}:
-                if member.get("claim_deadline_ns", 0) > time.monotonic_ns():
+                if claim_is_live(member):
                     raise PendingDeliveryError("pending-delivery-claim-refused", "batch-owned-elsewhere")
                 reclaim(root, recipient_key, member_id, now_ns=time.monotonic_ns())
             claimed = claim(root, recipient_key, member_id, claim_owner=claim_owner,
@@ -1652,7 +1742,8 @@ def ack(
 
 
 def record_send(root: Path, recipient_key: str, delivery_id: str, *, source: str,
-                event_id: str, expected_identity: dict | None = None) -> dict:
+                event_id: str, expected_identity: dict | None = None,
+                expected_timeline: dict | None = None) -> dict:
     """Record one confirmed send event, outside receipt identity and CAS state."""
     if (not isinstance(source, str) or not source or len(source) > 128
             or not isinstance(event_id, str) or not event_id or len(event_id) > 128):
@@ -1668,6 +1759,8 @@ def record_send(root: Path, recipient_key: str, delivery_id: str, *, source: str
                 value, recipient_key, delivery_id) != expected_identity:
             raise PendingDeliveryError("pending-delivery-identity-conflict", "send-identity-changed")
         old = value.get(TIMESTAMP_PROVENANCE_FIELD)
+        if expected_timeline is not None and (old or {}) != expected_timeline:
+            raise PendingDeliveryError("pending-delivery-identity-conflict", "send-evidence-changed")
         timeline = dict(old) if old is not None else _timestamp_provenance(
             materialized_source="legacy-unknown")
         if timeline.get("last_send_event_id") == event_id:
@@ -1686,6 +1779,48 @@ def record_send(root: Path, recipient_key: str, delivery_id: str, *, source: str
         updated[TIMESTAMP_PROVENANCE_FIELD] = timeline
         _write_unlocked(path, updated)
         return _public_record(updated)
+
+
+def send_withdrawal_pending(event_id: str, observed: object) -> bool:
+    return isinstance(observed, str) and observed.startswith(f"{_SEND_WITHDRAWAL_PENDING}{event_id}:")
+
+
+def record_send_withdrawal(root: Path, recipient_key: str, delivery_id: str, *,
+                           expected_identity: dict, source: str, event_id: str,
+                           queue_item_id: str, legacy_event_id: str | None = None,
+                           prepared_event: str | None = None) -> str | None:
+    """Prepare withdrawal of an exact queued item, or confirm its successful deletion."""
+    path = record_path(root, recipient_key, delivery_id)
+    with _record_reference_lock(path):
+        value = _read_unlocked(path)
+        if value is None or value["state"] not in OPEN_STATES:
+            return None
+        if received_ack_identity(value, recipient_key, delivery_id) != expected_identity:
+            raise PendingDeliveryError("pending-delivery-identity-conflict", "withdrawal-identity-changed")
+        timeline = value.get(TIMESTAMP_PROVENANCE_FIELD) or _timestamp_provenance(
+            materialized_source="legacy-unknown")
+        last_event = timeline.get("last_send_event_id")
+        same_source = timeline.get("last_send_source") == source
+        item_digest = hashlib.sha256(queue_item_id.encode("utf-8")).hexdigest()[:16]
+        item_prefix = f"{_SEND_WITHDRAWAL_PENDING}{event_id}:{item_digest}:"
+        if prepared_event is not None:
+            if not same_source or last_event != prepared_event or not prepared_event.startswith(item_prefix):
+                return None
+            next_event = _SEND_WITHDRAWAL_CONFIRMED + prepared_event.removeprefix(_SEND_WITHDRAWAL_PENDING)
+        else:
+            if same_source and str(last_event).startswith(item_prefix):
+                return last_event
+            pending_withdrawal = send_withdrawal_pending(event_id, last_event)
+            prior_withdrawal = str(last_event).startswith(f"{_SEND_WITHDRAWAL_CONFIRMED}{event_id}:")
+            if last_event is not None and not (
+                    same_source and (last_event in {event_id, legacy_event_id} or pending_withdrawal or prior_withdrawal)):
+                return None
+            # The exact queue item was observed even if its add response was lost.
+            next_event = item_prefix + secrets.token_hex(8)
+        _write_unlocked(path, {**value, TIMESTAMP_PROVENANCE_FIELD: {
+            **timeline, "last_send_source": source, "last_send_event_id": next_event,
+        }})
+        return next_event
 
 
 def received_ack_identity(record: dict, recipient_key: str, delivery_id: str) -> dict:
@@ -1773,8 +1908,7 @@ def reclaim(root: Path, recipient_key: str, delivery_id: str, *, now_ns: int,
             raise PendingDeliveryError(
                 "pending-delivery-claim-refused", f"state={value['state']}"
             )
-        deadline = value.get("claim_deadline_ns")
-        if deadline is not None and now_ns < deadline:
+        if claim_is_live(value, now_ns):
             raise PendingDeliveryError("pending-delivery-claim-refused", "lease-not-expired")
         updated = dict(value)
         updated["state"] = "pending"
@@ -1805,8 +1939,12 @@ def renew_unsubmitted_claim(root: Path, recipient_key: str, delivery_id: str, *,
         fence = value.get(SUBMISSION_FENCE_FIELD)
         if fence is not None and fence.get("state") != "not-accepted":
             raise PendingDeliveryError("pending-delivery-claim-refused", "submission-already-fenced")
-        if value["claim_deadline_ns"] <= time.monotonic_ns():
-            value = dict(value, claim_deadline_ns=time.monotonic_ns() + int(lease_seconds * 1e9))
+        if not claim_is_live(value):
+            now = time.monotonic_ns()
+            value = dict(value, claim_deadline_ns=now + int(lease_seconds * 1e9))
+            if type(value.get("claimed_at_ns")) is int:
+                # A claim made before a reboot is renewed on this boot's clock.
+                value["claimed_at_ns"] = min(value["claimed_at_ns"], now)
             _write_unlocked(path, value)
         return _public_record(value)
 
@@ -1839,9 +1977,7 @@ def release_claim(root: Path, recipient_key: str, delivery_id: str, *, claim_own
         if unsubmitted_to is not None:
             _check_submission_identity(value, submission_fence_identity(value, unsubmitted_to))
             fence = value.get(SUBMISSION_FENCE_FIELD)
-            deadline = value.get("claim_deadline_ns")
-            if (value.get("state") != "claimed"
-                    or type(deadline) is not int or deadline <= time.monotonic_ns()
+            if (value.get("state") != "claimed" or not claim_is_live(value)
                     or fence is not None and fence.get("state") != "not-accepted"):
                 return _public_record(value)
         updated = dict(value)
@@ -1872,6 +2008,23 @@ def reject_claimed(root: Path, recipient_key: str, delivery_id: str, *, claim_ow
         updated = dict(value)
         updated["state"] = "rejected"
         updated["expiry_reason"] = str(reason)[:1024] or "gateway-rejected"
+        _write_unlocked(path, updated)
+        return _public_record(updated)
+
+
+def reject_missed(root: Path, recipient_key: str, delivery_id: str, *,
+                  expected_identity: dict, reason: str) -> dict:
+    """Close an open delivery that its recipient's own conversation shows never arrived.
+
+    A carrier that holds a live claim keeps it, and a receipt that came first stands."""
+    path = record_path(root, recipient_key, delivery_id)
+    with _record_reference_lock(path):
+        value = _read_unlocked(path)
+        if value is None or received_ack_identity(value, recipient_key, delivery_id) != expected_identity:
+            raise PendingDeliveryError("pending-delivery-identity-conflict", "reject-identity-changed")
+        if value["state"] not in OPEN_STATES or (value["state"] == "claimed" and claim_is_live(value)):
+            raise PendingDeliveryError("pending-delivery-claim-refused", f"state={value['state']}")
+        updated = dict(value, state="rejected", expiry_reason=reason)
         _write_unlocked(path, updated)
         return _public_record(updated)
 
@@ -1911,6 +2064,8 @@ def expire_if_due(
 # is older than this, and whose owner a valid registry observation confirmed
 # absent, has no delivery left to make. Its file mtime is the clock, as for
 # terminal retention: an unclaimed notice for a gone session is never rewritten.
+# A result refused this long after all of its work ended is closed the same way (`create`'s
+# ``undelivered``), whatever its recipient: there is no result anyone may be told.
 NOTICE_TTL_SECONDS = 7 * 86400
 
 

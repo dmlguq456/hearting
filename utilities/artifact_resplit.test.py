@@ -999,16 +999,16 @@ class RootSlugTests(unittest.TestCase):
         self.assertEqual(W._default_root_slug(root), "hearting")
 
     def test_legacy_claude_reports_root_slugs_from_the_repo_directory(self):
-        root = self.base / "SR_ModelA_DSC" / ".claude_reports"
+        root = self.base / "ProjectA_Variant" / ".claude_reports"
         root.mkdir(parents=True)
-        self.assertEqual(W._default_root_slug(root), "sr-modela-dsc")
+        self.assertEqual(W._default_root_slug(root), "projecta-variant")
 
     def test_symlinked_repo_slugs_from_its_realpath(self):
-        real = self.base / "KWS_Net"
+        real = self.base / "ProjectB"
         (real / ".agent_reports").mkdir(parents=True)
-        link = self.base / "KWS_Net_tf"
+        link = self.base / "ProjectB_Link"
         link.symlink_to(real, target_is_directory=True)
-        self.assertEqual(W._default_root_slug(link / ".agent_reports"), "kws-net")
+        self.assertEqual(W._default_root_slug(link / ".agent_reports"), "projectb")
 
     def test_a_slug_that_cannot_fill_the_cycle_key_field_is_refused(self):
         long_name = "x" * 65
@@ -1035,8 +1035,8 @@ class RootSlugTests(unittest.TestCase):
 
     def test_every_roster_repo_yields_a_valid_cycle_key_field(self):
         # D-79: `<root-slug>`는 roster에서 결정론적으로 유도한 소문자 slug
-        for name in ("KWS_Net", "Stream_Diar_Baselines", "SR_ModelA", "SR_ModelA_DSC",
-                     "SR_ModelA_SD", "TF_Enhancer_release", "TTS_Baselines", "cairn",
+        for name in ("ProjectB", "Example_Baselines", "ProjectA", "ProjectA_Variant",
+                     "ProjectA_Stage", "ExampleModel_release", "Research_Baselines", "cairn",
                      "home-app", "hearting"):
             root = self.base / name / ".agent_reports"
             root.mkdir(parents=True)
@@ -1925,7 +1925,7 @@ class HeartingCanaryRegressionTests(unittest.TestCase):
 
 
 class DatePrefixParserTests(Fixture):
-    """D-79 priority (1). `20260727_slug` is the shape TTS_Baselines actually uses."""
+    """D-79 priority (1). `20260727_slug` is an eight-digit date followed by an underscore."""
 
     def _unit(self, name, body="body\n"):
         rel = f"plans/{name}/plan.md"

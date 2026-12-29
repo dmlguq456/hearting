@@ -1,9 +1,8 @@
 # Unit Catalog Doctrine
 
-> The former `roles/modes/` persona inventory and the `adapters/claude/agent-modes/`
-> divergent copy are re-homed (2026-07-22, user decision: 승격+재홈) into the single
-> portable **unit catalog** at `roles/units/<family>/<unit>.md`. This file is the
-> doctrine layer; `roles/units/_schema.md` is the authoring contract.
+> Behavior personas live in the single portable **unit catalog** at
+> `roles/units/<family>/<unit>.md`. This file is the doctrine layer;
+> `roles/units/_schema.md` is the authoring contract.
 
 ## What a unit is
 

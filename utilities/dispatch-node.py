@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Materialize a registry route node onto existing adapter dispatch wrappers."""
-import argparse, base64, importlib.util, json, os, subprocess, sys
+import argparse, importlib.util, json, os, subprocess, sys
 from collections import namedtuple
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +21,7 @@ from dispatch_lifecycle import (
 )
 import review_round_cap as REVIEW_ROUND_CAP
 import route_authority as ROUTE_AUTHORITY
+from dispatch_registry_archive import moved_rows
 import dispatch_subsession_advance as SUBSESSION
 
 _route_spec = importlib.util.spec_from_file_location(
@@ -308,6 +309,7 @@ def prior_round_attempts(jobs, route_id, node_id, *, exclude_slug=None, exclude_
   lines=Path(jobs).read_text(encoding="utf-8",errors="replace").splitlines()
  except OSError:
   return prior
+ lines=[*moved_rows(jobs,lines,route_ids),*lines]   # a generation closed long ago still spent its rounds
  for cols, meta in ROUTE.review_round_records(lines, route_ids, node_id,jobs=jobs):
   if not exclude_attempt and exclude_slug and cols[4]==exclude_slug and (meta.get("route_id") or meta.get("route"))==route_id: continue
   if exclude_attempt and meta.get("attempt_id")==exclude_attempt: continue
@@ -337,6 +339,7 @@ def subsession_purpose(jobs, route, node, chain_id, declared):
    break
  route_ids=({r["route_id"] for r in ROUTE.review_lineage_routes(route,node["id"])}
             if node.get("kind")=="review-worker" else {route["route_id"]})
+ lines=[*moved_rows(jobs,lines,route_ids),*lines]
  rows=[(cols[1],meta) for cols,meta in ROUTE.review_round_records(lines,route_ids,node["id"],jobs=jobs)]
  worker_type=node.get("worker_type") or ("review" if node.get("kind")=="review-worker" else "test")
  return "gap-retry" if ROUTE_AUTHORITY.gate_unmet(rows,worker_type) else declared
@@ -378,6 +381,9 @@ class RoundAdmission:
  # The observed manifest behind that digest, so a closure check can name the
  # exact paths that changed since the blocking verdict it closes.
  source_subject_manifest: tuple = ()
+ # The harness of the blocking review a closure check answers (its own row's
+ # `harness`); launch surfaces put it first while it can take the launch.
+ closure_harness: str | None = None
 
 
 def admit_round(route, node, jobs, *, owner_attempt_id=None, exclude_slug=None, exclude_attempt=None,
@@ -465,7 +471,7 @@ def admit_round(route, node, jobs, *, owner_attempt_id=None, exclude_slug=None, 
       if item.get("node_id")==node["id"]
       and item.get("evidence")=={k:reviewed_input[k] for k in ("path","sha256")})
  budget = REVIEW_ROUND_CAP.round_budget(route, node, classified_rows, revisions=dependency_revisions,
-                                        source_subject_digest=source_subject_digest)
+                                        source_subject_digest=source_subject_digest, registry=jobs)
  def physical_members(meta):
   members = meta.get("logical_round_attempt_ids")
   # Raw registry metadata is strings. Only the ephemeral projection's typed
@@ -487,6 +493,16 @@ def admit_round(route, node, jobs, *, owner_attempt_id=None, exclude_slug=None, 
                 for status, meta in reversed(classified_rows) if meta.get("attempt_id") == last_verdict_id), None)
  moved = bool(source_subject_digest and judged and judged != source_subject_digest and not unmet
               and node.get("id") in one_shot_review_node_ids(route))
+ # The latest attempt ended without a verdict and the source it was bound to is gone: replaying it can only
+ # repeat that end, so the same start opens the next round on the current source.
+ from review_source_subject import subject_moved
+ lost = bool(classified_rows and REVIEW_ROUND_CAP.classify_round_row(*classified_rows[-1],
+                 worker_type=classified_rows[-1][1].get("worker_type") or "review") == "verdict-less"
+             and subject_moved(jobs, route, node, classified_rows[-1][1], source_subject_digest))
+ # A closure check goes back to the harness whose review blocked (CONVENTIONS §1.1).
+ blocking = (REVIEW_ROUND_CAP.open_blocking_verdict(classified_rows, node.get("worker_type")
+             or ("review" if node.get("kind")=="review-worker" else "test"))
+             if budget.round_kind == "closure-check" else None)
  return RoundAdmission(
   budget=budget,
   auto_revisions=auto_revisions if record_auto_revisions else (),
@@ -498,9 +514,10 @@ def admit_round(route, node, jobs, *, owner_attempt_id=None, exclude_slug=None, 
   # Supersession is selection authority even after its allowance is spent:
   # exhausted fresh work must not be mistaken for a current exact replay.
   requires_next_round=(budget.state != "review-correction-required"
-                       and (unmet or superseded or budget.closure_check_used or moved)),
+                       and (unmet or superseded or budget.closure_check_used or moved or lost)),
   source_subject_digest=source_subject_digest,
   source_subject_manifest=source_subject_manifest,
+  closure_harness=(blocking or {}).get("harness") or None,
  )
 
 
@@ -510,30 +527,29 @@ review_budget_recovery_fields = REVIEW_ROUND_CAP.recovery_fields
 CLOSURE_DELTA_PATH_LIMIT = 20
 
 
-def _decoded_artifact(encoded):
- try:
-  return Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8"))
- except (ValueError, UnicodeDecodeError):
-  return None
-
-
-def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None):
+def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None, prior=None,
+                      label="Prior blocking review", preserve=False):
  """Exact inputs a closure check reads, from records the runtime already keeps.
 
  The lineage's open blocking verdict (`open_blocking_verdict`: not one the
  owner already disposed) names its
  review artifact (`review_artifact_b64`) and its sealed source binding; the
  binding manifest against the admitted subject's manifest is the delta. Only
- paths are rendered, never file bodies; an unreadable record renders nothing.
+ paths are rendered. Missing or changed verdict bytes are marked unverified.
  """
- prior = REVIEW_ROUND_CAP.open_blocking_verdict(
-  [(cols[1] if isinstance(cols, (list, tuple)) else cols, meta) for cols, meta in rows], worker_type)
+ if prior is None:
+  prior = REVIEW_ROUND_CAP.open_blocking_verdict(
+   [(cols[1] if isinstance(cols, (list, tuple)) else cols, meta) for cols, meta in rows], worker_type)
  if prior is None:
   return ""
  lines = []
- artifact = _decoded_artifact(str(prior.get("review_artifact_b64") or ""))
- if artifact is not None and artifact.is_file():
-  lines.append(f"- Prior blocking review ({prior.get('attempt_id', 'unknown')}): `{artifact}`")
+ from review_convergence import handoff_report
+ artifact = handoff_report(prior, jobs, preserve=preserve)
+ if artifact is not None:
+  lines.append(f"- {label} ({prior.get('attempt_id', 'unknown')}): `{artifact}`")
+ elif prior.get("review_artifact_b64"):
+  lines.append(f"- {label} ({prior.get('attempt_id', 'unknown')}): unverified. "
+               "The recorded bytes are unavailable. Do not infer findings from a replacement file.")
  if jobs and current_manifest is not None:
   from review_source_subject import SourceSubjectError, read_binding
   try:
@@ -560,7 +576,7 @@ def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None):
  return "".join(line + "\n" for line in lines)
 
 
-def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, current_manifest=None):
+def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, current_manifest=None, preserve=False):
  """Render the shared attempt history and role-specific retry guidance.
 
  `budget` is the `RoundBudget` `admit_round` already computed for this
@@ -585,8 +601,11 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
   head=(f"Round protocol (round {budget.next_round} of route node `{node_id}`; prior attempts: {history}):\n")
   if worker_type=="review":
    body=("- This is an independent first review of the current review subject, not a correction or closure check: "
-         "no blocking verdict is open in this node's lineage. Front-load every blocker you can substantiate now, "
-         "grouped by cause, each with `file:line` and the condition that reproduces it.\n"
+         "no blocking verdict is open in this node's lineage. Block (🔴) only reproducible findings that "
+         "(1) leave the task's Scope or Done unmet, (2) break requested behavior in ordinary use, or "
+         "(3) violate a stated user requirement or cause critical harm such as data loss — grouped by cause "
+         "with `file:line` and the reproduction condition. Everything else is 🟡, most important first, "
+         "not blocking.\n"
          "- Earlier findings are context only; verdict-less attempts provide execution context only.\n")
   else:
    body=("- This is a full execution of the original assigned task and scope, not a correction or closure check.\n"
@@ -603,14 +622,29 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
   else:
    history_parts.append(f"{slug} ({note or 'open'})")
  history="; ".join(history_parts)
+ import review_convergence as REVIEW_CONVERGENCE
+ convergence=REVIEW_CONVERGENCE.reviewer_text(getattr(budget,"review_convergence",None), budget.round_kind)
+ if budget.round_kind=="delta-check" and worker_type=="review":
+  head=(f"Round protocol (round {budget.next_round} of route node `{node_id}`; prior attempts: {history}):\n"
+        "- This is a delta check, not a fresh audit: this lineage's latest verdict passed earlier content, and the content changed since. "
+        "Check the change against the requested behavior in ordinary use and whether any prior finding came back.\n")
+  body=("- A finding in material the change does not affect is `late`: defer it and unconfirmed edge cases as 🟡 `deferred` unless they demonstrably violate a user requirement or cause critical harm. In Markdown, mark it `late` in the review-ledger either way.\n"
+        "- Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review; a PASS of the earlier content is not a PASS of this one.\n")
+  passed=next((meta for cols,meta in reversed(rows) if REVIEW_ROUND_CAP.classify_round_row(
+      cols[1] if isinstance(cols,(list,tuple)) else cols,meta,worker_type=meta.get("worker_type") or worker_type)=="verdict"),None)
+  if passed is not None:
+   body+=closure_materials(rows, worker_type, jobs=jobs, current_manifest=current_manifest, prior=passed,
+                           label="Prior passing review")
+  return "\n\n"+head+body+convergence
  head=(f"Round protocol (round {budget.next_round} of route node `{node_id}`; prior attempts: {history}):\n"
-       "- This is a correction round, not a fresh pass. One correction consumes one unit of the intensity retry budget and must close the whole prior 🔴 list at once.\n")
+       "- This is a correction round, not a fresh pass. One batched correction must close the whole prior 🔴 list at once; the next check is admitted by what the findings did (closed, still open, came back, new), never by a count alone.\n")
  if worker_type=="review":
   body=("- Apply your unit's Round Protocol for round >= 2: read the prior blocking review first (named below when the runtime recorded it; otherwise the owner assignment names it, or locate the latest `round_{N-1}.md` / `*_fix{M}.md` under the cycle's `_internal/`).\n"
-        "- Decide the verdict by exactly two questions: is every prior 🔴 closed, and did the delta since that review introduce a correctness defect? Report each prior 🔴 as closed/open/regressed with evidence. "
+        "- Decide the verdict by exactly two questions: is every prior 🔴 closed, and did the delta since that review introduce a correctness defect in ordinary use? Report each prior 🔴 as closed/open/regressed with evidence, and in Markdown put the same statuses in the review-ledger `prior`. "
         "A changed source subject is that delta, not a new audit.\n"
-        "- A finding that is neither a prior 🔴 nor a delta-introduced defect is 🟡 `deferred` and cannot flip the verdict. Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review.\n")
-  body+=closure_materials(rows, worker_type, jobs=jobs, current_manifest=current_manifest)
+        "- A finding that is neither a prior 🔴 nor a delta-introduced defect is `late`: defer it and unconfirmed edge cases as 🟡 `deferred` unless they demonstrably violate a user requirement or cause critical harm and cannot flip the verdict. Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review.\n")
+  body+=convergence
+  body+=closure_materials(rows, worker_type, jobs=jobs, current_manifest=current_manifest, preserve=preserve)
  else:
   body=("- Read the failing review artifact first and close every 🔴 it lists together, including the follow-on gaps it named; do not fix one finding and return for another audit.\n"
         "- Record, in the stage artifact, each prior 🔴 with the change that closes it so the closure re-review can verify it item by item.\n")
@@ -1036,7 +1070,7 @@ def main():
            "next_action":choice.next_action, "retry_when":choice.retry_when, "child_spawned":0}
    if choice.state in {"exhausted", "verdictless-bound", "review-correction-required"}:
     fields.update(review_budget_recovery_fields(node.get("kind"),choice.state,
-                  route=route, node=node, jobs=registry.path, route_file=a.route))
+                  route=route, node=node, jobs=registry.path, route_file=a.route, budget=round_budget))
    for key,value in fields.items(): print(f"{key}={value}")
    raise SystemExit(78 if choice.state=="blocked-live" else 65)
  try:
@@ -1053,7 +1087,7 @@ def main():
   if review_candidate is not None: a.reviewed_evidence=review_candidate["path"]
  except DispatchContractError as e:
   print("check=failed");print(f"reason={e.reason}");print(f"detail={e.detail}");print("child_spawned=0");raise SystemExit(65)
- round_context=round_protocol_block(round_budget,prior_rounds,worker_type,node["id"],jobs=registry.path,
+ round_context=round_protocol_block(round_budget,prior_rounds,worker_type,node["id"],jobs=registry.path, preserve=a.action=="start",
                                    current_manifest=getattr(admission,"source_subject_manifest",()) if admission.source_subject_digest else None)
  if original_task is None and not a.subsession_id and not REVIEW_ROUND_CAP.is_round_capped_node(node):
   # A producing stage's next round gets the findings that judged it and

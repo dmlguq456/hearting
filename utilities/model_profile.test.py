@@ -84,10 +84,13 @@ class ModelProfileTest(unittest.TestCase):
     def test_pair_rotation_uses_declared_profiles_and_model_identity(self):
         for adapter in ("claude", "codex", "opencode"):
             config = PROFILE.load_config(ROOT / "adapters" / adapter / "config" / "models.conf")
+
+            if adapter == "opencode":
+                config["CFG_MODEL_PROFILE_DEEP"] = "model/fixture/deep:xhigh"
             result = PROFILE.pair_model_rotation(adapter, config, "deep", "opus")
             self.assertIsNotNone(result, adapter)
             self.assertNotEqual(result["model"], "opus")
-            self.assertIn(result["profile"], ("balanced", "light"))
+            self.assertIn(result["profile"], ("balanced-deep", "balanced", "light"))
 
     def test_pair_rotation_skips_same_model_profiles_and_does_not_enter_top(self):
         config = PROFILE.load_config(ROOT / "adapters" / "claude" / "config" / "models.conf")
@@ -149,6 +152,10 @@ class ModelProfileTest(unittest.TestCase):
             values["CFG_MODEL_CONTEXT_WINDOW"] = "600000"
             for name in ("deep", "balanced-deep", "balanced", "light", "mini", "top"):
                 with self.subTest(adapter=adapter, profile=name):
+                    if adapter == "opencode" and name in ("deep", "top"):
+                        with self.assertRaises(PROFILE.ProfileNotSet):
+                            PROFILE.resolve_profile_values(adapter, values, name)
+                        continue
                     resolved = PROFILE.resolve_profile_values(adapter, values, name)
                     self.assertEqual(resolved["context_window"], "600000")
                     self.assertEqual(resolved["context_window_source"], "configured")
@@ -228,75 +235,41 @@ class ModelProfileTest(unittest.TestCase):
         matches a hyphenated vendor id whole and a bare alias as one token."""
         return model_config.restricted_model(model, aliases)
 
-    def test_claude_shipped_default_is_the_user_profile_mapping(self):
-        # 2026-09-09 user rule: the shipped default equals the user's runtime
-        # mapping — the declared top model is reserved for the main session, so
-        # both deep-side profiles follow this adapter's configured model and separate by effort only.
-        config = PROFILE.load_config(ROOT / "adapters" / "claude" / "config" / "models.conf")
-        main_only = config["CFG_MAIN_SESSION_ONLY_MODELS"].split()
-        self.assertEqual(main_only, [config["CFG_TIER_TOP_MODEL"]])
-        self.assertEqual(self._declared_point(config, "deep"),
-                         (config["CFG_TIER_DEEP_MODEL"], config["CFG_TIER_DEEP_EFFORT"]))
-        balanced_deep = self._declared_point(config, "balanced-deep")
-        self.assertEqual(balanced_deep[0], config["CFG_TIER_DEEP_MODEL"])
-        self.assertNotEqual(balanced_deep[1], self._declared_point(config, "deep")[1])
-        cascade = [entry.split(":", 1)[0] for entry in config["CFG_TIER_DEEP_FAILOVER_CASCADE"].split()]
-        self.assertEqual(cascade[0], config["CFG_TIER_DEEP_MODEL"])
-        self.assertEqual(len(cascade), 2)
-        self.assertEqual(cascade[0], config["CFG_TIER_DEEP_MODEL"])
-        # The role mappers read CFG_TIER_DEEP_EFFORT directly while route-bound work
-        # reads the profile's budget; a config where the two disagree silently makes
-        # the README's `deep reviewer` row false, so pin them equal (review MI-4).
-        self.assertEqual(config["CFG_TIER_DEEP_EFFORT"], "xhigh")
-        self.assertEqual(config["CFG_TIER_DEEP_EFFORT"], self._declared_point(config, "deep")[1])
-        # A main-session-only model may never appear in a dispatch-eligible tier, in the
-        # cascade the fallback walks, or as ANY profile's resolved model — the last of
-        # which is the `model/<id>:budget` profile form a tier-key scan cannot see
-        # (review MA-2a).
-        self.assertNotIn(config["CFG_TIER_DEEP_MODEL"], main_only)
-        self.assertEqual([model for model in cascade if model in main_only], [])
-        self.assertEqual(
-            [m for m in self._reachable_models("claude", config) if self._restricted(m, main_only)],
-            [],
-        )
-        # The one sanctioned exception (2026-09-09 decision, second half): the
-        # `top` profile resolves to the main-only model on purpose, at the CLI's
-        # highest effort, and nothing else reaches it.
-        top = PROFILE.resolve_profile_values("claude", config, "top")
-        declared_top = self._declared_point(config, "top")
-        self.assertEqual((top["model"], top["budget"], top["tier"]),
-                         (declared_top[0], declared_top[1], "top"))
-        self.assertTrue(self._restricted(top["model"], main_only))
-        self.assertEqual(config["CFG_TIER_DEEP_FAILOVER"], "light")
-        points = {profile: self._declared_point(config, profile) for profile in ("deep", "balanced-deep", "balanced", "light", "mini")}
-        self.assertNotEqual(points["deep"], points["balanced-deep"])  # two distinct operating points
-        self.assertEqual(len(set(points.values())), 5)  # five distinct operating points
+    def test_shipped_main_only_policy_and_failover_remain_enforced(self):
+        for adapter in ("claude", "codex"):
+            config = PROFILE.load_config(ROOT / "adapters" / adapter / "config" / "models.conf")
+            restricted = config["CFG_MAIN_SESSION_ONLY_MODELS"].split()
+            top = PROFILE.resolve_profile_values(adapter, config, "top")
+            self.assertTrue(self._restricted(top["model"], restricted))
+            self.assertEqual([m for m in self._reachable_models(adapter, config)
+                              if self._restricted(m, restricted)], [])
+            cascade = [entry.split(":", 1)[0] for entry in config["CFG_TIER_DEEP_FAILOVER_CASCADE"].split()]
+            self.assertEqual([m for m in cascade if self._restricted(m, restricted)], [])
+            self.assertEqual(config["CFG_TIER_DEEP_FAILOVER"], "light")
+            points = [self._declared_point(config, name)
+                      for name in ("deep", "balanced-deep", "balanced", "light", "mini")]
+            self.assertEqual(len(set(points)), 5)
 
-    def test_codex_shipped_default_is_the_user_profile_mapping(self):
-        # Same 2026-09-09 rule on the Codex adapter: the configured top model
-        # stays with the main session. Tier expectations below come from config.
-        config = PROFILE.load_config(ROOT / "adapters" / "codex" / "config" / "models.conf")
-        self.assertEqual(self._declared_point(config, "deep"),
-                         (config["CFG_TIER_DEEP_MODEL"], config["CFG_TIER_DEEP_EFFORT"]))
-        balanced_deep = self._declared_point(config, "balanced-deep")
-        self.assertEqual(balanced_deep[0], config["CFG_TIER_DEEP_MODEL"])
-        self.assertNotEqual(balanced_deep[1], self._declared_point(config, "deep")[1])
-        cascade = [entry.split(":", 1)[0] for entry in config["CFG_TIER_DEEP_FAILOVER_CASCADE"].split()]
-        self.assertEqual(cascade[0], config["CFG_TIER_DEEP_MODEL"])
-        self.assertEqual(config["CFG_TIER_DEEP_EFFORT"], "xhigh")  # review MI-4, as above
-        self.assertEqual(config["CFG_TIER_DEEP_EFFORT"], self._declared_point(config, "deep")[1])
-        # Every way a model can be reached — tier keys, the cascade, and each profile's
-        # RESOLVED model (which covers the `model/<id>:budget` form a key scan misses,
-        # review MA-2a). `tools/check-model-config.py` separately refuses the literal
-        # anywhere outside this file.
-        reachable = set(cascade) | self._reachable_models("codex", config)
-        restricted = config["CFG_MAIN_SESSION_ONLY_MODELS"].split()
-        self.assertNotIn(config["CFG_TIER_DEEP_MODEL"], restricted)
-        self.assertEqual([m for m in reachable if self._restricted(m, restricted)], [])
-        top = PROFILE.resolve_profile_values("codex", config, "top")
-        declared_top = self._declared_point(config, "top")
-        self.assertEqual((top["model"], top["budget"], top["tier"]),
-                         (declared_top[0], declared_top[1], "top"))
+    def test_shipped_profile_operating_points(self):
+        expected = {
+            "claude": (("fable", "xhigh"), ("opus", "xhigh"), ("opus", "high"),
+                       ("sonnet", "high"), ("claude-haiku-5-5", "xhigh"), ("claude-haiku-5-5", "high")),
+            "codex": (("gpt-6.3-astra", "xhigh"), ("gpt-6.2-sol", "max"), ("gpt-6.2-sol", "xhigh"),
+                      ("gpt-6.1-terra", "xhigh"), ("gpt-6.1-terra", "high"), ("gpt-6-luna", "high")),
+            "opencode": (None, None, ("opencode-go/muse-ember-1.1", "max"),
+                         ("opencode-go/muse-ember-1.1", "max"), ("opencode-go/deepseek-v4.1-flash", "max"),
+                         ("opencode-go/deepseek-v4.1-flash", "high")),
+        }
+        for adapter, points in expected.items():
+            path = ROOT / "adapters" / adapter / "config" / "models.conf"
+            for profile, point in zip(("top", "deep", "balanced-deep", "balanced", "light", "mini"), points):
+                with self.subTest(adapter=adapter, profile=profile):
+                    if point is None:
+                        with self.assertRaises(PROFILE.ProfileNotSet):
+                            PROFILE.resolve_profile(adapter, path, profile)
+                    else:
+                        resolved = PROFILE.resolve_profile(adapter, path, profile)
+                        self.assertEqual((resolved["model"], resolved["budget"]), point)
 
     def test_portable_profiles_resolve_to_declared_adapter_budgets(self):
         claude_config = PROFILE.load_config(ROOT / "adapters" / "claude" / "config" / "models.conf")
@@ -318,12 +291,10 @@ class ModelProfileTest(unittest.TestCase):
                 profile: self._declared_point(codex_config, profile)
                 for profile in ("deep", "balanced-deep", "balanced", "light", "mini")
             },
-            # OpenCode declares three tiers (balanced-deep, light, mini) with a
-            # verified variant each (2026-09-30 사용자 결정): `deep` collapses onto
-            # balanced-deep (no deep tier) and `balanced` onto light.
+            # OpenCode deep is off; the remaining portable profiles are explicit.
             "opencode": {profile: self._declared_point(
                 PROFILE.load_config(ROOT / "adapters" / "opencode" / "config" / "models.conf"), profile)
-                for profile in ("deep", "balanced-deep", "balanced", "light", "mini")},
+                for profile in ("balanced-deep", "balanced", "light", "mini")},
         }
         for adapter, profiles in expected.items():
             for profile, pair in profiles.items():
@@ -347,11 +318,11 @@ class ModelProfileTest(unittest.TestCase):
     def test_claude_light_uses_haiku_and_the_higher_profiles_keep_their_models(self):
         path = ROOT / "adapters" / "claude" / "config" / "models.conf"
         for profile, point in {
-            "light": ("haiku", "medium"),
+            "light": ("claude-haiku-5-5", "xhigh"),
             "balanced": ("sonnet", "high"),
-            "balanced-deep": ("opus", "medium"),
+            "balanced-deep": ("opus", "high"),
             "deep": ("opus", "xhigh"),
-            "top": ("fable", "max"),
+            "top": ("fable", "xhigh"),
         }.items():
             with self.subTest(profile=profile):
                 resolved = PROFILE.resolve_profile("claude", path, profile)
@@ -367,7 +338,7 @@ class ModelProfileTest(unittest.TestCase):
             # Replace the line whatever the shipped model is, so a model refresh
             # cannot silently turn this into a no-op edit.
             user.write_text(
-                re.sub(r"(?m)^CFG_TIER_DEEP_MODEL=.*$", "CFG_TIER_DEEP_MODEL=user/deep", shipped, count=1)
+                re.sub(r"(?m)^CFG_MODEL_PROFILE_DEEP=.*$", "CFG_MODEL_PROFILE_DEEP=model/user/deep:max", shipped, count=1)
             )
             resolved, receipt = PROFILE.resolve_runtime_profile(
                 adapter, "deep", runtime=home, source_root=ROOT
@@ -379,10 +350,10 @@ class ModelProfileTest(unittest.TestCase):
         for adapter, wrapper in WRAPPERS.items():
             with self.subTest(adapter=adapter):
                 resolved = wrapper.resolve_model_settings(args(
-                    adapter, "deep", dispatch_depth=1, worker_type="owner", model_role=None
+                    adapter, "balanced-deep" if adapter == "opencode" else "deep", dispatch_depth=1, worker_type="owner", model_role=None
                 ))
                 self.assertEqual(resolved["role"], "_kernel/owner")
-                self.assertEqual(resolved["profile"], "deep")
+                self.assertEqual(resolved["profile"], "balanced-deep" if adapter == "opencode" else "deep")
 
     def test_mini_is_denied_for_registered_substantive_topology(self):
         for adapter, wrapper in WRAPPERS.items():
@@ -399,10 +370,10 @@ class ModelProfileTest(unittest.TestCase):
         for adapter, concrete in cases.items():
             wrapper = WRAPPERS[adapter]
             with self.subTest(adapter=adapter), self.assertRaises(wrapper.ModelSelectionError) as caught:
-                wrapper.resolve_model_settings(args(adapter, "deep", **concrete))
+                wrapper.resolve_model_settings(args(adapter, "balanced-deep" if adapter == "opencode" else "deep", **concrete))
             self.assertEqual(caught.exception.reason, "model-profile-override-forbidden")
             resolved = wrapper.resolve_model_settings(
-                args(adapter, "deep", capacity_retry=1, **concrete)
+                args(adapter, "balanced-deep" if adapter == "opencode" else "deep", capacity_retry=1, **concrete)
             )
             self.assertEqual(resolved["source"], "profile+capacity")
             shipped = model_config.parse_config(model_config.shipped_path(adapter, source_root=ROOT))
@@ -419,20 +390,20 @@ class ModelProfileTest(unittest.TestCase):
 
             with self.subTest(adapter=adapter), mock.patch.object(
                     wrapper.WRAPPER_COMMON, "attach_context_window", side_effect=attach):
-                profile = wrapper.resolve_model_settings(args(adapter, "deep"))
+                profile = wrapper.resolve_model_settings(args(adapter, "balanced-deep" if adapter == "opencode" else "deep"))
                 role = wrapper.resolve_model_settings(args(
-                    adapter, "deep", model_profile=None, model_role="fast implementer"))
+                    adapter, "balanced-deep" if adapter == "opencode" else "deep", model_profile=None, model_role="fast implementer"))
                 explicit = wrapper.resolve_model_settings(args(
-                    adapter, "deep", model_profile=None, model_role=None,
+                    adapter, "balanced-deep" if adapter == "opencode" else "deep", model_profile=None, model_role=None,
                     model="vendor/explicit-model", **{budget_key[adapter]: "high"}))
                 capacity = wrapper.resolve_model_settings(args(
-                    adapter, "deep", model="vendor/capacity-model",
+                    adapter, "balanced-deep" if adapter == "opencode" else "deep", model="vendor/capacity-model",
                     **{budget_key[adapter]: "high", "capacity_retry": 1}))
                 with mock.patch.object(wrapper, "route_selection_pin", return_value={
                         "status": "applied", "model": "vendor/pinned-model", "effort": "xhigh"}):
-                    pin = wrapper.resolve_model_settings(args(adapter, "deep"))
+                    pin = wrapper.resolve_model_settings(args(adapter, "balanced-deep" if adapter == "opencode" else "deep"))
                     pin_capacity = wrapper.resolve_model_settings(args(
-                        adapter, "deep", model="vendor/retry-model",
+                        adapter, "balanced-deep" if adapter == "opencode" else "deep", model="vendor/retry-model",
                         **{budget_key[adapter]: "high", "capacity_retry": 1}))
                 for resolved in (profile, role, explicit, capacity, pin, pin_capacity):
                     self.assertEqual(resolved["context_window"], "600000")
@@ -455,22 +426,13 @@ class ModelProfileTest(unittest.TestCase):
         self.assertEqual(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "600000")
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], "/runtime/claude")
         self.assertEqual(env["CLAUDE_HOOK_SETTINGS"], '{"PreToolUse":["user-guard"]}')
-    def test_opencode_live_conf_collapses_deep_onto_balanced_deep_and_names_it(self):
-        # 2026-09-30 사용자 결정: OpenCode declares no deep tier ("do not use it
-        # for deep work"), so `deep` resolves onto balanced-deep and the
-        # per-profile granularity key says so; balanced-deep itself is exact.
+    def test_opencode_shipped_deep_is_off_and_balanced_deep_is_exact(self):
         conf = ROOT / "adapters" / "opencode" / "config" / "models.conf"
         balanced = PROFILE.resolve_profile("opencode", conf, "balanced-deep")
-        self.assertEqual(balanced["tier"], "balanced-deep")
-        config = PROFILE.load_config(conf)
-        expected_model = PROFILE.resolve_profile_values("opencode", config, "balanced-deep")["model"]
-        self.assertEqual(balanced["model"], expected_model)
-        self.assertEqual(balanced["granularity"], "full")
-
-        deep = PROFILE.resolve_profile("opencode", conf, "deep")
-        self.assertEqual(deep["tier"], "balanced-deep")
-        self.assertEqual(deep["model"], balanced["model"])
-        self.assertEqual(deep["granularity"], "collapsed-deep-to-balanced-deep")
+        self.assertEqual((balanced["model"], balanced["budget"], balanced["granularity"]),
+                         ("opencode-go/muse-ember-1.1", "max", "full"))
+        with self.assertRaises(PROFILE.ProfileNotSet):
+            PROFILE.resolve_profile("opencode", conf, "deep")
         self.assertNotIn("CFG_TIER_DEEP_MODEL", PROFILE.load_config(conf))
 
     def test_per_profile_granularity_key_supports_typed_demotion(self):
@@ -583,6 +545,10 @@ class TopExceptionProfileTest(unittest.TestCase):
         for adapter in ("claude", "codex", "opencode"):
             with self.subTest(adapter=adapter):
                 config = PROFILE.load_config(ROOT / "adapters" / adapter / "config" / "models.conf")
+                if adapter == "opencode":
+                    with self.assertRaises(PROFILE.ProfileNotSet):
+                        PROFILE.resolve_profile_values(adapter, config, "top")
+                    continue
                 resolved = PROFILE.resolve_profile(
                     adapter, ROOT / "adapters" / adapter / "config" / "models.conf", "top")
                 declared = declared_point(config, "top")
@@ -934,6 +900,168 @@ class RepeatEscalationTest(unittest.TestCase):
                     self.assertRaises(PROFILE.ModelProfileError) as refused:
                 PROFILE.selection_receipt(argparse.Namespace(**{**vars(args), "profile_escalated_from": None}))
             self.assertEqual(refused.exception.reason, "profile-selection-mismatch")
+
+
+class ReviewModelChoiceTest(unittest.TestCase):
+    """Independent review needs another model, not another harness: usage orders the harnesses,
+    and a review whose head would judge with its producer's model changes the model first."""
+
+    CONFIGS = {adapter: PROFILE.load_config(ROOT / "adapters" / adapter / "config" / "models.conf")
+               for adapter in ("claude", "codex", "opencode")}
+
+    def model(self, adapter, profile):
+        return PROFILE.resolve_profile_values(adapter, self.CONFIGS[adapter], profile)["model"]
+
+    def choose(self, order, profile, producers, **kwargs):
+        return PROFILE.review_model_choice(order, profile, producers,
+                                           config_for=lambda adapter: self.CONFIGS[adapter], **kwargs)
+
+    def test_a_distinct_model_keeps_the_usage_first_harness(self):
+        choice = self.choose(["codex", "claude"], "balanced-deep", [self.model("claude", "balanced")])
+        self.assertEqual((choice["harness"], choice["status"], choice["profile"]), ("codex", "distinct", None))
+
+    def test_the_same_model_turns_to_another_model_of_the_same_harness(self):
+        producer = self.model("claude", "balanced-deep")
+        choice = self.choose(["claude", "codex"], "balanced-deep", [producer])
+        self.assertEqual((choice["harness"], choice["status"]), ("claude", "rotated"))
+        self.assertNotEqual(choice["model"], producer)
+        self.assertIn(choice["profile"], ("balanced", "light"))
+
+    def test_without_another_model_the_next_harness_takes_it(self):
+        # Codex balanced and light share one model in the shipped config: a codex light review of a
+        # codex balanced producer has no other codex model below it.
+        producer = self.model("codex", "balanced")
+        self.assertEqual(self.model("codex", "light"), producer)
+        choice = self.choose(["codex", "claude"], "light", [producer])
+        self.assertEqual((choice["harness"], choice["status"], choice["profile"]), ("claude", "moved", None))
+        self.assertNotEqual(choice["model"], producer)
+
+    def test_with_no_other_model_anywhere_it_runs_the_same_model_and_says_so(self):
+        producer = self.model("codex", "balanced")
+        for order, movable in ((["codex"], None), (["codex", "claude"], lambda name: False)):
+            with self.subTest(order=order):
+                choice = self.choose(order, "light", [producer], movable=movable)
+                self.assertEqual((choice["harness"], choice["status"], choice["model"]),
+                                 ("codex", "same-model", producer))
+
+    def test_a_rotation_out_of_usage_moves_on(self):
+        producer = self.model("claude", "balanced-deep")
+        choice = self.choose(["claude", "codex"], "balanced-deep", [producer],
+                             rotation_limited=lambda adapter, candidate: adapter == "claude")
+        self.assertEqual((choice["harness"], choice["status"]), ("codex", "moved"))
+
+    def test_nothing_is_compared_without_a_producer_model_or_for_a_selected_top(self):
+        self.assertIsNone(self.choose(["claude"], "balanced-deep", []))
+        self.assertIsNone(self.choose(["claude"], "top", [self.model("claude", "deep")]))
+        self.assertIsNone(self.choose([], "deep", ["opus"]))
+
+    def test_the_rotation_also_avoids_every_producer_model(self):
+        config = dict(self.CONFIGS["claude"])
+        sonnet = self.model("claude", "balanced")
+        result = PROFILE.pair_model_rotation("claude", config, "deep", self.model("claude", "deep"),
+                                             avoid_models=[sonnet])
+        self.assertIsNotNone(result)
+        self.assertNotIn(result["model"], (sonnet, self.model("claude", "deep")))
+
+    def test_one_model_under_two_provider_routes_is_the_same_model(self):
+        # OpenCode serves one model under `opencode` and `opencode-go` (its catalog gives both the
+        # same family, release and limits); a bare name is that model too.
+        self.assertTrue(PROFILE.same_model("opencode/muse-ember-1.1-free", ["opencode-go/muse-ember-1.1-free"]))
+        self.assertTrue(PROFILE.same_model("openai/gpt-6.2-sol", ["gpt-6.2-sol"]))
+        self.assertFalse(PROFILE.same_model("opencode-go/muse-spark-1.3-contributor", ["opencode-go/muse-ember-1.1-free"]))
+        self.assertFalse(PROFILE.same_model("", [""]))
+        choice = PROFILE.review_model_choice(
+            ["opencode"], "light", ["opencode/" + PROFILE.model_identity(self.model("opencode", "light"))],
+            config_for=lambda adapter: self.CONFIGS[adapter])
+        self.assertNotEqual(choice["status"], "distinct")
+
+    def plan(self, legs):
+        return PROFILE.review_rotation_plan(legs, config_for=lambda adapter: self.CONFIGS[adapter])
+
+    def test_a_selected_top_leg_keeps_its_tier_in_the_plan(self):
+        top = self.model("claude", "top")
+        for legs in ([{"id": "r", "harness": "claude", "profile": "top", "index": 0, "producers": [top]}],
+                     [{"id": "r", "harness": "claude", "profile": "top", "index": 0, "producers": [top]},
+                      {"id": "a", "harness": "codex", "profile": "light", "index": 1, "producers": [top]}]):
+            with self.subTest(width=len(legs)):
+                entry = self.plan(legs)["r"]
+                self.assertEqual((entry["status"], entry["candidate"]), ("same-model-selected", None))
+        self.assertIsNone(self.choose(["claude"], "top", [top]))
+
+    def test_a_turn_goes_one_model_down_at_most(self):
+        # Two Claude `deep` legs on the producer's opus: one turns to sonnet, the one model a step
+        # down; the other keeps opus and says so -- no review falls to haiku.
+        opus, sonnet = self.model("claude", "deep"), self.model("claude", "balanced")
+        for second in ("deep", "balanced-deep"):
+            with self.subTest(second=second):
+                legs = [{"id": "r", "harness": "claude", "profile": "deep", "index": 0, "producers": [opus]},
+                        {"id": "a", "harness": "claude", "profile": second, "index": 1, "producers": [opus]}]
+                plan = self.plan(legs)
+                self.assertEqual((plan["a"]["status"], plan["a"]["candidate"]["model"]), ("pair", sonnet))
+                self.assertEqual((plan["r"]["status"], plan["r"]["candidate"]), ("same-model", None))
+                # the same plan from the other order: every reader agrees
+                self.assertEqual(self.plan(list(reversed(legs))), plan)
+        self.assertIsNone(PROFILE.pair_model_rotation("claude", self.CONFIGS["claude"], "deep", opus,
+                                                      avoid_models=[sonnet], one_step=True))
+        self.assertIsNotNone(PROFILE.pair_model_rotation("claude", self.CONFIGS["claude"], "deep", opus,
+                                                         avoid_models=[sonnet]))
+
+    def test_the_record_follows_the_model_that_runs(self):
+        record = PROFILE.review_same_model_record
+        base = {"producer_models": ["opus"], "sealed_profile": "deep"}
+        self.assertEqual(record({**base, "status": "rotated"}, "sonnet"), None)
+        self.assertEqual(record({**base, "status": "same-model", "searched": True}, "opus"),
+                         {"model_diversity": "same-model", "model_diversity_from": "deep/opus"})
+        for pair, expected in (({"status": "target-limited", "searched": True}, "same-model"),
+                               ({"status": "same-model-selected", "selected": True}, "same-model-selected"),
+                               ({"status": "explicit-model", "selected": True}, "same-model-selected"),
+                               ({"status": "explicit-model", "selected": False}, "same-model-unchecked"),
+                               ({"status": "unverified-kept-sealed"}, "same-model-unchecked")):
+            with self.subTest(pair=pair):
+                self.assertEqual(record({**base, **pair}, "opus")["model_diversity"], expected)
+        # a same-model status the actual model does not bear out is not kept
+        self.assertEqual(record({**base, "status": "same-model"}, "sonnet")["model_diversity"], "distinct")
+        self.assertIsNone(record({"status": "same-model"}, "opus"))
+        self.assertIsNone(record(None, "opus"))
+
+    def test_a_pair_without_a_producer_keeps_the_sibling_rule(self):
+        legs = [{"id": "p", "harness": "claude", "profile": "deep", "index": 0, "producers": []},
+                {"id": "q", "harness": "claude", "profile": "balanced-deep", "index": 1, "producers": []}]
+        plan = self.plan(legs)
+        expected = PROFILE.pair_model_rotation("claude", self.CONFIGS["claude"], "balanced-deep",
+                                               self.model("claude", "deep"))
+        self.assertEqual((plan["q"]["status"], plan["q"]["candidate"]), ("pair", expected))
+        self.assertEqual(plan["p"]["status"], "distinct")
+
+    def test_the_producer_is_the_predecessor_or_the_one_shot_owner(self):
+        team = {"route_id": "rt-team", "nodes": [
+            {"id": "execute", "kind": "pipeline-stage"},
+            {"id": "impl-review", "kind": "review-worker", "depends_on": ["execute"]},
+            {"id": "closure", "kind": "review-worker", "depends_on": ["impl-review"]}]}
+        solo = {"route_id": "rt-solo", "nodes": [
+            {"id": "impl-review", "kind": "review-worker", "depends_on": []},
+            {"id": "one-shot", "kind": "capability-owner", "worker_type": "owner",
+             "depends_on": ["impl-review"]}]}
+        unit = {"route_id": "rt-unit", "nodes": [{"id": "review", "kind": "review-worker"}]}
+        self.assertEqual(PROFILE.review_producer_nodes(team, team["nodes"][1]), ["execute"])
+        self.assertEqual(PROFILE.review_producer_nodes(team, team["nodes"][2]), [])
+        self.assertEqual(PROFILE.review_producer_nodes(team, team["nodes"][0]), [])
+        self.assertEqual(PROFILE.review_producer_nodes(solo, solo["nodes"][0]), ["one-shot"])
+        self.assertEqual(PROFILE.review_producer_nodes(unit, unit["nodes"][0]), [])
+
+    def test_the_producer_model_is_its_latest_registered_run(self):
+        route = {"route_id": "rt-team", "route_hash": "sha256:team", "nodes": [
+            {"id": "execute", "kind": "pipeline-stage"},
+            {"id": "impl-review", "kind": "review-worker", "depends_on": ["execute"]}]}
+        row = ("2026-12-16T00:00:0{n}Z\t{status}\t/w\t/w\tslug-{n}\troute_id=rt-team,route_node=execute,"
+               "attempt_id=att-{n},launch_started=1,harness=codex,model={model}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = Path(tmp) / "jobs.log"
+            jobs.write_text(row.format(n=1, status="done", model="gpt-6.1-sol")
+                            + row.format(n=2, status="done", model="gpt-6-luna"), encoding="utf-8")
+            self.assertEqual(PROFILE.review_producer_models(route, route["nodes"][1], jobs), ["gpt-6-luna"])
+            self.assertEqual(PROFILE.review_producer_models(route, route["nodes"][0], jobs), [])
+            self.assertEqual(PROFILE.review_producer_models(route, route["nodes"][1], Path(tmp) / "absent"), [])
 
 
 class FrameTierLadder(unittest.TestCase):

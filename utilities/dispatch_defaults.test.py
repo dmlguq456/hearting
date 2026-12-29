@@ -377,7 +377,7 @@ class DispatchDefaultsV3Tests(unittest.TestCase):
         config = self.config()
         config["allocation"]["owner_order"] = ["claude", "opencode", "codex"]
         config["harnesses"]["enabled"] = ["claude", "opencode"]
-        # W1: a band naming a disabled harness; W2: a harness in two bands.
+        # A band naming a disconnected harness is no finding; W2: a harness in two bands.
         config["profiles"]["deep"]["primary"] = ["claude", "codex"]
         config["profiles"]["deep"]["relief"] = ["claude"]
         # W5: a profile holding no enabled harness at all.
@@ -385,19 +385,16 @@ class DispatchDefaultsV3Tests(unittest.TestCase):
             "primary": ["codex"], "relief": [], "last_resort": [],
             "promote_relief_below": 0,
         }
-        # W6: affinity / depth_affinity / harness_weights naming a disabled harness.
+        # Affinity / depth_affinity / harness_weights naming it are kept rows too.
         config["capabilities"] = {"autopilot-code": {"execute": "codex"}}
         config["allocation"]["depth_affinity"] = {"owner": "codex", "worker": "claude"}
         config["allocation"]["harness_weights"] = {"codex": 0.5, "opencode": 0.3}
         self.assertEqual(D.validate(config, capmap), [])
         warnings = D.policy_warnings(config)
         joined = "\n".join(warnings)
-        self.assertIn("profiles.deep.primary names disabled harness 'codex': ignored", joined)
         self.assertIn("repeats 'claude' in primary and relief", joined)
         self.assertIn("profiles.mini holds no enabled harness", joined)
-        self.assertIn("affinity autopilot-code.execute targets disabled harness 'codex'", joined)
-        self.assertIn("allocation.depth_affinity.owner names disabled harness 'codex'", joined)
-        self.assertIn("allocation.harness_weights.codex names a disabled harness", joined)
+        self.assertNotIn("codex", joined)
         normalized = D.normalize_policy(config)
         self.assertEqual(normalized["profiles"]["deep"]["primary"], ["claude"])
         self.assertEqual(normalized["profiles"]["deep"]["relief"], [])
@@ -665,7 +662,7 @@ class DropOptionalCellTests(unittest.TestCase):
                               text=True, capture_output=True)
 
     def test_the_same_error_twice_drops_each_named_entry_and_keeps_its_sibling(self):
-        keys = "allocation.depth_affinity keys must be a subset of owner and worker"
+        keys = "allocation.depth_affinity keys must be owner, worker or a kind of work"
         config, ignored, _ = self.load("  depth_affinity:\n    owner: claude\n    owne: codex\n    workre: opencode\n")
         self.assertEqual(config["allocation"]["depth_affinity"], {"owner": "claude"})
         self.assertEqual(ignored, [f"allocation.depth_affinity.owne ignored: {keys}",
@@ -947,6 +944,35 @@ class DispatchDefaultsV4Tests(unittest.TestCase):
         self.assertEqual(D.user_config_path({"XDG_CONFIG_HOME": "/cfg"}),
                          "/cfg/hearting/dispatch-defaults.yaml")
 
+    def test_a_worker_reads_the_named_files_and_saves_none_of_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chosen, usual = root / "chosen.yaml", root / "cfg/hearting/dispatch-defaults.yaml"
+            private = root / "worker/runtime/config/hearting/dispatch-defaults.yaml"
+            for path in (chosen, usual):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("person\n", encoding="utf-8")
+            named = {"XDG_CONFIG_HOME": str(root / "cfg"), "HEARTING_WORKER_HOME": str(root / "worker"),
+                     D.USER_CONFIG_SOURCES_ENV: json.dumps([str(chosen), str(usual)])}
+            unnamed = {key: value for key, value in named.items() if key != D.USER_CONFIG_SOURCES_ENV}
+            alias = root / "alias.yaml"
+            alias.symlink_to(chosen)
+            for env in (named, unnamed, {**named, D.USER_CONFIG_SOURCES_ENV: "not json"}):
+                for path in (usual, *((chosen, alias) if env is named else ())):
+                    self.assertEqual(D.save_path(path, env), str(private))
+            self.assertEqual(D.default_config_path(named), str(chosen))
+            self.assertEqual(D.default_config_path(unnamed), str(usual))
+            chosen.unlink()
+            self.assertEqual(D.default_config_path(named), str(usual))
+            private.parent.mkdir(parents=True)
+            private.write_text("worker\n", encoding="utf-8")
+            self.assertEqual(D.default_config_path(named), str(private))
+            self.assertEqual(D.user_config_sources(named), [str(chosen), str(usual)])
+            elsewhere = root / "elsewhere/hearting/dispatch-defaults.yaml"
+            self.assertEqual(D.save_path(elsewhere, named), str(elsewhere))
+            person = {key: value for key, value in named.items() if key != "HEARTING_WORKER_HOME"}
+            self.assertEqual(D.save_path(usual, person), str(usual))
+
     def test_v4_config_validates_and_still_answers_v3_shaped_queries(self):
         config = self.v4_config()
         self.assertEqual(D.validate(config, self.capmap), [])
@@ -961,7 +987,7 @@ class DispatchDefaultsV4Tests(unittest.TestCase):
         self.assertNotIn("steward", config)
         self.assertEqual(D.query_confirmation_mode(config), "hybrid")
         self.assertEqual(D.query_steward_child_permission_mode(config), "bypass")
-        self.assertEqual(D.query_small_work_confirmation(config), "notice")
+        self.assertEqual(D.query_small_work_confirmation(config), "card")
 
     def test_worker_account_is_optional_and_queries_only_the_named_harness(self):
         config = self.v4_config()
@@ -1028,14 +1054,17 @@ class DispatchDefaultsV4Tests(unittest.TestCase):
         self.assertEqual(D.validate(config, self.capmap), [])
         self.assertEqual(D.query_confirmation_mode(config), "hybrid")
         self.assertEqual(D.query_small_work_confirmation(config), "notice")
+        config["confirmation"] = {"mode": "hybrid"}
+        self.assertEqual(D.validate(config, self.capmap), [])
+        self.assertEqual(D.query_small_work_confirmation(config), "card")
         config["confirmation"] = {"small_work": "never"}
         errors = D.validate(config, self.capmap)
         self.assertTrue(any("confirmation.small_work must be one of" in e for e in errors), errors)
-        self.assertEqual(D.query_small_work_confirmation(config), "notice")
+        self.assertEqual(D.query_small_work_confirmation(config), "card")
         shipped = D.parse_yaml_subset(
             (Path(D.__file__).resolve().parents[1] / "profiles" / "dispatch-defaults.yaml").read_text(encoding="utf-8")
         )
-        self.assertEqual(D.query_small_work_confirmation(shipped), "notice")
+        self.assertEqual(D.query_small_work_confirmation(shipped), "card")
 
     def test_absent_config_defaults(self):
         self.assertEqual(D.query_confirmation_mode({}), "hybrid")
@@ -1370,6 +1399,19 @@ class D5CurrentEnabledTest(unittest.TestCase):
                     path.write_text(text)
                 with mock.patch.dict(os.environ, {"DISPATCH_DEFAULTS_CONFIG": str(path)}), self.assertRaises(D.DefaultsConfigError):
                     D.current_enabled_harnesses()
+
+
+# These subclasses reuse the parent's fixture for their own tests and override none of its
+# setUp, tearDown, class attributes or helpers: the inherited tests would only run again.
+for _klass, _parent in (
+    (TopExceptionPolicyTest, DispatchDefaultsV3Tests),
+    (NoProgressDefaultsTests, DispatchDefaultsV3Tests),
+):
+    for _name in dir(_parent):
+        if _name.startswith("test") and callable(getattr(_parent, _name)) and _name not in _klass.__dict__:
+            setattr(_klass, _name, None)
+del _klass, _parent, _name  # a module-level class alias would be collected again
+
 
 if __name__ == "__main__":
     unittest.main()

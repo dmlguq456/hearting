@@ -205,6 +205,22 @@ class CommitPolicyTest(unittest.TestCase):
         self.assertIn(f"gh pr create --base main --head fx --body-file {output_dir}/dev_logs/pr-description.md",
                       commands)
         self.assertFalse(any("force" in command for command in commands))
+        # A replacement owner publishes the branch its predecessor was sealed with, whatever a
+        # worker left checked out, and nothing when that seal published nothing.
+        linked = ["git", "-C", str(self.linked), "checkout", "-q"]
+        for moved in (["-b", "moved"], ["--detach"]):
+            subprocess.run([*linked, *moved], check=True)
+            with self.subTest(moved=moved):
+                for sealed, expected in (("fx", scope), ("", None), ("main", None)):
+                    self.assertEqual(commit_policy.task_publish_scope(argparse.Namespace(
+                        **vars(args), sealed_publish_branch=sealed)), expected)
+                current = commit_policy.task_publish_scope(args)
+                self.assertEqual(current and current["branch"], None if moved == ["--detach"] else "moved")
+        subprocess.run([*linked, "fx"], check=True)
+        self.assertEqual(commit_policy.published_branch(commands), "fx")
+        self.assertEqual(commit_policy.published_branch(["git status"]), "")
+        self.assertIsNone(commit_policy.published_branch(
+            [*commands, "git push origin HEAD:refs/heads/other"]))
         context = {"route_file": str(route_file), "route_id": route["route_id"],
                    "route_hash": route["route_hash"], "worktree": str(self.linked),
                    "capability": "autopilot-code", "artifact_root": route["artifact_root"]}
@@ -252,10 +268,7 @@ class CommitPolicyTest(unittest.TestCase):
         write_route()
         self.assertIsNone(commit_policy.task_publish_scope(args))
 
-    def test_codex_launcher_network_projection_is_the_owner_rule(self):
-        # RV-PR1474 P2-1, regressed on the real launcher projection: a depth-1
-        # owner has network whatever its capability or entry scope; a depth-2
-        # worker, a read-only owner and an owner mid-merge do not.
+    def test_codex_launcher_projects_network_for_depth_one_units(self):
         import importlib.util
         from route_identity import route_hash, route_id_from_hash
         spec = importlib.util.spec_from_file_location(
@@ -268,15 +281,18 @@ class CommitPolicyTest(unittest.TestCase):
         output_dir = self.primary / "cycle" / "artifacts"
         output_dir.mkdir(parents=True, exist_ok=True)
         route_file = Path(self._tmp.name) / "network-route.json"
-        rows = []
-        for capability, scope, depth, worker, sandbox in (
-            ("autopilot-code", "report", 1, "owner", "workspace-write"),
-            ("autopilot-code", "complete", 1, "owner", "workspace-write"),
-            ("audit", None, 1, "owner", "workspace-write"),
-            ("audit", None, 2, "stage", "workspace-write"),
-            ("audit", None, 1, "owner", "read-only"),
+        for capability, scope, depth, worker, sandbox, network in (
+            ("autopilot-code", "report", 1, "owner", "workspace-write", True),
+            ("autopilot-code", "complete", 1, "owner", "workspace-write", True),
+            ("audit", None, 1, "owner", "workspace-write", True),
+            ("unit", None, 1, "support", "workspace-write", True),
+            ("unit", None, 1, "review", "workspace-write", True),
+            ("unit", None, 2, "support", "workspace-write", False),
+            ("unit", None, 1, "support", "read-only", False),
+            ("audit", None, 2, "stage", "workspace-write", False),
+            ("audit", None, 1, "owner", "read-only", False),
             # A publication scope adds no network of its own.
-            ("autopilot-code", "complete", 1, "owner", "read-only"),
+            ("autopilot-code", "complete", 1, "owner", "read-only", False),
         ):
             route = {"schema_version": 2, "capability": capability,
                      "requested_intensity": "quick", "effective_intensity": "quick",
@@ -292,20 +308,23 @@ class CommitPolicyTest(unittest.TestCase):
                                    worker_type=worker, intensity="quick", sandbox=sandbox,
                                    gpu_execution_scope=False, owner_route_binding=None,
                                    route_id=None, route_hash=None)
-            rows.append(codex.nested_headless_network_enabled(args))
-            if scope == "complete":
-                self.assertTrue(commit_policy.runtime_permission_projection(args)["task_publish_scope"])
+            with self.subTest(capability=capability, scope=scope, depth=depth, worker=worker, sandbox=sandbox):
+                self.assertEqual(codex.nested_headless_network_enabled(args), network)
+                if scope == "complete":
+                    self.assertTrue(commit_policy.runtime_permission_projection(args)["task_publish_scope"])
         git_dir = commit_policy.worktree_git_dirs(self.linked)[0]
-        (git_dir / "MERGE_HEAD").write_text("fixture\n", encoding="utf-8")
-        try:
-            merge = SimpleNamespace(worktree=str(self.linked), dispatch_depth=1, worker_type="owner",
-                                    intensity="quick", sandbox="workspace-write",
-                                    gpu_execution_scope=False)
-            rows.append(codex.nested_headless_network_enabled(merge))
-            self.assertEqual(codex.effective_runtime_sandbox(merge), "read-only")
-        finally:
-            (git_dir / "MERGE_HEAD").unlink(missing_ok=True)
-        self.assertEqual(rows, [True, True, True, False, False, False, False])
+        for marker in ("MERGE_HEAD", "rebase-merge", "CHERRY_PICK_HEAD"):
+            (git_dir / marker).touch()
+            try:
+                for worker in ("owner", "support", "review"):
+                    with self.subTest(worker=worker, marker=marker):
+                        args = SimpleNamespace(worktree=str(self.linked), dispatch_depth=1, worker_type=worker,
+                                               intensity="quick", sandbox="workspace-write",
+                                               gpu_execution_scope=False)
+                        self.assertFalse(codex.nested_headless_network_enabled(args))
+                        self.assertEqual(codex.effective_runtime_sandbox(args), "read-only")
+            finally:
+                (git_dir / marker).unlink()
 
     def test_unreadable_git_state_keeps_the_projection_fail_closed(self):
         owner = self.args("owner", dispatch_depth=1)
@@ -330,10 +349,7 @@ class CommitPolicyTest(unittest.TestCase):
         with mock.patch.object(commit_policy, "runtime_permission_projection", return_value=changed):
             with self.assertRaises(Exception) as raised:
                 commit_policy.assert_launch_permission_projection(owner)
-        self.assertEqual(raised.exception.reason, "runtime-permission-projection-changed")
-        self.assertIn("axis=git_state_known", raised.exception.detail)
-        self.assertIn("predecessor=True", raised.exception.detail)
-        self.assertIn("candidate=False", raised.exception.detail)
+        self.assertEqual(raised.exception.reason, "git-state-unreadable")
         self.assertIn("child_spawned=0", raised.exception.detail)
 
     def test_git_marker_and_unknown_to_known_transitions_fail_before_spawn(self):
@@ -355,9 +371,88 @@ class CommitPolicyTest(unittest.TestCase):
         self.assertFalse(unknown["git_state_known"])
         with self.assertRaises(Exception) as restored:
             commit_policy.assert_launch_permission_projection(owner)
-        self.assertIn("axis=git_state_known", restored.exception.detail)
-        self.assertIn("predecessor=False", restored.exception.detail)
-        self.assertIn("candidate=True", restored.exception.detail)
+        self.assertEqual(restored.exception.reason, "git-state-unreadable")
+
+    def publishing_owner(self):
+        """An owner whose sealed route lets it publish the linked worktree's branch."""
+        from route_identity import route_hash, route_id_from_hash
+        base = Path(self._tmp.name)
+        subprocess.run(["git", "-C", str(self.primary), "remote", "add", "origin",
+                        str(base / "origin.git")], check=True)
+        route = {"capability": "autopilot-code", "cwd": str(self.linked),
+                 "artifact_root": str(base / "reports")}
+        route["route_hash"] = route_hash(route)
+        route["route_id"] = route_id_from_hash(route["route_hash"])
+        route_file = base / "route.json"
+        route_file.write_text(json.dumps(route), encoding="utf-8")
+        return self.args("owner", dispatch_depth=1, route_file=str(route_file),
+                         artifact_output_dir=str(base / "reports" / "cycle" / "artifacts"))
+
+    def git_that(self, word, fault, *, once=True):
+        """Run real git, except where the command holds `word`: take 6 seconds, or exit 128."""
+        real, seen = subprocess.run, []
+
+        def run(command, *a, **kwargs):
+            if word in command and not (once and seen):
+                seen.append(command)
+                if fault == "fail":
+                    if kwargs.get("check"):
+                        raise subprocess.CalledProcessError(128, command, "", "fatal: unable to read")
+                    return subprocess.CompletedProcess(command, 128, "", "fatal: unable to read")
+                if kwargs.get("timeout") is not None and kwargs["timeout"] < 6:
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return real(command, *a, **kwargs)
+
+        return mock.patch.object(commit_policy.subprocess, "run", run)
+
+    def test_a_slow_first_git_read_keeps_the_publication_scope(self):
+        owner = self.publishing_owner()
+        for word in ("symbolic-ref", "rev-parse", "get-url"):
+            with self.subTest(word=word), self.git_that(word, "slow"):
+                captured = commit_policy.capture_launch_permission_projection(owner)
+                self.assertEqual(commit_policy.assert_launch_permission_projection(owner), captured)
+                self.assertEqual(captured["task_publish_scope"]["branch"], "fx")
+
+    def test_git_that_was_not_read_is_named_unreadable_not_changed(self):
+        owner = self.publishing_owner()
+        for word in ("--git-dir", "symbolic-ref", "--verify", "get-url"):
+            for once in (True, False):
+                with self.subTest(word=word, once=once), self.git_that(word, "fail", once=once):
+                    commit_policy.capture_launch_permission_projection(owner)
+                    if word == "--git-dir" and not once:  # found by neither reading: read-only, not refused
+                        self.assertTrue(commit_policy.assert_launch_permission_projection(owner)["observation_only"])
+                        continue
+                    with self.assertRaises(Exception) as raised:
+                        commit_policy.assert_launch_permission_projection(owner)
+                    self.assertEqual(raised.exception.reason, "git-state-unreadable")
+                    self.assertIn("fatal: unable to read", raised.exception.detail)
+        # A branch that really moved is still a changed permission.
+        commit_policy.capture_launch_permission_projection(owner)
+        subprocess.run(["git", "-C", str(self.linked), "checkout", "-q", "-b", "moved"], check=True)
+        with self.assertRaises(Exception) as moved:
+            commit_policy.assert_launch_permission_projection(owner)
+        self.assertEqual(moved.exception.reason, "runtime-permission-projection-changed")
+        self.assertIn("axis=task_publish_scope", moved.exception.detail)
+
+    def test_a_checkout_git_cannot_open_still_launches_read_only(self):
+        folder = Path(self._tmp.name) / "broken"
+        folder.mkdir()
+        (folder / ".git").write_text(f"gitdir: {folder.parent / 'nowhere'}\n", encoding="utf-8")
+        for worker_type in ("review", "stage", "owner"):
+            with self.subTest(worker_type=worker_type):
+                args = self.args(worker_type, folder, dispatch_depth=1)
+                captured = commit_policy.capture_launch_permission_projection(args)
+                self.assertEqual([captured[key] for key in ("git_state_known", "observation_only", "may_commit",
+                                                            "task_publish_scope")], [False, True, False, None])
+                self.assertEqual(commit_policy.assert_launch_permission_projection(args), captured)
+
+    def test_a_folder_without_git_is_read_as_no_repository(self):
+        folder = Path(self._tmp.name) / "plain"
+        folder.mkdir()
+        owner = self.args("owner", folder, dispatch_depth=1)
+        captured = commit_policy.capture_launch_permission_projection(owner)
+        self.assertFalse(captured["git_state_known"])
+        self.assertEqual(commit_policy.assert_launch_permission_projection(owner), captured)
 
     def test_merge_state_keeps_owner_in_observation_mode(self):
         git = ["git", "-C", str(self.linked)]

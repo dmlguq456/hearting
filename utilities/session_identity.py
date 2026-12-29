@@ -207,6 +207,40 @@ def _native_identity(env) -> SessionIdentity:
     return SessionIdentity()
 
 
+# The memory entity naming the session that wrote an obligation record:
+# ``maker-session:<harness>:<session id>``. The memory write leaves it, the steward
+# check reads it; it names a window, never a shared identifier between records.
+MAKER_PREFIX = "maker-session:"
+
+
+def maker_entity(harness: str, session_id: str) -> str:
+    """The entity for ``session_id``, or "" when either part is unknown."""
+    if harness not in session_env() or not session_id or session_id == "-" or session_id.startswith("unknown-"):
+        return ""
+    return f"{MAKER_PREFIX}{harness}:{session_id}"
+
+
+def current_maker_entity(environ=None) -> str:
+    """The entity for the session running this command (its root session), or ""."""
+    found = identity(environ)
+    return maker_entity(found.harness, found.session_id) if found.known else ""
+
+
+def is_maker_entity(item) -> bool:
+    return isinstance(item, str) and item.startswith(MAKER_PREFIX)
+
+
+def maker_of(entities) -> tuple[str, str] | None:
+    """``(harness, session_id)`` the entities name as their writer; None for none or several."""
+    found = set()
+    for item in entities or ():
+        if is_maker_entity(item):
+            harness, _, session_id = item[len(MAKER_PREFIX):].strip().partition(":")
+            if harness and session_id:
+                found.add((harness, session_id))
+    return found.pop() if len(found) == 1 else None
+
+
 def session_label(environ=None, default: str = "operator") -> str:
     """A session id to record as who did something; never a check.
 

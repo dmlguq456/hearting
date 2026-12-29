@@ -66,36 +66,34 @@ the card itself is wrong.
 | `cards-name-only` | The model or author exists in a card but the specific venue/year/metric is not verbatim present | 🟡 caution; reverify externally (web search/fetch) |
 | `external-marker` | The claim is explicitly marked unverified/external in the artifact (`[?]`, `[unverified]`, "not in cards") | 🟡 caution; reverify |
 | `external-reverified` | A 🟡 was confirmed externally with a logged authoritative URL | ✅ allowed post-reverification |
-| `conflict` | A card contains a *different* value (e.g. card "IWAENC 2024" vs claim "IS 2024") | 🔴 fail |
+| `conflict` | A card contains a *different* value (e.g. card "Venue A" vs claim "Venue B") | 🔴 fail |
 | `no-match` | No card contains the claim | 🔴 fail |
 | `ambiguous` | Several candidate cards, no single best match | 🟡 caution |
 | `circular-ref` | Draft and strategy cite each other rather than cards | 🔴 fail (architecture violation) |
 
 ### Verification rules (CRITICAL)
 
-1. **Name-only match is never sufficient.** If a card has only the name and
-   the venue/year/metric is not verbatim, the result is 🟡 — card *existence*
-   alone never verifies a value.
-2. **Circular references are forbidden.** Never use a strategy document's
-   venue-mapping table as ground truth to pass a draft claim; validate draft
-   and strategy each *directly against cards*. (Incident: a wrong venue passed
-   two layers because the strategy checker accepted a name-only match and the
-   draft checker mirrored the strategy.)
-3. **Section-heading context cross-check (MANDATORY).** Cross-check each
-   claim's nearest enclosing section heading (H1–H3) token set against the
-   matched card's classification token set using conflict pairs such as:
-   - {deep learning, neural, DNN} ↔ {classical, statistical, signal
-     processing, non-learning}
-   - {denoising, noise reduction} ↔ {dereverberation, reverb} ↔ {BWE,
-     bandwidth extension} ↔ {GSR, general restoration, universal SE}
-   - {single-task, sub-task} ↔ {universal, multi-task, GSR}
-   On conflict, emit 🔴 (e.g. a classical method silently listed under a
-   deep-learning heading). The seed pairs are a mechanism default; the user's
-   task-taxonomy and preference context lives in
-   `mem profile 05_domain_expertise`.
-4. **A blank beats a wrong fill.** When a claim cannot be verified from cards,
-   recommend an explicit `[?]` placeholder instead of inventing venue, year,
-   task, or metric — hallucinated values accumulate across refinement cycles.
+- **Name-only match is never sufficient.** If a card has only the name and
+  the venue/year/metric is not verbatim, the result is 🟡 — card *existence*
+  alone never verifies a value.
+- **Circular references are forbidden.** Never use a strategy document's
+  venue-mapping table as ground truth to pass a draft claim; validate draft
+  and strategy each *directly against cards*. A name-only match or agreement between the two documents does not establish the value.
+- **Section-heading context cross-check (MANDATORY).** Cross-check each
+  claim's nearest enclosing section heading (H1–H3) token set against the
+  matched card's classification token set using conflict pairs such as:
+  - {deep learning, neural, DNN} ↔ {classical, statistical, signal
+    processing, non-learning}
+  - {denoising, noise reduction} ↔ {dereverberation, reverb} ↔ {BWE,
+    bandwidth extension} ↔ {GSR, general restoration, universal SE}
+  - {single-task, sub-task} ↔ {universal, multi-task, GSR}
+  On conflict, emit 🔴 (e.g. a classical method silently listed under a
+  deep-learning heading). The seed pairs are a mechanism default; the user's
+  task-taxonomy and preference context lives in the delivered domain
+  preferences (`mem bootstrap-context`).
+- **A blank beats a wrong fill.** When a claim cannot be verified from cards,
+  recommend an explicit `[?]` placeholder instead of inventing venue, year,
+  task, or metric — hallucinated values accumulate across refinement cycles.
 
 ### Output — single table, no narrative
 
@@ -115,7 +113,7 @@ Return per `_shared/dual-io.md`; verdict semantics: `no-issues`,
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 ### Memory

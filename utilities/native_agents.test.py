@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
@@ -109,6 +110,10 @@ class SharedRendererTest(unittest.TestCase):
                 agents = native_agents.plan_agents(fmt, shipped_cfg(adapter))
                 self.assertTrue(agents)
                 for agent in agents:
+                    if adapter == "opencode" and agent.name == "deep":
+                        self.assertEqual(agent.reason_code, "profile-not-set")
+                        self.assertFalse((fmt.out_dir / agent.shipped_relpath).exists())
+                        continue
                     self.assertEqual(agent.status, "render", agent)
                     committed = fmt.out_dir / agent.shipped_relpath
                     self.assertEqual(committed.read_text(encoding="utf-8"), agent.body, agent.name)
@@ -124,12 +129,14 @@ class SharedRendererTest(unittest.TestCase):
                 plan = run_plan(adapter, Path(tmp))
                 self.assertEqual(plan["schema"], native_agents.SCHEMA)
                 self.assertEqual(plan["config"]["source"], "shipped")
-                self.assertEqual({row["status"] for row in plan["agents"]}, {"shipped"})
+                self.assertEqual({row["status"] for row in plan["agents"]},
+                                 {"shipped", "withheld"} if adapter == "opencode" else {"shipped"})
                 copy = Path(tmp)
                 write_user_conf(copy, adapter, {})
                 plan = run_plan(adapter, copy)
                 self.assertEqual(plan["config"]["source"], "user")
-                self.assertEqual({row["status"] for row in plan["agents"]}, {"shipped"})
+                self.assertEqual({row["status"] for row in plan["agents"]},
+                                 {"shipped", "withheld"} if adapter == "opencode" else {"shipped"})
 
     def test_codex_pins_only_for_the_provider_that_serves_them(self):
         # PG-52: on another provider Codex refuses a pinned agent it cannot resolve;
@@ -172,7 +179,8 @@ class SharedRendererTest(unittest.TestCase):
             (Path(tmp) / "config.toml").write_text('model_provider = "local_fixture"\n', encoding="utf-8")
             for adapter in ("claude", "opencode"):
                 plan = run_plan(adapter, Path(tmp))
-                self.assertEqual({row["status"] for row in plan["agents"]}, {"shipped"}, adapter)
+                self.assertEqual({row["status"] for row in plan["agents"]},
+                                 {"shipped", "withheld"} if adapter == "opencode" else {"shipped"}, adapter)
 
     def test_legacy_user_copy_keeps_balanced_with_the_derived_model(self):
         for adapter in ADAPTERS:
@@ -222,7 +230,10 @@ class SharedRendererTest(unittest.TestCase):
                 self.assertTrue(plan["agents"])
                 for row in plan["agents"]:
                     self.assertEqual(row["status"], "withheld", row)
-                    self.assertIn("main-session-only", row["reason"])
+                    if adapter == "opencode" and row["name"] == "deep":
+                        self.assertIn("off", row["reason"])
+                    else:
+                        self.assertIn("main-session-only", row["reason"])
                 self.assertIn("deep", rows)
 
     def test_user_models_render_with_the_user_model_in_the_content(self):
@@ -233,6 +244,11 @@ class SharedRendererTest(unittest.TestCase):
                 edits.update({key: "fixture-user-light" for key in LIGHT_KEYS[adapter]})
                 if adapter == "claude":
                     edits["CFG_MODEL_PROFILE_LIGHT"] = "model/fixture-user-light:medium"
+                    edits["CFG_MODEL_PROFILE_BALANCED_DEEP"] = "balanced-deep:high"
+                if adapter in ("codex", "opencode"):
+                    edits.update({"CFG_MODEL_PROFILE_DEEP": "model/fixture-user-deep:high",
+                                  "CFG_MODEL_PROFILE_BALANCED": "model/fixture-user-light:high",
+                                  "CFG_MODEL_PROFILE_LIGHT": "model/fixture-user-light:high"})
                 write_user_conf(home, adapter, edits)
                 plan = run_plan(adapter, home)
                 self.assertEqual(plan["config"]["source"], "user")
@@ -254,7 +270,7 @@ class SharedRendererTest(unittest.TestCase):
                 write_user_conf(home, adapter, {"CFG_NATIVE_AGENT_CATALOG": "deep:deep ghost:light"})
                 rows = by_name(run_plan(adapter, home))
                 self.assertEqual(rows["ghost"]["status"], "skipped")
-                self.assertEqual(rows["deep"]["status"], "shipped")
+                self.assertEqual(rows["deep"]["status"], "withheld" if adapter == "opencode" else "shipped")
                 for gone in ("light", "balanced", "general-purpose"):
                     self.assertNotIn(gone, rows)
 
@@ -275,8 +291,36 @@ class SharedRendererTest(unittest.TestCase):
                 fmt = load_formatter(adapter).FORMAT
                 self.assertEqual((fmt.static_names, fmt.kernel_names), ((), ()))
                 shipped = {path.name for path in (ROOT / "adapters" / adapter / "agents").iterdir()}
-                self.assertEqual({name.split(".")[0] for name in shipped},
-                                 {"balanced", "deep", "general-purpose", "light"})
+                expected = {"balanced", "general-purpose", "light"}
+                if adapter != "opencode":
+                    expected.add("deep")
+                self.assertEqual({name.split(".")[0] for name in shipped}, expected)
+
+    def test_generation_withholds_only_off_profiles_and_removes_stale_files(self):
+        fmt = load_formatter("opencode").FORMAT
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(native_agents, "ROOT", Path(tmp)):
+            conf = fmt.shipped_conf
+            conf.parent.mkdir(parents=True)
+            original = (ROOT / "adapters/opencode/config/models.conf").read_text()
+            conf.write_text(original)
+            stale = fmt.out_dir / fmt.shipped_relpath("deep")
+            stale.parent.mkdir(parents=True)
+            stale.write_text("old")
+            self.assertEqual(native_agents.generate(fmt, True), 1)
+            self.assertEqual(native_agents.generate(fmt, False), 0)
+            self.assertFalse(stale.exists())
+            self.assertEqual(native_agents.generate(fmt, True), 0)
+            conf.write_text(original.replace("CFG_MODEL_PROFILE_DEEP=off",
+                                             "CFG_MODEL_PROFILE_DEEP=model/fixture/deep:high"))
+            self.assertEqual(native_agents.generate(fmt, False), 0)
+            self.assertTrue(stale.exists())
+            conf.write_text(original.replace('CFG_NATIVE_AGENT_CATALOG="general-purpose:balanced light:light deep:deep balanced:balanced"',
+                                             'CFG_NATIVE_AGENT_CATALOG="deep:deep ghost:light"'))
+            self.assertEqual(native_agents.generate(fmt, False), 1)
+            conf.write_text(original.replace("CFG_MODEL_PROFILE_DEEP=off",
+                                             "CFG_MODEL_PROFILE_DEEP=model/fixture/deep:high")
+                            + "\nCFG_MAIN_SESSION_ONLY_MODELS=fixture/deep\n")
+            self.assertEqual(native_agents.generate(fmt, False), 1)
 
 
 if __name__ == "__main__":

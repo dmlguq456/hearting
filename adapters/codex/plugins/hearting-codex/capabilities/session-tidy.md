@@ -11,13 +11,13 @@ This is the portable capability contract for `session-tidy`. It defines runtime-
 | Group | `ops` |
 | Supported modes | `none` |
 | Portable meaning | Write a handoff card; tidy memory; compact the same session. |
-| Argument shape | `[정리] \| 정리만 \| 취소 \| 인계 <받을 세션>` |
+| Argument shape | `[정리] \| 정리만 \| 취소 \| 인계 [받을 세션]` |
 
 ## Invocation Semantics
 
 Whenever a seat card is injected, its fixed header instructs the receiving session to
 start its first reply, before any tool call, with one summary in the user's language,
-about five lines beginning with `원래 목표`, then `진행 중 · 기다리는 결정 · 다음 할 일 · 관련 세션`. Preserve dated `사용자 요구 원문 발췌` and `요구사항·PRD 위치` verbatim; read their card-history source when the bounded card refers to it.
+about five lines beginning with `원래 목표`, then `진행 중 · 기다리는 결정 · 다음 할 일 · 관련 세션`. The user's own words stand verbatim under the goal line, put there by the tool (Card Format below). Preserve `요구사항·PRD 위치` verbatim; read its card-history source when the bounded card refers to it.
 If the user first gives a different instruction instead of continuing, skip the summary
 and follow only that instruction. This guidance survives body truncation within the
 2,400-byte injection limit, including bundled memory references; it is absent from
@@ -50,8 +50,10 @@ commands stay quiet. The advice changes neither the save, the exit code nor the 
 Native compaction does none of this (below).
 
 Native runtime compaction is not a session-tidy invocation. PreCompact adds no
-card instructions; PostCompact records the exact native session's compaction
-boundary only. It creates no card, memory-tidy queue, card request or
+card instructions; for a main session with a declared non-English language it
+adds one line asking for the summary in that language (Claude and OpenCode;
+Codex's PreCompact takes no summary instructions). PostCompact records the exact
+native session's compaction boundary only. It creates no card, memory-tidy queue, card request or
 continuation. Never block compaction or ask the model to repeat its summary.
 Manual session-tidy and handoff behavior below is unchanged by it.
 
@@ -113,8 +115,12 @@ or transport ACK is never compaction evidence. Interrupted observation resumes
 from the same booking without typing either request again.
 
 After successful card persistence and compaction, show only one short localized
-line, such as "쉬는 동안 정리: 카드 저장, 대화 압축". Do not send a status or
-continue prompt, restart work, or show skipped/cancelled attempts. Keep operation
+line, such as "쉬는 동안 정리: 카드 저장, 대화 압축". A booking that ends skipped
+or unconfirmed leaves one such line with its plain reason, such as "쉬는 동안
+정리: 건너뜀(질문·확인 창이 열려 있었습니다)", except for what the person did or
+what made it unnecessary (new input, writing in the input box, a rewritten card, a
+newer booking, an earlier compaction, the switch turned off); a cancel stays
+silent. Do not send a status or continue prompt or restart work. Keep operation
 IDs, byte coverage and long conditions in internal evidence, out of this notice.
 Claude installation manages `idleCompaction:false` independently of normal
 auto-compaction and restores its prior value on uninstall.
@@ -124,8 +130,9 @@ When an exact native identity is available, each session keeps its own card inde
 Every card follows the single Card Format below. Manual cards use the main
 session's conversation; automatic idle cards use the helper's recorded input.
 The core comes first; an automatically selected
-module follows. Dated user wording and PRD locations remain verbatim, including
-in the existing card history when they exceed the bounded display.
+module follows. PRD locations remain verbatim, including in the existing card
+history when they exceed the bounded display. The user's words are not copied
+into a card; the tool shows them from their source.
 
 A manually invoked tidy writes its handoff card and queues memory work in one
 tool call (`utilities/session_tidy.py tidy`), followed by the command's short
@@ -143,15 +150,16 @@ activity frontier and card generation. A late helper never replaces a newer
 manual card or writes after cancellation or new activity. Repeated callbacks
 reuse that same queue and accepted card. Memory application can finish after
 card persistence and does not hold up compaction when it fails. Idle work does not publish its
-internal operation/coverage/undo text as a second user notification. Only the
-saved-card plus native-compaction result emits the short human notice, through
+internal operation/coverage/undo text as a second user notification. Only that
+one result line (saved card plus native compaction, or why it ended without one) emits the short human notice, through
 the existing adapter output and notice receipt handling, with no model turn.
 
 Manual and idle tidy end the same way: one native `/compact` in the same session,
 for Claude, Codex and OpenCode alike. No tidy types `/clear` or `/new`, so the
 session id, its Fleet number, its supervisor role, its native background agents
 and its pending completion notices stay where they are, and the earlier
-conversation stays visible above the compaction. Inside herdr or tmux, `enqueue`
+conversation stays visible above the compaction. Inside herdr or tmux, or in any
+terminal when the session runs inside the Hearting session shell, `enqueue`
 also books that compaction for the calling window (`utilities/session_tidy_clear.py`,
 a detached helper that never waits for the memory tidy): once the turn has ended
 and the window is idle, `utilities/peer-steward.py clear` types `/compact` once,
@@ -160,11 +168,25 @@ notifications do not count), no form is open and the input box reads as empty.
 The compaction counts as confirmed only from that session's own native history
 after the claim (Claude's `compact_boundary` row, Codex's `compacted` row, or the
 session's PostCompact/compaction ledger row); a screen label or transport ACK is
-not evidence. The PostCompact of a booked compaction writes no card and queues
+not evidence. A window with no Herdr or tmux pane is typed by the shell itself
+(`utilities/session_tidy_shell.py`): the same request that types a peer message,
+accepted only while the native rests with an empty box and no unsettled key, with a
+draft put away counting as a draft. The shell reads the text from the booking, and a
+request it refuses types nothing, so the booking is looked at again. Claude's
+continue goes in the same way; Codex and OpenCode keep their own carriers. Rest-time
+(idle) booking still needs a pane or an exact-native seat. The PostCompact of a booked compaction writes no card and queues
 no second memory tidy. A panel host that gives no answer to the screen request
 (`shell-no-answer`, as while it is replaced) is asked again for about a minute (12 looks, 5 seconds
 apart) before the booking ends with that reason; a host that is gone for good answers the same, so the
-two are not told apart, and this also covers the `/compact` step of a rest-time booking. After a confirmed compaction a manual booking asks
+two are not told apart, and this also covers the `/compact` step of a rest-time booking.
+While the shell's own screen holds the keys (`shell-editor-open`: settings, the Fleet explorer
+or a question), a manual booking waits inside its expiry and asks every 15 seconds; `/compact`
+goes in once the screen closes, under the same checks, and a screen that outlasts the booking
+ends it with the one result line naming that screen.
+A manual pane or shell booking uses the same retry when the screen cannot be read
+(`screen-unknown`), rechecking the booking and screen at each attempt. When an
+exact-native seat outside the Hearting shell cannot read its screen, the result
+line says the seat is outside the shell. After a confirmed compaction a manual booking asks
 `utilities/peer-steward.py continue` for the same session inside a window as long as
 the compaction wait (900 seconds from the confirmation). Every ask passes the same checks
 again and sends at most once; nothing already handed to the receiver is asked twice. A
@@ -207,8 +229,8 @@ its claim, the row stays with its carrier and the result line says it cannot be
 taken back and may arrive with the next turn. A continue claim that wrote
 nothing ends `released` in the ledger, even after a cancel or a newer booking,
 and a later settle keeps it so, so the person's own `이어서해` counts as their
-prompt. Outside herdr or tmux the session prints the manual `/compact`
-command. A handoff compacts only the calling window, never the target, and that
+prompt. With no herdr or tmux pane and no Hearting shell window the session prints
+the manual `/compact` command. A handoff compacts only the calling window, never the target, and that
 window does not continue from a card marked as handed off; failed delivery
 preserves the card for normal continuation.
 
@@ -293,14 +315,15 @@ and never rescan conversations on a rendering tick or create another store.
 
 Modes are `정리` (default: compact this session and continue), `정리만` (keep
 this window as it is), `취소` (cancel this window's booked compaction and its
-continue), and `인계 <받을 세션>` (pass the card to an
-already-running peer; only this window may compact). Use
-`python3 $AGENT_HOME/utilities/session_tidy.py tidy`; add `--no-clear` for
+continue), `인계` (hand this seat to a new session and close this one), and
+`인계 <받을 세션>` (pass the card to an already-running peer; only this window
+may compact). Use
+`hearting run session_tidy tidy`; add `--no-clear` for
 `정리만`, `--no-continue` when asked to stop after tidying, and
 `--handoff <받을 세션>` for a peer handoff. Card writing, queueing and optional
 handoff keep their existing one-call behavior. Reply with the command's `say=`
 line; report its `prompted=` line for handoff and do not retry an uncertain send.
-`취소` is `python3 $AGENT_HOME/utilities/session_tidy.py cancel` alone: no card is
+`취소` is `hearting run session_tidy cancel` alone: no card is
 written; reply with its `say=` line.
 
 `정리만` / `--no-clear` saves the card and queues the existing memory work while
@@ -309,31 +332,59 @@ automatic compaction or establish that compaction was avoided.
 A tidy started because of the 500K/700K notice is the default `정리` unless the
 person asked for `정리만`.
 
-A supervisor or user may run the same transfer for a session it names:
-`python3 $AGENT_HOME/utilities/session_tidy.py handoff --from <세션> --kind <하네스>`.
-It names only the source session and the successor harness; the runtime starts
-the successor beside the source, delivers the current card (or, when the card is
-older or missing, the source conversation's transcript location), and records
-the same logical handover. Acceptance and retirement stay the existing ones. A
-working source is handed over immediately; its window closes after the work
-finishes. A start failure leaves no card generation, lineage row, pending
-message, or retry notice. Only live windows are eligible, and the supervisor
-role is not moved. Report the command's one result line.
+When the user says 「인계」 and names no running session, run one command,
+`hearting run session_tidy handoff`, with the card on stdin (`--kind <하네스>`
+only for another harness), reply with its `say=` line and end the turn. Never
+ask whether to close the old window. The runtime opens the successor in this
+window's own cell and delivers the card (or, if older or missing, the
+transcript's location). Once the successor accepts, the routes, supervisor role
+and watches are its own, and the old window closes when it is idle with an empty
+composer and no open form, leaving its cell and name to the successor. The
+successor replies with its accept command's `say=` line, which says why an old
+window is still open; it closes by itself once that clears. If work arrives
+first, run the same command again: the same successor gets the newer card, or a
+new one starts if its window was closed or refused the card. A failed start or a successor closed
+first leaves this session open. `--from <세션> --kind <하네스>` does the same for
+a session a supervisor or user names.
 
 A nonce-bounded idle card request is answered with the card itself
 between the request's marker lines, with no tool call. The turn-end observer
-stores that reply and queues the tidy. For a peer successor at this seat, use
-`peer-steward.py start <name> --kind <harness>`, then the existing tidy command
-with `--no-clear --handoff <name>`. The successor retires the predecessor only
-after its ACK and the predecessor's final idle result, using the existing
-`peer-steward.py retire <predecessor>` flow.
+stores that reply and queues the tidy.
 
 Write the card yourself in the user's language from the conversation already
 held, using the Card Format below. Do not add a classification turn or ask the
 user which format to use. Before real work, reread the complete card, any full
 source it references in card-history, and the PRD current-requirements section.
-Preserve the original goal and dated user wording across generations; append
-new wording without re-summarizing and remove only what the user replaces.
+Preserve the original goal across generations; append new material without
+re-summarizing and remove only what the user replaces. Leave the user's words to the tool.
+Two write modes: rewrite the whole card when it is first written or largely
+changed; when the same work continues and the goal section stands
+unchanged, pass only the changed sections with `--edit` and
+they replace their counterparts in the previous card (untouched sections
+keep their previous bytes; with no previous card `--edit` writes as new).
+The stored card is the complete merged card either way.
+
+The memory worker of a tidy also links new and changed records to existing
+topics and related records, and classifies up to 20 unclassified records of the
+last 21 days, oldest first (memory-system D-90). Topics and candidate links the
+worker infers stay in this machine's local classification tables of memory.db,
+and so do the parts it files records under where the user listed the project's
+parts (`tools/memory/README.md`, "Parts of a project") and the short title it gives
+each record it writes or classifies, a plain line for a person ("Short titles" there);
+records, exchange and delivery do not change, and `mem tidy-undo <batch>
+--classification-only` removes one batch's classification alone. Older
+unclassified records are classified only on an explicit
+`hearting run session_tidy structure` (memory-system D-91): `--dry-run` shows
+the count, `--batches N`/`--batch-size N` (at most 40) set the scope, `--list`
+shows this project's batches with their undo commands, and a worker session is
+refused. Each batch prints one line with `mem tidy-undo <batch>`. With a list of
+parts, the records without a topic come first and get both; the others then get
+their part alone. When neither is left, the batches give the records that have no
+short title one, and nothing else. `--global` does these last two, a part alone
+once the user listed parts for them and then a short title alone, for the records
+of every project, from whichever folder it runs in; they get no topic. A record
+of every project written later needs no command: while one has no part, the next
+tidy's worker files up to ten of them (memory-system D-104).
 
 ### Card Format
 
@@ -356,10 +407,10 @@ role authority, or adapter-specific rule is introduced.
     {"id": "related", "label": "관련 세션", "aliases": ["관련", "Related sessions", "Related"]}
   ],
   "preserved": [
-    {"id": "user_request_quote", "label": "사용자 요구 원문 발췌", "aliases": ["Original user wording", "User request quotes"]},
     {"id": "requirements_prd_location", "label": "요구사항·PRD 위치", "aliases": ["Requirements / PRD location", "PRD location"]}
   ],
   "legacy": [
+    {"id": "user_request_quote", "label": "사용자 요구 원문 발췌", "aliases": ["Original user wording", "User request quotes"]},
     {"id": "today", "label": "오늘 한 일", "aliases": ["Today's work"]},
     {"id": "user_instructions", "label": "사용자 지시", "aliases": ["User instructions"]}
   ],
@@ -375,9 +426,21 @@ role authority, or adapter-specific rule is introduced.
 }
 ```
 
-Put only the chosen module after the five core sections, followed by the dated
-user-request excerpts and PRD location. Unknown work uses the core plus any
-existing preserved excerpts/PRD; it invents no module or missing facts. Keep
+Each time a card is handed on, the tool puts the user's own words right under
+the goal line, read then and never stored in the card: the user's-words section
+(`사용자 말씀`) of the goal document the card or its author's work points at or,
+without one, up to three latest prompts that the author session's own record counts as
+the person's. The hook that records a prompt judges it whole and leaves out a window's
+opening prompt (it may be another agent's launch brief), text that carries another
+session's or a runtime's mark, commands and pasted blocks. Known limit: text another
+agent types straight into the window with no label or trailer has nothing to tell it
+from the person's input, so it counts as the person's. They take at most 2,000 bytes on
+top of the injection limit; a longer section is cut from the end, with the document's
+path there. The writer adds nothing for this.
+
+Put only the chosen module after the five core sections, followed by the PRD
+location. Unknown work uses the core plus any existing PRD location; it
+invents no module or missing facts. Keep
 unique instructions, restrictions, unresolved obligations and failed/interrupted
 work with its actual next action. Keep the source description and comparison
 condition before its identifier, and observed session number, pane and exact
@@ -400,19 +463,22 @@ explicit source reference for the rest. A single oversized quote/path line moves
 source; never split a word, UTF-8 character, path, or line to fill space. A field
 not present in the original is unknown, not invented. Existing history retention
 continues to apply. Old nine-section cards remain readable, including `관련`,
-`오늘 한 일` and `사용자 지시`; no migration or new state store is required.
-The 2,400-byte injection remains a preview with its full-card location and uses
-complete lines too; this changes neither its event nor idle scheduling/compaction.
+`오늘 한 일`, `사용자 지시` and `사용자 요구 원문 발췌`; no migration or new state store is required.
+The 2,400-byte injection, which the tool's goal line and user's words ride on top of,
+remains a preview with its full-card location and uses complete lines too; this changes neither its event nor idle scheduling/compaction.
 
-Continue with the existing enqueue and handoff flow. An ordinary peer message or card grants no successor authority and has no session-tidy accept command. A same-session compaction needs no peer acceptance; earlier confirmed same-seat clears keep their recorded snapshot and handover ledger rows. For a typed cross-seat session-tidy handoff, read the card and referenced documents, then use only the exact receiver command supplied in the sealed handoff body. Explicit acceptance revalidates the native receiver, replays the existing logical record, and retains reply and retirement separately; it does not infer reading from delivery. The retained reply and predecessor retire keep their existing duties and exact identities. Delivery, queue consumption and ACK are receipt facts, not acceptance; the original requester, predecessor, successor, and completion storage identities remain unchanged.
+Continue with the existing enqueue and handoff flow. An ordinary peer message or card grants no successor authority and has no session-tidy accept command. A same-session compaction needs no peer acceptance; earlier confirmed same-seat clears keep their recorded snapshot and handover ledger rows. For a typed cross-seat session-tidy handoff, read the card and referenced documents, then use only the exact receiver command supplied in the sealed handoff body. Explicit acceptance revalidates the native receiver, records the logical transfer (a replay reuses that record), and retains reply and retirement separately; it does not infer reading from delivery. The retained reply and predecessor retire keep their existing duties and exact identities. Delivery, queue consumption and ACK are receipt facts, not acceptance; the original requester, predecessor, successor, and completion storage identities remain unchanged.
 
 The same-seat snapshot carries already valid steward evidence and unresolved exact watch
 references separately from registered bindings, including when the binding list is empty.
 The common handover ledger preserves the original evidence generation, target, watch ID,
 and registered storage/receipt identity while resolving the confirmed current holder.
 Marker bytes are never copied to a successor session. A card, ordinary message, registered
-batch or display alias cannot create the role. Release takes priority for role continuity,
-while an accepted unresolved watch remains owned until its existing settlement or receipt
+batch or display alias cannot create the role. Only the session holding a role now releases
+it, and that release takes priority for role continuity (a released role is not handed over).
+A predecessor holding no role of its own cannot release one its successor took: its
+`steward off` answers `steward=handed-over holder=<harness:session_id>` and keeps its marker.
+An accepted unresolved watch remains owned until its existing settlement or receipt
 condition is met.
 
 Peer messages and `이어서해` select the exact native session through the
@@ -493,12 +559,12 @@ Only a valid current typed cross-seat handoff receives the existing explicit
 read-and-accept command. It is not user approval and does not change registered
 completion identity; mere delivery never accepts the handoff.
 
-Logical handoff records the explicitly requested transfer by the current holder — run by that session itself or by a supervisor or user that names it with `--from` — independently of card delivery, explicit receiver acceptance and physical retirement. A missing card or pane does not discard that relation. Never send empty context or infer acceptance from delivery. Retire waits for preserved context and an exact physical lifetime; native acceptance may succeed with `retire=deferred`. `--from` selects an observed live session as the source; the sealed sender is that observed session, and the actual executor is recorded only as informational `relayed_by`. `--harness` selects the source caller; the shared target resolver determines the receiver harness.
+The transfer the current holder explicitly requested — run by that session itself or by a supervisor or user that names it with `--from` — is recorded when the receiver explicitly accepts the card, independently of physical retirement. A card that is refused, not delivered or not accepted yet has handed nothing on: the holder keeps its seat, its running work and their completions. A missing pane does not hold the record back. Never send empty context or infer acceptance from delivery. Retire waits for preserved context and an exact physical lifetime; native acceptance may succeed with `retire=deferred`. `--from` selects an observed live session as the source; the sealed sender is that observed session, and the actual executor is recorded only as informational `relayed_by`. `--harness` selects the source caller; the shared target resolver determines the receiver harness.
 
 Current recipient interpretation uses the shared qualified ledger graph, including
 logical-session and physical-seat rows. Exact job bindings take precedence; only
-confirmed tidy edges advance a holder without another binding. Card delivery,
-explicit acceptance and physical retirement remain separate from this logical
+confirmed tidy edges advance a holder without another binding. Card delivery
+and physical retirement remain separate from this logical
 record. An unreadable graph waits with the existing controller and preserves
 the original storage and receipt identities.
 

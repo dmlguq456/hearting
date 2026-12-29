@@ -8,13 +8,15 @@ Split out of `artifact_producer.py`, which re-exports every name defined here.
 from __future__ import annotations
 
 from dataclasses import replace
+import itertools
 import json
 import os
 import shutil
 import stat
 import sys
+import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 import artifact_admission
 import artifact_identity
@@ -22,12 +24,13 @@ import artifact_index
 import artifact_lifecycle
 import artifact_locator
 import artifact_manifest
+import artifact_manifest_copies
 import artifact_campaign
 
 from artifact_producer_store import (
     _campaign_path, _campaigns_by_key, _closed_record, _cycle_rel, _disposition_value,
     _earlier_documents, _folder_cycle_id, _fsync_dir, _json_bytes, _LayoutScan, _read_json,
-    _rfc3339, _write_atomic, _write_campaign, _write_campaign_runtime_record,
+    _read_many, _rfc3339, _write_atomic, _write_campaign, _write_campaign_runtime_record,
     _write_cycle_record, campaign_dir, campaign_runtime_record, CONTRACT, cycle_dir,
     cycle_disposition, is_active, list_cycle_records, producer_dir, ProducerError, read_campaign,
     read_campaign_tombstone, read_cycle_record, RELATED_KINDS,
@@ -253,16 +256,14 @@ def _snapshot_holds_document(root: Path, cycle_id: str, raw: bytes, document: Ma
         path = artifact_lifecycle.manifest_snapshot_path(root, cycle_id, document.get("manifest_revision_id"))
     except artifact_lifecycle.LifecycleError:
         return True  # no copy can be kept under a malformed revision ID; the rules of `validate_update` say so
-    if not os.path.lexists(str(path)):
-        return True
-    if path.is_symlink():
-        return False
     try:
-        kept = path.read_bytes()
+        kept = artifact_manifest_copies.read_bytes(path)
         if kept == raw:
             return True
         return artifact_manifest.manifest_digest(json.loads(kept.decode("utf-8"))) == artifact_manifest.manifest_digest(document)
-    except (OSError, ValueError, UnicodeError, TypeError, AttributeError):
+    except FileNotFoundError:
+        return True
+    except (OSError, EOFError, zlib.error, ValueError, UnicodeError, TypeError, AttributeError):
         return False
 
 
@@ -392,9 +393,8 @@ def _publication_refusals(root: Path, record: Mapping[str, Any], document: Mappi
     `ProducerError` of the first refusal (`manifest-invalid` with the violation codes, `already-sealed-mismatch`
     with the digest the index lists, `index-rejected`); returns the next document's digest and bytes, and the index read."""
     cycle_id = record["cycle_id"]
-    earlier = {old.get("manifest_revision_id"): old for old in _earlier_documents(root, cycle_id, refreshed)}
-    earlier[document.get("manifest_revision_id")] = dict(document)
-    report = artifact_manifest.validate_update(refreshed, preserved=list(earlier.values()), previous=document,
+    earlier = itertools.chain([document], _earlier_documents(root, cycle_id, refreshed, document))
+    report = artifact_manifest.validate_update(refreshed, preserved=earlier, previous=document,
                                                changeable_cycle_fields=moved_fields)
     if not report.ok:
         raise ProducerError("manifest-invalid", ";".join(v.code for v in report.violations))
@@ -728,13 +728,15 @@ def _retarget_index_paths(root: Path, old_prefix: str, new_prefix: str) -> None:
         artifact_admission._write_index(root, replace(index, cycles=cycles))
 
 
-def _record_place_holds(root: Path, record: Mapping[str, Any]) -> bool:
+def _record_place_holds(root: Path, record: Mapping[str, Any], *, folder: Optional[Path] = None) -> bool:
     """Is the cycle's folder where its record says: there, in the campaign and under the name the record
-    names, carrying this cycle's binding?  Read from that one folder; nothing else is looked at."""
+    names, carrying this cycle's binding?  Read from that one folder; nothing else is looked at.
+    `folder` is where the caller expects it; left out, the locator is asked."""
     if record.get("journal_migration"):
         return True  # its folder is a backup outside campaigns/: a look at campaigns/ has nothing to settle for it
     try:
-        folder = cycle_dir(root, record["campaign_id"], record["cycle_id"], record)
+        if folder is None:
+            folder = cycle_dir(root, record["campaign_id"], record["cycle_id"], record)
         if not folder.is_dir() or folder.is_symlink():
             return False
         import artifact_request
@@ -748,6 +750,65 @@ def _record_place_holds(root: Path, record: Mapping[str, Any]) -> bool:
                 and not (isinstance(record.get("locator"), str) and record["locator"] != holder.name))
     except (ProducerError, artifact_locator.LocatorError, OSError):
         return False
+
+
+def _campaign_place_holds(root: Path, campaign_id: str, rows: Mapping[str, Mapping[str, str]]) -> bool:
+    """Is the campaign where the published locator map says, with the cycle folders the map lists for it
+    and no other?  Read from that one folder."""
+    row = rows.get(campaign_id)
+    if row is None:
+        return False
+    folder = root / row["path"]
+    campaign = _read_json(folder / "campaign.json")
+    if campaign is None or campaign.get("campaign_id") != campaign_id:
+        return False
+    if isinstance(campaign.get("locator"), str) and campaign["locator"] != folder.name:
+        return False
+    prefix = row["path"] + "/"
+    listed = {other["path"][len(prefix):] for other in rows.values() if other["path"].startswith(prefix)}
+    names = set(os.listdir(str(folder)))
+    if any(rel not in names if "/" not in rel else not os.path.lexists(str(folder / rel)) for rel in listed):
+        return False
+    for name in names - listed:
+        path = folder / name
+        if (name.startswith(".") or name in _CAMPAIGN_OWN_FOLDERS or name == "cycles"
+                or path.is_symlink() or not path.is_dir()):
+            continue
+        if _folder_cycle_id(path) is not None:
+            return False  # a cycle the map does not have here
+    return True
+
+
+def _places_hold(root: Path, campaign_ids: Set[str], records: Sequence[Mapping[str, Any]]) -> bool:
+    """D-126: do the folders still agree with the published locator map about the campaigns named, the
+    cycles of `records` and which campaign folders there are?  Read only: those places and the listing
+    of `campaigns/`.  False (also for a map that cannot be trusted) is for `reconcile_root`.
+
+    A begin writes the map's rows again for the campaign it joins and for every campaign folder that
+    came or went, so a removal or move by hand that nothing has looked at yet would leave the map with
+    them: those are judged here even when the work itself does not use what changed."""
+    rows = artifact_locator._load_published_rows(root)
+    if rows is None:
+        return False
+    listed = {row["path"].split("/")[1] for identifier, row in rows.items()
+              if artifact_identity.is_well_formed(identifier, "campaign")}
+    on_disk = set(artifact_locator._campaign_entries(root))
+    base = artifact_locator.campaigns_dir(root)
+    if listed - on_disk or any(artifact_locator._is_campaign_dir(base / name) for name in on_disk - listed):
+        return False
+    campaigns = set(campaign_ids)
+    for record in records:
+        if record.get("journal_migration"):
+            continue
+        if record.get("deleted_at"):
+            if record.get("deleted_by") == "reconcile":
+                return False  # its folder may be back: only a look revives it
+            continue
+        row = rows.get(record["cycle_id"])
+        if row is None or not _record_place_holds(root, record, folder=root / row["path"]):
+            return False
+        campaigns.add(record["campaign_id"])
+    return all(_campaign_place_holds(root, campaign_id, rows) for campaign_id in sorted(campaigns))
 
 
 def cycle_move(root: Path, cycle_id: Optional[str] = None, *, campaign: Optional[str] = None, parent: Optional[str] = None,
@@ -1133,10 +1194,9 @@ def _records_naming(root: Path, names: Any, skip: Any) -> Dict[str, List[Dict[st
     whose ID is in `skip` (its folder was found, so it is not one whose folder lost its identity) is not read."""
     found: Dict[str, List[Dict[str, Any]]] = {}
     directory = producer_dir(root) / "cycles"
-    for entry in sorted(directory.iterdir(), key=lambda p: p.name) if directory.is_dir() else []:
-        if entry.suffix != ".json" or entry.name.startswith(".") or entry.stem in skip:
-            continue
-        record = _read_json(entry)
+    entries = [entry for entry in (sorted(directory.iterdir(), key=lambda p: p.name) if directory.is_dir() else [])
+               if entry.suffix == ".json" and not entry.name.startswith(".") and entry.stem not in skip]
+    for record in _read_many(_read_json, entries):
         if record is not None and isinstance(record.get("locator"), str) and record["locator"] in names:
             found.setdefault(record["locator"], []).append(record)
     return found
@@ -1184,14 +1244,50 @@ def _holds_no_file(folder: Path, *, limit: int = 1000) -> bool:
     return True
 
 
+def _look_at_folder(path: Path) -> Tuple[Optional[str], Optional[str], bool]:
+    """One folder of a campaign, from a `lstat` or two and its own small files: what keeps it from being read as a
+    cycle ("" for nothing, None when it is no folder), its cycle ID, and whether `members` has to judge it.
+
+    Most cycles hold no execution: their marker and record are not opened again to learn that. A damaged marker
+    still goes to `members`, whose refusal ends the scan before a hand-made change is recorded that the
+    campaign's index, which refuses that marker too, could not follow."""
+    import artifact_request
+    try:
+        mode = os.lstat(str(path)).st_mode
+    except OSError:
+        return "unreadable", None, False
+    if stat.S_ISLNK(mode):
+        return "symbolic-link", None, False
+    if not stat.S_ISDIR(mode):
+        return None, None, False
+    if path.name == "cycles":
+        return "old-cycles-layout", None, False  # moves are not judged from it
+    damaged: Set[Path] = set()
+    cycle_id = _folder_cycle_id(path, damaged=damaged)
+    if cycle_id is None:
+        return "not-a-cycle", None, False
+    return "", cycle_id, bool(damaged) or artifact_request.has_execution_folder(path)
+
+
+# Folders of a campaign that are its own, not cycles.
+_CAMPAIGN_OWN_FOLDERS = frozenset(
+    {"journals", artifact_locator.CAMPAIGN_EVENTS_DIR, artifact_locator.CAMPAIGN_RECORDS_DIR})
+
+
 def _scan_layout(root: Path) -> _LayoutScan:
     """Where every campaign and cycle ID sits, read from the folders alone (a `lstat` and a few small files each).
 
     A symbolic link, an unreadable folder, a folder that carries no ID or an ID seen twice makes the
     answer `complete=False`: such a scan can say where something moved to, never that something is gone.
-    `scan.blockers` names each entry that did so, with its path from the root and the reason."""
+    `scan.blockers` names each entry that did so, with its path from the root and the reason.
+
+    The campaigns are listed one after another, then every folder listed is looked at, several at a time
+    (`_read_many`), and judged in the order listed. A folder carried away before it is looked at is `unreadable`,
+    and so is a request's folder carried away before `members` has read its executions."""
     scan = _LayoutScan({}, {}, {}, set(), True)
     unknown: List[Tuple[int, str, str, Path]] = []  # the folders with no ID, settled once the folders are all read
+    # Each campaign folder in order: what is in its way ("" for nothing), its ID and the folders listed in it.
+    listed: List[Tuple[Path, str, str, List[Path]]] = []
     base = Path(root) / "campaigns"
     try:
         names = sorted(os.listdir(str(base)))
@@ -1207,10 +1303,10 @@ def _scan_layout(root: Path) -> _LayoutScan:
         try:
             mode = os.lstat(str(entry)).st_mode
         except OSError:
-            scan.block(root, entry, "unreadable")
+            listed.append((entry, "unreadable", "", []))
             continue
         if stat.S_ISLNK(mode):
-            scan.block(root, entry, "symbolic-link")
+            listed.append((entry, "symbolic-link", "", []))
             continue
         if not stat.S_ISDIR(mode):
             continue
@@ -1219,39 +1315,33 @@ def _scan_layout(root: Path) -> _LayoutScan:
         if not artifact_identity.is_well_formed(campaign_id, "campaign"):
             # A folder whose campaign.json cannot be opened (the folder or the file refuses this user) is one
             # that cannot be read, not one that names no campaign: the answer to it is another.
-            scan.block(root, entry, "unreadable" if _cannot_open(entry / "campaign.json") else "no-campaign-id")
+            listed.append((entry, "unreadable" if _cannot_open(entry / "campaign.json") else "no-campaign-id", "", []))
             continue
         if campaign_id in scan.campaigns:
             scan.duplicates.add(campaign_id)
-            scan.block(root, entry, f"id-seen-twice {campaign_id} (also {_rel_or_abs(root, scan.campaigns[campaign_id])})")
+            listed.append((entry, f"id-seen-twice {campaign_id} "
+                                  f"(also {_rel_or_abs(root, scan.campaigns[campaign_id])})", "", []))
             continue
         scan.campaigns[campaign_id] = entry
         try:
             children = sorted(os.listdir(str(entry)))
         except OSError:
-            scan.block(root, entry, "unreadable")
+            listed.append((entry, "unreadable", "", []))
             continue
-        for child in children:
-            path = entry / child
-            if child.startswith(".") or child in {"journals", artifact_locator.CAMPAIGN_EVENTS_DIR, artifact_locator.CAMPAIGN_RECORDS_DIR}:
+        listed.append((entry, "", campaign_id, [entry / child for child in children
+                                                 if not (child.startswith(".") or child in _CAMPAIGN_OWN_FOLDERS)]))
+    looks = iter(_read_many(_look_at_folder, [path for *_campaign, paths in listed for path in paths]))
+    for entry, in_the_way, campaign_id, paths in listed:
+        if in_the_way:
+            scan.block(root, entry, in_the_way)
+        for path in paths:
+            reason, cycle_id, for_members = next(looks)
+            if reason is None:
                 continue
-            try:
-                mode = os.lstat(str(path)).st_mode
-            except OSError:
-                scan.block(root, path, "unreadable")
-                continue
-            if stat.S_ISLNK(mode):
-                scan.block(root, path, "symbolic-link")
-                continue
-            if not stat.S_ISDIR(mode):
-                continue
-            if child == "cycles":
-                scan.block(root, path, "old-cycles-layout")  # moves are not judged from it
-                continue
-            cycle_id = _folder_cycle_id(path)
-            if cycle_id is None:
-                unknown.append((len(scan.blockers), campaign_id, child, path))
-                scan.block(root, path, "not-a-cycle")
+            if reason:
+                if reason == "not-a-cycle":
+                    unknown.append((len(scan.blockers), campaign_id, path.name, path))
+                scan.block(root, path, reason)
                 continue
             if cycle_id in scan.cycles or cycle_id in scan.duplicates:
                 scan.duplicates.add(cycle_id)
@@ -1261,6 +1351,8 @@ def _scan_layout(root: Path) -> _LayoutScan:
                 continue
             scan.cycles[cycle_id] = path
             scan.folder_campaign[cycle_id] = campaign_id
+            if not for_members:
+                continue
             import artifact_request
             for member in artifact_request.members(root, path):
                 member_id = member.name
@@ -1272,6 +1364,10 @@ def _scan_layout(root: Path) -> _LayoutScan:
                     continue
                 scan.cycles[member_id] = member
                 scan.folder_campaign[member_id] = campaign_id
+            try:
+                os.lstat(str(path))
+            except OSError:  # carried away since it was looked at: `members` finds nothing there and does not say so
+                scan.block(root, path, "unreadable")
     if unknown:
         _settle_unknown_folders(root, scan, unknown)
     return scan
@@ -1366,11 +1462,12 @@ def _preread_manifests(root: Path, changes: Mapping[str, Any]) -> Dict[str, _Pre
     return out
 
 
-def reconcile_root(root: Path, *, now: Optional[float] = None) -> Dict[str, Any]:
+def reconcile_root(root: Path, *, now: Optional[float] = None, lock_timeout: Optional[float] = None) -> Dict[str, Any]:
     """D-126: find what was moved, renamed or removed by hand and make the records say so.
 
     A cycle folder carried to another campaign, a folder renamed, a folder or a whole campaign removed
-    is noticed by the next listing, begin or campaign close: the cycle (or campaign) keeps its ID, the
+    is noticed by the next begin that uses the place (`artifact_producer._start_places_hold`), the next
+    first close in that campaign, or a campaign close: the cycle (or campaign) keeps its ID, the
     records, lists, manifest and index follow, and one history line (by `rule`) is left.  No error, no
     recovery command.  Nothing is taken for gone unless every folder of the root could be read; a
     copy, a link or a folder with no ID is left alone.  Best effort: it never fails its caller."""
@@ -1404,7 +1501,7 @@ def reconcile_root(root: Path, *, now: Optional[float] = None) -> Dict[str, Any]
                 if not any(changes.values()):
                     return {"status": "unchanged"}
             result = _reconcile_locked_run(root, now, scan, published, changes, seen,
-                                           _preread_manifests(root, changes))
+                                           _preread_manifests(root, changes), lock_timeout=lock_timeout)
             if result is not None:
                 return result
         return {"status": "skipped", "reason": "layout-changed-during-scan"}
@@ -1501,13 +1598,15 @@ def _hand_changes_hold(root: Path, changes: Mapping[str, Any], published: Mappin
 
 def _reconcile_locked_run(root: Path, now: Optional[float], scan: _LayoutScan, published: Mapping[str, str],
                           changes: Mapping[str, Any], seen: frozenset = frozenset(),
-                          manifests: Optional[Mapping[str, _PreManifest]] = None) -> Optional[Dict[str, Any]]:
+                          manifests: Optional[Mapping[str, _PreManifest]] = None, *,
+                          lock_timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """Apply what `reconcile_root` found, under the admission lock.  `None` when what was found
     no longer holds, for the caller to look again.  `manifests` are the closed cycles' manifests read
     before the lock; under it only their `lstat` fingerprint is looked at (a manifest that changed since
     is for the next look).  Left out, they are read here."""
     held = artifact_admission.holds_lock(root)
-    lock_fd = None if held else artifact_admission._acquire_lock(root, REFRESH_ADMISSION_WAIT_SECONDS, now=now)
+    lock_fd = None if held else artifact_admission._acquire_lock(
+        root, REFRESH_ADMISSION_WAIT_SECONDS if lock_timeout is None else lock_timeout, now=now)
     try:
         current_index = artifact_locator._load_index(root)
         if ((current_index is not None and current_index != published)

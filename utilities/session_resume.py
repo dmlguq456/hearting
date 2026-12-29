@@ -506,19 +506,17 @@ def status_for_session(harness, sid):
 def record_opencode_resume(payload):
     """One actual selected TUI child report; a server-global event is insufficient."""
     import os
+    import process_row
     import session_tidy as tidy
     if not isinstance(payload, dict) or payload.get("harness") != "opencode":
         return None
     pid, start, sid = payload.get("pid"), payload.get("start"), payload.get("sid")
     if type(pid) is not int or pid <= 1 or pid != os.getppid() or not isinstance(sid, str):
         return None
-    directory = Path("/proc") / str(pid)
-    if directory.stat().st_uid != os.getuid():
+    row = process_row.row(pid)
+    if row is None or row["uid"] != os.getuid() or row["start"] != start:
         return None
-    actual = (directory / "stat").read_text().rsplit(") ", 1)[1].split()[19]
-    if actual != start:
-        return None
-    argv = (directory / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
+    argv = b"\0".join(process_row.argv(pid) or ()).decode().rstrip("\0").split("\0")
     if not argv or Path(argv[0]).name != "opencode":
         return None
     if any(arg == "--fork" or arg == "--fork=true" for arg in argv):
@@ -535,8 +533,8 @@ def record_opencode_resume(payload):
     selected_sid, selected_source = opencode.session_of_process(pid)
     if selected_sid != sid or selected_source != "opencode-tui-selection":
         return None
-    cwd = os.readlink(directory / "cwd")
-    if (directory / "stat").read_text().rsplit(") ", 1)[1].split()[19] != start:
+    cwd = process_row.cwd(pid, 2)
+    if not cwd or (process_row.row(pid) or {}).get("start") != start:
         return None
     seat = tidy.resolve_seat("opencode", cwd, sid=sid)
     launch = {"pid": pid, "start": start}
@@ -547,13 +545,6 @@ def record_opencode_resume(payload):
         if not prior:
             tidy.record_event(seat, "opencode", sid, "start", source="resume", cwd=cwd,
                               resume_argv=argv, launch_process=launch)
-    # OpenCode's reopening is this report (its start hook names no source): it, like the
-    # SessionStart(resume) hook, takes over the routes this session left running.
-    try:
-        import session_route_resume
-        session_route_resume.reopened("opencode", sid)
-    except Exception:
-        pass
     return register("opencode", sid, source="resume")
 
 

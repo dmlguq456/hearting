@@ -3,6 +3,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -141,10 +142,10 @@ class GovernorDirectReturnDrainTest(unittest.TestCase):
 def _run_as_non_group_actor(case):
     """Keep API/witness tests independent of host-wide procfs churn.
 
-    The runner makes the suite a group leader. An unrelated PID disappearing
-    during its /proc scan correctly blocks group return. Exercise these
-    non-group API cases in a real child, as _legacy_migration_return does;
-    dedicated group-drain/incomplete-observation cases retain their coverage.
+    The runner makes the suite a group leader. Group return may be blocked
+    by an inconclusive /proc scan. Exercise these non-group API cases in a
+    real child, as _legacy_migration_return does. Group-drain cases have
+    their own coverage.
     """
     if os.getpid() != os.getpgrp():
         return False
@@ -2045,6 +2046,112 @@ class GovernorIdentityRegressionTest(unittest.TestCase):
         self.assertIsNone(self.state()["claims"][t]["released_at"])
         self.assertNotIn("release_proven",self.state()["claims"][t])
 
+    def test_linux_group_observation_reads_largest_pids_first(self):
+        if sys.platform != "linux":
+            self.skipTest("Linux /proc group enumeration")
+        entries = [Path("/proc") / name for name in ("11", "self", "2", "100")]
+        with (
+            mock.patch.object(Path, "iterdir", return_value=entries),
+            mock.patch.object(Path, "read_text", autospec=True, return_value="42 (fixture) S 1 7") as read,
+        ):
+            GOVERNOR.process_group_observation(7)
+        self.assertEqual([call.args[0].parent.name for call in read.call_args_list], ["100", "11", "2"])
+
+    def _release_with_linux_proc_scans(self, *scans):
+        if sys.platform != "linux":
+            self.skipTest("Linux /proc group enumeration")
+        pid = os.getpid()
+
+        def entry(number, row):
+            proc_entry = mock.MagicMock(spec=Path)
+            proc_entry.name = str(number)
+            reader = proc_entry.__truediv__.return_value.read_text
+            if isinstance(row, OSError):
+                reader.side_effect = row
+            else:
+                reader.return_value = row
+            return proc_entry
+
+        leader = entry(pid, f"{pid} (governor) S 1 {pid} " + "0 " * 18)
+        procfs = mock.Mock()
+        procfs.iterdir.side_effect = [
+            [leader, *(entry(number, row) for number, row in scan)] for scan in scans
+        ]
+        with mock.patch.object(
+            GOVERNOR, "_owned_group_metadata", return_value={"group_owned": True, "pgid": pid}
+        ):
+            token = GOVERNOR.acquire(self.root, "dispatch")
+        identity = self.state()["leases"][token]["claimant_identity"]
+
+        def proc_path(path):
+            return procfs if path == "/proc" else Path(path)
+
+        with (
+            mock.patch.object(GOVERNOR.os, "getpgrp", return_value=pid),
+            mock.patch.object(GOVERNOR, "capture_local_identity", return_value=identity),
+            mock.patch.object(GOVERNOR, "Path", side_effect=proc_path),
+        ):
+            result = GOVERNOR.release(self.root, token)
+        self.assertEqual(token not in self.state()["leases"], result["release_proven"])
+        return result, procfs.iterdir.call_count
+
+    def test_linux_group_release_after_unrelated_process_disappears(self):
+        for vanished in (FileNotFoundError(), ProcessLookupError(errno.ESRCH, "no such process")):
+            with self.subTest(vanished=vanished):
+                result, scans = self._release_with_linux_proc_scans(
+                    [(os.getpid() + 1, vanished)], []
+                )
+                self.assertEqual(result["status"], "released")
+                self.assertEqual(scans, 2)
+
+    def test_linux_group_release_stays_blocked_if_a_descendant_is_visible(self):
+        pid = os.getpid()
+        child_stat = f"{pid + 2} (child) S {pid} {pid} " + "0 " * 18
+        result, scans = self._release_with_linux_proc_scans(
+            [(pid + 1, FileNotFoundError()), (pid + 2, child_stat)]
+        )
+        self.assertEqual(result["reason"], "group-descendants-live")
+        self.assertEqual(scans, 1)
+
+    def test_linux_group_release_sees_child_forked_by_disappearing_member(self):
+        pid = os.getpid()
+        result, scans = self._release_with_linux_proc_scans(
+            [(pid + 1, FileNotFoundError())],
+            [(pid + 2, f"{pid + 2} (child) S 1 {pid} " + "0 " * 18)],
+        )
+        self.assertEqual(result["reason"], "group-descendants-live")
+        self.assertEqual(scans, 2)
+
+    def test_linux_group_release_does_not_retry_unreadable_or_malformed_rows(self):
+        pid = os.getpid()
+        for unreadable in (PermissionError(errno.EACCES, "denied"), "broken stat"):
+            with self.subTest(unreadable=unreadable):
+                result, scans = self._release_with_linux_proc_scans(
+                    [(pid + 2, unreadable), (pid + 1, FileNotFoundError())]
+                )
+                self.assertEqual(result["reason"], "group-observation-incomplete")
+                self.assertEqual(scans, 1)
+
+    def test_linux_group_release_stays_blocked_when_rescan_bound_is_reached(self):
+        pid = os.getpid()
+        result, scans = self._release_with_linux_proc_scans(
+            *([(pid + offset, FileNotFoundError())] for offset in (1, 2, 3))
+        )
+        self.assertEqual(result["reason"], "group-observation-incomplete")
+        self.assertEqual(scans, 3)
+
+    def test_darwin_group_observation_uses_process_rows(self):
+        with (
+            mock.patch.object(GOVERNOR.sys, "platform", "darwin"),
+            mock.patch.object(GOVERNOR.process_row, "process_groups", side_effect=[{10: [(10, "1", "S")]}, None]),
+            mock.patch.object(GOVERNOR, "Path") as procfs,
+        ):
+            self.assertEqual(GOVERNOR.process_group_observation(10),
+                             GOVERNOR.ProcessGroupObservation("populated", ((10, "S"),)))
+            self.assertEqual(GOVERNOR.process_group_observation(10),
+                             GOVERNOR.ProcessGroupObservation("unverifiable", reason="process-list-unreadable"))
+        procfs.assert_not_called()
+
 
 class TopLegWidthCapTest(unittest.TestCase):
     """Part C: at most one `top`-profile leg per parallel group.
@@ -2314,6 +2421,40 @@ class GovernorReclaimTest(unittest.TestCase):
         self.assertEqual(self.state()["starts"], [])
         title_records = [r for r in self.state()["start_records"] if r["class"] == "title"]
         self.assertEqual(len(title_records), 1)
+
+    def test_title_slots_of_another_hosts_dead_calls_are_returned_here(self):
+        # Four dead title and two dead dispatch leases coexist with seven live dispatch leases.
+        # Distinct host identities must not strand the title capacity.
+        here, elsewhere = GOVERNOR.capture_local_identity(), {
+            "boot_host": "0" * 32 + ":host-b", "boot_id": "00000000-0000-4000-8000-000000000000"}
+        leases, live = {}, set()
+        for index, (worker_class, dead) in enumerate([("title", True)] * 4 + [("dispatch", True)] * 2
+                                                     + [("dispatch", False)] * 7):
+            handle = GOVERNOR.create_witness(self.root, "claimant", {**here, **(elsewhere if dead else {})})
+            binding, token = handle.binding(), f"{index:032x}"
+            if dead:
+                os.close(handle.fd); handle._closed = True
+                binding["device"] += 1
+            else:
+                self.addCleanup(GOVERNOR.close_witness, handle); live.add(token)
+            leases[token] = {"class": worker_class, "pid": binding["identity"]["pid"], "acquired_at": time.time(),
+                             "starttime": binding["identity"]["starttime"], "claimant_identity": binding["identity"],
+                             "claimant_witness": binding}
+        GOVERNOR._state_change(self.root, lambda data, now: data["leases"].update(leases))
+        device, real = os.stat(self.root).st_dev, Path.read_text
+
+        def mounted(lock):
+            table = (f"1 0 {os.major(device)}:{os.minor(device)} / /home/nas rw shared:1 - nfs nas:/data "
+                     f"rw,vers=3,local_lock={lock},addr=192.0.2.1\n")
+            return mock.patch.object(Path, "read_text", lambda path, *a, **k:
+                                     table if str(path) == "/proc/self/mountinfo" else real(path, *a, **k))
+
+        with mounted("flock"), self.assertRaisesRegex(ValueError, "title class cap reached"):
+            GOVERNOR.acquire(self.root, "title", budget=8)
+        self.assertEqual(set(self.state()["leases"]), set(leases))
+        with mounted("none"):
+            fresh = GOVERNOR.acquire(self.root, "title", budget=8)
+        self.assertEqual(set(self.state()["leases"]), live | {fresh})
 
     def _dead_owner_reservation(self):
         """One reservation whose owner exited without claiming or cancelling."""

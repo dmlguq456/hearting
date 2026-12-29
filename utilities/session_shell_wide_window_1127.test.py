@@ -218,7 +218,7 @@ const piece=(from,to)=>src.slice(src.indexOf(from),src.indexOf(to,src.indexOf(fr
 const code=piece('function nativeSelectionFrame()','let checkingNativeSelection=')+piece('function displayModelKey(','let paintedCursor=');
 const uuid='01a1c650-6f32-7880-bb70-815b30d8bd06';
 const run=rows=>{const asked=[];const terminal={rows:rows.length,buffer:{active:{viewportY:0,getLine:y=>({translateToString:()=>rows[y]})}}};
-  new Function('terminal','asked',`let harness='codex',modelReading=false,native={start:'1'},nativeSelected={},modelReadKey='',selection=0,
+  new Function('terminal','asked',`let harness='codex',modelReading=false,native={start:'1'},displayValues={},modelReadKey='',selection=0,
     screenRevision=0,epoch=0,relay=false;function source(op,x){asked.push(JSON.stringify(x).length);return {then:()=>({finally:()=>{}})};}
     ${code};observeSelectedModel(Array.from({length:terminal.rows},(_,i)=>terminal.buffer.active.getLine(i).translateToString(true)));`)(terminal,asked);
   return asked;};
@@ -236,6 +236,9 @@ class SentLineTest(unittest.TestCase):
         from fleet.config import ui_text
         words = ui_text("peer.delivery.hold_screen_large")
         self.assertIn(words, "".join(text for text, _style in sent_answer_line(["A"], wait="screen-large")))
+        for wait, key in (("draft", "hold_draft"), ("input-unknown", "hold_input_unknown")):   # 12-23
+            self.assertIn(ui_text("peer.delivery." + key),
+                          "".join(text for text, _style in sent_answer_line(["A"], wait=wait)))
         self.assertIn(ui_text("peer.delivery.hold_old_shell_large"),
                       "".join(text for text, _style in sent_answer_line(["A"], wait="old-shell-large")))
         code = r"""
@@ -243,9 +246,10 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]);
 let hold='screen-large';
 const block=create({changed(){},answer:async()=>({state:'submitted'}),action(){},hold:()=>hold});
 const sent={id:'sent',revision:'r0',answerable:false,request_state:'submitted',sent:['A'],questions:[{id:'q',question:'Q',choices:['A']}]};
-block.update([sent],'',{labels:{hold_screen_large:'TOO-LARGE'}});
-assert.deepEqual(block.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · A · TOO-LARGE']);
-hold='';assert.deepEqual(block.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · A']);
+block.update([sent],'',{labels:{hold_screen_large:'TOO-LARGE',hold_draft:'TEXT-STANDS',hold_input_unknown:'NOT-READ'}});
+for(const [why,word] of [['screen-large',' · TOO-LARGE'],['draft',' · TEXT-STANDS'],['input-unknown',' · NOT-READ'],['unsettled',''],['form','']]){
+  hold=why;assert.deepEqual(block.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · A (Q)'+word]);}
+hold='';assert.deepEqual(block.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · A (Q)']);
 """
         import subprocess
         done = subprocess.run(["node", "-e", code, str(ROOT / "utilities/session-shell/block-input.cjs")],
@@ -292,7 +296,18 @@ class WideWindowDeliveryTest(AnswerReachesIdleShellTest):
                             self.window(harness, size, name, **({"ARI_NATIVE_FILL": fill} if fill else {})) as rig:
                         self.assertLessEqual(self.screen_bytes(rig), SCREEN_BYTES)
                         body = "PEER-WIDE-%d-%d-%s" % (size[0], size[1], fill or "empty")
-                        results = self.deliver(harness, self.send(harness, body))
+                        ref = self.send(harness, body)
+                        if harness == "opencode":
+                            # Peer rows are left pending for the plugin callback; the
+                            # shell never injects them, at any window size.
+                            refused = session_shell.deliver_pending(ref, harness, SID)
+                            self.assertEqual(refused, {"ok": False, "reason": "awaiting-native-callback",
+                                                       "hold": "awaiting-native-callback",
+                                                       "not_started": True})
+                            self.assertEqual(_peer_module()._read_pending(ref)["state"], "pending")
+                            rig.wait(lambda: rig.prompts() == [], "the native took a shell-injected peer row")
+                            continue
+                        results = self.deliver(harness, ref)
                         self.assertTrue(results[-1].get("ok"), results)
                         # The native itself took the exact body, not only the socket.
                         rig.wait(lambda: any(body in row["prompt"] for row in rig.prompts()), "the native never took it")
@@ -340,6 +355,44 @@ class WideWindowDeliveryTest(AnswerReachesIdleShellTest):
                                          ("form", "/model\r", b"Select model", "form")):
             with self.subTest(case=name), self.window("claude", size, "keeps-" + name, ARI_NATIVE_FILL="dense") as rig:
                 self.keeps(rig, keys, marker, hold, name)
+
+    def test_a_rule_line_draft_typed_into_the_window_is_held(self):
+        # Designer A (2026-12-14): a draft whose second row is a run of ─
+        # looks like the composer's closing rule by layout alone. The host
+        # saw the keys typed after the last submit, so the reading is
+        # unknown (hold `draft`) and nothing is injected over the draft.
+        size = SIZES[-1]
+        with self.window("claude", size, "rule-draft", ARI_NATIVE_FILL="dense") as rig:
+            self.keeps(rig, "\x1b[200~\n────────────────\x1b[201~",
+                       "─".encode(), "draft", "rule-draft")
+
+    def test_cursor_only_keys_leave_an_empty_window_deliverable(self):
+        # R2 (2026-12-14): Left/Right/Home/End and Ctrl-A/E move the caret
+        # without changing composer text, so they never set the touched
+        # frontier -- an empty composer stays deliverable after them.
+        size = SIZES[-1]
+        with self.window("claude", size, "cursor-only", ARI_NATIVE_FILL="dense") as rig:
+            rig.type("\x1b[C\x1b[D\x1b[H\x1b[F\x01\x05")
+            rig.wait(lambda: rig.status().get("empty") is True, "the empty composer never read empty")
+            body = "PEER-AFTER-CURSOR-ONLY"
+            ref = self.send("claude", body)
+            self.assertTrue(self.deliver("claude", ref)[-1].get("ok"))
+            rig.wait(lambda: any(body in row["prompt"] for row in rig.prompts()), "the native never took it")
+
+    def test_word_erase_keys_settle_the_touched_frontier(self):
+        # R2: Alt-Backspace erases (the fake native takes the DEL as a
+        # Backspace); a draft erased with it leaves the composer empty for
+        # the ordinary layout judgment again, not held forever.
+        size = SIZES[-1]
+        with self.window("claude", size, "alt-bs-erase", ARI_NATIVE_FILL="dense") as rig:
+            rig.type("ab")
+            rig.wait_for(b"ab", "the draft never painted")
+            rig.type("\x1b\x7f\x1b\x7f")
+            rig.wait(lambda: rig.status().get("empty") is True, "the erased composer never read empty")
+            body = "PEER-AFTER-ERASE"
+            ref = self.send("claude", body)
+            self.assertTrue(self.deliver("claude", ref)[-1].get("ok"))
+            rig.wait(lambda: any(body in row["prompt"] for row in rig.prompts()), "the native never took it")
 
     def test_a_key_typed_into_the_window_leaves_its_screen_answer_a_screen(self):
         # Review 1127 (fix 2) 🔴3: retire types a dialog's choice into the window and reads the screen

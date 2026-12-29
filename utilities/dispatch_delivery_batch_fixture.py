@@ -457,7 +457,10 @@ def _measure_rewake(source_root: Path, variant: str) -> dict:
                                          "message": {"content": notification_body +
                                                       "</task-notification>"}}
                                 transcript = root / f"transcript-{member_id}.jsonl"
-                                transcript.write_text(json.dumps(event) + "\n", encoding="utf-8")
+                                reply = {"type": "assistant", "sessionId": recipient, "message": {
+                                    "id": "msg-1", "content": [{"type": "text", "text": "Read."}]}}
+                                transcript.write_text(json.dumps(event) + "\n" + json.dumps(reply) + "\n",
+                                                      encoding="utf-8")
                                 transcript_events = [json.loads(line) for line in
                                                      transcript.read_text(encoding="utf-8").splitlines()]
                                 evidence = recipient_receipt.claude_feedback_evidence(

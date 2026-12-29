@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import functools
 import json
 from pathlib import Path
 import re
@@ -29,12 +30,16 @@ _MAX_TAIL_BYTES = 1024 * 1024
 # (route_authority.HANDOFF_RE), so no surface reads a child as finished while
 # another calls it malformed.
 _HANDOFF_RE = HANDOFF_RE
-_CAPACITY_RE = re.compile(
+_LIMIT_PATTERN = (
     r"(?:reached|hit) your .{0,80}limit|"
     r"session limit|usage limit|weekly limit|rate limit(?:ed)?|"
-    r"model.{0,80}at capacity|insufficient quota",
-    re.I,
+    r"insufficient quota"
 )
+# Limit evidence proper: a usage/session/weekly/rate-limit wording (or the
+# 429 status handled before the text scan). The bare "model at capacity"
+# overload sentence is NOT limit evidence on its own (see the guard below).
+_LIMIT_EVIDENCE_RE = re.compile(_LIMIT_PATTERN, re.I)
+_CAPACITY_RE = re.compile(_LIMIT_PATTERN + r"|model.{0,80}at capacity", re.I)
 _AUTH_RE = re.compile(
     r"authentication_error|invalid api key|not logged in|unauthorized|forbidden",
     re.I,
@@ -91,8 +96,6 @@ _PERMISSION_AUTO_REJECT_RE = re.compile(
     r"permission requested:.*auto-rejecting", re.I
 )
 _TRUNCATION_TAIL_LINES = 25
-
-
 def _terminal_field(value: object, limit: int = 240) -> str:
     return re.sub(r"[\t\r\n,]+", " ", str(value or ""))[:limit]
 
@@ -160,7 +163,7 @@ def _api_status(value: object) -> str:
         for key, raw in item.items():
             if isinstance(raw, dict):
                 pending.append(raw)
-            elif key in {"api_error_status", "status", "status_code", "http_status"}:
+            elif key in {"api_error_status", "status", "status_code", "http_status", "statusCode"}:
                 normalized = str(raw).strip()
                 if normalized.isdigit():
                     return normalized
@@ -276,7 +279,13 @@ def classify_runtime_failure(
     # like "Selected model is at capacity"; `_CAPACITY_RE`'s
     # `model.{0,80}at capacity` alternative flips it to `dead-capacity`, and a
     # consumer blocks that verdict for an hour.
-    if not structured_code and _CAPACITY_RE.search(text):
+    # The raw message-only shapes (a bare Codex `turn.failed`, a direct
+    # OpenCode `error` row) carry no structured code at all, so the same
+    # invariant applies by evidence instead: for those runtimes the bare
+    # overload sentence without limit wording (a 429 already returned above)
+    # stays runtime; only limit evidence seals capacity.
+    if not structured_code and _CAPACITY_RE.search(text) and (
+            runtime not in {"codex", "opencode"} or _LIMIT_EVIDENCE_RE.search(text)):
         return SupervisorTerminal(
             "dead-capacity",
             "capacity",
@@ -454,7 +463,7 @@ def latest_codex_turn_failure(rows: list[dict[str, Any]]) -> dict[str, Any] | No
     """Locate a structured failure of the latest turn only."""
     for row in reversed(rows):
         event = row.get("type")
-        if event == "dispatch.supervisor.turn.failed":
+        if event in {"dispatch.supervisor.turn.failed", "turn.failed"}:
             return row
         if event in {"turn.completed", "turn.started", "dispatch.supervisor.turn.started"} or (
                 event == "dispatch.supervisor.turn.completed" and row.get("status") == "completed"):
@@ -481,8 +490,19 @@ def codex_turn_failure_terminal(payload: dict[str, Any]) -> SupervisorTerminal:
         http_status = codex_error_info.get("http_status")
         structured_code = kind if isinstance(kind, str) else ""
         status = str(http_status) if isinstance(http_status, int) else ""
+    error = payload.get("error")
+    error_text = ""
+    if isinstance(error, dict):
+        error_text = str(error.get("message") or "")
+        if not status:
+            for key in ("http_status", "status", "statusCode", "status_code"):
+                if isinstance(error.get(key), int):
+                    status = str(error[key])
+                    break
+    elif isinstance(error, str):
+        error_text = error
     text = "\n".join(
-        str(payload.get(key) or "") for key in ("message", "additional_details")
+        [*(str(payload.get(key) or "") for key in ("message", "additional_details")), error_text]
     )
     terminal = classify_runtime_failure(
         "codex",
@@ -699,11 +719,9 @@ def reconcile_supervisor_terminal(
     # A post-exit watcher can reach the same final handoff before the live
     # supervisor wrote its normalized event. Use the same exact open owner.
     terminal = completed_owner_assessment(terminal, None, jobs=jobs, attempt_id=attempt_id)
-    # SD-111 P2 trigger 1: this module cannot import
-    # dispatch_completion_join.materialize_after_terminal_close (circular --
-    # dispatch_completion_join -> codex_dispatch_terminal ->
-    # dispatch_supervisor_terminal), so every caller of this function must
-    # call it itself when the return value is "closed".
+    # This module does not make the completion record (it cannot import
+    # dispatch_completion_join -- circular). A closed owner's record is made by
+    # the carrier waiting for that execution once the result is approved.
     # Retain the exact writer input before a storage operation can fail.
     # Session drivers emit their final result only after this commit; native
     # turn output can also precede route/child checks or envelope conversion.
@@ -744,6 +762,66 @@ def _tail_rows(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
         if isinstance(value, dict):
             rows.append(value)
     return rows, raw_lines
+
+
+# The runtime never reached its API server: the name did not resolve or the connection failed.
+# `execution_access_diagnose` owns which error names mean that; these are the forms the runtimes
+# wrote during the name-resolution outages of 2026-12-25/26:
+#   claude   -- a result row with `api_error: connection_failed`, "Can't reach the API server ... (EAI_AGAIN)"
+#   codex    -- "stream disconnected before completion: failed to lookup address information"
+#   opencode -- "Transport error ... getaddrinfo ETIMEOUT opencode.ai"
+# Claude types its own API errors, so only a row carrying that type is read: what the work itself
+# connected to (an MCP server, a local port) also ends up in an error row.
+_NAME_LOOKUP_RE = re.compile(r"\bgetaddrinfo\b|failed to lookup address information", re.I)
+_CLAUDE_UNREACHED_RE = re.compile(r"Can't reach the API server", re.I)
+_CERTIFICATE_RE = re.compile(r"[Cc]ertificate|\b[A-Z_]*(?:CERT|SSL|TLS)[A-Z_]*\b")   # reached, then refused
+_ERROR_NAME_RE = re.compile(r"\b(?:EAI_[A-Z]+|E[A-Z]{5,})\b")   # EPERM is also a file error: not read
+_TURN_STARTS = frozenset({"dispatch.supervisor.turn.started", "dispatch.supervisor.turn-started", "turn.started"})
+_ERROR_TEXT_KEYS = ("result", "error", "message", "additional_details")
+
+
+def api_unreachable(metadata: dict[str, Any]) -> str:
+    """How this attempt's last error says its API server could not be reached (`EAI_AGAIN`), or "".
+
+    Read from the attempt's own log, so every worker type and harness gets one judgment whatever
+    note its row was closed with. An answer from the server (any HTTP status) is not this cause.
+    """
+    path = metadata.get("log_file")
+    if not path or path == "-":
+        return ""
+    try:
+        stat = Path(path).stat()
+        return _log_api_unreachable(path, metadata.get("harness", ""), stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        return ""
+
+
+@functools.lru_cache(maxsize=256)
+def _log_api_unreachable(path: str, harness: str, _size: int, _mtime_ns: int) -> str:
+    rows, _raw = _tail_rows(Path(path))
+    if harness == "codex":
+        row = latest_codex_turn_failure(rows)
+    else:
+        row = next((row for row in reversed(rows)
+                    if row.get("type") in {"result", "error", "step_start", "step_finish"} | _TURN_STARTS), None)
+        if row and not (row["type"] == "error" or row["type"] == "result" and row.get("is_error") is True):
+            row = None
+    if row is None or _api_status(row) or harness == "claude" and row.get("api_error") != "connection_failed":
+        return ""
+    from execution_access_diagnose import DiagnosisError, diagnose
+    text = "\n".join(_bounded_strings({key: row.get(key) for key in _ERROR_TEXT_KEYS}))
+    if _CERTIFICATE_RE.search(text):
+        return ""
+    for name in _ERROR_NAME_RE.findall(text):
+        try:
+            if diagnose({"errno": name, "phase": "connect"})["classification"] in {
+                    "dns-resolution-failed", "tcp-connect-blocked"}:
+                return name
+        except DiagnosisError:
+            continue
+    if _NAME_LOOKUP_RE.search(text):
+        return "name lookup failed"
+    return "connection failed" if harness == "claude" and _CLAUDE_UNREACHED_RE.search(text) else ""
 
 
 def opencode_last_step_finish_reason(rows: list[dict[str, Any]]) -> str | None:
@@ -832,6 +910,9 @@ def classify_supervisor_log(path: str | Path | None, harness: str) -> Supervisor
         return classify_supervisor_error(harness, "terminal-log-missing")
     try:
         rows, raw_lines = _tail_rows(Path(path))
+    except FileNotFoundError:
+        # Gone, not unread: a registry restored on another host comes without worker logs.
+        return classify_supervisor_error(harness, "terminal-log-missing")
     except OSError:
         return classify_supervisor_error(harness, "terminal-log-unreadable")
     return classify_supervisor_rows(rows, raw_lines, harness)
@@ -843,16 +924,15 @@ def classify_supervisor_rows(
     """Classify an already-read terminal tail from the same attempt log."""
     # All runtime-specific scans belong to the latest turn. An old stop,
     # failure, or result cannot finish a turn that started afterward.
-    turn_starts = {"dispatch.supervisor.turn.started", "dispatch.supervisor.turn-started", "turn.started"}
     for index in range(len(rows) - 1, -1, -1):
-        if rows[index].get("type") in turn_starts:
+        if rows[index].get("type") in _TURN_STARTS:
             rows = rows[index + 1:]
             for raw_index in range(len(raw_lines) - 1, -1, -1):
                 try:
                     raw_row = json.loads(raw_lines[raw_index])
                 except ValueError:
                     continue
-                if isinstance(raw_row, dict) and raw_row.get("type") in turn_starts:
+                if isinstance(raw_row, dict) and raw_row.get("type") in _TURN_STARTS:
                     raw_lines = raw_lines[raw_index + 1:]
                     break
             break
@@ -870,7 +950,7 @@ def classify_supervisor_rows(
             sid = last["sessionID"]
             if isinstance(sid, str) and all(row.get("sessionID") in (None, sid) for row in rows):
                 terminal = classify_session_result(last, 70, runtime="opencode")
-                if content_refusal(terminal.provider_failure_kind):
+                if content_refusal(terminal.provider_failure_kind) or terminal.failure_class == "capacity":
                     return terminal
                 native_kind = terminal.provider_failure_kind   # other kinds keep the verdict below
         # R1 (Gap 1): last step_finish.reason=="stop" is the exact opencode

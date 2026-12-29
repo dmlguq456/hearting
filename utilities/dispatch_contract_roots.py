@@ -301,6 +301,39 @@ def dispatch_state_root(jobs: str | Path) -> Path:
     return Path(jobs).expanduser().resolve(strict=False).parent
 
 
+RECOVERED_FILENAME = "recovered-from.json"
+
+
+def recovered_sources(dispatch_root: str | Path) -> list[dict]:
+    """The registries this dispatch root was unpacked from by ``session recovery restore``, oldest first.
+
+    Each names the source's registry path, its host and boots, and whether the person declared that host stopped
+    (``--source-fenced``). An ordinary dispatch root has none."""
+
+    try:
+        value = json.loads((Path(dispatch_root) / RECOVERED_FILENAME).read_text(encoding="utf-8"))
+        sources = value["sources"]
+        return [source for source in sources if isinstance(source, dict)]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def names_restored_path(recorded: str | Path, path: Path) -> bool:
+    """Whether ``recorded`` is what the source host called ``path``, a file of a restored dispatch root.
+
+    The records its source sealed keep the source's absolute paths; the place inside the root is the same."""
+
+    return any(str(Path(str(source.get("jobs"))).parent / path.relative_to(root)) == str(recorded)
+               for root in path.parents if root.name == "dispatch" for source in recovered_sources(root))
+
+
+def same_registry(recorded: object, jobs: str | Path) -> bool:
+    """Whether a record that names its registry by absolute path belongs to the registry at ``jobs``."""
+
+    current = Path(jobs).resolve()
+    return isinstance(recorded, str) and (recorded == str(current) or names_restored_path(recorded, current))
+
+
 def validate_dispatch_log_dir(
     jobs: str | Path, log_dir: str | Path | None
 ) -> Path:
@@ -621,6 +654,8 @@ def resolve_dangling_registry(
     `capability-route.py`'s continuation resolver and (Slice 2) Fleet's row
     mapping share this one judgement instead of deriving their own.
 
+    aliased        this state root was restored from another host and
+                    sealed_jobs is that host's registry (`recovered_sources`).
     exact          sealed_jobs's parent directory still exists -- use it
                     directly, no alias/window involved.
     aliased        parent is gone, but the stable migration journal has a
@@ -636,13 +671,17 @@ def resolve_dangling_registry(
     """
 
     sealed = Path(sealed_jobs).expanduser().resolve(strict=False)
-    if sealed.parent.is_dir():
-        return DanglingRegistryResolution("exact", sealed, None)
     env = os.environ if environ is None else environ
     try:
         stable_root = stable_state_root(env)
     except DispatchContractError:
         stable_root = None
+    if stable_root is not None and sealed != (restored := (stable_root / "jobs.log").resolve(strict=False)) and (
+            same_registry(str(sealed), restored)):
+        # Before `exact`: the same path on this host can be this host's own registry.
+        return DanglingRegistryResolution("aliased", restored, None)
+    if sealed.parent.is_dir():
+        return DanglingRegistryResolution("exact", sealed, None)
     if stable_root is not None:
         record = resolve_completed_alias(stable_root, sealed)
         if record is not None:

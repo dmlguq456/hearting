@@ -6,6 +6,8 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import contextlib
+import dataclasses
 import importlib.util
 import errno
 import io
@@ -19,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -95,6 +98,197 @@ class RunnerWaitSignalTest(unittest.TestCase):
             self.assertIsNone(peer_steward._owner_scan_proofs(context, ()))
         self.assertIsNone(peer_steward._owner_scan_proofs(object(), (("k", 1),)))   # no metrics: never raises
 
+    def test_the_watch_publish_pass_shares_one_process_table_walk_and_only_if_it_reads(self):
+        # Publishing readiness is observe-only; each pane's bound-work liveness otherwise
+        # walked /proc (~1,400 pids) by itself, 407 panes per pass on the operating state.
+        # An idle pass (nothing to read) must still walk nothing.
+        import dispatch_contract_process as proc
+        walks = []
+        real_scan = proc.scan_process_table
+
+        def counted_scan():
+            walks.append(1)
+            return real_scan()
+
+        self.assertIsNone(proc._PROCESS_TABLE_SCAN.get())
+        with mock.patch.object(proc, "scan_process_table", side_effect=counted_scan):
+            with peer_steward._observation_process_scope():
+                self.assertIsNotNone(proc._PROCESS_TABLE_SCAN.get())
+                self.assertEqual(walks, [], "a pass that observes nothing walks nothing")
+                for index in range(3):
+                    proc.attempt_tagged_descendants({"attempt_id": f"att-none-{index}"})
+                    proc.process_group_observation(2 ** 22 + index)
+                self.assertEqual(len(walks), 1, "every read of the pass shares one walk")
+                with peer_steward._observation_process_scope():      # nested: joins, no second walk
+                    proc.attempt_tagged_descendants({"attempt_id": "att-none-nested"})
+                self.assertEqual(len(walks), 1)
+            self.assertIsNone(proc._PROCESS_TABLE_SCAN.get(), "the walk is dropped when the pass ends")
+            with peer_steward._observation_process_scope():
+                pass
+            self.assertEqual(len(walks), 1, "an unused scope costs no walk")
+
+
+    def _readiness_rounds(self, observe, rounds=2):
+        """Run the real readiness loop for ``rounds`` rounds; returns its ``/proc`` walks."""
+        import dispatch_contract_process as proc
+        walks, done, stop = [], [], threading.Event()
+        real_iterdir = Path.iterdir
+
+        def iterdir(path):
+            if str(path) == "/proc":
+                walks.append(1)
+            return real_iterdir(path)
+
+        def one_round(_store, _duties, **_kwargs):
+            done.append(1)
+            observe(len(done), walks)
+            if len(done) == rounds:
+                stop.set()
+
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(Path, "iterdir", iterdir), \
+                mock.patch.object(peer_steward, "_runner_lock_current", return_value=True), \
+                mock.patch.object(peer_steward.peer_obligations.ObligationStore, "list",
+                                  return_value=[{"id": "readiness-one"}]), \
+                mock.patch.object(peer_steward, "_reconcile_readiness_observations", side_effect=one_round):
+            root = Path(temporary)
+            peer_steward.peer_obligations.ObligationStore(root).ensure_directory()
+            peer_steward._runner_readiness_loop(root, -1, "incarnation", stop)
+        self.assertEqual(len(done), rounds)
+        self.assertIsNone(proc._PROCESS_TABLE_SCAN.get(), "nothing outlives the round")
+        return len(walks)
+
+    def _attempt_row(self, pid, attempt_id):
+        import dispatch_contract_process as proc
+        return {"attempt_id": attempt_id, "pid": str(pid), "pgid": str(pid),
+                "pid_start": proc.process_start_ticks(pid),
+                "pid_scope": "host", "pid_observer_ns": proc.process_namespace_identity()}
+
+    def _ended_attempt_row(self, attempt_id):
+        leader = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        row = self._attempt_row(leader.pid, attempt_id)
+        leader.kill()
+        leader.wait()
+        time.sleep(0.05)                        # older than any later walk by several clock ticks
+        return row
+
+    def test_the_readiness_loop_shares_one_process_table_walk_per_round(self):
+        # Each attempt a consumer waits on asks for its tag and its group, twice each; every
+        # question walked /proc by itself, round after round, one second apart.
+        import dispatch_contract_process as proc
+        own = {**self._attempt_row(os.getpid(), "att-own"), "pgid": str(os.getpgrp())}
+        ended = self._ended_attempt_row("att-ended")
+        answers = []
+
+        def observe(_round, _walks):
+            for index in range(3):
+                proc.attempt_tagged_descendants({"attempt_id": f"att-none-{index}"})
+                proc.process_group_observation(2 ** 22 + index)
+            answers.append((proc.attempt_process_quiescence(own).state,
+                            proc.attempt_process_quiescence(ended).state))
+
+        walks = self._readiness_rounds(observe)
+        self.assertEqual(walks, 2, "one walk per round, and a fresh one for the next round")
+        self.assertEqual(answers, [("live", "quiescent")] * 2)
+
+    def test_a_read_that_fails_during_the_walk_is_forgotten_by_the_next_round(self):
+        # One walk now answers for every attempt of the round, so one unreadable process
+        # leaves all of them unverified. It must never read as ended, and must not stick.
+        import dispatch_contract_process as proc
+        rows = [self._ended_attempt_row(f"att-ended-{index}") for index in range(3)]
+        real_read, broken = Path.read_bytes, Path(f"/proc/{os.getpid()}/environ")
+        answers, failures = [], []
+
+        def read_bytes(path):
+            if path == broken and not failures:
+                failures.append(1)
+                raise OSError(errno.EIO, "injected")
+            return real_read(path)
+
+        def observe(_round, _walks):
+            answers.append([proc.attempt_process_quiescence(row).state for row in rows])
+
+        with mock.patch.object(Path, "read_bytes", read_bytes):
+            self.assertEqual(self._readiness_rounds(observe), 2)
+        self.assertEqual(answers, [["unverifiable"] * 3, ["quiescent"] * 3])
+
+    def test_an_attempt_started_after_the_walk_is_read_from_a_new_one(self):
+        # The walk holds neither its leader nor its child. Answering from it would call the
+        # attempt ended while the child still runs.
+        import dispatch_contract_process as proc
+        children, answers, walks_seen = [], [], []
+        older = self._ended_attempt_row("att-older")
+
+        def stop_children():
+            for leader_pid in children:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(leader_pid, signal.SIGKILL)
+
+        self.addCleanup(stop_children)
+
+        def observe(_round, walks):
+            proc.attempt_process_quiescence(older)                  # takes the round's walk
+            for attempt_id, keep_tag in (("att-born-tagged", True), ("att-born-grouped", False)):
+                environment = {**os.environ, contract.ATTEMPT_DESCENDANT_ENV: attempt_id}
+                child = "sleep 30 &" if keep_tag else (
+                    f"env -u {contract.ATTEMPT_DESCENDANT_ENV} sleep 30 &")
+                leader = subprocess.Popen(["sh", "-c", child], env=environment,
+                                          start_new_session=True)
+                children.append(leader.pid)
+                row = self._attempt_row(leader.pid, attempt_id)
+                leader.wait()                                        # only the child remains
+                before = len(walks)
+                answers.append(proc.attempt_process_quiescence(row).state)
+                walks_seen.append(len(walks) - before)
+
+        self._readiness_rounds(observe, rounds=1)
+        self.assertEqual(answers, ["live", "live"])
+        self.assertEqual(walks_seen, [1, 1], "one new walk each, only for the newer attempt")
+
+    def test_an_attempt_started_in_the_walks_own_clock_tick_is_read_again(self):
+        # An equal start tick cannot say which came first, so the walk may not call the
+        # attempt ended: its child may have been born after /proc was listed.
+        import dispatch_contract_process as proc
+        older = self._ended_attempt_row("att-older")
+        with proc.process_table_scan_scope(lazy=True):
+            proc.attempt_process_quiescence(older)                   # takes the shared walk
+            leader = subprocess.Popen(
+                ["sh", "-c", "sleep 30 &"], start_new_session=True,
+                env={**os.environ, contract.ATTEMPT_DESCENDANT_ENV: "att-same-tick"})
+            row = self._attempt_row(leader.pid, "att-same-tick")
+            leader.wait()                                            # only the child remains
+            shared = proc._PROCESS_TABLE_SCAN.get()
+            shared._scan = dataclasses.replace(shared._scan, taken=int(row["pid_start"]))
+            try:
+                self.assertEqual(proc.attempt_process_quiescence(row).state, "live")
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(leader.pid, signal.SIGKILL)
+
+    def test_cleanup_reached_from_an_observer_pass_reads_processes_itself(self):
+        # A join inside the readiness round runs parent-close recovery and a lost watcher's
+        # settlement. Both signal or close on what they see, so neither may use the round's walk.
+        import dispatch_contract_process as proc
+        import dispatch_completion_join as join
+        import route_parent_close
+        seen = []
+
+        def capture(*_args, **_kwargs):
+            seen.append(proc._PROCESS_TABLE_SCAN.get())
+            raise ValueError("captured")
+
+        value = {"route": {"route_id": "rt-x", "route_hash": "h"}, "route_file": "/nonexistent"}
+        row = join.ChildRow(order=0, status="open", slug="s", attempt_id="att-x", raw="", metadata={})
+        with peer_steward._observation_process_scope():
+            shared = proc._PROCESS_TABLE_SCAN.get()
+            with mock.patch.object(route_parent_close, "jobs_path", side_effect=capture):   # its first read
+                with self.assertRaises(ValueError):
+                    route_parent_close.continue_close(value, jobs=Path("/nonexistent/jobs.log"))
+            with mock.patch.object(join, "_route_free_support_row", side_effect=capture):
+                join.settle_finished_attempt(Path("/nonexistent/jobs.log"), row)
+            self.assertIs(proc._PROCESS_TABLE_SCAN.get(), shared, "the pass keeps its walk")
+        self.assertEqual(seen, [None, None])
+
 
 class LifecycleBindingTest(unittest.TestCase):
     def setUp(self):
@@ -152,6 +346,8 @@ class LifecycleBindingTest(unittest.TestCase):
             "AGENT_RUNTIME_ROOT": str(self.a),
             "PYTHONPATH": os.pathsep.join((str(self.a / "utilities"), str(self.external_python))),
             "PATH": os.environ.get("PATH", ""),
+            # Without the runner's bytecode folder a child writes into the checkout's __pycache__.
+            "PYTHONPYCACHEPREFIX": sys.pycache_prefix or "",
         }
 
     def _point_current(self, target):
@@ -1181,11 +1377,14 @@ console.log(JSON.stringify(calls[0]));
         watch_scans = []
         batch_scans = []
         registry_reads = []
+        process_table_walks = []
         passes = []
         original_watch_entries = peer_steward._watch_entries
         original_batch_records = batch._read_only_records
         original_reconcile = peer_steward._reconcile_external_obligations
         original_read_text = Path.read_text
+        original_process_table = contract.scan_process_table
+        jobs_file = os.stat(self.jobs)
 
         def count_watch_scan(root):
             watch_scans.append(root)
@@ -1196,9 +1395,19 @@ console.log(JSON.stringify(calls[0]));
             return original_batch_records(path)
 
         def count_registry_read(path, *args, **kwargs):
-            if path.resolve(strict=False) == self.jobs.resolve(strict=False):
-                registry_reads.append(path)
+            # Every read_text of the process passes here, including each /proc
+            # file the census reads. One stat names the registry file, where two
+            # resolve() calls per read were the test's own CPU inside the window.
+            try:
+                if os.path.samestat(os.stat(path), jobs_file):
+                    registry_reads.append(path)
+            except OSError:
+                pass
             return original_read_text(path, *args, **kwargs)
+
+        def count_process_table_walk():
+            process_table_walks.append(1)
+            return original_process_table()
 
         host_processes = []
 
@@ -1212,14 +1421,26 @@ console.log(JSON.stringify(calls[0]));
         class StopRunnerWindow(Exception):
             pass
 
+        steady = {}
+
+        def process_cpu():
+            fields = process_ticks()
+            return time.monotonic(), int(fields[11]) + int(fields[12])
+
         def measured_sleep(delay):
             if delay < 0.5:
                 return real_sleep(delay)
+            # The first idle wait closes the runner's start-up pass (its imports and
+            # the sixteen takeovers). The steady runner is measured from here to the
+            # stop, without that pass or the fixture teardown after the window.
+            steady.setdefault("start", process_cpu())
             remaining = stop_at - time.monotonic()
             if remaining <= 0:
+                steady["end"] = process_cpu()
                 raise StopRunnerWindow()
             real_sleep(min(delay, remaining))
             if time.monotonic() >= stop_at:
+                steady["end"] = process_cpu()
                 raise StopRunnerWindow()
 
         def track_current(*args, **kwargs):
@@ -1238,6 +1459,8 @@ console.log(JSON.stringify(calls[0]));
         try:
             with patch_split(peer_steward, "_watch_root", return_value=watch_root), \
                  patch_split(peer_steward, "_watch_entries", side_effect=count_watch_scan), \
+                 patch_split(contract, "scan_process_table",
+                             side_effect=count_process_table_walk), \
                  patch_split(peer_steward, "_herdr_missing", return_value=False), \
                  mock.patch.object(peer_steward.herdr_observation,
                                    "socket_path_for_endpoint", return_value=None), \
@@ -1278,8 +1501,11 @@ console.log(JSON.stringify(calls[0]));
         self.assertEqual(cpu_fields[19], start_tick)
         cpu_after = int(cpu_fields[11]) + int(cpu_fields[12])
         hz = os.sysconf("SC_CLK_TCK")
-        cpu_percent = (cpu_after - cpu_before) * 100.0 / (hz * elapsed)
+        window_percent = (cpu_after - cpu_before) * 100.0 / (hz * elapsed)
         self.assertGreaterEqual(elapsed, 19.0)
+        self.assertEqual(sorted(steady), ["end", "start"])
+        steady_seconds = steady["end"][0] - steady["start"][0]
+        cpu_percent = (steady["end"][1] - steady["start"][1]) * 100.0 / (hz * steady_seconds)
         self.assertGreaterEqual(len(passes), 3)
         census_reads = [process for process in current_processes
                         if list(process.args)[:1] == ["herdr"]]
@@ -1293,13 +1519,19 @@ console.log(JSON.stringify(calls[0]));
         self.assertLessEqual(len(registry_reads), 1)
         print(
             f"runner_idle_window=20s one_core=100% child_cpu=excluded "
-            f"cpu={cpu_percent:.3f}% passes={len(passes)} "
+            f"cpu={cpu_percent:.3f}% steady={steady_seconds:.2f}s "
+            f"window_cpu={window_percent:.3f}% passes={len(passes)} "
             f"watch_scans={len(watch_scans)} batch_scans={len(batch_scans)} "
             f"jobs_registry_reads={len(registry_reads)} live_legacy=16 "
+            f"process_table_walks={len(process_table_walks)} "
             f"host_processes={min(host_processes)}-{max(host_processes)}"
         )
+        # The registry holds no open attempt, so no pass has a stall to observe:
+        # the runner must not walk every /proc entry for one (two walks a pass did).
+        self.assertEqual(len(process_table_walks), 0)
         self.assertLess(cpu_percent, 15.0,
-                        f"steady runner consumed {cpu_percent:.2f}% of one core with "
+                        f"steady runner consumed {cpu_percent:.2f}% of one core over "
+                        f"{steady_seconds:.1f} s with "
                         f"{min(host_processes)}-{max(host_processes)} host processes")
         self.assertEqual(old_exit_codes, [-signal.SIGTERM] * 16)
 
@@ -2000,9 +2232,9 @@ console.log(JSON.stringify(calls[0]));
             reconciled_process, reconciled_command, reconciled_env = launched[-1]
             self.assertEqual(Path(reconciled_command[1]), current_script)
             self.assertEqual(reconciled_env["AGENT_HOME"], str(self.b))
+            lock_fd = reconciled_command[reconciled_command.index("--obligation-lock-fd") + 1]
             self.assertEqual(Path(os.path.realpath(
-                f"/proc/{reconciled_process.pid}/fd/{reconciled_command[
-                    reconciled_command.index('--obligation-lock-fd') + 1]}")), lease_path.resolve())
+                f"/proc/{reconciled_process.pid}/fd/{lock_fd}")), lease_path.resolve())
             after = batch.read(self.jobs, duty_id)
             for field in ("id", "identity", "arguments", "outcome", "state", "delivery",
                           "effective_attempts", "replacement_lineage"):

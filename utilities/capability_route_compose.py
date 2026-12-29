@@ -33,6 +33,7 @@ from capability_route_base import (
 from capability_route_continuation import (
     worktree_mutating_scope,
 )
+from capability_route_nodes import _frame_node
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +102,7 @@ def parse_graph_spec(text, capabilities=None):
     return rows
 
 
-def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=None):
+def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=None, made=()):
     """Keep the base node's declared inputs wherever they can still exist.
 
     An input stays when it is not produced by any recipe node (an external
@@ -118,6 +119,11 @@ def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=Non
     outputs to look for -- the relocated name of a borrowed part, or the part
     output the catalog maps an external input to. The input's own name is
     always tried first, so a sealed source replays through `sealed.get`.
+    `made` are files earlier nodes of this graph write, a borrowed part's under the names it
+    declares: such a name never means a prior cycle's file, so it is dropped here (the
+    `task` fallback below is judged on this list) and the caller appends this graph's own
+    path for it after the hand-ons -- unless a legacy assembly is being replayed. A plan's
+    extra stage is not counted: its names are only those of the stage it is shaped on.
     """
     producers = {}
     for candidate in base_nodes.values():
@@ -130,6 +136,8 @@ def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=Non
             if item not in inputs:
                 inputs.append(item)
             names = alternates(item, None) if alternates is not None and owners is None else ()
+        elif item in made:
+            continue
         else:
             names = (item, *(alternates(item, owners) if alternates is not None else ()))
         if find_input is None:
@@ -329,7 +337,7 @@ def _kept_dependencies(order, declared, kept):
 
 def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, *, preserve_base_dependencies=False,
                             extra_stages=None, group_intensity=None, complete_group_consumers=False,
-                            capability_mode=None):
+                            capability_mode=None, legacy_made=False):
     """Cut the caller's stage subgraph out of the capability's own recipe.
 
     The nodes keep their unit, kind, gate, write scope, profile and permissions;
@@ -341,17 +349,24 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
     to keep eligible terminal review/map groups. An absent group_intensity
     replays the historical assembly. Validation stays with `_validate_recipe` --
     this function never re-implements a rule, it only assembles.
+    `preserve_base_dependencies` (the report scope) keeps the recipe's own edges
+    between its stages instead, and links in the caller's order only the stages
+    no recipe orders.
 
     SD-165: a graph key is a host stage id, an optional catalog part of the host
     recipe, or a registered shareable `capability:stage`. A borrowed part keeps
     its unit, kind and gate and is relocated under `parts/<capability>/<stage>/`
     inside the host's own artifact scope; the name mapping is sealed as
     `part_io`. A graph that names none of these assembles exactly as before.
+
+    `legacy_made` replays the previous assembly for verification only: a declared
+    name an earlier stage made is not appended at this cycle's path.
     """
     if complete_group_consumers and group_intensity is not None and ORDER[group_intensity] >= ORDER["strong"]:
         return _complete_compose_group_consumers(registry, base_recipe, graph_spec, find_input,
             preserve_base_dependencies=preserve_base_dependencies,
-            extra_stages=extra_stages, group_intensity=group_intensity, capability_mode=capability_mode)
+            extra_stages=extra_stages, group_intensity=group_intensity, capability_mode=capability_mode,
+            legacy_made=legacy_made)
     host = base_recipe["capability"]
     base_nodes = {node["id"]: node for node in base_recipe["standard_plus"]["nodes"]}
     # An optional part is offered only in the modes it names (a recipe shared by two modes, such as
@@ -500,14 +515,27 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
             used_parts.add(part_id)
         previous = nodes[-1] if nodes else None
         if preserve_base_dependencies:
-            if part:
+            if part and part.get("plan_stage"):
+                declared = []
+            elif part:
                 borrowed_ids = {p["stage"]: other for _, other, _, p in rows
                                 if p and p["recipe"] is part["recipe"]}
                 declared_dependencies = (part["node"].get("depends_on") or [])
-                node["depends_on"] = [borrowed_ids[dep] for dep in declared_dependencies if dep in borrowed_ids]
+                declared = [borrowed_ids[dep] for dep in declared_dependencies if dep in borrowed_ids]
             else:
                 declared_dependencies = order.get(node_id, {}).get("depends_on") or []
-                node["depends_on"] = _kept_dependencies(order, declared_dependencies, set(ids))
+                declared = _kept_dependencies(order, declared_dependencies, set(ids))
+            # The recipe orders its own stages. It says nothing about a borrowed, added or unordered
+            # optional stage (`placed`), so there the caller's order is the edge: that stage waits for
+            # everything named before it, and everything named after it waits for that stage.
+            origin = id(part["recipe"]) if part else None
+            placed_here = bool(part or node_id in optional) and not declared
+            if index == 0 or placed_here or run["placed"] or run["origin"] != origin:
+                waited = {dep for prior in nodes for dep in prior["depends_on"]}
+                run = {"ids": set(), "entry": [prior["id"] for prior in nodes if prior["id"] not in waited]}
+            run.update(origin=origin, placed=placed_here)
+            node["depends_on"] = [dep for dep in declared if dep in run["ids"]] or list(run["entry"])
+            run["ids"].add(node_id)
         else:
             node["depends_on"] = [previous["id"]] if previous else []
         if not preserve_base_dependencies and previous and gate_group(previous["id"]):
@@ -544,7 +572,10 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
             node["inputs"], sources = [out for out in (previous or {}).get("outputs") or []
                                        if not TOPO._is_semantic_output(out)], {}
         else:
-            node["inputs"], sources = _compose_inputs(origin_nodes, source_of[node_id], kept, find_input, alternates)
+            node["inputs"], sources = _compose_inputs(
+                origin_nodes, source_of[node_id], kept, find_input, alternates,
+                made={out for prior in nodes if not prior.get("plan_stage")
+                      for out in meta[prior["id"]]["originals"]})
         if sources:
             node["input_sources"] = sources
             if set(sources) & set(input_names):
@@ -559,6 +590,7 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
                          "catalog": bool(part) or node_id in optional}
     # SD-165 name mapping, sealed as `part_io` (absent on a route that uses no catalog part).
     produced = {}
+    made_names = set()         # originals earlier non-plan stages write (a plan stage is not a maker)
     borrowed_results = set()   # sealed outputs of the borrowed parts placed so far
     for index, node in enumerate(nodes):
         info = meta[node["id"]]
@@ -592,6 +624,17 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
                 verdict = [out for out in review["outputs"] if not TOPO._is_semantic_output(out)]
                 inputs.extend(name for name in dict.fromkeys(reviewed + verdict)
                               if name not in inputs and name not in io.values())
+        if not legacy_made and not node.get("plan_stage"):
+            # A declared name this graph made earlier, still missing after the
+            # hand-ons above, is read at this cycle's own path for it -- appended
+            # last, so shapes that already read it stay byte-identical.
+            for name in source_of[node["id"]].get("inputs") or []:
+                if name in made_names and name in produced:
+                    target = produced[name]
+                    if target not in inputs and target not in io.values():
+                        if target != name:
+                            io[name] = target
+                        inputs.append(target)
         node["inputs"] = inputs
         io.update(info["moved"])
         if io:
@@ -599,6 +642,8 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
         for original, sealed in zip(info["originals"], node["outputs"]):
             if not TOPO._is_semantic_output(original):
                 produced[original] = sealed
+                if not node.get("plan_stage"):
+                    made_names.add(original)
                 if node.get("part") and not node.get("plan_stage"):
                     borrowed_results.add(sealed)
     declared_groups = [(group, False) for group in base_recipe["standard_plus"].get("parallel_groups") or []]
@@ -797,23 +842,33 @@ def _versioned_subgraph(registry, recipe):
                 for name, source in node["input_sources"].items():
                     sealed.setdefault(name, source)
         auto = meta.get("auto_completed_nodes") or []
-        expected = compose_subgraph_recipe(registry, base, graph, sealed.get if sealed else None,
+
+        def assembled(legacy_made):
+            return compose_subgraph_recipe(registry, base, graph, sealed.get if sealed else None,
                                            extra_stages=meta.get("extra_stages"),
                                            group_intensity=meta.get("group_completion_intensity") or (auto[0]["intensity"] if auto else None),
                                            complete_group_consumers=bool(meta.get("group_completion_intensity")) or any(
                                                row["reason"] != "terminal-anchor" for row in auto),
-                                           preserve_base_dependencies=meta.get("preserve_base_dependencies", False))
-        if expected == recipe:
-            return True
-        # Pre-notice routes already had this identical graph, but did not
-        # record terminal omissions. Preserve their original bytes/profiles.
-        omissions = expected["compose"].get("omitted_parallel_presets", [])
-        remaining = [row for row in omissions if row["reason"] != "terminal-anchor"]
-        if remaining:
-            expected["compose"]["omitted_parallel_presets"] = remaining
-        else:
-            expected["compose"].pop("omitted_parallel_presets", None)
-        return expected == recipe
+                                           preserve_base_dependencies=meta.get("preserve_base_dependencies", False),
+                                           legacy_made=legacy_made)
+
+        def matches(expected):
+            if expected == recipe:
+                return True
+            # Pre-notice routes already had this identical graph, but did not
+            # record terminal omissions. Preserve their original bytes/profiles.
+            omissions = expected["compose"].get("omitted_parallel_presets", [])
+            remaining = [row for row in omissions if row["reason"] != "terminal-anchor"]
+            if remaining:
+                expected["compose"]["omitted_parallel_presets"] = remaining
+            else:
+                expected["compose"].pop("omitted_parallel_presets", None)
+            return expected == recipe
+
+        # A route sealed by the previous assembly (before a declared name this
+        # graph made was appended at this cycle's path) is still the exact
+        # registry-derived subgraph it declares; accept either assembly.
+        return matches(assembled(False)) or matches(assembled(True))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError):
         return False
 
@@ -874,7 +929,7 @@ def _compose_readiness(cwd, jobs, parent_harness, children, *, gpu_route=None,
 
 SPEC_READ_SHARED_PREFIX = "compose-auto: shared spec present, read "
 # compose and compile record the same tracked-gate defaults when the caller states none.
-DEFAULT_DRIFT_VERDICT = "no-spec-impact: compose default (caller asserted no spec-significant change)"
+DEFAULT_DRIFT_VERDICT = "pending: owner preflight determines spec significance"
 DEFAULT_ARTIFACT_GUARD = "compose-prechecked"
 
 
@@ -890,7 +945,7 @@ def compose_spec_read(cwd, artifact_root, explicit):
     root = Path(artifact_root).resolve()
     candidates = ARTIFACT_CUTOVER.prd_candidates(root)
     present = [str(root / "spec" / "prd.md")] if str(root / "spec" / "prd.md") in candidates else []
-    shared = _compose_shared_spec_prds(root)
+    shared = _compose_shared_spec_prds(root, candidates)
     unread = sorted(set(present) - set(_spec_reads_recorded(present, artifact_root) if present else ()))
     if unread:
         raise ValueError("compose-spec-read-required:" + ",".join(unread))
@@ -939,22 +994,42 @@ def _compose_spec_read_notice(route, t=None):
     t = t or UI_TEXT.translator()
     source = ((route.get("tracked_gate_evidence") or {}).get("spec_read") or {}).get("source")
     if isinstance(source, str) and source.startswith(SPEC_READ_SHARED_PREFIX):
-        return "  " + t("route.spec.shared", path=source[len(SPEC_READ_SHARED_PREFIX):])
+        return "  " + t("route.spec.shared", path=_fold_spec_paths(source[len(SPEC_READ_SHARED_PREFIX):]))
     return None
 
 
-def _compose_shared_spec_prds(root):
-    """The shared governing PRDs selected by artifact_cutover.prd_candidates.
+def _fold_spec_paths(listed: str) -> str:
+    """The comma-joined PRD paths with their shared folder said once (12-01: about twenty full
+    paths, 3,400 characters, rode every compose card): ``<folder>/ + rev/{a,b}/prd.md · …``,
+    the shell's brace form, so every path is still spelled out exactly; the route record keeps
+    the full list. Paths with no shared folder are returned unchanged."""
+    paths = [Path(item) for item in listed.split(",") if item]
+    try:
+        common = Path(os.path.commonpath(paths)) if len(paths) > 1 else None
+    except ValueError:
+        common = None
+    if (common is None or common == Path(common.anchor)
+            or any(len(path.relative_to(common).parts) < 2 for path in paths)):
+        return listed
+    groups = {}
+    for path in paths:
+        relative = path.relative_to(common)
+        groups.setdefault((relative.parent.parent, relative.name), []).append(relative.parent.name)
+    return f"{common}/ + " + " · ".join(
+        ("" if str(head) == "." else f"{head}/")
+        + (names[0] if len(names) == 1 else "{" + ",".join(names) + "}") + f"/{name}"
+        for (head, name), names in groups.items())
+
+
+def _compose_shared_spec_prds(root, candidates):
+    """The shared governing PRDs among artifact_cutover.prd_candidates' answer.
 
     Older revisions and other shared refs are history, not independent compose
     requirements; the same candidate list controls both the hook and this notice.
     """
-    import artifact_cutover as ARTIFACT_CUTOVER
-
-    root = Path(root).resolve()
-    shared_root = root / "shared" / "spec"
+    shared_root = Path(root).resolve() / "shared" / "spec"
     found = []
-    for candidate in ARTIFACT_CUTOVER.prd_candidates(root):
+    for candidate in candidates:
         try:
             Path(candidate).relative_to(shared_root)
         except ValueError:
@@ -997,11 +1072,22 @@ def _parse_selection_pins(values, owner=None):
                 raise ValueError(f"compose-pin-invalid:{raw!r} empty model or effort around '@'")
             else:
                 effort = tail
+            if model == "top":
+                if target == "frame":
+                    raise ValueError(f"compose-pin-invalid:{raw!r} a frame pin needs the concrete model name")
+                from model_config import resolve_config
+                from model_profile import ModelProfileError, resolve_declared_top
+
+                try:
+                    selected = resolve_declared_top(harness, resolve_config(harness, source_root=ROOT)[0])
+                except ModelProfileError as exc:
+                    raise ValueError(f"{exc.reason}:{exc}") from exc
+                model, effort = selected["model"], effort or selected["budget"]
             if not SELECTION_PIN_MODEL.fullmatch(model):
                 raise ValueError(
                     f"compose-pin-invalid:{raw!r} model must start with a letter or digit and contain only letters, digits and ._/:-")
             if effort is not None and not SELECTION_PIN_EFFORT.fullmatch(effort):
-                raise ValueError(f"compose-pin-invalid:{raw!r} effort must be lowercase letters")
+                raise ValueError(f"compose-pin-invalid:{raw!r} effort must be lowercase letters or runtime-default")
         pins[target] = {"harness": harness, "model": model, "effort": effort}
     if owner:
         if "owner" in pins and pins["owner"]["harness"] != owner:
@@ -1092,7 +1178,8 @@ def _pin_change_probe(route, jobs, target, harness, caller):
     quick = ROUTE_FORM.serial_attempt_route(route) or route.get("registered_headless_candidates") is not None
     stages = ROUTE_FORM.starts_depth2_nodes(route)   # B: the owner starts depth-2 nodes
     rows = [row for row in (view.get("dispatch_evidence") or {}).get("tuples") or [] if isinstance(row, dict)]
-    if quick and not stages and target == "worker":
+    if quick and not stages and (target == "worker" or
+                                 (target == "review" and route.get("capability") != "unit")):
         return [], []
     if target == "owner" or (quick and not stages):
         children = sorted({row.get("child_harness") for row in rows if row.get("child_harness")}) \
@@ -1105,7 +1192,7 @@ def _pin_change_probe(route, jobs, target, harness, caller):
                  and (any(row.get("status") == "supported" and row.get("launch_authority") == "conductor"
                           for row in tuples) if stages or not quick else True))
     else:
-        if target == "worker":
+        if target in ("worker", "review"):
             owner = ((view.get("selection_pins") or {}).get("owner") or {}).get("harness")
             parents = [owner] if owner else sorted({row.get("parent_harness") for row in rows
                                                     if row.get("launch_authority") == "conductor"
@@ -1127,7 +1214,7 @@ def _pin_change_probe(route, jobs, target, harness, caller):
 
 
 def _change_pins(route, jobs, values):
-    """`start --pin owner|frame|worker=<harness>[:<model>[@<effort>]]`: the route's parent moves
+    """`start --pin owner|frame|worker|review=<harness>[:<model>[@<effort>]]`: the route's parent moves
     pins of a sealed route.
 
     Each pin's checked launch tuples are probed now (`_pin_change_probe`), all of them before
@@ -1137,7 +1224,7 @@ def _change_pins(route, jobs, values):
     attempt that already launched keeps what it launched with."""
     import route_authority as RA
     from work_start import _rows
-    pins, warnings = _filter_top_pins(_parse_selection_pins(values))
+    pins = _parse_selection_pins(values)
     harness, session = RA.caller_identity()
     owner = RA.current_route_owner(route, jobs, _rows(jobs))
     if owner:
@@ -1147,7 +1234,7 @@ def _change_pins(route, jobs, values):
     probed = {target: _pin_change_probe(route, jobs, target, pins[target]["harness"], harness)
               for target in targets}
     source = _turn_peer_source(harness, session, route.get("cwd"))
-    result = {"changed": False, "warnings": warnings, "changes": {}}
+    result = {"changed": False, "warnings": [], "changes": {}}
     for target in targets:
         tuples, candidates = probed[target]
         row = RA.record_pin_change(route, target=target, pin=pins[target],
@@ -1200,36 +1287,40 @@ def _record_access_change(route, jobs):
             "source": current.get("source")}
 
 
-def _main_session_only_models(harness):
-    """The harness's `CFG_MAIN_SESSION_ONLY_MODELS`, or "" when it declares none
-    or its model config cannot be read (compose then leaves the pin alone; the
-    wrapper still refuses a restricted model at launch)."""
-    try:
-        import model_config
-        values, _receipt = model_config.resolve_config(harness)
-    except Exception:
-        return ""
-    return values.get("CFG_MAIN_SESSION_ONLY_MODELS", "")
+def _off_tier_pin_warnings(route):
+    """One line for each pin naming a model tier the user's OpenCode config has turned `off`.
 
-
-def _filter_top_pins(pins):
-    """`top-model-pin`: a main-session-only (top) model runs only in the main
-    session and in frame.  For the owner and worker targets compose drops just
-    the model part of the pin (the harness pin stays) and says so; frame keeps
-    its model.  Returns `(pins, warnings)`."""
-    kept, warnings = {}, []
-    for target, pin in pins.items():
-        pin = dict(pin)
-        if target != "frame" and pin["model"]:
-            import model_config
-            restricted = _main_session_only_models(pin["harness"])
-            if restricted and model_config.restricted_model(pin["model"], restricted):
-                warnings.append(
-                    f"warning=pin-dropped:{target}:{pin['model']}:main-session-only "
-                    "(top models run only in the main session and frame)")
-                pin["model"] = pin["effort"] = None
-        kept[target] = pin
-    return kept, warnings
+    The launcher refuses such a start (`profile-not-set`), so compose says it while the pin can
+    still be changed. It reads the launcher's own profile resolution and refuses nothing."""
+    pins = ROUTE_AUTHORITY.selection_pin_rows(route)
+    if not pins or route.get("effective_intensity") == "direct":
+        return []
+    launches = [("owner", route.get("owner_model_profile"))]
+    for node in route.get("nodes", []):
+        worker_type = "frame" if _frame_node(node) else ROUTE_AUTHORITY.node_pin_worker_type(node)
+        if node.get("worker_type") != "owner" and (worker_type == "frame" or node.get("dispatch_depth") == 2
+                                                  or route.get("capability") == "unit"):
+            launches.append((worker_type, node.get("model_profile")))
+    from model_profile import ModelProfileError, ProfileNotSet, resolve_runtime_profile, top_model_pin
+    warnings = []
+    for worker_type, profile in launches:
+        pin = ROUTE_AUTHORITY.selection_pin_from_rows(pins, worker_type=worker_type)
+        if not profile or not pin or pin["harness"] != "opencode":
+            continue
+        target = ROUTE_AUTHORITY.pin_target(worker_type)
+        target = target if target in pins else "worker"
+        try:
+            resolve_runtime_profile("opencode", profile, source_root=ROOT)
+        except ProfileNotSet as exc:
+            if worker_type != "frame" and profile != "top" and top_model_pin(pin, source_root=ROOT):
+                continue
+            line = (f"warning=pin-tier-off:{target}: {exc}; a start with this pin is refused -- turn the tier "
+                    f"on, or move the pin with `start --pin {target}=<harness>`")
+            if line not in warnings:
+                warnings.append(line)
+        except ModelProfileError:
+            pass   # the launcher reports any other profile error itself
+    return warnings
 
 
 def _compose_default_children(pins=None):
@@ -1282,13 +1373,14 @@ def _apply_selection_pins(route, pins):
         "contract_version": SELECTION_PIN_CONTRACT_VERSION,
         **{target: dict(pins[target]) for target in SELECTION_PIN_TARGETS if target in pins},
     }
-    worker = pins.get("worker")
-    if worker is None:
-        return
-    harness = worker["harness"]
     for node in route.get("nodes", []):
         if node.get("dispatch_depth") != 2:
             continue
+        worker = ROUTE_AUTHORITY.selection_pin_from_rows(
+            pins, worker_type=ROUTE_AUTHORITY.node_pin_worker_type(node))
+        if worker is None:
+            continue
+        harness = worker["harness"]
         node["harness_affinity"] = harness
         policy = node.get("harness_policy")
         if isinstance(policy, dict):

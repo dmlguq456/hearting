@@ -37,11 +37,10 @@ def _contract_error(reason, detail=""):
 
 def native_capacity_terminal(terminal, metadata):
     """The native inspector's exact quota result, bound to the launched attempt log."""
-    from unit_continue import recorded_leg
     if not isinstance(terminal, Mapping):
         return False
     harness = metadata.get("harness")
-    if harness != "claude" and not (harness in {"codex", "opencode"} and recorded_leg(metadata)):
+    if harness not in {"claude", "codex", "opencode"}:
         return False
     attempt = metadata.get("attempt_id")
     log_file = metadata.get("log_file")
@@ -54,8 +53,10 @@ def native_capacity_terminal(terminal, metadata):
             return False
     except OSError:
         return False
-    if harness == "codex" and terminal.get("state") == "absent":
-        # App Server ends on a typed turn.failed event, without a verdict envelope.
+    if harness in {"codex", "opencode"} and terminal.get("state") == "absent":
+        # Codex ends on a typed turn.failed event and a direct OpenCode run on a
+        # native error row, both without a verdict envelope; the inspector's
+        # absent evidence carries the capacity class only for those exact ends.
         return terminal.get("failure_class") == "capacity"
     return (
         terminal.get("state") == "invalid"
@@ -97,6 +98,19 @@ def _closed_native_capacity(status, metadata, *, jobs=None, lines=None):
         return False
 
 
+def exited_native_capacity(jobs, attempt_id):
+    """The quota reset when an exited attempt's own log ends on the native usage-limit result, else None.
+    The early-death watch asks first: its short-line scan skips a Claude stream-json 429 result line."""
+    try:
+        import dispatch_replacement as DR
+        from dispatch_registry_cache import registry_file_lines
+        fields, meta = DR._rows(registry_file_lines(jobs, errors="strict"))[attempt_id]
+        terminal = DR.terminal_observation(fields, meta)
+        return str(terminal.get("quota_reset_epoch") or "") if native_capacity_terminal(terminal, meta) else None
+    except Exception:
+        return None  # an unreadable row or log keeps the watch's own reading
+
+
 class ContinuationDecision(NamedTuple):
     allowed: bool
     state: str
@@ -126,7 +140,7 @@ def lineage_unreadable_wait(meta=None, jobs=None, *, cause="", read_context=None
     if not cause and meta.get("parent_sid"):
         from dispatch_seat_handover import resolve_recipient
         cause = resolve_recipient("job-holder", metadata=meta, jobs=jobs, read_context=read_context).reason
-    cause = str(cause or "").removeprefix("handover-unreadable:") or "readable again on a second look"
+    cause = str(cause or "").removeprefix("handover-unreadable:") or "readable again now"
     record = ", ".join(part for part in (
         "attempt " + meta["attempt_id"] if meta.get("attempt_id") else "",
         "registered parent " + meta["parent_sid"] if meta.get("parent_sid") else "") if part)
@@ -170,16 +184,26 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
         # stopped alone (close or Fleet) is relaunched only by that person's next `start`.
         return (DR.STOPPED if meta.get('worker_type') == 'frame' and meta.get('launch_started') == '1'
                 and meta.get('note') == route_parent_close.STOP_NOTE else None)
+    if meta.get('batch_manifest_sha256') and meta.get('worker_type') not in {'owner', 'frame'}:
+        return None  # a sealed group member: its group's next `start` continues the gap (batch_gap_death)
     if meta.get('capability') == 'unit':
-        # A recorded unit can resume a launched turn at a usage limit. Its other ends keep
-        # their ordinary unit result, including a finished review with blocking findings.
-        from unit_continue import recorded_leg
-        if (status == 'done' and meta.get('launch_started') == '1' and recorded_leg(meta)
-                and not verdict_pass(meta) and not readable_result(meta)
-                and (meta.get('note') == 'dead-capacity' or meta.get('failure_class') == 'capacity'
-                     or _closed_native_capacity(status, meta, jobs=jobs, lines=lines))):
-            return 'capacity'
-        return None
+        # A recorded unit can resume a launched turn at a usage limit, or after its provider refused
+        # the content (`runtime`: the selector leaves the refused pair out, a second refusal stops).
+        # A parent's kept correction can also finish an interrupted turn in its open cycle.
+        from unit_continue import interrupted_end, recorded_leg
+        ended = (status == 'done' and meta.get('launch_started') == '1' and recorded_leg(meta)
+                 and not verdict_pass(meta) and not readable_result(meta))
+        if ended:
+            if (meta.get('note') == 'dead-capacity' or meta.get('failure_class') == 'capacity'
+                    or _closed_native_capacity(status, meta, jobs=jobs, lines=lines)):
+                return 'capacity'
+            if DR.refused_candidate(meta):
+                return 'runtime'
+        if jobs is not None and interrupted_end(status, meta) and DR.pending_unit_correction(jobs, meta, lines=lines):
+            return DR.UNIT_CORRECTED
+        from dispatch_supervisor_terminal import api_unreachable
+        # A turn whose worker never reached its API server continues on the route's next `start` too.
+        return 'runtime' if ended and api_unreachable(meta) else None
     if meta.get('worker_type') == 'owner' and DR.never_started(status, meta):
         # The launch fence is the execution boundary. A reservation may carry a
         # claim, but its absence of launch_started means it has no worker result.
@@ -193,11 +217,13 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
     if (jobs is not None and meta.get('worker_type') == 'owner'
             and answerable_owner_end(status, meta)
             and DR._retained_corrections(jobs, meta.get('attempt_id'))):
-        return DR.CORRECTED  # an answered stop is a pause; no automatic retry of an unanswered FAIL
+        return DR.CORRECTED  # a retained answer takes precedence over an observation
     if (jobs is not None and runtime_owner_can_resume(status, meta)
             and DR._retained_corrections(jobs, meta.get('attempt_id'))):
         return DR.CORRECTED
-    if observed_stop(status, meta, jobs) == 'readable':
+    if jobs is not None and status == 'done' and DR.unchanged_failure_claim(jobs, meta):
+        return DR.OBSERVED
+    if observed_stop(status, meta, jobs, lines=lines) == 'readable':
         return DR.OBSERVED
     if unfinished_pass_owner(status, meta, jobs):
         return DR.OBSERVED  # a PASS that left declared stages undone is unfinished work, not a result
@@ -230,9 +256,9 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
             return 'capacity'
         if DR._frame_rule_top(jobs, meta):
             return DR.FRAME_CAPACITY
-        if DR._frame_pair_rotation_verified(jobs, meta):
-            # A verified rotated alternative uses ordinary capacity recovery; it
-            # does not claim the frame rule's top-to-deep transition.
+        if DR._frame_pair_rotation_verified(jobs, meta) or DR._frame_model_pinned(meta):
+            # A verified rotated alternative, or a leg whose parent pinned a model (the route's selector
+            # runs it), uses ordinary capacity recovery; it does not claim the frame rule's top-to-deep transition.
             return 'capacity'
     if (meta.get('worker_type') == 'frame' and status == 'done' and meta.get('launch_started') == '1'
             and not capacity_row and not readable_result(meta) and not verdict_pass(meta)):
@@ -244,11 +270,11 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
     return None
 
 
-def observed_stop(status, meta, jobs) -> str:
+def observed_stop(status, meta, jobs, *, lines=None) -> str:
     """Whether a BLOCKED (or handoff-format) owner end continues once as observations.
 
-    "": it does not apply (not an owner stop, a kept answer exists, or this owner was itself
-    created by an `observed` continuation, so a second stop goes to a person). "readable": the
+    "": it does not apply (not an owner stop, a kept answer exists, or the lineage has no
+    proven observation allowance left, so the stop goes to a person). "readable": the
     original result's report or log can be read and handed on. "unreadable": neither can be read,
     so the end is neither continued blindly nor treated as waiting for an answer.
     """
@@ -256,7 +282,7 @@ def observed_stop(status, meta, jobs) -> str:
     if (jobs is None or status != "done" or meta.get("worker_type") != "owner"
             or answerable_owner_end(status, meta) != "BLOCKED"
             or DR._retained_corrections(jobs, meta.get("attempt_id"))
-            or DR.created_as(jobs, meta) == DR.OBSERVED):
+            or DR.observed_retry_spent(jobs, meta, lines=lines)):
         return ""
     log = meta.get("log_file")
     try:
@@ -349,6 +375,44 @@ def _attempt_decision(status: str, metadata: Mapping[str, str], *, process_state
 
 def _attempt_action(status: str, metadata: Mapping[str, str]) -> str:
     return _attempt_decision(status, metadata, process_state=None, record_only=True)
+
+
+# Deaths a stopped or lost parent caused. The leg's own harness did not fail, so
+# its group start launches it once more on the same harness, as an interrupted
+# chain retries its same tuple (ADAPTATION).
+PARENT_DEATH_NOTES = frozenset({"dead-interrupted", "dead-parent-terminated",
+                                "dead-parent-exited", "dead-parent-orphaned"})
+
+
+def batch_gap_death(fields, *, observe=True) -> str:
+    """How a group `start` continues one member's terminal registry row (the single
+    chain's `terminal_attempt_state` order: process first, then `decide_attempt`).
+
+    "unstarted": strict no-start proof; "parent": a parent-caused death; "harness": any
+    other resultless death the chain moves past; "live"/"unverifiable": the row is closed
+    but its process has not ended; "": a result, a stop, a usage limit, an open row.
+    `observe=False` skips the process scan for a caller that already observed it."""
+    from dispatch_contract import attempt_row_terminal_never_started, parse_registry_metadata
+    if attempt_row_terminal_never_started(fields):
+        return "unstarted"
+    if len(fields) != 6 or fields[1] != "done":
+        return ""
+    meta = parse_registry_metadata(fields[5])
+    decision = _attempt_decision("done", meta, process_state="quiescent")
+    if (not decision.retry_allowed or decision.retry_kind == "capacity"  # a usage limit waits
+            or any(meta.get(key) for key in ("terminal_conflict", "terminal_conflicts_b64",
+                                             "conflicting_terminal_note", "conflicting_failure_class"))):
+        return ""  # a retained contradictory result is not a resultless death (as the strict no-start proof)
+    if observe:
+        import dispatch_contract
+        from dispatch_attempt_policy import decide_attempt
+        process = dispatch_contract.attempt_process_quiescence(meta, terminal_receipt=True)
+        decision = decide_attempt("done", meta, process_state=process.state, process_reason=process.reason)
+        if decision.action in {"wait", "recover"}:
+            return "live" if decision.action == "wait" else "unverifiable"
+        if not decision.retry_allowed:
+            return ""
+    return "parent" if meta.get("note") in PARENT_DEATH_NOTES else "harness"
 
 
 def _round_action(state, node_kind):
@@ -451,6 +515,8 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                 if facts.get("gate_only"):
                     return ContinuationDecision(not missing, "proved" if not missing else state, reason,
                         "continue" if not missing else "needs-owner", census=missing)
+            elif facts.get("claimed_close_conflict"):
+                state, reason = "blocked", "route-close-outcome-conflict"
             elif (facts.get("checkpoint") == "route-closed"
                     and facts.get("finalize_refusal_held")):
                 # The last finalize was refused for a reason more settling
@@ -551,6 +617,16 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                     detail="dead-capacity", census={key: terminal[key] for key in (
                         "reason", "failure_note", "failure_class", "quota_window",
                         "quota_reset_epoch", "quota_model_scope") if terminal.get(key) is not None})
+            if (terminal.get("failure_class") == "runtime"
+                    and terminal.get("source") == "exact-opencode-result"):
+                # OpenCode parity: a provider error that cut the turn before
+                # any envelope is a runtime death (the live classifier's own
+                # class), not a malformed handoff -- Claude's 503 reaches
+                # dead-capacity the same way through its capacity branch.
+                return ContinuationDecision(False, "typed", "typed-runtime", "typed-close",
+                    detail="dead-runtime-error", census={key: terminal[key] for key in (
+                        "reason", "failure_note", "failure_class",
+                        "provider_failure_kind") if terminal.get(key) is not None})
             reason = "terminal-" + state
             if terminal.get("reason"):
                 reason += ":" + str(terminal["reason"])
@@ -663,7 +739,7 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         if not facts.get("resume_capacity") and not _replacement_in_flight(jobs, facts["registry_rows"], metadata):
             if kind == "capacity":
                 return ContinuationDecision(False, "capacity", "replacement-capacity-wait", "arm-capacity-resume")
-            if kind in {"runtime", "unlaunched", "corrected", "observed", "stopped"} and not (
+            if kind in {"runtime", "unlaunched", "corrected", "unit-corrected", "observed", "stopped"} and not (
                     kind == "runtime" and facts.get("bound_carrier")):
                 # An explicit `start` (resume_capacity) or the parent's bound carrier
                 # launches a runtime end; a supervisor tick waits for one of them. A stop
@@ -678,6 +754,14 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         absent = terminal.get("state") == "absent" or (terminal.get("state") == "invalid" and
             terminal.get("failure_class") in ends
             and kind in {"capacity", "frame-capacity", "runtime", "stopped"})
+        if kind == "unit-corrected":
+            # A late verdict still owns settlement. The committed BLOCKED can be answered.
+            absent = absent or (terminal.get("state") == "valid" and terminal.get("verdict") == "BLOCKED"
+                                and readable_result(metadata) == "BLOCKED") or (
+                terminal.get("state") == "invalid" and terminal.get("reason") == "missing-final-agent-message")
+            if not absent and terminal.get("failure_class") == "runtime":
+                from dispatch_supervisor_terminal import api_unreachable
+                absent = bool(api_unreachable(metadata))   # the outage's own error row is no result
         return ContinuationDecision(absent, "continue" if absent else "protected",
             "" if absent else "replacement-result-settlement-required", "start" if absent else "settle")
     if action == "owner-start":
@@ -764,7 +848,8 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
             return ContinuationDecision(False, "wait", ("owner-process-" if action == "owner" else
                 "replacement-process-") + process.state,
                 "same-command", "Once the exact owner and its unregistered children are seen to have exited "
-                "(registered resource runs may keep running).", process.reason)
+                "(registered resource runs may keep running).", process.reason
+                + (f":{process.blocker}" if getattr(process, "blocker", "") else ""))
     if action in {"replacement", "replacement-budget"}:
         if facts.get("competing_successor"):
             return ContinuationDecision(False, "protected", "automatic-replacement-exhausted", "report")
@@ -788,7 +873,7 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         kind = facts["death_kind"]
         if facts.get("fields") and kind not in {"parked", "unlaunched", "corrected", "observed"}:
             from dispatch_replacement import terminal_observation
-            choice = decide_continuation(action="replacement-result", facts={"kind": kind,
+            choice = decide_continuation(action="replacement-result", metadata=metadata, facts={"kind": kind,
                 "terminal": terminal_observation(facts["fields"], metadata)})
             if not choice.allowed:
                 return choice
@@ -803,8 +888,12 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                 return ContinuationDecision(True, "retained", next_action="correct")
             if facts.get("answered"):
                 return ContinuationDecision(True, "continue", next_action="start")
-            return ContinuationDecision(False, "answer", "owner-" +
-                ("blocked" if stopped == "BLOCKED" else "failed"), "correct")
+            if stopped:
+                return ContinuationDecision(False, "answer", "owner-" +
+                    ("blocked" if stopped == "BLOCKED" else "failed"), "correct")
+            # A runtime end with no FAIL/BLOCKED verdict of its own is not a
+            # person-answer stop: fall through so the caller shows the
+            # replacement refusal's real reason (or the settlement wait).
         if action == "owner-input":
             return ContinuationDecision(False, "wait" if status in {"open", "running"} else "settle",
                 "owner-input-unsupported", "same-command" if status in {"open", "running"} else "settle",
@@ -989,8 +1078,10 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         # use another verdict on the same bytes.  In particular, an old
         # answers revision for A must not turn A -> B -> A into a correction.
         # Leave legacy unknown bindings, tests, and stronger refusals alone.
+        from review_source_subject import subject_moved
         transport_retry = bool(rows and kinds[-1] == "verdict-less" and
-            retry_predecessor([{**rows[-1][1], "_status": rows[-1][0]}]))
+            retry_predecessor([{**rows[-1][1], "_status": rows[-1][0]}],
+                subject_moved=lambda row: subject_moved(jobs, route, node, row, source_digest)))
         if (action == "round" and state == "admit" and source_aware and not transport_retry
                 and node.get("kind") == "review-worker"
                 and _ROUND.open_blocking_verdict(same_content_rows, worker_type) is not None):
@@ -1004,11 +1095,66 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         # envelope) never establishes a prior judgment.
         lineage_closure = bool(source_aware and (review_cell or not verdicts) and node.get("kind") == "review-worker"
                                and _ROUND.open_blocking_verdict(rows, worker_type) is not None)
-        round_kind = "closure-check" if closure or lineage_closure else "correction" if verdicts else "first"
+        # A correction answers an open 🔴 list; a PASS (or a disposed list) leaves none to close.
+        round_kind = ("closure-check" if closure or lineage_closure else "correction"
+                      if verdicts and _ROUND.open_blocking_verdict(budget_rows, worker_type) is not None else "first")
+        # Review convergence (CONVENTIONS §1.1): team and solo legs alike judge corrected content
+        # by what the lineage's findings did. Changed content no longer mints a fresh verdict
+        # budget, and a converging correction is not refused by count; a stall gets one last
+        # check, then the existing owner-closure/report path. Same-content and revert rules,
+        # live/unsettled waits and the verdict-less bound are unchanged.
+        convergence = None
+        from review_source_subject import is_deploy_review as _is_deploy_review
+        # A pre-deploy ship review keeps its own contract: changed deploy inputs get one
+        # ordinary independent review and identical inputs stay capped.
+        # A deterministic check gate re-runs its recorded check instead of a model review.
+        if (node.get("kind") == "review-worker" and source_aware and not _is_deploy_review(route, node)
+                and not _ROUND.is_deterministic_check(node)):
+            import review_convergence as _CONVERGENCE
+            corrected = None
+            if review_cell and facts.get("registry") is not None:
+                # A solo owner cannot close its own review, so its parent's correction is what
+                # opens an ended list again (one new episode for each).
+                from dispatch_replacement import parent_corrected
+                corrected = lambda verdict: parent_corrected(facts["registry"], verdict)  # noqa: E731
+            convergence = _CONVERGENCE.assess(rows, cap=cap, worker_type=worker_type, corrected=corrected)
+        if convergence is not None and state not in {"blocked-live", "blocked-unsettled", "verdictless-bound"}:
+            latest_digest = next(((meta.get("_review_subject_digest") or meta.get("review_subject_digest"))
+                                  for status, meta in reversed(rows)
+                                  if _ROUND.classify_round_row(status, meta, worker_type=meta.get("worker_type")
+                                                               or worker_type) == "verdict"), None)
+            if _ROUND.open_blocking_verdict(same_content_rows, worker_type) is not None:
+                # These exact bytes carry an open blocking verdict (unchanged, or back to A in A->B->A): the
+                # same FAIL comes back while the list may still be corrected; once it ended, say so now,
+                # before another correction nobody may check (this also opens a team owner-closure).
+                state = ("exhausted" if convergence.terminal else "admit" if transport_retry
+                         else "review-correction-required" if action == "round" else "admit")
+            elif convergence.open_list:
+                # Corrected content, including a return to bytes an earlier verdict passed: the open
+                # list's closure check, admitted by what its findings did.
+                state = "admit" if convergence.admits else "exhausted"
+                round_kind = "closure-check"
+            elif convergence.last_pass and latest_digest != source_digest:
+                # The lineage passed other content: judge the change and what it affects. A return to bytes
+                # this lineage already judged keeps their spent budget (A->B->A); with budget left it is the
+                # same delta check, never a fresh audit.
+                judged_before = any(
+                    (meta.get("_review_subject_digest") or meta.get("review_subject_digest")) == source_digest
+                    and _ROUND.classify_round_row(status, meta,
+                        worker_type=meta.get("worker_type") or worker_type) == "verdict"
+                    for status, meta in rows)
+                if not judged_before:
+                    state, round_kind = "admit", "delta-check"
+                elif state == "admit":
+                    round_kind = "delta-check"
         budget = _ROUND.RoundBudget(len(verdicts), counted, budget_kinds_for_streak.count("verdict-less"), cap, state,
             len(rows) + 1, len(rows) + 1 if rows else 0,
             round_kind,
-            _round_action(state, node.get("kind")), closure, counted < streak)
+            _round_action(state, node.get("kind")), closure, counted < streak,
+            convergence=(convergence.stall if convergence is not None and convergence.open_list else ""),
+            cause_check=bool(convergence is not None and convergence.cause_check),
+            episode_verdicts=convergence.episode_verdicts if convergence is not None else 0,
+            review_convergence=convergence)
     state = budget.state
     if action == "marker":
         site = facts["site"]
@@ -1274,6 +1420,12 @@ def replacement_parent_matches(source, candidate, jobs, *, lineage=False) -> boo
         return False
     if candidate.get('parent_sid') == source.get('parent_sid'):
         return True
+    if source.get('dispatch_depth') == '2' and jobs and candidate.get('parent_attempt_id'):
+        # A stage's session is the one its owner registered with. That owner is proven above; after a
+        # hand-off its replacement registers the session that holds the route now.
+        from dispatch_completion_join import current_attempt_row
+        owner = current_attempt_row(Path(jobs), candidate['parent_attempt_id'])
+        return owner is not None and owner.metadata.get('parent_sid') == candidate.get('parent_sid')
     if source.get('dispatch_depth') != '1':
         return False
     if require_known(owns(source, candidate.get('parent_sid'), jobs), source, jobs):
@@ -1435,10 +1587,10 @@ def review_owner_authority(route, jobs, author_attempt_id) -> None:
 # 2. On which harness
 # ---------------------------------------------------------------------------
 
-# `compose --pin owner|frame|worker=<harness>[:<model>[:<effort>]]` seals one
+# `compose --pin owner|frame|worker|review=<harness>[:<model>[:<effort>]]` seals one
 # pin per target in the route; every launch, resume, replacement and stage
 # fallback reads it from the route file the launch is bound to.
-PIN_TARGETS = ("owner", "frame", "worker")
+PIN_TARGETS = ("owner", "frame", "worker", "review")
 
 
 def harness_admitted(route, harness, *, node=None) -> bool:
@@ -1464,16 +1616,44 @@ def selection_pin_rows(route) -> dict:
 
 
 def pin_target(worker_type: str | None) -> str:
-    return "frame" if worker_type == "frame" else "owner" if worker_type == "owner" else "worker"
+    return worker_type if worker_type in ("frame", "owner", "review") else "worker"
+
+
+def node_pin_worker_type(node: dict | None) -> str:
+    """The topology's review-worker identity, including a unit's sealed worker type."""
+    if isinstance(node, dict) and (node.get("worker_type") == "review" or node.get("kind") == "review-worker"):
+        return "review"
+    return "stage"
+
+
+def selection_pin_from_rows(pins, *, worker_type: str | None) -> dict | None:
+    """Select the pin for this identity; review falls back to the worker pin."""
+    if not isinstance(pins, dict):
+        return None
+    target = pin_target(worker_type)
+    pin = pins.get(target)
+    if not isinstance(pin, dict) and target == "review":
+        pin = pins.get("worker")
+    return pin if isinstance(pin, dict) else None
+
+
+def selection_pin(route, *, worker_type: str | None) -> dict | None:
+    pins = route_in_force(route).get("selection_pins") if isinstance(route, dict) else None
+    return selection_pin_from_rows(pins, worker_type=worker_type)
+
+
+def move_pin_command(route, worker_type: str | None) -> str:
+    """What this route's parent session runs to give a pinned step another tool; the route goes on."""
+    return (f"hearting run capability-route start --route {route.get('route_id')} "
+            f"--pin {pin_target(worker_type)}=<harness>")
 
 
 def sealed_pin_harness(route, *, worker_type: str | None) -> str | None:
     """The harness pinned for the launch's pin target, or None: the sealed pin,
     or the route parent's later recorded change (`route_in_force`)."""
 
-    pins = route_in_force(route).get("selection_pins") if isinstance(route, dict) else None
-    pin = pins.get(pin_target(worker_type)) if isinstance(pins, dict) else None
-    return (pin.get("harness") or None) if isinstance(pin, dict) else None
+    pin = selection_pin(route, worker_type=worker_type)
+    return (pin.get("harness") or None) if pin else None
 
 
 def depth1_supported_harnesses(route, *, worker_type: str | None) -> set[str]:
@@ -1501,13 +1681,13 @@ def depth1_supported_harnesses(route, *, worker_type: str | None) -> set[str]:
 
 
 # A sealed route never changes; its parent may later move one of its pins
-# (`capability-route.py start --route <file> --pin owner|frame|worker=<harness>[:<model>[@<effort>]]`).
+# (`capability-route.py start --route <file> --pin owner|frame|worker|review=<harness>[:<model>[@<effort>]]`).
 # Each change is one append-only row beside the route: the new pin, the pin it replaced, who
 # changed it and when, what the runtime knew about where the instruction came from, and the
 # checked launch tuples the runtime probed for the new pin at that moment. Launch decisions
 # read the sealed route through `route_in_force`, after its hash is verified; an attempt that
 # already launched keeps what it launched with.
-PIN_CHANGE_TARGETS = ("owner", "frame", "worker")
+PIN_CHANGE_TARGETS = PIN_TARGETS
 PIN_CHANGE_SCHEMA = 1
 
 
@@ -1799,6 +1979,101 @@ def _frame_peer_recovery_harness(candidate, history, route):
         return False
 
 
+def _moved_reads(history, names):
+    """`execution_access.read_roots_now` for one sealed launch input, with the context it ran in.
+
+    The launcher has already checked the present request against its own full context; here
+    the context only has to tell where this work could write and what counts as sensitive."""
+    import execution_access as EA
+    context = EA.AccessContext.build(
+        worktree=history["worktree"], artifact_root=history["worktree"],
+        dispatch_state_root=Path(history["jobs"]).parent,
+        agent_home=history.get("launch_home") or Path(__file__).resolve().parents[1])
+    route_id = history.get("route_id") or history.get("owner_route_id") or ""
+    return context, EA.read_roots_now(
+        names, context=context, jobs=history["jobs"], route_id=route_id,
+        attempt_ids=(history.get("attempt_id"),),
+        writable=((history.get("applied_permissions") or {}).get("execution_access") or {}).get("writable_roots") or ())
+
+
+def _sealed_permissions_now(history):
+    """``(applied_permissions, why not)`` of a sealed input, its moved read roots named where they
+    lead now, so that it compares with a launch computed today.
+
+    Only the read grant is renamed: the access record's read roots and request digest, and the
+    rules OpenCode writes for exactly those roots. A writable root keeps its sealed text. When
+    the move is not acceptable the sealed values stay as they were, and differ as they did."""
+    applied = history.get("applied_permissions") or {}
+    access = applied.get("execution_access")
+    names = access.get("read_roots") if isinstance(access, dict) else None
+    if not isinstance(names, list) or all(isinstance(name, str) and os.path.realpath(name) == name for name in names):
+        return applied, ""
+    import execution_access as EA
+    try:
+        context, places = _moved_reads(history, names)
+        request = EA.load_request(access["source_path"], context=context)
+        if not EA.recorded_before_move(request, access["request_sha256"], places):
+            return applied, "the request itself changed"
+    except (EA.ExecutionAccessError, OSError, ValueError, KeyError, TypeError) as exc:
+        return applied, getattr(exc, "detail", "") or f"{type(exc).__name__}: {exc}"
+
+    def renamed(roots):
+        return sorted({places.get(root, root) for root in roots})
+
+    access = {**access, "read_roots": renamed(names), "request_sha256": request.request_sha256}
+    if isinstance(access.get("unwritable_read_roots"), list):
+        access["unwritable_read_roots"] = renamed(access["unwritable_read_roots"])
+    forms = {}
+    for name, place in places.items():
+        for old, new in ((name, place), (os.path.relpath(name, history["worktree"]),
+                                         os.path.relpath(place, history["worktree"]))):
+            forms.update({old: new, old + "/**": new + "/**"})
+
+    def rule(value):
+        if isinstance(value, str):
+            return forms.get(value, value)
+        if isinstance(value, list):
+            return [rule(item) for item in value]
+        if isinstance(value, dict):
+            result = {}
+            for key, item in value.items():
+                result.pop(rule(key), None)
+                result[rule(key)] = rule(item)
+            return result
+        return value
+
+    return {**applied, "execution_access": access, **{
+        key: rule(applied[key]) for key in ("opencode_permission", "opencode_selected_agent_permission")
+        if key in applied}}, ""
+
+
+def _handed_request_stands(access, now, history) -> bool:
+    """Whether the request handed to this recovery is the one read as ``now``, or was it before
+    its read roots moved."""
+    if now == access["request_sha256"]:
+        return True
+    import execution_access as EA
+    try:
+        context, places = _moved_reads(history, EA.request_read_names(access["request_path"]))
+        request = EA.load_request(access["request_path"], context=context)
+        return (request.request_sha256 == now
+                and EA.recorded_before_move(request, access["request_sha256"], places))
+    except (EA.ExecutionAccessError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _moved_root_note(history) -> str:
+    """The recorded roots of a sealed input that lead elsewhere now, and why a read root was not
+    followed; "" while none moved, so an ordinary refusal reads as it always has."""
+    access = (history.get("applied_permissions") or {}).get("execution_access") or {}
+    moved = [f"{key}:{name}->{os.path.realpath(name)}" for key in ("read_roots", "writable_roots")
+             for name in access.get(key) or () if isinstance(name, str) and os.path.realpath(name) != name]
+    if not moved:
+        return ""
+    why = _sealed_permissions_now(history)[1]
+    return " moved=" + ";".join(moved) + (f" not_followed={why!r}" if why else "")
+
+
 _GRANT_FIELD_WORDS = ("read_roots", "read_enforcement", "network", "writable_roots",
                       "file_enforcement", "runtime_sandbox", "execution_access")
 
@@ -1847,7 +2122,8 @@ def permission_mismatch_detail(previous, current):
         axis = "adapter-permission"
     evidence = _historical_permission_evidence(previous)
     return (f"axis={axis} field={labels or 'applied_permissions'} "
-            f"predecessor={before!r} candidate={after!r} {evidence} child_spawned=0")
+            f"predecessor={before!r} candidate={after!r}{_moved_root_note(previous)} "
+            f"{evidence} child_spawned=0")
 
 
 def _historical_permission_evidence(previous):
@@ -1990,6 +2266,14 @@ def _work_options(argv, *, harness=None, ignore=()):
     return sorted(values, key=lambda value: value[0])
 
 
+def _same_sealed_value(key, history, candidate) -> bool:
+    """One identity value of two sealed inputs; a restored registry's inputs still name the source's registry."""
+    if key == "jobs" and history.get(key) != candidate.get(key) and candidate.get(key):
+        from dispatch_contract_roots import same_registry
+        return same_registry(history.get(key), candidate[key])
+    return history.get(key) == candidate.get(key)
+
+
 def require_recovery_work(candidate, history, *, route=None, worker_type=None,
                           transition=None, access=None, parent_values=None):
     """Bind the candidate to stored work and grants, while selection follows current authority.
@@ -2004,7 +2288,7 @@ def require_recovery_work(candidate, history, *, route=None, worker_type=None,
     unit = bool(route and route.get("capability") == "unit")
     keys = ("jobs", "worktree") if owner or pinned or frame_peer or unit else REPLACEMENT_FIXED_KEYS
     for key in keys:
-        if candidate.get(key) != history.get(key):
+        if not _same_sealed_value(key, history, candidate):
             raise _contract_error("replacement-input-tuple-mismatch", key)
     if pinned and candidate.get("harness") != pinned:
         raise _contract_error("pin-ignored-for-replacement", pinned)
@@ -2072,8 +2356,8 @@ def require_recovery_work(candidate, history, *, route=None, worker_type=None,
         # to be absent from one side of the equality comparison.
         require_recovery_grant_addresses(candidate, history, route=route, access=access)
     if access:
-        if (granted.get("execution_access") or {}).get("request_sha256") != access["request_sha256"]:
-            raise _contract_error("replacement-input-tuple-mismatch", "execution_access")
+        if not _handed_request_stands(access, (granted.get("execution_access") or {}).get("request_sha256"), history):
+            raise _contract_error("replacement-input-tuple-mismatch", "execution_access" + _moved_root_note(history))
         granted, sealed = _without_recovery_access(granted), _without_recovery_access(sealed)
     added = set()
     if drift:
@@ -2210,7 +2494,7 @@ def require_recovery_grant_addresses(candidate, history, *, route, access=None):
     """
     import execution_access as EA
     applied = candidate.get("applied_permissions") or {}
-    old_permissions = history.get("applied_permissions") or {}
+    old_permissions = _sealed_permissions_now(history)[0]
     original = old_permissions.get("execution_access") or {}
     network_allowed = (original.get("network") in {"enforced", "granted-unenforced"}
                        or old_permissions.get("nested_headless_network") is True)
@@ -2260,8 +2544,9 @@ def require_recovery_grant_addresses(candidate, history, *, route, access=None):
             writes.append(raw); reads.append(raw)
         if access:
             request = EA.load_request(Path(access["request_path"]), context=context)
-            if request.request_sha256 != access["request_sha256"]:
-                raise _contract_error("replacement-input-tuple-mismatch", "execution_access")
+            if not _handed_request_stands(access, request.request_sha256, history):
+                raise _contract_error("replacement-input-tuple-mismatch",
+                                      "execution_access" + _moved_root_note(history))
             writes.extend(request.writable_roots); reads.extend(request.read_roots)
             network_allowed = request.network_required
     writes = [Path(value).resolve(strict=False) for value in writes if value]
@@ -2274,12 +2559,13 @@ def require_recovery_grant_addresses(candidate, history, *, route, access=None):
             path = Path(relative_to) / path
         path = path.resolve(strict=False)
         if "*" in str(path) or not any(path == root or root in path.parents for root in roots):
-            raise _contract_error("replacement-input-tuple-mismatch", "applied_permissions")
+            raise _contract_error("replacement-input-tuple-mismatch",
+                                  f"applied_permissions {value} is outside this work's approved folders")
 
     grant = applied.get("execution_access") or {}
     if (not access and original.get("request_sha256")
             and grant.get("request_sha256") != original["request_sha256"]):
-        raise _contract_error("replacement-input-tuple-mismatch", "execution_access")
+        raise _contract_error("replacement-input-tuple-mismatch", "execution_access" + _moved_root_note(history))
     if (grant.get("network") in {"enforced", "granted-unenforced"}
             or applied.get("nested_headless_network") is True) and not network_allowed:
         raise _contract_error("replacement-input-tuple-mismatch", "execution_access")
@@ -2526,6 +2812,27 @@ def _independent_resource_operations(left, right):
             and a["target"] == b["target"]
             and first["work_request_sha256"] == second["work_request_sha256"]
             and first.get("route_plan_digest") == second.get("route_plan_digest"))
+
+
+def next_resource_attempt(runs, held, run_id):
+    """`<run_id>__a<N>` when the runs `held` for a node all ended failed, as a new start reads them; else "".
+
+    A failed run keeps its id, command and log as its record, so the same work goes on as the next
+    attempt. A cancelled run, a `compute-hosts` execution (adopted by its own command) and a run whose
+    end cannot be proven name none.
+    """
+    rows = [runs[key] for key in held if runs[key].get("resource_policy") != "observer"]
+    try:
+        if not rows or any(row.get("status") != "failed" or row.get("cancel_requested")
+                           or row.get("parent_close_requested") or row.get("execution")
+                           or not resource_predecessor_finished(row) for row in rows):
+            return ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    ordinal = 1
+    while f"{run_id}__a{ordinal}" in runs:
+        ordinal += 1
+    return f"{run_id}__a{ordinal}"
 
 
 def require_resource_predecessors(rows, candidate, *, observations=None):
@@ -2799,7 +3106,7 @@ def _legacy_selected_nonfile_grants_bounded(old_applied, new_applied) -> bool:
 
 def _granted_permission_pair(previous, current) -> tuple[dict, dict]:
     """Compare effective grants, collapsing only a proven nested Codex sandbox layer."""
-    old_applied = previous.get("applied_permissions") or {}
+    old_applied = _sealed_permissions_now(previous)[0]
     new_applied = current.get("applied_permissions") or {}
     old = granted_permissions(old_applied, previous.get("launch_home"), previous.get("worktree"))
     new = granted_permissions(new_applied, current.get("launch_home"), current.get("worktree"))
@@ -2980,7 +3287,7 @@ def same_sealed_work(previous, current, *, recovery=None) -> bool:
                     current, previous, route=route, access=access)
             except DispatchContractError:
                 return False
-    work = (all(previous.get(key) == current.get(key) for key in RESEAL_STABLE_KEYS
+    work = (all(_same_sealed_value(key, previous, current) for key in RESEAL_STABLE_KEYS
                 if key not in {"argv", "retry_brief"})
             and _work_options(previous.get("argv", []), harness=previous.get("harness"))
             == _work_options(current.get("argv", []), harness=current.get("harness")))
@@ -2989,7 +3296,7 @@ def same_sealed_work(previous, current, *, recovery=None) -> bool:
         return exact
     record, source, history, route = recovery
     if (source.get("worker_type") != "owner"
-            or any(previous.get(key) != current.get(key) for key in RESEAL_STABLE_KEYS
+            or any(not _same_sealed_value(key, previous, current) for key in RESEAL_STABLE_KEYS
                    if key not in {"harness", "argv", "retry_brief"})
             or current.get("task") != recovery_task(record, source, history)):
         return False
@@ -3081,7 +3388,7 @@ def new_owner_request(previous_row, *, jobs=None, task=None):
         return False
 
 
-def retry_predecessor(prior_rows, *, jobs=None, task=None):
+def retry_predecessor(prior_rows, *, jobs=None, task=None, subject_moved=None):
     """The transport retry a new launch of this node continues, or "".
 
     Only a transport failure (a death, a runtime error) is retried in place.
@@ -3094,6 +3401,8 @@ def retry_predecessor(prior_rows, *, jobs=None, task=None):
     row or automatic replacement allowance is changed.
     A terminal registration proven never started is not an execution to retry;
     its next authorized launch still uses the ordinary round and launch fences.
+    A review whose bound source has since changed (`subject_moved`) is not
+    retried either: the next launch is a new review of the current source.
     """
     if not prior_rows:
         return ""
@@ -3106,6 +3415,8 @@ def retry_predecessor(prior_rows, *, jobs=None, task=None):
         if readable_result(latest):
             return ""
         if new_owner_request(latest, jobs=jobs, task=task):
+            return ""
+        if subject_moved is not None and subject_moved(latest):
             return ""
         return latest.get("attempt_id", "")
     if status == "open" and latest.get("launch_claimed") == "0":
@@ -3272,8 +3583,11 @@ _VERDICT_FIELD = (
     r"verdict: (?P<verdict>PASS|FAIL|BLOCKED)"
     r"(?:(?<=PASS)(?P<verdict_note>[ \t]*[(（—–:][^\n]*\S|[ \t]+-[ \t]+[^\n]*\S))?\n"
 )
+# The report line may be the bare absolute path: a small model that did the work and ended on its report,
+# verdict and blocker left out only the word `artifact:`, and the whole run was thrown away (four times in
+# two weeks, 2026-12). Whether that report exists and is readable is checked after this, as for the named form.
 HANDOFF_RE = re.compile(
-    r"(?:\A|\n)artifact: (?P<artifact>[^\n]+)\n"
+    r"(?:\A|\n)(?:artifact: |(?=/\S+\n))(?P<artifact>[^\n]+)\n"
     + _VERDICT_FIELD
     + r"blocker: (?P<blocker>[^\n]+)"
     + r"(?:" + _TAIL_GAP
@@ -3455,6 +3769,50 @@ def _assistant_json_line(line: str) -> bool:
     return isinstance(message, dict) and message.get("role") == "assistant"
 
 
+# The line a supervisor writes when its worker's model first answers: its own log does not carry
+# the model's lines while the turn runs.
+ANSWER_MARKER_TYPE = "dispatch.supervisor.model-response"
+# What Claude puts on a message it wrote itself about a limit, auth or API error.
+_CLAUDE_ERROR_KEYS = ("error", "is_api_error_message", "isApiErrorMessage", "api_error", "api_error_status")
+# Codex items only a model turn produces (`userMessage` echoes the prompt, `error` is a warning).
+_CODEX_ANSWER_ITEMS = frozenset({
+    "agent_message", "reasoning", "command_execution", "file_change", "mcp_tool_call", "web_search",
+    "agentMessage", "commandExecution", "fileChange", "mcpToolCall", "webSearch",
+})
+# OpenCode parts only a model writes (`step_start` comes before the request is answered).
+_OPENCODE_ANSWER_TYPES = frozenset({"text", "reasoning", "tool_use"})
+
+
+def answers_launch(event: object) -> bool:
+    """Whether one parsed log or stream event shows that the worker's model answered."""
+    if not isinstance(event, dict):
+        return False
+    kind = event.get("type")
+    if kind == ANSWER_MARKER_TYPE:
+        return True
+    if kind == "assistant":
+        message = event.get("message")
+        return (isinstance(message, dict) and message.get("model") not in (None, "", "<synthetic>")
+                and not any(event.get(key) for key in _CLAUDE_ERROR_KEYS))
+    if kind in ("item.started", "item.updated", "item.completed"):
+        item = event.get("item")
+        return isinstance(item, dict) and item.get("type") in _CODEX_ANSWER_ITEMS
+    return kind in _OPENCODE_ANSWER_TYPES and isinstance(event.get("part"), dict)
+
+
+def model_answered(log_text: str) -> bool:
+    """Whether an attempt log holds a line that shows the worker's model answered."""
+    for line in log_text.splitlines():
+        if line.startswith("{"):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if answers_launch(event):
+                return True
+    return False
+
+
 def scan_anchored_death(text: str) -> tuple[str, str] | None:
     """Inspect only terse terminal CLI lines, never completion-report prose: the last
     three non-empty lines, each at most 200 characters once colors are removed."""
@@ -3508,22 +3866,43 @@ def contract_read_roots(agent_home: str | Path, route: dict | None = None) -> tu
     return tuple(dict.fromkeys(roots))
 
 
+def _launch_access_context(args):
+    from dispatch_contract import dispatch_state_root
+    from execution_access import AccessContext
+    return AccessContext.build(worktree=args.worktree, artifact_root=args.artifact_root,
+                               dispatch_state_root=dispatch_state_root(args.jobs_path),
+                               agent_home=args.agent_home, environ=os.environ)
+
+
+def load_unit_caller_grant(args, attempt_id):
+    """Load the exact worker access record even when the unit has no request."""
+    from execution_access import ExecutionAccessError, load_parent_effective_grant, request_path
+    try:
+        return load_parent_effective_grant(jobs=args.jobs_path, parent_attempt_id=attempt_id,
+                                           context=_launch_access_context(args))
+    except ExecutionAccessError as exc:
+        if exc.reason in {"execution-access-parent-row-invalid", "execution-access-parent-row-unreadable"}:
+            return None
+        if request_path(args.execution_access_file, os.environ) is not None:
+            raise
+        return None
+
+
 def bind_launch_access(args, *, runtime: str, default_roots, network_available: bool = False,
                        parent_network: bool = False, effective_sandbox: str = "workspace-write",
-                       gpu_resource_scope: bool = False, inherit_parent_sandbox: bool = False):
+                       gpu_resource_scope: bool = False, inherit_parent_sandbox: bool = False,
+                       codex_unit_caller=None):
     """One launch's execution access, for every adapter: the request, the exact live
     parent's effective grant for a dispatch-depth-2 child, and the graded grant (None
     without a request). The adapter passes only what its own launch realizes."""
     import subprocess
     from dispatch_contract import (
-        DispatchContractError, dispatch_state_root, parent_lookup_worktree,
+        DispatchContractError, parent_lookup_worktree,
         resolve_live_parent_attempt,
     )
-    from execution_access import (AccessContext, ExecutionAccessError, bind_request,
-                                  load_parent_effective_grant, request_path)
-    context = AccessContext.build(worktree=args.worktree, artifact_root=args.artifact_root,
-                                  dispatch_state_root=dispatch_state_root(args.jobs_path),
-                                  agent_home=args.agent_home, environ=os.environ)
+    from execution_access import (ExecutionAccessError, bind_request,
+                                  load_parent_effective_grant, load_request, request_path)
+    context = _launch_access_context(args)
     parent = None
     compute_scope = None
     route_file = getattr(args, "route_file", None)
@@ -3537,11 +3916,12 @@ def bind_launch_access(args, *, runtime: str, default_roots, network_available: 
     except (OSError, ValueError) as exc:
         raise ExecutionAccessError("route-record-unreadable", str(exc)) from exc
     args.contract_read_roots = contract_read_roots(args.agent_home, route)
-    if route_file and request_path(args.execution_access_file, os.environ) is not None:
+    access_path = request_path(args.execution_access_file, os.environ)
+    if route_file and access_path is not None:
         from execution_access import compute_execution_scope
         compute_scope = compute_execution_scope(
             route, node=getattr(args, "route_node", None), owner=args.dispatch_depth == 1)
-    if args.dispatch_depth >= 2 and request_path(args.execution_access_file, os.environ) is not None:
+    if args.dispatch_depth >= 2 and access_path is not None:
         if args.parent_binding is None:
             # Prospective probes without an access request need no live owner.
             # A requested grant, including in dry-run, uses start's exact lookup.
@@ -3568,9 +3948,22 @@ def bind_launch_access(args, *, runtime: str, default_roots, network_available: 
                 ) from exc
         parent = load_parent_effective_grant(jobs=args.jobs_path, parent_attempt_id=args.parent_binding.attempt_id,
                                              context=context)
+    elif codex_unit_caller is not None and access_path is not None:
+        from dataclasses import replace
+        parent = codex_unit_caller
+        # The wrapper is inside the caller's sandbox. An ordinary readable
+        # root need not appear in its explicit grants. Keep the original
+        # write and network ceilings, and never persist this read view.
+        request = load_request(access_path, context=context)
+        ambient_reads = tuple(root for root in request.read_roots
+                              if os.access(root, os.R_OK)
+                              and (not root.is_dir() or os.access(root, os.X_OK)))
+        if ambient_reads:
+            parent = replace(parent, read_roots=(*parent.read_roots, *ambient_reads))
     return bind_request(
         args.execution_access_file, environ=os.environ, context=context,
-        is_child=args.dispatch_depth >= 2, parent=parent, runtime=runtime,
+        is_child=args.dispatch_depth >= 2 or codex_unit_caller is not None,
+        parent=parent, runtime=runtime,
         default_writable_roots=default_roots,
         network_available=network_available or bool(parent_network and parent is not None
                                                      and parent.network_allowed),
@@ -3651,7 +4044,16 @@ def _admit_supervised_owner_resource_start(args, agent_home, jobs):
         if row.get("resource_policy") == "supervised-owner":
             candidates.append((predecessor, armed))
     if not candidates:
-        return False
+        try:
+            candidates = [(dep, armed) for dep in target.get("depends_on") or []
+                          if dep in supervised_resources
+                          for armed, row in OWNER_RESOURCE.held_watches(route, str(jobs), dep)
+                          if row.get("resource_policy") == "supervised-owner"
+                          and route_node in (armed.get("successors") or [])]
+        except OWNER_RESOURCE.HolderUnobserved as error:
+            raise _contract_error("resource-owner-stage-admission-blocked", str(error)) from error
+        if not candidates:
+            return False
     if getattr(args, "dispatch_depth", None) != 2:
         raise _contract_error("resource-owner-start-requires-live-parent", str(route_node))
     from dispatch_contract import (

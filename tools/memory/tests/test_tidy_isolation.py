@@ -59,6 +59,17 @@ class IsolationHelperTest(unittest.TestCase):
             self.assertTrue(Path(env[key]).resolve().is_relative_to(self.iso.root), key)
         self.assertNotIn(str(tidy_isolation.REAL_HOME), "".join(v for k, v in env.items() if k != "PATH"))
 
+    def test_a_child_uses_the_runners_bytecode_folder_and_none_without_it(self):
+        folder = os.environ["PYTHONPYCACHEPREFIX"]
+        result = self.iso.run([sys.executable, "-c",
+                               "import sys;print(sys.pycache_prefix, sys.dont_write_bytecode)"])
+        self.assertEqual(result.stdout.split(), [folder, "False"], result.stderr)
+        self.assertFalse(Path(folder).resolve().is_relative_to(tidy_isolation.REAL_HOME))
+        with mock.patch.object(tidy_isolation, "RUNNER_BYTECODE", ""):
+            env = self.iso.env()
+        self.assertNotIn("PYTHONPYCACHEPREFIX", env)
+        self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
+
     def test_remote_exchange_is_disabled_in_the_isolated_config(self):
         setting = Path(self.iso.env()["XDG_CONFIG_HOME"]) / "hearting" / "memory-sync.json"
         self.assertEqual(json.loads(setting.read_text(encoding="utf-8")), {"enabled": False})
@@ -290,6 +301,28 @@ class FixtureFormatTest(unittest.TestCase):
         self.assertIn("[assistant] 파일 저장으로 진행합니다.", chunk.text)
         self.assertNotIn("Asked", chunk.text)
 
+    def test_opencode_user_words_are_timed_by_when_their_message_was_made(self):
+        # Native rows (V1 message/part, V2 session_message): a later edit moves time_updated only.
+        made, edited = 1790730000123, 1790730000623
+        v1 = self.iso.root / "v1.db"
+        with sqlite3.connect(v1) as con:
+            con.executescript((FIXTURES / "opencode-choice.sql").read_text(encoding="utf-8"))
+            con.execute("INSERT INTO message VALUES ('msg_t','ses_time0000000000000000001',?,?,?)",
+                        (made, edited, json.dumps({"role": "user", "time": {"created": made}})))
+            con.execute("INSERT INTO part VALUES ('prt_t','msg_t','ses_time0000000000000000001',?,?,?)",
+                        (made + 40, edited, json.dumps({"type": "text", "text": "표 끝 열에 날짜"})))
+        v2 = self.iso.root / "v2.db"
+        with sqlite3.connect(v2) as con:
+            con.executescript((FIXTURES / "opencode-v2-choice.sql").read_text(encoding="utf-8"))
+            con.execute("INSERT INTO session_message VALUES ('m_t','ses_time0000000000000000002','user',1,?,?,?)",
+                        (made, edited, json.dumps({"text": "표 끝 열에 날짜", "time": {"created": made}})))
+        with self.iso.patched_environ():
+            chunks = [tidy_transcripts.read_chunk("opencode", v1, 0, "ses_time0000000000000000001"),
+                      tidy_transcripts.read_chunk("opencode", v2, 0, "ses_time0000000000000000002")]
+        for chunk in chunks:
+            self.assertEqual((chunk.error, chunk.text), ("", "[user] 표 끝 열에 날짜"))
+            self.assertEqual(chunk.said, [[0, "2026-09-30T01:00:00.123Z"]])
+
     def test_all_three_harnesses_produce_the_same_record_shape(self):
         load_opencode_fixture(self.iso.opencode_db)
         chunks = [
@@ -297,13 +330,18 @@ class FixtureFormatTest(unittest.TestCase):
             tidy_transcripts.read_chunk("codex", FIXTURES / "codex-choice.jsonl"),
             tidy_transcripts.read_chunk("opencode", self.iso.opencode_db, 0, "ses_fixture0000000000000001"),
         ]
-        keys = {"harness", "call_id", "index", "asked_at", "header", "question", "options",
+        keys = {"harness", "call_id", "index", "asked_at", "answered_at", "header", "question", "options",
                 "multi_select", "answers", "answer_raw", "note"}
         for chunk in chunks:
             self.assertTrue(chunk.choices, chunk.harness)
             for record in chunk.choices:
                 self.assertEqual(set(record), keys)
                 self.assertTrue(record["question"] and record["answers"])
+                # An answer is timed by its own row (Claude, Codex); OpenCode rows give no time of saying.
+                self.assertRegex(record["answered_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$"
+                                 if chunk.harness != "opencode" else r"^$")
+                if chunk.harness != "opencode" and record["asked_at"]:
+                    self.assertGreaterEqual(record["answered_at"], tidy_transcripts._row_time(record["asked_at"]))
 
 
 if __name__ == "__main__":

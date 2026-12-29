@@ -18,16 +18,17 @@ class R14Renderer(unittest.TestCase):
     def setUpClass(cls):
         cls.vm = load_fixture(FIXTURE)
 
-    def test_navigation_has_six_views_and_one_compute_destination(self):
+    def test_navigation_has_five_views_and_one_compute_destination(self):
         frame = draw(self.vm, NavState(), cols=100, rows=45)
         tabs = [hit.action[1] for hit in frame.hits
                 if hit.action and hit.action[0] == "tab"]
-        self.assertEqual(tabs.count("COMPUTE"), 1)  # the persistent band opens the same pane via root
+        self.assertEqual(tabs[:5], ["OVERVIEW", "PEERS", "ROUTES", "QUESTIONS", "HISTORY"])
+        self.assertEqual(tabs.count("COMPUTE"), 0)  # the persistent band alone opens the pane, via root
         self.assertTrue(any(hit.action == ("root", "COMPUTE") for hit in frame.hits))
         rows = frame.text_rows()
         views_y = next(i for i, row in enumerate(rows) if row.lstrip().startswith("OVERVIEW"))
         sessions_y = next(i for i, row in enumerate(rows) if "SESSIONS" in row)
-        self.assertGreater(sessions_y - views_y, 6)
+        self.assertEqual(sessions_y - views_y, 6)       # five views and the faint rule
         self.assertIn("┌", rows[3])
         self.assertEqual(rows[2].strip(), "")
         self.assertIn("┴", rows[-4])
@@ -37,7 +38,6 @@ class R14Renderer(unittest.TestCase):
         text = "\n".join(frame.text_rows())
         self.assertIn("RESOURCES", text)
         self.assertNotIn("COMPUTE", text)
-        self.assertTrue(any(hit.action == ("tab", "COMPUTE") for hit in frame.hits))
         self.assertTrue(any(hit.action == ("root", "COMPUTE") for hit in frame.hits))
 
     def test_sol_astra_and_luna_get_distinct_family_colors_in_every_viewer(self):
@@ -146,12 +146,13 @@ class R14Renderer(unittest.TestCase):
                         compute_hit = next(hit for hit in frame.hits
                                            if hit.action == ("root", "COMPUTE"))
                         compute_rows = 2 + min(5, len(self.vm.compute))
-                        self.assertEqual(compute_hit.y, footer - compute_rows)
+                        self.assertEqual(compute_hit.y, footer - 1 - compute_rows)
                         compute_hits = [hit for hit in frame.hits
                                         if hit.action == ("root", "COMPUTE")]
-                        self.assertEqual(max(hit.y for hit in compute_hits), footer - 1)
-                        self.assertTrue(all(hit.y < footer for hit in compute_hits))
-                        self.assertTrue(any(hit.action == ("tab", "COMPUTE") for hit in frame.hits))
+                        self.assertEqual(max(hit.y for hit in compute_hits), footer - 2)
+                        self.assertEqual([hit.action[1] for hit in frame.hits
+                                          if hit.y == footer - 1 and hit.x0 < 26],
+                                         ["MODELS", "MEMORY", "SYSTEM"])      # the row under the block
                         tree = frame.tree_scroll
                         rule = tree[1] < compute_hit.y - 1       # the faint rule row above RESOURCES
                         self.assertEqual(tree[3], compute_hit.y - 1 if rule else compute_hit.y)

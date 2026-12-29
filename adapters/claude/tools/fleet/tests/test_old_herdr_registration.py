@@ -1,0 +1,1 @@
+../../../../../tools/fleet/tests/test_old_herdr_registration.py

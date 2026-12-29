@@ -68,7 +68,7 @@ def _refuse(head, reason, code=1, **extra):
     return code
 
 
-def _send(steward, label, body, recipient, seal, line, refs, on_prepared, ref=None, *, retry=None, **sender):
+def _send(steward, label, body, recipient, seal, line, refs, on_prepared, ref=None, *, retry=None):
     """One sealed send through `cmd_prompt`. Returns ``(rc, outcome, ref, via, reason)``.
 
     ``ref`` is the transfer ref the request record reserved for this message."""
@@ -80,7 +80,7 @@ def _send(steward, label, body, recipient, seal, line, refs, on_prepared, ref=No
         request["ref"] = ref
     with contextlib.redirect_stdout(captured):
         rc = steward.cmd_prompt(ns, resolved_recipient=recipient, on_prepared=on_prepared,
-                                request=request, **sender)
+                                request=request)
     output = captured.getvalue()
     match = None
     for match in _PROMPT_RESULT.finditer(output):
@@ -94,6 +94,15 @@ def _label(steward, recipient):
     """The display address a sealed send carries: the recipient's tag, never a window address."""
     alias = steward.peer_message.peer_alias(recipient["harness"], recipient["session_id"])
     return alias if alias != "[?]" else recipient["session_id"][:8]
+
+
+def _taker(steward, ref, recipient):
+    """Who gets this message now: ``recipient``, or the supervisor of its ended seat."""
+    with contextlib.suppress(OSError, ValueError):
+        binding = steward.peer_message.pending_delivery_binding(_row(steward, ref) or {}) if ref else None
+        if binding and binding.get("parked_from"):
+            return binding["recipient"]
+    return recipient
 
 
 def _delivery(outcome):
@@ -118,7 +127,7 @@ def _rows(steward, record):
     for revision in record["revisions"]:
         refs.append(revision["transfer_ref"])
         refs.extend(revision.get("followups") or ())
-    refs.extend(report.get("transfer_ref") for report in record["reports"])
+    refs.extend(report.get("transfer_ref") for report in [*record["reports"], *(record.get("said") or ())])
     return {ref: _row(steward, ref) for ref in refs if ref}
 
 
@@ -126,13 +135,19 @@ def _received_by(row, sessions):
     """True when the revision's transfer row was received by one of ``sessions`` (exact receipt)."""
     if not row or row.get("state") != "received":
         return False
-    to = row.get("to") or {}
-    return (to.get("harness"), to.get("session_id")) in sessions
+    receipt = row.get("exact_receiver_receipt")
+    to = receipt.get("effective_recipient") if isinstance(receipt, dict) else None
+    to = to or row.get("to")
+    return isinstance(to, dict) and (to.get("harness"), to.get("session_id")) in sessions
+
+
+def _revision_receipt_sessions(me):
+    harness, sid = me["harness"], me["session_id"]
+    return {(harness, sid), *pr._predecessors(harness, sid)}
 
 
 def _receipts(steward, me):
-    harness, sid = me["harness"], me["session_id"]
-    sessions = [(harness, sid)] + [(harness, old) for old in pr._predecessors(harness, sid)]
+    sessions = _revision_receipt_sessions(me)
     return lambda ref: _received_by(_row(steward, ref), sessions)
 
 
@@ -147,6 +162,8 @@ def _delivered_to(row, sessions):
     """True when the transfer row was handed to one of ``sessions`` (queued or received)."""
     if not row or row.get("state") not in ("queued", "received"):
         return False
+    if row["state"] == "received":
+        return _received_by(row, sessions)
     to = row.get("to") or {}
     return (to.get("harness"), to.get("session_id")) in sessions
 
@@ -169,6 +186,11 @@ def _handed_over(steward, record):
     return False
 
 
+# The harnesses whose start can name no session (Codex before its first message, OpenCode on its
+# home route): only their start names get a window hint. A Claude start names its session.
+_SESSIONLESS_STARTS = ("codex", "opencode")
+
+
 def _started_pane(steward, me, name):
     import peer_address
     marker = steward.peer_message._steward_marker(me["harness"], me["session_id"])
@@ -176,13 +198,13 @@ def _started_pane(steward, me, name):
     panes = set()
     try:
         for entry in steward.peer_message.steward_evidence_targets(marker):
-            if (entry.get("source"), entry.get("harness"), entry.get("name")) != ("start", "codex", name):
+            if (entry.get("source"), entry.get("name")) != ("start", name) or entry.get("harness") not in _SESSIONLESS_STARTS:
                 continue
             pane = peer_address.started_pane_address(entry, endpoint)
             if not pane:
                 continue
             rows = peer_address.pane_sessions(pane, endpoint)
-            if len(rows) != 1 or rows[0]["harness"] != "codex":
+            if len(rows) != 1 or rows[0]["harness"] != entry["harness"]:
                 continue
             sid, pid = rows[0]["sid"], rows[0]["pid"]
             start = steward._proc_start_ticks(pid) if not sid else None
@@ -197,10 +219,23 @@ def _started_pane(steward, me, name):
 
 # --- request ---------------------------------------------------------------
 
-def _resolve(steward, target):
+def _resolve(steward, target, me=None):
+    """``(identity, reason)`` for a request's recipient.
+
+    A window whose session its first input will make (OpenCode's home route) is
+    ``{harness, session_id: None, pane, seat}`` for a plain request (``me`` given): it is sealed
+    for that window and native, and the record takes the receiving session at first receipt
+    (``peer_request.UNBOUND``). A start name the caller opened that window under finds it too."""
     import peer_address
-    identity, reason = peer_address.resolve(target, server=steward._HERDR_SESSION)
+    options = {}
+    if me is not None:
+        options = {"unselected": True, "started": steward._own_start_entries(me["harness"], me["session_id"])}
+    identity, reason = peer_address.resolve(target, server=steward._HERDR_SESSION, **options)
     sid = steward.peer_message.usable_session_id((identity or {}).get("session_id"))
+    if (identity is not None and not reason and me is not None and identity.get("session_id") is None
+            and identity.get("harness") in steward._PROMPT_HARNESSES
+            and steward._window_first_input(identity) is not None):
+        return identity, None
     if identity is None or reason or identity.get("harness") not in steward._PROMPT_HARNESSES or not sid:
         return None, reason or "target-session-unresolved"
     return {**identity, "session_id": sid}, None
@@ -241,24 +276,35 @@ def request(args, steward):
     body = _read_body(args).rstrip("\n")
     if not body.strip():
         return _refuse("request=-", "empty-body")
-    identity, reason = _resolve(steward, args.target)
+    routes = list(dict.fromkeys(getattr(args, "route", None) or ()))
+    if getattr(args, "topic", None):
+        import discussion_guest
+        if any(discussion_guest.asked(one) is not None for one in (args.target, other)):
+            return _guest_round(args, steward, me, body)
+    # A plain request may reach a window whose session its first input makes; a route hand-off
+    # or a discussion names sessions from the start.
+    identity, reason = _resolve(steward, args.target, None if routes or discussion else me)
     if identity is None:
         # A request is bound to one exact session. An address Hearting cannot
         # resolve is refused, never kept pending under a guessed recipient.
         if reason == "target-name-not-found" and (pane := _started_pane(steward, me, args.target)):
             return _refuse("request=-", reason, 5, pane=pane,
                            hint="use-pane-address-instead-of-name")
+        import peer_servers
+        if server := peer_servers.names_server(args.target):
+            # The request record lives on one server; only a plain message crosses for now.
+            return _refuse("request=-", "request-to-another-server-unsupported", 5, server=server,
+                           hint="send-a-message-with-prompt")
         return _refuse("request=-", reason, 5)
-    sid = identity["session_id"]
+    window = identity if identity["session_id"] is None else None
+    sid = identity["session_id"] or pr.UNBOUND
     recipient = {"harness": identity["harness"], "session_id": sid}
     if recipient == me:
         return _refuse("request=-", "request-to-self")
-    routes = list(dict.fromkeys(getattr(args, "route", None) or ()))
     alias = lambda: steward.peer_message.peer_alias(recipient["harness"], sid)  # noqa: E731
     if routes:
         # The whole stream is checked here and again under the assignment locks.
-        refused = _route_refusal(me, recipient, routes, reserve=lambda jobs, bindings:
-                                _reserve_route(steward, me, recipient, jobs, bindings, body, args))
+        refused = _route_refusal(me, recipient, routes)
         if refused is not None:
             return refused
         body += _route_notes(me, alias(), routes)
@@ -271,14 +317,98 @@ def request(args, steward):
             return _refuse("request=-", reason or "discussion-peers-not-distinct", 5 if reason else 1)
         pair = dict(recipient=pr._identity(_endpoint(steward, peer)), address=pr.clean(other, 200),
                     digest=hashlib.sha256(body.encode()).hexdigest())
-    record, reserved = pr.open_request(_endpoint(steward, me), _endpoint(steward, recipient),
+    record, reserved = pr.open_request(_endpoint(steward, me),
+                                       {**recipient, "name": args.target} if window else _endpoint(steward, recipient),
                                        title=title, address=args.target, label=label,
-                                       discussion=discussion, deadline=deadline, pair=pair)
+                                       discussion=discussion, deadline=deadline, pair=pair, topic=getattr(args, "topic", None))
+    if pair:
+        code = _paired_request(args, steward, me, record, body=body)
+        _topic_kept(record, me)
+        return code
+    pane = identity.get("pane") if recipient["harness"] == "codex" or window else None
+    code = _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, pane=pane,
+                                discussion=discussion, window=window)
+    if discussion and not _topic_kept(record, me) and not record.get("topic") and pr.load(record["id"]):
+        _topic_next(record, me)
+    return code
+
+
+def _guest_round(args, steward, me, body):
+    """A topic's round with a temporary member (12-22) in the place of one session, or of both: the ordinary discussion between two, or
+    the one between three, whose record on that side is a read-only unit route's (``discussion_guest``).
+
+    Everybody is known before anything starts, and the member runs before anything is sent: one that cannot be had opens nothing."""
+    import discussion_guest as G
+    names = [name for name in (args.target, args.discuss_with) if name is not None]
+    seats, members = {}, [(pr._name(_endpoint(steward, me)), me["harness"], G.session_model(me["harness"], me["session_id"]))]
+    for name in names:
+        if G.asked(name) is not None:
+            continue
+        who, reason = _resolve(steward, name)
+        if who is None or pr._same(who, me):
+            return _refuse("request=-", reason or "request-to-self", 5 if reason else 1)
+        seats[name] = {"harness": who["harness"], "session_id": who["session_id"]}
+        members.append((pr._name(_endpoint(steward, who)), who["harness"], G.session_model(who["harness"], who["session_id"])))
+    title, until = args.title or body.strip().splitlines()[0], time.time() + pr.DISCUSSION_SECONDS
+    sides = []                                     # (what was asked for, its endpoint, its `guest` where it is one)
+    try:
+        for name in names:
+            guest = None
+            if (selection := G.asked(name)) is not None:
+                harness, model = selection
+                place = G.seat(harness, members, model=model)
+                guest = {**G.start(place, title, body, members, until), **({"named": True} if harness else {})}
+                members.append((G.endpoint(guest)["name"], guest["harness"], guest["model"]))
+            sides.append((name, G.endpoint(guest) if guest else _endpoint(steward, seats[name]), guest))
+        pair = None
+        if len(sides) > 1:
+            name, who, guest = sides[1]
+            pair = dict(recipient=pr._identity(who), address=pr.clean(name, 200), digest=hashlib.sha256(body.encode()).hexdigest(),
+                        **({"guest": guest} if guest else {}))
+        name, who, guest = sides[0]
+        record, reserved = pr.open_request(_endpoint(steward, me), who, title=title, address=name, discussion=True, deadline=until,
+                                           pair=pair, topic=args.topic, guest=guest)
+    except (OSError, ValueError) as exc:
+        for _name, _who, guest in sides:
+            if guest:
+                G.close(guest)
+        if isinstance(exc, G.Refused):
+            print(G.t("discuss.guest.refused", why=exc))
+        return _refuse("request=-", "temporary-member-unavailable" if isinstance(exc, G.Refused) else "request-incomplete")
     if pair:
         return _paired_request(args, steward, me, record, body=body)
-    pane = identity.get("pane") if recipient["harness"] == "codex" else None
-    return _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, pane=pane,
-                                discussion=discussion)
+    return _open_guest(steward, me, record, reserved, body)
+
+
+def _open_guest(steward, me, record, reserved, body):
+    """A temporary member's opening: its route was started with it, so its record says so and nothing is sent."""
+    import discussion_guest as G
+    G.open_side(_endpoint(steward, me), record, reserved, body,
+                pr.render_line(record, "request", revision=1, body_lines=len(body.splitlines())))
+    guest = record["guest"]
+    print("request=%s delivery=delivered to=%s harness=%s via=unit-route route=%s%s" % (
+        record["id"], record["recipient"]["session_id"], guest["harness"], guest["route"],
+        " model=" + guest["model"] if guest.get("model_selector") else ""))
+    return 0
+
+
+def _topic_kept(record, me):
+    """Whether the discussion just opened became the first round of a record this window keeps from here (``discuss.keep``), which says its
+    own next step. It is shown and said only: what goes wrong here leaves the discussion as it was sent."""
+    if record.get("topic"):
+        return False
+    with contextlib.suppress(Exception, SystemExit):
+        import discuss
+        return discuss.keep(record["id"], me["harness"], me["session_id"])
+    return False
+
+
+def _topic_next(record, me):
+    """The next step of a discussion that is, or may be, a round of the topic this session keeps a record of (12-22); display only."""
+    with contextlib.suppress(Exception):
+        import discussion_rounds
+        if line := discussion_rounds.next_line(record, (me["harness"], me["session_id"])):
+            print(line)
 
 
 def _open_pair(steward, me, records, body):
@@ -290,7 +420,7 @@ def _open_pair(steward, me, records, body):
         return _refuse("request=" + root["id"], "discussion-closed")
     if len(records) == 1:
         peer, _ = pr.open_request(root["requester"], pair["recipient"], title=root["title"],
-                                  address=pair["address"], label=pair["label"], parent=root)
+                                  address=pair["address"], label=pair["label"], parent=root, guest=pair.get("guest"))
         records.append(peer)
     print("request=%s request=%s" % (root["id"], pair["id"]), flush=True)
     if not body:
@@ -305,6 +435,9 @@ def _open_pair(steward, me, records, body):
         record = pr.load_settled(record["id"])
         if record["state"] == "preparing":
             entry = pr.unconfirmed(record)[0]
+            if record.get("guest"):
+                code = _open_guest(steward, me, record, entry, body) or code
+                continue
             pane = record.get("address")
             if record["recipient"]["harness"] != "codex" or not peer_address.is_pane_address(pane):
                 pane = None
@@ -326,11 +459,11 @@ def _paired_request(args, steward, me, record, *, body=None):
                 root = pr.load(pr.discussion_parent(record)) or {}
                 records = pr.settle_discussion(record, stop=True)
                 codes = [_cancel(argparse.Namespace(target=item["id"], reason=args.reason), steward, me)
-                         for item in records if item["state"] in pr._OPEN_STATES + ("preparing",)
+                         for item in map(_guest_finished, records) if item["state"] in pr._OPEN_STATES + ("preparing",)
                          and not pr.revision_of(item, 2)]
                 code = max(codes) if codes else _refuse(head, "request-closed")
                 if "summary" not in root.get("discussion_pair", {}):
-                    print(records[0]["discussion_pair"]["summary"])
+                    print(pr.discussion_summary_text(records[0]["discussion_pair"]["summary"]))
                 return code
             body = _read_body(args).rstrip("\n") if body is None else body
             if getattr(args, "synthesis", False):
@@ -347,10 +480,14 @@ def _paired_request(args, steward, me, record, *, body=None):
         return _refuse(head, reason if re.fullmatch(r"[a-z0-9-]+", reason) else "request-incomplete")
 
 
-def _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, *, pane=None, assigned=False,
-                         discussion=False, **sender):
+def _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, *, pane=None,
+                         discussion=False, window=None):
+    """``window`` is the window-bound identity of a request to a window with no session yet
+    (``_resolve``): its message is sealed for that window, and ``recipient`` is the record's
+    (``peer_request.UNBOUND`` until the first receipt)."""
     sid = recipient["session_id"]
-    alias = lambda: steward.peer_message.peer_alias(recipient["harness"], sid)  # noqa: E731
+    alias = ((lambda: window["pane"]) if window else  # noqa: E731
+             (lambda: steward.peer_message.peer_alias(recipient["harness"], sid)))
     request_id = record["id"]
     line = pr.render_line(record, "request", revision=1, label=label,
                           body_lines=len(body.splitlines()))
@@ -369,33 +506,34 @@ def _send_handed_request(steward, me, recipient, record, reserved, body, label, 
         committed.append(confirmed)
 
     refs = [pr.ref_for(request_id, 1, "request")]
-    if routes and not assigned:
+    if routes:
         # Order: reserved request -> ownership row (checked again under the locks) -> seal.
         # Nothing is taken back afterwards: a send that fails says so (note=undelivered).
         import dispatch_seat_handover as handover
         try:
-            assigned = bool(handover.record_route_assignment(
-                me["harness"], me["session_id"], recipient["harness"], sid, routes, request=request_id))
+            handover.record_route_assignment(
+                me["harness"], me["session_id"], recipient["harness"], sid, routes, request=request_id)
         except (OSError, ValueError) as exc:
             pr.abort(request_id, reserved["ref"])
             return _route_refused(exc, routes)
-    rc, outcome, ref, via, why = _send(steward, pane or _label(steward, recipient), body, recipient, seal,
+    rc, outcome, ref, via, why = _send(steward, pane or _label(steward, recipient), body, window or recipient, seal,
                                        line, refs, commit, ref=reserved["ref"],
-                                       retry=(record["title"], reserved["label"]) if not (routes or discussion) else None,
-                                       **sender)
+                                       retry=(record["title"], reserved["label"]) if not (routes or discussion) else None)
     moved = "".join(" route=%s holder=%s" % (route, alias()) for route in routes)
     if not committed:
-        dropped = (pr._sealed(request_id, reserved) is False if record.get("route", {}).get("assigned_at")
-                   else pr.abort(request_id, reserved["ref"]))
-        if assigned:
+        dropped = pr.abort(request_id, reserved["ref"])
+        if routes:
             # A sealed request still arrives on its own (its ref); only an unsealed one needs sending again.
             note = "undelivered" if dropped or not ref else "queued ref=" + ref
             print("request=- delivery=refused reason=%s%s note=%s" % (why or "seal-failed", moved, note))
             return rc or 5
         return _refuse("request=-", why or "seal-failed", rc or 5)
-    print("%s delivery=%s to=%s harness=%s via=%s reason=%s next=%s%s" % (
-        "request=" + committed[0], _delivery(outcome), alias(),
-        recipient["harness"], via or "-", why or "-", _next_hint(via, why), moved))
+    taker = _taker(steward, ref, recipient)
+    load_token = pr.recipient_load(taker["harness"], taker.get("session_id"))
+    print("%s delivery=%s to=%s harness=%s via=%s reason=%s next=%s%s%s" % (
+        "request=" + committed[0], _delivery(outcome), alias() if taker is recipient else _label(steward, taker),
+        taker["harness"], via or "-", why or "-", _next_hint(via, why), moved,
+        (" " + load_token) if load_token else ""))
     return 0 if outcome in ("true", "queued") else rc
 
 
@@ -404,188 +542,56 @@ def _send_handed_request(steward, me, recipient, record, reserved, body, label, 
 _ROUTE_NOTE_BYTES = 2048
 
 
-def _reserved_routes(route):
-    return {route["id"]: [route["route_hash"], route["node"]], **route.get("others", {})} if route else {}
-
-
-def _route_refusal(me, recipient, routes, *, reserve):
+def _route_refusal(me, recipient, routes):
+    """None when every route can move now, else the printed refusal's exit code."""
     import dispatch_seat_handover as handover
-    jobs = handover._default_jobs()
-    parties = me["harness"], me["session_id"], recipient["harness"], recipient["session_id"]
     try:
-        try:
-            handover.check_route_assignment(*parties, routes, jobs)
-        except handover.RouteAssignmentRefused as exc:
-            if exc.args[0] != "route-running":
-                raise
-            bindings, _ = handover.check_route_assignment(*parties, routes, jobs, reserve=True)
-            return reserve(jobs, bindings)
+        handover.check_route_assignment(me["harness"], me["session_id"], recipient["harness"],
+                                        recipient["session_id"], routes, handover._default_jobs())
     except (OSError, ValueError, TypeError) as exc:
         return _route_refused(exc, routes)
 
 
-def _reserve_route(steward, me, recipient, jobs, bindings, body, args):
-    import dispatch_recipient_inbox as inbox
-    from work_intent import ui_translator
-
-    routes = {b["route"]: [b["hash"], b["node"]] for b in bindings}
-    for request_id in pr._record_ids():
-        pending = _reserved_routes(pr.reserved_route(pr.load(request_id)))
-        if any(identity[0] == pending.get(route, [None])[0] for route, identity in routes.items()):
-            return _refuse("request=-", "route-reserved", route=",".join(routes))
-    record, _ = pr.open_request(_endpoint(steward, me), _endpoint(steward, recipient),
-                                title=args.title or body.strip().splitlines()[0], address=args.target, label=args.rev or "")
-    request_id = record["id"]
-    with pr.request_lock(request_id):
-        record = pr._load_for_update(request_id)
-        if record["state"] != "preparing":
-            return _refuse("request=" + request_id, "request-closed")
-        inbox.bump_edge_generation(jobs.parent, edit=lambda state: state.setdefault("reserved_requests", []).append(request_id))
-        first, *others = routes
-        record["route"] = dict(id=first, route_hash=routes[first][0], node=routes[first][1],
-                               body=body.encode()[:_ROUTE_NOTE_BYTES].decode("utf-8", "ignore"),
-                               reserved_at=time.time(), others={key: routes[key] for key in others})
-        pr._store(record)
-    holder = steward.peer_message.peer_alias(recipient["harness"], recipient["session_id"])
-    print(f"request={request_id} delivery=reserved to={holder} harness={recipient['harness']}"
-          + "".join(f" route={route} holder={holder}" for route in routes))
-    print(ui_translator()("handover.reserved", route=",".join(routes), holder=holder, request=request_id))
-    return 0
-
-
-def _route_refused(exc, routes, *, notice=False):
-    """The refusal line, ending with what to do instead (``hint=``, en/ko catalog) when there is one."""
+def _route_refused(exc, routes):
+    """One refusal line per route that cannot move, each ending with what to do instead (``hint=``, en/ko
+    catalog) when there is one. An error that is no refusal says what it was (``detail=``)."""
     import dispatch_seat_handover as handover
-    if isinstance(exc, handover.RouteAssignmentRefused):
-        word, named = exc.args[0], exc.args[1:]
-    else:
+    if not isinstance(exc, handover.RouteAssignmentRefused):
         unreadable = isinstance(exc, (handover.RegistryUnreadable, TypeError))
-        word, named = ("registry-unreadable" if unreadable else "handover-unrecorded"), ()
+        return _refuse("request=-", "registry-unreadable" if unreadable else "handover-unrecorded", 1,
+                       route=",".join(routes), detail=" ".join(str(exc).split()) or type(exc).__name__)
+    for word, route in exc.args:
+        try:
+            import work_intent
+            hint = {"hint": work_intent.ui_translator()("handover.refused." + word)}
+        except Exception:  # noqa: BLE001 - the line stands alone
+            hint = {}
+        _refuse("request=-", word, 1, route=route or ",".join(routes), **hint)
+    return 1
+
+
+def _recipient_ended(recipient):
+    """True only when no receiver stands behind ``recipient`` any more.
+
+    Two proofs, both required: the lineage read confirms there is no successor
+    (`session_successor` answers `("", "")`; an unreadable, forked or otherwise
+    unresolved read raises instead -- `follow` left the request on the original
+    session in exactly that case, so an ended original alone never proves the
+    successor a `/clear` may have left behind is gone), and the runtime's own
+    proof says the session ended (`peer_steward_native.native_lifetime`: the
+    steward end receipt / process proof, herdr rows and the native census).
+    Anything else -- a successor stands there, a read fails, live or unknown --
+    queues the notice as before; at delivery the pending row re-follows the
+    lineage and reaches a successor readable by then."""
     try:
-        import work_intent
-        hint = {"hint": work_intent.ui_translator()("handover.refused." + word)}
-    except Exception:  # noqa: BLE001 - an error word has no entry; the line stands alone
-        hint = {}
-    if notice:
-        return word, hint.get("hint", word)
-    return _refuse("request=-", word, 1, route=",".join(named or routes), **hint)
-
-
-def _abort_handed_request(request_id, entry):
-    pr.abort(request_id, entry["ref"])
-    record = pr.load_settled(request_id)
-    if record and record["state"] == "preparing":
-        pr.cancel(request_id)
-
-
-def _notify_handed_cancel(steward, me, record):
-    request_id, cancel = record["id"], record["cancel"]
-    if cancel["notice_ref"] or _handed_over(steward, record):
-        return
-    recipient = pr.current_recipient(record)
-    revision = record["revisions"][-1]["n"] if record["revisions"] else 1
-    body = "요청 %s 취소: %s" % (request_id, cancel["reason"] or record["title"])
-    _send(steward, _label(steward, recipient), body, recipient, pr.request_seal(request_id, revision, "cancel"),
-          pr.render_line(record, "cancel"), [pr.ref_for(request_id, revision, "cancel")],
-          lambda ref: pr.set_cancel_notice(request_id, ref), sender=me)
-
-
-def resolve_reservation(steward, jobs, latest, request_id):
-    """True when the runner can retire this request's discovery hint."""
-    import dispatch_seat_handover as handover
-    import session_notice
-    import unit_continue as UC
-    from work_intent import ui_translator
-
-    record = pr.load(request_id)
-    route = pr.reserved_route(record, include_assigned=True)
-    if not route and record and record["state"] == "cancelled":
-        route = record.get("route")
-    if not isinstance(route, dict) or not route.get("id"):
-        return True
-    routes = _reserved_routes(route)
-    entry = next((item for item in pr._sending(record, "revision") if item["revision"] == 1), None)
-    word, reason = "", route.get("note", "")
-    if not route.get("assigned_at"):
-        if not entry:
-            return True
-        word = "cancelled" if record["state"] == "cancelled" else "route-running"
-        if word == "route-running" and all((turns := UC.chain(latest, rid, UC.OWNER))
-                                         and turns[-1][1] not in handover.OPEN_ROW_STATUSES for rid in routes):
-            sender, receiver = pr.current_requester(record), pr.current_recipient(record)
-            parties = sender["harness"], sender["session_id"], receiver["harness"], receiver["session_id"]
-            try:
-                handover.check_route_assignment(*parties, routes, jobs, expected=routes)
-                with pr.request_lock(request_id):
-                    record = pr.load(request_id)
-                    if pr.reserved_route(record) != route:
-                        return False
-                    handover.record_route_assignment(*parties, routes, jobs=jobs, request=request_id, expected=routes)
-                    route = record["route"]
-                    route["assigned_at"] = time.time()
-                    pr._store(record)
-            except handover.RouteAssignmentRefused as exc:
-                word, reason = _route_refused(exc, routes, notice=True)
-            except (OSError, ValueError, TypeError):
-                if route.get("assigned_at"):
-                    return False  # The next pass can recover the assign row.
-                word = "route-finishing"
-            else:
-                word = ""
-    if word and word not in {"route-running", "route-finishing"}:
-        bindings = {(handover._jobs_key(jobs), rid, *identity) for rid, identity in routes.items()}
-        if any(row.get("source") == "assign" and row.get("request") == request_id
-               and bindings == {handover._lineage_identity_key(b) for b in row["bindings"]}
-               for rows in handover.lineage_graph().ledger_rows.values() for row in rows):
-            word, reason = "", "note=undelivered"
-        elif word == "cancelled":
-            return True
-    kind, holder = "reserved", pr._name(record["recipient"])
-    if word in {"route-running", "route-finishing"}:
-        if time.time() - route["reserved_at"] < steward._FLUSH_STUCK_HOURS * 3600:
+        import dispatch_seat_handover as handover
+        if handover.session_successor(recipient.get("session_id"),
+                                      harness=recipient.get("harness")) != ("", ""):
             return False
-    elif word:
-        if pr.reserved_route(pr.load(request_id)) != route:
-            return False
-        kind = "reserved-refused"
-        _abort_handed_request(request_id, entry)
-    else:
-        kind = "fire"
-        me, recipient = pr.current_requester(record), pr.current_recipient(record)
-        holder = steward.peer_message.peer_alias(recipient["harness"], recipient["session_id"])
-        if entry and not reason and not record["revisions"] and pr._sealed(request_id, entry) is not True:
-            try:
-                with contextlib.redirect_stdout(output := io.StringIO()):
-                    rc = _send_handed_request(steward, me, recipient, record, entry, route["body"] + _route_notes(me, holder, routes),
-                                              entry["label"], routes, assigned=True, sender=me)
-                note = output.getvalue().partition(" note=")[2].strip()
-                reason = ("note=" + note) if note else ("note=delivery-unconfirmed" if rc else "")
-            except Exception:  # noqa: BLE001 - the ownership row is already durable
-                reason = "note=undelivered"
-        if reason and not route.get("note"):
-            with pr.request_lock(request_id):
-                current = pr._load_for_update(request_id)
-                current["route"].update(assigned_at=route.get("assigned_at") or time.time(), note=reason)
-                pr._store(current)
-        if (current := pr.load_settled(request_id)) and current["state"] == "cancelled":
-            _notify_handed_cancel(steward, me, current)
-            kind = "cancelled-after"
-    text = ui_translator()("handover." + kind, route=",".join(routes), holder=holder, request=request_id, reason=reason)
-    old = record["requester"]
-    try:
-        session_notice.notify(old["harness"], old["session_id"], key=f"handover:{request_id}:{kind}",
-                              subject="Route handover", text=text.strip(), jobs=jobs)
-    except ValueError as exc:
-        if kind not in {"fire", "cancelled-after"} or str(exc) != "notice-key-identity-conflict":
-            raise
-    if not word:
-        if reason and entry:
-            _abort_handed_request(request_id, entry)
-        with pr.request_lock(request_id):
-            if (current := pr.load(request_id)) and "route" in current:
-                del current["route"]
-                pr._store(current)
-    return kind != "reserved"
+        from peer_steward_native import native_lifetime
+        return native_lifetime(recipient.get("harness"), recipient.get("session_id")) == "ended"
+    except Exception:  # noqa: BLE001 -- unconfirmed successor or proof queues the notice (the safe side)
+        return False
 
 
 def _route_notes(me, holder, routes):
@@ -628,20 +634,41 @@ def _route_lines(route, mine):
 
 
 def _card_line(me):
-    """The sender's session card: path, update time and how many of the person's words it keeps."""
+    """The sender's session card: its path and update time."""
     import time
     import dispatch_seat_handover as handover
-    import session_card_format as card_format
     import session_tidy as st
     card = st.read_json(path := st.card_json_path(handover._assignment_seat(me["harness"], me["session_id"])))
     if not isinstance(card, dict) or not isinstance(card.get("body"), str):
         return ""
-    quoted = [line for key, _title, text in card_format._sections(card["body"])
-              if key == "user_request_quote" for line in text.splitlines() if line.strip()]
-    items = [line for line in quoted if re.match(r"\s*(?:[-*•]|\d+[.)])\s", line)] or quoted
     when = time.strftime("%m-%d %H:%M", time.localtime(float(card.get("authored_at_epoch") or 0)))
-    return "감독 카드: %s (갱신 %s · 사용자 요구 원문 발췌 %d건) — 이 흐름에 맞는 것만 따르세요" % (
-        path, when, len(items))
+    return "감독 카드: %s (갱신 %s) — 이 흐름에 맞는 것만 따르세요" % (path, when)
+
+
+def _guest_finished(record):
+    """``record``, its temporary member stopped where it has one (12-22): the round is over, so nothing of it runs on."""
+    if record.get("guest"):
+        import discussion_guest
+        return discussion_guest.finish(record)
+    return record
+
+
+def _guest_followup(steward, me, record, reserved, body):
+    """The opener's follow-up to a temporary member: sealed as any other, and carried by the turn its route then takes."""
+    import discussion_guest as G
+    head = "request=" + record["id"]
+    if not reserved.get("reused"):
+        G.seal(record, reserved, body, _endpoint(steward, me), record["recipient"], pr.render_line(
+            record, "followup", revision=1, body_lines=len(body.splitlines())))
+        record, _applied = pr.confirm(record["id"], reserved["ref"], reserved["ref"])
+    record, why = G.follow_up(record, reserved["ref"])
+    if why:
+        print("%s delivery=refused reason=temporary-member-out" % head)
+        print(G.t("discuss.guest.lost", name=pr._name(record["recipient"]), why=why))
+        return 1
+    print("%s delivery=delivered followup=1 to=%s harness=%s via=unit-route ref=%s" % (
+        head, record["recipient"]["session_id"], record["recipient"]["harness"], reserved["ref"]))
+    return 0
 
 
 def _revise(args, steward, me):
@@ -659,6 +686,12 @@ def _revise(args, steward, me):
     body = _read_body(args).rstrip("\n")
     if not body.strip():
         return _refuse(head, "empty-body")
+    if pr.discussion_parent(record):         # (a temporary member's ended turn is in its record before this one's turn is asked for)
+        for item in pr.discussion_records(record):
+            if item.get("guest"):
+                pr.load_settled(item["id"])
+    if record.get("guest") and args.rev and args.rev != current.get("label"):
+        return _refuse(head, "temporary-member-answers-one-discussion")
     try:
         # The number (a new revision, or a follow-up's serial) is fixed in this one
         # locked update, and the message is sealed under exactly that number.
@@ -668,6 +701,12 @@ def _revise(args, steward, me):
                 received=_receipts(steward, me) if discussion else None)
     except (OSError, ValueError) as exc:
         return _refuse(head, "request-incomplete" if isinstance(exc, OSError) else str(exc))
+    if record.get("guest"):
+        import discussion_guest
+        code = _guest_followup(steward, me, record, reserved, body)
+        _topic_next(pr.load_settled(record["id"]), me)
+        discussion_guest.hosted()
+        return code
     if reserved.get("reused"):
         return _reused(steward, "%s followup=%d" % (head, reserved["n"]), reserved["ref"])
     recipient = pr.current_recipient(record)
@@ -697,19 +736,64 @@ def _revise(args, steward, me):
                                            recipient, seal, line, refs, commit, ref=reserved["ref"])
         if new_revision and pr.discussion_parent(record):
             with contextlib.suppress(OSError, ValueError):
-                pr.settle_discussion(record)
+                for item in pr.settle_discussion(record):
+                    _guest_finished(item)
     if "n" not in state:
         pr.abort(request_id, reserved["ref"])
         return _refuse(head, why or "seal-failed", rc or 5)
+    if new_revision and record.get("topic"):
+        pr.load_settled(request_id)      # (a new revision ends the round this discussion was: its document says so)
     extra = (" revision=%d supersedes=%d" % (number, number - 1) if new_revision
              else " followup=%d" % reserved["n"])
     if pr.discussion_revision(record, number):
         extra += " ref=" + reserved["ref"]
-    print("%s delivery=%s%s to=%s harness=%s via=%s reason=%s next=%s" % (
+    recipient = _taker(steward, ref, recipient)
+    load_token = pr.recipient_load(recipient["harness"], recipient.get("session_id"))
+    print("%s delivery=%s%s to=%s harness=%s via=%s reason=%s next=%s%s" % (
         head, _delivery(outcome), extra,
         steward.peer_message.peer_alias(recipient["harness"], recipient["session_id"]),
-        recipient["harness"], via or "-", why or "-", _next_hint(via, why)))
+        recipient["harness"], via or "-", why or "-", _next_hint(via, why),
+        (" " + load_token) if load_token else ""))
     return 0 if outcome in ("true", "queued") else rc
+
+
+def say(steward, me, request_id, words, at=None):
+    """The person's words, sent into an open discussion between its turns (12-22): ``(their ref or "", why not)``. To a temporary
+    member at work nothing can be sent: they wait sealed in its record, and its next turn carries them (none after its last).
+
+    One sealed message to the other session, by the same carrier; ``show`` prints it by time in both. It takes no turn and moves no
+    deadline (:func:`peer_request.reserve_said`), and whether it was received is its own row's to say."""
+    record = pr.load_settled(request_id)
+    if record is None or not pr._same(pr.current_requester(record), me):
+        return "", "request-unknown" if record is None else "not-the-requester"
+    try:
+        if record.get("guest") and pr.revision_of(record, 1)["followups"]:
+            return "", "temporary-member-at-its-last-answer"
+        record, reserved = pr.reserve_said(request_id, words, digest=hashlib.sha256(words.encode()).hexdigest(), at=at)
+    except (OSError, ValueError) as exc:
+        return "", "request-incomplete" if isinstance(exc, OSError) else str(exc)
+    if reserved.get("reused"):
+        return reserved["ref"], ""
+    if record.get("guest"):
+        import discussion_guest
+        discussion_guest.seal(record, reserved, words, _endpoint(steward, me), record["recipient"],
+                              pr.render_line(record, "said", words=words))
+        pr.confirm(request_id, reserved["ref"], reserved["ref"])
+        return reserved["ref"], ""
+    recipient, sent = pr.current_recipient(record), []
+
+    def commit(ref):
+        pr.confirm(request_id, reserved["ref"], ref)
+        sent.append(ref)
+
+    _rc, _outcome, _ref, _via, why = _send(
+        steward, _label(steward, recipient), words, recipient, pr.request_seal(request_id, 1, pr._SAID_SEAL),
+        pr.render_line(record, "said", words=words),
+        [pr.ref_for(request_id, 1, "said"), "peer-request-seq:%d" % reserved["n"]], commit, ref=reserved["ref"])
+    if not sent:
+        pr.abort(request_id, reserved["ref"])
+        return "", why or "seal-failed"
+    return sent[0], ""
 
 
 def _cancel(args, steward, me):
@@ -727,12 +811,24 @@ def _cancel(args, steward, me):
         record = pr.cancel(request_id, reason=reason)
     except ValueError as exc:
         return _refuse(head, str(exc))
+    if record.get("guest"):
+        _guest_finished(record)
+        print("%s state=cancelled notice=not-needed" % head)
+        return 0
     # Whether a notice is owed is read only now that the cancel is recorded: a
     # carrier that had not handed a row over by now will not hand it over.
     if not _handed_over(steward, record):
         print("%s state=cancelled notice=not-needed" % head)
         return 0
     recipient = pr.current_recipient(record)
+    if _recipient_ended(recipient):
+        # No receiver stands behind this address any more (a confirmed
+        # successor would already be `recipient`): queueing the notice would
+        # leave it waiting in front of a closed session. The cancel itself is
+        # recorded; the reply says why no notice follows.
+        pr.set_cancel_notice(request_id, "", skipped="no-receiver")
+        print("%s state=cancelled notice=no-receiver reason=recipient-session-ended" % head)
+        return 0
     revision = record["revisions"][-1]["n"] if record["revisions"] else 1
     body = "요청 %s 취소: %s" % (request_id, reason or record.get("title", ""))
     line = pr.render_line(record, "cancel")
@@ -827,8 +923,7 @@ def report(args, steward):
         # The newest revision this session (or its confirmed predecessor) received; failing
         # that, the newest one delivered to it. A convenience only: the guidance's explicit
         # --rev is what separates a late report of an older revision.
-        mine = [(me["harness"], me["session_id"])] + [
-            (me["harness"], sid) for sid in pr._predecessors(me["harness"], me["session_id"])]
+        mine = _revision_receipt_sessions(me)
         received = [r["n"] for r in record["revisions"]
                     if _received_by(rows.get(r["transfer_ref"]), mine)]
         delivered = [r["n"] for r in record["revisions"]
@@ -849,6 +944,9 @@ def report(args, steward):
             remaining=args.remaining or "", artifact=args.artifact or "",
             reporter=_endpoint(steward, me), digest=digest,
             received=_receipts(steward, me) if discussion else None)
+    except pr.ReportRecipientChanged as exc:
+        recipient = exc.recipient
+        return _refuse(head, str(exc), recipient=f"{recipient['harness']}:{recipient['session_id']}")
     except ValueError as exc:
         return _refuse(head, str(exc))
     if reserved.get("reused"):
@@ -874,7 +972,7 @@ def report(args, steward):
     if "report" not in state:
         pr.abort(request_id, reserved["ref"])
         return _refuse(head, why or "seal-failed", rc or 5)
-    after = pr.load(request_id)
+    after = pr.load_settled(request_id)
     applied = state["report"] or {}
     print("%s kind=%s revision=%d late=%s state=%s delivery=%s via=%s reason=%s next=%s number=%d%s" % (
         head, kind, revision, str(bool(applied.get("late", late))).lower(), after["state"],
@@ -904,7 +1002,18 @@ def _revision_parts(record, revision):
     replies = [report for report in record["reports"] if report["revision"] == number]
     partial = [("report %d" % r["n"], r["transfer_ref"]) for r in replies if r["kind"] == "partial"]
     final = [("report %d" % r["n"], r["transfer_ref"]) for r in replies if r["kind"] != "partial"]
-    return opening + partial + followups + final
+    if not record.get("said"):
+        return opening + partial + followups + final
+    # 12-22: with the person's words among them all of it stands by time (a follow-up's is its event's, else its answer's before it).
+    asked = [event["at"] for event in record.get("events") or () if event.get("event") == "followup" and event.get("revision") == number]
+    at = {ref: when for (_name, ref), when in zip(followups, asked)}
+    at.update({r["transfer_ref"]: r["at"] for r in replies})
+    before = max([r["at"] for r in replies if r["kind"] == "partial"], default=revision["created"])
+    said = [("said %d · the person's words, as said · %s" % (word["n"], time.strftime("%m-%d %H:%M", time.localtime(word["at"]))),
+             word["transfer_ref"]) for word in record["said"]]
+    at.update({word["transfer_ref"]: word["at"] for word in record["said"]})
+    turns = opening + partial + followups + final + said
+    return opening + sorted(turns[1:], key=lambda part: at.get(part[1], before))
 
 
 def _show_discussion_next(steward, record, revision, me, *, report=None):
@@ -920,7 +1029,7 @@ def _show_discussion_next(steward, record, revision, me, *, report=None):
         for kind in kinds:
             command = commands[kind]
             if kind == "final":
-                command += ' --remaining "<남은 이견>" --artifact "<근거>"'
+                command = pr.discussion_final_command(command)
             print("report-%s: %s" % (kind, command))
 
 
@@ -928,10 +1037,10 @@ def _show_pair(steward, record, me, *, allow_next):
     records = pr.settle_discussion(record)
     pair = records[0]["discussion_pair"]
     if "summary" in pair:
-        print(pair["summary"])
+        print(pr.discussion_summary_text(pair["summary"]))
     elif allow_next and len(records) == 2 and all(item["state"] in pr._CLOSED_STATES for item in records):
-        print('next=%s %s "<결론>" --synthesis' % (pr.REQUEST_COMMAND, record["id"]))
-    elif allow_next and any(item["state"] in pr._CLOSED_STATES and not pr.discussion_partial(item)
+        print("next=" + pr.discussion_synthesis_command(record["id"]))
+    elif allow_next and any(item["state"] in pr._CLOSED_STATES and not pr.discussion_partial(item) and not pr.guest_out(item)
                             for item in records):
         print("next=%s %s --cancel" % (pr.REQUEST_COMMAND, record["id"]))
     elif allow_next and pr.discussion_cross_ready(record, received := _receipts(steward, me)):
@@ -953,8 +1062,7 @@ def show(args, steward):
             for record in listing[side]:
                 if record["state"] in pr._OPEN_STATES + ("preparing",) or args.all:
                     other = record["requester" if side == "in" else "recipient"]
-                    shown = "reserved" if pr.reserved_route(record) else (
-                        "unconfirmed" if record["state"] == "preparing" else record["state"])
+                    shown = "unconfirmed" if record["state"] == "preparing" else record["state"]
                     if record["state"] != "preparing" and pr.unconfirmed(record):
                         shown += ",unconfirmed"
                     print("%s %s %s %s │ %s" % (mark, record["id"], shown,
@@ -980,11 +1088,6 @@ def show(args, steward):
     for line in pr.describe(record, rows=rows):
         print(line)
     if record["state"] == "preparing":
-        if route := pr.reserved_route(record):
-            from work_intent import ui_translator
-            print(ui_translator()("handover.reserved", route=",".join(_reserved_routes(route)),
-                                  holder=pr._name(record["recipient"]), request=record["id"]))
-            return 0
         # Its first revision has no seal: shown, kept, and not readable yet.
         print("body=unreadable reason=request-incomplete")
         return 1
@@ -1027,4 +1130,6 @@ def show(args, steward):
             _show_pair(steward, record, me, allow_next=status == 0)
     elif discussion and status == 0:
         _show_discussion_next(steward, record, revision, me, report=report)
+    if record.get("topic") and pr._same(pr.current_requester(record), me):
+        _topic_next(record, me)
     return status

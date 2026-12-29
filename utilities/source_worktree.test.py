@@ -980,6 +980,123 @@ class PreparationObservationTest(SourceWorktreeFixture):
         self.assertEqual(list((self.artifact_root / ".runtime/worktree-preparation").glob("*.json")), [])
 
 
+class DetachedLinkedStartTest(SourceWorktreeFixture):
+    """A start in a linked worktree made without a branch gives it one instead of being refused later."""
+
+    def detached(self, name):
+        path = self.primary.parent / name
+        git(self.primary, "worktree", "add", "-q", "--detach", str(path), "origin/main")
+        (path / "base.txt").write_text("staged edit\n", encoding="utf-8")
+        git(path, "add", "base.txt")
+        (path / "base.txt").write_text("unstaged edit\n", encoding="utf-8")
+        (path / "new.txt").write_text("untracked\n", encoding="utf-8")
+        return path
+
+    def fingerprint(self, path):
+        return (git(path, "rev-parse", "HEAD"), git(path, "write-tree"), git(path, "diff", "--binary"),
+                git(path, "status", "--porcelain"), (path / "base.txt").read_bytes(), (path / "new.txt").read_bytes())
+
+    def branch(self, path):
+        return git(path, "branch", "--show-current")   # empty while HEAD is detached
+
+    def start_argv(self, path, capability, mode, *, flag="--start"):
+        return ["capability-route.py", "compose", flag, "--slug", "detached-start", "--shape", "solo",
+                "--capability", capability, "--capability-mode", mode, "--prompt-file", str(self.prompt),
+                "--cwd", str(path), "--artifact-root", str(self.artifact_root), "--unassigned",
+                "--jobs", str(self.jobs), "--spec-read", "fixture"]
+
+    def assert_started_on_a_new_branch(self, capability, mode):
+        path = self.detached("exp-run")
+        before = self.fingerprint(path)
+        notice = io.StringIO()
+        with contextlib.redirect_stderr(notice):
+            self.assertEqual(self.main(self.start_argv(path, capability, mode)), 0)
+        self.assertEqual(self.branch(path), "exp-run")
+        self.assertEqual(self.fingerprint(path), before)
+        (route, route_file), = self.start_calls
+        self.assertEqual((route["cwd"], route["source_commit"]), (str(path.resolve()), before[0]))
+        self.assertIn(R.UI_TEXT.translator()("route.worktree.branch_attached", branch="exp-run"),
+                      notice.getvalue().splitlines())
+        node = route["nodes"][0]
+        guard = subprocess.run([
+            sys.executable, str(HERE / "worker-route-guard.py"), "validate", "--route", str(route_file),
+            "--node", node["id"], "--cwd", str(path), "--artifact-root", route["artifact_root"],
+            "--unit", node.get("unit") or "", "--model-role", node.get("model_role") or "",
+            "--model-profile", node.get("model_profile") or ""], capture_output=True, text=True)
+        self.assertEqual(guard.returncode, 0, guard.stderr)
+        self.assertEqual(json.loads(guard.stdout)["git"]["branch"], "exp-run")
+
+    def test_route_that_changes_no_source_starts_on_a_new_branch(self):
+        self.assert_started_on_a_new_branch("autopilot-lab", "setup")
+
+    def test_approved_linked_source_route_starts_on_a_new_branch(self):
+        self.assert_started_on_a_new_branch("autopilot-code", "dev")
+
+    def test_taken_folder_name_gets_the_next_number(self):
+        path = self.detached("main")   # a protected name, with main-2 already a branch
+        git(self.primary, "branch", "main-2")
+        before = self.fingerprint(path)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(R.attach_detached_branch(path), "main-3")
+        self.assertEqual((self.branch(path), self.fingerprint(path)), ("main-3", before))
+
+    def test_attached_and_non_linked_folders_run_no_git_command(self):
+        path = self.detached("attached")
+        git(path, "switch", "-q", "-c", "kept")
+        git(self.primary, "checkout", "-q", "--detach")
+        with patch_split(R, "_worktree_git", side_effect=AssertionError("no Git command is needed")):
+            for folder in (path, self.primary, Path(self.tmp.name)):
+                self.assertIsNone(R.attach_detached_branch(folder))
+        self.assertEqual((self.branch(path), self.branch(self.primary)), ("kept", ""))
+
+    def test_submodule_checkout_keeps_its_detached_head(self):
+        holder = self.primary.parent / "holder"
+        git(self.primary, "worktree", "add", "-q", "--detach", str(holder), "origin/main")
+        git(holder, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.origin), "sub")
+        git(holder / "sub", "checkout", "-q", "--detach")
+        self.assertIsNone(R.attach_detached_branch(holder / "sub"))
+        self.assertEqual(self.branch(holder / "sub"), "")
+
+    def test_start_during_a_rebase_attaches_nothing(self):
+        path = self.detached("mid-rebase")
+        git(path, "reset", "-q", "--hard")
+        git(path, "switch", "-q", "-c", "work")
+        stopped = subprocess.run(["git", "-C", str(path), "rebase", "-q", "--force-rebase", "--exec", "false",
+                                  "--root"], capture_output=True, text=True)
+        gitdir = Path(git(path, "rev-parse", "--absolute-git-dir"))
+        self.assertTrue((gitdir / "rebase-merge").is_dir(), stopped.stderr)
+        self.assertEqual(self.branch(path), "")
+        refs = git(self.primary, "for-each-ref", "refs/heads")
+        self.assertEqual(self.main(self.start_argv(path, "autopilot-lab", "setup")), 0)
+        self.assertEqual((self.branch(path), git(self.primary, "for-each-ref", "refs/heads")), ("", refs))
+
+    def test_primary_start_attaches_nothing(self):
+        git(self.primary, "checkout", "-q", "--detach")
+        before = self.primary_fingerprint()
+        self.assertEqual(self.main(self.start_argv(self.primary, "autopilot-lab", "setup")), 0)
+        self.assertEqual(self.primary_fingerprint(), before)
+
+    def test_preview_and_nonstart_compose_attach_nothing(self):
+        path = self.detached("preview-only")
+        for flag in ("--explain", "--unassigned"):   # a preview, then a compose that does not start
+            self.assertEqual(self.main(self.start_argv(path, "autopilot-lab", "setup", flag=flag)), 0)
+            self.assertEqual(self.branch(path), "")
+        self.assertEqual(self.start_calls, [])
+
+    def test_refused_branch_creation_leaves_the_start_as_it_was(self):
+        path = self.detached("refused")
+        real = R._worktree_git
+
+        def refuse_switch(cwd, *args):
+            if args[:1] == ("switch",):
+                return subprocess.CompletedProcess(["git", *args], 128, "", "injected")
+            return real(cwd, *args)
+
+        with patch_split(R, "_worktree_git", side_effect=refuse_switch):
+            self.assertEqual(self.main(self.start_argv(path, "autopilot-lab", "setup")), 0)
+        self.assertEqual((self.branch(path), len(self.start_calls)), ("", 1))
+
+
 class GitRefNamespacePreparationTest(SourceWorktreeFixture):
     def test_native_common_git_ref_collision_uses_a_suffix_and_preserves_marker(self):
         common = Path(git(self.primary, "rev-parse", "--path-format=absolute", "--git-common-dir"))

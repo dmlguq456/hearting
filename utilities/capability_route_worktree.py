@@ -124,18 +124,18 @@ def stages_block(registry, recipe):
 
 
 def unit_stages_block(registry, recipe):
-    """The `unit` recipe as `stages` shows it: one leg whose unit is any read-only unit.
+    """The `unit` recipe as `stages` shows it: one leg whose unit is read-only or writes only its own folder.
 
     The leg's unit is chosen at compose (`--unit`), so the unit list rides `unit_choices` and each
     unit's default field (from its head) is named in the summary; a unit without one needs `--field`."""
     units=[]
     for name in TOPO.unit_names():
         head=TOPO._unit_frontmatter(name)
-        if head["read_only"]=="true":
-            units.append((name,head["field"]))
+        if head["read_only"]=="true" or head.get("writes")=="output":
+            units.append((name,(head["field"] or "needs --field")+(" (writes its own folder)" if head.get("writes") else "")))
     node=recipe["standard_plus"]["nodes"][0]
-    summary=("one read-only unit leg the depth-0 session launches, no owner; compose --unit <family/name>; field: "
-             +", ".join(f"{name}={field or 'needs --field'}" for name,field in units))
+    summary=("one unit leg (read-only or writing its own folder) the depth-0 session launches, no owner; "
+             "compose --unit <family/name>; field: "+", ".join(f"{name}={field}" for name,field in units))
     view={"id":node["id"],"unit":"<family/name>","unit_choices":[name for name,_ in units],
           "parallel_group":None,"human_gates":[],"terminal":node.get("terminal") is True,
           "part":f"{recipe['capability']}:{node['id']}","summary":summary,"kind":node["kind"],
@@ -244,7 +244,7 @@ def _worktree_git(cwd, *args):
         return result
 
 
-def _primary_worktree(cwd, common):
+def _primary_worktree(cwd, common, *, allow_listing=True):
     """Find the primary worktree belonging to this common Git directory."""
     # The ordinary common directory identifies the primary directly. Do not
     # inspect every unrelated linked checkout just to rediscover that identity.
@@ -262,6 +262,8 @@ def _primary_worktree(cwd, common):
         return None
     if OWNER_WRITE_ADVISORY.git_topology(cwd) == "primary":
         return os.path.realpath(current)
+    if not allow_listing:
+        return None
     result = _worktree_git(cwd, "worktree", "list", "--porcelain")
     if result.returncode != 0:
         return None
@@ -433,6 +435,63 @@ def _attach_prepared_branch(record, prepared):
     if symbolic != f"refs/heads/{branch}" or head != expected:
         return None
     return {**prepared, "detached": False}
+
+
+_PROTECTED_BRANCHES = frozenset({"HEAD", "main", "master", "develop", "trunk", "origin"})
+# What an unfinished Git operation leaves in the worktree's own git directory.
+_OPERATION_MARKS = ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD",
+                    "REVERT_HEAD", "sequencer", "BISECT_LOG")
+
+
+def _detached_linked_gitdir(cwd):
+    """`(top, gitdir)` when `cwd` is in a linked worktree whose HEAD is detached, else None.
+
+    Reads Git's own files only, so a start in any other folder runs no Git command."""
+    try:
+        folder = Path(cwd).resolve()
+        top = next((path for path in (folder, *folder.parents) if os.path.lexists(path / ".git")), None)
+        if top is None or not (top / ".git").is_file():
+            return None   # no repository, or a primary checkout
+        gitdir = top / (top / ".git").read_text(encoding="utf-8").partition("gitdir:")[2].strip()
+        # A linked worktree's git directory names the common one; a submodule's does not.
+        if not (gitdir / "commondir").is_file() or (gitdir / "HEAD").read_text(encoding="utf-8").startswith("ref:"):
+            return None
+    except (OSError, ValueError):
+        return None
+    return top, gitdir
+
+
+def attach_detached_branch(cwd):
+    """Give a detached linked worktree a branch at its current HEAD when work starts there.
+
+    Stage dispatch refuses a detached HEAD, so the start makes the branch: the folder's name,
+    numbered when taken, by `git switch -c`, which keeps HEAD, the index and uncommitted edits.
+    Returns the new branch. None means nothing was attached (another kind of folder, a Git
+    operation in progress, or Git refused) and the start goes on as before."""
+    found = _detached_linked_gitdir(cwd)
+    if not found:
+        return None
+    top, gitdir = found
+    if any(os.path.lexists(gitdir / mark) for mark in _OPERATION_MARKS):
+        return None
+    refs = _branch_namespaces(top)
+    if refs is None:
+        return None
+    for suffix in range(1, 65):
+        branch = top.name if suffix == 1 else f"{top.name}-{suffix}"
+        if not _branch_candidate_available(top, branch, _PROTECTED_BRANCHES, refs):
+            continue
+        _worktree_git(top, "switch", "--quiet", "-c", branch)
+        try:
+            # A failing checkout hook exits nonzero after the switch: HEAD itself is the answer.
+            head = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            return None
+        if head != f"ref: refs/heads/{branch}":
+            return None
+        print(UI_TEXT.translator()("route.worktree.branch_attached", branch=branch), file=sys.stderr)
+        return branch
+    return None
 
 
 def _remote_default_base(top):
@@ -668,7 +727,8 @@ def prepare_isolated_worktree(cwd, slug, *, artifact_root=None, preparation_key=
         record = _read_preparation_record(record_path)
         relative = os.path.relpath(original, os.path.realpath(source_top))
         if topology == "linked" and explicitly_approved:
-            branch = _git(original, "symbolic-ref", "-q", "--short", "HEAD")
+            branch = (_git(original, "symbolic-ref", "-q", "--short", "HEAD")
+                      or attach_detached_branch(original))
             if not branch:
                 return {"state": "failed", "reason": "approved-linked-branch-unresolved", "cwd": original}
             approved_path = str(Path(source_top).resolve())
@@ -680,7 +740,9 @@ def prepare_isolated_worktree(cwd, slug, *, artifact_root=None, preparation_key=
                                 "path": reused["path"], "requested_path": approved_path}
                     return {"state": "reused", **reused, "preparation_key": key,
                             "reason": "approved-linked-task"}
-            primary = _primary_worktree(original, common)
+            # An approved checkout is already usable. Preserve an unknown
+            # primary for separate Git directories without probing its siblings.
+            primary = _primary_worktree(original, common, allow_listing=False)
             primary = os.path.realpath(primary) if primary else None
             record = {"schema_version": 1, "state": "ready", "key": key,
                       "common_dir": common, "primary_top": primary, "origin_cwd": original,
@@ -801,7 +863,7 @@ def prepare_isolated_worktree(cwd, slug, *, artifact_root=None, preparation_key=
             if reason:
                 return {"state": "failed", "reason": reason, "detail": detail, "cwd": original}
         observed_branch = _git(primary, "symbolic-ref", "-q", "--short", "HEAD")
-        protected = {"HEAD", "main", "master", "develop", "trunk", "origin"}
+        protected = set(_PROTECTED_BRANCHES)
         protected.update(value for value in (observed_branch, base.get("branch"),
                            (record or {}).get("remote_default")) if value)
         refs = _branch_namespaces(primary)
@@ -958,18 +1020,35 @@ def attempt_route_file(value, jobs=None):
         for key in ("owner_route_file", "route_file"):
             if meta.get(key) and Path(meta[key]).is_file():
                 return Path(meta[key])
+        # A row whose recorded path went stale still names its route: find that route by its id.
+        for key in ("owner_route_id", "route_id"):
+            if meta.get(key) and ROUTE_ID_FORM.fullmatch(meta[key]):
+                try:
+                    return resolve_route_argument(meta[key], jobs)
+                except ValueError:
+                    continue
     return None
 
 
-def _archived_metadata(jobs, needle):
-    """Metadata of the settled rows the dispatch registry archive holds that contain `needle`."""
+def _archived_rows(jobs, needle):
+    """`_registry_rows` of the settled rows the dispatch registry archive holds that contain `needle`."""
     try:
         from dispatch_registry_archive import archived_rows
         lines = archived_rows(jobs or _compose_default_jobs(), needle)
     except (OSError, ValueError):
-        return []
-    return [parse_registry_metadata(fields[5]) for fields in (line.split("\t") for line in lines)
-            if len(fields) == 6]
+        return {}
+    rows = {}
+    for fields in (line.split("\t") for line in lines):
+        meta = parse_registry_metadata(fields[5]) if len(fields) == 6 else {}
+        if meta.get("attempt_id"):
+            rows.pop(meta["attempt_id"], None)
+            rows[meta["attempt_id"]] = (fields[1], meta)
+    return rows
+
+
+def _archived_metadata(jobs, needle):
+    """Metadata of the settled rows the dispatch registry archive holds that contain `needle`."""
+    return [meta for _status, meta in _archived_rows(jobs, needle).values()]
 
 
 ROUTE_ATTEMPT_FIELDS = ("worker_type", "route_node", "harness", "failure_class", "note", "log_file")
@@ -977,12 +1056,13 @@ ROUTE_ATTEMPT_FIELDS = ("worker_type", "route_node", "harness", "failure_class",
 
 def route_attempts(route_id, jobs=None):
     """The registry attempts of one route, most recently updated last: id, registry status and a
-    few row fields.
+    few row fields; from the registry archive once the route's rows moved there.
 
     Read-only: the same row a registry reconcile dry run starts from, without classifying it."""
+    rows = _registry_rows(jobs, needle=route_id) or _archived_rows(jobs, route_id)
     return [{"attempt_id": aid, "status": status,
              **{key: meta[key] for key in ROUTE_ATTEMPT_FIELDS if meta.get(key)}}
-            for aid, (status, meta) in _registry_rows(jobs, needle=route_id).items()
+            for aid, (status, meta) in rows.items()
             if route_id in {meta.get("owner_route_id"), meta.get("route_id")}]
 
 
@@ -1308,6 +1388,13 @@ def _session_latest_route(artifact_root, event="compose"):
     except Exception:
         return None
     return None
+
+
+def _direct_work_text(slug, cwd):
+    """The words of a direct record opened without a task (the commit refusal's command): what the
+    record is for, its slug in its folder. The gate refuses only where this session holds no route,
+    so any earlier request of the session's belongs to another folder and is not carried here."""
+    return f"{slug} in {Path(cwd or '.').resolve().name}\n"
 
 
 def _session_campaign_key(artifact_root):

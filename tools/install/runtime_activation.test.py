@@ -24,6 +24,8 @@ import installer  # noqa: E402
 import fixture_env  # noqa: E402
 import codex_hook_trust  # noqa: E402
 import user_rules  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "utilities"))
+import opencode_enabled_fixture  # noqa: E402
 
 
 class OpenCodeGuardDiscoveryTest(unittest.TestCase):
@@ -388,15 +390,15 @@ class OpenCodeGuardDiscoveryTest(unittest.TestCase):
         self.assertFalse(self.js.exists())
         self.assertEqual(self.snapshot(inert), before_package)
 
-    def test_unknown_preserves_single_existing_binding_and_missing_receipt_recovery(self):
+    def test_unknown_keeps_the_single_recorded_carrier_and_recovers_it_when_missing(self):
         for version, carrier in (("1.4.0", self.js), ("2.0.32", self.package)):
             os.environ["OPENCODE_RUNTIME_VERSION"] = version
             self.run_activation()
-            before = self.snapshot(carrier)
+            before = self.snapshot(carrier)[2]
             os.environ["OPENCODE_RUNTIME_VERSION"] = "invalid"
             report = activation.refresh("opencode")
             self.assertEqual(report["freshness"], "fresh", report)
-            self.assertEqual(self.snapshot(carrier), before)
+            self.assertEqual(self.snapshot(carrier)[2], before)
             self.assertIn("unknown", " ".join(report["report_lines"]))
             self.remove(carrier)
             self.assertEqual(activation.refresh("opencode")["freshness"], "fresh")
@@ -575,9 +577,11 @@ class OpenCodeGuardDiscoveryTest(unittest.TestCase):
         self.remove(self.js)
         self.assertEqual(activation.duplicate_sources("opencode"), [])
 
-    def test_packaged_uninstall_leaves_no_broken_installer_link(self):
-        # An older installer's link into an earlier packaged bundle, with no activation record (review
-        # R2 🔴1): refresh leaves it; uninstall removes it with the bundles it deletes.
+    def test_packaged_uninstall_leaves_an_unrecorded_link_named_not_removed(self):
+        # An older installer's link into an earlier packaged bundle, with no activation record:
+        # refresh names it and leaves it; uninstall still leaves it (stale-leftovers
+        # review 🔴4) — deletion authority is the exact record match only, even
+        # though the bundles directory itself is retired with the activation.
         report = self.run_activation("packaged")
         older = Path(report["active_root"]).parent.parent / "older" / "source"
         target = older / "adapters/opencode/agents/handmade/handmade.md"
@@ -588,9 +592,9 @@ class OpenCodeGuardDiscoveryTest(unittest.TestCase):
         left.symlink_to(target)
         self.assertIn("unmanaged-extra:agents/handmade.md", activation.refresh("opencode")["duplicate_sources"])
         self.assertTrue(left.is_symlink() and left.exists())
-        self.assertIn(str(left), activation.deactivate("opencode")["removed"])
+        self.assertNotIn(str(left), activation.deactivate("opencode")["removed"])
         self.assertFalse(older.exists())
-        self.assertFalse(left.exists() or left.is_symlink(), left)
+        self.assertTrue(left.is_symlink(), left)
 
 
 class ManagedCopyProjectionHealthTest(unittest.TestCase):
@@ -651,8 +655,8 @@ class ModelFollowOrderTest(unittest.TestCase):
         rows = tuple({"id": name, "family": "gpt", "version": version, "visible": True,
                       "deprecated": False, "efforts": None, "cost": None, "upgrade": None,
                       "min_cli": None}
-                     for name, version in (("gpt-6.1-sol", (6, 1)), ("gpt-6-luna", (6,)),
-                                           ("gpt-6.2-sol", (6, 2))))
+                     for name, version in (("gpt-6.2-sol", (6, 2)), ("gpt-6-luna", (6,)),
+                                           ("gpt-6.3-sol", (6, 3))))
         catalog = SimpleNamespace(state="available", rows=rows, client_version=None)
         with tempfile.TemporaryDirectory() as temporary:
             with fixture_env.patched_environment(Path(temporary) / "fixture", source):
@@ -671,11 +675,11 @@ class ModelFollowOrderTest(unittest.TestCase):
                         mock.patch.object(activation, "_native_agent_entries", side_effect=spy):
                     report = activation.refresh("codex")
                     again = activation.refresh("codex")
-                self.assertIn(b"CFG_TIER_DEEP_MODEL=gpt-6.1-sol", shipped)
+                self.assertIn(b"CFG_TIER_DEEP_MODEL=gpt-6.2-sol", shipped)
                 self.assertTrue(seen)
                 # every drawing of the definitions (the first refresh's included) saw the new table
-                self.assertTrue(all(b"CFG_TIER_DEEP_MODEL='gpt-6.2-sol'" in text for text in seen))
-                self.assertTrue(any(line.startswith("model follow: codex tier/deep gpt-6.1-sol -> gpt-6.2-sol")
+                self.assertTrue(all(b"CFG_TIER_DEEP_MODEL='gpt-6.3-sol'" in text for text in seen))
+                self.assertTrue(any(line.startswith("model follow: codex tier/deep gpt-6.2-sol -> gpt-6.3-sol")
                                     for line in report["model_follow_lines"]), report["model_follow_lines"])
                 self.assertTrue(list(conf.parent.glob("models.conf.bak*")))
                 self.assertEqual(again["model_follow_lines"], [])  # the second run changes nothing
@@ -2137,6 +2141,49 @@ class NativeContextLifecycleTest(unittest.TestCase):
                          {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "800000", "USER_FLAG": "keep"})
 
 
+class ClaudeAttributionDefaultTest(unittest.TestCase):
+    """No signature line by default: added when absent, never over a user's own value."""
+
+    OFF = {"commit": "", "pr": "", "sessionUrl": False}
+
+    def _lifecycle(self, seed):
+        """Return settings.json after install, after update and after uninstall."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with fixture_env.patched_environment(root / "fixture", REPO_ROOT):
+                home = activation.paths.runtime_home("claude")
+                home.mkdir(parents=True, exist_ok=True)
+                config = home / "settings.json"
+                if seed is not None:
+                    config.write_text(json.dumps(seed), encoding="utf-8")
+
+                def read():
+                    return json.loads(config.read_text(encoding="utf-8"))
+
+                activation.activate("claude", "linked", str(REPO_ROOT))
+                installed = read()
+                activation.refresh("claude")
+                updated = read()
+                _, conflicts = activation._claude_settings_health(REPO_ROOT)
+                self.assertNotIn("attribution", conflicts)
+                activation.deactivate("claude")
+                return installed, updated, read()
+
+    def test_install_adds_the_default_and_uninstall_takes_it_back(self):
+        for seed in (None, {"userOption": "keep"}):
+            with self.subTest(seed=seed):
+                installed, updated, removed = self._lifecycle(seed)
+                self.assertEqual(installed["attribution"], self.OFF)
+                self.assertEqual(updated["attribution"], self.OFF)
+                self.assertNotIn("attribution", removed)
+
+    def test_a_user_value_stays_through_install_update_and_uninstall(self):
+        for value in ({"commit": "mine", "pr": "mine"}, {"pr": ""}, False, dict(self.OFF)):
+            with self.subTest(value=value):
+                for settings in self._lifecycle({"attribution": value}):
+                    self.assertEqual(settings["attribution"], value)
+
+
 class RuntimeActivationConflictPreflightTest(unittest.TestCase):
     def test_codex_conflict_refuses_before_capture(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2268,7 +2315,8 @@ class ClaudeHookGroupIdentityTest(unittest.TestCase):
                     settings = json.loads(config.read_text(encoding="utf-8"))
                     groups = settings["hooks"]["UserPromptSubmit"]
                     expected_tuned = self._with_command(
-                        self.PROJECTION, new_command, timeout=123, **{"async": True}
+                        self.PROJECTION, new_command if prior == "state" and spelling == "old" else current_command,
+                        timeout=123, **{"async": True}
                     )
                     self.assertEqual(groups, [
                         {"matcher": "*", "hooks": [expected_tuned, user_hook]},
@@ -2308,9 +2356,11 @@ class ClaudeHookGroupIdentityTest(unittest.TestCase):
                             self._with_command(self.PROJECTION, prior_command)
                         ]}]
                     }}})
+                    expected = (new_hook if prior_spelling == current_spelling
+                                else self._with_command(self.PROJECTION, current_command))
                     self.assertEqual(
                         json.loads(config.read_text())["hooks"]["UserPromptSubmit"],
-                        [{"matcher": "*", "hooks": [new_hook]}],
+                        [{"matcher": "*", "hooks": [expected]}],
                     )
 
     def test_unmerge_removes_both_spellings_but_preserves_user_hook(self):
@@ -2345,7 +2395,10 @@ class ClaudeHookGroupIdentityTest(unittest.TestCase):
                         activation._config_path = original
                     self.assertEqual(
                         json.loads(config.read_text())["hooks"]["UserPromptSubmit"],
-                        [{"matcher": "*", "hooks": [user_hook]}],
+                        [{"matcher": "*", "hooks": [
+                            *[self._with_command(self.PROJECTION, command, timeout=123)
+                              for command in commands if command != state_command],
+                            user_hook]}],
                     )
 
     def test_respelled_merge_is_idempotent_and_does_not_mutate_source(self):
@@ -3356,6 +3409,16 @@ class NativeAgentRenderTest(unittest.TestCase):
         "opencode": ("CFG_TIER_BALANCED_DEEP_MODEL",),
     }
     EXT = {"claude": ".md", "codex": ".toml", "opencode": ".md"}
+    # The shipped profiles mostly name a model. A user copy that puts them on their tiers
+    # is what lets an edited tier reach the rendered agents.
+    TIER_PROFILES = {
+        "claude": {},
+        "codex": {"CFG_MODEL_PROFILE_DEEP": "deep:xhigh", "CFG_MODEL_PROFILE_BALANCED": "light:high",
+                  "CFG_MODEL_PROFILE_LIGHT": "light:medium"},
+        "opencode": {"CFG_MODEL_PROFILE_DEEP": "balanced-deep:xhigh", "CFG_MODEL_PROFILE_BALANCED": "light:max",
+                     "CFG_MODEL_PROFILE_LIGHT": "light:max"},
+    }
+    opencode_deep_on = False
     CATALOG = ("general-purpose", "light", "deep", "balanced")
 
     def setUp(self):
@@ -3377,6 +3440,8 @@ class NativeAgentRenderTest(unittest.TestCase):
         return self.home(runtime) / "agents" / f"{name}{self.EXT[runtime]}"
 
     def shipped_conf(self, runtime):
+        if runtime == "opencode" and self.opencode_deep_on:
+            return opencode_enabled_fixture.enabled_text()
         return (REPO_ROOT / "adapters" / runtime / "config" / "models.conf").read_text(encoding="utf-8")
 
     def write_conf(self, runtime, edits=None, text=None):
@@ -3388,6 +3453,12 @@ class NativeAgentRenderTest(unittest.TestCase):
         target = self.home(runtime) / "agent-config" / "models.conf"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
+
+    def turn_opencode_deep_on(self):
+        """For a rule that needs all four agents: OpenCode ships `deep` off, so this test's
+        base table turns it on."""
+        self.opencode_deep_on = True
+        self.write_conf("opencode")
 
     def write_legacy_conf(self, runtime):
         text = self.shipped_conf(runtime)
@@ -3408,6 +3479,7 @@ class NativeAgentRenderTest(unittest.TestCase):
 
     def user_models(self, runtime, deep="fixture-user-deep", light="fixture-user-light"):
         edits = {key: deep for key in self.DEEP_KEYS[runtime]}
+        edits.update(self.TIER_PROFILES[runtime])
         edits["CFG_TIER_LIGHT_MODEL"] = light
         if runtime == "claude":
             edits["CFG_MODEL_PROFILE_LIGHT"] = f"model/{light}:medium"
@@ -3422,7 +3494,8 @@ class NativeAgentRenderTest(unittest.TestCase):
         if profiles is None:
             profiles = [token.split(":", 1)[1] for token in cfg["CFG_NATIVE_AGENT_CATALOG"].split()]
         return sorted({model_profile.resolve_profile_values(runtime, cfg, profile)["model"]
-                       for profile in profiles})
+                       for profile in profiles
+                       if cfg.get("CFG_MODEL_PROFILE_" + profile.upper().replace("-", "_")) != "off"})
 
     def installed_agents(self, runtime):
         directory = self.home(runtime) / "agents"
@@ -3515,7 +3588,9 @@ class NativeAgentRenderTest(unittest.TestCase):
                                  if runtime == "opencode" else
                                  sorted(Path(e["dest"]).relative_to(self.home(runtime)).as_posix() for e in agents)
                                  if runtime == "codex" else [])
-                self.assertEqual(len(agents), 4)
+                # OpenCode ships `deep` off and so has no `deep` agent.
+                self.assertEqual(len(agents), 3 if runtime == "opencode" else 4)
+                self.assertEqual(self.agent(runtime, "deep").exists(), runtime != "opencode")
                 for entry in agents:
                     dest = Path(entry["dest"])
                     if runtime == "codex":
@@ -3564,10 +3639,10 @@ class NativeAgentRenderTest(unittest.TestCase):
 
     def test_refresh_failure_after_render_restores_the_prior_shipped_activation(self):
         runtime = "opencode"
-        source = REPO_ROOT / "adapters" / runtime / "agents" / "deep" / f"deep{self.EXT[runtime]}"
+        source = REPO_ROOT / "adapters" / runtime / "agents" / "balanced" / f"balanced{self.EXT[runtime]}"
         source_bytes = source.read_bytes()
         activation.activate(runtime, "linked", str(REPO_ROOT))
-        destination = self.agent(runtime, "deep")
+        destination = self.agent(runtime, "balanced")
         self.assertTrue(destination.is_symlink())
         shipped_target = os.readlink(destination)
         state_path = activation._state_path(runtime)
@@ -3594,11 +3669,15 @@ class NativeAgentRenderTest(unittest.TestCase):
         for item in desired:
             if item["kind"] == "render" and item["surface"] == "agent":
                 destination = Path(item["dest"])
+                if destination.name == "deep.md":  # shipped `deep` is off: the failed refresh left none
+                    self.assertFalse(destination.exists() or destination.is_symlink(), destination)
+                    continue
                 self.assertTrue(destination.is_symlink(), destination)
                 self.assertEqual(destination.resolve(), Path(item["source"]).resolve())
 
     # -- T3: known defect 1 --------------------------------------------------
     def test_every_model_main_session_only_projects_no_agents_and_never_falls_back_to_shipped(self):
+        self.turn_opencode_deep_on()
         for runtime in ("codex", "claude", "opencode"):
             with self.subTest(runtime):
                 activation.activate(runtime, "linked", str(REPO_ROOT))
@@ -3621,6 +3700,7 @@ class NativeAgentRenderTest(unittest.TestCase):
         # No valid name, or a malformed entry, withholds nothing (review R2 🔴2): refresh fails and keeps
         # the definitions it had and its record. A malformed entry beside a valid name whose model is
         # withheld does not count either (review R3 🟡2).
+        self.turn_opencode_deep_on()
         for runtime in ("codex", "claude", "opencode"):
             activation.activate(runtime, "linked", str(REPO_ROOT))
             directory = self.home(runtime) / "agents"
@@ -3640,6 +3720,7 @@ class NativeAgentRenderTest(unittest.TestCase):
 
     # -- T3a: an empty agent surface is not the policy's unless the plan says so (review 🔴2) ------
     def test_a_plan_that_lost_its_rows_or_a_home_that_lost_its_files_is_not_fresh(self):
+        self.turn_opencode_deep_on()
         real_run = subprocess.run
 
         def empty_plan(argv, *args, **kwargs):  # a renderer answering with a valid but empty envelope
@@ -3845,6 +3926,7 @@ class NativeAgentRenderTest(unittest.TestCase):
 
     # -- a definition this source no longer ships (memory-scout) -------------
     def test_reactivation_removes_a_retired_definition_only_on_its_exact_record(self):
+        self.turn_opencode_deep_on()
         old_source = self.root / "older-release"
         (old_source / "harness-manifest.json").parent.mkdir(parents=True, exist_ok=True)
         (old_source / "harness-manifest.json").write_text("{}\n", encoding="utf-8")
@@ -3900,10 +3982,12 @@ class NativeAgentRenderTest(unittest.TestCase):
                                  sorted(f"{name}{self.EXT[runtime]}" for name in self.CATALOG))
                 activation.deactivate(runtime)
 
-    def test_a_link_no_activation_recorded_stays_on_refresh_and_leaves_with_uninstall(self):
-        # An older installer's links (review R2 🔴1): refresh names them and leaves them; uninstall
-        # removes them as main does, also the one into an earlier packaged bundle it deletes, so no
-        # broken link stays. A recorded link the user pointed at another shipped file stays theirs.
+    def test_a_link_no_activation_recorded_stays_on_refresh_and_uninstall(self):
+        # An older installer's links (review R2 🔴1, stale-leftovers review 🔴4):
+        # refresh and uninstall both name them and leave them — installer-made
+        # and user-made links to the same target cannot be told apart, so only
+        # a recorded link whose readlink still matches its record is removed.
+        # A recorded link the user pointed at another shipped file stays theirs.
         old_source = self.root / "older-release"
         old_source.mkdir()
         (old_source / "harness-manifest.json").write_text("{}\n", encoding="utf-8")
@@ -3931,18 +4015,80 @@ class NativeAgentRenderTest(unittest.TestCase):
                 self.assertEqual(status["freshness"], "duplicate")
                 for name in ("handmade", "bundled"):
                     self.assertIn(f"unmanaged-extra:agents/{links[name].name}", status["duplicate_sources"])
+                shaped = self.home(runtime) / "skills" / f"mine-{runtime}"
+                shaped.symlink_to(f"/my-app/adapters/{runtime}/skills/gone")
                 report = activation.refresh(runtime)
                 self.assertTrue(all(link.is_symlink() and link.exists() for link in links.values()), links)
+                self.assertTrue(shaped.is_symlink(), shaped)
                 self.assertEqual(report["preserved"], [str(links["relinked"])])
                 result = activation.deactivate(runtime)
                 for name in ("handmade", "bundled"):
-                    self.assertFalse(links[name].exists() or links[name].is_symlink(), links[name])
-                    self.assertIn(str(links[name]), result["removed"])
+                    self.assertTrue(links[name].is_symlink(), links[name])
+                    self.assertNotIn(str(links[name]), result["removed"])
+                self.assertTrue(shaped.is_symlink(), shaped)
+                self.assertNotIn(str(shaped), result["removed"])
                 self.assertFalse(bundle.exists())
                 self.assertEqual(result["preserved"], [str(links["relinked"])])
                 self.assertTrue(links["relinked"].is_symlink() and links["relinked"].exists())
-                # destructive-ok: reason=the user removes the kept link before the next runtime; boundary=one agent leaf this test created in its private runtime home
+                # destructive-ok: reason=the user removes the kept links before the next runtime; boundary=the agent leaves this test created in its private runtime home
                 links["relinked"].unlink()
+                shaped.unlink()
+
+    def test_stale_opencode_links_in_singular_trees_are_named_and_recorded_ones_removed(self):
+        # An older installer's OpenCode links sit in the singular agent/ and
+        # command/ trees the discovery patterns used to miss, so status read
+        # fresh over them. They are named now; the recorded one is removed by
+        # refresh even after its root is gone, unrecorded ones stay (named,
+        # on refresh and uninstall alike), and the user's own link is never
+        # touched.
+        activation.activate("opencode", "linked", str(REPO_ROOT))
+        home = self.home("opencode")
+        old_source = self.root / "older-release"
+        targets = {}
+        for rel in ("adapters/opencode/agents/stale-one.md",
+                    "adapters/opencode/commands/stale-cmd.md",
+                    "adapters/opencode/agents/recorded-one.md"):
+            target = old_source / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"old {target.name}\n", encoding="utf-8")
+            targets[target.name] = target
+        (old_source / "harness-manifest.json").write_text("{}\n", encoding="utf-8")
+
+        def plant(relative, target):
+            dest = home / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.symlink_to(target)
+            return dest
+
+        stale_agent = plant("agent/stale-one.md", targets["stale-one.md"])
+        stale_command = plant("command/stale-cmd.md", targets["stale-cmd.md"])
+        recorded = plant("agent/recorded-one.md", targets["recorded-one.md"])
+        mine_file = self.root / "mine.md"
+        mine_file.write_text("mine\n", encoding="utf-8")
+        mine = plant("agent/mine.md", mine_file)
+        state = activation._load_json(activation._state_path("opencode"))
+        state["owned_paths"].append(activation._entry(
+            targets["recorded-one.md"], recorded, "agent"))
+        activation._atomic_json(activation._state_path("opencode"), state)
+        # destructive-ok: reason=make the old source tree this test created vanish so its links dangle; boundary=old_source inside this test's own temporary directory
+        shutil.rmtree(old_source)
+
+        status = activation.status("opencode")
+        self.assertEqual(status["freshness"], "duplicate", status)
+        self.assertIn("unmanaged-extra:agent/stale-one.md", status["duplicate_sources"])
+        self.assertIn("unmanaged-extra:command/stale-cmd.md", status["duplicate_sources"])
+        self.assertNotIn("unmanaged-extra:agent/mine.md", status["duplicate_sources"])
+        self.assertIn("agent/stale-one.md", status["next_action"], status["next_action"])
+
+        activation.refresh("opencode")
+        self.assertFalse(recorded.exists() or recorded.is_symlink(), recorded)
+        self.assertTrue(stale_agent.is_symlink(), stale_agent)
+        self.assertTrue(stale_command.is_symlink(), stale_command)
+        self.assertEqual(Path(os.readlink(mine)), mine_file)
+        # destructive-ok: reason=the user removes the fixture's own planted leaves; boundary=three agent leaves this test created in its private runtime home
+        for leaf in (stale_agent, stale_command, mine):
+            leaf.unlink()
+        activation.deactivate("opencode")
 
     def test_a_link_no_activation_recorded_alone_is_named(self):
         old_source = self.root / "older-release"
@@ -4005,6 +4151,12 @@ def setUpModule():
     both direct execution and unittest discovery.
     """
     global _TEST_HOME, _TEST_ENVIRONMENT, _PREVIOUS_TEMP_DIR
+    # Every file here is in a folder removed at the end and no test reads what a power loss
+    # leaves, so the 59,000 flushes to disk (56-78 s of 304-377 s) are skipped. The descriptor
+    # is still checked.
+    flush = mock.patch.object(os, "fsync", lambda descriptor: os.fstat(descriptor) and None)
+    flush.start()
+    unittest.addModuleCleanup(flush.stop)
     _TEST_HOME = tempfile.TemporaryDirectory(prefix="ra-")
     _TEST_ENVIRONMENT = fixture_env.patched_environment(
         Path(_TEST_HOME.name) / "f", REPO_ROOT
@@ -4026,6 +4178,161 @@ def tearDownModule():
     if _TEST_HOME is not None:
         _TEST_HOME.cleanup()
         _TEST_HOME = None
+
+
+
+class ExactLinkOwnershipTest(unittest.TestCase):
+    def test_missing_activation_status_names_unrecorded_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp); (home / "skills").mkdir()
+            dest = home / "skills" / "mine"
+            dest.symlink_to("/arbitrary/user/target")
+            with mock.patch.object(activation.paths, "runtime_home", return_value=home), \
+                 mock.patch.object(activation, "duplicate_sources", return_value=[]):
+                status = activation._status_missing("opencode", "global")
+            self.assertIn("skills/mine", status["next_action"])
+            self.assertIn("not removed automatically", status["next_action"])
+
+    def test_unrecorded_desired_symlink_is_never_adopted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp); (home / "skills").mkdir()
+            dest = home / "skills" / "mine"
+            dest.symlink_to("/my-app/adapters/opencode/skills/gone")
+            wanted = [{"dest": str(dest), "source": str(home / "new"), "kind": "symlink"}]
+            with mock.patch.object(activation.paths, "runtime_home", return_value=home):
+                trusted, _ = activation._trusted_owned("opencode", {"owned_paths": []}, wanted, "global")
+                self.assertNotIn(str(dest), trusted)
+                with self.assertRaises(activation.ActivationError):
+                    activation._safe_existing_dest(dest, "symlink", trusted, [], home / "new", strict_unrecorded=True)
+                self.assertTrue(dest.is_symlink())
+
+
+def _pathlib_sha_path(path, digest, label, stack=None, skip=None):
+    """The digest's byte stream as it was first written, one `pathlib` call per question."""
+    stack = set() if stack is None else stack
+    try:
+        resolved_key = str(path.resolve(strict=False))
+    except RuntimeError:
+        digest.update(b"C\0" + label.encode() + b"\0")
+        return
+    if resolved_key in stack:
+        digest.update(b"C\0" + label.encode() + b"\0")
+        return
+    stack.add(resolved_key)
+    if path.is_symlink():
+        digest.update(b"L\0" + label.encode() + b"\0" + os.readlink(path).encode())
+        try:
+            target = path.resolve(strict=False)
+        except RuntimeError:
+            digest.update(b"C\0" + label.encode() + b"\0")
+            stack.remove(resolved_key)
+            return
+        if target.exists():
+            _pathlib_sha_path(target, digest, label + "@target", stack)
+        stack.remove(resolved_key)
+        return
+    if path.is_file():
+        digest.update(b"F\0" + label.encode() + b"\0")
+        digest.update(path.read_bytes())
+        stack.remove(resolved_key)
+        return
+    if path.is_dir():
+        digest.update(b"D\0" + label.encode() + b"\0")
+        for child in sorted(path.iterdir(), key=lambda item: item.name):
+            if child.name in activation._IGNORE_NAMES or (skip is not None and skip(child)):
+                continue
+            _pathlib_sha_path(child, digest, f"{label}/{child.name}", stack, skip)
+    stack.remove(resolved_key)
+
+
+class SourceDigestWalkTest(unittest.TestCase):
+    """The walk answers kinds and resolved paths from the listing; its bytes must not move."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="digest-walk-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.root = self.base / "tree"
+        outside = self.base / "outside"
+        for path, body in (("tree/a.py", "a\n"), ("tree/a-b", "dash\n"), ("tree/a/inner.txt", "inner\n"),
+                           ("tree/.hidden", "hidden\n"), ("tree/.dir/.more", "more\n"),
+                           ("tree/deep/er/est.txt", "deep\n"), ("tree/__pycache__/x.pyc", "ignored\n"),
+                           ("tree/한글 이름.md", "가\n"), ("tree/big.bin", "x" * 200_000),
+                           ("outside/shared/leaf", "leaf\n")):
+            target = self.base / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+        (self.root / "empty").mkdir()
+        os.mkfifo(self.root / "pipe")
+        for name, destination in (("file-link", "a.py"), ("dir-link", "a"), ("broken-link", "nowhere"),
+                                  ("self-link", "self-link"), ("loop-a", "loop-b"), ("loop-b", "loop-a"),
+                                  ("deep/up-link", "../.."), ("deep/er/parent-link", ".."),
+                                  ("out-link", str(outside / "shared")), ("twice", "out-link")):
+            (self.root / name).symlink_to(destination)
+        (outside / "shared" / "back").symlink_to(self.root / "a")
+        (self.base / "alias").symlink_to(self.root)
+
+    def expected(self, root, skip=None):
+        digest = hashlib.sha256()
+        if root.is_dir():
+            for child in sorted(root.iterdir(), key=lambda item: item.name):
+                if child.name in activation._IGNORE_NAMES or (skip is not None and skip(child)):
+                    continue
+                _pathlib_sha_path(child, digest, child.name, None, skip)
+        elif root.exists() or root.is_symlink():
+            _pathlib_sha_path(root, digest, root.name, None, skip)
+        else:
+            digest.update(b"M\0" + str(root).encode())
+        return digest.hexdigest()
+
+    def test_tree_digest_equals_the_pathlib_walk(self):
+        # A plain tree, the same tree reached through a link, a folder with links only, one file,
+        # a link itself and a missing folder.
+        for root in (self.root, self.base / "alias", self.root / "deep", self.root / "a.py",
+                     self.root / "broken-link", self.root / "dir-link", self.base / "absent"):
+            with self.subTest(root=str(root)):
+                self.assertEqual(activation._tree_digest(root), self.expected(root))
+
+    def test_relative_root_and_skip_filter_equal_the_pathlib_walk(self):
+        with chdir(self.base):
+            self.assertEqual(activation._tree_digest(Path("tree")), self.expected(Path("tree")))
+        seen, expected_seen = [], []
+
+        def skip_hidden(into):
+            def skip(path):
+                into.append(str(path))
+                return path.name.startswith(".")
+            return skip
+
+        self.assertEqual(activation._tree_digest(self.root, skip=skip_hidden(seen)),
+                         self.expected(self.root, skip=skip_hidden(expected_seen)))
+        self.assertEqual(seen, expected_seen)  # the filter is asked about the same paths
+
+    def test_named_paths_equal_the_pathlib_walk(self):
+        items = [self.root / "a", self.root / "file-link", self.root / "out-link", self.root / "gone"]
+        digest = hashlib.sha256()
+        for item in sorted(items, key=str):
+            if item.exists() or item.is_symlink():
+                _pathlib_sha_path(item, digest, item.name)
+            else:
+                digest.update(b"M\0" + str(item).encode())
+        self.assertEqual(activation._digest_paths(items), digest.hexdigest())
+
+    def test_plain_entries_are_not_resolved_one_by_one(self):
+        plain = self.base / "plain"
+        for number in range(50):
+            path = plain / f"d{number % 5}" / f"f{number}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x\n")
+        real, asked = Path.resolve, []
+
+        def resolve(path, *args, **kwargs):
+            asked.append(str(path))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", resolve):
+            activation._tree_digest(plain)
+        self.assertEqual(len(asked), 5, asked)  # the five top folders; their 50 files are not
 
 
 if __name__ == "__main__":

@@ -26,6 +26,8 @@ import artifact_index
 import artifact_lifecycle
 import artifact_locator
 import artifact_manifest
+import artifact_manifest_copies
+import artifact_raw_audit
 import route_identity
 import route_lineage
 import dispatch_lock_order
@@ -58,8 +60,8 @@ from artifact_producer_interim import (
 
 from artifact_producer_manifest import (
     _bundle_exact_evidence_facts, _cycle_relative_primary, _output_paths, _output_placements,
-    _placed_locator, _publish_bundle_descriptors, _scan_directory_bundles, build_manifest,
-    output_invalid_detail,
+    _placed_locator, _publish_bundle_descriptors, _read_outside_raw_data, _root_report_candidates,
+    _root_report_collisions, _scan_directory_bundles, _with_raw_data_record, build_manifest, output_invalid_detail,
 )
 
 from artifact_producer_lease import (
@@ -67,7 +69,7 @@ from artifact_producer_lease import (
 )
 
 from artifact_producer_refresh import (
-    _binding_route_unrecorded, _commit_sealed, _drop_unpublished_snapshot,
+    _binding_route_unrecorded, _capture_completion_targets, _commit_sealed, _drop_unpublished_snapshot,
     _keep_prescan_digests, _Prescan, _prescan_cycle, _prescan_misses, _refresh_cycle_locked,
     _refresh_journal_resume, _refresh_lock, _reread_misses, _StaleScan,
 )
@@ -82,6 +84,39 @@ def _authorize_active_cleanup(root: Path, operation: str, target: Path, cycle_id
         dispatch_terminal_commit.require_current_cleanup(operation, target=target, cycle_id=cycle_id)
     except dispatch_terminal_commit.TerminalCommitError as exc:
         raise ProducerError("cleanup-scope-violation", exc.detail) from exc
+
+
+def _raw_data_warning(facts: Iterable[Any], bundle_trees: Iterable[Any]) -> Optional[str]:
+    """One line when the sealed outputs hold raw-data candidates past the audit thresholds."""
+    files = total = largest_bytes = 0
+    largest = None
+    for rel, _digest, size in facts:
+        kind = artifact_raw_audit.classify(rel, size)
+        if artifact_raw_audit.is_candidate_kind(kind) and kind != "jsonl":
+            files += 1
+            total += size
+            if size > largest_bytes:
+                largest, largest_bytes = rel, size
+    for tree in bundle_trees:
+        body = tree.body
+        files += int(body.get("file_count", 0))
+        total += int(body.get("total_bytes", 0))
+        if largest is None:
+            largest = tree.directory
+    return artifact_raw_audit.warning_line(files, total, largest, largest_bytes)
+
+
+def _campaign_scan_before_lock(root: Path, cycle_id: str, prescan: Optional[_Prescan]):
+    """The open cycle's campaign read for the close's index update before the admission lock, or
+    None (not a first close, or the read could not be made): never a refusal -- a read in the
+    middle of another write is read again, and judged, under the lock."""
+    if prescan is None or not prescan.open_cycle:
+        return None
+    try:
+        record = read_cycle_record(root, cycle_id)
+        return artifact_locator.scan_before_lock(root, record["campaign_id"]) if record else None
+    except Exception:  # noqa: BLE001 -- the locked read raises what there is to raise
+        return None
 
 
 def _finalize(
@@ -110,6 +145,7 @@ def _finalize(
     _prescan: Optional[_Prescan] = None,
     _last_try: bool = False,
     _scan_budget: Optional["RefreshBudget"] = None,
+    _outside: Optional[artifact_directory_bundle.Outside] = None,
 ) -> Dict[str, Any]:
     """`lock_timeout` bounds the lock waits (default: the refresh, admission and
     checkpoint defaults); a background sweep passes 0 so a held lock defers it.
@@ -151,14 +187,44 @@ def _finalize(
     # (`_prescan` on that second call).
     prescan = _prescan if _last_try else _prescan_cycle(
         root, cycle_id, unless_recorded=expected_binding, include_open=True,
-        exclude_hidden=exclude_hidden, budget=_scan_budget, leave_outside=leave_outside)
+        exclude_hidden=exclude_hidden, budget=_scan_budget, leave_outside=leave_outside, primary=primary)
+    if (_outside is None and prescan is not None and prescan.open_cycle and prescan.complete
+            and prescan.error is None
+            and (not prescan.violations or adopt_root_outputs
+                 or state == "completed" and _root_report_candidates(prescan.directory))):
+        # Raw data the cycle keeps outside the artifact root (§47 D-138), read once, here, for a close
+        # that its own files do not already refuse; the second call of a stale scan is handed it.
+        _outside = _read_outside_raw_data(root, prescan, budget=_scan_budget)
     lock_fd = _admission_lock_fd
     interim_guard = contextlib.ExitStack()
     sweep_unresolved: List[Dict[str, Any]] = []
     sealed: Optional[Dict[str, Any]] = None
     kept_scan: Optional[_Prescan] = None
+    # Root reports the seal moved into `artifacts/` (target, original place) and the record
+    # as it was before; kept until the manifest is published (the seal's commit point).
+    undo_root_moves: List[Tuple[Path, Path]] = []
+    undo_root_record: List[Mapping[str, Any]] = []
+
+    def _undo_root_moves() -> None:
+        for target, source in reversed(undo_root_moves):
+            try:
+                if os.path.lexists(str(target)) and not os.path.lexists(str(source)):
+                    os.replace(target, source)
+            except OSError:
+                pass
+        if undo_root_record:
+            try:
+                _write_cycle_record(root, dict(undo_root_record[0]), exclusive=False)
+            except OSError:
+                pass
+        undo_root_moves.clear()
+        undo_root_record.clear()
+
+    sealed_moves: List[Any] = []   # the root-report moves an already sealed cycle recorded
 
     def _finish(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if sealed_moves and "root_report_moves" not in payload:
+            payload = dict(payload, root_report_moves=list(sealed_moves))   # a retry still names what moved
         # duplicate-copy: an unrelated campaign the recovery sweep had to
         # isolate (§3.6a) is surfaced on every return, not swallowed.
         if sweep_unresolved:
@@ -190,9 +256,18 @@ def _finalize(
                 return {"status": "deferred", "reason": "files-changed-during-read", "cycle_id": cycle_id}
             if misses:
                 _reread_misses(prescan, misses)
+        if lock_fd is None and lock_timeout is not None:
+            # A caller with its own wait limit (the background sweep, a cancel) learns that the lock
+            # is held here, not after the reads below, which grow with the root.
+            artifact_admission._release_lock(root, artifact_admission._acquire_lock(root, lock_timeout, now=now))
         # The root sweep's look at every open cycle is taken before the lock (§45 D-124); under
         # it only the cycles that look has work for, and this one, are read again.
         open_candidates = _recovery_open_candidates(root, cycle_id) if _recovery_scope == "root" else None
+        # So are the two reads that grow with the root -- every finish slot, and every cycle of
+        # this campaign; under the lock only what may have changed since is read again.
+        import inline_finish
+        settled_slots = inline_finish.settled_slots(root, cycle_id)
+        campaign_scan = _campaign_scan_before_lock(root, cycle_id, prescan)
         if lock_fd is None:
             lock_fd = artifact_admission._acquire_lock(
                 root, artifact_admission.LOCK_TIMEOUT_DEFAULT if lock_timeout is None else lock_timeout, now=now)
@@ -201,8 +276,7 @@ def _finalize(
             # The admission mutex is held. Check the actual route's verified
             # lineage, including valid continuations of the begin route.
             _inline_producer_binding_check(root, cycle_id, expected_binding)
-        import inline_finish
-        finish = inline_finish.pending_for_cycle(root, cycle_id)
+        finish = inline_finish.pending_for_cycle(root, cycle_id, settled=settled_slots)
         if finish and finish.get("state") != "finished":
             permitted = (
                 isinstance(expected_binding, Mapping)
@@ -229,6 +303,8 @@ def _finalize(
             return _finish(_finalize_deleted_locked(root, record, state=state, now=now,
                                                     abandon_reason=abandon_reason))
         if record.get("state") == "sealed":
+            if isinstance(record.get("root_report_moves"), list):
+                sealed_moves.extend(record["root_report_moves"])
             # Storage sealing is not task completion: the manifest commit is an
             # immutable snapshot, and the *published* cycle state
             # (`_published_cycle_state`) is the only thing a re-finalize
@@ -287,8 +363,15 @@ def _finalize(
                     "storage_state": "sealed", "cycle_state": published})
         if record.get("state") != "open":
             raise ProducerError("cycle-not-open", record.get("state", "?"))
-        first_close_read = prescan is not None and prescan.open_cycle and not adopt_root_outputs
-        if not first_close_read and not (_last_try or adopt_root_outputs):
+        # A completed close adopts a report left directly under the cycle
+        # folder itself (below), so a prescan that still names it as outside
+        # `artifacts/` must not be trusted as the first-close read.
+        auto_root_reports = (_root_report_candidates(
+            cycle_dir(root, record["campaign_id"], cycle_id, record))
+            if state == "completed" and not adopt_root_outputs else [])
+        first_close_read = (prescan is not None and prescan.open_cycle and not adopt_root_outputs
+                            and not auto_root_reports)
+        if not first_close_read and not (_last_try or adopt_root_outputs or auto_root_reports):
             raise _StaleScan(cycle_id)  # the cycle was not open when it was read: read it, lock released
         # The open-cycle checkpoint assigns IDs under this lock; holding it until
         # the interim document is removed keeps a concurrent checkpoint from
@@ -355,7 +438,8 @@ def _finalize(
             # `_commit_sealed` below reseals from this local copy; refresh it
             # so the binding write just made is not clobbered back to stale.
             record = read_cycle_record(root, cycle_id)
-        artifact_locator.prepare_index_update(root, [record["campaign_id"]])
+        prepared_index = artifact_locator.prepare_index_update(
+            root, [record["campaign_id"]], hand_over=True, prior=campaign_scan)
         adopted_root_outputs: List[str] = []
         if adopt_root_outputs and state != "abandoned":
             raise ProducerError("root-output-adoption-requires-abandoned")
@@ -374,9 +458,47 @@ def _finalize(
             if target.exists() or target.is_symlink():
                 raise ProducerError("root-output-adoption-target-exists", name)
             adoption_moves.append((name, source, target))
+        # A completed seal adopts a report left directly under the cycle
+        # folder itself: every target is proven free (in any case or
+        # normalization) before any file moves, and each move is recorded
+        # with its hash. The worker is never asked to redo the placement, and
+        # nothing is overwritten. The moves and their record stand only with
+        # the seal: a refusal or failure before the manifest is published puts
+        # every file and the record back (`undo_root_moves` below).
+        root_report_moves: List[Dict[str, Any]] = []
+        auto_names: set[str] = set()
+        if state == "completed" and not adopt_root_outputs:
+            candidates = _root_report_candidates(directory)
+            collisions = _root_report_collisions(directory, candidates)
+            if collisions:
+                raise ProducerError("output-invalid", output_invalid_detail(
+                    [f"root-report-target-exists:{rel}" for rel in collisions]))
+            for name in candidates:
+                adoption_moves.append((name, directory / name, directory / "artifacts" / name))
+                auto_names.add(name)
+        if auto_names:
+            # The record names the moves before the files move, so a crash between the two
+            # leaves no move unrecorded; an earlier attempt's moves that did happen stay in it.
+            planned = []
+            for name in sorted(auto_names):
+                digest, size = _stream_file_facts(directory / name)
+                planned.append({"from": name, "to": f"artifacts/{name}", "sha256": digest, "bytes": size})
+            kept = [row for row in (record.get("root_report_moves") or [])
+                    if isinstance(row, dict) and row.get("from") not in auto_names
+                    and os.path.lexists(str(directory / str(row.get("to", ""))))]
+            root_report_moves = kept + planned
+            undo_root_record.append(record)
+            record = dict(record)
+            record["root_report_moves"] = root_report_moves
+            _write_cycle_record(root, record, exclusive=False)
         for name, source, target in adoption_moves:
             os.replace(source, target)
-            adopted_root_outputs.append(name)
+            if name in auto_names:
+                undo_root_moves.append((target, source))
+            else:
+                adopted_root_outputs.append(name)
+        if not auto_names and record.get("root_report_moves"):
+            root_report_moves = list(record["root_report_moves"])   # an earlier seal attempt's moves
         placements = _output_placements(root, record)
         primary = _placed_locator(_cycle_relative_primary(primary, directory), placements)
         support_locators = tuple(_placed_locator(value, placements) for value in support_locators)
@@ -400,7 +522,7 @@ def _finalize(
                 excluded_roots = prescan.excluded_roots
                 marker_read = False
             else:
-                bundle_trees = _scan_directory_bundles(directory)
+                bundle_trees = _scan_directory_bundles(directory, primary=primary)
                 marker_observations, excluded_roots, marker_read = None, None, True
             paths, violations = _output_paths(directory, exclude_hidden=exclude_hidden,
                                               excluded=excluded_hidden,
@@ -429,6 +551,9 @@ def _finalize(
                 facts.append((rel, digest_value, size))
         bundle_facts, bundle_metadata = _publish_bundle_descriptors(root, cycle_id, directory, bundle_trees)
         facts.extend(bundle_facts)
+        raw_data_record = None
+        if _outside is not None and (facts or _outside.listing):
+            facts, raw_data_record = _with_raw_data_record(directory, _outside, facts)
         if not facts:
             # D-9: no durable output, no lineage. Unchanged except that an
             # abandoned empty cycle also carries its sealed abandon_reason
@@ -521,20 +646,24 @@ def _finalize(
                 record.pop("skipped_continuations", None)
             _write_cycle_record(root, record, exclusive=False)
         manifest_bytes = artifact_manifest.canonical_bytes(document)
+        completion_targets = _capture_completion_targets(root, record, document)
         _write_journal(root, cycle_id, state="sealing", manifest_digest=digest, cycle_path=cycle_path,
-                       manifest_revision_id=document["manifest_revision_id"])
+                       manifest_revision_id=document["manifest_revision_id"], completion_targets=completion_targets)
         # §45 D-124: the document is kept as published before it is published.
         artifact_lifecycle.preserve_manifest_snapshot(root, cycle_id, manifest_bytes)
         # COMMIT POINT: exclusive manifest creation.
         _write_exclusive(manifest_path, manifest_bytes)
+        undo_root_moves.clear()   # published: the moves and their record now stand with the seal
+        undo_root_record.clear()
         if crash_after_manifest:  # test hook: simulate a crash after the commit point
             raise artifact_admission.AdmissionRecoveryRequired("simulated crash after manifest publish")
         try:
             _write_journal(root, cycle_id, state="published", manifest_digest=digest, cycle_path=cycle_path)
             # The admission lock has been held since `index` was read, so it is still current.
-            _commit_sealed(root, record, document, digest, now=now, index=index,
+            _commit_sealed(root, record, document, digest, now=now, index=index, prepared=prepared_index,
                            excluded_count=len(excluded_hidden) + len(excluded_symlinks),
-                           excluded_roots=prescan.excluded_roots if prescan else ())
+                           excluded_roots=prescan.excluded_roots if prescan else (),
+                           completion_targets=completion_targets)
         except BaseException as exc:
             raise artifact_admission.AdmissionRecoveryRequired(
                 f"cycle {cycle_id} manifest published but post-publish update failed; run recover"
@@ -546,6 +675,13 @@ def _finalize(
             "artifact_count": len(facts), "lineage_committed": True, "cycle_state": document["cycle"]["state"],
             "storage_state": "sealed",
         }
+        if root_report_moves:
+            sealed_result["root_report_moves"] = root_report_moves
+        if raw_data_record:
+            sealed_result["raw_data_record"] = raw_data_record
+        raw_warning = _raw_data_warning(facts, bundle_trees)
+        if raw_warning:
+            sealed_result["raw_data_warning"] = raw_warning   # advice only: the seal is never blocked
         if skipped_continuations:
             sealed_result["skipped_continuations"] = skipped_continuations
         if reservation != "absent":
@@ -566,7 +702,10 @@ def _finalize(
         if first_close_read:
             kept_scan = prescan
     except _StaleScan:
-        pass  # read again below, with the lock released
+        _undo_root_moves()
+    except BaseException:
+        _undo_root_moves()   # nothing was published: a refused seal leaves the files as they were
+        raise
     finally:
         interim_guard.close()
         if lock_fd is not None:
@@ -582,10 +721,28 @@ def _finalize(
         force_abandon_ignoring_lease=force_abandon_ignoring_lease, support_locators=support_locators,
         expected_binding=expected_binding, jobs=jobs, lock_timeout=lock_timeout,
         exclude_symlinks=exclude_symlinks, leave_outside=leave_outside,
-        _recovery_scope=_recovery_scope, _last_try=True, _scan_budget=_scan_budget,
+        _recovery_scope=_recovery_scope, _last_try=True, _scan_budget=_scan_budget, _outside=_outside,
         _prescan=_prescan_cycle(root, cycle_id, unless_recorded=expected_binding,
                                 include_open=True, exclude_hidden=exclude_hidden,
-                                budget=_scan_budget, leave_outside=leave_outside))
+                                budget=_scan_budget, leave_outside=leave_outside, primary=primary))
+
+
+def _look_at_own_campaign(root: Path, cycle_id: str, *, lock_timeout: Optional[float] = None) -> None:
+    """§45 D-126: a first close writes its campaign's rows of the locator map again.  A cycle folder a
+    person carried into that campaign would refuse the close, and one carried out would lose its only
+    trace.  So the campaign is judged as a start judges its places, with no lock held, and the whole
+    root is looked over only when it does not hold, waiting for the lock no longer than the close
+    itself may.  Best effort: it never fails the close."""
+    try:
+        root = Path(root).resolve()
+        record = read_cycle_record(root, cycle_id)
+        if record is None or record.get("state") != "open" or record.get("deleted_at"):
+            return
+        import artifact_producer_cycle_ops as places  # lazy: only a first close needs it
+        if not places._places_hold(root, {record["campaign_id"]}, []):
+            places.reconcile_root(root, lock_timeout=lock_timeout)
+    except Exception:  # noqa: BLE001 -- finding a hand-made change never fails the close
+        pass
 
 
 def finalize(root: Path, *, cycle_id: str, **kwargs: Any) -> Dict[str, Any]:
@@ -593,6 +750,10 @@ def finalize(root: Path, *, cycle_id: str, **kwargs: Any) -> Dict[str, Any]:
 
     The entrance worker runs outside the admission lock and the caller's stack;
     neither a slow refresh nor its failure changes the seal result."""
+    if kwargs.get("state", "completed") == "completed":
+        # An abandon looks at nothing: the sweep abandons what a completed close refused, and must not
+        # get through where that close did not.
+        _look_at_own_campaign(root, cycle_id, lock_timeout=kwargs.get("lock_timeout"))
     result = _finalize(root, cycle_id=cycle_id, **kwargs)
     try:
         import artifact_entrance  # lazy: the seal never depends on the entrance
@@ -674,7 +835,8 @@ def _recover_exact_cycle_locked(root: Path, cycle_id: str, expected_binding: Opt
             inline_finish_id=expected_binding.get("inline_finish_id") if isinstance(expected_binding, Mapping) else None)
         if not completion.ok:
             raise ProducerError("completion-rejected", ";".join(v.code for v in completion.reasons))
-        _commit_sealed(root, record, document, journal["manifest_digest"], now=now)
+        _commit_sealed(root, record, document, journal["manifest_digest"], now=now,
+                       completion_targets=journal.get("completion_targets"))
         return _verify_sealed_cycle_locked(root, read_cycle_record(root, cycle_id), expected_binding)
     if journal is not None:
         if journal.get("directory_bundles"):
@@ -848,7 +1010,8 @@ def _verify_sealed_cycle_locked(root: Path, record: Mapping[str, Any],
                   if e.get("event_id") == rows[0].get("terminal_evidence_id")]
         payload = {"artifact_root_id": identity.artifact_root_id,
             "route_id": rows[0]["route_id"], "route_hash": rows[0]["route_hash"],
-            "outcome_digest": artifact_lifecycle._sha256_path(outcome_path),
+            "outcome_digest": artifact_lifecycle.sealed_outcome_digest(
+                outcome_path, outcome, (events[0].get("payload") or {}).get("outcome_digest") if events else None),
             "terminal_marker_digest": marker_digest}
         if (document.get("cycle", {}).get("state") != "completed"
                 or rows[0].get("terminal_marker") != marker_digest or len(events) != 1
@@ -919,7 +1082,7 @@ def observe_finalized_cycle(root: Path, *, cycle_id: str, expected_binding: Mapp
         return _verify_sealed_cycle_locked(root, record, expected_binding,
             expected_manifest_digest=expected_manifest_digest, historical=True)
     # Cache only the immutable historical consistency proof. Review leases
-    # above and the terminal controller's child/process/claim checks remain
+    # above and the terminal controller's child-row/claim checks remain
     # fresh. Missing optional markers/snapshot directories depend on their
     # nearest existing parent so recreation invalidates the proof as well.
     dependencies = [cycle_record_path(root, cycle_id),
@@ -937,7 +1100,7 @@ def observe_finalized_cycle(root: Path, *, cycle_id: str, expected_binding: Mapp
     snapshots = artifact_lifecycle.manifest_snapshot_dir(root, cycle_id)
     dependencies.append(snapshots)
     if snapshots.is_dir():
-        dependencies.extend(path for path in snapshots.iterdir() if path.suffix == ".json")
+        dependencies.extend(path for path in snapshots.iterdir() if artifact_manifest_copies.revision_of(path))
     observed_paths = []
     for dependency in dependencies:
         while not dependency.exists() and dependency != dependency.parent:
@@ -1046,8 +1209,10 @@ def _recover_locked(root: Path, *, now: Optional[float] = None,
             if document is not None and artifact_manifest.manifest_digest(document) == journal.get("manifest_digest"):
                 _raise_if_recovery_fenced(root, cycle_id, now=now)
                 try:
-                    artifact_locator.prepare_index_update(root, [record["campaign_id"]])
-                    _commit_sealed(root, record, document, journal["manifest_digest"], now=now)
+                    prepared_index = artifact_locator.prepare_index_update(
+                        root, [record["campaign_id"]], hand_over=True)
+                    _commit_sealed(root, record, document, journal["manifest_digest"], now=now,
+                                   prepared=prepared_index, completion_targets=journal.get("completion_targets"))
                 except (artifact_locator.LocatorError, ProducerError) as exc:
                     if not _is_recoverable_locator_defect(exc) or record["campaign_id"] == target_campaign_id:
                         raise
@@ -1065,8 +1230,10 @@ def _recover_locked(root: Path, *, now: Optional[float] = None,
                 if original is not None:
                     _raise_if_recovery_fenced(root, cycle_id, now=now)
                     try:
-                        artifact_locator.prepare_index_update(root, [record["campaign_id"]])
-                        _commit_sealed(root, record, original, journal["manifest_digest"], now=now)
+                        prepared_index = artifact_locator.prepare_index_update(
+                            root, [record["campaign_id"]], hand_over=True)
+                        _commit_sealed(root, record, original, journal["manifest_digest"], now=now,
+                                       prepared=prepared_index, completion_targets=journal.get("completion_targets"))
                     except (artifact_locator.LocatorError, ProducerError) as exc:
                         if not _is_recoverable_locator_defect(exc) or record["campaign_id"] == target_campaign_id:
                             raise
@@ -1130,8 +1297,10 @@ def _recover_locked(root: Path, *, now: Optional[float] = None,
                         if not valid:
                             result["open"].append(record["cycle_id"])
                             continue
-                    artifact_locator.prepare_index_update(root, [record["campaign_id"]])
-                    _commit_sealed(root, record, document, artifact_manifest.manifest_digest(document), now=now)
+                    prepared_index = artifact_locator.prepare_index_update(
+                        root, [record["campaign_id"]], hand_over=True)
+                    _commit_sealed(root, record, document, artifact_manifest.manifest_digest(document), now=now,
+                                   prepared=prepared_index)
                     result["rolled_forward"].append(record["cycle_id"])
                     continue
         except (artifact_locator.LocatorError, ProducerError) as exc:

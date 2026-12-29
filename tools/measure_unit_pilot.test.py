@@ -160,8 +160,37 @@ class MeasureTest(Fixture):
         for sha, expect in ((digest(text), (1, 0)), (digest("other"), (0, 1))):
             (folder / "node.json").write_text(json.dumps({"attempt_id": "a1", "evidence": {"path": str(rep), "sha256": sha}}), encoding="utf-8")
             out = self.measure_before([row("2026-11-01T00:00:00Z", "qa/code-review", "completed-marker", attempt="a1", log=log),
-                                       row("2026-11-02T00:00:00Z", "qa/code-review", "completed-marker", attempt="a2", log=log)])["qa/code-review"]
-            self.assertEqual((out["reports_read"] - 1, out["reports_overwritten"]), expect)   # a2 is the last writer and always read
+                                       row("2026-11-09T00:00:00Z", "qa/code-review", "completed-marker", attempt="a2", log=log)])["qa/code-review"]   # a2 is the last writer, past the cut
+            self.assertEqual((out["reports_read"], out["reports_overwritten"]), expect)
+
+    def test_two_marker_rows_with_the_recorded_hash_of_one_file_read_it_once(self):
+        text = REVIEW
+        rep = self.report("m.md", text)
+        log = str(self.log("l1", rep))
+        for attempt in ("a1", "a2"):                         # the later attempt completed again over unchanged bytes
+            folder = self.root / "completion" / f"rt-{attempt}"
+            folder.mkdir(parents=True)
+            sha = M.hashlib.sha256(text.encode()).hexdigest()
+            (folder / "node.json").write_text(json.dumps({"attempt_id": attempt, "evidence": {"path": str(rep), "sha256": sha}}), encoding="utf-8")
+        out = self.measure_before([
+            row("2026-11-01T00:00:00Z", "qa/code-review", "completed-marker", route="rt-a1", attempt="a1", log=log),
+            row("2026-11-02T00:00:00Z", "qa/code-review", "completed-marker", route="rt-a2", attempt="a2", log=log)])["qa/code-review"]
+        self.assertEqual((out["reports_read"], out["reports_overwritten"], out["handed_over_lines"]), (1, 1, 1))
+
+    def test_the_row_pushed_out_by_a_read_file_counts_among_the_blocking_ones_lost(self):
+        text = REVIEW
+        rep = self.report("m.md", text)
+        log = str(self.log("l1", rep))
+        sha = M.hashlib.sha256(text.encode()).hexdigest()
+        for attempt in ("a1", "a2"):
+            folder = self.root / "completion" / f"rt-{attempt}"
+            folder.mkdir(parents=True)
+            (folder / "node.json").write_text(json.dumps({"attempt_id": attempt, "evidence": {"path": str(rep), "sha256": sha}}), encoding="utf-8")
+        out = self.measure_before([
+            row("2026-11-01T00:00:00Z", "qa/code-review", "completed-marker", route="rt-a1", attempt="a1", log=log),
+            row("2026-11-02T00:00:00Z", "qa/code-review", "completed-review-blocking", route="rt-a2", attempt="a2", log=log)])["qa/code-review"]
+        self.assertEqual((out["reports_read"], out["reports_overwritten"]), (1, 1))
+        self.assertEqual(out["red_reports"], "1/1")          # the later (blocking) row owns the file, so its red items are read
 
     def test_a_send_back_after_the_cut_is_not_the_baseline(self):
         out = self.measure_before([
@@ -203,8 +232,8 @@ class MeasureTest(Fixture):
 
 # A line the form review marked as exposed when moved below must stay in the musts section.
 MUSTS = {
-    "qa/code-review": ("Read-only", "spec/pipeline_state.yaml", "Round 1 — front-load", "Round ≥ 2 — closure check",
-                       "Never fail a round on a", "Verdict tokens:", "they are not caps", "Unchanged code is NOT a review target",
+    "qa/code-review": ("Read-only", "spec/pipeline_state.yaml", "**Look first**, in round 1 and in every later change", "**Round 1.** Block (🔴) only reproducible findings", "Round ≥ 2 — closure check",
+                       "`late` ones that meet the bar", "Verdict tokens:", "they are not caps", "Unchanged code is NOT a review target",
                        "A PASS remains attached to the content it reviewed", "reusing command evidence never substitutes"),
     "qa/test": ("stop-on-failure", "Handed-over checks", "Never remove or relocate an existing reviewer", "runtime observation",
                 "tools/figure-semantic-verify.py", "failure, not a skip", "hangs beyond ~60 s", "Verdict tokens:"),
@@ -258,7 +287,7 @@ class TwoLayerRenderTest(unittest.TestCase):
 # single body (general/explore was written in the two-layer form from the start). Each anchor sits on one line of the unit and must stay in the musts.
 REST_MUSTS = {
     "qa/plan-review": ("never edit the plan", "Every round returns one closed finding set", "Round ≥ 2 — closure check",
-                       "Never fail a round on a", "Verdict tokens:", "Limit 🟡 findings to the 5–7",
+                       "`late` ones that meet the bar", "Verdict tokens:", "Limit 🟡 findings to the 5–7",
                        "A corrected plan is a new content subject but not a new review"),
     "research/plan-review": ("annotate, never alter plan substance", "limit review to that single axis only",
                              "auxiliary_findings_considered", "wrong length or a missing key is a gate failure",

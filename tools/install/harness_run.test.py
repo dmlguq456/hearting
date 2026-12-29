@@ -107,6 +107,30 @@ class HarnessViewerTest(HarnessEntranceTest):
         self.assertEqual(result.returncode, 2)
         self.assertIn('optional artifact viewer is missing', result.stderr)
 
+    def test_page_delivery_delegation_and_missing(self):
+        show = self.home / 'utilities/page_delivery.py'
+        for runtime in ('claude', 'codex', 'opencode'):
+            show.write_text("import sys\nprint('show', *sys.argv[1:])\n")
+            done = launch('show', 'page.html', '--name', 'x', env={'AGENT_HOME': str(self.home), 'TEST_RUNTIME': runtime})
+            self.assertEqual(done.returncode, 0)
+            self.assertEqual(done.stdout.strip(), 'show page.html --name x')
+        # destructive-ok: reason=remove the fixture module to test the missing-utility refusal; boundary=one fixture file under self.home in this test TemporaryDirectory
+        show.unlink()
+        result = launch('show', env={'AGENT_HOME': str(self.home)})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('page delivery utility is missing', result.stderr)
+
+
+# These subclasses reuse the parent's fixture for their own tests and override none of its
+# setUp, tearDown, class attributes or helpers: the inherited tests would only run again.
+for _klass, _parent in (
+    (HarnessViewerTest, HarnessEntranceTest),
+):
+    for _name in dir(_parent):
+        if _name.startswith("test") and callable(getattr(_parent, _name)) and _name not in _klass.__dict__:
+            setattr(_klass, _name, None)
+del _klass, _parent, _name  # a module-level class alias would be collected again
+
 
 if __name__ == "__main__":
     unittest.main()

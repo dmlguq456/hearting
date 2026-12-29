@@ -37,7 +37,7 @@ def weekly_quota(payload):
 # observe these cells empty.
 _TAP_CELLS = ("model", "effort", "ctx_pct", "active_context_tokens", "context_window_tokens")
 _TAP_QUOTA = ("weekly_pct", "quota_windows", "model_quotas")
-_MODEL_CELLS = ("model", "effort")
+_CODEX_MODEL_CELLS = ("model", "effort", "codex_turn_model_at")
 # Claude session record `waitingFor` reasons that wait for the person (its own words).
 _ANSWER_WAITS = frozenset(("permission prompt", "input needed", "worker request", "sandbox request", "goal proposal"))
 _TOKEN_CELLS = ("ctx_pct", "active_context_tokens", "context_window_tokens", "compaction_pressure")
@@ -75,6 +75,7 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
              context_policy.policy_path(harness, pid=pid, proc_start=proc_start)]
     transcript = None
     callback = None
+    codex_turn_model_at = None
     # The runtime's own turn record (spec E9 rule 26, rule 6 of 11-12): Claude's REPL writes
     # its UI state (`busy` while it shows progress, `waiting` with a dialog or question open,
     # `idle`) into its session record; Codex appends each turn's start and end to its rollout.
@@ -86,7 +87,8 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
         record = claude.read_registry(pid, home, extra=("waitingFor",))
         if record and record.get("sessionId") == sid:
             claude._apply_registry(sess, record)
-            if str(record.get("procStart") or "") == str(proc_start):
+            from .collectors.procscan import same_start
+            if same_start(str(record.get("procStart") or ""), str(proc_start)):
                 # `waiting` is an answer wait only for these `waitingFor` reasons; a menu or
                 # settings dialog (`dialog open`) and an unlisted reason are left to the hooks.
                 if record.get("status") == "waiting":
@@ -95,7 +97,7 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
                     turn = {"busy": "working", "idle": "idle"}.get(record.get("status"))
         transcript = claude._newest_transcript_path(home, cwd, sid)
         if transcript:
-            sess.model, sess.effort, _at = claude._subagent_budget(transcript)
+            sess.model, sess.effort, _at = claude._last_reply(transcript)
         tap_path = Path(home) / ".statusline" / (sid + ".json")
         paths.append(tap_path)
         try:
@@ -104,16 +106,18 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
             callback = None
             unread.extend(_TAP_CELLS + _TAP_QUOTA)
         if callback:
-            claude._apply_statusline(sess, callback)
+            claude._apply_statusline(sess, callback, transcript, tap_path)
             # Native context use is distinct from the compaction-trigger %.
             sess.ctx_pct = _claude_percentage(callback)
     elif harness == "codex":
         transcript = codex.exact_rollout_for_session_id(sid)
         if transcript:
             try:
-                sess.model, sess.effort = codex._rollout_model_effort(transcript, raise_unread=keep is not None)
+                sess.model, sess.effort, at = codex._rollout_turn_context(transcript, raise_unread=keep is not None)
+                if sess.model:
+                    codex_turn_model_at = at
             except OSError:
-                unread.extend(_MODEL_CELLS)
+                unread.extend(_CODEX_MODEL_CELLS)
             try:
                 count = codex._tail_token_count(transcript, raise_unread=keep is not None)
             except OSError:
@@ -179,6 +183,8 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
     values = {name: getattr(sess, name) for name in ("cwd", "model", "effort", "ctx_pct",
                                                      "active_context_tokens", "context_window_tokens",
                                                      "compaction_pressure", "cost")}
+    if codex_turn_model_at is not None:
+        values["codex_turn_model_at"] = codex_turn_model_at
     name_path = session_handle._session_name_registry_path(harness, sid)
     if name_path:
         paths.append(name_path)

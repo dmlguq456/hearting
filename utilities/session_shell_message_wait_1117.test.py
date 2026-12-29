@@ -65,7 +65,7 @@ class MessageWaitTest(unittest.TestCase):
                         self.assertTrue(delivery[0].startswith(delivery[2]))
                         self.assertIn(str(peer._pending_path(refs[0])), projection["watch"])
 
-    def test_states_that_went_in_were_seen_or_failed_read_as_before_and_are_not_read(self):
+    def test_unknown_receipts_are_read_and_other_delivery_words_stay_the_same(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
                 os.environ, {"AGENT_PEER_LEDGER_ROOT": directory, "FLEET_NOW_LANG": "Korean"}):
             peer, refs = self.ledger(directory, "claude", ["received", "failed", "unknown", "sent"])
@@ -73,11 +73,11 @@ class MessageWaitTest(unittest.TestCase):
 
             def pending(ref, **_):
                 read.append(ref)
-                return {"state": "queued"}                    # the receiving window took it in: `sent` as before
+                return {"state": "queued"}  # Without a held Codex receipt, the ledger's word stands.
             with mock.patch.object(peer, "_read_pending", side_effect=pending):
                 words = [m["delivery"][0] for m in self.project("claude")["panel"]["messages"]]
             self.assertEqual(words, ["전달됨", "실패", "전달 안 됨", "보냄"])
-            self.assertEqual(read, [refs[3]])                  # only the one still `sent`, once
+            self.assertEqual(read, [refs[3], refs[2]])  # Read `sent` and `unknown`, newest first.
 
     def test_at_most_the_eight_visible_rows_are_read_and_an_unreadable_row_reads_as_sent(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(

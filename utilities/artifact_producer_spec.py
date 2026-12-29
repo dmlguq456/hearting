@@ -21,6 +21,7 @@ import artifact_identity
 import artifact_lifecycle
 import artifact_manifest
 import artifact_directory_bundle
+from artifact_spec_storage import held_facts, held_value, read_bytes
 
 from artifact_producer_store import (
     _canonical, _digest, _ensure_dir, _json_bytes, _read_json, _record_cycle_manifest_path,
@@ -58,6 +59,42 @@ def component_set(paths: Iterable[str]) -> Set[str]:
 
 
 SPEC_BASE_RECEIPT = "_internal/shared-base.json"
+# D-131: a seed marked this way holds only the files a person edits.
+SPEC_SEED_SCOPE = "authoring-only"
+
+
+def _spec_internal(path: str) -> bool:
+    return "_internal" in path.split("/")
+
+
+def _spec_authoring_seed(source_tree: Mapping[str, bytes]) -> bool:
+    """Whether this tree was seeded without `_internal/**`. A receipt without
+    `seed_scope` is a whole-tree seed, and its absences are deletions."""
+    raw = source_tree.get(SPEC_BASE_RECEIPT)
+    if raw is None:
+        return False
+    try:
+        return "seed_scope" in json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise ProducerError("shared-base-invalid", SPEC_BASE_RECEIPT) from exc
+
+
+def _carry_history(base: Mapping[str, bytes], source_tree: Mapping[str, bytes],
+                   dropped: Iterable[str] = ()) -> Dict[str, bytes]:
+    """The tree a seeded source stands for (D-131 3).
+
+    An authoring-only seed never held the base's `_internal/**`, so a path it
+    lacks keeps the base's bytes. A component it removes outright -- one the base
+    has editable files for, or one named in a drop -- is not filled in, so the
+    removal stays visible to the component checks. Any other source is returned
+    as it is.
+    """
+    if not _spec_authoring_seed(source_tree):
+        return dict(source_tree)
+    editable = component_set(p for p in base if not _spec_internal(p))
+    removed = (editable | set(dropped)) - component_set(source_tree)
+    return {**{p: b for p, b in base.items()
+               if _spec_internal(p) and p.split("/", 1)[0] not in removed}, **source_tree}
 
 
 def _check_shared_base(expected: Optional[str], actual: Optional[str]) -> None:
@@ -134,7 +171,7 @@ def _sealed_source_files(directory: Path, record: Mapping[str, Any], source_rel:
         if path.is_file():
             rel = path.relative_to(source_path).as_posix() if source_path.is_dir() else path.name
             try:
-                digest_value, size = _stream_file_facts(path)
+                digest_value, size = held_facts(path) or _stream_file_facts(path)
             except (OSError, ProducerError) as exc:
                 raise ProducerError("source-invalid", str(path)) from exc
             actual[rel] = (digest_value, size)
@@ -297,7 +334,7 @@ def _verify_completed_spec_publication(root: Path, reference: Mapping[str, Any],
 def _spec_admission_base(root: Path, source_path: Path, reference_id: str,
                          base_revision: Optional[str]) -> Optional[str]:
     receipt_path = source_path / SPEC_BASE_RECEIPT
-    receipt = _read_json(receipt_path) if source_path.is_dir() else None
+    receipt = held_value(receipt_path, _read_json) if source_path.is_dir() else None
     if receipt is None and os.path.lexists(receipt_path):
         raise ProducerError("shared-base-invalid", SPEC_BASE_RECEIPT)
     if receipt is None:
@@ -313,7 +350,8 @@ def _spec_admission_base(root: Path, source_path: Path, reference_id: str,
         if base is not None:
             if receipt["reference_id"] != reference_id:
                 raise ProducerError("shared-base-reference-mismatch", reference_id)
-            revision = _read_json(root / "shared/spec" / reference_id / "revisions" / str(base) / REVISION_RECORD_NAME)
+            revision = held_value(root / "shared/spec" / reference_id / "revisions" / str(base) / REVISION_RECORD_NAME,
+                                  _read_json)
             if revision is None or revision.get("content_digest") != receipt["content_digest"]:
                 raise ProducerError("shared-base-invalid", str(base))
         elif receipt["reference_id"] is not None or receipt["content_digest"] is not None:
@@ -336,7 +374,7 @@ def _spec_bytes(directory: Path, *, revision: bool = False) -> Dict[str, bytes]:
             raise ProducerError("shared-base-invalid", rel)
         if revision and rel == REVISION_RECORD_NAME:
             continue
-        result[rel] = path.read_bytes()
+        result[rel] = read_bytes(path)
     return result
 
 
@@ -440,7 +478,7 @@ class _VerifiedRevisionTree(_MappingABC):
             try:
                 if target.is_symlink() or not target.is_file():
                     raise ProducerError("shared-revision-integrity", self._revision_id)
-                data = target.read_bytes()
+                data = read_bytes(target)
             except OSError as exc:
                 raise ProducerError("shared-revision-integrity", self._revision_id) from exc
             if len(data) != row["byte_size"] or _digest(data) != row["sha256"]:
@@ -556,13 +594,14 @@ def _spec_seed_components(source_tree: Mapping[str, bytes]) -> Optional[Tuple[st
 
 
 def _merge_spec_publication(root: Path, reference: Mapping[str, Any], base_id: str,
-                            latest_id: str, source_tree: Mapping[str, bytes], drop_decisions: Sequence[Mapping[str, str]] = ()):
+                            latest_id: str, source_tree: Mapping[str, bytes], drop_decisions: Sequence[Mapping[str, str]] = (),
+                            *, policy_version: Optional[str] = None):
     import spec_merge
     ids = reference.get("revisions", [])
     components = _spec_seed_components(source_tree)
     if (not base_id or not latest_id or base_id not in ids or latest_id not in ids
             or len(ids) != len(set(ids)) or ids.index(base_id) > ids.index(latest_id)
-            or (base_id == latest_id and components is None)):
+            or (base_id == latest_id and components is None and not _spec_authoring_seed(source_tree))):
         raise ProducerError("shared-base-mismatch", f"unproven ancestry: {base_id} -> {latest_id}")
     ref_id = reference["shared_reference_id"]
     base, base_record = _verified_shared_spec(root, ref_id, base_id)
@@ -573,6 +612,7 @@ def _merge_spec_publication(root: Path, reference: Mapping[str, Any], base_id: s
         candidate = {**{p: b for p, b in base.items()
                         if p.split("/", 1)[0] not in components}, **candidate}
     dropped = {row["name"] for row in drop_decisions}
+    candidate = _carry_history(base, candidate, dropped)
     missing = component_set(base) - component_set(candidate) - dropped
     if missing:
         raise ProducerError("component-set-regressed", ",".join(sorted(missing)))
@@ -586,10 +626,18 @@ def _merge_spec_publication(root: Path, reference: Mapping[str, Any], base_id: s
         b, o, l = subtree(base), subtree(candidate), subtree(latest)
         if (not o and l and l != b) or (not l and o and o != b):
             raise ProducerError("shared-spec-conflict", f"{component}: component-delete-modify")
+    legacy_policy = "spec-merge-v2" if _spec_authoring_seed(source_tree) else spec_merge.POLICY_VERSION
+    if policy_version not in (None, legacy_policy, spec_merge.CURRENT_POLICY):
+        raise ProducerError("shared-merge-proof-invalid", "merge policy")
     try:
-        merged, evidence = spec_merge.merge_trees(base, candidate, latest)
+        merged, evidence = spec_merge.merge_trees(
+            base, candidate, latest, policy_version=policy_version or spec_merge.CURRENT_POLICY)
     except spec_merge.MergeConflict as exc:
         raise ProducerError("shared-spec-conflict", str(exc)) from exc
+    # When the new rules were unused, old readers can still recover the publication.
+    if policy_version is None and not (evidence.get("renumbered") or any(
+            row["decision"] == "line-insertions" for row in evidence["units"])):
+        evidence["policy_version"] = legacy_policy
     source_files = _spec_inventory(source_tree)
     proof = {"schema_version": 1, "base_revision_id": base_id,
              "base_content_digest": base_record["content_digest"],
@@ -628,8 +676,13 @@ def _verify_spec_publication(root: Path, reference: Mapping[str, Any], revision:
         raise ProducerError("source-manifest-mismatch", rel)
     recorded_base = _spec_admission_base(root, directory / rel, reference["shared_reference_id"],
                                          proof.get("base_revision_id"))
+    evidence = proof.get("evidence")
+    policy = evidence.get("policy_version") if isinstance(evidence, dict) else None
+    if not policy:
+        raise ProducerError("shared-merge-proof-invalid", "missing merge policy")
     merged, expected = _merge_spec_publication(root, reference, recorded_base,
-                                              proof.get("latest_revision_id"), source_tree, revision.get("dropped_components", []))
+                                              proof.get("latest_revision_id"), source_tree, revision.get("dropped_components", []),
+                                              policy_version=policy)
     output, _ = _verified_shared_spec(root, reference["shared_reference_id"],
                                       revision["shared_reference_revision_id"])
     if proof != expected or output != merged:
@@ -716,8 +769,9 @@ def _validate_shared_journal(root: Path, entry: Path, journal) -> None:
         # cycle may have been refreshed, edited or deleted since.
         digest = journal.get("source_manifest_digest")
         if record is not None and record.get("manifest_digest") != digest:
-            copies = artifact_lifecycle.read_manifest_snapshots(root, journal.get("cycle_id", ""))
-            if copies and not any(artifact_manifest.manifest_digest(doc) == digest for _raw, doc in copies):
+            cycle_id = journal.get("cycle_id", "")
+            if (artifact_lifecycle.find_manifest_snapshot(root, cycle_id, manifest_digest=digest) is None
+                    and artifact_lifecycle.earlier_documents(root, cycle_id)):
                 raise ProducerError("shared-journal-mismatch", "source identity")
         return
     if record is None or record.get("manifest_digest") != journal.get("source_manifest_digest"):
@@ -772,6 +826,11 @@ def _commit_shared(root: Path, journal: Mapping[str, Any]) -> None:
     # An already committed journal is cleanup only: never rewind a newer latest.
     if kind == 'spec':
         from artifact_spec_current import refresh
+        from artifact_spec_storage import seal_revision
+        # The new revision and every earlier one still holding one of its files.
+        # Also seals revisions published before sealing existed, as they are reused.
+        for holder in {journal['revision_id'], *(p for p, _ in _stored_sources(revision).values())}:
+            seal_revision(root / 'shared/spec' / ref_id / 'revisions' / holder)
         refresh(root, ref_id, journal['revision_id'])
     try:
         shared_journal_path(root, journal["revision_id"]).unlink()

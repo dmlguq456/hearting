@@ -2,7 +2,8 @@
 
 1. A closed request keeps which way it went after its result (`✓ ←`, `✕ →`): the result green or red, the direction in the
    request color, a cell between them; a record without `way` takes it from `side`, with neither the result stands alone.
-   At 36 cells the head row lets its age go; from 44 it keeps it. The one-row form makes no new row.
+   (12-01: the head names the harness alone, the model and effort no longer drawn, so the head row keeps its age at 36
+   and up; short of cells the age goes first, then the harness.) The one-row form makes no new row.
 2. The MESSAGES popup's request arrow is the route box's request color (`zone_request`), the same characters.
 4. A route waiting on the person's answer reads `◑` (Fleet's shared route mark); the waiting tally (idle and blocked together)
    keeps `●`.
@@ -50,12 +51,14 @@ def node(test, body):
 class ClosedRequestDirectionTest(unittest.TestCase):
     def test_the_head_row_keeps_the_direction_after_the_result_at_36_44_and_60(self):
         node(self, r"""
+// (12-01: the head names the harness alone, so the age stands at the right edge at all three widths.)
 const want={
- 36:['│ │ ✓ ← [b2] codex gpt-5.5 high  │ │','│ │ ✕ → [b2] codex gpt-5.5 high  │ │'],
- 44:['│ │ ✓ ← [b2] codex gpt-5.5 high       9m │ │','│ │ ✕ → [b2] codex gpt-5.5 high      19m │ │'],
- 60:['│ │ ✓ ← [b2] codex gpt-5.5 high                       9m │ │','│ │ ✕ → [b2] codex gpt-5.5 high                      19m │ │']};
+ 36:['│ │ ✓ ← [b2] codex            9m │ │','│ │ ✕ → [b2] codex           19m │ │'],
+ 44:['│ │ ✓ ← [b2] codex                    9m │ │','│ │ ✕ → [b2] codex                   19m │ │'],
+ 60:['│ │ ✓ ← [b2] codex                                    9m │ │','│ │ ✕ → [b2] codex                                   19m │ │']};
 for(const width of [36,44,60]){
- const v=draw(width,40,{requests:[req(),rejected]}),all=lines(v);
+ // 12-01: both closed requests stand in the requests tab (the work tab kept one; 12-02, the work tab's boxes: it shows none).
+ const v=draw(width,40,{requests:[req(),rejected]},{tab:'requests'}),all=lines(v);
  for(const row of want[width])assert(all.includes(row),width+'\n'+all.join('\n'));
  // The result and the direction are two parts: green or red, then the request color.
  const done=partsOf(v,'✓ ←'),refused=partsOf(v,'✕ →');
@@ -65,23 +68,26 @@ for(const width of [36,44,60]){
 }
 """)
 
-    def test_the_one_row_form_and_the_popup_make_no_new_row(self):
+    def test_the_one_row_form_makes_no_new_row_and_the_popup_says_who_answered(self):
         node(self, r"""
 // The bottom layout's one-row form at 36: the title gives way, the other session and the status stay (a finished request has no status word: 11-30, `✓` alone).
 const v=draw(36,21,{requests:[req(),rejected]},{side:false}),all=lines(v);
 assert(all.includes('│ │ ✓ ← [b2] codex Review the p… │ │'),all.join('\n'));
 assert(all.includes('│ │ ✕ → [b2] Review … · rejected │ │'),all.join('\n'));
-// The MESSAGES popup's head (one row) at the popup widths of a 48- and a 144-cell window.
-for(const [columns,row] of [[40,'✓ ← [b2] codex Review the pagination fix'],[112,'✓ ← [b2] codex gpt-5.5 high Review the pagination fix']]){
- const rows=view.messagesBody({model:{requests:[req()],styles},columns}).map(r=>r.map(p=>p.text).join(''));
- assert(rows[0].startsWith(row),columns+' '+rows[0]);
+// 12-22: the MESSAGES popup is a list: an answered request's `✓` leaves its direction to its state (`answered`, `replied`); a refused one keeps the arrow.
+for(const columns of [40,112]){
+ const rows=view.messagesEntries({model:{requests:[req()],styles},columns}).flatMap(e=>e.rows).map(r=>r.map(p=>p.text).join(''));
+ assert(/^  ✓ \[b2\] Review .* answered   9m$/.test(rows[1]),columns+' '+rows[1]);
+ const sent=view.messagesEntries({model:{requests:[req({way:'→',side:'out'}),rejected],styles},columns}).flatMap(e=>e.rows).map(r=>r.map(p=>p.text).join(''));
+ assert(/^  ✓ \[b2\] Review .* replied   9m$/.test(sent[1])&&/^  ✕ → \[b2\] Review .* rejected  19m$/.test(sent[2]),sent.join('\n'));
  assert(rows.filter(s=>s.includes('[b2]')).length===1,rows.join('\n'));
 }
 """)
 
     def test_an_older_record_takes_its_direction_from_its_side_and_with_neither_the_result_stands_alone(self):
         node(self, r"""
-const row=r=>lines(draw(60,40,{requests:[r]})).find(s=>s.includes('[b2]'));
+// 12-02 (the work tab's boxes): the work tab shows no request, so the row is read in the requests tab's box.
+const row=r=>lines(draw(60,40,{requests:[r]},{tab:'requests'})).find(s=>s.includes('[b2]'));
 assert(row(req({way:undefined,side:'in'})).includes('✓ ← [b2]'));
 assert(row(req({way:undefined,side:'out'})).includes('✓ → [b2]'));
 const bare=row(req({way:undefined,side:undefined}));
@@ -97,12 +103,13 @@ class MessagesArrowColorTest(unittest.TestCase):
 const open=[req({id:'o1',glyph:'→',way:'→',kind:'request-out',side:'out',status:'partial answer',title:'Test run',age:'2m'}),
             req({id:'o2',glyph:'←',way:'←',kind:'request-in',side:'in',status:'partial answer',title:'Test run',age:'2m'})];
 for(const columns of [40,112]){
- const rows=view.messagesBody({model:{requests:open,styles},columns});
- const heads=rows.filter(r=>r.length&&['→','←'].includes(r[0].text));
+ const rows=view.messagesEntries({model:{requests:open,styles},columns}).flatMap(e=>e.rows);   // (12-22: after the list's two-cell slot)
+ const heads=rows.filter(r=>r.length>1&&['→','←'].includes(r[1].text)).map(r=>r.slice(1));
  assert.equal(heads.length,2,JSON.stringify(rows));
  for(const r of heads)assert.equal(r[0].foreground,43,JSON.stringify(r[0]));
- // The same characters as before: the route box's own row draws them in the same color.
- const box=draw(36,40,{requests:open});
+ // The same characters as before: the request box's own row draws them in the same color (12-02, the work tab's boxes: the
+ // requests live in the requests tab's box, `N REQUESTS`, no more in the work tab's).
+ const box=draw(36,40,{requests:open},{tab:'requests'});
  assert.equal(partsOf(box,'→ [b2]').find(p=>p.text==='→').foreground,43);
 }
 """)
@@ -116,8 +123,9 @@ const many={route_count:35,route_total:35,route_label:'route 35',routes:Array.fr
   git_side:[{text:'main',dim:true},{text:' ↑2',foreground:150},{text:' ↓1',foreground:217}],head:[{text:'[4f] '},{text:'web-api'}]};
 for(const width of [36,44,60]){
  const all=lines(draw(width,33,many,{routeScroll:2}));
- const top=all.find(s=>s.includes('35 ROUTE')),bottom=all.find(s=>/↓ \d+ more ─╯/.test(s));
- assert(top&&/ ↑ 2 more ›─╮ │$/.test(top),width+'\n'+all.join('\n'));
+ // 12-02 (the work tab's boxes): beside the native area the routes stand in a box per zone; a route without a zone is `dispatch`.
+ const top=all.find(s=>s.includes('35 DISPATCH')),bottom=all.find(s=>/↓ \d+ more ─╯/.test(s));
+ assert(top&&/ ↑ 2 more ─╮ │$/.test(top),width+'\n'+all.join('\n'));
  assert(bottom,all.join('\n'));
  // The hidden note is six cells longer than `↑2` / `↓22`: the line before it is six cells shorter, the box as wide.
  assert.equal([...top].length,width);assert.equal([...bottom].length,width);
@@ -139,19 +147,22 @@ const route=i=>({id:'rt-'+String(i).padStart(16,'0'),title:'Route '+i,state:'idl
 const many=n=>({route_count:n,route_total:n,route_label:'route '+n,routes:Array.from({length:n},(_,i)=>route(i))});
 // The review's window: 20 columns, the bottom layout 14 rows high, 130 routes, scrolled by 100.
 const v=draw(20,14,many(130),{side:false,routeScroll:100}),all=lines(v);
-assert(all.includes('│ ╭────── ↑100 ›─╮ │'),all.join('\n'));         // the short form, the one drawn before
+assert(all.includes('│ ╭─ ↑ 100 more ─╮ │'),all.join('\n'));         // the short form, the one drawn before
 assert(all.includes('│ ╰── ↓ 23 more ─╯ │'),all.join('\n'));         // the whole one where it fits
-const top=all.indexOf('│ ╭────── ↑100 ›─╮ │');
+const top=all.indexOf('│ ╭─ ↑ 100 more ─╮ │');
 assert.deepEqual(v.hits.filter(h=>h.row===top),[{row:top,left:2,right:17,action:'popup:ROUTE'}]);
 assert.deepEqual(v.hits.filter(h=>/^popup:ROUTE:/.test(h.action)).map(h=>h.row),[4,5,6,7,8,9,10]);
-// At 36 cells both whole notes stand at once, the title whole beside the upper one.
-for(const [side,height,n,scroll,upper,lower] of [[true,33,35,2,'│ ╭─ 35 ROUTE ─────── ↑ 2 more ›─╮ │','│ ╰─────────────────── ↓ 7 more ─╯ │'],
-  [false,14,130,100,'│ ╭─ route 130 ──── ↑ 100 more ›─╮ │','│ ╰────────────────── ↓ 23 more ─╯ │']]){
+// At 36 cells both whole notes stand at once, the title whole beside the upper one (12-01: beside the native area the tab row and its spacer
+// take two rows of the 33, so three more routes are below: `↓ 10 more`; 12-02: the spacer and the rule under the head give way to the box
+// that scrolls, so two of them stand: `↓ 8 more`; 12-02, the work tab's boxes: the zone's box is `35 DISPATCH` (no zone gives dispatch) and the
+// wordless rows give way once more, so one more route stands: `↓ 7 more`).
+for(const [side,height,n,scroll,upper,lower] of [[true,33,35,2,'│ ╭─ 35 DISPATCH ───── ↑ 2 more ─╮ │','│ ╰─────────────────── ↓ 7 more ─╯ │'],
+  [false,14,130,100,'│ ╭─ route 130 ───── ↑ 100 more ─╮ │','│ ╰────────────────── ↓ 23 more ─╯ │']]){
  const w=lines(draw(36,height,many(n),{side,routeScroll:scroll}));
  assert(w.includes(upper)&&w.includes(lower),w.join('\n'));
 }
 // Where the whole note would fit only by taking the title, the short one stands and the title stays.
-for(const [width,n,scroll,upper] of [[28,35,2,'│ ╭─ 35 ROUTE ───── ↑2 ›─╮ │'],[31,130,100,'│ ╭─ 130 ROUTE ───── ↑100 ›─╮ │']]){
+for(const [width,n,scroll,upper] of [[28,35,2,'│ ╭─ 35 DISPATCH ─── ↑2 ─╮ │'],[31,130,100,'│ ╭─ 130 DISPATCH ─── ↑100 ─╮ │']]){
  const w=lines(draw(width,33,many(n),{routeScroll:scroll}));
  assert(w.includes(upper),w.join('\n'));
 }
@@ -231,10 +242,10 @@ const b=board.fromAnswer({board:answer}),bs=board.newState(),tb={sel:'',fold:new
 const heads=board.entries(b,bs,{width:60}).filter(e=>e.key&&e.key.startsWith('g:')).map(e=>text((tb.fold.has(e.group)&&e.alt?e.alt:e.rows)[0]).trim());
 assert.deepEqual(heads,['▾ FIX 1','▸ TASK 1'],JSON.stringify(heads));
 // The settings screen: the setting being changed leads with `▶`, the others with a blank; the press cells are where they were.
-const s=view.render({width:36,height:30,side:true,model:{styles,labels:{layout:'Layout',side:'Side'}},state:'idle',settings:{index:0,value:view.defaults},configuration:{}});
-const rows=lines(s);assert(rows.includes('│ ▶ Layout  ‹ Side ›               │'),rows.join('\n'));
+const s=view.render({width:36,height:30,side:true,model:{styles,labels:{layout:'Layout',side:'Side'}},state:'idle',settings:{page:'placement',index:0,value:view.defaults},configuration:{}});
+const rows=lines(s);assert(rows.some(r=>/│ ▶  Layout +‹ Side ›/.test(r)),rows.join('\n'));
 assert(!rows.some(r=>/│ › \S/.test(r)),rows.join('\n'));
-assert(s.hits.some(h=>h.action==='setting:0:down'&&h.left===2+10));
+const arrow=s.hits.find(h=>h.action==='row:0:down');assert.equal(rows[arrow.row-s.top][arrow.left-s.left],'‹');
 """)
 
     def test_the_status_listing_folds_with_right_triangles(self):
@@ -247,7 +258,7 @@ assert(s.hits.some(h=>h.action==='setting:0:down'&&h.left===2+10));
         self.assertIn("  all 4 ▸", rows)
         self.assertIn("  ▸ Planned 1", rows)
         self.assertEqual(alts, ["  all 4 ▾", "  ▾ Planned 1"])
-        self.assertIn("  full document ›", rows)                 # a press that opens another place keeps `›`
+        self.assertIn("  full document", rows)                 # 12-18: no press arrow on it any more
 
     def test_the_question_popup_marks_its_place_and_keeps_the_answer_row_lead(self):
         node(self, r"""

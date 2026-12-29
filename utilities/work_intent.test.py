@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -38,12 +39,64 @@ class DraftTest(unittest.TestCase):
         self.assertEqual((english["intent"], english["scope"], english["not_doing"]),
                          ("Keep one row.", "utilities/", ["new flags"]))
 
+    def test_header_lines_are_kept_whole_and_every_not_doing_item_is_read(self):
+        # The 300-character and three-item caps bounded a record sealed into the route on 11-02 and
+        # dropped on 11-03; the reader kept them and cut the lines every worker received.
+        intent = "단계 작업자가 과제 글 전체를 받는다. " * 15 + "TAIL"
+        found = WI.draft(f"의도: {intent}\n안 할 것: 하나; 둘; 셋; 넷째 항목\n\nBody.")
+        self.assertEqual(found["intent"], " ".join(intent.split()))
+        self.assertGreater(len(found["intent"]), 300)
+        self.assertEqual(found["not_doing"], ["하나", "둘", "셋", "넷째 항목"])
+        route = {"route_id": "rt-cccccccccccccccc", "artifact_root": "/nonexistent",
+                 "work_request": {"text": f"의도: {intent}\n안 할 것: 하나; 둘; 셋; 넷째 항목\n\nBody.",
+                                  "owner_harness": None}}
+        card = WI.card_lines(route)
+        self.assertLessEqual(len(card[0]), len("  [의도] ") + 160)                # the card keeps its own caps
+        self.assertTrue(card[0].endswith("…"))
+        self.assertIn("안 할 것 하나; 둘; 셋; 외 1개(route·owner 지시문에 전부)", card[1])   # three on the card
+        self.assertNotIn("넷째 항목", card[1])
+        self.assertIn("- Intent: " + " ".join(intent.split()) + "\n", WI.prompt_block(route))
+        self.assertIn("- Not doing: 넷째 항목\n", WI.prompt_block(route))
+
+    def test_not_doing_overflow_uses_its_own_more_key(self):
+        # The card's two overflow counts (parallel legs, not-doing items) each
+        # carry their own label key; sharing one key coupled their wording.
+        seen = []
+
+        def spy(key, **fields):
+            seen.append(key)
+            return WI._KO_LABELS[key].format(**fields) if key in WI._KO_LABELS else key
+
+        route = {"route_id": "rt-cccccccccccccccc", "artifact_root": "/nonexistent",
+                 "work_request": {"text": "의도: 일을 한다.\n안 할 것: 하나; 둘; 셋; 넷째 항목\n\nBody.",
+                                  "owner_harness": None}}
+        WI.card_lines(route, t=spy)
+        self.assertIn("route.intent.more", seen)
+        self.assertNotIn("route.card.split_more", seen)
+
+    def test_a_why_line_is_read_between_the_other_lines_and_is_never_required(self):
+        # A label the reader does not know ends the header, so `왜:` has to be one it knows: the
+        # lines written after it still count.
+        found = WI.draft("의도: 한 줄만 남긴다.\n왜: 배포 전에 한 번 보려고 (짐작)\n범위: utilities/\n"
+                         "안 할 것: 새 게이트\n완료: 시험 통과\n\nBody.")
+        self.assertEqual(found, {"intent": "한 줄만 남긴다.", "why": "배포 전에 한 번 보려고 (짐작)",
+                                 "scope": "utilities/", "not_doing": ["새 게이트"], "done": "시험 통과",
+                                 "basis": "header"})
+        english = WI.draft("Intent: Keep one row.\nWhy: reviewers lose the second row\nPurpose: a later line\n"
+                           "Done: test passes\n\nBody.")
+        self.assertEqual((english["why"], english["done"]), ("reviewers lose the second row", "test passes"))
+        for label in ("이유", "목적", "Purpose", "**Why**"):
+            self.assertEqual(WI.draft(f"Intent: x\n{label}: for the release note\n\nBody.")["why"],
+                             "for the release note", label)
+        self.assertNotIn("why", WI.draft(HEADER))                      # absent stays absent
+        self.assertEqual(WI.draft("왜: 릴리스 노트용\n\nFix the row. More.")["intent"], "Fix the row.")
+
     def test_answer_first_leg_keeps_the_original_intent_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             intent = root / "shards/frame/intent.md"
             intent.parent.mkdir(parents=True)
-            intent.write_text("The user's answers take precedence.\nOnly train E on mpwav 0.\n")
+            intent.write_text("The user's answers take precedence.\nOnly train E on gpu-host 0.\n")
             for request in (HEADER, "Fix the question guidance. Keep the existing lifecycle."):
                 route = {"route_id": "rt-intent-fixture", "artifact_root": str(root),
                          "work_request": {"text": request}}
@@ -53,6 +106,38 @@ class DraftTest(unittest.TestCase):
                 self.assertLess(task.index("Only train E"), task.index("## Original work request"))
                 self.assertEqual(WI.draft(task), WI.draft(request))
                 self.assertEqual(WI.parse_header(task), WI.parse_header(request))
+
+    def test_a_header_after_a_title_and_person_words_is_read(self):
+        # A task file may open with a title or the person's words; the first
+        # label block within the first 40 lines is still its header.
+        found = WI.draft("# 제목\n사용자 말씀: 처음에 설정한 목표를 명심한다.\n"
+                         "의도: 맡은 일을 한다.\n왜: 이유가 보여야 한다.\n완료: 시험이 통과한다.\n\n"
+                         "Body first sentence.")
+        self.assertEqual(found, {"intent": "맡은 일을 한다.", "why": "이유가 보여야 한다.",
+                                 "done": "시험이 통과한다.", "basis": "header"})
+        english = WI.draft("A title\nIntent: Keep one row.\nWhy: reviewers see the reason\n"
+                           "Done: test passes\n\nBody.")
+        self.assertEqual((english["intent"], english["why"], english["done"], english["basis"]),
+                         ("Keep one row.", "reviewers see the reason", "test passes", "header"))
+        # A blank line between label lines does not end the block.
+        blanked = WI.draft("의도: X\n\n왜: Y\n완료: Z\n\nBody.")
+        self.assertEqual((blanked["intent"], blanked["why"], blanked["done"]), ("X", "Y", "Z"))
+        shifted = WI.draft("# 제목\n의도: X\n\n왜: Y\n\nBody.")
+        self.assertEqual((shifted["intent"], shifted["why"]), ("X", "Y"))
+        # The lines before the header stay in the body the header leaves behind.
+        parsed, body = WI._split_header("# 제목\n사용자 말씀\n의도: X\n왜: Y\n\nBody text.")
+        self.assertEqual(parsed, {"intent": "X", "why": "Y"})
+        self.assertEqual(body, "# 제목\n사용자 말씀\n\nBody text.")
+
+    def test_no_label_line_in_the_first_40_lines_keeps_the_first_sentence_draft(self):
+        prefix = "\n".join(f"설명 줄 {i}" for i in range(40))
+        found = WI.draft(prefix + "\n의도: 늦은 의도\n왜: 늦은 이유\n\nBody.")
+        self.assertEqual(found, {"intent": "설명 줄 0", "basis": "first-sentence"})
+        # A block starting on the 40th line is still inside the first 40 lines.
+        near = "\n".join(f"설명 줄 {i}" for i in range(39))
+        found = WI.draft(near + "\n의도: 막내 의도\n왜: 막내 이유\n\nBody.")
+        self.assertEqual((found["intent"], found["why"], found["basis"]),
+                         ("막내 의도", "막내 이유", "header"))
 
     def test_without_header_the_first_sentence_is_a_marked_draft(self):
         found = WI.draft("Fix: the Fleet row repeats. Keep one row per session.\n")
@@ -233,6 +318,25 @@ class ReadersTest(unittest.TestCase):
         self.assertIn("Person's words (excerpt): \"체크해 줘\"", block)
         self.assertIn("- Scope: /data/out에 결과 쓰기", block)
         self.assertIn("- Not doing: 새 게이트", block)
+        why = self.route(HEADER.replace("범위:", "왜: 워커가 목적을 모르고 방법을 고르지 않게 (짐작)\n범위:", 1))
+        self.assertEqual(WI.card_lines(why)[:2], [
+            "  [의도] 시작 때 의도를 한 번 고정한다.",
+            "    왜 워커가 목적을 모르고 방법을 고르지 않게 (짐작)"])
+        self.assertEqual(len(WI.card_lines(why)), 3)                   # the other fields keep their one line
+        block = WI.prompt_block(why).splitlines()
+        self.assertEqual(block[block.index("- Intent: 시작 때 의도를 한 번 고정한다.") + 1],
+                         "- Why: 워커가 목적을 모르고 방법을 고르지 않게 (짐작)")
+        self.assertNotIn("- Why:", WI.prompt_block(full))
+        for label in ("목적", "Purpose", "Why", "이유"):               # a task that is one Why line
+            alone = self.route(f"{label}: 로그인 버그를 고친다.")
+            self.assertEqual(WI.card_lines(alone), ["  [의도] 왜 로그인 버그를 고친다."], label)
+            self.assertEqual(WI.prompt_block(alone).splitlines()[1], "- Why: 로그인 버그를 고친다.", label)
+        ui_text = WI._ui_text()
+        self.assertEqual(WI.card_lines(why, t=ui_text.translator("en"))[1],
+                         "    Why 워커가 목적을 모르고 방법을 고르지 않게 (짐작)")
+        self.assertEqual({key: ui_text.text(key, "ko", **{name: "{" + name + "}" for name in
+                                                          re.findall(r"\{(\w+)\}", label)})
+                          for key, label in WI._KO_LABELS.items()}, WI._KO_LABELS)
         drafted = self.route("first. second")
         self.assertEqual(WI.card_lines(drafted), ["  [의도] first. (요청 첫 문장)"])
         self.assertIn("drafted from the request's first sentence", WI.prompt_block(drafted))
@@ -301,6 +405,97 @@ class CompletionSummaryTest(unittest.TestCase):
         self.report.write_text(REPORT)
         self.route_file = self.root / "rt-5555555555555555.json"
         self.route_file.write_text(json.dumps(self.route))
+
+    def _spec(self, text=None, publication=None, head="b" * 40, again=False, **route):
+        """The line for this fixture's code route, started at `a…` and closed at `head`."""
+        if text is not None:
+            self.report.write_text(text)
+        self.route_file.with_name(self.route_file.stem + ".outcome.json").write_text(json.dumps({"head_commit": head}))
+        return WI.spec_line({**self.route, "source_commit": "a" * 40, **route}, self.route_file, publication, self.report,
+                            WI.ui_translator(), again=again)
+
+    def _shared_spec(self):
+        reference = self.root / "shared/spec/ref_1/reference.json"
+        reference.parent.mkdir(parents=True)
+        reference.write_text('{"revisions": ["r1", "r2"]}')
+
+    UNKNOWN = "명세: 확인 안 됨 — 바뀐 화면이나 동작이 PRD에 들어갔는지 적혀 있지 않습니다"
+
+    def test_the_spec_line_is_one_line_on_top_of_the_cap_and_leaves_every_other_byte(self):
+        self._spec()
+        for report in (REPORT, "## 변경\n" + "- 아주 긴 줄 " * 90 + "\n## 검증\n" + "- 통과한 시험 " * 90 + "\n"):
+            self.report.write_text(report)
+            summary = lambda **kw: WI.completion_summary({**self.route, "source_commit": "a" * 40}, self.report,
+                                                         route_file=self.route_file, **kw)
+            original = summary()                                                # this project has no shared spec
+            self.assertNotIn("명세:", original)
+            (self.root / "shared/spec/ref_1").mkdir(parents=True, exist_ok=True)
+            (self.root / "shared/spec/ref_1/reference.json").write_text("{}")
+            text = summary()
+            lines = text.splitlines()
+            self.assertEqual(lines.index(self.UNKNOWN), next(i for i, line in enumerate(lines) if line.startswith("결과: ")) + 1)
+            self.assertEqual(text.replace(self.UNKNOWN + "\n", ""), original)
+            self.assertEqual(summary(closed_before=True), original)
+            (self.root / "shared/spec/ref_1/reference.json").unlink()
+
+    def test_a_confirmed_revision_names_its_prds_the_version_it_newly_states_and_moved_numbers(self):
+        self._shared_spec()
+        files = {"r1": {"memory/prd.md": "> **v78 2026-12-28** (a)\n", "peer/prd.md": "same\n", "tidy/prd.md": "old\n"},
+                 "r2": {"memory/prd.md": "> **v78 2026-12-28** (a)\n> · **v79 2026-12-29** (b, see v90)\n"
+                                         "```\n## v999 Template heading\n```\n",
+                        "peer/prd.md": "same\n", "tidy/prd.md": "new\n", "tidy/_internal/versions/v3/prd.md": "old\n"}}
+        inventory = lambda root, ref, rev: {"files": [{"path": k, "sha256": v} for k, v in files[rev].items()]}
+        content = lambda root, ref, rev, name: mock.Mock(data=files[rev][name].encode())
+        admitted = {"status": "admitted", "shared_reference_id": "ref_1", "shared_reference_revision_id": "r2"}
+        with mock.patch("artifact_spec_storage.read_inventory", inventory), \
+                mock.patch("artifact_spec_storage.read_file", content):
+            self.assertEqual(self._spec("- spec-significance: 해당", publication=admitted, again=True),
+                             "명세: 반영됨 — memory v79 · tidy")
+            moved = {**admitted, "admission": {"spec_merge": {"evidence": {"renumbered": [
+                {"path": "memory/prd.md", "from": "D-114", "to": "D-115"}]}}}}
+            line = ("명세: 반영됨 — memory v79 · tidy · 번호 이동: memory/prd.md D-114 → D-115 "
+                    "(코드와 시험에 적은 번호가 있으면 맞추세요)")
+            self.assertEqual(self._spec(publication=moved), line)
+            # The spec's own work is quiet unless a number moved; so is code work that changed no code.
+            self.assertEqual(self._spec(publication=admitted, capability="autopilot-spec"), "")
+            self.assertEqual(self._spec(publication=moved, capability="autopilot-spec"), line)
+            self.assertEqual(self._spec(publication=admitted, head="a" * 40), "")
+        self.assertEqual(self._spec(publication=admitted), "명세: 반영됨")       # confirmed, its files unreadable
+        self.assertEqual(self._spec(publication={**admitted, "coverage": {"kind": "admitted-content"}}),
+                         "명세: 반영됨 — 다른 작업이 올린 판에 같은 내용이 있음")
+
+    def test_without_a_revision_the_workers_own_words_are_carried_unjudged(self):
+        self._shared_spec()
+        for text, words in (
+                ("- `spec-significance: within-spec` (결함 수정, PRD 갱신 없음)", "within-spec (결함 수정, PRD 갱신 없음)"),
+                ("- **spec-significance:** 해당합니다. 과제 지시에 따라 갱신은 감독이 합니다.",
+                 "해당합니다. 과제 지시에 따라 갱신은 감독이 합니다."),
+                ("앞 문장이다. PRD는 고치지 않았습니다(spec-significance: 결함 수정).", "PRD는 고치지 않았습니다(spec-significance: 결함 수정)."),
+                ("## 명세는 고치지 않음\n앞 문장이다. 이 화면을 다루는 PRD가 없어 spec은 고치지 않았습니다.",
+                 "이 화면을 다루는 PRD가 없어 spec은 고치지 않았습니다."),
+                # The marked line stands before another sentence, wherever each is.
+                ("PRD는 바꾸지 않았다.\n- spec-significance: 화면 순서가 바뀐다", "화면 순서가 바뀐다"),
+                ("- spec-significance: PRD uses HEARTING_RECEIPT_V1 as a wire format.\n명세 판단: 전달 글은 그대로다",
+                 "명세 판단: 전달 글은 그대로다"),
+                ("- spec-significance: 기존 API_KEY=abcdef0123456789 동작", "기존 API_KEY=[redacted] 동작")):
+            with self.subTest(text=text):
+                self.assertEqual(self._spec(text), f"명세: 안 바꿈 — 작업자의 말: 「{words}」")
+        long = self._spec("- spec-significance: " + "가나다라 " * 60)
+        self.assertTrue(long.endswith("…」") and len(long) < 140, long)
+        # Written beside the report, in the cycle's own summary, it counts as much.
+        (self.root / "pipeline_summary.md").write_text("- spec-significance: 기존 명세 안\n")
+        self.assertEqual(self._spec("보고", again=True), "명세: 안 바꿈 — 작업자의 말: 「기존 명세 안」")
+
+    def test_nothing_written_is_said_once_and_no_spec_no_code_change_or_an_unreadable_source_adds_no_line(self):
+        self.assertEqual(self._spec("바꾼 것과 시험만 적은 보고서"), "")             # this project has no shared spec
+        self._shared_spec()
+        self.assertEqual(self._spec(), self.UNKNOWN)
+        self.assertEqual(self._spec(again=True), "")
+        for quiet in ({"head": None}, {"head": "a" * 40}, {"capability": "autopilot-spec"}, {"capability": "unit"}):
+            self.assertEqual(self._spec(**quiet), "", quiet)
+        self.report.write_bytes(b"\xff\xfe spec-significance")
+        self.assertEqual(self._spec(), "")
+        self.assertEqual(WI.spec_line({}, None, {"status": "admitted"}, None, None), "")
 
     def test_unrelated_old_quote_and_preview_override_cannot_become_this_task_intent(self):
         route = {**self.route, 'work_request': {'text': 'Fix the completion summary'}}
@@ -449,8 +644,7 @@ class CompletionSummaryTest(unittest.TestCase):
                        "python3 tools/run-tests.py --select utilities/b.test.py: before the fix 1 failed; now 12 passed"):
             with self.subTest(before=before):
                 checks, result = self._checks_and_result([passed, before])
-                self.assertEqual(checks, "검증: " + WI.ui_translator()("completion.no_checks"))
-                self.assertNotIn("실패", checks.replace("확실히 추출하지 못함", ""))
+                self.assertEqual(checks, "검증: 명령 2개 · 결과는 보고서에")   # their numbers cannot be told apart
                 self.assertEqual(result, "결과: 완료")
         # A prose line about the failing-before check is not a failure either.
         self.assertEqual(self._checks_and_result([passed, "고치기 전에는 FAIL 이었다"])[1], "결과: 완료")
@@ -533,18 +727,138 @@ class CompletionSummaryTest(unittest.TestCase):
                                "- 오류 없음 확인, 배포는 미실행 · 켤지는 사용자가 정해야 한다\n")
         self.assertIn("실패·못 한 것 있음", WI.completion_summary(self.route, self.report))
 
-    def test_unextractable_remaining_work_is_said_to_be_unknown_not_none(self):
+    def test_a_field_the_report_does_not_state_adds_no_line_and_claims_nothing(self):
         self.report.write_text("## 검증\npython3 tools/check.py 통과\n")
         text = WI.completion_summary(self.route, self.report)
-        self.assertIn("미검증·남은 것: 미검증·남은 일을 확실히 추출하지 못함", text)
+        self.assertIn("검증: 명령 1개 · 통과 1 · 실패 0", text)
+        self.assertNotIn("남은 것", text)
+        self.report.write_text("## 남은 것\n- 실기 확인\n")
+        text = WI.completion_summary(self.route, self.report)
+        self.assertIn("미검증·남은 것: 실기 확인", text)
+        self.assertNotIn("검증:", text)
+        self.assertNotIn("추출하지 못함", text)
+
+    def test_what_a_report_says_it_did_not_do_is_shown_and_leaves_the_result_as_it_was(self):
+        # The headings real reports use; before, each of them was only "could not be extracted".
+        for title in ("못 한 것", "못한 것", "못 한 것 · 남은 것", "못 한 것과 남는 한계", "3. 못 한 것 (확인 넘김)", "못 하는 것",
+                      "확인하지 못한 것", "확인하지 않은 것", "돌리지 못했거나 안 돌린 것", "확인 못 함", "미확인 (통과로 추정하지 않음)",
+                      "실패하거나 건너뛴 단계", "남는 한계"):
+            with self.subTest(title=title):
+                self.report.write_text(f"## 검증\n- 시험 통과\n\n## {title}\n- 실제 창에서는 확인하지 않았습니다\n")
+                lines = WI.completion_summary(self.route, self.report).splitlines()
+                self.assertIn("미검증·남은 것: 실제 창에서는 확인하지 않았습니다", lines)
+                self.assertIn("결과: 완료", lines)
+        # Named anywhere in the title, as the review of this change and real reports have them.
+        for title in ("못 고치거나 못 잰 것", "정리 · 남은 것", "경고 · 남은 것", "지킨 것 · 남은 것", "남긴 것", "넘긴 것 · 남는 틈",
+                      "Open / not doing", "Handed-over / limits", "3. 알려진 문제", "발견한 문제", "Issues",
+                      "Left unfixed / not verified", "이 항목을 닫아도 되는가 · 남는 것", "맥에서만 확인되는 것 (넘긴 확인)",
+                      "설계와 다르게 한 곳 / 해결하지 않은 범위 / 확인하지 못한 것", "실행한 확인과 검증 인계", "검증 및 한계",
+                      "CI · 새 head — **15/15가 아님 (13 pass · 1 fail)**", "4. 세지 못한 것 · 까닭", "주의 · 기록"):
+            with self.subTest(title=title):
+                self.report.write_text(f"## 검증\n- 시험 통과\n\n## {title}\n- CI는 실패했고 고치지 못했습니다.\n")
+                lines = WI.completion_summary(self.route, self.report).splitlines()
+                self.assertIn("미검증·남은 것: CI는 실패했고 고치지 못했습니다.", lines)
+                self.assertIn("결과: 완료", lines)
+        # A heading that already had a meaning keeps it.
+        self.assertEqual(WI.report_sections("## 실패·못 한 것\n- a\n"), {"remaining": ["a"]})
+        self.assertEqual(WI.report_sections("## 하지 않은 것\n- a\n"), {"follow_up": ["a"]})
+
+    def test_a_title_that_only_tells_a_story_or_lists_a_clean_up_is_not_left_work(self):
+        for title in ("등록부에서 하나도 못 지우던 문제", "잘못 이어받는 경우 — 재현 결과", "살아남은 변이 둘", "하네스 여유 점수에 남은 시간 반영",
+                      "막는 지적 없음", "그 밖의 확인(문제 없음)", "No blocking issues", "✅ No issues", "남긴 원자료 (`raw/`)",
+                      "🔴 Must-fix issues", "`utilities/a.py:12` — 읽지 않는다 (확인 못 함)", "② 「unverified」 알림 글의 앞·뒤",
+                      "재현: 고침 전 실패 · 고친 뒤 통과"):
+            with self.subTest(title=title):
+                self.assertEqual(WI.report_sections(f"# 보고\n\n## {title}\n- 한 줄\n"), {})
+        # The report's own title says what it is about; the same words on a later heading open the section.
+        self.assertEqual(WI.report_sections("# 검토가 남긴 것\n- 한 줄\n"), {})
+        self.assertEqual(WI.report_sections("# 보고\n\n# 검토가 남긴 것\n- 한 줄\n"), {"undone": ["한 줄"]})
+
+    def test_left_work_takes_no_line_from_an_open_section_and_leads_with_what_is_left(self):
+        # A row or a bold lead of a judged section stays what it was.
+        self.assertEqual(WI.report_sections("## 남은 것\n| 병합·CI | 확인 못 함 |\n| 못 한 것 | b |\n"),
+                         {"remaining": ["병합·CI | 확인 못 함", "못 한 것 | b"]})
+        self.assertEqual(WI.report_sections("## 요약\n| 못 한 것 | b |\n| 거절된 짝을 알아보지 못함 | 3 |\n"), {"undone": ["b"]})
+        # A bold lead inside the section is one more of its lines.
+        self.report.write_text("## 검증\n- 시험 통과\n\n## 정리 · 남은 것\n- 임시 폴더는 지웠고 남은 프로세스는 0개다.\n"
+                               "- 표를 다시 그렸다.\n\n**실제 창:** 확인하지 않았다.\n")
+        self.assertIn("미검증·남은 것: **실제 창:** 확인하지 않았다. · 임시 폴더는 지웠고 남은 프로세스는 0개다. · 표를 다시 그렸다.",
+                      WI.completion_summary(self.route, self.report).splitlines())
+
+    def test_a_result_that_points_below_always_has_a_line_below(self):
+        for checks in ("python3 a.test.py: 고치기 전 코드에서는 FAIL 3 · FAIL 1", "- 전체 시험은 실패 3건이 남아 있습니다"):
+            with self.subTest(checks=checks):
+                self.report.write_text(f"## 검증\n{checks}\n")
+                lines = WI.completion_summary(self.route, self.report).splitlines()
+                self.assertIn("결과: 완료 — 보고서의 남은 것 확인(아래)", lines)
+                self.assertIn("검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것", lines)
+        self.report.write_text("## 검증\n- 전체 시험은 실패 3건이 남아 있습니다\n\n## 남은 것\n- 실기 확인\n")
+        self.assertNotIn("기계 요약 안 함", WI.completion_summary(self.route, self.report))   # a line stands below already
+
+    def test_a_report_with_neither_checks_nor_judged_remaining_work_is_named_as_one_to_read(self):
+        for body in ("## 변경 개요\n- a\n", "## 못 한 것\n- b\n", "본문만 있음\n", "## 변경 개요\n- a\n## 못 한 것\n- b\n"):
+            with self.subTest(body=body):
+                self.report.write_text(body)
+                text = WI.completion_summary(self.route, self.report)
+                self.assertIn("검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것", text)
+                self.assertEqual("미검증·남은 것: b" in text, "못 한 것" in body)
+
+    COMMAND = "/usr/bin/python3 /home/u/.local/share/hearting/current/utilities/capability-route.py correct --attempt-id att-1"
+
+    def test_the_review_line_says_not_run_passed_or_none_yet_and_nothing_when_unknown(self):
+        self.report.write_text("## 검증\n- 시험 통과\n")
+
+        def review(value):
+            return [line for line in WI.completion_summary(self.route, self.report, review=value).splitlines()
+                    if line.startswith("검토:")]
+        for lines, profile in ((0, "deep"), (42, "deep"), (50, "top")):
+            self.assertEqual(review({"lines": lines, "profile": profile}),
+                             [f"검토: 하지 않습니다 — 제품 코드 {lines}줄, {profile} 등급이 만듦"])
+        for lines, profile in ((51, "deep"), (42, "balanced"), (42, "light"), (42, "balanced-deep"), (42, None)):
+            self.assertEqual(review({"lines": lines, "profile": profile}),
+                             [f"검토: 작업 안에는 아직 없음 — 제품 코드 {lines}줄. 필요하면 --unit qa/code-review로 한 번"])
+        self.assertEqual(review({"passed": True}), ["검토: 작업 안에서 통과했습니다 — 다시 띄우지 않습니다"])
+        for unknown in (None, {}, {"lines": None, "profile": "deep"}, {"passed": False}, {"lines": True}):
+            self.assertEqual(review(unknown), [])
+
+    def test_the_review_and_the_correction_line_stand_together_before_the_artifact(self):
+        self.report.write_text("## 검증\n- 시험 통과\n\n## 남은 것\n- 실기 확인\n")
+        text = WI.completion_summary(self.route, self.report, review={"lines": 42, "profile": "deep"}, correction=self.COMMAND)
+        heads = [line.split(":", 1)[0] for line in text.splitlines()]
+        self.assertEqual(heads[-5:], ["검증", "미검증·남은 것", "검토", "고칠 것이 나오면", "산출물"])
+        self.assertIn(f"고칠 것이 나오면: {self.COMMAND} --message-file <글>", text.splitlines())
+        self.assertNotIn("고칠 것이 나오면", WI.completion_summary(self.route, self.report, correction=""))
+        # The readers of a summary find what they read, in a new one and in one sealed before these lines.
+        old = "\n".join(line for line in text.splitlines() if not line.startswith(("검토:", "고칠 것이"))) \
+              + "\n미검증·남은 것: 미검증·남은 일을 확실히 추출하지 못함 · 보고서 확인\n"
+        self.assertEqual(WI.completion_line(text), WI.completion_line(old))
+        self.assertTrue(WI.completion_line(text))
+        self.assertEqual(WI.split_completion_summaries(text + old), [text, old])
+
+    def test_the_new_lines_never_push_the_artifact_out_of_a_full_summary(self):
+        long = "가" * 400
+        report = self.root / ("r" * 120) / "final_report.md"
+        report.parent.mkdir()
+        report.write_text(f"## 바뀐 것\n- {long}\n\n## 검증\n- {long}\n\n## 남은 것\n- {long}\n")
+        same_model = [(f"impl-review-{i}", "m" * 20, "same-model") for i in range(1, 12)]
+        shown = set()
+        for count in range(1, 12):
+            with self.subTest(count=count):
+                kw = dict(same_model=same_model[:count])
+                before = WI.completion_summary(self.route, report, **kw)
+                after = WI.completion_summary(self.route, report, review={"lines": 218, "profile": "deep"},
+                                              correction=self.COMMAND, **kw)
+                self.assertLessEqual(len(after.rstrip("\n")), WI.MAX_SUMMARY_CHARS)
+                self.assertEqual(f"산출물: {report}" in after, f"산출물: {report}" in before)
+                shown.add("고칠 것이 나오면" in after)
+        self.assertEqual(shown, {True, False})   # both a summary with room and one without were tried
 
     def test_mixed_or_unknown_sections_never_claim_there_was_nothing_left(self):
         self.report.write_text('## 변경 개요\nknown change\n## 검증 및 한계\nPASS and unrun\n'
                                '## 다른 형식\nCI not observed\n')
         text = WI.completion_summary(self.route, self.report)
         self.assertNotIn('보고서에 따로 적힌 것 없음', text)
-        self.assertIn('미검증·남은 것: 미검증·남은 일을 확실히 추출하지 못함', text)
-        self.assertIn('검증 내역을 확실히 추출하지 못함', text)
+        self.assertIn('검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것', text)
 
     def test_findings_and_past_failure_headings_are_not_current_verification_or_remaining_work(self):
         text = '## 결함\n### F2 — 로컬 프로세스 생존 미검사\nsource explanation only\n## 초기 원격 반영 실패와 인계 기록 (인수 완료)\nold failed push\n## 실행한 검사\nobserved PASS\n'
@@ -557,7 +871,6 @@ class CompletionSummaryTest(unittest.TestCase):
 
     def test_an_evidence_heading_is_not_the_checks(self):
         # A publish report's "근거" section lists the files the result rests on and a path alias.
-        no_checks = "검증: " + WI.ui_translator()("completion.no_checks")
         listed = "## 해결하지 않은 범위\n- 없음\n\n## 근거\nP/state.json, P/evidence/, P/run.log\n(P = /srv/run/publish-1)\n"
         spans = "## 해결하지 않은 범위\n- 없음\n\n## 근거\n`P/state.json`, `P/evidence/`\nP = /srv/run/publish-1\n"
         for label, report in (("file list and alias", listed), ("code spans", spans),
@@ -566,7 +879,7 @@ class CompletionSummaryTest(unittest.TestCase):
                 self.assertNotIn("verified", WI.report_sections(report))
                 self.report.write_text(report)
                 lines = WI.completion_summary(self.route, self.report).splitlines()
-                self.assertEqual([line for line in lines if line.startswith("검증:")], [no_checks])
+                self.assertEqual([line for line in lines if line.startswith("검증:")], [])
                 self.assertFalse([line for line in lines if "P/state.json" in line or "publish-1" in line])
         # A failure word in what the evidence describes is not a failed check.
         self.assertEqual(self._result("## 근거\n- 이전 시도는 실패했고 그 로그는 P/run.log\n\n## 남은 것\n- 없음\n"), "결과: 완료")
@@ -644,7 +957,7 @@ class CompletionSummaryTest(unittest.TestCase):
         self.assertNotIn("순서", text)
         self.assertNotIn("10/19", text)
         self.assertIn("미검증·남은 것: 휴리스틱이다", text)
-        self.assertIn("검증: 검증 내역을 확실히 추출하지 못함 · 보고서 확인", text)
+        self.assertNotIn("검증:", text)
         strategy = "## 4. Key Arguments & Evidence\n- claim\n\n## 5. Related Work Strategy\n- cite\n"
         self.report.write_text(strategy)
         self.assertIn("기계 요약 안 함", WI.completion_summary(research, self.report))
@@ -675,6 +988,85 @@ class CompletionSummaryTest(unittest.TestCase):
         followed = WI.completion_summary({**self.route, "route_plan": {**plan, "index": 0}}, self.report)
         self.assertIn("결과: 이 leg(1/2) 완료 — 다음 leg가 남음 · 후속 있음(아래)", followed)
 
+    def plan_route(self, index, legs=2, **proposal):
+        decision = self.root / "campaigns/c/cyc/artifacts/shards/frame/route-decision.json"
+        decision.parent.mkdir(parents=True, exist_ok=True)
+        decision.write_text(json.dumps({"decision": {"frame_route": {"route_id": "rt-aaaaaaaaaaaaaaaa"},
+                                                     "proposal": {"legs": [{}] * legs, **proposal}}}))
+        plan = {"decision": str(decision.relative_to(self.root)), "digest": "sha256:" + "0" * 64, "index": index}
+        return {**self.route, "route_plan": plan}
+
+    ITEMS = {"ids": ["d1", "d2"], "unmet": [], "unconfirmed": [], "texts": {"d1": "첫째를 한다", "d2": "둘째를 한다"}}
+
+    def test_a_plans_later_results_and_unmet_or_unconfirmed_items_are_never_read_as_done(self):
+        self.report.write_text("## 검증\npython3 tools/check.py 통과\n\n## 남은 것\n- 없음\n")
+        last = self.plan_route(1)
+        self.assertIn("결과: 완료", WI.completion_summary(last, self.report))                    # unchanged without both
+        self.assertIn("결과: 완료", WI.completion_summary(last, self.report, leg_items=self.ITEMS))  # items all met
+        outside = self.plan_route(0, legs=1, later=["출처 연결 집계", "정리"])
+        text = WI.completion_summary(outside, self.report)
+        self.assertIn("결과: 계획한 leg 완료 — 계획 밖에 남긴 결과 2건(아래)", text)
+        self.assertIn("미검증·남은 것: 계획 밖: 출처 연결 집계 · 계획 밖: 정리", text)          # the report's "없음" is dropped
+        middle = self.plan_route(0, later=["출처 연결 집계"])
+        text = WI.completion_summary(middle, self.report)
+        self.assertIn("결과: 이 leg(1/2) 완료 — 다음 leg가 남음\n", text)
+        self.assertIn("계획 밖: 출처 연결 집계", text)
+        unconfirmed = {**self.ITEMS, "unconfirmed": ["d2"]}
+        text = WI.completion_summary(last, self.report, leg_items=unconfirmed)
+        self.assertIn("결과: 끝남 — 확인 안 된 완료 조건 있음(아래)", text)
+        self.assertIn("미검증·남은 것: d2 확인 안 됨: 둘째를 한다", text)
+        self.assertIn("이 leg(1/2) 완료 — 다음 leg가 남음 · 끝남 — 확인 안 된 완료 조건 있음(아래)",
+                      WI.completion_summary(middle, self.report, leg_items=unconfirmed))
+        unmet = {**self.ITEMS, "unmet": ["d1"], "unconfirmed": ["d2"]}
+        text = WI.completion_summary(last, self.report, leg_items=unmet)
+        self.assertIn("결과: 끝남 — 실패·못 한 것 있음(아래)", text)
+        self.assertIn("d1 미충족: 첫째를 한다 · d2 확인 안 됨: 둘째를 한다", text)
+        # With `later` too, a failure leads and the results outside the plan still follow it.
+        both = WI.completion_summary(self.plan_route(0, legs=1, later=["정리"]), self.report, leg_items=unmet)
+        self.assertIn("결과: 끝남 — 실패·못 한 것 있음(아래)", both)
+        self.assertIn("계획 밖: 정리", both)
+
+    def test_runtime_remaining_items_stand_even_when_the_report_has_no_readable_sections(self):
+        self.report.write_text("free text without headings\n")
+        text = WI.completion_summary(self.plan_route(0, legs=1, later=["정리"]), self.report,
+                                     leg_items={**self.ITEMS, "unmet": ["d1"]})
+        self.assertIn("검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것", text)
+        self.assertIn("미검증·남은 것: d1 미충족: 첫째를 한다 · 계획 밖: 정리", text)
+
+    def test_the_requested_done_line_sits_under_the_intent_only_when_the_summary_has_room(self):
+        route = {**self.route, "work_request": {"text": "의도: 의도를 고정한다\n완료: 두 결과를 모두 확인한다\n\nBody", "owner_harness": None}}
+        lines = WI.completion_summary(route, self.report).splitlines()
+        self.assertEqual(lines[2], "요청한 완료 기준: 두 결과를 모두 확인한다")
+        self.assertTrue(lines[1].startswith("의도:"))
+        self.assertTrue(any(line.startswith("산출물:") for line in lines))
+        self.assertNotIn("요청한 완료 기준", WI.completion_summary(self.route, self.report))   # no `완료:` header
+        # A summary that already fills the 1,600 characters leaves no room: the line is left out and the
+        # artifact path stays the last line (the room check is the one the tier note uses).
+        base = len(WI.completion_summary(self.route, self.report).rstrip("\n"))
+        deep = self.root
+        for _ in range(8):
+            deep = deep / ("d" * 200)
+            if base + len(str(deep)) - len(str(self.report)) + 200 > 1550:
+                break
+        deep.mkdir(parents=True)
+        long_report = deep / "final_report.md"
+        long_report.write_text(self.report.read_text())
+        filler = 1550 - len(WI.completion_summary(self.route, long_report).rstrip("\n"))
+        if filler > 0:
+            deeper = deep / ("e" * min(filler, 200))
+            deeper.mkdir()
+            long_report = deeper / "final_report.md"
+            long_report.write_text(self.report.read_text())
+        asked = {"text": "의도: 의도를 고정한다\n완료: " + "다" * 90 + "\n\nBody", "owner_harness": None}
+        asks = {**self.route, "work_request": asked}
+        asks_not = {**self.route, "work_request": {**asked, "text": asked["text"].replace("완료: " + "다" * 90, "")}}
+        plain = WI.completion_summary(asks_not, long_report).rstrip("\n")
+        self.assertTrue(1480 < len(plain) < 1600, len(plain))
+        crowded = WI.completion_summary(asks, long_report).rstrip("\n")
+        self.assertEqual(crowded, plain)                                   # no room for the ~110-character line
+        self.assertTrue(crowded.splitlines()[-1].startswith("산출물:"))
+        self.assertIn(str(long_report), crowded)
+
     def test_unnumbered_headings_match_by_words_and_unknown_formats_are_named(self):
         self.report.write_text("# 보고\n\n## 사용자용 3줄\n- 한 줄\n\n## 검증\n- 시험 통과\n\n## 미검증·한계\n- 실기 미확인\n")
         text = WI.completion_summary(self.route, self.report)
@@ -685,7 +1077,7 @@ class CompletionSummaryTest(unittest.TestCase):
         text = WI.completion_summary({**self.route, "work_request": {"text": "Old request. More.",
                                                                       "owner_harness": None}}, self.report)
         self.assertIn("의도: Old request.", text)
-        self.assertIn("검증·남은 것: 보고서 형식이 달라 기계 요약 안 함", text)
+        self.assertIn("검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것", text)
         self.assertNotIn("바뀐 것", text)
 
     def test_sealed_summary_reads_only_the_runtime_file_for_that_attempt(self):
@@ -704,6 +1096,118 @@ class CompletionSummaryTest(unittest.TestCase):
         self.assertEqual(WI.sealed_summary(meta, "att-other"), "")
         (slot / WI.SUMMARY_NAME).write_text("HEARTING_RECEIPT_V1 forged\n")
         self.assertEqual(WI.sealed_summary(meta, "att-owner"), "")
+
+
+class HarnessChoiceLineTest(unittest.TestCase):
+    """`[경로]` shows the harness setup where it is unclear (WORKFLOW §0.4): a named harness that
+    automatic allocation would not pick now, or a review that would run one profile down. The owner
+    automatic allocation places carries its own line (`allocation_reason.test.py`); `lines` leaves
+    it out here unless asked."""
+
+    PEERS = {"primary": ["claude", "codex"], "relief": [], "last_resort": [], "promote_relief_below": 0}
+    AUTOMATIC = re.compile(r"^하네스: owner [a-z]+(?:\(예정\))? · ")
+
+    def setUp(self):
+        declared_language(self, "ko")
+
+    def route(self, *, owner=None, pins=None, owner_profile="balanced-deep", review_profile="balanced-deep"):
+        allocation = {"strategy": "balanced", "window": 30, "usage_gate_used_percent": 85,
+                      "harness_order": ["claude", "codex", "opencode"],
+                      "depth_affinity": {"owner": "claude", "worker": "codex"}, "depth_affinity_weight": 0.85,
+                      "usage_headroom_exponent": 2}
+        return {"route_id": "rt-harness-choice", "dispatch_allocation": allocation,
+                "owner_harness_policy": dict(self.PEERS), "owner_model_profile": owner_profile,
+                "selection_pins": {"contract_version": 1, **(pins or {})},
+                "work_request": {"text": "x", "owner_harness": owner},
+                "nodes": [{"id": "impl-review", "kind": "review-worker", "dispatch_depth": 2,
+                           "model_profile": review_profile, "harness_policy": dict(self.PEERS), "depends_on": []},
+                          {"id": "one-shot", "kind": "capability-owner", "worker_type": "owner",
+                           "dispatch_depth": 1, "depends_on": ["impl-review"]}]}
+
+    def lines(self, route, scores, launches=None, enabled=("claude", "codex", "opencode"), automatic=False):
+        found = WI.harness_choice_lines(route, scores=scores, launches=launches, enabled=enabled,
+                                        counts={"claude": 0, "codex": 0, "opencode": 0})
+        return found if automatic else [line for line in found if not self.AUTOMATIC.match(line)]
+
+    def test_a_named_harness_shows_a_line_only_when_automatic_allocation_differs(self):
+        named = self.route(owner="codex", review_profile="light")
+        line = self.lines(named, {"claude": 94.0, "codex": 16.0, "opencode": None})
+        self.assertEqual(line, ["하네스: owner codex(지정) · 지금 자동 배분이면 claude — 남은 사용량 codex 16% · claude 94%"])
+        self.assertEqual(self.lines(self.route(owner="claude", review_profile="light"),
+                                    {"claude": 94.0, "codex": 16.0, "opencode": None}), [])
+        self.assertEqual(self.lines(named, {"claude": 94.0, "codex": None, "opencode": None}), [])
+        review = self.route(pins={"review": {"harness": "codex", "model": None, "effort": None}})
+        self.assertIn("하네스: review codex(지정)", self.lines(review, {"claude": 94.0, "codex": 16.0,
+                                                                     "opencode": None})[0])
+
+    def test_a_review_that_would_run_one_profile_down_shows_a_line(self):
+        scores = {"claude": 94.0, "codex": 30.0, "opencode": None}
+        lines = self.lines(self.route(), scores)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("검토: impl-review claude — 만든 쪽(one-shot)과 같은 "), lines[0])
+        self.assertIn("(balanced)으로 · 등급 유지면 codex ", lines[0])
+        self.assertIn("(이 route의 검토 모두)", lines[0])  # `--pin review=` places every review node
+        self.assertTrue(lines[0].endswith("남은 사용량 claude 94% · codex 30%"), lines[0])
+
+    def test_a_review_line_appears_only_with_a_harness_that_keeps_the_tier(self):
+        # "Keep the tier" needs an enabled harness outside the usage gate on another model; without
+        # one there is nothing to choose, so the line is left out.
+        for case, scores, enabled in (("gated", {"claude": 94.0, "codex": 10.0, "opencode": None}, None),
+                                      ("unknown", {"claude": 94.0, "codex": None, "opencode": None}, None),
+                                      ("disabled", {"claude": 94.0, "codex": 30.0, "opencode": None},
+                                       ("claude", "opencode"))):
+            with self.subTest(case=case):
+                kwargs = {"enabled": enabled} if enabled else {}
+                self.assertEqual(self.lines(self.route(), scores, **kwargs), [])
+
+    def test_a_named_harness_line_needs_a_clear_open_alternative(self):
+        named = self.route(owner="codex", review_profile="light")
+        for case, scores in (("equal", {"claude": 80.0, "codex": 80.0, "opencode": None}),
+                             (f"within {WI.NEAR_EQUAL_USAGE_POINTS} points", {"claude": 80.0, "codex": 71.0, "opencode": None}),
+                             ("automatic pick past the gate", {"claude": 15.0, "codex": 5.0, "opencode": None})):
+            with self.subTest(case=case):
+                self.assertEqual(self.lines(named, scores), [])
+        self.assertEqual(len(self.lines(named, {"claude": 80.0, "codex": 60.0, "opencode": None})), 1)
+        # a harness the user turned off is never the automatic pick the line proposes
+        three = self.route(owner="claude", review_profile="light")
+        three["owner_harness_policy"] = {"primary": ["claude", "codex", "opencode"], "relief": [],
+                                         "last_resort": [], "promote_relief_below": 0}
+        scores = {"claude": 20.0, "codex": 20.0, "opencode": 99.0}
+        self.assertIn("자동 배분이면 opencode", self.lines(three, scores)[0])
+        self.assertEqual(self.lines(three, scores, enabled=("claude", "codex")), [])
+
+    def test_a_clear_setup_shows_nothing(self):
+        scores = {"claude": 94.0, "codex": 30.0, "opencode": None}
+        # another model already: the usual solo pair (owner balanced, review deeper)
+        self.assertEqual(self.lines(self.route(owner_profile="balanced"), scores), [])
+        # the owner that started ran another model than the review would
+        launched = [{"receipt": "worker_type=owner\nadapter=codex\nmodel=gpt-6.1-terra\n"}]
+        self.assertEqual(self.lines(self.route(), scores, launched), [])
+        # a person-placed review is not an automatic one; an unknown gauge says nothing
+        pinned = self.route(pins={"review": {"harness": "claude", "model": None, "effort": None}})
+        self.assertFalse([line for line in self.lines(pinned, scores) if line.startswith("검토:")])
+        self.assertEqual(self.lines(self.route(), {"claude": None, "codex": None, "opencode": None}), [])
+        self.assertEqual(self.lines({"route_id": "rt-none", "nodes": []}, scores), [])
+        # what stays is the owner automatic allocation places, and why
+        self.assertEqual(self.lines(self.route(owner_profile="balanced"), scores, automatic=True),
+                         ["하네스: owner claude(예정) · 남은 사용량이 더 많음 · 설정에서 더 많이 맡기는 쪽 — "
+                          "남은 사용량 claude 94% · codex 30%"])
+
+    def test_the_completion_summary_names_a_review_on_its_producers_model(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        report = root / "final_report.md"
+        report.write_text("## 검증\npython3 tools/check.py\n")
+        route = {"route_id": "rt-6666666666666666", "capability": "autopilot-code", "artifact_root": str(root),
+                 "work_request": {"text": "의도: 검토 독립을 본다"}}
+        self.assertNotIn("만든 쪽과 같은 모델", WI.completion_summary(route, report))
+        text = WI.completion_summary(route, report, same_model=[
+            ("impl-review", "gpt-6-luna", "same-model"), ("impl-review-alternative", "fable", "same-model-selected"),
+            ("plan-check", "opus", "same-model-unchecked")])
+        # Each reason says what was done: searched and found none, the person's choice, or just ran so.
+        self.assertIn("만든 쪽과 같은 모델로 한 검토: impl-review (gpt-6-luna · 확인한 후보 중 쓸 수 있는 다른 모델 없음), "
+                      "impl-review-alternative (fable · 고른 등급 · 모델 그대로), plan-check (opus · 같은 모델로 돎)",
+                      text)
 
 
 class CompletionSummaryLanguageTest(unittest.TestCase):
@@ -745,6 +1249,21 @@ class CompletionSummaryLanguageTest(unittest.TestCase):
         runtime_lines = lines[:3] + lines[6:7] + [lines[7].split(str(self.report))[0]]   # not the report's own words
         self.assertIsNone(re.search(r"[\uac00-\ud7a3]", "\n".join(runtime_lines)))
 
+    def test_same_model_review_wording_names_the_checked_candidates(self):
+        same_model = [("impl-review", "gpt-6-luna", "same-model"),
+                      ("impl-review-alternative", "fable", "same-model-selected"),
+                      ("plan-check", "opus", "same-model-unchecked")]
+        english = self.summary(None, same_model=same_model)
+        self.assertIn("Reviewed with the producer's own model: impl-review "
+                      "(gpt-6-luna, no other usable model among the candidates checked), "
+                      "impl-review-alternative (fable, the selected tier or model kept), "
+                      "plan-check (opus, ran on the same model)", english)
+        korean = self.summary("ko", same_model=same_model)
+        self.assertIn("만든 쪽과 같은 모델로 한 검토: impl-review "
+                      "(gpt-6-luna · 확인한 후보 중 쓸 수 있는 다른 모델 없음), "
+                      "impl-review-alternative (fable · 고른 등급 · 모델 그대로), "
+                      "plan-check (opus · 같은 모델로 돎)", korean)
+
     def test_every_fallback_line_is_english_by_default_and_korean_when_declared(self):
         research = {**self.route, "capability": "autopilot-research"}
         plan = {"decision": "d.json", "digest": "sha256:" + "0" * 64, "index": 0}
@@ -754,14 +1273,25 @@ class CompletionSummaryLanguageTest(unittest.TestCase):
         none = {**research, "route_plan": plan}
         english = self.summary(None, route=none)
         self.assertIn("Result: This leg (1/2) is done — a later leg remains", english)
-        self.assertIn("Checks / remaining: the report's format differs, so no machine summary", english)
+        self.assertIn("Checks / remaining: no machine summary — read the report itself", english)
         korean = self.summary("ko", route=none)
         self.assertIn("결과: 이 leg(1/2) 완료 — 다음 leg가 남음", korean)
-        self.assertIn("검증·남은 것: 보고서 형식이 달라 기계 요약 안 함", korean)
+        self.assertIn("검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것", korean)
         self.report.write_text("## Changes\n- one\n")
-        self.assertIn("Checks: Checks could not be extracted reliably; see the report", self.summary(None, route=research))
-        self.assertIn("Unverified / remaining: Unverified or remaining work could not be extracted reliably; see the report", self.summary(None, route=research))
-        self.assertIn("검증: 검증 내역을 확실히 추출하지 못함 · 보고서 확인", self.summary("ko", route=research))
+        self.assertIn("Checks / remaining: no machine summary", self.summary(None, route=research))
+        self.report.write_text("## Verification\n- python3 a.test.py: before the fix 1 failed; now 12 passed\n")
+        extra = dict(route=research, review={"lines": 218, "profile": "deep"}, correction="run correct --attempt-id att-1")
+        english = self.summary(None, **extra).splitlines()
+        self.assertIn("Checks: 1 commands · results in the report", english)
+        self.assertIn("Review: none inside this work yet — 218 lines of product code. "
+                      "If needed, run one with --unit qa/code-review", english)
+        self.assertIn("To fix something: run correct --attempt-id att-1 --message-file <file>", english)
+        for review, line in (({"lines": 42, "profile": "deep"},
+                              "Review: not run — 42 lines of product code, made at the deep tier"),
+                             ({"passed": True}, "Review: passed inside this work — do not start another")):
+            self.assertIn(line, self.summary(None, route=research, review=review).splitlines())
+        self.assertIn("검증: 명령 1개 · 결과는 보고서에", self.summary("ko", route=research))
+        self.report.write_text("## Changes\n- one\n")
         self.assertIn("Artifact: none", self.summary(None, route=research, report=None))
         self.assertIn("산출물: 없음", self.summary("ko", route=research, report=None))
         self.assertIn("Result: Done", self.summary(None, route=research))
@@ -912,6 +1442,47 @@ class CompletionCostLineTest(unittest.TestCase):
         self.assertEqual(WI.cost_line(cost, WI.ui_translator()),
                          "비용: 걸린 시간 30s · 세션 토큰 최소 107 (세션 3개 중 2개, 1개 unknown, 2개 일부만)")
 
+    def test_turns_suffix_rides_the_cost_line_itself(self):
+        claude_result = lambda total: [{"type": "result",
+                                        "usage": {"input_tokens": total - 100, "output_tokens": 100}}]  # noqa: E731
+        self.attempt("att-owner1", "claude", "2026-11-04T01:00:00.000000Z", claude_result(100),
+                     extra={"worker_type": "owner", "route_node": "one-shot"})
+        self.attempt("att-owner2", "claude", "2026-11-04T02:00:00.000000Z", claude_result(200),
+                     extra={"worker_type": "owner", "route_node": "one-shot"})
+        cost = self.cost(WI_epoch("2026-11-04T02:00:00.000000Z") + 60)
+        self.assertEqual(cost["turns"], 2)
+        # The token sum already covers every turn: no second line repeats it, the cost line says "in total".
+        self.assertEqual(WI.cost_line(cost, WI.ui_translator()),
+                         "Cost: 1h 01m elapsed · 300 session tokens (2 sessions) · 2 turns of this work in total")
+        lines = WI.completion_summary(self.route, self.report, cost=cost).splitlines()
+        self.assertFalse(any("cumulatively" in line or "누적" in line for line in lines), lines)
+        declared_language(self, "ko")
+        self.assertEqual(WI.cost_line(cost, WI.ui_translator()),
+                         "비용: 걸린 시간 1h 01m · 세션 토큰 300 (세션 2개) · 이 작업 2차례 합")
+
+    def test_one_turn_and_unknown_sessions_shape_the_cost_line(self):
+        claude_result = lambda total: [{"type": "result",  # noqa: E731
+                                        "usage": {"input_tokens": total - 100, "output_tokens": 100}}]
+        self.attempt("att-owner1", "claude", "2026-11-04T01:00:00.000000Z", claude_result(100),
+                     extra={"worker_type": "owner", "route_node": "one-shot"})
+        cost = self.cost(WI_epoch("2026-11-04T01:00:00.000000Z") + 60)
+        self.assertEqual(cost["turns"], 1)
+        self.assertNotIn("in total", WI.completion_summary(self.route, self.report, cost=cost))
+        # A second owner whose log reported no tokens: the known sum is a lower bound ("at least").
+        self.attempt("att-owner2", "claude", "2026-11-04T02:00:00.000000Z",
+                     [{"type": "assistant", "message": {"usage": {"input_tokens": 1}}}],
+                     extra={"worker_type": "owner", "route_node": "one-shot"})
+        cost = self.cost(WI_epoch("2026-11-04T02:00:00.000000Z") + 60)
+        self.assertEqual((cost["turns"], cost["unknown"], cost["tokens"]), (2, 1, 100))
+        self.assertEqual(WI.cost_line(cost, WI.ui_translator()),
+                         "Cost: 1h 01m elapsed · 100 session tokens (1 of 2 sessions, 1 unknown) "
+                         "· 2 turns of this work in total")
+        # No owner reported any tokens at all: the tokens stay unknown, the turns suffix still rides along.
+        first = {"turns": 3, "sessions": 3, "unknown": 3, "partial": 0, "tokens": None,
+                 "elapsed_seconds": 60}
+        self.assertEqual(WI.cost_line(first, WI.ui_translator()),
+                         "Cost: 1m 00s elapsed · session tokens unknown · 3 turns of this work in total")
+
     def test_the_sealed_summary_carries_the_line_and_an_unreadable_registry_says_unknown(self):
         import dispatch_terminal_commit as DTC
         slot = DTC.terminal_slot(self.root, self.ROUTE_ID, "att-owner")
@@ -925,15 +1496,15 @@ class CompletionCostLineTest(unittest.TestCase):
     def test_an_unpublished_shared_spec_is_one_line_after_the_result(self):
         pending = {"status": "pending", "reason": "shared-base-invalid",
                    "detail": "shared-base-invalid: incomplete seed"}
+        line = lambda publication: WI.spec_line(self.route, None, publication, self.report, WI.ui_translator())
         lines = WI.completion_summary(self.route, self.report, publication=pending).splitlines()
         result = next(i for i, line in enumerate(lines) if line.startswith("Result: "))
-        self.assertEqual(lines[result + 1], "Shared spec not published: shared-base-invalid: incomplete seed"
-                         " · the cycle keeps its spec; the next start of this route retries")
+        self.assertEqual(lines[result + 1], "Spec: on hold — not published: shared-base-invalid: incomplete seed"
+                         " · the next start of this route retries")
         for quiet in (None, {"status": "admitted"}, {"status": "not-applicable"}):
-            self.assertNotIn("Shared spec", WI.completion_summary(self.route, self.report, publication=quiet))
+            self.assertEqual(line(quiet), "")
         declared_language(self, "ko")
-        self.assertIn("공유 명세 게시 안 됨: shared-base-invalid: incomplete seed",
-                      WI.completion_summary(self.route, self.report, publication=pending))
+        self.assertEqual(line(pending), "명세: 보류 — 게시 안 됨: shared-base-invalid: incomplete seed · 이 route를 다시 start하면 재시도")
 
 
 def WI_epoch(stamp):
@@ -1011,6 +1582,249 @@ class NotDoingTest(unittest.TestCase):
         self.assertEqual(WI.crossed_not_doing(["배포"], ship), ["배포"])
         self.assertEqual(WI.crossed_not_doing(["install"], {"summary": "x", "legs": [
             {"capability": "autopilot-ship", "extra_stages": [{"stage": "install", "after": "deploy"}]}]}), ["install"])
+
+
+class UnconfirmedStartTest(unittest.TestCase):
+    def setUp(self):
+        import dispatch_supervision
+        import human_wait_state
+        import session_identity
+        import session_tidy
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"AGENT_DISPATCH_ATTEMPT_ID": "", "AGENT_SESSION_ROLE": "",
+                                                       "AGENT_DISPATCH_DEPTH": "", "AGENT_DISPATCH_CHILD": "",
+                                                       "FLEET_ROUTE_CHAIN_DIR": str(self.root / "chains")}))
+        self.enterContext(mock.patch.object(session_tidy, "state_root", return_value=self.root))
+        self.enterContext(mock.patch.object(session_identity, "identity", return_value=SimpleNamespace(
+            known=True, harness="claude", session_id="fixture")))
+        self.enterContext(mock.patch.object(dispatch_supervision, "registry_view"))
+        self.count = self.enterContext(mock.patch.object(dispatch_supervision, "open_route_count", return_value=2))
+        self.questions = self.enterContext(mock.patch.object(human_wait_state, "message_questions", return_value=({}, "ok")))
+        self.enterContext(mock.patch.object(sys, "path", [str(WI.HERE.parent / "tools"), *sys.path]))
+        from fleet import titles
+        self.turn = {"harness": "claude", "sid": "fixture", "source": "real", "seq": 2, "at": 20.0,
+                     "request_excerpt": "Read settings from YAML, please."}
+        self.rows = [{"kind": "prompt", "seq": 2, "at": 20.0, "text": self.turn["request_excerpt"],
+                      "said": True, "answer": False}]
+        self.enterContext(mock.patch.object(titles, "read_timeline", return_value=self.rows))
+        key = session_tidy._native_session_key("claude", "fixture")
+        self.turn_path = self.root / "prompt-seq" / f"{key}.json"
+        self.route = {"route_id": "rt-0000000000000000", "capability": "autopilot-code", "artifact_root": str(self.root),
+                      "cwd": str(self.root / "worktree"), "work_request": {
+                          "text": 'Intent: add a settings reader.\nOriginal: "Read settings from YAML, please."'}}
+        self.started = {"route_id": self.route["route_id"], "route_file": str(self.root / "route.json"),
+                        "owner_started": True, "owner_attempt_id": "fixture-attempt", "launches": [
+                            {"attempt_id": "fixture-attempt", "exit_code": 0, "started_at": 21.0,
+                             "receipt": "child_spawned=1\n"}],
+                        "worktree": {"cwd": self.route["cwd"], "state": "created"}}
+        self.record_compose(self.route, 20.5)
+
+    def record_compose(self, route, at, session="fixture"):
+        from fleet import route_chain
+        file = self.root / f"{route['route_id']}.json"
+        row = route_chain.build_line(route, event="compose", harness="claude", session_id=session, route_file=file, now=at)
+        self.assertTrue(route_chain.append("claude", session, row))
+
+    def prior_notice(self, composed, noticed, session="fixture", route_id="rt-1111111111111111"):
+        route = {**self.route, "route_id": route_id}
+        self.record_compose(route, composed, session)
+        WI.seal_original(route)
+        path = WI.record_path(route)
+        record = json.loads(path.read_text())
+        record["start_notice"] = {"at": WI.datetime.fromtimestamp(noticed, WI.timezone.utc).isoformat(),
+                                  "intent": "add a settings reader"}
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return route, path
+
+    def older_quote(self, at):
+        self.rows.insert(0, {"kind": "prompt", "seq": 1, "at": at, "said": True, "answer": False,
+                             "text": "Read settings from YAML."})
+        self.turn["request_excerpt"] = "Please keep that change small."
+
+    def observe(self, language="en", writes_source=True):
+        self.turn_path.parent.mkdir(exist_ok=True)
+        self.turn_path.write_text(json.dumps(self.turn), encoding="utf-8")
+        from i18n.ui_text import translator
+        return WI.unconfirmed_start_notice(self.route, self.started, self.root / "jobs.log",
+                                           writes_source=writes_source, t=translator(language))
+
+    def approval(self, answer, at):
+        self.questions.return_value = ({"card": {"lifecycle": "answered", "completion": {"answer": answer, "at": at},
+            "detail": {"questions": [{"choices": ["Proceed", "Edit", "Stop"]}]}}}, "ok")
+
+    def test_exact_english_notice_stop_command_and_original_record(self):
+        self.assertEqual(WI.seal_original(self.route), "Read settings from YAML, please.")
+        line, guidance = self.observe()
+        self.assertEqual(line, 'Started without asking first — add a settings reader. Say "stop" if you don\'t want it. '
+                               'Changes stay in a separate work folder.')
+        self.assertIn("verified time, changed file count and location", guidance["stop_instruction"])
+        self.assertIn("already finished", guidance["stop_instruction"])
+        self.assertIn("close --route", guidance["close_command"])
+        self.assertIn("Stopped by the user after the start notice.", guidance["close_command"])
+        self.assertEqual(WI.read_original(self.route), "Read settings from YAML, please.")
+        self.assertEqual(WI.read_start_notice(self.route)["intent"], "add a settings reader")
+        self.assertEqual(self.observe(), ("", {}))
+
+    def test_exact_korean_notice_when_the_launched_folder_is_the_project(self):
+        import owner_write_advisory
+        self.started.pop("worktree")
+        self.started["close_command"] = "existing close command"
+        with mock.patch.object(owner_write_advisory, "git_topology", return_value="primary"):
+            line, guidance = self.observe("ko")
+        self.assertEqual(line, "확인 없이 바로 시작했습니다 — add a settings reader. 원치 않으시면 「멈춰」라고 해 주세요. "
+                               "이 프로젝트의 파일을 바로 고치는 일입니다.")
+        instruction = guidance["stop_instruction"]
+        self.assertIn("돈 시간·바뀐 파일 수·파일 위치", instruction)
+        self.assertIn("이미 끝났으면", instruction)
+        self.assertLessEqual(len(instruction.encode()), 270)
+        self.assertEqual(guidance["close_command"], "existing close command")
+
+    def test_previous_unconfirmed_words_still_count_after_a_correction(self):
+        self.approval("Edit", 11.0)
+        self.older_quote(10.0)
+        self.assertTrue(self.observe()[0])
+        self.count.assert_not_called()
+
+    def test_an_older_quote_covered_by_a_proceed_card_does_not_count(self):
+        self.approval("Proceed", 11.0)
+        self.older_quote(10.0)
+        self.assertEqual(self.observe(), ("", {}))
+
+    def test_later_of_prior_notice_and_proceed_retires_old_words(self):
+        self.older_quote(14.0)
+        _, path = self.prior_notice(12.0, 15.0)
+        self.approval("Proceed", 13.0)
+        self.assertEqual(self.observe(), ("", {}))
+        record = json.loads(path.read_text())
+        record["start_notice"]["at"] = "1970-01-01T00:00:13+00:00"
+        path.write_text(json.dumps(record))
+        self.approval("Proceed", 15.0)
+        self.assertEqual(self.observe(), ("", {}))
+
+    def test_same_turn_notice_does_not_retire_words_or_count_as_other_work(self):
+        self.older_quote(14.0)
+        sibling, _ = self.prior_notice(20.1, 20.5)
+        self.count.return_value = None
+        self.assertTrue(self.observe()[0])
+        self.count.assert_not_called()
+        WI.record_path(self.route).unlink()
+        self.route["work_request"]["text"] = "Intent: add a settings reader."
+        self.count.return_value = 0
+        self.assertTrue(self.observe()[0])
+        self.assertEqual(self.count.call_args.kwargs["excluding"], {self.route["route_id"], sibling["route_id"]})
+
+    def test_notice_from_another_window_does_not_retire_words(self):
+        self.older_quote(14.0)
+        self.prior_notice(12.0, 15.0, session="other")
+        self.assertTrue(self.observe()[0])
+
+    def test_unreadable_prior_records_and_a_broken_ledger_line_leave_notice_eligible(self):
+        from fleet import route_chain
+        _, corrupt = self.prior_notice(12.0, 15.0)
+        corrupt.write_text("{")
+        _, denied = self.prior_notice(15.0, 18.0, route_id="rt-2222222222222222")
+        self.record_compose({**self.route, "route_id": "rt-3333333333333333",
+                             "artifact_root": str(self.root / "deleted")}, 17.0)
+        ledger = Path(route_chain.ledger_path("claude", "fixture"))
+        with ledger.open("a") as stream:
+            stream.write("{broken}\n")
+        read_text = Path.read_text
+
+        def read(path, *args, **kwargs):
+            if path == denied:
+                raise PermissionError(path)
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read):
+            self.assertTrue(self.observe()[0])
+
+    def test_latest_readable_notice_retires_the_old_quote_without_scanning_older_records(self):
+        from fleet import route_chain
+        self.older_quote(14.0)
+        self.prior_notice(11.0, 13.0)
+        recent, _ = self.prior_notice(14.0, 15.0, route_id="rt-2222222222222222")
+        later, broken = self.prior_notice(17.0, 19.0, route_id="rt-3333333333333333")
+        broken.write_text("{")
+        ledger = Path(route_chain.ledger_path("claude", "fixture"))
+        with ledger.open("a") as stream:
+            stream.write("{broken}\n")
+        who = SimpleNamespace(harness="claude", session_id="fixture")
+        with mock.patch.object(WI, "_read_intent_record", wraps=WI._read_intent_record) as read:
+            cutoff, _ = WI._prior_start_notice(who, self.route["route_id"], self.turn["at"])
+        self.assertEqual(cutoff, 15.0)
+        self.assertEqual([call.args[0]["route_id"] for call in read.call_args_list],
+                         [later["route_id"], recent["route_id"]])
+        self.assertEqual(self.observe(), ("", {}))
+
+    def test_unreadable_current_intent_or_ledger_leaves_the_ordinary_card(self):
+        from fleet import route_chain
+        WI.seal_original(self.route)
+        path = WI.record_path(self.route)
+        path.write_text("{")
+        self.assertEqual(self.observe(), ("", {}))
+        path.unlink()
+        ledger = Path(route_chain.ledger_path("claude", "fixture"))
+        ledger.unlink()
+        self.assertEqual(self.observe(), ("", {}))
+        self.record_compose({**self.route, "route_id": "rt-1111111111111111"}, 18.0)
+        self.assertEqual(self.observe(), ("", {}))
+        self.count.assert_not_called()
+
+    def test_bare_go_ahead_is_notice_only_and_added_work_still_counts(self):
+        self.count.return_value = 0
+        for words in ("진행", "네", "계속", "이어서해", "이어서 해.", "재개해", "재개하자", "작업해", "작업해 주세요",
+                      "작업 재개해", "하던 일 이어서 해", "작업 하던거 재개해", "Proceed"):
+            with self.subTest(words=words):
+                self.turn["request_excerpt"] = words
+                self.assertEqual(self.observe(), ("", {}))
+        self.count.assert_not_called()
+        self.assertEqual(WI.prompt_excerpt("재개하자"), "재개하자")
+        self.assertEqual(WI.prompt_excerpt("진행"), "")
+        self.turn["request_excerpt"] = "재개하자. 설정 파일도 읽게 해 줘."
+        self.assertTrue(self.observe()[0])
+
+    def test_no_other_routes_can_substitute_for_a_quote(self):
+        self.turn["request_excerpt"] = "Please make the necessary change."
+        self.route["work_request"]["text"] = "Intent: add a settings reader."
+        self.count.return_value = None
+        self.assertEqual(self.observe(), ("", {}))
+        self.count.return_value = 0
+        line, _ = self.observe(writes_source=False)
+        self.assertTrue(line.endswith('Say "stop" if you don\'t want it.'))
+        self.assertEqual(self.count.call_args.kwargs, {"excluding": {self.route["route_id"]}})
+
+    def test_nonhuman_or_unknown_turn_never_notifies(self):
+        for source in ("notification", "runtime", "peer", "claim", "pending", "unknown"):
+            with self.subTest(source=source):
+                self.turn["source"] = source
+                self.assertEqual(self.observe(), ("", {}))
+        self.turn["source"] = "real"
+        for attribution in ({"answer": True}, {"said": False}, {"seq": 1}):
+            with self.subTest(attribution=attribution), mock.patch.dict(self.rows[0], attribution):
+                self.assertEqual(self.observe(), ("", {}))
+        with mock.patch.dict(self.turn, {"at": 22.0}):
+            self.assertEqual(self.observe(), ("", {}))
+        self.count.assert_not_called()
+
+    def test_proceed_at_or_after_the_request_and_unreadable_questions(self):
+        self.approval("Proceed", 20.0)
+        self.assertEqual(self.observe(), ("", {}))
+        self.questions.return_value = ({}, "unknown")
+        self.assertEqual(self.observe(), ("", {}))
+
+    def test_worker_schedule_unit_framed_and_reused_launches_do_not_notify(self):
+        for worker in ({"AGENT_DISPATCH_ATTEMPT_ID": "att-fixture"}, {"AGENT_SESSION_ROLE": "worker"}):
+            with self.subTest(worker=worker), mock.patch.dict(os.environ, worker):
+                self.assertEqual(self.observe(), ("", {}))
+        for route in ({"capability": "unit"}, {"capability": "route-frame"}, {"route_plan": {"decision": "planned"}}):
+            with self.subTest(route=route), mock.patch.dict(self.route, route):
+                self.assertEqual(self.observe(), ("", {}))
+        for receipt in ({"owner_started": False}, {"launches": []}, {"launches": [
+            {**self.started["launches"][0], "receipt": "child_spawned=0\n"}]}):
+            with self.subTest(receipt=receipt), mock.patch.dict(self.started, receipt):
+                self.assertEqual(self.observe(), ("", {}))
+        self.assertEqual(WI.read_start_notice(self.route), {})
 
 
 if __name__ == "__main__":

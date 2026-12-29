@@ -156,10 +156,11 @@ headless:
 # pre-plan notify and gates only after the frame.
 confirmation:
   mode: hybrid
-  # SD-136: user-authored small-work turns use the card; existing peer
-  # envelopes use one `[경로]` notice (stewards cannot approve for the user).
-  # Destructive or external-facing work keeps the card in either case.
-  small_work: notice
+  # SD-136: `card` (the default) or `notice`, sealed into each route. Either
+  # way, user-authored small-work turns use the card and existing peer envelopes
+  # use one `[경로]` notice (stewards cannot approve for the user).
+  # Destructive or external-facing work keeps the card.
+  small_work: card
 
 # SD-122 (9): default permission mode `peer-steward.py start` applies to a
 # newly started child session. `bypass` prepends the per-runtime bypass flag

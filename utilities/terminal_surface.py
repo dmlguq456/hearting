@@ -40,8 +40,11 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from typing import Optional
+
+import process_row
 
 
 _HERE = Path(__file__).resolve().parent
@@ -82,6 +85,8 @@ class Near:
     pane: Optional[str] = None
     workspace: Optional[str] = None
     same_tab: bool = False
+    explicit_beside: bool = False
+    same_cell: bool = False
 
 
 @dataclass
@@ -264,6 +269,9 @@ def pane_surface(pane, *, tmux=None, herdr_session=None):
 def _proc_table():
     """``(pid, group, tty)`` of every live process this user owns, read once."""
     rows = []
+    if sys.platform == "darwin":
+        read = (process_row.row(pid) for pid in process_row.own_pids() or ())
+        return [(row["pid"], row["pgid"], row["tty"]) for row in read if row and row["state"] != "Z"]
     try:
         names = os.listdir("/proc")
     except OSError:
@@ -291,13 +299,14 @@ def _foreground_members(group, tty, table=None):
         if pgrp != group or terminal != tty:
             continue
         try:
-            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-            record = _process(pid)
-            if (not raw.endswith(b"\0") or len(raw) > 65536 or not record
+            words, record = process_row.argv(pid), _process(pid)
+            if words is None or sys.platform != "darwin" and words.pop() != b"":
+                continue  # Linux ends the last word with a NUL; without it the line was cut
+            if (not words or sum(len(word) + 1 for word in words) > 65536 or not record
                     or record[2] != group or record[3] != tty):
                 continue
-            members.append({"pid": pid, "argv": [part.decode("utf-8") for part in raw[:-1].split(b"\0")]})
-        except (OSError, UnicodeError):
+            members.append({"pid": pid, "argv": [word.decode("utf-8") for word in words]})
+        except UnicodeError:
             continue
     return members
 
@@ -370,7 +379,7 @@ def _codex_home():
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
 
-def native_turn(harness, pid, session_id):
+def native_turn(harness, pid, session_id, marks=None):
     """``idle`` | ``working`` | ``blocked`` | ``unknown`` from the runtime's own record.
 
     Claude: its session registry entry for this exact process (PID start) and
@@ -379,14 +388,20 @@ def native_turn(harness, pid, session_id):
     no rollout has no recorded turn and stays unknown. OpenCode: that session's own
     record in its database (V1 messages; OpenCode 2's run record, whose ``idle`` row
     ends a turn), read only while this exact process's TUI selection record still
-    names that session.
+    names that session. ``marks["turn"]`` gets that same read's latest turn (Claude: its
+    status change time; Codex: the turn id; OpenCode: the deciding row), "" for none yet.
     """
+    state, ({} if marks is None else marks)["turn"] = _native_turn_mark(harness, pid, session_id)
+    return state
+
+
+def _native_turn_mark(harness, pid, session_id):
     try:
         import pane_ownership
         if harness == "opencode":
             from fleet.collectors import opencode
             if opencode.session_of_process(pid) != (session_id, "opencode-tui-selection"):
-                return "unknown"
+                return "unknown", None
             import opencode_runtime
             return _opencode_turn(opencode_runtime.read_session_observation(
                 session_id, shell_after_seq=None))
@@ -394,28 +409,29 @@ def native_turn(harness, pid, session_id):
             from fleet.collectors import claude
             record = claude.read_registry(pid) or {}
             live = pane_ownership._process(pid)
-            if (not live or str(record.get("procStart") or "") != live[5]
+            from process_row import same_start
+            if (not live or not same_start(str(record.get("procStart") or ""), live[5])
                     or record.get("sessionId") != session_id):
-                return "unknown"
+                return "unknown", None
             return {"busy": "working", "idle": "idle", "waiting": "blocked"}.get(
-                record.get("status"), "unknown")
+                record.get("status"), "unknown"), record.get("statusUpdatedAt")
         if harness == "codex" and pane_ownership._THREAD_ID_RE.fullmatch(session_id or ""):
             import glob
             from fleet.collectors import codex
             paths = glob.glob(str(_codex_home() / "sessions" / "*" / "*" / "*"
                                   / f"rollout-*-{glob.escape(session_id)}.jsonl"))
             if len(paths) != 1:
-                return "unknown"
+                return "unknown", None if paths else ""
             lifecycle = codex._latest_task_lifecycle(paths[0])
             if lifecycle and lifecycle[0] == "task_started":
-                return "working"
+                return "working", lifecycle[1]
             if lifecycle and lifecycle[0] in {"task_complete", "turn_aborted"}:
                 # The rollout can trail the App Server by a moment, and a queued item starts
                 # right at a turn's end: where the App Server answers, that is still work.
-                return "working" if _codex_server_busy(session_id) else "idle"
+                return ("working" if _codex_server_busy(session_id) else "idle"), lifecycle[1]
     except Exception:
         pass
-    return "unknown"
+    return "unknown", None
 
 
 def _codex_server_busy(thread_id):
@@ -501,7 +517,7 @@ def wait_native(harness, session_id, until=(), timeout_ms=None, *, pane=None, se
 
 
 def _opencode_turn(observed):
-    """One OpenCode session's turn state from ``read_session_observation``.
+    """One OpenCode session's ``(turn state, mark)`` from ``read_session_observation``.
 
     V1: the newest user or assistant message decides. OpenCode 2 records each run
     itself, so its newest user, synthetic, assistant, compaction, shell or ``idle``
@@ -517,36 +533,35 @@ def _opencode_turn(observed):
     unknown.
     """
     if not isinstance(observed, dict) or observed.get("state") != "observed":
-        return "unknown"
+        # An exact session the database does not hold yet has had no turn.
+        return "unknown", "" if isinstance(observed, dict) and observed.get("state") == "missing" else None
     if (observed.get("session") or {}).get("parent_id"):
-        return "unknown"
+        return "unknown", None
     kinds = (("user", "synthetic", "assistant", "compaction", "shell", "idle")
              if observed.get("generation") == "v2" else ("user", "assistant"))
     messages = [row for row in observed.get("messages") or ()
                 if isinstance(row, dict) and row.get("type") in kinds
                 and (row["type"] != "shell" or row.get("status") == "running")]
     if not messages:
-        return "unknown"
+        return "unknown", ""
     latest = messages[-1]
+    mark = latest.get("id") or latest.get("seq")
     if latest["type"] == "idle":
-        return "idle"
+        return "idle", mark
     if latest["type"] != "assistant" or latest.get("has_retry"):
-        return "working"
+        return "working", mark
     if any(isinstance(tool, dict) and tool.get("name") == "question"
            for tool in latest.get("tools") or ()):
-        return "blocked"
+        return "blocked", mark
     finish = latest.get("finish")
     if latest.get("has_error") or (isinstance(finish, str) and finish
                                    and finish not in ("tool-calls", "unknown")):
-        return "idle"
-    return "working"
+        return "idle", mark
+    return "working", mark
 
 
 def _cwd(pid):
-    try:
-        return os.readlink(f"/proc/{pid}/cwd")
-    except OSError:
-        return None
+    return process_row.cwd(pid, 2)
 
 
 def next_cell(layout):
@@ -811,7 +826,7 @@ class TmuxSurface:
     def _target(self, pane):
         """The bare id of a pane on this server; an address naming another server is None."""
         bare, socket = tmux_address(pane)
-        if not bare or (socket and self.socket and _real(socket) != _real(self.socket)):
+        if not bare or (socket and (not self.socket or _real(socket) != _real(self.socket))):
             return None
         return bare
 
@@ -867,6 +882,9 @@ class TmuxSurface:
         return found[0] if found else None
 
     def layout(self, pane):
+        target = self._target(pane)
+        if target is None:
+            return None
         found = self._describe(pane, "#{session_id}", "#{window_id}", "#{window_zoomed_flag}")
         if not found:
             return None
@@ -879,7 +897,7 @@ class TmuxSurface:
         except ValueError:
             return None
         ids = [p["pane_id"] for p in panes]
-        if pane not in ids or len(ids) != len(set(ids)):
+        if target not in ids or len(ids) != len(set(ids)):
             return None
         # Pane rects sit inside borders and status lines, so their union is the grid area.
         # A zoomed window reports overlapping rects; it is irregular, never a grid.
@@ -917,15 +935,20 @@ class TmuxSurface:
             return False
         try:
             pid = int(found[0])
-            stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            if int(stat[5]) != pid:
-                return False
-        except (OSError, ValueError, IndexError):
+        except ValueError:
+            return False
+        if (process_row.row(pid) or {}).get("tpgid") != pid:
             return False
         lines = [line.rstrip() for line in (self._tmux("capture-pane", "-p", "-t", self._target(pane))
                                             or "").splitlines()
                  if line.strip()]
         return bool(lines) and _PROMPT_LINE.search(lines[-1]) is not None
+
+    def listed(self, pane):
+        """Whether this server lists ``pane`` now; None when it does not answer for it."""
+        target = self._target(pane)
+        rows = self._rows(1, "list-panes", "-a", "-F", "#{pane_id}") if target else None
+        return None if rows is None else [target] in rows
 
     def _created(self, out, avoid):
         pane = (out or "").strip()
@@ -1090,6 +1113,13 @@ class TmuxSurface:
             # native runtime and session behind it (the pane's seat).
             harness, pid = seat["harness"], seat["native_pid"]
             session_id = "" if seat["sid"] == "-" else seat["sid"]  # "-": no session selected
+            if seat["sid"] == "-" and harness == "claude":
+                # Claude's seat is '-' only until its start hook reaches the host: its own
+                # record names the session meanwhile, and without one there is no agent yet,
+                # as before the seat was published at start (a start waits for its session).
+                session_id = _process_session(harness, pid, pane, self)
+                if not session_id:
+                    return {"error": {"code": "agent_not_found"}}
         else:
             harness, pid = found
             session_id = _process_session(harness, pid, pane, self)
@@ -1179,6 +1209,9 @@ class TmuxSurface:
                     break
 
     def tidy_snapshot(self, pane):
+        target = self._target(pane)
+        if target is None:
+            raise _TidyError("pane-snapshot-unconfirmed")
         found = self._describe(pane, "#{session_id}", "#{window_id}", "#{window_zoomed_flag}",
                                "#{window_width}", "#{window_height}", "#{window_layout}",
                                "#{window_name}", "#{session_name}", "#{pane-border-status}")
@@ -1211,7 +1244,7 @@ class TmuxSurface:
                   "identity": identity, "names": (session_name, name),
                   "active": active.strip() if active is not None else None,
                   "tabs": {t["tab_id"] for t in tabs or []}, "original_layout": original}
-        if (pane not in identity or len(focus) != 1 or active is None or tabs is None
+        if (target not in identity or len(focus) != 1 or active is None or tabs is None
                 or any(not re.fullmatch(r"%[0-9]+", p["pane_id"]) for p in panes)):
             raise _TidyError("pane-snapshot-unconfirmed")
         if not layout["zoomed"]:
@@ -1274,32 +1307,43 @@ def _tab_cell(surface, layout):
     return _empty_shell(surface, layout["panes"])
 
 
-def place(surface, pane=None, workspace=None, *, same_tab=False):
+def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside=False, same_cell=False):
     """``(action, target, direction)`` or None when the inventory cannot be trusted.
 
     Fill the reference tab, then the newest other tab of its workspace, then add a tab.
     With only a workspace, reuse an empty shell or add a tab; nobody's pane is split.
-    ``same_tab`` keeps placement inside the reference tab while it holds fewer than four
-    panes: with no grid cell or empty shell left, split the reference pane itself. A tab
-    of four or more never gets a fifth: it falls through to another tab, then a new one.
+    ``same_tab`` (a start borrowing the caller's pane as its reference) keeps
+    placement inside the reference tab while it holds fewer than four panes:
+    with no grid cell or empty shell left, split the reference pane itself. A
+    tab of four or more takes no fifth from such a start.
+    ``explicit_beside`` (the caller named ``--beside``) is the exception: it
+    keeps placement inside the named pane's tab however full that tab already
+    is, splitting the reference pane itself rather than leak into another tab
+    (12-13: a beside start landing in a fresh tab broke the same-place rule
+    and cost a manual pane move).
+    ``same_cell`` (a seat handoff) always splits the reference pane, even past a
+    free cell: when that pane closes, the new one is left with exactly its cell.
     """
     if pane is None:
         panes = surface.panes(workspace)
         if not panes:
             return None
         return _empty_shell(surface, reversed(panes)) or ("tab", workspace, None)
+    target_pane = surface._target(pane) if isinstance(surface, TmuxSurface) else pane
+    if target_pane is None:
+        return None
     layout = surface.layout(pane)
     if layout is None:
         return None
-    found = _tab_cell(surface, layout)
+    found = None if same_cell else _tab_cell(surface, layout)
     if found:
         return found
-    if same_tab and len(layout["panes"]) < 4:
-        rect = next((p.get("rect") for p in layout["panes"] if p.get("pane_id") == pane), None)
+    if same_cell or explicit_beside or (same_tab and len(layout["panes"]) < 4):
+        rect = next((p.get("rect") for p in layout["panes"] if p.get("pane_id") == target_pane), None)
         keys = ("x", "y", "width", "height")
         if not isinstance(rect, dict) or any(type(rect.get(k)) is not int for k in keys):
             return None
-        return "split", pane, "right" if rect["width"] >= 2 * rect["height"] else "down"
+        return "split", target_pane, "right" if rect["width"] >= 2 * rect["height"] else "down"
     workspace = layout["workspace_id"]
     tabs = surface.tabs(workspace)
     if tabs is None:
@@ -1763,7 +1807,10 @@ def tidy_panes(*, near=None, tab=None):
                 if base.get("zoomed"):
                     raise _TidyError("pane-tab-zoomed")
                 result.panes = [p["pane_id"] for p in _reading(base)]
-                desired = _tidy_order(base, near.pane)
+                caller = surface._target(near.pane) if isinstance(surface, TmuxSurface) else near.pane
+                if caller is None:
+                    raise _TidyError("pane-caller-unconfirmed")
+                desired = _tidy_order(base, caller)
                 cells = _grid_cells(base["area"], len(desired), int(surface.name == "tmux"))
                 if _grid_matches(base, cells) and desired == result.panes:
                     return result
@@ -1845,7 +1892,8 @@ def open_pane(argv=None, *, launch=None, title=None, labels=None, group="session
     if not workspace:
         return PaneResult(surface.name, None, "none", ["pane-layout-unavailable"], command)
     with workspace_lock(surface, workspace):
-        found = place(surface, near.pane, near.workspace, same_tab=near.same_tab)
+        found = place(surface, near.pane, near.workspace, same_tab=near.same_tab,
+                      explicit_beside=near.explicit_beside, same_cell=near.same_cell)
         if found is None:
             return PaneResult(surface.name, None, "none", ["pane-layout-unavailable"], command)
         action, target, direction = found

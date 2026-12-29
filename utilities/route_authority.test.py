@@ -592,7 +592,17 @@ class Case2SealedPinTest(unittest.TestCase):
         self.assertEqual(RA.pinned_launch_harness(self.ROUTE, worker_type="owner", requested="claude",
                                                   available=lambda harness: False), ("claude", None))
         self.assertEqual(RA.sealed_pin_harness(self.ROUTE, worker_type="stage"), "codex")
-        self.assertEqual(RA.PIN_TARGETS, ("owner", "frame", "worker"))
+        self.assertEqual(RA.PIN_TARGETS, ("owner", "frame", "worker", "review"))
+
+    def test_review_pin_overrides_worker_only_for_review_and_is_inherited(self):
+        route = {"selection_pins": {"worker": {"harness": "claude"}, "review": {"harness": "codex"}}}
+        for kind, expected in (("stage", "claude"), ("review", "codex"), ("owner", None)):
+            self.assertEqual(RA.sealed_pin_harness(route, worker_type=kind), expected)
+        self.assertEqual(RA.pinned_launch_harness(route, worker_type="review", requested="claude",
+                                                  available=lambda _: True), ("codex", "claude"))
+        self.assertEqual(RA.selection_pin_rows(route)["review"]["harness"], "codex")
+        del route["selection_pins"]["review"]
+        self.assertEqual(RA.sealed_pin_harness(route, worker_type="review"), "claude")
 
     def test_the_pin_is_part_of_the_route_identity_and_the_replacement_harness_is_fixed(self):
         repinned = {"selection_pins": {"owner": {"harness": "claude"}, "worker": {"harness": "codex"}}}
@@ -640,6 +650,16 @@ class OwnerPinChangeTest(unittest.TestCase):
                                     pin={"harness": harness, "model": None, "effort": None},
                                     by={"harness": "codex", "session_id": "codex-sid"}, source="unattributed",
                                     tuples=self.probed if harness == "claude" else [], candidates=[], **extra)
+
+    def test_review_change_is_recorded_and_effective_on_next_launch(self):
+        row = RA.record_pin_change(self.route, target="review",
+                                   pin={"harness": "claude", "model": None, "effort": None},
+                                   by={"harness": "codex", "session_id": "parent"},
+                                   source="unattributed", tuples=self.probed, candidates=[])
+        self.assertEqual(row["target"], "review")
+        self.assertEqual(RA.sealed_pin_harness(self.route, worker_type="review"), "claude")
+        self.assertEqual(RA.sealed_pin_harness(self.route, worker_type="stage"), "codex")
+        self.assertEqual(RA.selection_pin_rows(self.route)["review"]["harness"], "claude")
 
     def test_nothing_recorded_is_the_sealed_route_itself(self):
         self.assertIs(RA.route_in_force(self.route), self.route)
@@ -708,7 +728,9 @@ class OwnerPinChangeTest(unittest.TestCase):
         return {"HOME": str(base / "home"), "XDG_STATE_HOME": str(base / "xdg"),
                 "HARNESS_STATE_ROOT": str(base / "state"), "AGENT_PEER_LEDGER_ROOT": str(base / "peer"),
                 "AGENT_DISPATCH_JOBS": str(base / "state" / "jobs.log"), "HERDR_PANE_ID": "wB:p99",
-                "PATH": os.environ.get("PATH", "")}
+                "PATH": os.environ.get("PATH", ""),
+                # Without the runner's bytecode folder a child writes into the checkout's __pycache__.
+                "PYTHONPYCACHEPREFIX": sys.pycache_prefix or ""}
 
     def start_pin(self, values, *, caller=("codex", "codex-sid"), owner_parent="codex-sid", probed=None):
         router = _load("route_authority_capability_route", "utilities/capability-route.py")
@@ -725,6 +747,15 @@ class OwnerPinChangeTest(unittest.TestCase):
              patch_split(router, "_compose_readiness", return_value=probe) as readiness:
             result = router._change_pins(self.route, Path(self.temp.name) / "jobs.log", values)
         return result, readiness
+
+    def test_start_review_pin_probes_records_and_applies_immediately(self):
+        result, readiness = self.start_pin(["review=claude"], probed=[_tuple("codex", "claude")])
+        self.assertTrue(result["changed"])
+        self.assertEqual(readiness.call_args.args[2], "codex")
+        self.assertEqual(readiness.call_args.args[3], ["claude"])
+        self.assertEqual(RA.pin_changes(self.route)[-1]["target"], "review")
+        self.assertEqual(RA.sealed_pin_harness(self.route, worker_type="review"), "claude")
+        self.assertEqual(RA.sealed_pin_harness(self.route, worker_type="stage"), "codex")
 
     def test_start_pin_probes_the_new_owner_and_records_the_change(self):
         result, readiness = self.start_pin(["owner=claude"])
@@ -2586,6 +2617,16 @@ class U7RuntimeEndRuleTest(unittest.TestCase):
         choice = RA.decide_continuation(action="owner", status="running", metadata=self.OWNER,
             facts={"process": SimpleNamespace(state="live", reason="pid"), "reachable": True})
         self.assertEqual((choice.allowed, choice.state, choice.next_action), (True, "running", "handback"))
+
+    def test_runtime_dead_owner_without_a_verdict_is_not_an_answer_wait(self):
+        # The runtime ended under this owner; it issued no FAIL/BLOCKED of its
+        # own, so `start` must not be told "owner-failed, a person decides".
+        # The replacement path (or its settlement wait) carries the answer.
+        choice = RA.decide_continuation(action="owner", status="done", metadata=self.OWNER, facts={})
+        self.assertEqual((choice.state, choice.reason), ("settle", "owner-settlement-pending"))
+        answered = RA.decide_continuation(action="owner", status="done", metadata=self.OWNER,
+            facts={"answered": True})
+        self.assertEqual((answered.allowed, answered.state), (True, "continue"))
 
     def test_readable_result_or_unlaunched_or_cancelled_not_resumed(self):
         for change in ({"note": "dead-worker-blocked", "failure_class": "blocked"},

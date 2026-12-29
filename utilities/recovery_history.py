@@ -12,6 +12,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from dispatch_contract_roots import same_registry
 from replica_batch_contract import DIGEST, ReplicaBatchContractError, build_manifest, verify_manifest
 
 INPUT_SCHEMA = "automatic-parallel-input-v1"
@@ -225,7 +226,7 @@ def read_batch_input(jobs, rows, *, source_route=None, group=None, prompt=None, 
         if node_ids is not None and {member["route_node"] for member in payload["manifest"]["members"]} != set(node_ids):
             raise RecoveryHistoryError("batch-prior-binding-drift", "node census")
         return payload
-    if payload.get("schema") != INPUT_SCHEMA or payload.get("jobs") != str(Path(jobs).resolve()):
+    if payload.get("schema") != INPUT_SCHEMA or not same_registry(payload.get("jobs"), jobs):
         raise RecoveryHistoryError("replacement-batch-input-unproven")
     try:
         manifest, actual, legs = verify_manifest(payload.get("manifest"))

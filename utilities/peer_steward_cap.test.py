@@ -113,6 +113,17 @@ class GrantFixture(unittest.TestCase):
         patcher = mock.patch.dict(sys.modules, {"steward_check": self.check})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # 12-09: the limit counts only sessions seen open. A class that sets SEEN_OPEN sees every
+        # Claude session it set up open in Claude's census, less those in ``self.closed``.
+        self.closed = set()
+        if self.SEEN_OPEN:
+            import claude_process_identity
+            patcher = mock.patch.object(claude_process_identity, "claude_session_census", side_effect=lambda *a, **k: (
+                True, {row.session_id for row in self.rows if row.harness == "claude"} - self.closed, set()))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    SEEN_OPEN = False
 
     def session(self, sid, cwd, harness="claude"):
         self.rows.append(SimpleNamespace(harness=harness, session_id=sid, cwd=str(cwd)))
@@ -135,14 +146,15 @@ class GrantFixture(unittest.TestCase):
 
 
 class GrantLimitTest(GrantFixture):
+    SEEN_OPEN = True
+
     def test_limited_names_only_counted_holders_and_never_shows_seat_hash(self):
         holders = [dict(name=name, harness='claude', session_id=name, counted=counted,
                         seat_key='0123456789abcdef', liveness=live)
-                   for name, counted, live in (('current', True, 'live'),
-                       ('uncertain', True, 'unknown'), ('ended', False, 'ended'),
-                       ('prior-seat', False, 'unknown'))]
+                   for name, counted, live in (('current', True, 'live'), ('also-open', True, 'live'),
+                       ('uncertain', False, 'unknown'), ('ended', False, 'ended'))]
         line = peer_message.format_steward_limited(dict(holders=holders, counted=2, limit=2))
-        self.assertIn('holders=current,uncertain limit=2', line.splitlines()[0])
+        self.assertIn('holders=current,also-open limit=2', line.splitlines()[0])
         self.assertNotIn('0123456789abcdef', line)
         self.assertNotIn('seat=', line)
 
@@ -161,7 +173,7 @@ class GrantLimitTest(GrantFixture):
         line = peer_message.format_steward_limited(result)
         self.assertTrue(line.startswith("steward=limited repo=alpha holders="), line)
         self.assertIn("limit=2", line)
-        self.assertIn("liveness=unknown", line)
+        self.assertIn("liveness=live", line)
         self.assertIn("last_activity=", line)
         self.assertIn("steward off", line)
 
@@ -204,6 +216,7 @@ class GrantLimitTest(GrantFixture):
 
     def test_ended_holder_frees_a_slot_and_revival_only_marks_over_limit(self):
         self.fill("s1", "s2")
+        self.closed.add("s1")
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
         dead.wait()
         sessions = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions"
@@ -212,7 +225,8 @@ class GrantLimitTest(GrantFixture):
         record.write_text(json.dumps({"pid": dead.pid, "sessionId": "s1"}), encoding="utf-8")
         self.session("s3", self.primary)
         self.assertEqual(self.grant("s3")["status"], "granted")
-        record.unlink()                                  # s1 is no longer proven ended
+        record.unlink()                                  # s1 is no longer proven ended ...
+        self.closed.discard("s1")                        # ... and is seen open again (resumed)
         census = fleet_steward.repo_supervision(
             repository_key=fleet_steward._repository_key(str(self.primary)))
         self.assertEqual((census["counted"], census["over_limit"]), (3, True))
@@ -261,6 +275,8 @@ class GrantLimitTest(GrantFixture):
 
 
 class ConcurrentGrantTest(GrantFixture):
+    SEEN_OPEN = True
+
     def test_simultaneous_grants_never_pass_the_limit(self):
         self.session("s0", self.primary)
         self.assertEqual(self.grant("s0")["status"], "granted")
@@ -300,6 +316,8 @@ class ConcurrentGrantTest(GrantFixture):
 
 
 class SettingsConsumptionTest(GrantFixture):
+    SEEN_OPEN = True
+
     def test_limit_read_back_from_the_settings_file(self):
         self.settings(limit=3)
         for sid in ("s1", "s2", "s3"):
@@ -320,6 +338,8 @@ class SettingsConsumptionTest(GrantFixture):
 
 
 class PeerStewardWiringTest(GrantFixture):
+    SEEN_OPEN = True
+
     def identity(self, sid, harness="claude"):
         return mock.patch.object(peer_steward, "_current_session_identity",
                                  return_value=(sid, harness))
@@ -387,6 +407,153 @@ class PeerStewardWiringTest(GrantFixture):
             with contextlib.redirect_stdout(io.StringIO()) as out, self.identity("s1"):
                 self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="check")), 1)
         self.assertEqual(out.getvalue().strip(), "steward-check=unavailable reason=module-missing")
+
+    def test_failed_check_registration_writes_no_marker_fleet_could_show(self):
+        """Scene 10: on screen a steward always has its check; a failed registration leaves none."""
+        spec = importlib.util.spec_from_file_location("steward_check", _HERE / "steward_check.py")
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        import peer_obligations
+        self.session("s1", self.primary)
+        self.session("kid", self.primary, harness="codex")
+        kid = {"harness": "codex", "session_id": "kid", "name": "kid"}
+
+        def screen():
+            rows = list(self.rows)
+            return ([t["session_id"] for t in fleet_steward.role_targets("claude", "s1", sessions=rows)],
+                    fleet_steward.role_flag("claude", "s1", sessions=rows))
+
+        with mock.patch.dict(sys.modules, {"steward_check": real}):
+            with mock.patch.object(peer_obligations.ObligationStore, "create",
+                                   side_effect=OSError(28, "No space left on device")):
+                result = self.grant("s1", source="watch", to=kid, steward_seat=None)
+            self.assertEqual((result["status"], result["written"], result["reason"]),
+                             ("unavailable", False, "check-registration-failed"))
+            self.assertFalse(self.marker_exists("s1"))
+            self.assertEqual(screen(), ([], False))
+            # The next grant, once the store writes again, puts the check on, then the marker.
+            self.assertEqual(self.grant("s1", source="watch", to=kid, steward_seat=None)["status"], "granted")
+            self.assertEqual(real._store().get(real.duty_id("claude", "s1"))["state"], "pending")
+            self.assertEqual(screen(), (["kid"], True))
+
+    def test_a_stale_or_unreadable_check_record_gives_way_and_a_passing_failure_says_so(self):
+        """No stored check record refuses the role for good; a passing failure is one line."""
+        spec = importlib.util.spec_from_file_location("steward_check", _HERE / "steward_check.py")
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        import peer_obligations
+        from harness_capabilities import parent_completion
+        self.session("s1", self.primary)
+        self.session("kid", self.primary, harness="codex")
+        kid = {"harness": "codex", "session_id": "kid", "name": "kid"}
+        with mock.patch.dict(sys.modules, {"steward_check": real}):
+            store, duty = real._store(), real.duty_id("claude", "s1")
+            for stale in ("another-intent", "unreadable"):
+                with self.subTest(stale=stale):
+                    store._record_path(duty).unlink(missing_ok=True)
+                    if stale == "another-intent":  # e.g. written before a carrier was renamed
+                        store.create(duty, real.DUTY_KIND, {"harness": "claude", "session_id": "s1"},
+                                     {"carrier": "renamed-carrier", "schema": 1})
+                    else:
+                        store._record_path(duty).write_text("{", encoding="utf-8")
+                    self.assertTrue(self.grant("s1", source="watch", to=kid, steward_seat=None)["written"])
+                    record = store.get(duty)
+                    self.assertEqual((record["state"], record["intent"]["carrier"]),
+                                     ("pending", parent_completion("claude")["carrier"]))
+                    self.assertEqual(fleet_steward.role_flag("claude", "s1", sessions=list(self.rows)), True)
+            # A passing store failure refuses the grant; `watch`/`wait` and `start` say so.
+            peer_message.steward_marker_path("claude", "s1").unlink()
+            with mock.patch.object(peer_obligations.ObligationStore, "create", side_effect=OSError(28, "full")), \
+                    mock.patch.object(peer_steward, "_current_session_identity", return_value=("s1", "claude")), \
+                    mock.patch.object(peer_steward, "_record"), contextlib.redirect_stderr(io.StringIO()) as err:
+                peer_steward._mark_observed("codex", "kid", "kid", steward_seat=None)
+                peer_steward._mark_started(SimpleNamespace(kind="codex", name="kid", pane=None,
+                                                           cwd=str(self.primary)), "kid", "bypass")
+            self.assertEqual(err.getvalue().splitlines(),
+                             ["steward=unavailable reason=check-registration-failed"] * 2)
+            self.assertFalse(self.marker_exists("s1"))
+
+    def test_steward_on_and_watch_replace_a_check_record_this_code_cannot_read(self):
+        """As before #2202: an oversized, other-schema or broken check record gives way to a new
+        one and `steward on` and `watch` go on. A read failing with an I/O error keeps the file
+        and refuses only that grant."""
+        spec = importlib.util.spec_from_file_location("steward_check", _HERE / "steward_check.py")
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        import peer_obligations
+        from harness_capabilities import parent_completion
+        self.session("s1", self.primary)
+        kid = {"harness": "codex", "session_id": "kid", "name": "kid"}
+        with mock.patch.dict(sys.modules, {"steward_check": real}), \
+                mock.patch.object(peer_steward, "_ensure_steward_runner"):
+            store, duty = real._store(), real.duty_id("claude", "s1")
+            path = store._record_path(duty)
+            self.assertTrue(self.grant("s1", source="watch", to=kid, steward_seat=None)["written"])
+            good = store.get(duty)
+            for case, body in (("oversized", json.dumps({**good, "observation": {"pad": "x" * (130 * 1024)}})),
+                               ("another-schema", json.dumps({**good, "schema_version": good["schema_version"] + 1})),
+                               ("broken", "{")):
+                for how in ("steward on", "watch"):
+                    with self.subTest(case=case, how=how):
+                        path.write_text(body, encoding="utf-8")
+                        if how == "steward on":
+                            with self.identity("s1"), contextlib.redirect_stdout(io.StringIO()) as out:
+                                self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="on")), 0)
+                            self.assertIn("steward=on harness=claude session_id=s1", out.getvalue())
+                        else:
+                            self.assertTrue(self.grant("s1", source="watch", to=kid, steward_seat=None)["written"])
+                        record = store.get(duty)
+                        self.assertEqual((record["state"], record["intent"]["carrier"]),
+                                         ("pending", parent_completion("claude")["carrier"]))
+            body = path.read_text(encoding="utf-8")
+            read_record, read_bytes = peer_obligations._read_record, Path.read_bytes
+
+            def failing_record(target):
+                if Path(target) == path:
+                    raise peer_obligations.ObligationError("peer-obligation-record-invalid")
+                return read_record(target)
+
+            def failing_bytes(target):
+                if target == path:
+                    raise OSError(5, "Input/output error")
+                return read_bytes(target)
+            with mock.patch.object(peer_obligations, "_read_record", side_effect=failing_record), \
+                    mock.patch.object(Path, "read_bytes", autospec=True, side_effect=failing_bytes), \
+                    self.identity("s1"), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="on")), 1)
+            self.assertEqual(out.getvalue().splitlines(),
+                             ["steward=unchanged harness=claude session_id=s1 reason=check-registration-failed"])
+            self.assertEqual(path.read_text(encoding="utf-8"), body)
+
+    def test_steward_on_that_cannot_put_its_check_on_says_why(self):
+        """A failed check registration leaves `steward on` off and names the reason."""
+        spec = importlib.util.spec_from_file_location("steward_check", _HERE / "steward_check.py")
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        import peer_obligations
+        self.session("s1", self.primary)
+        with mock.patch.dict(sys.modules, {"steward_check": real}), self.identity("s1"), \
+                mock.patch.object(peer_obligations.ObligationStore, "create", side_effect=OSError(28, "full")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="on")), 1)
+        self.assertEqual(out.getvalue().splitlines(),
+                         ["steward=unchanged harness=claude session_id=s1 reason=check-registration-failed"])
+        self.assertFalse(self.marker_exists("s1"))
+
+    def test_steward_on_whose_marker_write_raises_names_that_error(self):
+        """No session row: the grant notes `repository-unknown`, then the write itself fails."""
+        marker, replace = peer_message.steward_marker_path("claude", "s1"), os.replace
+
+        def full(source, target, *args, **kwargs):
+            if Path(target) == marker:
+                raise OSError(28, "full")
+            return replace(source, target, *args, **kwargs)
+        with self.identity("s1"), mock.patch.object(peer_message.os, "replace", side_effect=full), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(peer_steward.cmd_steward(SimpleNamespace(state="on")), 1)
+        self.assertEqual(out.getvalue().splitlines(),
+                         ["steward=unchanged harness=claude session_id=s1 reason=error:OSError"])
+        self.assertFalse(self.marker_exists("s1"))
 
     def test_steward_check_command_delegates_to_the_schedule_module(self):
         with self.identity("s1"):

@@ -2,3 +2,5 @@
 AXIS=routing
 MAX_TURNS=30
 TIMEOUT=1200
+MECHANISMS="16"
+ANSWER_CARD=analyze-project

@@ -88,6 +88,22 @@ def _eight_marks_delta(expected_cells):
     return expected_cells
 
 
+def _stage_count_delta(expected_cells):
+    """The approved 2026-12-01 delta (one count on every screen): a card's owner line writes the route's stage count as
+    every route display does (``session_line.stage_at``: the stage that matters now, by its place), where the reference
+    wrote how many stages were done. Only the digit before ``/`` after a stage strip moves; every other cell is as captured."""
+    import re
+    from tools.fleet.session_line import stage_at
+    states = {"✓": "done", "●": "active", "✕": "failed", "·": "todo"}
+    for row in expected_cells:
+        text = "".join(str(cell[0] or " ")[:1] for cell in row)
+        for match in re.finditer(r"([✓●✕·]+) (\d)/(\d)\b", text):
+            at = stage_at([{"st": states[glyph]} for glyph in match.group(1)])
+            if len(match.group(1)) == int(match.group(3)) and at + 1 < 10:
+                row[match.start(2)][0] = str(at + 1)
+    return expected_cells
+
+
 def _lane_region(vm, boxes):
     """Every cell a side lane or its two labels paint, in screen coordinates."""
     cells = set()
@@ -213,11 +229,9 @@ class PeerPaneReference(unittest.TestCase):
                     expected_cells = _expand(expected["cells"])
                     # The pane slice includes the shared key guide. Apply the
                     # same exact, approved scroll-help delta as the full oracle.
-                    from tools.fleet.tests.test_explorer_oracle import normalize_new_tree_viewport_row
-                    expected_cells, expected_full_hits = normalize_new_tree_viewport_row(
-                        [[list(cell) for cell in row] for row in frame.cells], expected_cells,
-                        [[hit.y, hit.x0, hit.x1, list(hit.action)] for hit in frame.hits],
-                        expected["hits"], frame.tree_scroll)
+                    from tools.fleet.tests.test_explorer_oracle import normalize_help_row
+                    expected_cells = normalize_help_row(
+                        [[list(cell) for cell in row] for row in frame.cells], expected_cells)
                     expected_cells = [row[SEPARATOR:] for row in expected_cells[5:]]
                     expected_cells = _lane_gutter_delta(frame, vm, expected_cells)
                     expected_cells = _arrow_glyph_delta(expected_cells)
@@ -225,8 +239,9 @@ class PeerPaneReference(unittest.TestCase):
                     expected_cells = _links_words_delta(frame, expected_cells)
                     expected_cells = _stage_cyan_delta(actual_cells, expected_cells)
                     expected_cells = _eight_marks_delta(expected_cells)
+                    expected_cells = _stage_count_delta(expected_cells)
                     expected_hits = [[hit[0] - 5, hit[1] - SEPARATOR, hit[2] - SEPARATOR, hit[3]]
-                                     for hit in expected_full_hits
+                                     for hit in expected["hits"]
                                      if hit[0] >= 5 and hit[1] >= SEPARATOR]
                     if actual_cells != expected_cells:
                         mismatch = next(((row, col, expected_cells[row][col], actual_cells[row][col])
@@ -509,11 +524,11 @@ def _fleet_mesh(dst="d4", owners=True, clear=False):
                  "context": 40, "window": 1.0}
                 for index, (tag, steward) in enumerate(hearting)]
     sessions.append({"tag": "a7", "harness": "claude", "title": "SR ModelA eval",
-                     "state": "idle", "repo": "SR_ModelA_SD", "context": 30, "window": 1.0})
+                     "state": "idle", "repo": "ProjectA_SD", "context": 30, "window": 1.0})
     values["sessions"] = sessions
     values["peer_nodes"] = [
         ["hearting", [["50", "e2"], ["1f", "79"], ["8b"], ["d5"], ["d4"], ["d7"]]],
-        ["SR_ModelA_SD", [["a7"]]],
+        ["ProjectA_SD", [["a7"]]],
     ]
     links = [[["50", "claude"], ["e2", "claude"], "steer", "1m ago", "n"],
              [["e2", "claude"], ["50", "claude"], "steer", "2m ago", "n"],

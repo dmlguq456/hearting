@@ -4,19 +4,10 @@ User-facing artifacts follow `<agent-home>/roles/response-policy.md`: explicit t
 
 ## Argument Parsing
 
-### `--mode` — required
-
-- `--mode dev` — development pipeline; default when omitted.
-- `--mode debug` — runtime-error diagnosis and fix.
-- `--mode audit` — whole-codebase or application inspection, parallel review, triage, low-risk verified corrections, and flags for risky findings. See `Pipeline: Mode audit`.
-- Omitted → use `dev` and warn once in the user's communication language.
-- Invalid value → report the error and stop.
-
 ### `--from <step>`
 
-- dev supports `plan`, `refine`, `execute`, `test`, and `report`.
+- Supports `plan`, `refine`, `execute`, `test`, and `report`.
 - `plan` = Step 1 code-plan; `refine` = Step 2 code-refine and review memos; `execute` = Step 3; `test` = Step 4; `report` = Step 5.
-- debug does not support resume and always starts with diagnosis. Warn and ignore `--from` when combined with debug.
 
 ### `--intensity <level>`
 
@@ -50,16 +41,16 @@ High-stakes wording may justify raising intensity to strong, thorough, or advers
 
 Default false. The orchestrator must not add this flag unless the original request explicitly includes it or an equivalent signal such as `"사용자 검토 끼워"` or `"memo 추가하게 멈춰줘"`.
 
-In dev mode, pause after review or failure memos are written and before code-refine:
+Pause after review or failure memos are written and before code-refine:
 
 1. Do not invoke code-refine.
 2. Set plan frontmatter `user_refine: true` and `paused_at_stage: refine`.
-3. Report the memo path and localized resume instruction: `/autopilot-code --mode dev --from refine <plan-name>`.
+3. Report the memo path and localized resume instruction: `/autopilot-code --from refine <plan-name>`.
 4. Exit without writing `pipeline_summary.md`; pause is not a terminal state.
 
-Debug normally skips research review, so ignore the flag with one warning. On `--from refine`, skip Step 1 and invoke code-refine, then continue. Preserve `user_refine` from canonical plan frontmatter when the flag is absent on resume.
+On `--from refine`, skip Step 1 and invoke code-refine, then continue. Preserve `user_refine` from canonical plan frontmatter when the flag is absent on resume.
 
-After removing flags, remaining text is the task description, plan name, or error description. For dev resume at Step 2 or later, it must identify a plan rather than a new task.
+After removing flags, remaining text is the task description, plan name, or error description. For a resume at Step 2 or later, it must identify a plan rather than a new task.
 
 ## Decision Defaults
 
@@ -74,9 +65,9 @@ The pipeline pauses only for genuine ambiguity or an explicit user-refine reques
 | Existing active plan | Always ask whether to resume or create a new plan. |
 | Existing done or failed plan | Create a new plan and reference the old one. |
 | Existing partial plan | Create a new plan for `failed_steps`. |
-| Debug diagnosis unambiguous | Proceed automatically. |
-| Debug diagnosis ambiguous | Always list candidates and ask which to investigate. |
-| Debug verification fails | Reverse only clearly attributable failed-fix edits recorded in the dev log; preserve unrelated or ambiguous state and report what remains. |
+| Root cause clear | Proceed automatically. |
+| Several causes remain plausible | Always list candidates and ask which to investigate. |
+| Fix verification fails | Reverse only clearly attributable failed-fix edits recorded in the dev log; preserve unrelated or ambiguous state and report what remains. |
 | Environment issue | Report repair steps; do not edit code. |
 
 Record actual pauses in the summary's Decision Points table. Do not log every automatic branch as a gated decision.

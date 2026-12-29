@@ -1,0 +1,17 @@
+{
+ "counts": {
+  "batch": 960,
+  "rank": 36,
+  "select": 4320,
+  "stage": 1920
+ },
+ "note": "Choices of the pre-change selectors over allocation_reason.test.py's matrix (pick|band|order|promoted for select; order for rank/stage; leg harnesses for batch).",
+ "schema": 1,
+ "source": "0116a0c646a53b20da3b32dffb74b907139b0b51",
+ "tables": {
+  "batch": "eNrlVksSxSAI23tNDpAtx3/1fSoiTAV19WZYZDIVJE0zJS50FQpRYTRMDn9h5gLUkrgeMcvrw7Wi+Dt3wJ9ZBh76yPuA7X3R43uWxDP7uv1/uqmzkofQFhM6yx1lH1NDUyts0hmWnponzUd17vaV939X8+qNycFBP7v9/8zPpoaNpwFHdZb7pvysvL3o511zp/Z1viMvn9Uz7W5OzhzN55A+OT972dLlzEI+z+gW1Xm7r9I6z+fzY1Yn9qXg/8YuPufndRzN5yM8nPd+gE/6fJl/8PMp/gX9dlNk",
+  "rank": "eNpL5kpGhxVcFTASgoBsGMrnqshP5soHsvOBEjCcnF8Bx2AlQFFMBABt9CBG",
+  "select": "eNrtnMtugzAQRff9l0jNN3lbiYiVF3x8gYQmLVA/NHbGnrMCTsKVn+NxCNdNt8n56fPDLSfb8RX4+ejdf8AJaIRF62iE6xIW7UmDfkmtHOAdIKNvARWAlvhBHJNfs1n30TCbBwEMJRO2yiE354btbDhG623D8v1hPhueSqEbs7XWz/yvb90/8+/VOrjxDB1Uu7BWXNu7mlr0Y5rWQR3PKhREhbWy5S1oxc2hDlDOuG+oXHHhMS7mSGoRVzPi6poKCbWXpFaw7c/CUDmthLY/qLY9rbgxkdCPQlqq24t8QlgrTr6+VnYdJeNqmXIFtXLKldD2TnBuK9w/JuRMVbWyk1OjWvRjRlEfs/xrHwFAjSAzvwN0jrTGL+JqH7+T049omc0LyRRAf5FkLOy8XPJzm/9FAgBxf6gZlz/UXAG6wKOjADoB8YM4BoiPY4xT5gsA0DB4bjXH/e4T1AhaT/yw9iyoXcSvjb08X2ZEdzMfWWFYH0EgkHiec92voiCjSOv4slAu/Ex0+rvgI4KvGxo9zltbGiuYj5fpMnFZ7pJ1nHUcjcSOInrUuSRPURof8aeS9VFJaC9JLd5vaV5L67hHq5jnomv13UgLWqRt7FvN71vxG+vDB+3HFykK3Be6pFvQyNMgryLfw7+iHS32q/iaoUWcQIt9NPto9tFSz1lYv9vwxdre9AGoAuRVneR7+BkAAPhdAAAFwOvuictyl4w7fKsA8es40YO4hA8V5hX4bIDwvQExH0Ejz0/rPj8dN2PscXIAXYBI0IfvE88ttQFGaBfoG3gNEtk=",
+  "stage": "eNrtV0EOgCAMu/PNPaDXPV8T4kFFkDGHCY0xyyyM0bAORRNEk2SjkrC/cvpYxGpezbSi1EZG5iLk5WEessWBIsN4hytyOEjZv85vxiv5rfET8yN/o/zZjLUWWjGtnrUunzzyYov5Ti39dNzb+yKXtXkZ0+8QfR7R78n5kT/2N/a3uP7mrsfXp+u/JXb9Nfbfp7fuetmZT1FfJ+azOj9faWBP/fgoq2197v98vqD1+0w0fjv/+BdO/sgf+SN/5I/8GfANFjnlbw=="
+ }
+}

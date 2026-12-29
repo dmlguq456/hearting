@@ -53,12 +53,7 @@ Read `00_init/asset_inventory.md`. Summarize the current token and component sty
 
 ### Step 4: Consult Relevant User Context When Useful
 
-For paper figures or presentation-heavy work, the acting agent may consult established visual preferences when they would materially improve the brief:
-
-```bash
-python3 <agent-home>/tools/memory/mem.py profile 01_paper_figure_style
-python3 <agent-home>/tools/memory/mem.py profile 03_presentation_strategy
-```
+For paper figures or presentation-heavy work, the acting agent may consult established visual preferences when they would materially improve the brief: the relevant figure-style and presentation preferences delivered read-only by `mem bootstrap-context` with this task (find the current ones with `mem recall` by topic if the delivered set does not carry them).
 
 Do not make these reads mandatory. Explicit task, audience, venue, and project assets take precedence over remembered preferences.
 

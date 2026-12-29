@@ -20,6 +20,7 @@ import artifact_producer as P  # noqa: E402
 import artifact_reader as RD  # noqa: E402
 import artifact_relayout as RL  # noqa: E402
 import artifact_residue as RES  # noqa: E402
+import deliverables  # noqa: E402
 import fleet_cutover_gate as G  # noqa: E402
 
 _RT_SPEC = importlib.util.spec_from_file_location(
@@ -35,8 +36,7 @@ def _sha(path: Path) -> str:
 def _files(root: Path, skip=(".runtime/artifact-producer/v1/journal", ".runtime/artifact-producer/v1/migrations",
                               ".runtime/artifact-admission", "campaigns/INDEX", ".runtime/routes",
                               ".runtime/campaign-document",  # the campaign documents' own disposable cache
-                              "README.md", "index.html", "all-campaigns.", "all-spec.",
-                              "recent-route-reports.")):  # the derived entrance, refreshed by a begin
+                              deliverables.LIST_DIR + "/")):
     out = {}
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.is_symlink():
@@ -48,10 +48,13 @@ def _files(root: Path, skip=(".runtime/artifact-producer/v1/journal", ".runtime/
         # long the fixture took (a slow runner writes them between snapshot and rollback).
         if rel in {".runtime/routes/.route-children-index.json",
                    ".runtime/artifact-producer/v1/cycles/.cycle-routes-index.json",
+                   deliverables.DECISIONS_LOCK_REL,
                    f".runtime/artifact-producer/v1/{P.CONTROL_MEMO_NAME}",
                    f".runtime/artifact-producer/v1/{P.HISTORY_QUIET_NAME}"}:
             continue
-        if any(rel.startswith(s) for s in skip) or rel.endswith("/campaign.md"):  # a campaign's derived document
+        if rel == deliverables.DECISIONS_REL and len(path.read_bytes().splitlines()) == 1:
+            continue  # the finite entrance worker may initialize an empty ledger
+        if rel in P.ENTRANCE_NAMES or any(rel.startswith(s) for s in skip) or rel.endswith("/campaign.md"):
             continue
         if rel.startswith("campaigns/") and "/records/" in rel and rel.endswith(".md"):  # and its derived record pages
             continue

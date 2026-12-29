@@ -18,6 +18,7 @@ import frame_repository
 import tempfile
 import time
 from dispatch_contract import supervisor_lease_path
+from route_authority import ANSWER_MARKER_TYPE, answers_launch
 import opencode_runtime
 
 
@@ -120,7 +121,6 @@ def command(args, session: str) -> list[str]:
         binary=binary, cwd=frame_repository.native_worktree(args.worktree),
         agent=getattr(args, "opencode_agent", "build"), model=args.model,
         variant=getattr(args, "variant", None), session=session or None,
-        standalone=bool(getattr(args, "opencode_standalone", False)),
         title=("hearting-worker-" + str(args.parent_attempt_id)
                if not session and opencode_runtime.is_v2(binary) else None),
     )
@@ -259,6 +259,9 @@ def run_turn(args, prompt: str, *, emit, idle_reset: bool = False,
                   "parent_attempt_id": args.parent_attempt_id,
                   "session_id": session, "cwd": args.worktree})
             publish_permission_projection()
+        if not getattr(args, "model_answer_announced", False) and answers_launch(value):
+            args.model_answer_announced = True  # the launcher's early watch ends on this line
+            emit({"type": ANSWER_MARKER_TYPE, "parent_attempt_id": getattr(args, "parent_attempt_id", "")})
         part = value.get("part") or {}
         message = part.get("messageID") if isinstance(part, dict) else None
         if isinstance(message, str) and message:
@@ -306,6 +309,7 @@ def run_turn(args, prompt: str, *, emit, idle_reset: bool = False,
             activity = owner_turn_activity(
                 args, process, harness="opencode", window_seconds=args.turn_timeout,
             )
+        last_payload_progress = time.monotonic()
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
@@ -336,6 +340,15 @@ def run_turn(args, prompt: str, *, emit, idle_reset: bool = False,
                             payload_progress = event(line) or payload_progress
                         if len(buffer) > MAX_EVENT_BYTES:
                             buffer, oversized = b"", True
+                    if payload_progress:
+                        last_payload_progress = time.monotonic()
+                    if (activity is not None and getattr(activity, "last_uncertain", False)
+                            and args.turn_timeout
+                            and time.monotonic() - last_payload_progress >= args.turn_timeout):
+                        # The observer cannot confirm quiet (typically no event ever
+                        # bound a session), so its window never opens; bound the turn
+                        # by payload silence instead, as the activity=None path does.
+                        raise OpenCodeTransportError("opencode-turn-timeout")
                     if activity is not None and activity.expired(payload_progress=payload_progress):
                         raise OpenCodeTransportError("opencode-turn-timeout")
                 if buffer and not oversized:

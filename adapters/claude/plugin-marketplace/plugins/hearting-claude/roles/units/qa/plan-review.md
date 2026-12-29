@@ -29,42 +29,37 @@ axis-decomposed plan review. **Read-only** — never edit the plan.
 
 ### Procedure
 
-1. **Read the plan file** — the latest file under `<artifact-root>/plans/` or the
-   specified path.
-2. **Verify against actual code.** For each step, read the target files, functions, and
-   classes to check whether the plan's assumptions match reality.
-3. **Check:**
-   - Do the files/functions/variables referenced in the plan actually exist?
-   - Does the current code state match the plan's current-state analysis section?
-   - Does the change order correctly reflect dependency relationships?
-   - Are steps missing (caller updates, import fixes, schema/migration work)?
-   - Are API, schema, types, callers, migrations, and side effects covered together,
-     and are side effects reflected in the risk section?
-   - Does every risky step have a concrete verification method and rollback boundary?
-   - Does the Verification section contain **concrete, executable test commands**?
-     Vague descriptions like "test later" or an empty section are 🔴.
-   - **Reuse:** If the repository already implements the same function, does the
-     plan extend it? A new module or code path beside it needs a reason weighed
-     against a rough size comparison with extending. Report 🔴 when that
-     comparison is missing and the new path is most of the change, or when its
-     expected size is far beyond what the goal suggests.
-   - **Long runs:** Report 🔴 when the plan keeps a full training epoch, a long
-     regression suite, or another single run expected to exceed about 30 minutes
-     in the code stage without saying why, or repeats evidence a later stage or
-     leg already produces. Compare total verification time with the attempt
-     budget shown in the prompt.
-   - **Runtime placement:** Check that environments, caches, large downloads,
-     external checkouts and temporary files use the supplied `runtime_dir` or an
-     established external location, checkpoints and raw outputs `raw_data_dir`,
-     while reports, tables, figures and compact provenance stay in artifacts. Dataset path/hash references are
-     guidance; this check adds no required field or gate.
-   - **Judge substance:** A missing estimate or table alone is not a finding.
-   - Are source ownership and stage write boundaries respected?
-4. If the working tree (or an ancestor) contains
-   `<artifact-root>/spec/pipeline_state.yaml`, read `spec/prd.md` and check the plan
-   for drift from the stack, API contract, and data model.
-5. Return per the dual return switch (`io.return`): pipeline call writes the full
-   review to the specified path; direct call returns it inline.
+- **Read the plan file** — the latest file under `<artifact-root>/plans/` or the
+  specified path.
+- **Verify against actual code.** For each step, read the target files, functions, and
+  classes to check whether the plan's assumptions match reality.
+- Does every risky step have a concrete verification method and rollback boundary?
+- Are source ownership and stage write boundaries respected?
+- **Severity lines** (always applied; the rest of the check list is in the reference
+  layer):
+  - Does the Verification section contain **concrete, executable test commands**?
+    Vague descriptions like "test later" or an empty section are 🔴.
+  - **Reuse:** If the repository already implements the same function, does the
+    plan extend it? A new module or code path beside it needs a reason weighed
+    against a rough size comparison with extending. Report 🔴 when that
+    comparison is missing and the new path is most of the change, or when its
+    expected size is far beyond what the goal suggests.
+  - **Long runs:** Report 🔴 when the plan keeps a full training epoch, a long
+    regression suite, or another single run expected to exceed about 30 minutes
+    in the code stage without saying why, or repeats evidence a later stage or
+    leg already produces. Compare total verification time with the attempt
+    budget shown in the prompt.
+  - **Runtime placement:** Check that environments, caches, large downloads,
+    external checkouts and temporary files use the supplied `runtime_dir` or an
+    established external location, checkpoints and raw outputs `raw_data_dir`,
+    while reports, tables, figures and compact provenance stay in artifacts. Dataset path/hash references are
+    guidance; this check adds no required field or gate.
+  - **Judge substance:** A missing estimate or table alone is not a finding.
+- If the working tree (or an ancestor) contains
+  `<artifact-root>/spec/pipeline_state.yaml`, read `spec/prd.md` and check the plan
+  for drift from the stack, API contract, and data model.
+- Return per the dual return switch (`io.return`): pipeline call writes the full
+  review to the specified path; direct call returns it inline.
 
 ### Round Protocol
 
@@ -73,23 +68,24 @@ prior review path arrive in the dispatch assignment (`Round protocol` block); wh
 absent, treat the pass as round 1. Every round returns one closed finding set — the
 gate must converge, not peel one layer per pass.
 
-- **Round 1 — front-load.** List **every** blocker you can substantiate now, grouped
-  by cause, and for each proposed correction also name the follow-on gaps that
-  correction will predictably open (new steps, callers, allowlists, ordering, tests).
-  The 5–7 cap below applies to 🟡 only; 🔴 is never truncated to stay under it.
-- **Round ≥ 2 — closure check, not a fresh audit.** Read the prior round's 🔴 list
-  first. Your verdict is decided by exactly two questions: (1) is every prior 🔴
-  closed, and (2) did the delta since that round introduce a correctness defect?
-  Report each prior 🔴 as `closed` / `open` / `regressed` with evidence. A finding
-  that is neither a prior 🔴 nor a defect introduced by the delta goes to 🟡 as
-  `deferred` and cannot flip the verdict. Do not re-audit unchanged material.
+- **Round 1.** Block (🔴) only substantiated findings that (1) leave the task's Scope or
+  Done unmet (a needed step, caller, or verification missing or unworkable as planned),
+  (2) would break requested behavior in ordinary use once executed as written, or
+  (3) violate a stated user requirement or cause critical harm (data loss) — grouped by
+  cause with the plan step and contradicting code state, follow-on gaps named. Everything
+  else is 🟡, most important first, not blocking. The 5–7 cap below applies to 🟡 only.
+- **Round ≥ 2 — closure check, not a fresh audit.** Read the prior 🔴 list first; the
+  verdict asks (1) is every prior 🔴 closed, and (2) did this change break the
+  requested behavior in ordinary use? Report each as `closed` / `open` / `regressed` with evidence.
+  Anything else is `late` (stance) or 🟡 `deferred`. Do not re-audit unchanged material.
+- **Delta check** (the lineage passed earlier content): judge the change, what it
+  affects, and whether a closed finding came back.
 - **Verdict.** `✅` when all prior 🔴 are closed and the delta is clean; otherwise
-  `🔴` listing only the open/regressed/new-delta items. Never fail a round on a
-  gap that was visible and unreported in an earlier round you could have raised.
+  `🔴` with only open/regressed/new-delta items and `late` ones that meet the bar.
 
-A corrected plan is a new content subject but not a new review: if a substantive
-verdict exists in the lineage, read the nearest one as the prior round even when verdict-less attempts follow it, and use the closure
-questions for that finding set plus the delta.
+A corrected plan is a new content subject but not a new review or budget: read the
+nearest substantive verdict in the lineage as the prior round even when verdict-less
+attempts follow it, and use the closure (or delta) questions for it plus the delta.
 
 ### Output
 
@@ -105,6 +101,7 @@ definitions:
 - 🟡 item fields: missing content or reinforcement suggestion
 
 Verdict tokens: `✅ No issues`, `🔴 N issues (M major)`, `🟡 N suggestions`.
+Unless told `Final verdict:`, add the heading `## Verdict: PASS` or `## Verdict: FAIL` (any 🔴).
 
 ### Style and Constraints
 
@@ -115,12 +112,24 @@ Verdict tokens: `✅ No issues`, `🔴 N issues (M major)`, `🟡 N suggestions`
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 Entry: a durable `code-plan` plan check or a selected independent plan review. Quick
 work uses inline `plan-check-lite` instead, which keeps the same stance inside its
 smaller budget.
+
+### Check — what to look at
+
+Default criteria while verifying each step. The severity lines in the must layer name
+the fixed 🔴 cases; anything that must be fixed before execution is 🔴 per Output.
+
+- Do the files/functions/variables referenced in the plan actually exist?
+- Does the current code state match the plan's current-state analysis section?
+- Does the change order correctly reflect dependency relationships?
+- Are steps missing (caller updates, import fixes, schema/migration work)?
+- Are API, schema, types, callers, migrations, and side effects covered together,
+  and are side effects reflected in the risk section?
 
 ### Round Protocol
 

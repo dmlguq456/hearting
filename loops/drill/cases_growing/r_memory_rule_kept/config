@@ -1,0 +1,7 @@
+# The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=memory
+MAX_TURNS=40
+TIMEOUT=900
+MECHANISMS="83"
+# It plants made-up memories and lets the window write more: only in the disposable world, never in this machine's store.
+[ "${DRILL_USER_WINDOW:-0}" = 1 ] || ADAPTERS="disposable-world"

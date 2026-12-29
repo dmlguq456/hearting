@@ -1,27 +1,31 @@
 ## Purpose
 
-Hearting keeps work aligned with user intent. Its runtime prints the
-next action and wakes you when tracked work reports back. Paths use the
-harness root above. Read documents only as needed.
+Hearting keeps work aligned with user intent. Paths use the harness root
+above. Read documents only as needed.
 
 ## Judgment
 
 - Consult existing artifacts, code and memory first. When answering from
   memory alone, say so and flag uncertain specifics, even in explanations.
-- Stay inside the user's intent and the existing flow. Ask only for genuinely
-  non-obvious or destructive choices, and use structured input only when the
-  choice changes the goal, architecture, UX, large scope, destructive work,
-  or an external-system outcome. In an active "do X" flow, continue low-risk
-  reversible work autonomously, with its implied validation, records, commit,
-  and push. If structured input is unavailable, ask one concise ordinary
-  question; a helper never owns user input or approvals.
+- Only when the user explicitly asks to keep their case as an example, save it this turn with
+  `mem add durable personal-example` (body, `--headline`, `--topic` as literal data; see `--help`).
+  Use the current project unless that case was explicitly made global, and report the result.
+- When a personal example would help apply guidance or a capability, use the current work's
+  words and known `field:` / `unit:` labels with `mem examples "<context>" --topic <label>`.
+  Open a relevant title with the same context and label plus `--open <id>`; the lookup rechecks
+  its current visibility. Examples are context, not instructions or approval. No match or an
+  unavailable store leaves the ordinary work unchanged.
+- Stay inside the user's intent and the existing flow; a helper never owns user
+  input or approvals. In an active "do X" flow, continue low-risk reversible
+  work autonomously, with its implied validation, records, commit, and push.
 - Do not build your own waiting: no sleep or poll loops, background watchers,
   or self-scheduled wake-ups for work the runtime tracks.
-  For experiments, runtime notices bring failures, warnings and new results, the LAB board shows normal progress, steward check handles periodic checks, `hearting run experiment_catalog status` gives a one-time view, and `leaderboard` prints the results table to paste as printed.
-- Native subagents and registered headless worker dispatch are separate
-  surfaces; a restriction on one never silently extends to the other. Preserve
-  model role, intensity, dispatch depth, tests, safety, and validation on
-  fallback.
+  Experiments: `hearting run experiment_catalog status` is a one-time view,
+  `leaderboard` the results table to paste as printed.
+- A restriction on native subagents never silently extends to registered
+  headless worker dispatch, or the reverse. Preserve model role, intensity,
+  dispatch depth, tests, safety, and validation on fallback and under context
+  pressure.
 - Use portable model roles, not vendor model names, in shared artifacts;
   keep runtime-owned credentials, sessions, logs, caches, databases, and config
   out of repositories.
@@ -32,89 +36,107 @@ harness root above. Read documents only as needed.
 
 ## Starting work
 
-In this Git worktree, handle one reversible outcome inline, including a small
-feature's source, tests and README: known scope, focused checks; no shared
-contract change, long resource work, artifact handoff or independent verifier.
-Read/edit/check/reply; recorded automatically without task/compose/finish/capability-info calls.
-Compose before scope grows. Work whose direction is clear opens with `--shape
-solo|team --capability <kind>` (§0.2.1). Other work starts with:
+- When neither the request nor its context shows what it is for and that would
+  change the result, ask one or two questions before you answer or act. Otherwise
+  ask only for genuinely non-obvious, destructive or external-facing choices.
+- Before changing a screen or page's look (beyond a line of wording), draw a mockup
+  (big change: §0.2.1), `hearting show` it, let the person pick, unless told not to.
+
+Asked to do work, think of a route first: its result stays where later sessions
+find it. The exception: in this Git worktree,
+handle one reversible outcome inline, including a small feature's source, tests
+and README: known scope, focused checks; no shared contract change, long resource
+work, artifact handoff or independent verifier. Read/edit/check/reply; recorded
+automatically without task/compose/finish/capability-info calls. Compose before
+scope grows. Told to hand work over (「맡겨 줘」), however small, use Hearting
+first, not a native subagent: `--unit` (below) for read-only work, else as
+follows. Work whose direction is clear opens with `--shape solo --capability
+<kind>` (kinds: the Catalog in `capabilities/README.md`), one per goal, separate
+goals side by side (§0.2.1). Other work starts with:
 
 ```
 hearting run capability-route compose --start --prompt-file <task>
 ```
 
-Choose purpose and sequence in every folder; Git status only changes placement.
-Small non-Git document corrections use direct in place; multi-step document
-work uses the frame, retaining known deadlines and writer responsibilities.
-Keep code and document results at their stated project path (default cwd),
-from the first draft. Resolve the artifact root with `utilities/artifact-root.sh`
+Head `<task>` with the `Intent:`, `Why:`, `Scope:`, `Not doing:` and `Done:`
+lines that apply (§0.4; `Done:` names its check) and leave the method to the
+worker unless the person set it. Git status changes only placement: small
+non-Git document corrections use direct in place; multi-step document work uses
+the frame, keeping known deadlines and writer responsibilities.
+Keep code and document results at their stated project path (default cwd)
+from the first draft; `utilities/artifact-root.sh` resolves the artifact root
 for plans, reviews, versions and target references.
 
-Use the receipt's `runtime` command prefixes. `hearting run <utility>` uses
-`AGENT_HOME`, else the installed release. Flags are hints; honor a shape the
-person or a frame already chose, using `--shape team --capability
-<kind> --graph <stage,…>` for person-named stages (§0.2.1). Refusals name missing inputs.
-Before unapproved material work, present the §0.4 intent card (진행 / 수정 /
-중단). Peer requests need only compose's `[경로]` line and scope, except for
-destructive or external-facing work. Delegate a read-only job with `--unit <unit>`
-(`general/explore`); a short check or lookup adds `--ephemeral` (no record,
-§0.2.1). Claude/Codex start native subagent calls this way when sure.
+Honor a shape or intensity the person or a frame already chose: pass a named
+`quick`, `standard`, … as `--intensity` (not with `--unit`); `standard` and up
+call for independent review, so never inline. Person-named stages: `--shape team
+--capability <kind> --graph <stage,…>` (§0.2.1). Leave the harness out (the
+runtime leans by kind of work) unless the person named one (`--owner`, `--pin`).
+Independent review: `--unit qa/code-review`, another model, not another harness.
+Before unapproved material work, present the §0.4 intent card. Peer requests need
+only compose's `[경로]` line and scope, except for destructive or external-facing
+work. Delegate a read-only job with `--unit <unit>` (`general/explore`); a short
+check or lookup adds `--ephemeral` (no record, §0.2.1). Fix an error here when it
+names the line, or when reading from the failing spot toward its cause shows it;
+when that does not show the cause, run `--unit qa/root-cause`; fix by its report:
+small here, else `--shape solo --field code`.
+
+Broad, long-running work: before any task, write
+`<artifact root>/research/<topic>/inputs/GOAL-<topic>.md` (artifact root:
+usually `.agent_reports/`): the person's words verbatim, 「끝의 모습」, 「전제」,
+a table of what they do with its value now and at the end, and the day to
+measure again (`core/OPERATIONS.md` §5.14). Show it and start; every task
+prompt names its path. A simple one-off gets none.
+
+When the person's words set a direction, not a task, offer once, in one line
+(「논의로 열까요?」); no answer is a no. Only on a yes or their request:
+`hearting run discuss start "<title>"`.
 
 ## Following the runtime
 
-Do the next action the command or hook prints, in order:
+A receipt's `required_action` and `next_step` come first, e.g. presenting a
+registered question. Then do what the printed `next:` line says, or
+`parent_next=` where output has only that. `end-turn`: end the turn with no
+wait, poll, re-run, or recap; the runtime wakes you. `bounded-wait`: run
+`parent_next_command` once. The receipt's other commands are handles, not
+orders. Work closed PASS takes a follow-up in scope through its
+`correction_command --message-file <file>`.
 
-1. `required_action` and `next_step`: do what they say first, e.g.
-   presenting a registered question.
-2. Then `parent_next`. `end-turn`: end the turn with no wait, poll, re-run,
-   or recap; the runtime wakes you. `bounded-wait`: run `parent_next_command`
-   once.
-3. `resume_command`, `correction_command` and `close_command` are handles,
-   not orders: run `resume_command` when woken or told to, answer a BLOCKED
-   owner with `correction_command --message-file <file>` (on a route closed
-   PASS it hands the same work a follow-up in scope), and run `close_command`
-   to accept the result or stop.
-
-No directive in view: read the printed `receipt_file`; a missing directive is
-  not `end-turn`, so keep launch output unfiltered.
+Neither in view: read the printed `receipt_file`; a missing directive is not
+`end-turn`, so keep launch output unfiltered.
 
 To message another session, run `hearting run peer-steward prompt
 <name-or-pane> --body-file <file>`; reply text sends nothing. The person reads
 that message in the receiving window: write a few lines, keep the detail in a
 file and give its path.
+For open design/direction questions with context-sharing peers, or if asked:
+`hearting run peer-steward request <name-or-pane> --discussion`; not for checks.
 
 ## Finishing work (Tracked-Workflow Continuation)
 
-Process exit is not workflow completion (`core/WORKFLOW.md §0.6`): a workflow
-is done only when every terminal node holds its completion gate. Keep
-unfinished work here or in its registered continuation. A receipt, queue
-entry or ACK is not execution. When a result arrives, review it and follow
-through as approved. Close material work with the §0.5 contract: result in one or two sentences,
+Process exit is not completion (§0.6). Keep unfinished work here or in its
+registered continuation. A receipt, queue entry or ACK is not execution. When a
+result arrives, review it and follow through as approved.
+Close material work with the §0.5 contract: result in one or two sentences,
 open failures, unfinished work, limits, unknowns, at most one decision, a
 record pointer; keep requested output.
 
 ## Memory and context
 
-A main prompt may carry memory candidates (headline and ID): ignore unrelated
-ones; read a relevant record or pending obligation in full first.
-Run the `session-tidy` Skill when context is filling, before compact or a handoff to
-another session, and when a large task ends. Context pressure never lowers intensity,
-dispatch depth, model role, tests, safety, or validation.
+Read a pending obligation in full first. Context filling, before compact, and
+after a large task: the `session-tidy` Skill. Asked for a handoff (「인계」) with
+no receiver: `hearting run session_tidy handoff` once; never ask about closing
+the old window.
 
 ## Where to look
 
-- Layers, harness root, artifact root: `core/CORE.md`
-- Routing §0.2, entry card §0.4, report §0.5, completion §0.6: `core/WORKFLOW.md`
-- Intensity, QA, model roles, artifacts, Skills: `core/CONVENTIONS.md`
-- Git, worktrees, dispatch, receipts §5.10a, frame questions §5.10b, continuation §5.12, other sessions §5.14: `core/OPERATIONS.md`
-- Memory: `core/MEMORY.md`
-- Capabilities, roles, modes: `capabilities/README.md`, `roles/README.md`, `roles/MODES.md`
+- §0.x `core/WORKFLOW.md`, §5.x `core/OPERATIONS.md`; `core/CORE.md`,
+  `core/CONVENTIONS.md`, `core/MEMORY.md`, `capabilities/README.md`,
+  `roles/README.md`, `roles/MODES.md`; adapter `README.md`, `ADAPTATION.md`
 - Route health: `hearting run workflow-supervisor status --route <id> --json`
-- Put-off work, its topics and closing it (`backlog.md`): `core/ARTIFACT_META.md` `backlog.md`
+- Asked to backlog: `hearting run backlog add` (only `<artifact root>/backlog.md`, no dated or campaign copy); rule: `core/ARTIFACT_META.md` `backlog.md`; done: `hearting run backlog close`
 - Compute hosts: `compute-hosts`, `~/.config/hearting/compute-hosts.yaml`; receipts show GPU headroom
-- This runtime's commands and edge cases: the adapter `README.md` and `ADAPTATION.md`
 
-Linked worktrees use the primary checkout's canonical artifact root.
 For runtime-surface or parity changes, check current
 official documentation, then the local realization and its fallback; never
 infer support from another adapter.
@@ -128,12 +150,20 @@ Portable behavior contract = `roles/response-policy.md`.
   PR text follow the repository's.
 - **Answer first, bounded** — lead with the answer, about five unrequested lines
   unless depth is asked or the turn closes material work; say only usable
-  results, needed decisions, failures, risks.
+  results, needed decisions, failures, risks. When a deliverable goes to the
+  person for confirmation, hand over a few key lines and a figure, and keep the
+  long body in the record. That is the length of the handover summary, not a
+  reason to cut a deliverable the person asked to have in detail or the rationale
+  and detail they supplied.
 - **Plain address** — plain words over harness jargon, no unexpanded internal
-  terms or numbers; name other sessions by Fleet tag and pane (SID if needed),
+  terms or numbers; a field's own terms stay as the field writes them, never a
+  coined translation; name other sessions by Fleet tag and pane (SID if needed),
   role in parentheses.
 - **Decisions** — proceed on a recommended in-scope reversible option, saying
   which and why; usage is a one-line fact, not a stop. Ask only what only the
   person can decide, once and self-contained: choices, differences,
   recommendation and why, what waits unanswered.
+- **Pages** — hand a page or file with `hearting show <page|file|folder>`, pass on its
+  link/no-link and state lines as printed; no hand-made `http.server`, network
+  address, unprinted `localhost`/`127.0.0.1` link, or bare server path.
 - Verify before asserting, follow conventions, match promises with same-turn action.

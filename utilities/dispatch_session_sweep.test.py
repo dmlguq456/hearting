@@ -12,6 +12,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import importlib.util
+import base64
 import contextlib
 import hashlib
 import io
@@ -46,6 +47,7 @@ def _load(name: str, path: Path):
 
 
 PD = _load("dispatch_pending_delivery", HERE / "dispatch_pending_delivery.py")
+PM = _load("peer_message_rearm", HERE / "peer-message.py")
 SWEEP = _load("dispatch_session_sweep", HERE / "dispatch_session_sweep.py")
 HOOK = _load("dispatch_session_sweep_hook", ROOT / "hooks/dispatch-session-sweep.py")
 REQUEST_RECONNECT = SWEEP.request_obligation_reconciliation
@@ -204,6 +206,12 @@ def _log_fixture_env(test_file: str, home: str, xdg: str, harness: str) -> None:
         return
     with open(FIXTURE_ENV_LOG, "a", encoding="utf-8") as handle:
         handle.write(f"{test_file}\t{home}\t{xdg}\t{harness}\n")
+
+
+def _claude_reply(sid):
+    """The model's reply Claude Code writes after what a hook or a wake put into the conversation."""
+    return {"type": "assistant", "sessionId": sid, "message": {
+        "id": "msg-1", "model": "claude-fixture", "content": [{"type": "text", "text": "Read."}]}}
 
 
 class _SlowRecoveryBarrier:
@@ -481,6 +489,28 @@ def _provider_failure_row(attempt):
             "harness=codex,note=dead-runtime-error,failure_class=runtime")
 
 
+# The refusal tail d94e5730d introduced, and the tail main delivered before it (47729d417).
+_REFUSED_TAIL_NEW = ("The handle runs this review once more on this route without the refused harness "
+                     "and model, or its receipt says why not and what to run (for a route pinned to "
+                     "that harness, how to move the pin). No manual workflow/cycle finalization is implied.")
+_REFUSED_TAIL_OLD = "No replacement launch or manual workflow/cycle finalization is implied."
+
+
+def _refused_unit_leg_row(root, attempt, **extra):
+    """A unit leg row whose end renders the refused-review follow-up (provider line + refusal tail)."""
+    from route_identity import route_hash, route_id_from_hash
+    route = {"work_request": {"text": "review", "owner_harness": "codex"}}
+    route["route_hash"] = route_hash(route)
+    route["route_id"] = route_id_from_hash(route["route_hash"])
+    route_path = Path(root) / "unit-route.json"
+    route_path.write_text(json.dumps(route))
+    fields = {"dispatch_depth": "1", "worker_type": "worker", "workflow_completion": "runtime-v1",
+              "route_file": str(route_path), "route_id": route["route_id"],
+              "route_hash": route["route_hash"], "provider_failure_kind": "cyberPolicy", **extra}
+    return _provider_failure_row(attempt) + "," + ",".join(
+        f"{key}={value}" for key, value in fields.items())
+
+
 def _receipt(**overrides):
     base = {
         "schema_version": 2,
@@ -625,7 +655,10 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
         self.assertEqual(again, [])
 
     def test_records_past_the_prompt_budget_stay_pending_for_the_next_prompt(self):
-        # Claude cancels a prompt hook at 10 s; a slow sweep hands out what it reached instead.
+        # Claude cancels a prompt hook at 10 s. Even when the budget is already
+        # spent before the first claim, the first record is still attempted so
+        # a pass under repeated load always makes minimal progress; records
+        # past the budget stay pending for the next pass.
         self._seed()
         later = "delivery-" + "b" * 32
         child = "att-0000000000000000000000000000cccc"
@@ -695,7 +728,7 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
                  mock.patch("dispatch_notice_state.resolve_delivery_batch", side_effect=batch_for), \
                  mock.patch("dispatch_notice_state.keep_claim", return_value=True), \
                  mock.patch("dispatch_supervision.continue_for_parent", return_value=None), \
-                 mock.patch.object(SWEEP, "addressed_records", return_value=([addressed], 24)), \
+                 mock.patch.object(SWEEP, "addressed_records", return_value=(SWEEP.AddressedRecords([addressed]), 24)), \
                  mock.patch.object(SWEEP, "_append_self_instrumentation"), \
                  mock.patch.object(SWEEP, "time", SimpleNamespace(
                      monotonic_ns=lambda: next(clock, clock_values[-1]))):
@@ -766,7 +799,7 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
                 "<task-notification><task-id>fixture</task-id>"
                 "<summary>Stop hook feedback</summary>" + marker +
                 "</task-notification>")},
-        }) + "\n", encoding="utf-8")
+        }) + "\n" + json.dumps(_claude_reply("sess-owner")) + "\n", encoding="utf-8")
         payload = {"hook_event_name": "UserPromptSubmit", "cwd": cwd,
                    "transcript_path": str(transcript)}
         output = io.StringIO()
@@ -1034,6 +1067,45 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
                 self.assertEqual(calls[-1], ("thread/queue/delete", {
                     "threadId": "sess-owner", "queuedSubmissionId": "old-body"}))
 
+    def test_ack_retires_refused_unit_leg_body_with_the_old_tail(self):
+        # The body main delivered at 47729d417 ("Provider failure ... cyberPolicy." with the old
+        # tail) must still be a retire candidate now that the tail wording changed.
+        import codex_queue_delivery as delivery
+        from dispatch_completion_join import completion_followup_text
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        jobs = self.root / "jobs.log"
+        attempt = "att-refused-unit-leg"
+        receipt = {"kind": "completion", "job_registry": str(jobs), "children": [{
+            "attempt_id": attempt, "status": "done", "reason": "terminal-failure-or-unclosed",
+            "required_action": "inspect-done-failure", "delivery_classification": "attention",
+        }]}
+        record = PD.create(
+            root=self.root, recipient_kind="codex-native-queue", recipient_key="sess-owner",
+            delivery_id="delivery-refused-unit", session_generation="",
+            session_generation_supported="0", attempt_ids=[attempt],
+            parent_attempt_id="att-parent", route_id="rt-unit", route_node="unit",
+            receipt=receipt, receipt_digest=PD._canonical_receipt_digest(receipt),
+            row_revisions={attempt: "revision"})
+        jobs.write_text(_refused_unit_leg_row(self.root, attempt) + "\n")
+        record = PD.claim(self.root, "sess-owner", record["delivery_id"],
+                          claim_owner="refused-unit-test", lease_seconds=30.0,
+                          jobs=jobs)
+        current_followup = completion_followup_text(receipt, jobs=str(jobs))
+        self.assertIn(f"Provider failure for {attempt} was cyberPolicy.", current_followup)
+        self.assertIn(_REFUSED_TAIL_NEW, current_followup)
+        delivered_followup = current_followup.replace(_REFUSED_TAIL_NEW, _REFUSED_TAIL_OLD)
+        self.assertNotEqual(delivered_followup, current_followup)
+        body = delivery.native_completion_body("sess-owner", [record], receipt, delivered_followup)
+        client_id = delivery.native_client_message_id("sess-owner", [record["delivery_id"]])
+        queue = [{"id": "refused-old-body", "clientUserMessageId": client_id,
+                  "input": [{"type": "text", "text": body}]}]
+        count, calls = self._ack_native_with_fake_queue([record], queue)
+        self.assertEqual(count, 1)
+        self.assertEqual(queue, [])
+        self.assertEqual(calls[-1], ("thread/queue/delete", {
+            "threadId": "sess-owner", "queuedSubmissionId": "refused-old-body"}))
+
     def test_ack_retirement_failures_preserve_ack_count_state_and_acknowledger(self):
         import codex_queue_delivery as delivery
         self.root.mkdir(parents=True, exist_ok=True)
@@ -1104,7 +1176,7 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
             return recipient_receipt.claude_feedback_evidence([{
                 "type": "user", "sessionId": "sess-owner",
                 "summary": "Stop hook feedback", "message": {"content": marker},
-            }], "sess-owner")
+            }, _claude_reply("sess-owner")], "sess-owner")
 
         results = [None, None]
         def carrier(index):
@@ -1211,6 +1283,23 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
         )
         self.assertEqual(len(late), 1)
         self.assertEqual(late[0]["attempts"], 2)
+
+    def test_deliver_takes_over_a_claim_made_before_a_reboot_at_once(self):
+        # A carrier claims 30 s at 80 h of uptime and the host reboots. The next boot
+        # reads that deadline as 80 h away; the first sweep must not wait for it.
+        for kind, session in (("claude-parent-runtime", "sess-claude"), ("opencode-turn", "sess-opencode")):
+            for state in ("claimed", "sent-ambiguous"):
+                delivery_id = "delivery-" + ("a" if state == "claimed" else "b") * 32
+                with self.subTest(kind=kind, state=state):
+                    self._seed(session, recipient_kind=kind, delivery_id=delivery_id)
+                    with mock.patch.object(PD.time, "monotonic_ns",
+                                           return_value=time.monotonic_ns() + 80 * 3600 * 10**9):
+                        PD.claim(self.root, session, delivery_id, claim_owner="rewake:1", lease_seconds=30)
+                    if state == "sent-ambiguous":
+                        PD.mark_sent_ambiguous(self.root, session, delivery_id, claim_owner="rewake:1")
+                    delivered, _ = SWEEP.sweep_deliver(self.root, kind, session)
+                    self.assertEqual([row["delivery_id"] for row in delivered], [delivery_id])
+                    self.assertEqual(SWEEP.ack_delivered(self.root, session, delivered, acked_by="fixture"), 1)
 
     def test_deliver_ignores_foreign_session_and_foreign_recipient_kind(self):
         self._seed()
@@ -2148,7 +2237,7 @@ class SweepBatchBoundaryTest(IsolatedRootMixin, unittest.TestCase):
                     evidence[0] = receipt.claude_feedback_evidence([{
                         "type": "user", "sessionId": self.SID, "summary": "Stop hook feedback",
                         "message": {"content": receipt.receipt_marker(self.read(ids[0]), self.SID)},
-                    }], self.SID)
+                    }, _claude_reply(self.SID)], self.SID)
                 observe, _observed, acted = self.later_observer(received, evidence=lambda: evidence[0])
                 with contextlib.ExitStack() as stack:
                     if ack_failure:
@@ -2201,7 +2290,7 @@ class SweepBatchBoundaryTest(IsolatedRootMixin, unittest.TestCase):
                     evidence[0] = receipt.claude_feedback_evidence([{
                         "type": "user", "sessionId": self.SID, "summary": "Stop hook feedback",
                         "message": {"content": receipt.receipt_marker(current, self.SID)},
-                    }], self.SID)
+                    }, _claude_reply(self.SID)], self.SID)
                 observe, _observed, acted = self.later_observer(received, evidence=lambda: evidence[0])
                 self.assertEqual(self.sweep(observe)[0], [])
                 self.assertTrue(acted)
@@ -2220,7 +2309,7 @@ class SweepBatchBoundaryTest(IsolatedRootMixin, unittest.TestCase):
                         return receipt.claude_feedback_evidence([{
                             "type": "user", "sessionId": self.SID, "summary": "Stop hook feedback",
                             "message": {"content": receipt.receipt_marker(self.read(ids[0]), self.SID)},
-                        }], self.SID)
+                        }, _claude_reply(self.SID)], self.SID)
                     if record["delivery_id"] == ids[3] and later != "unavailable":
                         return receipt.claude_feedback_evidence([], "foreign-session" if later == "foreign" else self.SID)
                     return None
@@ -2654,6 +2743,44 @@ for (let i = 0; i < 100 && !prompts.length; i++) await new Promise(r => setTimeo
             ]), 0)
         return json.loads(output.getvalue())
 
+    def test_expectations_without_markers_skip_discovery(self):
+        # No marker named a batch: expectations must not re-run the claim
+        # pass's discovery (measured 2026-12-13: that unbounded re-run ate
+        # the action budget on every tick and starved OpenCode delivery).
+        with mock.patch.object(SWEEP, "addressed_records",
+                               side_effect=AssertionError("discovery ran without markers")):
+            self.assertEqual(SWEEP._opencode_delivery_expectations(
+                [self.root], "opencode-turn", self.SID, []), [])
+            self.assertEqual(SWEEP._opencode_delivery_expectations(
+                [self.root], "opencode-turn", self.SID,
+                [{"role": "user", "parts": [{"type": "text", "text": "plain prompt"}]}]), [])
+
+    def test_deliver_claim_pass_gets_a_fresh_budget_after_expectations(self):
+        # The expectations rebuild may consume the whole action budget under
+        # load; the claim pass must still claim in the same tick.
+        self.seed_turn()
+        clock = [time.monotonic_ns()]
+        original = SWEEP._opencode_delivery_expectations
+
+        def slow_expectations(*args, **kwargs):
+            result = original(*args, **kwargs)
+            clock[0] += int((SWEEP.ACTION_BUDGET_SECONDS + 30) * 1_000_000_000)
+            return result
+
+        output = io.StringIO()
+        with mock.patch.object(SWEEP, "_state_roots", return_value=[self.root]), \
+                mock.patch.object(SWEEP, "_opencode_delivery_expectations", slow_expectations), \
+                mock.patch.object(SWEEP.time, "monotonic_ns", side_effect=lambda: clock[0]), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"messages": []}))), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(SWEEP.main([
+                "deliver", "--recipient-kind", "opencode-turn", "--session", self.SID,
+            ]), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual([item["delivery_id"] for item in result["records"]],
+                         ["delivery-" + "a" * 32])
+        self.assertEqual(self.state(), "claimed")
+
     def test_v2_plugin_delivers_one_turn_and_settles_without_resend(self):
         """The V2 translation layer carries one opencode-turn record through the native
         prompt shape, settles it from session.context, and does not send it again."""
@@ -2679,12 +2806,25 @@ for (let i = 0; i < 100 && !prompts.length; i++) await new Promise(r => setTimeo
         plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
         js = r'''
 import assert from "node:assert/strict";
+import { AsyncResource } from "node:async_hooks";
 import { pathToFileURL } from "node:url";
 const plugin = (await import(pathToFileURL(PLUGIN))).default;
 const prompts = [], logs = [], contextRows = [];
-let releaseIdle, releaseSecond, secondProcessed = false;
-const idleGate = new Promise((resolve) => { releaseIdle = resolve });
-const secondGate = new Promise((resolve) => { releaseSecond = resolve });
+// Drive the real carrier only after the subscriber consumed each event.
+// The interleaving needs two passes, not a race with a 10 s wall clock.
+let tick, next;
+const interval = globalThis.setInterval;
+globalThis.setInterval = (fn, ms, ...args) => {
+  if (ms !== 5000) return interval(fn, ms, ...args);
+  tick = AsyncResource.bind(fn);
+  return {unref() {}};
+};
+const emit = (type, data) => new Promise(resolve => {
+  assert(next, "event consumer is not listening");
+  const push = next;
+  next = null;
+  push({event: {type, data}, resolve});
+});
 const sessionID = "ses-oc-parent";
 const scenario = SCENARIO;
 const interleaveEvents = INTERLEAVE_EVENTS;
@@ -2733,44 +2873,15 @@ const ctx = {
   tool: { hook: async (name, fn) => hooks.set("tool." + name, fn) },
   shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
   event: { subscribe: async function* ({ signal }) {
-    await idleGate;
-    yield { type: "session.execution.succeeded", data: { sessionID } };
-    if (interleaveEvents) {
-      // A new execution arrives while the retained delivery is awaiting native idle.
-      await firstWait;
-      yield { type: "session.execution.started", data: { sessionID } };
-      releaseExecution();
-      for (let i = 0; i < 200 && !carrierLog("skip", "native-admission-withheld"); i++) {
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-      assert.ok(carrierLog("skip", "native-admission-withheld"), JSON.stringify(logs));
-      assert.equal(prompts.length, 0, "execution start must stop the in-flight delivery");
-      const sidecar = `${process.env.XDG_STATE_HOME}/agent-fleet/interactions/opencode/${sessionID}.json`;
-      for (const close of ["form.replied", "form.cancelled"]) {
-        const id = "form-" + close;
-        yield { type: "form.created", data: { form: { sessionID, id,
-          questions: [{ question: "PRIVATE-PROMPT", options: ["PRIVATE-CHOICE"] }] } } };
-        for (let i = 0; i < 200 && !carrierFs.existsSync(sidecar); i++) {
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-        const observation = JSON.parse(carrierFs.readFileSync(sidecar, "utf8"));
-        assert.equal(observation.session_id, sessionID);
-        assert.equal(observation.request_id, id);
-        assert.equal(observation.source, "opencode-form");
-        assert.doesNotMatch(JSON.stringify(observation), /PRIVATE-|questions|options/);
-        assert.equal(prompts.length, 0, "an open form cannot admit the retained delivery");
-        yield { type: close, data: { sessionID, id, answers: ["PRIVATE-ANSWER"] } };
-        for (let i = 0; i < 200 && carrierFs.existsSync(sidecar); i++) {
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-        assert.equal(carrierFs.existsSync(sidecar), false, "the exact form must close its wait");
-      }
-      yield { type: "session.execution.failed", data: { sessionID } };
+    while (!signal.aborted) {
+      const item = await new Promise(resolve => {
+        next = resolve;
+        signal.addEventListener("abort", () => resolve(null), {once: true});
+      });
+      if (!item) break;
+      yield item.event;
+      item.resolve();
     }
-    await secondGate;
-    yield { type: "session.execution.succeeded", data: { sessionID } };
-    secondProcessed = true;
-    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
   } },
   permission: { hook: async (name, fn) => hooks.set("permission." + name, fn) },
 };
@@ -2787,42 +2898,69 @@ try {
   // only, so its launch is not told that this carrier will wake it.
   assert.equal(env.AGENT_PARENT_COMPLETION_CARRIER,
     scenario === "child" ? "" : "opencode-turn:" + sessionID);
-  releaseIdle();
+  await emit("session.execution.succeeded", { sessionID });
+  if (scenario !== "child") {
+    const firstPass = tick();
+    if (interleaveEvents) {
+      await firstWait;
+      await emit("session.execution.started", { sessionID });
+      releaseExecution();
+      await firstPass;
+      assert.ok(carrierLog("skip", "native-admission-withheld"), JSON.stringify(logs));
+      assert.equal(prompts.length, 0, "execution start must stop the in-flight delivery");
+      const sidecar = `${process.env.XDG_STATE_HOME}/agent-fleet/interactions/opencode/${sessionID}.json`;
+      for (const close of ["form.replied", "form.cancelled"]) {
+        // Clear the prior execution or reply status without ticking. Only the
+        // new form can then withhold the pending delivery on this pass.
+        await emit("session.execution.succeeded", { sessionID });
+        const id = "form-" + close;
+        await emit("form.created", { form: { sessionID, id,
+          questions: [{ question: "PRIVATE-PROMPT", options: ["PRIVATE-CHOICE"] }] } });
+        for (let i = 0; i < 200 && !carrierFs.existsSync(sidecar); i++) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        const observation = JSON.parse(carrierFs.readFileSync(sidecar, "utf8"));
+        assert.equal(observation.session_id, sessionID);
+        assert.equal(observation.request_id, id);
+        assert.equal(observation.source, "opencode-form");
+        assert.doesNotMatch(JSON.stringify(observation), /PRIVATE-|questions|options/);
+        await tick();
+        assert.equal(prompts.length, 0, "an open form cannot admit the retained delivery");
+        await emit(close, { sessionID, id, answers: ["PRIVATE-ANSWER"] });
+        for (let i = 0; i < 200 && carrierFs.existsSync(sidecar); i++) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        assert.equal(carrierFs.existsSync(sidecar), false, "the exact form must close its wait");
+      }
+      await emit("session.execution.failed", { sessionID });
+      await tick();
+    } else {
+      await firstPass;
+    }
+  }
   if (scenario === "child") {
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (tick) await tick();
     assert.equal(prompts.length, 0, "a child session is never prompted");
-    console.log(JSON.stringify({ prompts, logs }));
   } else if (scenario !== "success") {
     const reason = scenario === "history-error" ? "native-history-unavailable"
       : scenario === "busy-at-second-wait" ? "final-admission-withheld-released"
       : "native-admission-withheld";
-    for (let i = 0; i < 200 && !carrierLog("skip", reason); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
     assert.ok(carrierLog("skip", reason), JSON.stringify(logs));
     assert.equal(prompts.length, 0, "unknown native evidence or another selection cannot admit a prompt");
     if (scenario === "busy-at-second-wait") assert.equal(waits, 2);
-    console.log(JSON.stringify({ prompts, logs }));
   } else {
-  for (let i = 0; i < 200 && !carrierLog("settle", "native-receipt"); i++) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(carrierLog("settle", "native-receipt"),
+              "the V2 carrier did not settle from session.context evidence: " + JSON.stringify(logs));
+    assert.equal(prompts.length, 1, "one record must produce exactly one prompt");
+    assert.equal(prompts[0].sessionID, sessionID);
+    assert.equal(prompts[0].delivery, "steer");
+    assert.equal(typeof prompts[0].text, "string");
+    assert.ok(prompts[0].text.includes("att-0000000000000000000000000000bbbb"));
+    await emit("session.execution.succeeded", { sessionID });
+    await tick();
+    assert.equal(prompts.length, 1, "a settled turn was delivered again on the next idle");
   }
-  assert.ok(carrierLog("settle", "native-receipt"),
-            "the V2 carrier did not settle from session.context evidence: " + JSON.stringify(logs));
-  assert.equal(prompts.length, 1, "one record must produce exactly one prompt");
-  assert.equal(prompts[0].sessionID, sessionID);
-  assert.equal(prompts[0].delivery, "steer");
-  assert.equal(typeof prompts[0].text, "string");
-  assert.ok(prompts[0].text.includes("att-0000000000000000000000000000bbbb"));
-  releaseSecond();
-  for (let i = 0; i < 100 && !secondProcessed; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  assert.equal(secondProcessed, true, "the second idle was not processed");
-  await new Promise((resolve) => setTimeout(resolve, 1000));
-  assert.equal(prompts.length, 1, "a settled turn was delivered again on the next idle");
   console.log(JSON.stringify({ prompts, logs }));
-  }
 } finally { await cleanup(); }
 '''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario)).replace(
             "INTERLEAVE_EVENTS", json.dumps(interleave_events))
@@ -2836,6 +2974,1011 @@ try {
         self.assertEqual(len(result["prompts"]), int(scenario == "success"))
         if scenario == "success":
             self.assertNotIn("prompt", result["prompts"][0])
+
+    def test_v2_service_rearm_leaves_completion_records_to_natural_arming(self):
+        # A completion record alone carries only a recipient digest (no sid to
+        # enumerate), so it is not a rearm candidate: only a courier peer row
+        # naming the recipient sid is (see the completion-courier cases below).
+        # A resting session with only a bare completion record is reached by
+        # natural arming (created/idle/tool) alone.
+        self.v2_service_rearm_case("root")
+
+    def test_v2_service_rearm_leaves_mixed_completion_records_to_natural_arming(self):
+        self.v2_service_rearm_case("mixed")
+
+    def test_v2_service_rearm_leaves_crowded_completion_records_to_natural_arming(self):
+        # Kept from the R1 shape (120 settled records ahead of the owed one): the owed
+        # completion stays pending here because no courier row names its recipient,
+        # not because a settled record hid it.
+        self.v2_service_rearm_case("crowded")
+
+    def test_v2_service_rearm_wakes_a_resting_root_for_an_owed_completion(self):
+        # The courier's peer row for a registered completion names the recipient
+        # sid (to.session_id), so a resting root owed only that completion must
+        # rearm by the timer look alone and receive it exactly once.
+        self.v2_service_rearm_case("completion-courier")
+
+    def test_v2_service_rearm_wakes_once_when_two_courier_rows_name_one_completion(self):
+        # Two courier rows for the same completion must not prompt twice: the
+        # armed carrier claims the record once and acks it.
+        self.v2_service_rearm_case("completion-courier-duplicate")
+
+    def test_v2_service_rearm_sends_nothing_for_an_acked_completion(self):
+        # A courier row whose completion record is already acked names no owed
+        # work: no arming prompt, and the record stays acked.
+        self.v2_service_rearm_case("completion-courier-acked")
+
+    def test_v2_service_rearm_bundles_two_owed_completions_into_one_wake(self):
+        # Two completions owed to one resting session arrive as one prompt.
+        self.v2_service_rearm_case("completion-courier-two")
+
+    def test_v2_service_rearm_still_leaves_a_session_notice_row_to_natural_arming(self):
+        # Only the registered-completion producer schema names a rearm
+        # candidate; a session-notice producer row stays out of the look even
+        # though it names the same sid, so the owed completion stays pending.
+        self.v2_service_rearm_case("completion-notice-row")
+
+    def test_v2_service_rearm_leaves_everything_as_it_was_when_enumeration_is_unavailable(self):
+        # No service registration: this process is not the shared service, so the
+        # ownership gate keeps enumeration (and arming) off entirely.
+        self.v2_service_rearm_case("unavailable")
+
+    def test_v2_service_rearm_does_not_run_in_a_foreign_pid_process(self):
+        # Registration names a different pid (standalone/headless server): no arming.
+        self.v2_service_rearm_case("foreign-pid")
+
+    def test_v2_service_rearm_delivers_a_pending_peer_row_to_a_resting_root_by_timer_alone(self):
+        # The peer 글 version of the resting-session gap: the shell inject is off for OpenCode, so
+        # its row waits for the plugin callback - which a session that only rests (no event, no
+        # tool run since setup) must still reach through the rearm look and the timer pass.
+        self.v2_service_rearm_case("peer")
+
+    def test_v2_service_rearm_reads_a_row_again_after_a_transient_read_failure(self):
+        # Review r2 🔴: a row that could not be read on one pass must not be left out of a cached
+        # candidate list keyed by the unchanged directory mtime. The first instance's setup pass
+        # meets one transient read failure on the parent's row; a second instance (a plugin
+        # reload, same module) must read that row again and arm the parent.
+        self.v2_service_rearm_case("flaky-read")
+
+    def test_v2_service_rearm_does_not_arm_a_lineage_successor(self):
+        # R2 scope: a lineage row's successor B is not a rearm candidate (the row names
+        # only A; B is confirmed by the helper on an armed pass, never guessed here).
+        # B is reached by its own natural arming only. The row stays pending.
+        self.v2_service_rearm_case("lineage")
+
+    def test_v2_service_rearm_does_not_arm_a_lineage_successor_when_the_origin_is_archived(self):
+        self.v2_service_rearm_case("lineage-archived")
+
+    def test_v2_service_rearm_never_arms_a_session_from_another_directory(self):
+        # The foreign session IS enumerated (its peer row names it), but the per-session
+        # native get proof (directory realpath vs this location) rejects it, so 15
+        # location instances cannot arm (and double-send) the same resting session.
+        self.v2_service_rearm_case("other-directory")
+
+    def _cancel_peer_duty_for_exit(self, ref, sid, *, direct=False):
+        # Close the exact message duty the way the steward runner does when the
+        # recipient session has ended: the pending row itself stays pending.
+        # direct=True bypasses cancel_message_obligation's live-claim guard via the
+        # store mediation it wraps, synthesizing a duty closed while a claim is held.
+        import peer_steward_native as native
+        from fleet.collectors import steward
+
+        message = PM._read_pending(ref)
+        store = peer_obligations.ObligationStore()
+        identity = {"server": "default", "pane": "", "harness": "opencode", "session_id": sid}
+        duty = store.create("message-" + ref, "message", identity,
+            {"ref": ref, "body_digest": message["body_sha256"],
+             "from": message["from"], "to": message["to"]})
+        evidence = {"kind": "recipient-session-ended", "server": "default",
+                    "harness": "opencode", "session_id": sid, "lifetime": "ended",
+                    "recipient_binding": PM.pending_delivery_binding(message, include_acked=True)}
+        with mock.patch.object(native, "native_lifetime", return_value="ended"), \
+             mock.patch.object(steward, "session_liveness", return_value="ended"):
+            if direct:
+                closed = store.cancel_message_delivery(
+                    duty["id"], expected_revision=duty["revision"], ref=ref,
+                    body_digest=message["body_sha256"], identity=identity,
+                    message=message, evidence=evidence)
+                self.assertIsNotNone(closed)
+                self.assertEqual(closed.get("state"), "cancelled")
+            else:
+                self.assertEqual(PM.cancel_message_obligation(
+                    ref, duty_id=duty["id"], expected_revision=duty["revision"],
+                    identity=identity, message=message, evidence=evidence), "cancelled")
+        self.assertTrue(store.message_delivery_terminal(PM._read_pending(ref)))
+        return duty
+
+    def test_terminal_pending_rows_never_reserve_or_begin_write(self):
+        # A row whose message duty already ended (recipient exit) must never open a
+        # new send: reserve refuses, the listing skips it - trailer or no-trailer -
+        # while a live row to the same session still reserves and begins.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        for kwargs in ({}, {"with_trailer": False}):
+            _text, ref = PM.prepare_peer_message("terminal body", sender, recipient,
+                                                 defer=True, **kwargs)
+            self._cancel_peer_duty_for_exit(ref, self.SID)
+            self.assertIsNone(
+                PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight"), kwargs)
+            self.assertNotIn(ref, [row["ref"] for row in PM.pending_messages(recipient)], kwargs)
+        _text, live_ref = PM.prepare_peer_message("live body", sender, recipient, defer=True)
+        reserved = PM.reserve_pending_herdr(live_ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        begun = PM.begin_pending_write(reserved, recipient=recipient,
+                                       receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(begun)
+        self.assertEqual(begun["state"], "unverified")
+
+    def test_cancel_after_reserve_blocks_begin_write(self):
+        # The duty closes between reserve and begin-write: the write must refuse.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        _text, ref = PM.prepare_peer_message("race body", sender, recipient, defer=True)
+        reserved = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        self._cancel_peer_duty_for_exit(ref, self.SID, direct=True)
+        self.assertIsNone(PM.begin_pending_write(
+            reserved, recipient=recipient, receipt="opencode-prompt-inflight"))
+
+    def test_terminal_rows_do_not_consume_the_top_five_window(self):
+        # Six closed pending rows ahead of a live one: the delivery window (first
+        # five listed) must still reach the live row.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        for number in range(6):
+            _text, ref = PM.prepare_peer_message(f"closed {number}", sender, recipient, defer=True)
+            self._cancel_peer_duty_for_exit(ref, self.SID)
+        _text, live_ref = PM.prepare_peer_message("live last", sender, recipient, defer=True)
+        listed = [row["ref"] for row in PM.pending_messages(recipient)]
+        self.assertEqual(listed[:5], [live_ref])
+
+    def test_unreadable_duty_holds_opencode_delivery_until_it_reads_again(self):
+        # Duty read failures (EIO, malformed record, invalid record) hold the row:
+        # not listed, not reserved. A missing duty is not an error - once reads
+        # work again the live row reserves and begins, and the cancelled row
+        # stays blocked.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        _text, closed_ref = PM.prepare_peer_message("closed body", sender, recipient, defer=True)
+        self._cancel_peer_duty_for_exit(closed_ref, self.SID)
+        _text, live_ref = PM.prepare_peer_message("live body", sender, recipient, defer=True)
+        failures = [OSError("EIO"), ValueError("bad record"),
+                    peer_obligations.ObligationError("peer-obligation-record-invalid")]
+        for failure in failures:
+            with mock.patch.object(peer_obligations.ObligationStore, "get", side_effect=failure):
+                self.assertEqual(PM.pending_messages(recipient), [], failure)
+                self.assertIsNone(PM.reserve_pending_herdr(
+                    closed_ref, recipient, receipt="opencode-prompt-inflight"), failure)
+                self.assertIsNone(PM.reserve_pending_herdr(
+                    live_ref, recipient, receipt="opencode-prompt-inflight"), failure)
+        reserved = PM.reserve_pending_herdr(live_ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        begun = PM.begin_pending_write(reserved, recipient=recipient,
+                                       receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(begun)
+        self.assertIsNone(PM.reserve_pending_herdr(
+            closed_ref, recipient, receipt="opencode-prompt-inflight"))
+        self.assertEqual([row["ref"] for row in PM.pending_messages(recipient)], [live_ref])
+
+    def test_unreadable_duty_holds_begin_write_until_it_reads_again(self):
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        _text, ref = PM.prepare_peer_message("live body", sender, recipient, defer=True)
+        reserved = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        with mock.patch.object(peer_obligations.ObligationStore, "get",
+                               side_effect=OSError("EIO")):
+            self.assertIsNone(PM.begin_pending_write(
+                reserved, recipient=recipient, receipt="opencode-prompt-inflight"))
+        begun = PM.begin_pending_write(reserved, recipient=recipient,
+                                       receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(begun)
+
+    def test_first_input_claim_keeps_existing_begin_write_policy(self):
+        # First-input claims are outside the new terminal gate: with the duty
+        # closed after reservation, begin-write follows the pre-existing policy.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        _text, ref = PM.prepare_peer_message("first input body", sender, recipient, defer=True)
+        reserved = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        claimed = dict(reserved)
+        claimed["rpc_claim"] = dict(reserved["rpc_claim"], first_input=True)
+        PM._save_pending(dict(PM._read_pending(ref), rpc_claim=claimed["rpc_claim"]))
+        self._cancel_peer_duty_for_exit(ref, self.SID, direct=True)
+        begun = PM.begin_pending_write(claimed, recipient=recipient,
+                                       receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(begun)
+
+    def _sealed_request_row(self, sender, recipient, body, *, confirm=True):
+        # A real sealed formal request row: open_request + prepare with the
+        # request seal/refs + confirm, exactly the handed-request send flow.
+        import peer_request as pr
+        record, reserved = pr.open_request(sender, recipient, title="합성 요청")
+        rid = record["id"]
+        seal = pr.request_seal(rid, 1, "request")
+        line = pr.render_line(record, "request", revision=1, label="", body_lines=1)
+        refs = [pr.ref_for(rid, 1, "request")]
+        _text, ref = PM.prepare_peer_message(
+            body + "\n" + line, sender, recipient, defer=True, refs=refs,
+            request={"seal": seal, "line": line, "retry": None, "ref": reserved["ref"]})
+        if confirm:
+            pr.confirm(rid, ref, ref)
+        return rid, ref
+
+    def test_unreadable_request_record_holds_opencode_row_until_it_reads_again(self):
+        # A sealed formal request whose record cannot be read back (missing
+        # or corrupt) is held at listing/reserve/begin-write, never cancelled;
+        # once the record reads again the same row reserves and begins.
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        rid, ref = self._sealed_request_row(sender, recipient, "unreadable body")
+        path = pr._record_path(rid)
+        saved = path.read_bytes()
+        path.unlink()
+        self.assertNotIn(ref, [row["ref"] for row in PM.pending_messages(recipient)])
+        self.assertIsNone(PM.reserve_pending_herdr(
+            ref, recipient, receipt="opencode-prompt-inflight"))
+        path.write_bytes(saved)
+        os.chmod(path, 0o600)
+        self.assertIn(ref, [row["ref"] for row in PM.pending_messages(recipient)])
+        reserved = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        begun = PM.begin_pending_write(reserved, recipient=recipient,
+                                       receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(begun)
+        self.assertEqual(begun["state"], "unverified")
+        # Corrupt record: same hold on a fresh sealed row.
+        rid2, ref2 = self._sealed_request_row(sender, recipient, "corrupt body")
+        path2 = pr._record_path(rid2)
+        saved2 = path2.read_bytes()
+        path2.write_text("{not json", encoding="utf-8")
+        os.chmod(path2, 0o600)
+        self.assertNotIn(ref2, [row["ref"] for row in PM.pending_messages(recipient)])
+        self.assertIsNone(PM.reserve_pending_herdr(
+            ref2, recipient, receipt="opencode-prompt-inflight"))
+        path2.write_bytes(saved2)
+        os.chmod(path2, 0o600)
+        self.assertIsNotNone(PM.reserve_pending_herdr(
+            ref2, recipient, receipt="opencode-prompt-inflight"))
+
+    def test_newer_sealed_revision_holds_an_older_send_before_confirm(self):
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        rid, old = self._sealed_request_row(sender, recipient, "first")
+        _, entry = pr.reserve_message(rid, label="replacement")
+        # Reserving a number alone has not displaced the opening.
+        self.assertIn(old, [row["ref"] for row in PM.pending_messages(recipient)])
+        claim = PM.reserve_pending_herdr(old, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(claim)
+        _, new = PM.prepare_peer_message(
+            "replacement body", sender, recipient, defer=True, refs=[pr.ref_for(rid, 2, "request")],
+            request={"seal": pr.request_seal(rid, 2, "request"), "line": "replacement", "ref": entry["ref"]})
+        self.assertEqual(pr._latest_revision(pr.load(rid))[0], 2)
+        # The sender may stop between sealing and confirming the new revision.
+        # Suppress the old write without letting the runner cancel it on uncertainty.
+        self.assertFalse(PM._request_withdrawn(PM._read_pending(old)))
+        begun = PM.begin_pending_write(claim, recipient=recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNone(begun)
+        self.assertTrue(PM.release_pending_herdr_claim(claim))
+        self.assertEqual([row["ref"] for row in PM.pending_messages(recipient)], [new])
+        self.assertIsNone(PM.reserve_pending_herdr(old, recipient, receipt="opencode-prompt-inflight"))
+        transfer = pr.requests_dir().parent / "transfers" / (new + ".json")
+        saved = transfer.read_bytes()
+        transfer.write_bytes(b"{")
+        self.assertIsNone(PM.reserve_pending_herdr(old, recipient, receipt="opencode-prompt-inflight"))
+        transfer.write_bytes(saved)
+        self.assertIsNotNone(PM.reserve_pending_herdr(new, recipient, receipt="opencode-prompt-inflight"))
+        pr.confirm(rid, new, new)
+        self.assertTrue(PM._request_withdrawn(PM._read_pending(old)))
+
+    def test_deeply_nested_request_holds_only_its_own_row(self):
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        rid, damaged = self._sealed_request_row(sender, recipient, "damaged")
+        _, healthy = self._sealed_request_row(sender, recipient, "healthy")
+        path = pr._record_path(rid)
+        saved = path.read_bytes()
+        nested = b"[" * 10000 + b"]" * 10000
+        path.write_bytes(nested)
+        self.assertEqual([row["ref"] for row in PM.pending_messages(recipient)], [healthy])
+        self.assertIsNone(PM.reserve_pending_herdr(damaged, recipient, receipt="opencode-prompt-inflight"))
+        path.write_bytes(saved)
+        claim = PM.reserve_pending_herdr(damaged, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(claim)
+        path.write_bytes(nested)
+        self.assertIsNone(PM.begin_pending_write(claim, recipient=recipient, receipt="opencode-prompt-inflight"))
+        self.assertEqual(PM._read_pending(damaged)["state"], "pending")
+        path.write_bytes(saved)
+        self.assertIsNotNone(PM.begin_pending_write(claim, recipient=recipient, receipt="opencode-prompt-inflight"))
+
+    def test_cancelled_request_record_never_lists_or_reserves(self):
+        # A readable cancelled record is confirmed-withdrawn: excluded from
+        # the listing entirely, and reserve refuses through withdrawn().
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        rid, ref = self._sealed_request_row(sender, recipient, "cancelled body")
+        record = pr.load(rid)
+        record["state"] = "cancelled"
+        pr._store(record)
+        self.assertNotIn(ref, [row["ref"] for row in PM.pending_messages(recipient)])
+        self.assertIsNone(PM.reserve_pending_herdr(
+            ref, recipient, receipt="opencode-prompt-inflight"))
+        # Cancel landing after the reservation blocks begin-write.
+        rid2, ref2 = self._sealed_request_row(sender, recipient, "race cancel body")
+        reserved = PM.reserve_pending_herdr(ref2, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        record2 = pr.load(rid2)
+        record2["state"] = "cancelled"
+        pr._store(record2)
+        self.assertIsNone(PM.begin_pending_write(
+            reserved, recipient=recipient, receipt="opencode-prompt-inflight"))
+
+    def test_unreadable_request_rows_do_not_consume_the_top_five_window(self):
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        for number in range(5):
+            rid, _ref = self._sealed_request_row(sender, recipient, f"held {number}")
+            pr._record_path(rid).unlink()
+        _rid, live_ref = self._sealed_request_row(sender, recipient, "live last")
+        listed = [row["ref"] for row in PM.pending_messages(recipient)]
+        self.assertEqual(listed[:5], [live_ref])
+
+    def test_sending_state_sealed_row_still_flows(self):
+        # Before confirm, the record is readable in its sending state: the
+        # ordinary flow must not be held by the unreadable check.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        _rid, ref = self._sealed_request_row(sender, recipient, "sending body", confirm=False)
+        reserved = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        begun = PM.begin_pending_write(reserved, recipient=recipient,
+                                       receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(begun)
+
+    def test_plain_refs_only_row_keeps_legacy_flow(self):
+        # A refs-only lineage row (no request seal) is outside the hold: a
+        # missing request record changes nothing for it.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        _text, ref = PM.prepare_peer_message("plain body", sender, recipient, defer=True)
+        row = PM._read_pending(ref)
+        row["refs"] = ["peer-request:rq-b20001:1:request"]
+        PM._save_pending(row)
+        self.assertIn(ref, [r["ref"] for r in PM.pending_messages(recipient)])
+        self.assertIsNotNone(PM.reserve_pending_herdr(
+            ref, recipient, receipt="opencode-prompt-inflight"))
+
+    def test_unconfirmed_revision_holds_until_record_restored(self):
+        # Readable record, but this row is not the revision's confirmed
+        # original (revision absent, or its transfer_ref points elsewhere):
+        # held at listing/reserve, and the restored record flows again.
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        for kind in ("revision-missing", "different-ref", "mode"):
+            with self.subTest(kind=kind):
+                rid, ref = self._sealed_request_row(sender, recipient, f"{kind} body")
+                path = pr._record_path(rid)
+                saved = path.read_bytes()
+                if kind == "mode":
+                    os.chmod(path, 0o644)
+                else:
+                    data = json.loads(saved)
+                    if kind == "revision-missing":
+                        data["revisions"] = []
+                    else:
+                        data["revisions"][0]["transfer_ref"] = "a" * 32
+                    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    os.chmod(path, 0o600)
+                self.assertNotIn(ref, [row["ref"] for row in PM.pending_messages(recipient)])
+                self.assertIsNone(PM.reserve_pending_herdr(
+                    ref, recipient, receipt="opencode-prompt-inflight"))
+                path.write_bytes(saved)
+                os.chmod(path, 0o600)
+                self.assertIn(ref, [row["ref"] for row in PM.pending_messages(recipient)])
+                reserved = PM.reserve_pending_herdr(
+                    ref, recipient, receipt="opencode-prompt-inflight")
+                self.assertIsNotNone(reserved)
+                self.assertIsNotNone(PM.begin_pending_write(
+                    reserved, recipient=recipient, receipt="opencode-prompt-inflight"))
+
+    def test_followup_row_flows_and_membership_mismatch_holds(self):
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        rid, _first_ref = self._sealed_request_row(sender, recipient, "first body")
+        _record, entry = pr.reserve_message(rid)
+        seal = pr.request_seal(rid, entry["revision"], "followup")
+        line = pr.render_line(pr.load(rid), "followup", revision=entry["revision"],
+                              label="", body_lines=1)
+        refs = [pr.ref_for(rid, entry["revision"], "followup")]
+        _text, ref = PM.prepare_peer_message(
+            "followup body\n" + line, sender, recipient, defer=True, refs=refs,
+            request={"seal": seal, "line": line, "retry": None, "ref": entry["ref"]})
+        # The follow-up has a seal but its revision already exists. It is
+        # still an exact match while confirmation moves it out of sending.
+        self.assertIn(ref, [row["ref"] for row in PM.pending_messages(recipient)])
+        with mock.patch.object(pr, "load", wraps=pr.load) as reads:
+            reserved = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+            reads.assert_called_once_with(rid)
+        self.assertIsNotNone(reserved)
+        pr.confirm(rid, ref, ref)
+        with mock.patch.object(pr, "load", wraps=pr.load) as reads:
+            begun = PM.begin_pending_write(reserved, recipient=recipient, receipt="opencode-prompt-inflight")
+            reads.assert_called_once_with(rid)
+        self.assertIsNotNone(begun)
+        # Break the followups membership: same record, row no longer confirmed.
+        rid2, ref2 = self._sealed_request_row(sender, recipient, "second first body")
+        _record2, entry2 = pr.reserve_message(rid2)
+        seal2 = pr.request_seal(rid2, entry2["revision"], "followup")
+        line2 = pr.render_line(pr.load(rid2), "followup", revision=entry2["revision"],
+                               label="", body_lines=1)
+        refs2 = [pr.ref_for(rid2, entry2["revision"], "followup")]
+        _text2, ref2 = PM.prepare_peer_message(
+            "followup body two\n" + line2, sender, recipient, defer=True, refs=refs2,
+            request={"seal": seal2, "line": line2, "retry": None, "ref": entry2["ref"]})
+        pr.confirm(rid2, ref2, ref2)
+        record2 = pr.load(rid2)
+        for invalid in ([], "other-" + ref2, {ref2: True}):
+            record2["revisions"][0]["followups"] = invalid
+            pr._store(record2)
+            self.assertNotIn(ref2, [r["ref"] for r in PM.pending_messages(recipient)])
+            self.assertIsNone(PM.reserve_pending_herdr(
+                ref2, recipient, receipt="opencode-prompt-inflight"))
+
+    def test_report_and_cancel_seals_do_not_require_a_readable_request(self):
+        # Seal each notice as its actual role. Rewriting the pending row's
+        # role later would invalidate its link to the original transfer.
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        rid = "rq-b20001"
+        self.assertIsNone(pr.load(rid))
+        for n, role in enumerate(("report", "late-report", "cancel"), 1):
+            with self.subTest(role=role):
+                seal = pr.request_seal(rid, 1, role)
+                _, ref = PM.prepare_peer_message(
+                    f"notice body {role}", sender, recipient, defer=True, refs=[pr.ref_for(rid, 1, role)],
+                    request={"seal": seal, "line": f"notice {role}", "ref": f"{n:032x}"})
+                self.assertIn(ref, [r["ref"] for r in PM.pending_messages(recipient)])
+                claim = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+                self.assertIsNotNone(claim)
+                self.assertIsNotNone(PM.begin_pending_write(
+                    claim, recipient=recipient, receipt="opencode-prompt-inflight"))
+
+    def test_v2_service_rearm_never_prompts_a_session_whose_duty_ended(self):
+        self.v2_service_rearm_case("peer-terminal")
+
+    def _courier_peer_row(self, delivery_ids, body_extra="", extra_refs=()):
+        # A courier peer row for already-seeded completion records, in the shape
+        # the retained rewake writes: runtime sender, a
+        # registered-runtime-completion-v1 producer binding naming the recipient,
+        # the receipt marker as the body, and the exact dispatch_notice binding.
+        import dispatch_recipient_receipt as receipt
+        duty_id = "registered-batch-" + "1" * 32
+        attempt_id = "att-0000000000000000000000000000bbbb"
+        jobs = str(self.root / "jobs.log")
+        bindings = []
+        for did in delivery_ids:
+            record = PD.read(self.root, self.SID, did)
+            bindings.append(dict(
+                duty_id=duty_id, jobs=jobs, attempt_id=attempt_id,
+                carrier="opencode-turn", recipient_sid=self.SID,
+                storage_recipient=self.SID, delivery_id=did,
+                receipt_digest=record["receipt_digest"],
+                claim_owner="retained-rewake:" + duty_id))
+        first = bindings[0]
+        producer = dict(
+            schema="registered-runtime-completion-v1", duty_id=duty_id, jobs=jobs,
+            attempt_id=attempt_id, carrier="opencode-turn",
+            delivery_id=first["delivery_id"], receipt_digest=first["receipt_digest"],
+            recipient={"harness": "opencode", "session_id": self.SID},
+            route_id="rt-example", route_node="execute")
+        if len(bindings) > 1:
+            producer["dispatch_notices"] = [
+                {key: binding[key] for key in (
+                    "duty_id", "attempt_id", "delivery_id", "storage_recipient",
+                    "receipt_digest", "claim_owner")}
+                for binding in bindings]
+        refs = [value for binding in bindings for value in (
+            binding["duty_id"], binding["attempt_id"], binding["delivery_id"])]
+        refs.extend(extra_refs)
+        body = "\n".join(
+            receipt.receipt_marker(PD.read(self.root, self.SID, did), self.SID)
+            for did in delivery_ids) + body_extra
+        _text, ref = PM.prepare_peer_message(
+            body, {"harness": "runtime", "session_id": None, "name": "Hearting runtime"},
+            {"harness": "opencode", "session_id": self.SID, "name": None},
+            defer=True, refs=refs, producer_binding=producer)
+        # A single notice binds as the singular dispatch_notice; a list is the
+        # batch form and must hold more than one member to stay valid.
+        PM.bind_dispatch_notice(ref, bindings[0] if len(bindings) == 1 else bindings)
+        return ref
+
+    def v2_service_rearm_case(self, scenario):
+        owed = {"ses-oc-parent": "delivery-" + "a" * 32}
+        peer_rows = {}
+        if scenario == "peer":
+            # No completion record is owed to anyone: only pending peer rows are. The parent's row
+            # must arm it; child/worker/foreign rows (and rows for sessions the native read
+            # cannot prove, which the look still has to pass over) must not. 120 further rows
+            # put the parent beyond any most-recent-100 list window (review 🔴1): candidates
+            # come from the pending store itself, so recency cannot hide it.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            targets = [self.SID, "ses-oc-child", "ses-oc-worker", "ses-oc-foreign", "ses-oc-hidden-child",
+                       *("ses-oc-other-%d" % number for number in range(120))]
+            self.root.mkdir(parents=True, exist_ok=True)
+            for sid in targets:
+                _text, ref = PM.prepare_peer_message("peer body for " + sid, sender,
+                                                     {"harness": "opencode", "session_id": sid, "name": None},
+                                                     defer=True)
+                peer_rows[sid] = ref
+            owed = {}
+        if scenario == "peer-terminal":
+            # A (parent) is live; B (ses-oc-term, same directory) ended and its
+            # message duty was cancelled through the production path, yet its
+            # original row is still pending. A must deliver; B must never prompt.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            self.root.mkdir(parents=True, exist_ok=True)
+            for sid in (self.SID, "ses-oc-term"):
+                _text, ref = PM.prepare_peer_message("peer body for " + sid, sender,
+                                                     {"harness": "opencode", "session_id": sid, "name": None},
+                                                     defer=True)
+                peer_rows[sid] = ref
+            self._cancel_peer_duty_for_exit(peer_rows["ses-oc-term"], "ses-oc-term")
+            self.assertEqual(PM._read_pending(peer_rows["ses-oc-term"])["state"], "pending")
+            owed = {}
+        if scenario.startswith("lineage"):
+            # Only the pending row is owed: sealed to A (`ses-oc-before`), its confirmed successor is
+            # B (`ses-oc-parent`, self.SID) by a clear-succession in the pane ledger.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            sessions = Path(os.environ["XDG_STATE_HOME"]) / "hearting" / "session-tidy" / "sessions"
+            sessions.mkdir(parents=True, exist_ok=True)
+            (sessions / "pane-lineage.jsonl").write_text(json.dumps({
+                "event": "succession", "source": "tidy-clear", "harness": "opencode",
+                "from": "ses-oc-before", "sid": self.SID}) + "\n", encoding="utf-8")
+            self.root.mkdir(parents=True, exist_ok=True)
+            _text, lineage_ref = PM.prepare_peer_message(
+                "lineage peer body", sender, {"harness": "opencode", "session_id": "ses-oc-before", "name": None},
+                defer=True, refs=["peer-request:rq-abc123:1:request"])
+            self.assertEqual(PM._read_pending(lineage_ref)["refs"], ["peer-request:rq-abc123:1:request"])
+            self.assertEqual(PM.pending_delivery_recipient(PM._read_pending(lineage_ref))["session_id"], self.SID)
+            owed = {}
+        if scenario == "mixed":
+            owed.update({"ses-oc-child": "delivery-" + "c" * 32, "ses-oc-worker": "delivery-" + "d" * 32,
+                         "ses-oc-foreign": "delivery-" + "e" * 32, "ses-oc-hidden-child": "delivery-" + "f" * 32})
+        if scenario in ("unavailable", "foreign-pid", "other-directory", "flaky-read"):
+            # One owed peer row for the parent (plus the foreign session for
+            # other-directory): the row is on disk either way, so only the ownership
+            # gate / directory proof decides whether anything arms.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            targets = [self.SID, "ses-oc-foreign"] if scenario == "other-directory" else [self.SID]
+            self.root.mkdir(parents=True, exist_ok=True)
+            for sid in targets:
+                _text, ref = PM.prepare_peer_message("peer body for " + sid, sender,
+                                                     {"harness": "opencode", "session_id": sid, "name": None},
+                                                     defer=True)
+                peer_rows[sid] = ref
+            owed = {}
+        if scenario == "crowded":
+            for number in range(1, 121):
+                settled = f"delivery-{number:032x}"
+                self._seed(self.SID, recipient_kind="opencode-turn", delivery_id=settled)
+                PD.claim(self.root, self.SID, settled, claim_owner="fixture", lease_seconds=30)
+                PD.ack(self.root, self.SID, settled, acked_by="fixture")
+        for sid, delivery_id in owed.items():
+            self._seed(sid, recipient_kind="opencode-turn", delivery_id=delivery_id)
+        courier_rows = []
+        if scenario.startswith("completion-courier"):
+            # The owed completion record(s) are seeded above; the courier row is
+            # what names the resting recipient sid to the rearm look.
+            if scenario == "completion-courier-two":
+                self._seed(self.SID, recipient_kind="opencode-turn",
+                           delivery_id="delivery-" + "b" * 32)
+            if scenario == "completion-courier-acked":
+                did = "delivery-" + "a" * 32
+                PD.claim(self.root, self.SID, did, claim_owner="fixture", lease_seconds=30)
+                PD.ack(self.root, self.SID, did, acked_by="fixture")
+            if scenario == "completion-courier-two":
+                courier_rows = [self._courier_peer_row(
+                    ["delivery-" + "a" * 32, "delivery-" + "b" * 32])]
+            else:
+                courier_rows = [self._courier_peer_row(["delivery-" + "a" * 32])]
+            if scenario == "completion-courier-duplicate":
+                courier_rows.append(self._courier_peer_row(
+                    ["delivery-" + "a" * 32], body_extra="\nsecond courier copy",
+                    extra_refs=["duplicate-courier-copy"]))
+        if scenario == "completion-notice-row":
+            # A peer row naming the same sid but produced under the
+            # session-notice schema: still not a rearm candidate.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            self.root.mkdir(parents=True, exist_ok=True)
+            _text, ref = PM.prepare_peer_message(
+                "session notice body", sender,
+                {"harness": "opencode", "session_id": self.SID, "name": None}, defer=True)
+            PM._save_pending(dict(PM._read_pending(ref), producer_binding={
+                "schema": "session-notice-runtime-v1"}))
+            courier_rows = [ref]
+        # R2 shape: no session list and no HTTP at all. Candidates are the owed peer
+        # rows in the pending store; ownership is the registration pid the JS harness
+        # writes just before setup (this process stands in for the shared service,
+        # exactly as the service writes its own registration at startup).
+
+        plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
+        js = r'''
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+const plugin = (await import(pathToFileURL(PLUGIN))).default;
+const prompts = [], logs = [], contextRows = [];
+const hooks = new Map();
+const here = process.cwd();
+// The service's own argv names no session: it starts with `serve`.
+const argv = carrierFs.readFileSync("/proc/self/cmdline", "utf8").split("\0").slice(0, -1);
+assert.deepEqual(argv.slice(-2), ["serve", "--service"], "the process is shaped as the service");
+const table = {
+  "ses-oc-parent": { title: "Main work" },
+  "ses-oc-sleeper": { title: "No record here" },
+  "ses-oc-child": { title: "child", parentID: "ses-oc-parent" },
+  "ses-oc-worker": { title: "hearting-worker-att-0000000000000000000000000000bbbb" },
+  "ses-oc-foreign": { title: "elsewhere", directory: process.env.HOME },
+  "ses-oc-term": { title: "Terminated peer" },
+  "ses-oc-hidden-child": { title: "child the list does not mark", parentID: "ses-oc-parent" },
+  ...(SCENARIO.startsWith("lineage") ? { "ses-oc-before": { title: "Before the clear" } } : {}),
+};
+const row = (sid) => ({ id: sid, projectID: "fixture", agent: "build", title: table[sid].title,
+  ...(table[sid].parentID ? { parentID: table[sid].parentID } : {}),
+  time: { created: 1, updated: 1, ...(SCENARIO === "lineage-archived" && sid === "ses-oc-before" ? { archived: 2 } : {}) }, location: { directory: table[sid].directory || here } });
+const ctx = {
+  location: { directory: here, project: { id: "fixture" } },
+  app: { log: async (entry) => { logs.push(entry.body); } },
+  session: {
+    // No list: shaped as the real v2.0.32 plugin ctx. Candidates come from the
+    // pending peer rows on disk; ownership is the registration pid written below.
+    get: async ({ sessionID: sid }) => row(sid),
+    wait: async () => {},
+    prompt: async (request) => {
+      prompts.push(request);
+      contextRows.push({ id: "msg_" + prompts.length, time: { created: Date.now() },
+                         type: "user", text: request.text, sessionID: request.sessionID });
+    },
+    context: async ({ sessionID }) => contextRows.filter((row) => row.sessionID === sessionID),
+    hook: async (name, fn) => hooks.set("session." + name, fn),
+  },
+  tool: { hook: async (name, fn) => hooks.set("tool." + name, fn) },
+  shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
+  event: { subscribe: async function* ({ signal }) {
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  } },
+  permission: { hook: async (name, fn) => hooks.set("permission." + name, fn) },
+};
+// The shared service registers itself with its pid; this process stands in for it.
+// Only the pid exists - there is no url/password because nothing dials out.
+if (SCENARIO !== "unavailable") {
+  const registrationDir = (process.env.XDG_STATE_HOME || ((process.env.HOME || "") + "/.local/state")) + "/opencode";
+  carrierFs.mkdirSync(registrationDir, { recursive: true });
+  carrierFs.writeFileSync(registrationDir + "/service.json",
+    JSON.stringify({ pid: SCENARIO === "foreign-pid" ? process.pid + 424242 : process.pid }));
+}
+if (SCENARIO === "flaky-read") {
+  // One transient read failure on the parent's pending row during the first instance's
+  // setup pass; every later read succeeds.
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const fsModule = createRequire(import.meta.url)("node:fs");
+  const realRead = fsModule.readFileSync;
+  let failed = 0;
+  fsModule.readFileSync = function (file, ...rest) {
+    if (!failed && String(file).endsWith(FLAKY_REF + ".json")) {
+      failed += 1;
+      const error = new Error("EIO: transient read failure");
+      error.code = "EIO";
+      throw error;
+    }
+    return realRead.call(this, file, ...rest);
+  };
+  syncBuiltinESMExports();
+  const first = await plugin.setup(ctx);
+  for (let i = 0; i < 300 && !failed; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(failed, 1, "the setup pass never read the parent's row");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  assert.equal(prompts.length, 0, JSON.stringify(prompts));
+  await first();
+}
+const cleanup = await plugin.setup(ctx);
+const carrierLog = (stage, reason) => logs.some((r) =>
+  r?.service === "hearting-completion-carrier" && r.extra?.stage === stage && r.extra?.reason === reason);
+try {
+  // No tool run and no session event: peer and completion-courier scenarios must
+  // arm by the timer alone. Every other scenario expects the rearm look to leave
+  // things untouched (a bare completion record or a session-notice row names no
+  // candidate; lineage successors are out of its scope; ownership gates the rest),
+  // so only the shared tail wait below gives a wrong arming time to show itself.
+  if (SCENARIO === "peer" || SCENARIO === "other-directory" || SCENARIO === "flaky-read" || SCENARIO === "peer-terminal"
+      || SCENARIO === "completion-courier" || SCENARIO === "completion-courier-duplicate" || SCENARIO === "completion-courier-two") {
+    for (let i = 0; i < 300 && !prompts.length; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(prompts.length, JSON.stringify(logs));
+  }
+  // Give any wrongly armed session a further tick (0.5 s here) and 1.5 s more to show itself,
+  // counted from the look itself. A look that must not begin leaves nothing to wait for: 6.5 s.
+  const noLook = SCENARIO === "unavailable" || SCENARIO === "foreign-pid";
+  const looked = () => logs.some((r) => r?.extra?.stage === "roots");
+  for (let i = 0; i < 300 && !noLook && !looked(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  if (!noLook) assert.ok(looked(), "the setup pass never looked: " + JSON.stringify(logs));
+  await new Promise((resolve) => setTimeout(resolve, noLook ? 6500 : 2000));
+  const armed = logs.filter((r) => r?.extra?.stage === "env").map((r) => r.extra.sessionID);
+  console.log(JSON.stringify({ prompts, armed }));
+} finally { await cleanup(); }
+'''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario)) \
+            .replace("FLAKY_REF", json.dumps(peer_rows.get(self.SID, "")))
+        js = self.admitted_plugin_script(js, selection=False, quick_look=True)
+        run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
+                             env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        result = json.loads(run.stdout.strip().splitlines()[-1])
+        if scenario in ("unavailable", "foreign-pid"):
+            # Ownership gate: no registration, or a registration naming another pid -
+            # enumeration never runs, so the peer row waits untouched either way.
+            self.assertEqual((result["prompts"], result["armed"]), ([], []))
+            self.assertEqual(PM._read_pending(peer_rows[self.SID])["state"], "pending")
+            return
+        if scenario.startswith("lineage"):
+            # R2 scope: lineage successors are not rearm candidates. The sealed original
+            # A may be armed as the row's named recipient, but B is never armed or
+            # prompted by the rearm look; the row stays pending for natural arming.
+            self.assertNotIn(self.SID, result["armed"])
+            self.assertEqual(result["prompts"], [])
+            row = PM._read_pending(lineage_ref)
+            self.assertEqual(row["state"], "pending", row)
+            return
+        if scenario == "peer-terminal":
+            # A delivers and is received; B (duty cancelled for exit, row still
+            # pending) is never prompted and its row/duty stay exactly as closed.
+            self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+            self.assertEqual(PM._read_pending(peer_rows[self.SID])["state"], "received")
+            term_row = PM._read_pending(peer_rows["ses-oc-term"])
+            self.assertEqual(term_row["state"], "pending", term_row)
+            self.assertTrue(peer_obligations.ObligationStore().message_delivery_terminal(term_row))
+            return
+        if scenario in ("peer", "other-directory", "flaky-read"):
+            # Candidates are enumerated from the pending rows (foreign included), so
+            # rejection here is the per-session get proof doing it: directory realpath
+            # mismatch, parent link, or worker identity. Only the parent arms/prompts.
+            self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+            self.assertEqual(result["armed"], [self.SID])
+            parent_row = PM._read_pending(peer_rows[self.SID])
+            self.assertEqual(parent_row["state"], "received", parent_row)
+            self.assertTrue(parent_row.get("actual_message_id"), parent_row)
+            for sid, ref in peer_rows.items():
+                if sid != self.SID:
+                    self.assertEqual(PM._read_pending(ref)["state"], "pending", sid)
+            return
+        if scenario.startswith("completion-courier"):
+            # The courier row names the resting recipient, so the look arms it and
+            # the armed carrier delivers the owed completion exactly once (two
+            # courier rows for one completion, or two completions, still prompt
+            # once). An already-acked record owes nothing and never prompts.
+            if scenario == "completion-courier-acked":
+                # The courier row is still in an owed state, so the look may arm
+                # the session; what matters is that nothing is prompted again.
+                self.assertEqual(result["prompts"], [])
+                self.assertEqual(PD.read(self.root, self.SID, "delivery-" + "a" * 32)["state"], "acked")
+                return
+            self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+            self.assertEqual(result["armed"], [self.SID])
+            delivery_ids = ["delivery-" + "a" * 32]
+            if scenario == "completion-courier-two":
+                delivery_ids.append("delivery-" + "b" * 32)
+            for did in delivery_ids:
+                self.assertEqual(PD.read(self.root, self.SID, did)["state"], "acked", did)
+            return
+        if scenario == "completion-notice-row":
+            # A session-notice producer row is not a rearm candidate even though
+            # it names the sid: nothing arms, and the owed completion stays pending.
+            self.assertEqual((result["prompts"], result["armed"]), ([], []))
+            self.assertEqual(PD.read(self.root, self.SID, "delivery-" + "a" * 32)["state"], "pending")
+            return
+        # Bare completion scenarios (root/mixed/crowded): a completion record alone
+        # carries only a recipient digest, no sid to enumerate, so it is reached by
+        # natural arming only and a resting session owed only that record stays
+        # untouched here.
+        self.assertEqual((result["prompts"], result["armed"]), ([], []))
+        for sid, delivery_id in owed.items():
+            self.assertEqual(PD.read(self.root, sid, delivery_id)["state"], "pending", sid)
+
+    # One Node process stands in for the shared service: registered with the address of its own
+    # loopback server, which counts the requests that would load the project (`opens`). The timers
+    # are held, so a script turns the 30 s look itself (`look`); the 5 s pass never runs.
+    UNLOADED = r'''
+import assert from "node:assert/strict";
+import http from "node:http";
+import { pathToFileURL } from "node:url";
+const timers = new Map(), nativeInterval = globalThis.setInterval, nativeClear = globalThis.clearInterval;
+globalThis.setInterval = (fn, ms, ...args) => {
+  if (ms !== 5000 && ms !== 30000) return nativeInterval(fn, ms, ...args);
+  const handle = { unref() {} };
+  if (ms === 30000) timers.set(handle, fn);
+  return handle;
+};
+globalThis.clearInterval = (handle) => { if (!timers.delete(handle)) nativeClear(handle); };
+const plugin = (await import(pathToFileURL(PLUGIN))).default;
+const here = process.cwd(), logs = [], prompts = [], opens = [];
+let status = 200;
+const server = http.createServer((request, response) => {
+  opens.push([request.method, decodeURIComponent(request.url), request.headers.authorization]);
+  response.writeHead(status).end("{}");
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const register = (pid) => {
+  carrierFs.mkdirSync(process.env.XDG_STATE_HOME + "/opencode", { recursive: true });
+  carrierFs.writeFileSync(process.env.XDG_STATE_HOME + "/opencode/service.json", JSON.stringify({
+    pid, password: "fixture", url: `http://127.0.0.1:${server.address().port}` }));
+};
+register(process.pid);
+const context = () => ({
+  location: { directory: here, project: { id: "fixture" } },
+  app: { log: async (entry) => { logs.push(entry.body.extra); } },
+  session: {
+    get: async ({ sessionID }) => ({ id: sessionID, projectID: "fixture", agent: "build", title: "Main work",
+      time: { created: 1, updated: 1 }, location: { directory: here } }),
+    wait: async () => {}, context: async () => [], hook: async () => {},
+    prompt: async (request) => { prompts.push(request); },
+  },
+  tool: { hook: async () => {} }, shell: { hook: async () => {} }, permission: { hook: async () => {} },
+  event: { subscribe: async function* ({ signal }) {
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  } },
+});
+const settle = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (done) => { for (let i = 0; i < 200 && !done(); i++) await settle(50); assert.ok(done(), JSON.stringify(logs)); };
+const looks = () => logs.filter((row) => row.stage === "roots").length;
+// Set the plugin up as the service does for a loaded project; the answer unloads it.
+const load = async () => {
+  const before = looks(), unload = await plugin.setup(context());
+  await until(() => looks() > before);
+  await settle(100);
+  return unload;
+};
+const look = () => { for (const fn of [...timers.values()]) fn(); };
+const arrive = (name) => carrierFs.renameSync(ROWS[name], PENDING + "/" + ROWS[name].split("/").pop());
+'''
+
+    def unloaded_project(self, script, *states):
+        """Run ``script`` against the real plugin; ``arrive(state)`` writes that state's row."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        recipient = {"harness": "opencode", "session_id": self.SID, "name": None}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012", "name": "sender"}
+        later = self.root / "later"
+        later.mkdir()
+        rows = {}
+        for state in states:
+            _text, ref = PM.prepare_peer_message("peer body " + state, sender, recipient, defer=True)
+            if state == "ended":
+                self._cancel_peer_duty_for_exit(ref, self.SID)
+            elif state != "pending":
+                claimed = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+                if state != "claimed":
+                    begun = PM.begin_pending_write(claimed, recipient=recipient, receipt="opencode-prompt-inflight")
+                    if state == "queued":
+                        PM._save_pending(dict(begun, state="queued", receipt="context-api-accepted",
+                                              actual_message_id="msg_old"))
+            stored = PM._read_pending(ref)
+            self.assertEqual((stored["state"], bool(stored.get("rpc_claim"))),
+                             {"ended": ("pending", False), "claimed": ("pending", True)}.get(
+                                 state, (state, state != "pending")))
+            rows[state] = str(later / (ref + ".json"))
+            os.replace(PM._pending_path(ref), rows[state])
+            pending = str(PM._pending_path(ref).parent)
+        js = self.admitted_plugin_script(
+            self.UNLOADED.replace("PLUGIN", json.dumps(str(ROOT / "adapters/opencode/plugins/hearting-guards.js")))
+            .replace("ROWS", json.dumps(rows)).replace("PENDING", json.dumps(pending))
+            + script + "\nconsole.log(JSON.stringify({ opens, prompts, timers: timers.size, "
+                       "reopen: logs.filter((row) => row.stage === \"reopen\").map((row) => row.reason) }));\n"
+                       "process.exit(0);\n", selection=False)
+        run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
+                             env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        return json.loads(run.stdout.strip().splitlines()[-1])
+
+    def test_v2_unloaded_project_is_loaded_again_once_for_a_waiting_row(self):
+        # OpenCode unloads a project after 60 idle minutes, the plugin with it. The rearm timer stays:
+        # the first look that finds the row asks this server for the project, once, and sends nothing
+        # itself. No plugin comes up here (as after a removal), and the timer still ends.
+        result = self.unloaded_project(r'''
+await (await load())();
+assert.equal(timers.size, 1, "only the rearm timer outlives the project");
+look(); await settle(500);
+assert.equal(opens.length, 0, "nothing waits");
+arrive("pending");
+look(); await until(() => logs.some((row) => row.stage === "reopen"));
+look(); await settle(500);
+''', "pending")
+        auth = "Basic " + base64.b64encode(b"opencode:fixture").decode()
+        self.assertEqual(result, {"opens": [["GET", f"/api/location?location[directory]={self.root}", auth]],
+                                  "prompts": [], "timers": 0, "reopen": ["owed-after-unload"]})
+
+    def test_v2_unloaded_project_is_asked_for_again_after_a_refused_load(self):
+        result = self.unloaded_project(r'''
+await (await load())();
+arrive("pending");
+status = 500; look(); await until(() => logs.some((row) => row.reason === "open-failed"));
+assert.equal(timers.size, 1);
+status = 200; look(); await until(() => logs.some((row) => row.reason === "owed-after-unload"));
+''', "pending")
+        self.assertEqual((len(result["opens"]), result["timers"]), (2, 0))
+
+    def test_v2_unloaded_project_stays_unloaded_for_rows_that_open_no_send(self):
+        # Started rows only wait for a receipt, a claimed one is being sent by its claimant, and one
+        # whose duty ended is never sent: none of them may load the project again every hour.
+        result = self.unloaded_project(r'''
+await (await load())();
+for (const state of ["queued", "unverified", "claimed", "ended"]) arrive(state);
+look(); await settle(2500);
+''', "queued", "unverified", "claimed", "ended")
+        self.assertEqual(result, {"opens": [], "prompts": [], "timers": 1, "reopen": []})
+
+    def test_v2_a_new_plugin_instance_takes_over_the_timer_of_the_unloaded_one(self):
+        result = self.unloaded_project(r'''
+await (await load())();
+const [[before, oldLook]] = timers;
+await load();
+assert.equal(timers.has(before), false, "the earlier timer is stopped");
+arrive("pending"); oldLook(); await settle(500);
+''', "pending")
+        self.assertEqual(result, {"opens": [], "prompts": [], "timers": 1, "reopen": []})
+
+    def test_v2_only_the_registered_service_keeps_the_timer_or_loads_a_project(self):
+        result = self.unloaded_project(r'''
+const first = await load();
+register(process.pid + 424242); await first();
+assert.equal(timers.size, 0, "another server's process leaves no timer");
+register(process.pid); await (await load())();
+arrive("pending");
+carrierFs.rmSync(process.env.XDG_STATE_HOME + "/opencode/service.json");
+look(); await settle(500);
+''', "pending")
+        self.assertEqual((result["opens"], result["timers"]), ([], 1))
 
     def test_the_sweep_steps_claim_render_and_settle_one_record(self):
         self.seed_turn()
@@ -2855,7 +3998,7 @@ try {
 
     def test_opencode_batch_hold_ready_and_already_received_prompt_counts(self):
         held_ids = self.seed_cycle_batch(materialize_second=False, member_count=24)
-        held = self.run_plugin(self.IDLE_THEN_WAIT)
+        held = self.run_plugin(self.IDLE_THEN_WAIT, quick_look=True)
         self.assertEqual(held["prompts"], [])
         self.assertTrue(all(PD.read(self.root, self.SID, did)["state"] == "pending"
                             for did in held_ids[:1]))
@@ -2887,7 +4030,7 @@ try {
         native_body = SWEEP.delivery_context([(self.root, [
             {**record, SWEEP.STORAGE_KEY: self.SID} for record in received_records])])
         already_received = self.run_plugin(
-            self.IDLE_THEN_WAIT,
+            self.IDLE_THEN_WAIT, quick_look=True,
             native_messages=[{"info": {"sessionID": self.SID, "role": "user"},
                               "parts": [{"type": "text", "text": native_body}]}])
         self.assertEqual(already_received["prompts"], [])
@@ -2951,7 +4094,15 @@ try {
             native_node.symlink_to(shutil.which("node"))
         return str(native_node)
 
-    def admitted_plugin_script(self, script, *, selection=True):
+    # The carrier looks at a resting session every 5 s, and these drivers wait for that look.
+    # In their own process it comes every 0.5 s; what one look does and may take is unchanged.
+    QUICK_LOOK = r'''
+const nativeInterval = globalThis.setInterval;
+globalThis.setInterval = (fn, ms, ...args) => nativeInterval(fn, ms === 5000 ? 500 : ms, ...args);
+globalThis.quickLook = true;
+'''
+
+    def admitted_plugin_script(self, script, *, selection=True, quick_look=False):
         # A private Node process with a synthetic process-bound TUI selection
         # and native SDK responses. The production plugin/root reader is exact.
         prelude = r'''
@@ -2970,11 +4121,12 @@ if (WRITE_SELECTION) carrierFs.writeFileSync(`${selection}/${process.pid}-${ownS
     response: {ok: true, status: 200}}),
   status: async () => ({data: {}, response: {ok: true, status: 200}}),
 '''
-        return prelude + script.replace("const session = {", "const session = {" + api, 1)
+        return (prelude + (self.QUICK_LOOK if quick_look else "")
+                + script.replace("const session = {", "const session = {" + api, 1))
 
     def run_plugin(self, body, *, prompt_async="accept", restored_selector=False,
                    extra_env=None, native_messages=None, claim_change=False, claim_expire=False,
-                   claim_receipt=False, late_native_text=None):
+                   claim_receipt=False, late_native_text=None, quick_look=False):
         plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
         if restored_selector:
             fixture = self.root.parent / "restored-plugin/adapters/opencode/plugins/hearting-guards.js"
@@ -3066,7 +4218,8 @@ console.log(JSON.stringify({prompts, logs}));
                 "p.received_ack_identity(after,sid,did)==identity")
         if extra_env:
             env.update(extra_env)
-        run = subprocess.run([self.native_node(), "--input-type=module", "-e", self.admitted_plugin_script(js)],
+        run = subprocess.run([self.native_node(), "--input-type=module", "-e",
+                              self.admitted_plugin_script(js, quick_look=quick_look)],
                              env=env, cwd=str(self.root),
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -3077,7 +4230,10 @@ const out = {env: {}};
 await hooks["shell.env"]({sessionID: "ses-oc-parent"}, out);
 globalThis.carrierEnv = out.env.AGENT_PARENT_COMPLETION_CARRIER;
 await hooks.event({event: {type: "session.idle", properties: {sessionID: "ses-oc-parent"}}});
-for (let i = 0; i < 200; i++) {
+// With a quick look: the idle event's pass and a timer's pass both ended without a prompt.
+const twoPassesEnded = () => globalThis.quickLook && logs.filter(row => row.service === "hearting-completion-carrier"
+  && row.extra?.stage === "skip" && row.extra?.reason !== "delivery-in-flight").length >= 2;
+for (let i = 0; i < 200 && !twoPassesEnded(); i++) {
   await new Promise(r => setTimeout(r, 50));
   if (prompts.length || logs.some(row => row.service === "hearting-completion-carrier"
       && row.extra?.stage === "settle" && row.extra?.reason === "native-receipt-before-send")) break;
@@ -3206,7 +4362,7 @@ console.log(JSON.stringify({prompts, logs}));
         self.assertIn("\n" + marker, carrier_body)
         messages = [{"info": {"sessionID": self.SID, "role": "user"},
                      "parts": [{"type": "text", "text": carrier_body}]}]
-        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=messages)
+        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=messages, quick_look=True)
         self.assertEqual(result["prompts"], [])
         self.assertEqual(self.state(), "acked")
         self.assertEqual(PD.read(self.root, self.SID, did)["attempts"], 1)
@@ -3250,6 +4406,42 @@ console.log(JSON.stringify({prompts, logs}));
 
         self._expire_ambiguous([did])
         result = self.deliver_in_process(messages=native(shipped))
+        self.assertEqual((result["text"], result["records"]), ("", []))
+        final = PD.read(self.root, self.SID, did)
+        self.assertEqual((final["state"], final["attempts"]), ("acked", 1))
+
+    def test_refused_unit_leg_body_with_the_old_tail_is_acked_by_the_opencode_sweep(self):
+        # The body main delivered at 47729d417 for a refused unit leg (provider line with the old
+        # tail) must still validate as an already-delivered/OpenCode body and ACK, not redeliver.
+        receipt = _receipt()
+        attempt = "att-refused-unit-leg"
+        receipt["children"][0].update(
+            attempt_id=attempt, status="done", reason="terminal-failure-or-unclosed",
+            required_action="inspect-done-failure", delivery_classification="attention")
+        did = "delivery-" + "b" * 32
+        self.seed_turn(receipt=receipt, attempt_ids=[attempt], delivery_id=did,
+                       row_revisions={attempt: "deadbeef"})
+        record = self._mark_sent_ambiguous(did)
+        batch = [(self.root, [{**record, SWEEP.STORAGE_KEY: self.SID}])]
+        jobs = self.root / "jobs.log"
+        jobs.write_text(_refused_unit_leg_row(
+            self.root, attempt, parent_sid=self.SID, parent_harness="opencode",
+            parent_completion_delivery="opencode-turn", delivery_id=did) + "\n")
+        current = SWEEP.delivery_context(batch)
+        self.assertIn(f"Provider failure for {attempt} was cyberPolicy.", current)
+        self.assertIn(_REFUSED_TAIL_NEW, current)
+        delivered = current.replace(_REFUSED_TAIL_NEW, _REFUSED_TAIL_OLD)
+        self.assertNotEqual(delivered, current)
+
+        def native(text, session=self.SID):
+            return [{"info": {"sessionID": session, "role": "user"},
+                     "parts": [{"type": "text", "text": text}]}]
+
+        matches = SWEEP._opencode_delivery_expectations(
+            [self.root], "opencode-turn", self.SID, native(delivered))
+        self.assertEqual([match["text"] for match in matches], [delivered])
+        self._expire_ambiguous([did])
+        result = self.deliver_in_process(messages=native(delivered))
         self.assertEqual((result["text"], result["records"]), ("", []))
         final = PD.read(self.root, self.SID, did)
         self.assertEqual((final["state"], final["attempts"]), ("acked", 1))
@@ -3392,6 +4584,39 @@ console.log(JSON.stringify({prompts, logs}));
             observed = self.settle_at(before_send, time.monotonic_ns(), messages=native)
         self.assertEqual(observed["received_ids"], [did])
         self.assertEqual(self.state(), "acked")
+
+    def test_historical_blocked_notice_matches_after_a_reply_is_retained(self):
+        import dispatch_completion_join as join
+        from route_identity import route_hash, route_id_from_hash
+
+        aid = fixture_processes.unique_attempt_id("att-owner")
+        attempt = {"attempt_id": aid, "status": "done", "readiness": "ready", "reason": "completed",
+                   "required_action": "inspect-done-failure", "delivery_classification": "attention"}
+        record = self.seed_turn(receipt=_receipt(children=[attempt]), attempt_ids=[aid],
+                                row_revisions={aid: "deadbeef"})
+        record = {**self._mark_sent_ambiguous(record["delivery_id"]), SWEEP.STORAGE_KEY: self.SID}
+        route = {"work_request": {"text": "Choose the policy.", "owner_harness": "codex"}}
+        route["route_hash"] = route_hash(route)
+        route["route_id"] = route_id_from_hash(route["route_hash"])
+        path = self.root / "route.json"
+        path.write_text(json.dumps(route))
+        row = join.ChildRow(0, "done", "owner", aid, "now\tdone\t/r\t/w\towner\t", {
+            "attempt_id": aid, "dispatch_depth": "1", "worker_type": "owner", "note": "dead-worker-blocked",
+            "route_file": str(path), "route_id": route["route_id"], "route_hash": route["route_hash"],
+        })
+        batches = [(self.root, [record])]
+        with mock.patch.object(join, "exact_attempt_row", return_value=row):
+            sent = SWEEP.delivery_context(batches)
+            self.assertIn("correction_command", sent)
+            with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
+                self.assertNotIn("correction_command", SWEEP.delivery_context(batches))
+                native = [{"info": {"sessionID": self.SID, "role": "user"},
+                           "parts": [{"type": "text", "text": sent}]}]
+                matches = SWEEP._opencode_delivery_expectations([self.root], "opencode-turn", self.SID, native)
+                self.assertEqual([match["text"] for match in matches], [sent])
+                native[0]["parts"][0]["text"] += " "
+                self.assertEqual(SWEEP._opencode_delivery_expectations(
+                    [self.root], "opencode-turn", self.SID, native), [])
 
     def test_projected_historical_body_is_recognized_before_a_second_claim_sends(self):
         self.seed_turn()
@@ -3557,7 +4782,9 @@ console.log(JSON.stringify({prompts, logs}));
         import route_parent_close
         import work_intent
         from types import SimpleNamespace
-        owner = SimpleNamespace(metadata={"dispatch_depth": "1", "worker_type": "owner",
+        # status="done": a real row always carries it, and the receipt-wide blocker-line
+        # suppression (#2324) reads it for every child before rendering.
+        owner = SimpleNamespace(status="done", metadata={"dispatch_depth": "1", "worker_type": "owner",
                                           "workflow_completion": "runtime-v1"})
         summary = ("[완료 요약] autopilot-code · route rt-example\n의도: 받는 창에 찍히는 글을 줄인다\n"
                    "결과: 끝남 — 실패·못 한 것 있음(아래)\n비용: 걸린 시간 12m 30s · 토큰 알 수 없음\n산출물: 없음")
@@ -3597,7 +4824,9 @@ console.log(JSON.stringify({prompts, logs}));
         import route_parent_close
         import work_intent
         from types import SimpleNamespace
-        owner = SimpleNamespace(metadata={"dispatch_depth": "1", "worker_type": "owner",
+        # status="done": a real row always carries it, and the receipt-wide blocker-line
+        # suppression (#2324) reads it for every child before rendering.
+        owner = SimpleNamespace(status="done", metadata={"dispatch_depth": "1", "worker_type": "owner",
                                           "workflow_completion": "runtime-v1"})
         summary = "[완료 요약] autopilot-code · route rt-example\n결과: 완료\n산출물: 없음"
         for case, sealed, frozen in (("no-summary", None, _FROZEN_PREVIOUS_RUNTIME_V1_FOLLOWUP),
@@ -3747,7 +4976,7 @@ console.log(JSON.stringify({prompts, logs}));
         native = [{"info": {"sessionID": self.SID, "role": "user"},
                    "parts": [{"type": "text", "text": prior_body}]}]
 
-        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=native)
+        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=native, quick_look=True)
 
         self.assertEqual(result["prompts"], [])
         self.assertEqual(PD.read(self.root, self.SID, first_id)["state"], "acked")
@@ -3840,6 +5069,7 @@ console.log(JSON.stringify({prompts, logs}));
                     record.pop("claim_deadline_ns", None)
                 else:
                     record["claim_deadline_ns"] = deadline
+                record["claimed_at_ns"] = now_ns - 2  # on the clock `settle_at` reads
                 path.write_text(json.dumps(record), encoding="utf-8")
                 result = self.settle_at(handed, now_ns)
                 if valid:
@@ -4101,14 +5331,19 @@ const session = {messages: async () => ({data: nativeMessages}), promptAsync: as
 const hooks = await AgentHarnessGuards({client: {app: {log: async (entry) => {logs.push(entry.body)}}, session}, directory: process.cwd()});
 await hooks["shell.env"]({sessionID: "ses-oc-parent"}, {env: {}});
 await hooks.event({event: {type: "session.idle", properties: {sessionID: "ses-oc-parent"}}});
-await new Promise(r => setTimeout(r, WAIT));
+const rootsKnown = () => logs.some(row => row.extra?.stage === "roots" && row.extra?.reason === "resolved");
+if (WARM) {
+  for (let i = 0; i < 300 && !rootsKnown(); i++) await new Promise(r => setTimeout(r, 50));
+  await new Promise(r => setTimeout(r, 1000));
+}
 console.log("ready");
 for (let i = 0; i < 200 && !prompts.length; i++) await new Promise(r => setTimeout(r, 100));
 await new Promise(r => setTimeout(r, 1000));
 hooks.dispose();
 console.log(JSON.stringify({prompts, logs}));
-'''.replace("WAIT", "5500" if cached_roots else "0")
-                node = subprocess.Popen([self.native_node(), "--input-type=module", "-e", self.admitted_plugin_script(script)],
+'''.replace("WARM", json.dumps(cached_roots))
+                node = subprocess.Popen([self.native_node(), "--input-type=module", "-e",
+                                         self.admitted_plugin_script(script, quick_look=True)],
                                         env=env, cwd=self.root, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True)
                 try:
@@ -4158,7 +5393,8 @@ console.log(JSON.stringify({prompts}));
 process.exit(0);
 '''
         self.env()
-        node = subprocess.Popen([self.native_node(), "--input-type=module", "-e", self.admitted_plugin_script(js)],
+        node = subprocess.Popen([self.native_node(), "--input-type=module", "-e",
+                                 self.admitted_plugin_script(js, quick_look=True)],
                                 env=self.env(), cwd=str(self.root),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
@@ -4184,6 +5420,31 @@ console.log(JSON.stringify({carrierEnv: out.env.AGENT_PARENT_COMPLETION_CARRIER}
             with self.subTest(mode=mode):
                 js_env = self.run_plugin_env(script, mode)
                 self.assertEqual(js_env, expected)
+
+    def test_deliver_helper_gets_30s_while_other_actions_keep_10s_and_ticks_cannot_overlap(self):
+        # The deliver action runs the whole sweep entry (expectations plus the
+        # budgeted claim pass), measured at 6.4-9.2 s on an unloaded machine and
+        # past the old flat 10 s bound whenever the host is loaded (stage-1
+        # measurement, 2026-12-11). Only deliver gets 30 s; every other carrier
+        # action keeps its 10 s bound. The longer bound cannot stack helper
+        # calls for one session: the interval tick (5 s), the idle callback and
+        # the in-turn leg all enter through the one `busy` set, which deliver()
+        # checks and then claims with no await in between, and releases only in
+        # its finally after the helper promise settles -- so a tick that fires
+        # while a deliver is in flight logs delivery-in-flight and spawns
+        # nothing. No second in-flight marker is needed.
+        source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
+        carrier = source[source.index("function carrierCommand"):
+                         source.index("function createCompletionCarrier")]
+        self.assertRegex(carrier, r'action === "deliver" \? 30000 : 10000')
+        self.assertIn("timeout: timeoutMs", carrier)
+        self.assertIn("}, timeoutMs)", carrier)
+        deliver = source[source.index("async function deliver(sid"):]
+        deliver = deliver[:deliver.index("    return {")]
+        self.assertLess(deliver.index("busy.has(sid)"), deliver.index("busy.add(sid)"))
+        self.assertLess(deliver.index("busy.add(sid)"), deliver.index('command("deliver"'))
+        self.assertLess(deliver.index('command("deliver"'), deliver.index("busy.delete(sid)"))
+        self.assertIn("deliver(id)", source[source.index("setInterval("):])
 
     def run_plugin_env(self, script, mode):
         js = r'''
@@ -4887,8 +6148,9 @@ class ReplacedSessionNoticeTest(IsolatedRootMixin, unittest.TestCase):
             PD.mark_sent_ambiguous(self.root, "sess-A", record["delivery_id"], claim_owner=owner)
         return PD.read(self.root, "sess-A", record["delivery_id"])
 
-    def _transcript(self, sid, *records):
-        """`sid`'s native transcript, holding the wake that carried each record's exact receipt."""
+    def _transcript(self, sid, *records, died=False):
+        """`sid`'s native transcript, holding the wake that carried each record's exact receipt and the model's reply
+        to it, or, when the turn ``died``, the usage-limit error Claude Code writes in the reply's place."""
         import claude_project_dir
         import dispatch_recipient_receipt as recipient_receipt
         runtime_home = self.root.parent / ("claude-home-" + uuid.uuid4().hex[:8])
@@ -4903,8 +6165,37 @@ class ReplacedSessionNoticeTest(IsolatedRootMixin, unittest.TestCase):
             "message": {"content": ("<task-notification><task-id>fixture</task-id>"
                                     "<summary>Stop hook feedback</summary>" + markers
                                     + "</task-notification>")},
+        }) + "\n" + json.dumps({
+            "type": "assistant", "sessionId": sid,
+            **({"isApiErrorMessage": True, "error": "rate_limit", "apiErrorStatus": 429} if died else {}),
+            "message": {"id": "msg-1", "role": "assistant", "model": "<synthetic>" if died else "claude-fixture",
+                        "content": [{"type": "text", "text": "You've hit your limit" if died else "Read."}]},
         }) + "\n", encoding="utf-8")
         return runtime_home, path
+
+    def test_a_completion_whose_turn_died_unread_is_told_once_to_the_session_a_clear_starts(self):
+        """12-23: the wake reached the earlier conversation, its model call met the usage limit, and the person typed
+        `/clear`. The model had read nothing, so the next conversation is told of the completion, once."""
+        for died in (True, False):
+            with self.subTest(died=died):
+                meta, record = self._completion(attempt="att-clear-died-%s" % died)
+                self._start("sess-A", "startup")
+                carried = self._carried(record, lease_seconds=0.000001)
+                self._prompt("sess-A", transcript=self._transcript("sess-A", carried, died=died))
+                self.assertEqual(self._state(record)[0], "sent-ambiguous" if died else "acked")
+                self._start("sess-B", "clear")
+                told = [meta["attempt_id"] in self._prompt("sess-B") for _prompt in range(3)]
+                self.assertEqual(told, [died, False, False])
+
+    def test_a_completion_answered_before_a_clear_but_not_closed_yet_is_not_told_again(self):
+        """The model replied and the person cut the turn (no Stop) and typed `/clear` before anybody closed the record."""
+        meta, record = self._completion()
+        self._start("sess-A", "startup")
+        home, _path = self._transcript("sess-A", self._carried(record, lease_seconds=0.000001))
+        self._start("sess-B", "clear")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}):
+            self.assertNotIn(meta["attempt_id"], self._prompt("sess-B"))
+        self.assertEqual(self._state(record)[0], "acked")
 
     def test_next_prompt_in_the_same_runtime_shows_one_notice_then_the_record_expires(self):
         import dispatch_seat_handover as handover
@@ -5358,6 +6649,148 @@ class ReplacedSessionNoticeTest(IsolatedRootMixin, unittest.TestCase):
                              for line in context.splitlines()), 1)
         self.assertEqual(PD.read(self.root, "sess-A", gate["delivery_id"])["state"], "pending")
         self.assertEqual(self._state(record), ("expired", "recipient-session-replaced"))
+
+
+class OpenCodeRunnerDutyRecordTest(unittest.TestCase):
+    """The resident runner's retained duty makes the record an OpenCode close missed.
+
+    The plugin tick only delivers records that already exist, in the shape an
+    older plugin process already sends (`recipients`, empty stdin); the duty
+    retained for the execution is what runs the shared creator.
+    """
+
+    SID = "ses-opencode-runner-duty"
+    SUCCESSOR = "ses-opencode-successor"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.jobs = self.root / "jobs.log"
+        self.attempt = "att-opencode-runner-duty"
+        self.jobs.write_text(
+            "t\topen\t/repo\t/wt\tchild\t"
+            "attempt_schema_version=2,dispatch_depth=1,transport=headless,"
+            "execution_surface=registered-headless,registered_worker=1,"
+            "fallback_hop=same-harness-headless,worker_type=stage,unit=qa/test,"
+            "launch_claimed=1,launch_outcome=never-launched,"
+            "parent_completion_delivery=opencode-turn,"
+            f"attempt_id={self.attempt},parent_sid={self.SID},harness=opencode\n")
+        import dispatch_registry_cache
+        dispatch_registry_cache.clear_cache()
+        self.addCleanup(dispatch_registry_cache.clear_cache)
+
+    def _close(self):
+        import dispatch_contract
+        self.assertTrue(dispatch_contract.close_attempt_row(self.jobs, self.attempt, "dead-exact-pid"))
+        import dispatch_registry_cache
+        dispatch_registry_cache.clear_cache()
+
+    def _recipients(self, session=None):
+        # The old plugin's call shape: no create field, stdin closed empty.
+        output = io.StringIO()
+        with mock.patch.object(SWEEP, "_state_roots", return_value=[self.root]), \
+                mock.patch.object(sys, "stdin", io.StringIO("")), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(SWEEP.main(["recipients", "--recipient-kind", "opencode-turn",
+                                         "--session", session or self.SID]), 0)
+        return json.loads(output.getvalue())
+
+    def _records(self):
+        return list((self.root / "pending-delivery").glob("*/*.json"))
+
+    def _store(self):
+        return peer_obligations.ObligationStore(self.root)
+
+    def _duty(self):
+        for duty in self._store().list():
+            if (duty.get("intent") or {}).get("kind") == "registered-batch" \
+                    and (duty.get("intent") or {}).get("identity", {}).get("attempt_id") == self.attempt:
+                return duty
+        return None
+
+    def _resume(self, **patches):
+        peer_steward = sys.modules.get("peer_steward") or _load(
+            "peer_steward", HERE / "peer-steward.py")
+        peer_steward._RETAINED_RECORD_MEMO.clear()
+        duty = self._duty()
+        self.assertIsNotNone(duty)
+        with mock.patch("peer_address.presence", return_value="unknown"), patches.get("extra", contextlib.nullcontext()):
+            peer_steward._resume_registered_obligation(duty, self._store())
+
+    def test_the_old_plugin_tick_makes_no_record_and_reads_no_registry(self):
+        import dispatch_registry_cache
+        views = mock.patch.object(dispatch_registry_cache, "registry_view",
+                                  wraps=dispatch_registry_cache.registry_view)
+        with views as counted:
+            first = self._recipients()
+            steady = counted.call_count
+            again = self._recipients()
+        self.assertEqual(first["delivery_ids"], [])
+        self.assertEqual(again["delivery_ids"], [])
+        self.assertNotIn("creating", again)
+        self.assertEqual(self._records(), [])
+        # Nothing owed: the steady tick builds no registry view (the full read
+        # a creation scan needs), exactly as before the creation ask existed.
+        self.assertEqual(counted.call_count, steady)
+
+    def test_activation_retains_the_duty_for_a_running_execution(self):
+        self.assertIsNone(self._duty())
+        SWEEP.activate(self.root, "opencode-turn", self.SID, request_recovery=False)
+        self.assertIsNotNone(self._duty())
+
+    def test_the_runner_duty_makes_an_approved_record_once_and_the_tick_delivers_it(self):
+        SWEEP.activate(self.root, "opencode-turn", self.SID, request_recovery=False)
+        self._close()
+        self._resume()
+        self.assertEqual(len(self._records()), 1)
+        record = json.loads(self._records()[0].read_text(encoding="utf-8"))
+        # A second runner pass makes no second record.
+        self._resume()
+        self.assertEqual(len(self._records()), 1)
+        # The old-shape tick names the made record; the pending store's claim
+        # takes it exactly once (a second claim is refused while leased).
+        self.assertEqual(self._recipients()["delivery_ids"], [record["delivery_id"]])
+        claimed = PD.claim(self.root, self.SID, record["delivery_id"],
+                           claim_owner="sweep-carrier", lease_seconds=30, jobs=self.jobs)
+        self.assertEqual(claimed["delivery_id"], record["delivery_id"])
+        with self.assertRaises(PD.PendingDeliveryError):
+            PD.claim(self.root, self.SID, record["delivery_id"],
+                     claim_owner="second-carrier", lease_seconds=30, jobs=self.jobs)
+
+    def test_an_unapproved_result_makes_no_record_until_it_is_admitted(self):
+        import dispatch_completion_join as join
+        SWEEP.activate(self.root, "opencode-turn", self.SID, request_recovery=False)
+        self._close()
+        with mock.patch.object(join, "owner_delivery_admission", return_value="pending"):
+            self._resume()
+        self.assertEqual(self._records(), [])
+        self._resume()
+        self.assertEqual(len(self._records()), 1)
+
+    def test_a_successor_only_session_receives_the_record_made_for_its_predecessor(self):
+        # The duty was retained at launch, addressed to the original session.
+        # The original is then gone (no tick ever runs for it); only the
+        # successor's runner pass and tick remain.
+        import dispatch_seat_handover as handover
+        SWEEP.activate(self.root, "opencode-turn", self.SID, request_recovery=False)
+        self._close()
+        with mock.patch.object(handover, "_effective", return_value=(self.SUCCESSOR, "opencode")):
+            self._resume()
+        self.assertEqual(len(self._records()), 1)
+        record = json.loads(self._records()[0].read_text(encoding="utf-8"))
+        bound = frozenset({self.attempt})
+        with mock.patch.object(handover, "storage_recipients",
+                               return_value=[(self.SUCCESSOR, None), (self.SID, bound)]):
+            self.assertEqual(self._recipients(self.SUCCESSOR)["delivery_ids"],
+                             [record["delivery_id"]])
+        # Stored under the original session, claimed once from there.
+        claimed = PD.claim(self.root, self.SID, record["delivery_id"],
+                           claim_owner="successor-carrier", lease_seconds=30, jobs=self.jobs)
+        self.assertEqual(claimed["delivery_id"], record["delivery_id"])
+        with self.assertRaises(PD.PendingDeliveryError):
+            PD.claim(self.root, self.SID, record["delivery_id"],
+                     claim_owner="second-carrier", lease_seconds=30, jobs=self.jobs)
 
 
 if __name__ == "__main__":

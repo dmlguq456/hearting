@@ -55,6 +55,7 @@ Follow an explicit artifact or audience language when provided. Otherwise, write
 
 - **Update mode**: route every `prd.md` change through this capability, whether initiated by the user, drift found during `autopilot-code`, or a post-run correction. Existing `pipeline_state.yaml` activates update mode on re-entry; do not hand-edit `prd.md` ad hoc.
 - **Version snapshot**: run every existing-`prd.md` update through the `utilities/spec-transaction.py` command your Route steps print, replacing only its `<apply command>`. The helper prepares the exact current bytes before the child command, retains and verifies `_internal/versions/v{N}/prd.md` whenever the PRD changes, and creates nothing for initial/no-op updates. Major and minor classify review/history only; neither may bypass the snapshot. After five accumulated minor edits, recommend `/audit` without running it automatically.
+- **Earlier records**: the cycle's spec copy holds only the files you edit. Read earlier versions, research and reviews, and any `_internal/...` path the PRD names, under `<artifact-root>/shared/spec/<reference-id>/current/`; do not copy them in.
 - **Blueprint summary block**: every `prd.md` opens with a bounded summary block right after the H1 title, wrapped in exact `<!-- BLUEPRINT-SUMMARY:BEGIN -->` / `<!-- BLUEPRINT-SUMMARY:END -->` markers (≤40 lines, ≤160 characters per item, ≤2,500 characters between markers). Refresh it in the same lock transaction as every body update; a legacy PRD without the block gains it on its next update. Format and content rules live in `prd-authoring.md`; downstream consumers (e.g., note-app spec mirrors) extract the block by exact marker matching, so never rename or restructure the markers.
 - **Current-contract body**: the body holds only the current contract; history and internal tracking IDs go to `pipeline_summary.md`. `spec-transaction.py` reports readability findings in its `readability` event without blocking. Body rules and the one-time rewrite procedure live in `prd-authoring.md`.
 - **Intake gate**: apply the one-round decision-coverage check described above.
@@ -82,17 +83,12 @@ by the dispatch-depth-1 owner). Full contract: `capabilities/autopilot-spec.md`
 §Artifact Producer Lifecycle and `producer_lifecycle` in
 `capabilities/topologies.json`.
 
-1. After the route is compiled and bound, and before the first durable
-   artifact: `python3 <agent-home>/utilities/artifact_producer.py begin
-   --artifact-root <root> --route <route file> --capability autopilot-spec
-   --intensity <intensity> --env-file <env>`; export the returned
-   `AGENT_ARTIFACT_*` variables. `legacy-compat` means the cutover is inactive
-   and the legacy `spec/` layout is still the write target.
+1. The launcher has already opened this route's cycle and carries its exact context
+   (`artifact_output_dir` in the dispatch metadata); run no `begin`. With no cycle
+   bound (cutover inactive), the legacy `spec/` layout is the write target.
 2. Write every artifact under `$AGENT_ARTIFACT_OUTPUT_DIR/spec/...`; never
    write to a legacy top-level bucket while the cutover is active, never write
    under `shared/`.
-3. Pass the exported `AGENT_ARTIFACT_*` variables to every stage dispatch
-   (the adapters forward them); stage workers call `begin --node <id>` and
-   join the same cycle.
+3. The runtime carries the same producer context through stage dispatch.
 4. Complete the terminal node using the verified cycle-local PRD as evidence. The runtime completion controller owns registered route closure and producer finalization; return the exact handoff without manually closing or finalizing the route.
 5. Shared admission follows the capability's separate admission contract when applicable.

@@ -46,7 +46,7 @@ const usage=[{harness:'claude',parts:[P('5h 12%')]},{harness:'codex',parts:[P('5
 const six=at=>['plan','plan-check','execute','impl-review','test','report'].map((name,i)=>i<at?{name,mark:'✓'}:i===at?{name,mark:'●',current:true}:{name,mark:''});
 const route={id:'a',zone:'dispatch',title:'갈래를 route에 기록',kind:'working',state:'working',elapsed:'1h 52m',shape:'staged',stages:six(2),kind_word:'code',intensity:'standard',role:'owner',
   paint:{glyph:P('⠸'),harness:P('claude'),model_text:P('Opus 5.5'),ctx:P('41%'),now:'검토 지적 둘을 고치는 중'},workers_live:[]};
-const render=(width,height,model={},{side=true,configuration={}}={})=>view.render({width,height,side,fill:side,harness:'claude',frame:0,
+const render=(width,height,model={},{side=true,configuration={},tab}={})=>view.render({width,height,side,tab,fill:side,harness:'claude',frame:0,
  model:{repo:[P('hearting/')],repo_side:[P('hearting')],git_side:[P('main ✓')],tag:'[c7]',messages:[],styles:STYLES,routes:[route],route_count:1,route_total:1,usage,...model},
  state:'working',configuration,questions:()=>[]});
 const plain=v=>v.rows.map(text);
@@ -214,8 +214,9 @@ assert.equal(idleParts.length,parts.length-1);
 assert(!body(100,[two,one]).some(s=>/[━─]/.test(s)));
 """)
 
-    def test_a_host_row_gives_way_mem_then_cpu_then_the_name_is_cut(self):
-        # 11-19: the row no longer ends in an `idle GPU N` count (every GPU has its own group); the order of leaving is as it was.
+    def test_a_host_row_cuts_the_name_before_it_gives_up_a_value(self):
+        # 11-19: the row no longer ends in an `idle GPU N` count (every GPU has its own group). 12-01: the order of leaving is the name's cut
+        # (down to 12 cells), then MEM, then CPU; a value is given up only where even the 12-cell name leaves it no room.
         self.node(r"""
 const cells=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
 const LONG='gpu-box-with-a-rather-long-hostname';
@@ -225,20 +226,23 @@ for(const name of ['devbox','gpu-box',LONG]){
  const h=host(name,31,39,[]);
  for(let width=18;width<=64;width++){
   const r=rowOf(width,h),has=x=>r.includes(x);
-  // The order of leaving: MEM first, CPU next, then the name's cut; what stays is what the later ones need.
-  if(has('MEM'))assert(has('CPU')&&!r.includes('…'),name+' '+width+': '+r);
-  if(has('CPU'))assert(!r.includes('…'),name+' '+width+': '+r);
+  // The order of leaving: the name's cut first, MEM next, CPU last.
+  if(has('MEM'))assert(has('CPU'),name+' '+width+': '+r);
+  if(has('CPU')){const shown=r.split('  CPU')[0].trimEnd();assert(cells(shown)>=Math.min(cells(name),12),name+' '+width+': '+r);}
   assert(!has('idle'),r);
   // The order on the row is still the name, CPU, MEM.
   const at=['CPU','MEM'].map(x=>r.indexOf(x)).filter(i=>i>=0);
   assert.deepEqual(at,[...at].sort((a,b)=>a-b),r);
  }
 }
-// The widths the person looks at: the long name is cut to the row; with room it is whole with CPU.
-assert.equal(rowOf(32,host(LONG,12,8,[])),'gpu-box-with-a-rather-long-…');
+// The widths the person looks at: the long name is cut so that both values stay; with room it is whole.
+assert.equal(rowOf(32,host(LONG,12,8,[])),'gpu-box-with-a-rat…  CPU 12%');   // 12 cells of name and both values need 34
+assert.equal(rowOf(34,host(LONG,12,8,[])),'gpu-box-with…  CPU 12%  MEM 8%');
 assert.equal(rowOf(44,host('gpu-box',12,38,[])),'gpu-box  CPU 12%  MEM 38%');
-assert.equal(rowOf(28,host('gpu-box',12,38,[])),'gpu-box  CPU 12%');   // 24 inside 25: MEM goes first
+assert.equal(rowOf(28,host('gpu-box',12,38,[])),'gpu-box  CPU 12%');   // 24 inside 25: MEM goes
 assert.equal(rowOf(60,host(LONG,12,8,[])),LONG+'  CPU 12%  MEM 8%');
+// Short of room for a 12-cell name beside CPU too, the name alone is cut to the row.
+assert.equal(rowOf(20,host(LONG,12,8,[])),'gpu-box-with-a-…');
 """)
 
     def test_short_of_rows_it_gives_way_first_gpu_rows_then_host_rows_and_the_rest_stands_as_without_it(self):
@@ -416,12 +420,13 @@ class RequestRepoPanelTest(unittest.TestCase):
 const reqs=[{id:'q1',kind:'request-out',way:'→',who:'[c2]',repo:'other-repo',title:'현황 문서 만들기',status:'open',paint:{harness:P('claude'),model_text:P('Opus 5.5')},age:'2m'},
  {id:'q2',kind:'request-in',way:'←',who:'[6c]',repo:'data-tools',title:'원시 데이터 옮기기',status:'partial'},
  {id:'q3',kind:'request-out',way:'→',who:'[7d]',title:'같은 저장소의 요청',status:'open'}];
-const r=(w,h,o)=>plain(render(w,h,{requests:reqs,...o},o?.opts));
+// 12-01 (the tabs): beside the native area the whole request list is the requests tab's.
+const r=(w,h,o)=>plain(render(w,h,{requests:reqs,...o},{...o?.opts,tab:'requests'}));
 const side=r(44,40).map(s=>s.slice(2,-2).trimEnd());
-assert(side.some(s=>/│ → \[c2\] other-repo claude Opus 5\.5 +2m/.test(s)),side.join('\n'));
+assert(side.some(s=>/│ → \[c2\] other-repo claude +2m/.test(s)),side.join('\n'));
 assert(side.some(s=>/│ ← \[6c\] data-tools\s*│?$/.test(s)||/← \[6c\] data-tools/.test(s)),side.join('\n'));
 assert(side.some(s=>/→ \[7d\]\s*│?$/.test(s)||/→ \[7d\]$/.test(s.trim())),'a request with no repository name reads as before\n'+side.join('\n'));
-// The bottom layout's one row: with no harness or model between them the repository and the title read `[c2] other-repo · title`.
+// The bottom layout's one row: with no harness between them the repository and the title read `[c2] other-repo · title`.
 const bottom=plain(view.render({width:60,height:20,side:false,fill:false,harness:'claude',frame:0,model:{repo:[P('hearting/')],git:[P('main')],tag:'[c7]',messages:[],styles:STYLES,routes:[],requests:reqs,route_count:0,route_total:0},state:'working',configuration:{},questions:()=>[]}));
 assert(bottom.some(s=>/→ \[c2\] other-repo/.test(s)),bottom.join('\n'));
 assert(bottom.some(s=>/← \[6c\] data-tools · 원시 데이터 옮기기/.test(s)),bottom.join('\n'));

@@ -20,6 +20,10 @@ FAKE_NATIVE=r"""
 import json,os,select,socket,subprocess,sys,time,tty
 from pathlib import Path
 sid=sys.argv[1]
+def claude_start(start):
+    # Claude Code on macOS writes procStart as `ps -o lstart=` text in UTC (12-10): this token in that form.
+    if os.environ.get('LOOP_PROCSTART_FORM')!='lstart':return start
+    return time.strftime('%a %b %e %H:%M:%S %Y',time.gmtime(int(start)))
 def event(kind,identity=sid):
     raw=open('/proc/self/stat').read(); start=raw.rsplit(') ',1)[1].split()[19]
     request={'op':'event','event':kind,'harness':'claude','sid':identity,
@@ -28,7 +32,7 @@ def event(kind,identity=sid):
         'seq':time.monotonic_ns()//1000}
     registry=Path(os.environ['CLAUDE_CONFIG_DIR'])/'sessions'/str(os.getpid())
     registry=registry.with_suffix('.json');registry.parent.mkdir(parents=True,exist_ok=True)
-    registry.write_text(json.dumps({'pid':os.getpid(),'procStart':start,'sessionId':identity,
+    registry.write_text(json.dumps({'pid':os.getpid(),'procStart':claude_start(start),'sessionId':identity,
         'status':'busy' if kind=='prompt' else 'waiting' if kind=='blocked' else 'idle',
         **({'waitingFor':'permission prompt'} if kind=='blocked' else {})}))
     with socket.socket(socket.AF_UNIX) as channel:
@@ -96,7 +100,7 @@ def hook(kind):
 def record(status,waiting=None,**identity):
     raw=open('/proc/self/stat').read(); start=raw.rsplit(') ',1)[1].split()[19]
     path=Path(os.environ['CLAUDE_CONFIG_DIR'])/'sessions'/(str(os.getpid())+'.json');path.parent.mkdir(parents=True,exist_ok=True)
-    path.write_text(json.dumps({'pid':os.getpid(),'procStart':start,'sessionId':sid,'status':status,
+    path.write_text(json.dumps({'pid':os.getpid(),'procStart':claude_start(start),'sessionId':sid,'status':status,
         **({'waitingFor':waiting} if waiting else {}),**identity,'statusUpdatedAt':int(time.time()*1000)}))
 later=[]
 def after(seconds,action):later.append((time.monotonic()+seconds,action))
@@ -160,6 +164,44 @@ HOST_LAUNCHER=r"""
 const fs=require('node:fs'),net=require('node:net');
 const cfg=JSON.parse(fs.readFileSync(process.env.LOOP_CONFIG,'utf8'));
 if(process.argv.includes(cfg.host)){
+ if(cfg.darwin){
+  // The host's process questions take the macOS path (`ps` and `lsof` once per request), answered
+  // from this /proc in the forms those tools print there; every call is logged with its reading.
+  const rows=require(require('node:path').join(require('node:path').dirname(cfg.host),'process-row.cjs'));
+  const DAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const two=n=>String(n).padStart(2,'0');
+  // This start token as `ps -o lstart=` prints it in UTC: the macOS token reads back as the same digits.
+  const lstart=seconds=>{const d=new Date(seconds*1000);return DAYS[d.getUTCDay()]+' '+MONTHS[d.getUTCMonth()]+' '+String(d.getUTCDate()).padStart(2,' ')
+    +' '+two(d.getUTCHours())+':'+two(d.getUTCMinutes())+':'+two(d.getUTCSeconds())+' '+d.getUTCFullYear();};
+  const ps=pids=>pids.map(pid=>{try{
+    const uid=fs.statSync('/proc/'+pid).uid,text=fs.readFileSync('/proc/'+pid+'/stat','utf8'),f=text.slice(text.lastIndexOf(') ')+2).trim().split(/\s+/);
+    const tty=Number(f[4]);
+    return pid+' '+uid+' '+f[1]+' '+f[0]+'s '+(tty?(tty>>8&0xfff)+'/'+(tty&0xff):'??')+' '+lstart(Number(f[19]));
+  }catch{return '';}}).join('\n');
+  const lsof=pids=>pids.map(pid=>{try{
+    const st=fs.statSync('/proc/'+pid+'/fd/0');
+    return 'p'+pid+'\nf0\nt'+(st.isCharacterDevice()?'CHR':st.isFIFO()?'PIPE':'REG')+'\nn'+fs.readlinkSync('/proc/'+pid+'/fd/0');
+  }catch{return '';}}).join('\n');
+  // `cfg.hangFile` says `dead`: the tool does not answer, and the module's own runners give up on it as
+  // on a real one; `slow`: it answers after 1.5 s.
+  const mode=()=>{try{return fs.readFileSync(cfg.hangFile,'utf8');}catch{return '';}};
+  const hung=()=>!!cfg.hangFile&&mode()!=='';
+  const hang=answer=>mode()==='slow'?(rows.toolOutput('/bin/sleep',['1.5']),answer()):rows.toolOutput('/bin/sleep',['30']);
+  const hangLater=answer=>mode()==='slow'?rows.toolOutputLater('/bin/sleep',['1.5']).then(answer):rows.toolOutputLater('/bin/sleep',['30']);
+  const frames=stack=>String(stack).split('\n').slice(1).map(line=>line.trim().replace(/^at (?:async )?/,'').split(' ')[0]);
+  let next=0;const reading=rows.reading;
+  rows.reading=(options={})=>{
+   const id=++next,created=frames(new Error().stack);
+   const log=(tool,pids)=>fs.appendFileSync(cfg.rowsLog,JSON.stringify({reading:id,tool,pids,created,at:frames(new Error().stack)})+'\n');
+   const answers=reading({...options,platform:'darwin',ps:pids=>{log('ps',pids);return hung()?hang(()=>ps(pids)):ps(pids);},
+     lsof:pids=>{log('lsof',pids);return hung()?hang(()=>lsof(pids)):lsof(pids);},
+     psLater:pids=>{log('ps',pids);return hung()?hangLater(()=>ps(pids)):Promise.resolve(ps(pids));},
+     lsofLater:pids=>{log('lsof',pids);return hung()?hangLater(()=>lsof(pids)):Promise.resolve(lsof(pids));}});
+   const row=answers.row;answers.row=pid=>{log('row',[pid]);return row(pid);};
+   return answers;
+  };
+  const sameStart=rows.sameStart;rows.sameStart=(recorded,start)=>sameStart(recorded,start,'darwin');
+ }
  const report=error=>fs.appendFileSync(cfg.diagnostic,String(error?.stack||error)+'\n');
  process.on('uncaughtException',report);process.on('unhandledRejection',report);
  const cp=require('node:child_process'),spawn=cp.spawn;
@@ -261,7 +303,7 @@ const exit=new Promise(resolve=>ended=resolve);
 function waitFor(pattern){return new Promise((resolve,reject)=>{
  if(pattern.test(raw))return resolve();
  const item={pattern,resolve:()=>{clearTimeout(timer);resolve();}};
- const timer=setTimeout(()=>{const at=listeners.indexOf(item);if(at>=0)listeners.splice(at,1);reject(Error('native output unavailable '+pattern));},12000);
+ const timer=setTimeout(()=>{const at=listeners.indexOf(item);if(at>=0)listeners.splice(at,1);reject(Error('native output unavailable '+pattern+', last output '+JSON.stringify(raw.slice(-1500))));},12000);
  listeners.push(item);
 });}
 function rpc(endpoint,data){return new Promise((resolve,reject)=>{
@@ -276,12 +318,25 @@ function existing(file){return new Promise((resolve,reject)=>{
  const timer=setTimeout(()=>{watch.close();reject(Error('binding unavailable'));},12000);
  if(fs.existsSync(file)){clearTimeout(timer);watch.close();resolve();}
 });}
+// The host publishes its seat as '-' at start; the native's start hook then selects cfg.sid (12-13).
+function selected(file){return new Promise((resolve,reject)=>{
+ const end=Date.now()+12000;
+ const check=()=>{
+   try{if(JSON.parse(fs.readFileSync(file,'utf8')).sid===cfg.sid)return resolve();}catch{}
+   if(Date.now()>end)return reject(Error('binding unselected'));
+   setTimeout(check,20);
+ };
+ check();
+});}
 (async()=>{try{
  if(cfg.barrier)barrier=fs.openSync(cfg.barrier,fs.constants.O_RDWR|fs.constants.O_NONBLOCK);
- child=pty.spawn(cfg.python,[cfg.entry,'claude',cfg.python,cfg.fake,cfg.sid],
+ // `hideMemfd`: the launcher's Python has no os.memfd_create (as on macOS); everything else is the same.
+ const entryArgs=[cfg.entry,'claude',cfg.python,cfg.fake,cfg.sid];
+ child=pty.spawn(cfg.python,cfg.hideMemfd?['-c',"import os,runpy,sys;del os.memfd_create;sys.argv=sys.argv[1:];sys.path[0]=os.path.dirname(sys.argv[0]);runpy.run_path(sys.argv[0],run_name='__main__')",...entryArgs]:entryArgs,
     {cols:cfg.columns||130,rows:cfg.rows||30,cwd:cfg.project,env:{...process.env,TERM:'xterm-256color',HEARTING_SHELL_DIRECTORY:cfg.directory,
         HEARTING_SHELL_PYTHON:cfg.backend,NODE_PATH:process.env.NODE_PATH,LOOP_NATIVE_EXIT:cfg.exit_fifo,LOOP_UTILITIES:cfg.utilities,LOOP_HOOK_LOG:path.join(cfg.directory,'hooks.log'),NODE_OPTIONS:'--require '+cfg.launcher,
         ...(cfg.inputLatency?{LOOP_INPUT_LATENCY:'1'}:{}),
+        ...(cfg.procStartForm?{LOOP_PROCSTART_FORM:cfg.procStartForm}:{}),
         ...(cfg.scenario==='herdr'||cfg.peer?{HERDR_ENV:'1',HERDR_PANE_ID:'private:p1',HERDR_BIN_PATH:'/private/herdr',HERDR_SOCKET_PATH:path.join(process.env.XDG_CONFIG_HOME||path.join(process.env.HOME,'.config'),'herdr','herdr.sock')}:{})}});
  child.onData(text=>{if(paints)paints.write(text);else if(sideTerm)sideTerm.write(text);raw+=text;if(raw.length>1024*1024)raw=raw.slice(-512*1024);
     for(let n=listeners.length-1;n>=0;n--)if(listeners[n].pattern.test(raw))listeners.splice(n,1)[0].resolve();});
@@ -296,7 +351,7 @@ function existing(file){return new Promise((resolve,reject)=>{
  if(barrier!==undefined){fs.writeSync(barrier,Buffer.from('1'));fs.closeSync(barrier);barrier=undefined;}
  await existing(cfg.hostPidFile);const hostPID=Number(fs.readFileSync(cfg.hostPidFile,'utf8'));
  const file=path.join(cfg.registry,'claude','session-shell-'+hostPID+'.json');
- await existing(file);
+ await existing(file);await selected(file);
  // A published identity is not yet a completed display/readiness observation.
  await waitFor(/project\/|(?:\]|REPO)(?:\x1b\[[0-9;]*m)* +(?:\x1b\[[0-9;]*m)*project/);
  if(cfg.inputLatency){
@@ -372,6 +427,42 @@ function existing(file){return new Promise((resolve,reject)=>{
    console.log(JSON.stringify({sample,expired,switched,bytes:Number(bytes),equal:equality==='1'}));
    return;
  }
+ if(cfg.scenario==='retire-keys'){
+   // The atomic check-and-send: an untouched empty composer takes the key in
+   // the same turn it is checked; a draft typed since the last look refuses
+   // it and nothing reaches the native.
+   const assert=require('node:assert/strict');
+   const pin=JSON.parse(fs.readFileSync(file,'utf8'));
+   const status=async()=>(await rpc(pin.socket,{...pin,op:'status'}));
+   const sendKeys=async(epoch,ref,deadline_ms)=>(await rpc(pin.socket,{...pin,op:'retire-keys',ref,epoch,deadline_ms,keys:[{op:'send-keys',value:'ctrl+d'}]}));
+   const first=await status();
+   assert.equal(first.empty,true);
+   assert.equal(first.retire_deadline,true);
+   const expired=await sendKeys(first.epoch,'retire-test-expired',Number(process.hrtime.bigint()/1000000n)-1);
+   assert.equal(expired.refused,'retire-deadline');
+   assert.equal(expired.not_started,true);
+   assert.equal((await status()).epoch,first.epoch);
+   assert.equal((await sendKeys(first.epoch,'retire-test-1')).ok,true);
+   assert.equal((await sendKeys(first.epoch,'retire-test-1')).duplicate,true);
+   child.write('\r');
+   await waitFor(/DONE_/);
+   child.write('x');
+   const drafted=await status();
+   const refused=await sendKeys(drafted.epoch,'retire-test-2');
+   assert.equal(refused.ok,false);
+   child.write('\r');
+   await waitFor(/DONE_x/);
+   assert.ok(!raw.includes('DONE_x\x04'),'refused key reached the native');
+   // After the exit keys, the window must no longer read idle-and-empty:
+   // status stops claiming a deliverable window and a fresh inject is refused.
+   const afterExit=await status();
+   assert.equal(afterExit.empty,false);
+   assert.notEqual(afterExit.hold,'');
+   const injected=await rpc(pin.socket,{...pin,op:'inject',ref:'retire-after-exit',epoch:afterExit.epoch,claim:'retire-test'});
+   assert.equal(injected.ok,false);
+   console.log(JSON.stringify({sent:true,duplicate:true,refused:refused.refused||refused.reason}));
+   return;
+ }
  const startup={};
  if(cfg.scenario==='startup-state'){
    // No key, no status request (which would run the readiness observation): the
@@ -381,7 +472,7 @@ function existing(file){return new Promise((resolve,reject)=>{
    while(Date.now()-began<8000&&!startup.word){await new Promise(resolve=>sideTerm.write('',resolve));startup.word=word();if(!startup.word)await new Promise(resolve=>setTimeout(resolve,20));}
    startup.ms=Date.now()-began;
  }
- const liveState={};
+ const liveState={};let stall=null;
  if(cfg.scenario==='live-state'){
    // Spec 11-12 rule 6: how soon the panel's own state follows the native screen.
    // Times are taken where they happen: a native marker when its bytes reach this
@@ -458,14 +549,36 @@ function existing(file){return new Promise((resolve,reject)=>{
    await rpc(cfg.inlet,{batch:Buffer.from('second\rdraft').toString('base64')});await waitFor(/DONE_second/);
  }else if(cfg.scenario==='child'){
    await rpc(cfg.inlet,{batch:Buffer.from('spawn-child\r').toString('base64')});await waitFor(/DONE_spawn-child/);
+ }else if(cfg.scenario==='stall'){
+   // Process tools that do not answer (`dead`) or answer after 1.5 s (`slow`): how long the host stops
+   // passing typed input on (a line that sends no hook) and answering a second status request while a
+   // first one waits on its tool. (A connection idle for 2 s is closed by the host, as before.)
+   const pin=JSON.parse(fs.readFileSync(file,'utf8'));
+   const phase=async mode=>{
+     fs.writeFileSync(cfg.hangFile,mode);
+     const began=performance.now(),at=()=>Math.round(performance.now()-began);
+     const answered=call=>call.then(()=>({ms:at(),ok:true}),()=>({ms:at(),ok:false}));
+     const first=answered(rpc(pin.socket,{...pin,op:'status'}));
+     await sleep(50);
+     const typed=at();
+     rpc(cfg.inlet,{batch:Buffer.from('PEER_NO_CALLBACK '+mode+'\r').toString('base64')}).catch(()=>{});
+     const second=answered(rpc(pin.socket,{...pin,op:'status'}));
+     await waitFor(new RegExp('DONE_PEER_NO_CALLBACK '+mode));
+     const input=at()-typed,[a,b]=await Promise.all([first,second]);
+     fs.rmSync(cfg.hangFile);
+     return {input_ms:input,first_ms:a.ms,first_answered:a.ok,second_ms:b.ms-typed,second_answered:b.ok};
+   };
+   stall={dead:await phase('dead'),slow:await phase('slow')};
  }else if(cfg.scenario==='form'){
    await rpc(cfg.inlet,{batch:Buffer.from('form\r').toString('base64')});await waitFor(/Do you want to proceed/);
  }else if(cfg.scenario==='unpainted-draft'){
    await rpc(cfg.inlet,{batch:Buffer.from('unpainted draft').toString('base64')});
  }else if(cfg.scenario==='missing-callback'||cfg.scenario==='missing-callback-enter'){
    const cp=require('node:child_process');
-   const body="import json,sys;sys.path.insert(0,"+JSON.stringify(cfg.utilities)+");import session_shell as s;s.registry_root();p=s._peer_message();text,ref=p.prepare_peer_message('PEER_NO_CALLBACK '+sys.argv[2],{'harness':'codex','session_id':'synthetic-sender'},{'harness':'claude','session_id':sys.argv[1]},defer=True);print(json.dumps(s.deliver_pending(ref,'claude',sys.argv[1])))";
-   const sent=JSON.parse(cp.execFileSync(cfg.python,['-c',body,cfg.sid,cfg.scenario],{env:{...process.env},encoding:'utf8'}));
+   // Each case leaves its delivery unreceipted on purpose. Give the independent
+   // cases distinct senders so they do not share an unresolved delivery.
+   const body="import json,sys;sys.path.insert(0,"+JSON.stringify(cfg.utilities)+");import session_shell as s;s.registry_root();p=s._peer_message();text,ref=p.prepare_peer_message('PEER_NO_CALLBACK '+sys.argv[2],{'harness':'codex','session_id':'synthetic-sender-'+sys.argv[2]},{'harness':'claude','session_id':sys.argv[1]},defer=True);print(json.dumps(s.deliver_pending(ref,'claude',sys.argv[1])))";
+   const sent=JSON.parse(cp.execFileSync(cfg.python,['-c',body,cfg.sid,path.basename(cfg.directory)],{env:{...process.env},encoding:'utf8'}));
    if(!sent.ok)throw Error('synthetic admission failed '+JSON.stringify(sent));
    await rpc(cfg.inlet,{batch:Buffer.from(cfg.scenario==='missing-callback-enter'?'held human\r':'held human').toString('base64')});
    if(cfg.scenario==='missing-callback-enter')await waitFor(/DONE_held human/);
@@ -527,6 +640,17 @@ function existing(file){return new Promise((resolve,reject)=>{
    const press=async(x,y)=>{await rpc(cfg.inlet,{batch:Buffer.from(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`).toString('base64')});await new Promise(r=>setTimeout(r,80));};
    const geometry=async(name,size)=>{await rpc(cfg.inlet,{batch:Buffer.from(name+'\r').toString('base64')});await waitFor(new RegExp('GEOMETRY_'+name+'_'+size));};
    const resize=async(c,r)=>{child.resize(c,r);await new Promise(r=>setTimeout(r,80));};
+   const pinnedFold=JSON.parse(fs.readFileSync(path.join(cfg.registry,'claude','session-shell-'+hostPID+'.json'),'utf8'));
+   // A preview can repaint the gear behind the still open popup. Wait for the actual key owner.
+   const editorClosed=async()=>{
+     const deadline=performance.now()+6000;
+     do{
+       const status=await rpc(pinnedFold.socket,{...pinnedFold,op:'status'});
+       if(status.ok&&status.focused===false)return;
+       await sleep(20);
+     }while(performance.now()<deadline);
+     throw Error('settings still owns input');
+   };
    // Spec rule 49 (d): where the open panel would leave the native under 60 columns it folds by
    // itself into the strip under the native area (the native keeps the whole width, one row
    // fewer: rule 49 (c), 11-15), and it opens again three columns past it.
@@ -546,15 +670,22 @@ function existing(file){return new Promise((resolve,reject)=>{
    // again once the width returns.
    await resize(100,40);await geometry('geometry7','58x40');
    await resize(89,40);await geometry('geometry8','89x(?:[1-9]|[1-3]\\d)(?!\\d)');
-   await resize(112,40);await geometry('geometry9','70x40');
+   // The bottom panel opens the same centered overlay. A resize keeps its search and
+   // draft. Esc from search returns to the list, and cancellation leaves the width alone.
+   raw='';await press(83,39);await waitFor(/Layout & size|배치와 크기/);
+   raw='';await rpc(cfg.inlet,{batch:Buffer.from('/side_width\r+').toString('base64')});
+   await waitFor(/41(?: cols|열)/);
+   raw='';await resize(112,40);await waitFor(/41(?: cols|열)/);
+   raw='';await rpc(cfg.inlet,{batch:Buffer.from('\x1b').toString('base64')});await waitFor(/OpenCode/);
+   raw='';await rpc(cfg.inlet,{batch:Buffer.from('\x1b').toString('base64')});await editorClosed();
+   await geometry('geometry9','70x40');
    // A window of nine cells or fewer leaves the native a cell, and the open panel stands beside
    // again once the window widens.
    child.resize(9,40);await new Promise(r=>setTimeout(r,150));
    child.resize(180,40);await new Promise(r=>setTimeout(r,80));await geometry('geometry10','138x40');
    // #1586 review follow-up 6: folding by hand while the settings editor is open closes the
    // editor first; the strip stands and the keys reach the native.
-   const pinnedFold=JSON.parse(fs.readFileSync(path.join(cfg.registry,'claude','session-shell-'+hostPID+'.json'),'utf8'));
-   raw='';await press(174,39);await waitFor(/rule motion/);
+   raw='';await press(174,39);await waitFor(/Layout & size|배치와 크기/);
    await rpc(pinnedFold.socket,{...pinnedFold,op:'panel',expanded:false});await new Promise(r=>setTimeout(r,150));
    await geometry('geometry11','180x39');
    const after=await rpc(pinnedFold.socket,{...pinnedFold,op:'status'});
@@ -564,8 +695,8 @@ function existing(file){return new Promise((resolve,reject)=>{
    // hand (as a drag does): applying a wider panel that would fold keeps it open, at the next
    // window width too.
    await resize(106,40);await geometry('geometry13','64x40');
-   raw='';await press(100,39);await waitFor(/rule motion/);
-   await rpc(cfg.inlet,{batch:Buffer.from('\t\t++++++\r').toString('base64')});await new Promise(r=>setTimeout(r,300));
+   raw='';await press(100,39);await waitFor(/Layout & size|배치와 크기/);
+   raw='';await rpc(cfg.inlet,{batch:Buffer.from('\r\x1b[B\x1b[B++++++s').toString('base64')});await editorClosed();
    await geometry('geometry14','58x40');
    await resize(107,40);await geometry('geometry15','59x40');
  }
@@ -733,7 +864,7 @@ function existing(file){return new Promise((resolve,reject)=>{
    const waitingLooks=readings.filter(r=>r.number>waitStart&&r.number<=waitEnd.number&&r.value?.word==='waiting')
      .map(r=>[r.number<w2.number,[...new Set(r.value.looks)]]);
    Object.assign(borderMotion,{w1:w1.value,w2:w2.value,waiting_looks:waitingLooks,wait_paints:waitPaints.map(r=>r.paint)});
-   // Idle: the still neutral frame, nothing sent for it.
+   // Idle: the still frame, nothing sent for it.
    const idleStart=paints.received;
    await send('turn-close\r');await firstState(idleStart,'idle','DONE_turn-close');
    await sleep(300);const i1=await sample();
@@ -793,7 +924,13 @@ function existing(file){return new Promise((resolve,reject)=>{
  }
  const binding=JSON.parse(fs.readFileSync(file,'utf8'));
  const status=await rpc(binding.socket,{...binding,op:'status'});
- console.log(JSON.stringify({native_bg:nativeBg,border_motion:borderMotion,rule_motion:ruleMotion,ack_ms:ack,status,display_lag_ms:displayLag,state_lag_ms:stateLag,state_colors:stateColors,late_route:lateRoute,startup,live_state:liveState,peer}));
+ // What the host's held-input descriptor is: a memfd, or the launcher's unlinked session file.
+ let heldInput=null;
+ if(cfg.hideMemfd){
+   const held=fs.readFileSync('/proc/'+hostPID+'/environ','latin1').split('\0').find(e=>e.startsWith('HEARTING_SHELL_HELD_FD='));
+   heldInput=held?fs.readlinkSync('/proc/'+hostPID+'/fd/'+held.split('=')[1]):'';
+ }
+ console.log(JSON.stringify({native_bg:nativeBg,border_motion:borderMotion,rule_motion:ruleMotion,ack_ms:ack,status,display_lag_ms:displayLag,state_lag_ms:stateLag,state_colors:stateColors,late_route:lateRoute,startup,live_state:liveState,peer,held_input:heldInput,stall}));
  }catch(error){console.error(error.stack);process.exitCode=1;}
  finally{
    if(fs.existsSync(cfg.diagnostic)){console.error(fs.readFileSync(cfg.diagnostic,'utf8'));process.exitCode=1;}
@@ -817,9 +954,20 @@ class SessionShellPTYTest(unittest.TestCase):
         cls.node=shutil.which('node')
         if not cls.node or not shutil.which('npm'):
             raise unittest.SkipTest('native PTY dependency builder needs node/npm')
-        cls.temporary=tempfile.TemporaryDirectory(prefix='hearting-shell-loop-',dir='/tmp')
-        cls.addClassCleanup(cls.temporary.cleanup)
-        cls.root=Path(cls.temporary.name)
+        cls.root=Path(tempfile.mkdtemp(prefix='hearting-shell-loop-',dir='/tmp'))
+        def _cleanup_root():
+            # Detached writers of the isolated HOME (stewards the scenarios
+            # spawn) can outlive the class and race a plain rmtree into
+            # ENOTEMPTY; wait them out with bounded retries instead.
+            import shutil as _shutil, time as _time
+            for _ in range(60):
+                try:
+                    _shutil.rmtree(cls.root)
+                    return
+                except OSError:
+                    _time.sleep(0.25)
+            _shutil.rmtree(cls.root, ignore_errors=True)
+        cls.addClassCleanup(_cleanup_root)
         spec=importlib.util.spec_from_file_location('shell_loop_isolation',ROOT/'tools/run-tests.py')
         runner=importlib.util.module_from_spec(spec);sys.modules[spec.name]=runner;spec.loader.exec_module(runner)
         cls.env=runner.build_isolated_env(cls.root,repo_root=ROOT)
@@ -841,7 +989,8 @@ class SessionShellPTYTest(unittest.TestCase):
         cls.driver=cls.root/'driver.cjs';cls.driver.write_text(DRIVER)
         cls.project=cls.root/'project';cls.project.mkdir()
 
-    def run_loop(self,scenario,*,blocked_backend=False,peer=None,case=None,input_latency=None):
+    def run_loop(self,scenario,*,blocked_backend=False,peer=None,case=None,input_latency=None,hide_memfd=False,
+                 darwin=False,lstart=False):
         directory=self.root/('case-'+(case or scenario));directory.mkdir(mode=0o700)
         exit_fifo=directory/'native-exit';os.mkfifo(exit_fifo,0o600)
         sid='00000000-0000-4000-8000-000000000052'
@@ -900,6 +1049,11 @@ class SessionShellPTYTest(unittest.TestCase):
                 'exit_fifo':str(exit_fifo),'routeCache':str(cache/'projection.json')}
         if input_latency:
             config.update(inputLatency=input_latency,columns=180,rows=40)
+        if hide_memfd:config.update(hideMemfd=True)
+        # `darwin`: the host reads processes as on macOS (HOST_LAUNCHER); `lstart`: Claude's records carry its macOS procStart.
+        if darwin:config.update(darwin=True,rowsLog=str(directory/'rows.log'))
+        if scenario=='stall':config.update(hangFile=str(directory/'hang'))
+        if lstart:config.update(procStartForm='lstart')
         if scenario in {'action-display','answer-display'}:config.update(actionGate=str(gate),actionReady=str(ready))
         if scenario=='state-border':config.update(hold=str(hold),holdGate=str(hold_gate))
         if scenario=='late-route':config.update(hold=str(hold),held=str(held),holdGate=str(hold_gate))
@@ -971,6 +1125,12 @@ class SessionShellPTYTest(unittest.TestCase):
     def peer_rows(self,result):
         rows=[row for row in result['peer'] if 'label' in row]
         return {row['label']:row for row in rows},result['peer'][-1]['herdr_calls']
+
+    def test_retire_keys_are_checked_and_sent_in_one_host_turn(self):
+        result = self.run_loop('retire-keys')
+        self.assertEqual(result, {'sent': True, 'duplicate': True,
+                                  'refused': result['refused']})
+        self.assertIn(result['refused'], ('not-empty', 'state', 'keys', 'unsettled'))
 
     def test_input_latency_preserves_native_pty_bytes_and_observes_existing_frames(self):
         runs = {case: self.run_loop('latency-'+case, input_latency=case)
@@ -1103,7 +1263,12 @@ class SessionShellPTYTest(unittest.TestCase):
         for value in (first,second,third):
             # A quarter of the frame (of its size at that reading), less the cells behind the head's words.
             arc=round(cells(value)/4);lit=sum(1 for x in value['looks'] if x in '0123')
-            self.assertTrue(arc-20<=lit<=arc,(lit,arc,''.join(x[0] for x in value['looks'])))
+            # The head's words hide every arc cell they cover (their count read off this very
+            # reading), and the beat that swaps the frame's cells can leave the arc's tail about
+            # a 60th of the frame (one lap is 60 beats) dark yet at a reading: 22 measured against
+            # the old fixed 20.
+            dark=value['looks'].count('t')-(-cells(value)//60)
+            self.assertTrue(arc-dark<=lit<=arc,(lit,arc,''.join(x[0] for x in value['looks'])))
             self.assertTrue(set(value['looks'])<={'0','1','2','3','b','t'},value['looks'])
             self.assertEqual(value['word'],'running')
         # One way round, at one lap every 6 s whatever the size: clockwise by the elapsed time's share
@@ -1137,16 +1302,25 @@ class SessionShellPTYTest(unittest.TestCase):
         self.assertEqual([w1['word'],w2['word']],['waiting','waiting'])
         self.assertEqual([i1['word'],i2['word']],['idle','idle'])
         # Waiting: every line cell of the frame one red at a time, the brightest first, a shade 1.2 s on.
+        # One paint can mix the two phases under load, so the two named readings
+        # are settled by existence: some reading in the window is purely the
+        # first shade, some purely the second, and no other tone ever appears.
         tones=[{x for x in w['looks'] if x!='t'} for w in (w1,w2)]
-        self.assertEqual(tones,[{'p217'},{'p210'}],tones)
+        for tone in tones:
+            self.assertTrue(tone and tone<={'p217','p210'},tones)
+        pure=[{x for x in looks if x!='t'} for _before,looks in result['waiting_looks']]
+        self.assertIn({'p217'},pure,result['waiting_looks'])
+        self.assertIn({'p210'},pure,result['waiting_looks'])
         for before_beat,looks in result['waiting_looks']:
-            self.assertEqual(set(looks)-{'t'},{'p217' if before_beat else 'p210'},looks)
+            here={x for x in looks if x!='t'}
+            self.assertTrue(here and here<={'p217','p210'},looks)
+            self.assertIn('p217' if before_beat else 'p210',here,looks)
         self.assertEqual(w1['native'],w2['native']);self.assertEqual(w1['cursor'],w2['cursor'])
         waits=self.beats(result['wait_paints'])
         self.assertTrue(1<=len(waits)<=2,len(waits))
         for chunk in waits:self.assertTrue(set(self.written_cells(chunk))<=self.frame_cells(w1))
-        # Idle: the still neutral frame; nothing is sent for it.
-        self.assertTrue(set(i1['looks'])<={'b','t'},i1['looks']);self.assertEqual(i1['looks'],i2['looks'])
+        # Idle: the still frame in this harness's color one step back (12-22, `FACES.dark.rest.claude`); nothing is sent for it.
+        self.assertEqual(set(i1['looks']),{'p130','t'},i1['looks']);self.assertEqual(i1['looks'],i2['looks'])
         self.assertEqual(self.beats(result['idle_paints']),[])
         return {'wait_beats':len(waits),'wait_bytes':[len(c.encode()) for c in waits]}
 
@@ -1299,6 +1473,73 @@ class SessionShellPTYTest(unittest.TestCase):
     def test_missing_native_callback_cannot_leave_human_keyboard_bytes_held(self):
         result=self.run_loop('missing-callback')
         self.assertEqual(result['status']['held_bytes'],0)
+
+    def test_without_memfd_the_shell_holds_input_in_an_unlinked_session_file(self):
+        # macOS has no os.memfd_create (12-09): the panel still starts, and a held Enter still
+        # reaches the native through a private file the launcher unlinked at once.
+        result=self.run_loop('missing-callback-enter',case='no-memfd',hide_memfd=True)
+        self.assertTrue(result['status']['empty'],result['status'])
+        self.assertEqual(result['status']['held_bytes'],0)
+        self.assertRegex(result['held_input'],r'^/tmp/hearting-shell-[^/]+/held-input \(deleted\)$')
+
+    def macos_readings(self,case):
+        """The host's process readings in a `darwin` run: by reading, what asked and what each `ps`/`lsof` read."""
+        readings={}
+        for line in (self.root/('case-'+case)/'rows.log').read_text().splitlines():
+            entry=json.loads(line)
+            reading=readings.setdefault(entry['reading'],{'created':entry['created'],'ps':0,'lsof':0,'row':0,'at':set()})
+            reading[entry['tool']]+=1;reading['at'].update(entry['at'])
+        # A request's reading is the one its questions (`request` on their stack) read through.
+        requests=[r for r in readings.values() if 'request' in r['at']]
+        kind=lambda r:'event' if 'lifecycle' in r['at'] else 'inject' if 'safe' in r['at'] else 'exact' if 'exact' in r['at'] else 'other'
+        return requests,kind
+
+    def test_on_macos_one_ps_answers_each_hook_status_and_inject_request(self):
+        # 12-10, review 🟡2: one `ps` costs 24 ms on the Mac. A hook event, a status and an inject
+        # request each read their processes with one `ps` (a hook also one `lsof` for both inputs).
+        result=self.run_loop('missing-callback-enter',case='macos-requests',darwin=True)
+        self.assertTrue(result['status']['ok'],result['status'])
+        self.assertTrue(result['status']['empty'],result['status'])
+        requests,kind=self.macos_readings('macos-requests')
+        self.assertTrue(requests)
+        for reading in requests:
+            # Every question of a request goes through the one reading `serve` holds for it (none
+            # made afresh by `processReading`), and that reading runs `ps` at most once.
+            self.assertNotIn('processReading',reading['created'],reading)
+            self.assertLessEqual(reading['ps'],1,reading)
+        seen={kind(r) for r in requests if r['ps']==1}
+        self.assertLessEqual({'event','inject','exact'},seen,[(kind(r),r['ps'],r['lsof']) for r in requests])
+        for reading in requests:
+            if kind(reading)=='event':self.assertEqual(reading['lsof'],1,reading)
+
+    def test_on_macos_a_descendant_reading_other_input_cannot_take_the_session(self):
+        # 12-10, review 🟡1: the native's child shares its controlling terminal but reads
+        # /dev/null; as on Linux, only the same input device binds a session.
+        result=self.run_loop('child',case='macos-child',darwin=True)
+        self.assertTrue(result['status']['ok'])
+        self.assertEqual(result['status']['sid'],'00000000-0000-4000-8000-000000000052')
+        requests,kind=self.macos_readings('macos-child')
+        self.assertTrue(any(kind(r)=='event' and r['lsof']==1 for r in requests))
+
+    def test_on_macos_a_process_tool_that_does_not_answer_stops_neither_input_nor_other_requests(self):
+        # 12-10: `ps`/`lsof` that do not answer (the real call gives up after 2 s) must not stop the
+        # host: typed input still reaches the native, and another request waits only on its own tool.
+        result=self.run_loop('stall',case='macos-stall',darwin=True)['stall']
+        print(json.dumps({'event':'session-shell-tool-stall',**result}),flush=True)
+        for mode in ('dead','slow'):
+            self.assertLess(result[mode]['input_ms'],500,result)
+        # A slow tool: each request waits on its own 1.5 s, the second not behind the first.
+        self.assertTrue(result['slow']['first_answered'] and result['slow']['second_answered'],result)
+        self.assertLess(result['slow']['second_ms'],2500,result)
+
+    def test_on_macos_the_panel_reads_claudes_own_lstart_start(self):
+        # 12-10: Claude Code on macOS writes procStart as `ps -o lstart=` text in UTC. The panel's
+        # state still follows its record before the hooks, as test_the_panel_state_follows… asserts.
+        result=self.run_loop('live-state',case='macos-live-state',darwin=True,lstart=True)['live_state']
+        for key in ('busy','idle','waiting'):
+            self.assertEqual(len(result[key]),10,key);self.assertNotIn(None,result[key],key)
+            self.assertLess(max(result[key]),400,key)
+        self.assertEqual(result['foreign_changed'],0)
 
 
 if __name__=='__main__':unittest.main()

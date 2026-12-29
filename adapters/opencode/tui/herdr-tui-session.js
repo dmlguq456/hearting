@@ -133,7 +133,23 @@ function requestOnce(sessionID, state, seq, isCurrent = () => true) {
     // connecting still settles and cannot block later reports behind the queue.
     timer = setTimeout(() => settle(false), 500);
     timer.unref?.();
-    client.on("data", () => settle(true));
+    let replyBuffer = "";
+    client.on("data", (chunk) => {
+      // Buffer to a full line first: a reply split across chunks must not be
+      // read as delivered before its error shape is visible. An error-shaped
+      // reply means herdr did not accept the report (e.g. the pane is not
+      // registered as an agent yet on a fresh start): counting it as
+      // delivered strands the pane without an agent_session forever.
+      replyBuffer += String(chunk);
+      const newline = replyBuffer.indexOf("\n");
+      if (newline < 0) return;
+      let accepted = true;
+      try {
+        const reply = JSON.parse(replyBuffer.slice(0, newline));
+        if (reply && typeof reply === "object" && "error" in reply && reply.error) accepted = false;
+      } catch { /* Non-JSON replies keep the legacy delivered reading. */ }
+      settle(accepted);
+    });
     client.on("error", () => settle(false));
     client.on("end", () => settle(false));
     client.on("close", () => settle(false));
@@ -221,7 +237,9 @@ async function tui(api) {
     for (const request of ctx.blockers.values()) {
       if (root(ctx, request.sessionID) === ctx.selected) return "blocked";
     }
-    if (ctx.errors.has(ctx.selected)) return "blocked";
+    // A provider error ends the turn; it asks for nothing, so it is never
+    // blocked (the blockers above — permission/question waits — are the only
+    // blocked). The error record clears on the next busy/idle status below.
     for (const id of ctx.statuses.keys()) {
       if (root(ctx, id) === ctx.selected) return "working";
     }
@@ -492,6 +510,7 @@ function setup(api) {
   let retryIndex = 0;
   let nextSelectionAt = 0;
   let state = "idle";
+  let selectionDelivered = false;
   let retryTimer;
   const sessions = new Map();
   let blockers = new Map();
@@ -524,6 +543,7 @@ function setup(api) {
     chain = chain.then(async () => {
       if (!isCurrent()) return;
       const delivered = await requestOnce(sessionID, value, value === undefined ? undefined : ++sequence, isCurrent);
+      if (value === undefined && delivered && isCurrent()) selectionDelivered = true;
       if (!delivered) scheduleStateRetry();
     }).catch(() => {});
   }
@@ -590,6 +610,7 @@ function setup(api) {
     if (id !== selected) {
       selected = id;
       generation += 1;
+      selectionDelivered = false;
       retryIndex = 0;
       nextSelectionAt = 0;
       blockers.clear();
@@ -604,10 +625,14 @@ function setup(api) {
       if (blockersChanged) publish();
       return;
     }
-    enqueue(undefined);
+    // A fresh pane's first selection reports can land before herdr accepts
+    // them; keep re-reporting the same selection (backoff capped at the last
+    // delay) until one is delivered instead of giving up after the schedule.
+    if (!selectionDelivered) enqueue(undefined);
     publish();
-    const delay = SELECTION_RETRY_DELAYS_MS[retryIndex++];
-    nextSelectionAt = delay === undefined ? Number.POSITIVE_INFINITY : Date.now() + delay;
+    const delay = SELECTION_RETRY_DELAYS_MS[Math.min(retryIndex, SELECTION_RETRY_DELAYS_MS.length - 1)];
+    retryIndex++;
+    nextSelectionAt = selectionDelivered ? Number.POSITIVE_INFINITY : Date.now() + delay;
   }
 
   function receive({ details: event }) {
@@ -658,7 +683,7 @@ function setup(api) {
         break;
       case "session.execution.failed":
         if (id !== selected) return;
-        state = "blocked";
+        state = "idle";   // a failed execution ended the turn; it asks for no input
         break;
       default:
         return;

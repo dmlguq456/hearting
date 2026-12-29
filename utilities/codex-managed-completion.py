@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 from dispatch_contract import WRAPPER_PARENT_HARNESSES, process_namespace_identity
 from dispatch_completion_join import (  # noqa: E402
+    completion_match_followups,
+    completion_followup_text,
     JoinContractError,
     CompletionDeferred,
     CODEX_QUEUE_PARENT_DELIVERY,
@@ -36,7 +38,6 @@ from dispatch_completion_join import (  # noqa: E402
     wait_for_delivery_projection,
     receipt_with_stage_advance,
     validate_delivery_timing,
-    completion_followup_text,
 )
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
 import dispatch_batch_obligations as batch_obligations  # noqa: E402
@@ -132,19 +133,7 @@ def _update_duty(args, duty_id, **changes):
 
 
 def _parent_proc_state(pid):
-    try:
-        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
-    except FileNotFoundError:
-        return "gone", None
-    except (OSError, TypeError, ValueError):
-        return "unknown", None
-    try:
-        fields = raw[raw.rfind(")") + 2:].split()
-        if fields[0] in {"Z", "X"}:
-            return "gone", None
-        return "live", fields[19]
-    except (IndexError, ValueError):
-        return "unknown", None
+    return batch_obligations._proc_lifetime(pid)
 
 
 def capture_parent_lifetime(args):
@@ -326,6 +315,8 @@ class NoticeWatcher:
             # Existing notice duties retain original storage even when current
             # lineage is unavailable or explicitly points away. Their fences
             # select historical observation only; first writes still recheck it.
+            # A gate of a job watched here goes to whoever holds the job now
+            # (`queue_target`): no other carrier wakes that session with it.
             storage_keys = {self.recipient}
             try:
                 from peer_obligations import ObligationStore
@@ -350,7 +341,8 @@ class NoticeWatcher:
                                 or record.get("state") not in pending_delivery.OPEN_STATES):
                             continue
                         fence = pending_delivery.read_submission_fence(self.root, storage, path.stem)
-                        if (fence and fence["state"] in {"prepared", "accepted"}
+                        if (record["receipt"]["kind"] == "human-gate" and self.attempts & set(record["attempt_ids"])
+                                or fence and fence["state"] in {"prepared", "accepted"}
                                 and fence["target_thread_id"] == self.recipient):
                             records.append({**record, dispatch_session_sweep.STORAGE_KEY: storage})
                             known.add((storage, path.stem))
@@ -379,13 +371,19 @@ class NoticeWatcher:
         self._scan_cursor = (start + len(selected)) % len(eligible)
         return selected
 
-    def _native_notice_text(self, record, storage_key):
+    def _native_notice_text(self, record, storage_key, lang=None):
         from dispatch_recipient_receipt import receipt_marker
         try:
-            text = notice_receipt.native_text(record["receipt"])
+            text = notice_receipt.native_text(record["receipt"], lang)
         except notice_receipt.NativeTextError as exc:
             raise CompletionError(str(exc)) from None
         return text + "\n" + receipt_marker(record, storage_key), text
+
+    def _native_notice_wordings(self, record, storage_key):
+        """``(marked, bare)`` in every language it may have been sent in, the declared one first."""
+        import notice_text
+        return list(dict.fromkeys(self._native_notice_text(record, storage_key, lang)
+                                  for lang in notice_text.languages()))
 
     def _historical_notice_receipt(self, record, storage_key):
         """Observe the original queue before current recipient/claim admission."""
@@ -398,18 +396,25 @@ class NoticeWatcher:
             self._record_error("native-queue-notice-identity-changed")
             return True  # Keep the original fence; a replacement is not its message.
         target = fence["target_thread_id"] if fence else storage_key
-        marked, legacy = self._native_notice_text(record, storage_key)
         # Marker-free old wording is usable only with an original full identity
         # already captured by its submission fence, never from replacement bytes.
-        bodies = (marked, legacy) if fence and fence.get("record_identity") == identity else (marked,)
-        for body in bodies:
-            turn = codex_queue_delivery._known_consumed(
-                self.args.queue_socket, target, delivery_id, timeout=5.0,
-                strict_history=True, expected_message=body)
-            if turn is not None:
-                pending_delivery.ack_received(self.root, storage_key, delivery_id,
-                    expected_identity=identity, acked_by=self.owner)
-                return True
+        bare_usable = bool(fence and fence.get("record_identity") == identity)
+        mismatch = None
+        for marked, bare in self._native_notice_wordings(record, storage_key):
+            for body in (marked, bare) if bare_usable else (marked,):
+                try:
+                    turn = codex_queue_delivery._known_consumed(
+                        self.args.queue_socket, target, delivery_id, timeout=5.0,
+                        strict_history=True, expected_message=body)
+                except codex_queue_delivery.QueueDeliveryError as exc:
+                    mismatch = mismatch or exc
+                    continue
+                if turn is not None:
+                    pending_delivery.ack_received(self.root, storage_key, delivery_id,
+                        expected_identity=identity, acked_by=self.owner)
+                    return True
+        if mismatch is not None:
+            raise mismatch
         return False
 
     def _one(self, path: Path, *, storage_key: str | None = None) -> None:
@@ -463,6 +468,10 @@ class NoticeWatcher:
                       if queue_socket else "")
             if queue_socket and not target:
                 raise CompletionError("notice-recipient-unavailable")
+            if queue_socket:
+                from dispatch_seat_handover import supervised_end
+                if supervised_end(record, ("codex", target)):
+                    return      # the runner tells a run's supervisor: its text says whose the run was
             retry_context = f"{storage_key}:{claim_epoch}:{target}"
             # Reclaim only after checking the live monotonic deadline.  The
             # old carrier's lease may still be valid, so a fresh watcher must
@@ -470,8 +479,8 @@ class NoticeWatcher:
             # live lease. Sent-ambiguous is made eligible for the existing
             # gateway lookup/no-resend path, not for a blind second send.
             if record.get("state") in {"claimed", "sent-ambiguous"}:
-                deadline = record.get("claim_deadline_ns")
-                if type(deadline) is not int or time.monotonic_ns() < deadline:
+                if (type(record.get("claim_deadline_ns")) is not int
+                        or pending_delivery.claim_is_live(record)):
                     raise pending_delivery.PendingDeliveryError(
                         "pending-delivery-claim-refused", "lease-not-expired"
                     )
@@ -510,6 +519,7 @@ class NoticeWatcher:
                     expected_sealed_batch_id=str(receipt.get("sealed_batch_id") or ""),
                 )
             if queue_socket:
+                from dispatch_notice_state import keep_claim
                 from dispatch_recipient_receipt import claimed_send_current
                 body, _legacy = self._native_notice_text(claimed, storage_key)
                 fresh_target = queue_target(
@@ -533,20 +543,51 @@ class NoticeWatcher:
                     if not claimed_send_current(self.root, storage_key, claimed,
                             self.owner, "codex", target, jobs=self.args.jobs):
                         raise CompletionError("native-queue-target-changed")
+                    if receipt.get("kind") == "notice" and not keep_claim(
+                            self.root, storage_key, claimed["delivery_id"], claimed,
+                            self.owner, jobs=self.args.jobs):
+                        fresh = pending_delivery.read(
+                            self.root, storage_key, claimed["delivery_id"])
+                        if not (fresh and fresh.get("state") == "claimed"
+                                and fresh.get("claim_owner") == self.owner):
+                            # Proven stale (keep_claim rejected it) or handed
+                            # back (deferred): never reach the queue.
+                            raise CompletionError("notice-obligation-resolved")
+                        # Unreadable evidence stays recoverable: keep_claim
+                        # left our claim untouched, so send as before.
                     prepared = pending_delivery.prepare_submission_fence(
                         self.root, storage_key, claimed["delivery_id"],
                         claim_owner=self.owner, expected_identity=fence_identity)
                     prepared_attempt = prepared["attempt"]
                     sent = True
 
-                # Claim and ack stay with the registered recipient; the queue is the successor's after a /clear.
-                try:
-                    queue_result = codex_queue_delivery.send_at_least_once(
+                def send(message, add):
+                    return codex_queue_delivery.send_at_least_once(
                         queue_socket, thread_id=target,
-                        client_message_id=claimed["delivery_id"], message=body,
-                        timeout=5.0, allow_add=allow_add, retry_ambiguous=False,
+                        client_message_id=claimed["delivery_id"], message=message,
+                        timeout=5.0, allow_add=add, retry_ambiguous=False,
                         require_message_match=True, before_add=before_add,
                     )
+
+                # Claim and ack stay with the registered recipient; the queue is the successor's after a /clear.
+                try:
+                    try:
+                        queue_result = send(body, allow_add)
+                    except codex_queue_delivery.QueueDeliveryError as exc:
+                        if str(exc) not in _LEGACY_HISTORY_MISMATCH:
+                            raise
+                        # The same id may hold another language's wording: observe it, never add it.
+                        for other, _bare in self._native_notice_wordings(claimed, storage_key):
+                            if other == body:
+                                continue
+                            try:
+                                queue_result = send(other, False)
+                            except codex_queue_delivery.QueueDeliveryError:
+                                continue
+                            body = other
+                            break
+                        else:
+                            raise exc
                 except codex_queue_delivery.QueueDeliveryError as exc:
                     if (prepared_attempt is not None and not exc.ambiguous
                             and exc.reason.startswith("queue-rpc-refused:thread/queue/add:")):
@@ -1198,11 +1239,15 @@ def _batch_units(root: Path, thread_id: str, members: list[dict]) -> list[tuple[
     """Render a claimed sibling batch as one shared-header body, halving it only when it
     cannot fit one queue message. The attempts counter is pinned so every sibling sidecar
     and every pass renders the same bytes for the same members."""
+    import notice_text
     members = sorted(members, key=lambda record: record["delivery_id"])
-    body = codex_queue_delivery.native_batch_unit_body(root, thread_id, members)
-    if len(body.encode("utf-8")) <= QUEUE_BODY_LIMIT or len(members) == 1:
-        legacy = codex_queue_delivery.native_batch_unit_body(root, thread_id, members, include_provider_failure=False)
-        return [(members, list(dict.fromkeys((body, legacy))))]
+    bodies = codex_queue_delivery.native_batch_unit_bodies(root, thread_id, members)
+    # The parts' client ids identify the batch across passes, so the split must not follow the
+    # declared language: the English size decides, and every other wording must still be sendable.
+    size = {lang: len(codex_queue_delivery.native_batch_unit_body(
+        root, thread_id, members, lang=lang).encode("utf-8")) for lang in notice_text.LANGUAGES}
+    if len(members) == 1 or (size["en"] <= QUEUE_BODY_LIMIT and max(size.values()) <= 16 * 1024):
+        return [(members, bodies)]
     middle = len(members) // 2
     return (_batch_units(root, thread_id, members[:middle])
             + _batch_units(root, thread_id, members[middle:]))
@@ -1263,7 +1308,7 @@ def _native_queue_delivery_once(
     if thread.get("cwd") and not isinstance(thread.get("cwd"), str):
         raise CompletionError("native-queue-thread-cwd-invalid")
     followup = completion_followup_text(receipt, jobs=str(args.jobs))
-    legacy_followup = completion_followup_text(receipt, jobs=str(args.jobs), include_provider_failure=False)
+    followups = completion_match_followups(receipt, jobs=str(args.jobs), current=followup)
     client_message_id = codex_queue_delivery.native_client_message_id(
         args.thread_id, [row.metadata.get("delivery_id", "") for row in rows])
     # The first batch read selected the queue. Re-read immediately before the
@@ -1305,7 +1350,7 @@ def _native_queue_delivery_once(
     )
     try:
         contexts = codex_queue_delivery.native_completion_bodies(
-            args.thread_id, records, receipt, followup, legacy_followup)
+            args.thread_id, records, receipt, followups)
     except Exception:  # noqa: BLE001 - malformed marker input cannot alter ACK dedupe.
         contexts = []
     acked_by = f"codex-native-queue:{client_message_id}"
@@ -1472,25 +1517,48 @@ def _native_queue_delivery_once(
                             }, earlier
             raise
 
+    def legacy_accepted_here(record: dict) -> bool:
+        # A bare client id was shared by every holder, including after a hand-back.
+        if target != args.thread_id:
+            return False
+        from dispatch_completion_join import current_attempt_row
+        from dispatch_seat_handover import job_sessions
+        try:
+            row = current_attempt_row(args.jobs, record["attempt_ids"][0], read_context=fresh_context)
+            return row is not None and job_sessions(row.metadata, args.jobs) == {("codex", target)}
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            return False
+
+    def accepted_out_of_sight(unit_records: list[dict], acceptance_id: str) -> bool:
+        """Observe an accepted item while native history cannot confirm receipt or absence."""
+        for record in unit_records:
+            timeline = record.get(pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}
+            if timeline.get("last_send_source") != codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED:
+                return False
+            event_id = timeline.get("last_send_event_id")
+            if pending_delivery.send_withdrawal_pending(acceptance_id, event_id):
+                continue  # The removal may have raced consumption. Keep the prior acceptance until proven otherwise.
+            if event_id != acceptance_id and not (event_id == unit_client_id and legacy_accepted_here(record)):
+                return False
+        return codex_queue_delivery.native_history_unknown(path, target, unit_client_id, timeout=5.0)
+
     def deliver_unit(unit_records: list[dict], bodies: list[str]) -> dict[str, Any]:
         nonlocal retry_failure
         unit_ids = [record["delivery_id"] for record in unit_records]
         unit_acked_by = f"codex-native-queue:{unit_client_id}"
+        acceptance_id = codex_queue_delivery.completion_queue_acceptance_id(target, unit_client_id)
         body = bodies[0]
-        turn_thread = target
-        send_observed = False
-        consumed = None
-        if target != args.thread_id:
-            consumed, body = consumed_by(args.thread_id, bodies)
-        if consumed is not None:
-            # The item already reached the cleared window's thread before the handover.
-            result = {"status": "consumed", "turn_id": consumed.get("id"),
-                      "turn_status": consumed.get("status")}
-            turn_thread = args.thread_id
-        elif allow_enqueue:
+        acceptance_observed = False
+        # What an earlier holder's thread read, or still had unread, `keep_claim` settled or took back.
+        if allow_enqueue and not accepted_out_of_sight(unit_records, acceptance_id):
+            send_timelines = {
+                delivery_id: (pending_delivery.read(root, args.thread_id, delivery_id) or {}).get(
+                    pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}
+                for delivery_id in unit_ids
+            }
             result, body = send_unit(unit_records, bodies)
-            send_observed = (result.get("status") == "queued"
-                             and not result.get("already_pending"))
+            # The add succeeded or send_unit matched an exact item in this queue.
+            acceptance_observed = result.get("status") == "queued"
         else:
             consumed, body = consumed_by(target, bodies)
             if consumed is not None:
@@ -1512,11 +1580,11 @@ def _native_queue_delivery_once(
             retained = bool(isinstance(turn_id, str) and turn_id and isinstance(turn_status, str))
             if retained:
                 from peer_obligations import retain_registered_completion
-                receiving_turn = {"thread_id": turn_thread, "turn_id": turn_id,
+                receiving_turn = {"thread_id": target, "turn_id": turn_id,
                                   "status": turn_status}
                 for record in unit_records:
                     if not retain_registered_completion(
-                            args.jobs, record["attempt_ids"][0], turn_thread, "codex-native-queue",
+                            args.jobs, record["attempt_ids"][0], target, "codex-native-queue",
                             delivery_record={**record, "_storage_key": args.thread_id},
                             receiving_turn=receiving_turn):
                         retained = False
@@ -1530,7 +1598,7 @@ def _native_queue_delivery_once(
                         "submitted": True, "thread_id": args.thread_id,
                         "client_user_message_id": unit_client_id}
             evidence = codex_consumed_evidence(
-                session_id=turn_thread, client_message_id=unit_client_id,
+                session_id=target, client_message_id=unit_client_id,
                 confirmed_client_message_id=unit_client_id, expected_message=body)
             outcomes = []
             for delivery_id in unit_ids:
@@ -1539,7 +1607,7 @@ def _native_queue_delivery_once(
                     outcomes.append({"received": False, "settled": False})
                     continue
                 outcomes.append(settle_native_receipt(
-                    root, args.thread_id, "codex", turn_thread, exact, evidence,
+                    root, args.thread_id, "codex", target, exact, evidence,
                     acked_by=unit_acked_by))
             if all(outcome["received"] for outcome in outcomes):
                 return {"schema_version": 1, "status": "accepted",
@@ -1553,12 +1621,22 @@ def _native_queue_delivery_once(
             return {"schema_version": 1, "status": "sent-ambiguous",
                     "reason": "native-receipt-binding-unavailable", "submitted": True,
                     "thread_id": args.thread_id, "client_user_message_id": unit_client_id}
-        if send_observed:
+        if acceptance_observed:
+            from dispatch_recipient_receipt import claimed_send_current
             for delivery_id in unit_ids:
+                member = group[delivery_id]
+                if result.get("already_pending"):
+                    event = send_timelines[delivery_id].get("last_send_event_id")
+                    if pending_delivery.send_withdrawal_pending(acceptance_id, event) or not claimed_send_current(
+                            root, args.thread_id, member, claim_owner, "codex", target, jobs=args.jobs):
+                        continue
                 try:
                     pending_delivery.record_send(
                         root, args.thread_id, delivery_id,
-                        source="codex-native-queue-accepted", event_id=unit_client_id)
+                        source=codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED, event_id=acceptance_id,
+                        expected_identity=pending_delivery.received_ack_identity(
+                            member, args.thread_id, delivery_id),
+                        expected_timeline=send_timelines[delivery_id])
                 except (pending_delivery.PendingDeliveryError, OSError):
                     pass  # Timestamp evidence is advisory and never changes delivery acceptance.
         for delivery_id in unit_ids:
@@ -1566,7 +1644,8 @@ def _native_queue_delivery_once(
                 root, args.thread_id, delivery_id, claim_owner=claim_owner)
         retry_failure = str(result.get("reason") or "native-queue-consumption-pending")
         return {"schema_version": 1, "status": "sent-ambiguous",
-                "reason": "native-queue-consumption-pending", "submitted": True, "thread_id": args.thread_id,
+                "reason": "native-queue-consumption-pending",
+                "submitted": acceptance_observed or bool(result.get("pending")), "thread_id": args.thread_id,
                 "client_user_message_id": unit_client_id,
                 "queued_submission_id": result.get("queued_submission_id")}
 
@@ -1599,14 +1678,13 @@ def _native_queue_delivery_once(
                     raise
                 lost = True
                 continue
-            if len(members) == 1:
-                members = [record]  # A singleton claim is the seed's own validated record.
             for member in members:
                 group[member["delivery_id"]] = member
                 claimed.append(member["delivery_id"])
         kept: dict[str, dict] = {}
         from dispatch_notice_state import keep_claim
         for delivery_id, member in group.items():
+            member = dict(member)  # Keep the stored identity before projecting receipt text.
             if member.get("recipient_kind") != "codex-native-queue":
                 raise CompletionError("native-queue-batch-recipient-mismatch")
             if (not _is_completion_record(member)
@@ -1680,14 +1758,40 @@ def _courier_retry_wait(exc) -> float | None:
         return None
 
 
+def _ensure_native_records(args, rows, memos, interval):
+    """Make the exact record of a row whose record is missing, before any socket call.
+
+    The close's first call may have made nothing (the owner closed itself while its process
+    was draining, or the result was not yet approved). This observer is the carrier that
+    waits for the execution, so it makes the record through the shared creator, which keeps
+    an unapproved result from becoming one. A record that cannot be made yet raises the
+    reason it names, so the retry loop and the duty show why this delivery waits.
+    """
+    from dispatch_completion_join import ensure_completion_record
+    root = args.jobs.resolve(strict=False).parent
+    for row in rows:
+        delivery_id = row.metadata.get("delivery_id", "")
+        if (not delivery_id.startswith("delivery-")
+                or row.metadata.get("delivery_recipient_kind") != "codex-native-queue"):
+            continue
+        if pending_delivery.read(root, args.thread_id, delivery_id) is not None:
+            continue
+        made = ensure_completion_record(
+            args.jobs, row.attempt_id, memos.setdefault(row.attempt_id, {}), interval=interval)
+        if made.path is None and made.wait:
+            raise CompletionError(f"native-queue-record-waiting:{made.reason}")
+
+
 def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
     from peer_read_context import PeerReadContext
     deadline = time.monotonic() + max(0.0, args.timeout)
     result = {"schema_version": 1, "status": "retryable", "reason": "native-queue-timeout"}
-    submitted = False
+    submitted = None  # the thread whose queue accepted it
     base_delay = min(max(args.delivery_retry_interval, 0.05), 15.0)
     delay = base_delay
     last_observation = None
+    record_memos: dict = {}
+    waiting_reason = None
     while time.monotonic() < deadline:
         if stop_check is not None:
             stopped = stop_check() or ""
@@ -1707,15 +1811,17 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
                     retain_registered_completion(args.jobs, row.attempt_id, args.thread_id,
                                                  CODEX_QUEUE_PARENT_DELIVERY)
                 return {"schema_version": 1, "status": "retryable", "reason": "native-queue-recipient-unavailable"}
+            _ensure_native_records(args, rows, record_memos, base_delay)
             session = codex_queue_delivery.DeliverySession(path, timeout=5.0)
+            if submitted != target:
+                submitted = None
             result = _native_queue_delivery_once(
-                args, receipt, attempts, allow_enqueue=not submitted,
+                args, receipt, attempts, allow_enqueue=submitted is None,
                 session=session, delivery_target=target, initial_rows=rows,
             )
             # Positive queue acceptance is not ambiguous. Keep observing until
             # consumed, but do not repeatedly enqueue during a history outage.
-            # A crashed courier may retry with the same id (at-least-once).
-            submitted = submitted or result.get("submitted", False)
+            submitted = target if result.get("submitted") else submitted
             if result.get("status") == "accepted":
                 return result
         except (codex_queue_delivery.QueueDeliveryError, pending_delivery.PendingDeliveryError,
@@ -1723,6 +1829,15 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
             result = {"schema_version": 1, "status": "retryable", "reason": str(exc),
                       "thread_id": args.thread_id}
             courier_wait = _courier_retry_wait(exc)
+            duty_id = getattr(args, "_obligation_id", None)
+            if (duty_id and str(exc).startswith("native-queue-record-waiting:")
+                    and str(exc) != waiting_reason):
+                # The last reason this delivery waits is kept on the existing duty, once per change.
+                try:
+                    _update_duty(args, duty_id, reason=str(exc))
+                    waiting_reason = str(exc)
+                except (OSError, ValueError):
+                    pass
         finally:
             if session is not None:
                 session.close()
@@ -1751,6 +1866,19 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
     return result
 
 
+def _leave_supervisor_duty(args, attempts):
+    """This courier stops with its parent. Where somebody supervises that session, the runner is left each
+    completion, to tell the one supervisor that is open (``dispatch_seat_handover.completion_recipient``)."""
+    try:
+        import dispatch_seat_handover as handover
+        from peer_obligations import retain_registered_completion
+        if handover.supervision_names(handover.lineage_graph().seat_edges, ("codex", args.parent_session_id)):
+            for attempt in sorted(attempts):
+                retain_registered_completion(args.jobs, attempt, args.parent_session_id, CODEX_QUEUE_PARENT_DELIVERY)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, ImportError):
+        pass            # the batch duty itself still resumes with its parent
+
+
 def _record_parent_session_ended(args, attempts, duty_id, outcome=None):
     from dispatch_supervision import materialize
     if _observer_ownership_lost(args):
@@ -1759,6 +1887,7 @@ def _record_parent_session_ended(args, attempts, duty_id, outcome=None):
         materialize(args.jobs, attempts, reason=PARENT_SESSION_ENDED)
     except (OSError, ValueError, pending_delivery.PendingDeliveryError):
         pass
+    _leave_supervisor_duty(args, attempts)
     if not duty_id:
         return
     current = batch_obligations.read(args.jobs, duty_id) or {}
@@ -1968,10 +2097,10 @@ def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                          delivery="resolved", effective_attempts=sorted(effective))
             return {"schema_version": 1, "status": "accepted",
                     "reason": "delivery-resolved"}, 0
-        if cached_state != "current":
-            reason = {"unmaterialized": "cached-outcome-delivery-unmaterialized",
-                      "partial": "cached-outcome-delivery-partial"}.get(
-                          cached_state, "cached-outcome-identity-unavailable")
+        if cached_state not in {"current", "unmaterialized"}:
+            # `unmaterialized` goes on to the delivery loop below, which makes the missing record.
+            reason = {"partial": "cached-outcome-delivery-partial"}.get(
+                cached_state, "cached-outcome-identity-unavailable")
             _update_duty(args, duty_id, state="unknown", reason=reason,
                          delivery="pending", effective_attempts=sorted(effective))
             return {"schema_version": 1, "status": "retryable", "reason": reason}, 75
@@ -1986,23 +2115,25 @@ def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             watcher.start()
         try:
             from dispatch_supervision import wait_for_batch
-            monitored = set(attempts)
+            monitored, held = set(attempts), set()
 
             def replacement_checkpoint(selected):
-                from dispatch_replacement import advance_batch
-                nonlocal monitored
+                from dispatch_replacement import NETWORK_WAIT, advance_batch, network_held
+                nonlocal monitored, held
                 if _observer_ownership_lost(args):
                     raise ObserverOwnershipLost("completion-observer-ownership-lost")
                 advanced = advance_batch(args.jobs, selected,
                     authority_check=(lambda jobs, aid, metadata: replacement_authority(args, jobs, aid, metadata))
                         if args.parent_session_id else None)
                 monitored = set(advanced[0])
+                held = network_held(advanced[2], held)
                 if watcher is not None:
                     watcher.attempts = set(monitored)
                 if duty_id:
                     _update_duty(
                         args, duty_id, effective_attempts=sorted(monitored),
-                        replacement_lineage=advanced[1], reason="replacement-checkpoint",
+                        replacement_lineage=advanced[1],
+                        reason=NETWORK_WAIT if held else "replacement-checkpoint",
                     )
                 return advanced
 

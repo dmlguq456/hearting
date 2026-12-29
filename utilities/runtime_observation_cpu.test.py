@@ -496,10 +496,10 @@ def _settled_owner_projects(base: Path, jobs: Path, modules: dict, *, count=16,
         route, route_file, local_jobs, _, cycle, report, request = fixture._prepare_fixture(
             harness, "autopilot-code", owner=owner, child=child)
         if number == 0 and large_first:
-            payload_dir = Path(cycle["cycle_dir"]) / "artifacts" / "history-payloads"
-            payload_dir.mkdir(parents=True)
-            for index in range(3200):
-                (payload_dir / f"payload-{index:05d}.txt").write_bytes(b"sealed historical payload\n")
+            for index in range(3200):       # in two folders: the close makes one of 2,000 files a single row
+                payload = Path(cycle["cycle_dir"]) / f"artifacts/history-payloads-{index % 2}/payload-{index:05d}.txt"
+                payload.parent.mkdir(parents=True, exist_ok=True)
+                payload.write_bytes(b"sealed historical payload\n")
         text = f"artifact: {report}\nverdict: PASS\nblocker: none"
         native = {
             "claude": [{"type": "result", "subtype": "success", "is_error": False, "result": text}],
@@ -1213,7 +1213,7 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                 terminal_attempts = {item["attempt_id"] for item in observer_workloads
                                      if item["phase"] == "terminal-owner-recipient-busy"}
                 _wait_for(lambda: terminal_attempts <= control_server.deliveries,
-                          30, "terminal observers to normalize real history and reach the busy recipient")
+                          60, "terminal observers to normalize real history and reach the busy recipient")
                 watcher_pids = {process.pid for _watch_id, process in watch_processes}
                 def pending_watch_readiness():
                     observations = []

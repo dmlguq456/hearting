@@ -3,6 +3,7 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import hashlib
 import importlib.util
 import io
 import json
@@ -30,6 +31,7 @@ def module(name, path):
 
 
 pm = module("alias_peer_message", "utilities/peer-message.py")
+shell_module = module("alias_session_shell", "utilities/session_shell.py")
 fixture_processes = module("alias_fixture_processes", "tools/fixture_processes.py")
 
 
@@ -585,15 +587,21 @@ console.log(JSON.stringify(output));'''
             pm.emit_peer_context(sender, "PostToolUse", stream=stream)
             self.assertEqual(stream.getvalue(), "")
 
-    def test_sender_notice_includes_accepted_but_unreceived_and_ambiguous_transfers(self):
+    def test_sender_notice_skips_handed_over_rows_and_keeps_unconfirmed_writes(self):
         for state in ("queued", "unverified"):
             sender = dict(self.sender, session_id="sender-" + state)
             text, ref = self.deferred(sender=sender, old=True)
             with pm.pending_lock(ref):
                 pm._save_pending(dict(pm._read_pending(ref), state=state))
+            self.assertIn("handed_over_at", pm._read_pending(ref))
             output = io.StringIO()
             pm.emit_peer_context(sender, "PostToolUse", stream=output)
-            self.assertIn(ref[:8], output.getvalue())
+            # `queued`: the recipient's native I/O took it. `unverified`: nobody knows that it did.
+            if state == "queued":
+                self.assertEqual(output.getvalue(), "")
+                self.assertNotIn("sender_notice_at", pm._read_pending(ref))
+            else:
+                self.assertIn(ref[:8], output.getvalue())
             self.assertEqual(pm._read_pending(ref)["state"], state)
             self.assertEqual(pm._read_pending(ref)["text"], text)
             output = io.StringIO()
@@ -649,6 +657,74 @@ console.log(JSON.stringify(output));'''
             self.assertEqual(pm.receive_peer_message(wrapped, recipient), 0)
             notices = [r for r in pm._iter_records() if r.get("transfer_ref") == ref]
             self.assertEqual(len(notices), 1)
+
+    def test_late_header_threshold_and_wording(self):
+        base = 1700000000.0
+        ref = "ab" * 16
+        row = {"ref": ref, "created": base}
+        sent_at = pm.datetime.datetime.fromtimestamp(base).strftime("%Y-%m-%d %H:%M")
+        self.assertIsNone(pm._late_delivery_prefix(row, now=base + 14 * 60))
+        self.assertEqual(pm._late_delivery_prefix(row, now=base + 15 * 60),
+                         "[지연 전달 — 원래 보낸 시각 %s, 약 15분 지연] (ref %s)\n" % (sent_at, ref[:8]))
+        self.assertEqual(pm._late_delivery_prefix(row, now=base + 20 * 60),
+                         "[지연 전달 — 원래 보낸 시각 %s, 약 20분 지연] (ref %s)\n" % (sent_at, ref[:8]))
+        self.assertIn("약 2시간 지연", pm._late_delivery_prefix(row, now=base + 2 * 3600))
+        self.assertEqual(pm._late_delivery_prefix(row, now=base + 9600),
+                         "[지연 전달 — 원래 보낸 시각 %s, 약 2시간 40분 지연] (ref %s)\n" % (sent_at, ref[:8]))
+        self.assertIsNone(pm._late_delivery_prefix(dict(row, no_trailer=True), now=base + 9600))
+        self.assertIsNone(pm._late_delivery_prefix({"ref": ref}, now=base + 9600))
+        self.assertIsNone(pm._late_delivery_prefix(dict(row, ref="not-a-ref"), now=base + 9600))
+        self.assertIsNone(pm._late_delivery_prefix(row, now=base - 60))
+
+    def test_produced_late_header_keeps_trailer_parse_and_exact_receive(self):
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                recipient = dict(self.recipient, harness=harness)
+                text, ref = self.deferred(recipient)
+                self.assertEqual(pm.pasted_text(pm._read_pending(ref)), text)  # fresh: unchanged
+                with pm.pending_lock(ref):
+                    pm._save_pending(dict(pm._read_pending(ref), created=time.time() - 9600))
+                rendered = pm.pasted_text(pm._read_pending(ref))
+                head, sep, body = rendered.partition("\n")
+                self.assertTrue(sep)
+                self.assertEqual(body, text)
+                self.assertTrue(head.startswith("[지연 전달 — 원래 보낸 시각 "), head)
+                self.assertIn("약 2시간 40분 지연", head)
+                self.assertTrue(head.endswith("(ref %s)" % ref[:8]), head)
+                self.assertEqual(pm._read_pending(ref)["text"], text)  # stored seal untouched
+                self.assertEqual(self.parse(rendered, recipient), self.sender["session_id"])
+                self.assertIsNone(self.parse(rendered.replace("deferred full", "tampered full"), recipient))
+                self.assertIsNone(self.parse(rendered.replace(ref[:8] + ")", "00000000)"), recipient))
+                wrapped = '<pasted_content id="late">\n' + rendered + '\n</pasted_content id="late">'
+                self.assertEqual(self.parse(wrapped, recipient), self.sender["session_id"])
+                self.assertIn(hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                              pm._arrived_body_digests(rendered, ref))
+                self.assertEqual(pm.receive_peer_message(rendered, recipient), 0)
+                self.assertEqual(pm.receive_peer_message(wrapped, recipient), 0)
+                notices = [r for r in pm._iter_records() if r.get("transfer_ref") == ref]
+                self.assertEqual(len(notices), 1)
+
+    def test_late_emit_peer_context_header_and_fresh_unchanged(self):
+        recipient = dict(self.recipient, harness="claude")
+        text, ref = self.deferred(recipient, old=True)  # created two hours ago
+        output = io.StringIO()
+        pm.emit_peer_context(recipient, "UserPromptSubmit", stream=output)
+        context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+        head, sep, body = context.partition("\n")
+        self.assertTrue(sep)
+        self.assertEqual(body, text)
+        self.assertTrue(head.startswith("[지연 전달 — 원래 보낸 시각 "), head)
+        self.assertIn("약 2시간 지연", head)
+        self.assertTrue(head.endswith("(ref %s)" % ref[:8]), head)
+        self.assertEqual(pm._read_pending(ref)["text"], text)  # stored seal untouched
+        # A fresh row to a different session: the same intent to this recipient
+        # would be a retry reuse of the queued row above, not a new send.
+        fresh_recipient = {"harness": "claude", "session_id": "recipient-fresh"}
+        fresh_text, _fresh_ref = self.deferred(fresh_recipient)
+        output = io.StringIO()
+        pm.emit_peer_context(fresh_recipient, "UserPromptSubmit", stream=output)
+        context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(context, fresh_text)
 
     def test_legacy_last_trailer_and_pinned_old_receiver(self):
         legacy = "기존 본문\n(peer-from: claude full-legacy-id old-name)"
@@ -2119,6 +2195,56 @@ console.log(JSON.stringify({saves, resumes, queued, messages, bindingBeforeIdle,
                          ("received", "exact-native-history", "native-message-1"))
         self.assertEqual(len([r for r in self.rows() if r.get("transfer_ref") == ref]), 1)
 
+    def test_opencode_row_left_pending_by_the_shell_guard_is_closed_by_plugin_history(self):
+        # The shell carrier refuses OpenCode without reserving or injecting; the
+        # row it leaves pending is the one the plugin callback path closes.
+        recipient = {"harness": "opencode", "session_id": "ses_A"}
+        _text, ref = pm.prepare_peer_message("guard-left OpenCode body", self.sender, recipient, defer=True)
+        refused = shell_module.deliver_pending(ref, "opencode", "ses_A")
+        self.assertEqual(refused, {"ok": False, "reason": "awaiting-native-callback",
+                                   "hold": "awaiting-native-callback", "not_started": True})
+        held = pm._read_pending(ref)
+        self.assertEqual(held["state"], "pending")
+        self.assertFalse(held.get("rpc_claim"))
+        result = self.run_pending_agent_initializer_fixture(r'''
+const sid = "ses_A", messages = [];
+let status = "idle", saves = 0, resumes = 0;
+const sdkResult = (data, status = 200) => ({data, error: undefined,
+  response: {ok: true, status}});
+const rootDto = id => ({id, projectID: "project_fixture", directory: process.cwd(), slug: "fixture-root",
+  title: "fixture root", version: "1.19.0", time: {created: Date.now(), updated: Date.now()}});
+const session = {
+  status: async () => sdkResult({}),
+  get: async ({path}) => sdkResult(rootDto(path.id)),
+  messages: async () => sdkResult(messages),
+  prompt: async args => {
+    saves++;
+    const row = {info: {id: "saved-before-lost-response", role: "user", sessionID: sid,
+      time: {created: Date.now()}}, parts: args.body.parts};
+    messages.push(row);
+    throw Error("response-lost-after-persist");
+  },
+  promptAsync: async args => { resumes++; status = "busy";
+    if (args.body.messageID !== "saved-before-lost-response" || args.body.parts.length !== 0)
+      throw Error("wrong noReply continuation");
+    return sdkResult(undefined, 204);
+  },
+};
+const hooks = await AgentHarnessGuards({directory: process.cwd(), worktree: process.cwd(), client: {session}});
+await hooks.event({event: {type: "session.idle", properties: {sessionID: sid}}});
+messages.push({info: {id: "assistant-1", sessionID: sid, role: "assistant",
+  parentID: "saved-before-lost-response", time: {completed: Date.now()}}, parts: []});
+status = "idle";
+await hooks.event({event: {type: "session.status", properties: {sessionID: sid, status: {type: "idle"}}}});
+await hooks.event({event: {type: "session.idle", properties: {sessionID: sid}}});
+hooks.dispose();
+console.log(JSON.stringify({saves, resumes}));
+''', ref=ref, disable_intervals=True)
+        self.assertEqual((result["saves"], result["resumes"]), (1, 1))
+        row = pm._read_pending(ref)
+        self.assertEqual((row["state"], row["actual_message_id"], row["receipt"]),
+                         ("received", "saved-before-lost-response", "exact-native-history"), result)
+
     def test_opencode_bare_tui_requires_exact_pid_birth_selection_record(self):
         recipient = {"harness": "opencode", "session_id": "ses_A"}
         _text, ref = pm.prepare_peer_message("foreign bare TUI selection", self.sender, recipient, defer=True)
@@ -2455,10 +2581,10 @@ console.log(JSON.stringify({gets, saves}));
         _text, ref = pm.prepare_peer_message("idle OpenCode 2 body", self.sender, recipient, defer=True)
         script = r"""
 import { pathToFileURL } from "node:url";
+import { readFileSync } from "node:fs";
 const plugin = (await import(pathToFileURL(PLUGIN))).default;
 const sessionID = "ses_V2", prompts = [], rows = [], hooks = new Map();
-let release, next;
-const gates = [new Promise(r => { release = r }), new Promise(r => { next = r })];
+let handled = 0;
 const ctx = {
   location: { directory: process.cwd(), project: { id: "fixture" } },
   app: { name: "opencode", version: "2.0.32", channel: "latest" },
@@ -2475,18 +2601,23 @@ const ctx = {
   shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
   permission: { hook: async () => {} },
   event: { subscribe: async function* ({ signal }) {
-    for (const gate of gates) { await gate; yield { type: "session.execution.succeeded", data: { sessionID } } }
+    // The plugin pulls the next event only after it has handled the one before.
+    for (const _ of [1, 2]) { yield { type: "session.execution.succeeded", data: { sessionID } }; handled++ }
     await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
   } },
 };
 const cleanup = await plugin.setup(ctx);
-const settle = () => new Promise(resolve => setTimeout(resolve, 2500));
+const state = () => { try { return JSON.parse(readFileSync(PENDING, "utf8")).state } catch { return "" } };
+const until = async (done) => { for (let i = 0; i < 200 && !done(); i++) await new Promise(r => setTimeout(r, 50)) };
 try {
-  release(); await settle();
-  next(); await settle();
+  // An idle pass whose helper overran its bound is skipped, not lost: the plugin's
+  // own idle sweep takes the next pass. Wait for the receipt, not a fixed time.
+  await until(() => handled === 2);
+  await until(() => state() === "received");
   console.log(JSON.stringify({ prompts: prompts.map(p => ({ text: p.text, delivery: p.delivery })) }));
 } finally { await cleanup() }
-""".replace("PLUGIN", json.dumps(str(ROOT / "adapters/opencode/plugins/hearting-guards.js")))
+""".replace("PLUGIN", json.dumps(str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+            ).replace("PENDING", json.dumps(str(pm._pending_path(ref))))
         result = subprocess.run([shutil.which("node"), "--input-type=module", "-e", script],
                                 cwd=str(self.state), env=dict(os.environ, AGENT_HOME=str(ROOT)),
                                 capture_output=True, text=True, timeout=60)

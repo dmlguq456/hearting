@@ -35,7 +35,10 @@ MAX_CLASSIFY_BYTES = 256 * 1024 * 1024
 # Operations at or below this size use the compact bitset reachability
 # accelerator.  It is a tranche threshold, not a retention or protocol cap.
 MAX_FOLD_OPERATIONS = 4096
-MAX_FOLD_WORK = 50_000_000
+# A guard against hostile input, not a size the shared history may reach: a host
+# that hits it can neither send nor receive. Hosts that kept deleting the same
+# records concurrently took one real history of 16,500 operations to 48 million.
+MAX_FOLD_WORK = 400_000_000
 MAX_RESOLUTION_WORK = 10_000_000
 UINT64_MAX = (1 << 64) - 1
 
@@ -44,6 +47,7 @@ KNOWN_KINDS = frozenset({
     "restore", "resolve", "merge", "rekey",
 })
 DESTRUCTIVE_KINDS = frozenset({"supersede", "tombstone", "force-tombstone", "merge"})
+RESTORABLE_KINDS = frozenset({"tombstone", "force-tombstone"})
 COVERAGE_SENSITIVE_KINDS = DESTRUCTIVE_KINDS | frozenset({"restore"})
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 REPLICA_RE = re.compile(r"^[0-9a-f]{32,128}$")
@@ -288,7 +292,38 @@ def _encode(value: Any, depth: int = 0) -> str:
     raise ProtocolError("invalid-json-type", f"unsupported type: {type(value).__name__}")
 
 
+_PLAIN = frozenset({dict, list, str, int, bool, type(None)})
+_encode_plain = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                                 check_circular=False).encode
+
+
+def _plain(value: Any) -> bool:
+    """Whether ``value`` holds nothing but the exact JSON types, within the nesting limit."""
+    level = [value]
+    for _depth in range(MAX_NESTING + 1):
+        if not _PLAIN.issuperset(map(type, level)):
+            return False
+        folders = [item for item in level if type(item) is dict]
+        if any(type(key) is not str for item in folders for key in item):
+            return False
+        level = [child for item in level if type(item) is list for child in item]
+        level += [child for item in folders for child in item.values()]
+        if not level:
+            return True
+    return False
+
+
 def _canonical_unbounded(value: Any) -> bytes:
+    # The whole history is encoded several times in every exchange, so a value that can hold no
+    # surprise goes through Python's own encoder: the same bytes. `_encode` takes the rest and names
+    # what is wrong with it; bytes within the limit of one string hold no string over it.
+    if _plain(value):
+        try:
+            raw = (_encode_plain(value) + "\n").encode("utf-8")
+        except UnicodeEncodeError:
+            raw = b""
+        if 0 < len(raw) <= MAX_STRING_BYTES:
+            return raw
     return (_encode(value) + "\n").encode("utf-8")
 
 
@@ -797,6 +832,16 @@ def build_operation(payload: Mapping[str, Any] | None = None, /, **fields: Any) 
     return envelope
 
 
+def payload_bytes(op_id: str, raw: bytes) -> bytes:
+    """The payload's own canonical bytes, as they stand in the canonical bytes of its envelope."""
+    return raw[len('{"op_id":"","payload":') + len(op_id):-2] + b"\n"
+
+
+def envelope_bytes(op_id: str, payload: bytes) -> bytes:
+    """The canonical envelope around a payload's canonical bytes (`payload_bytes` turned round)."""
+    return b'{"op_id":"%s","payload":%s}\n' % (op_id.encode("utf-8"), payload[:-1])
+
+
 def validate_operation(operation: ValidatedOperation | Mapping[str, Any] | bytes |
                        bytearray | memoryview | str,
                        path: str | None = None) -> ValidatedOperation:
@@ -816,7 +861,7 @@ def validate_operation(operation: ValidatedOperation | Mapping[str, Any] | bytes
     _exact_keys(envelope, frozenset({"op_id", "payload"}), "envelope")
     embedded = _op_id(envelope["op_id"])
     supported, reason = _validate_payload(envelope["payload"])
-    computed = hashlib.sha256(canonical_bytes(envelope["payload"])).hexdigest()
+    computed = hashlib.sha256(payload_bytes(embedded, raw)).hexdigest()
     if embedded != computed:
         raise ProtocolError("hash-mismatch", "op_id differs from payload digest",
                             op_id=embedded, path=path)
@@ -993,7 +1038,7 @@ class _AncestryIndex:
     """Iterative DAG index with bounded bitsets and linear-space fallback."""
 
     __slots__ = (
-        "bits", "bit_for", "budget", "children", "compact", "ids", "order",
+        "answers", "bits", "bit_for", "budget", "children", "compact", "ids", "order",
         "parents", "position", "tree_intervals", "word_cost",
     )
 
@@ -1001,6 +1046,7 @@ class _AncestryIndex:
         self.ids = tuple(sorted(ops))
         self.budget = budget
         self.compact = len(ops) <= MAX_FOLD_OPERATIONS
+        self.answers: dict[tuple[str, str], bool] = {}
         self.bit_for = (
             {op_id: 1 << index for index, op_id in enumerate(self.ids)}
             if self.compact else {}
@@ -1086,6 +1132,14 @@ class _AncestryIndex:
             left_in, left_out = self.tree_intervals[left]
             right_in, right_out = self.tree_intervals[right]
             return left_in < right_in and right_out < left_out
+        # The operations of a batch share many records, and each record asks about
+        # the same pair again: walk once per pair.
+        answer = self.answers.get((left, right))
+        if answer is None:
+            answer = self.answers[left, right] = self._reaches(left, right)
+        return answer
+
+    def _reaches(self, left: str, right: str) -> bool:
         stack = list(self.parents[right])
         seen: set[str] = set()
         while stack:
@@ -1253,8 +1307,8 @@ def _materialize_projection(
         candidates: set[str] = set()
         visible_tombstones: set[str] = set()
         record_tombstones = {
-            op_id for op_id, record_id in effective_tombstones
-            if record_id == rid and op_id not in blocked
+            op_id for op_id in by_record[rid]
+            if (op_id, rid) in effective_tombstones and op_id not in blocked
         }
         live_ops = {
             op_id
@@ -1478,7 +1532,7 @@ def _fold_operations_unchecked(operations: Iterable[Any] | Mapping[str, Any] |
                     target_op is None
                     or not ancestry.is_ancestor(target, op_id)
                     or target not in expected
-                    or target_op.payload["kind"] not in {"tombstone", "force-tombstone"}
+                    or target_op.payload["kind"] not in RESTORABLE_KINDS
                     or not _has_tombstone(target_op, rid)
                     or (target, rid) not in effective_tombstones
                     or target in blocked
@@ -1719,8 +1773,12 @@ def resolved_blocked_by(
     resolved: dict[str, str] = {}
     for blocked_op_id in sorted(blocked_ids):
         blocked_op = operations[blocked_op_id]
+        # A supersession changes only its source. It restates its target as it
+        # already was, so blocking it leaves nothing to decide there.
+        supersession = blocked_op.payload.get("kind") == "supersede"
         record_ids = {
             mutation["record_id"] for mutation in blocked_op.payload["mutations"]
+            if not supersession or "edge" in mutation
         }
         # Each affected record must have one sole head: an accepted, unblocked
         # later decision on that record that observed the blocked operation.

@@ -489,6 +489,47 @@ class ReservationLifeTest(Boundary):
         self.assertEqual(pr.maintain()["settled"], 1)
         self.assertEqual(pr.load(request_id)["state"], "final")
 
+    def test_final_sealed_between_maintenance_and_expiry_wins(self):
+        request_id, _ = self.new_request()
+        self.ack(pr.load(request_id)["revisions"][0]["transfer_ref"])
+        base = pr.load(request_id)["updated"]
+        self.assertEqual(pr.maintain(now=base + 3 * 86400)["reasked"], 1)
+        record, entry = pr.reserve_report(request_id, kind="final", revision=1, result="done")
+        age_pass = pr._age_pass
+
+        def seal_before_age(*args):
+            # Only the transfer file changes after the first settlement.
+            pm.prepare_peer_message("done", record["recipient"], record["requester"], defer=True,
+                refs=[pr.ref_for(request_id, 1, "report"), "peer-request-seq:1"],
+                request={"seal": pr.request_seal(request_id, 1, "report"), "ref": entry["ref"], "line": "report"})
+            self.assertTrue(pr._sealed(request_id, entry))
+            return age_pass(*args)
+
+        with mock.patch.object(pr, "_age_pass", side_effect=seal_before_age), \
+             mock.patch.object(pr, "_age_send", return_value="") as send:
+            self.assertEqual(pr.maintain(now=base + 5 * 86400)["expired"], 0)
+            send.assert_not_called()
+        record = pr.load(request_id)
+        self.assertEqual(record["state"], "final")
+        self.assertFalse(record["reports"][0]["late"])
+        self.assertIsNone(record["cancel"])
+
+    def test_unreadable_seal_defers_reask_and_expiry(self):
+        for reasked in (False, True):
+            with self.subTest(reasked=reasked):
+                request_id, _ = self.new_request(str(reasked))
+                self.ack(pr.load(request_id)["revisions"][0]["transfer_ref"])
+                base = pr.load(request_id)["updated"]
+                if reasked:
+                    self.assertEqual(pr.maintain(now=base + 3 * 86400)["reasked"], 1)
+                self.failing_confirm(lambda: self.report(B, request_id, result="done", rev=1))
+                with self.seal_unreadable(OSError("read failed")), mock.patch.object(pr, "_age_send", return_value="") as send:
+                    counts = pr.maintain(now=base + 6 * 86400)
+                    self.assertEqual((counts["reasked"], counts["expired"]), (0, 0))
+                    send.assert_not_called()
+                self.assertEqual(pr.load(request_id)["state"], "open")
+                self.assertEqual(pr.settle(request_id)["state"], "final")
+
     def test_a_seal_that_really_failed_still_drops_its_reservation(self):
         failed = (5, "unverified", None, None, "seal-failed")
         with mock.patch.object(pc, "_send", return_value=failed):

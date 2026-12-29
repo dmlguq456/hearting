@@ -2,9 +2,8 @@
 
 Sealed lab HTML verification and the approved `code-execute`/`code-test` stages
 share one meaning: localhost bind and connect with outbound network denied.
-Intent is derived from sealed node I/O and completion gate, never a role-name
-permission exception or a new recipe field. No route, user config or live
-artifact is rewritten here.
+Standalone QA units on Linux can use loopback inside their own command
+namespace. Intent is derived from the sealed route and node.
 """
 from __future__ import annotations
 
@@ -12,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 
 
 def lab_browser_node(route: dict, node_id: str | None) -> dict | None:
@@ -40,7 +40,19 @@ def _node(route: dict, node_id: str | None) -> dict | None:
 def approved_test_node(route: dict, node_id: str | None) -> dict | None:
     """Sealed stage whose approved verification runs tests (no reseal, no new input)."""
     node = _node(route, node_id)
-    if node is None or node.get("completion_gate") not in _APPROVED_TEST_GATES:
+    if node is not None and node.get("completion_gate") in _APPROVED_TEST_GATES:
+        return node
+    return verification_unit_node(route, node_id)
+
+
+def verification_unit_node(route: dict, node_id: str | None) -> dict | None:
+    """Linux alone isolates the command's loopback from host listeners."""
+    if sys.platform != "linux" or route.get("capability") != "unit" or node_id != "unit":
+        return None
+    node = _node(route, node_id)
+    if (node is None or node.get("completion_gate") != "unit-complete"
+            or node.get("unit") not in {"qa/test", "qa/code-review"}
+            or node.get("commit_expected") is not False):
         return None
     return node
 
@@ -125,6 +137,17 @@ def bound_lab_context(args, environ=None) -> dict | None:
     if bound is None or lab_browser_node(bound["route"], bound["node_id"]) is None:
         return None
     return bound
+
+
+def bound_verification_unit(args) -> dict | None:
+    """Select the same standalone scope for the non-Git write profile."""
+    if sys.platform != "linux":
+        return None
+    bound = bound_route_node(args)
+    if bound and bound["node_id"] == "unit" and \
+            verification_unit_node(bound["route"], bound["node_id"]) is not None:
+        return bound
+    return None
 
 
 def supported_requirements(route: dict, node_id: str, harness: str | None, *,
@@ -322,6 +345,19 @@ def _code_stage_scope(args, supplied, harness, environ, sandbox, network, read_r
             "write_roots": sorted({str(Path(root).resolve()) for root in supplied}),
             # Only what the stage was already granted to read; the profile adds no read root.
             "read_roots": sorted({str(Path(root).resolve()) for root in read_roots})}
+
+
+def gpu_device_not_visible(command, exit_code: int) -> bool:
+    """Distinguish missing NVIDIA device nodes from other command failures."""
+    if sys.platform != "linux" or exit_code != 9 or Path(command[0]).name != "nvidia-smi":
+        return False
+    try:
+        Path("/dev/nvidiactl").stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def verification_command(command, environ=None):

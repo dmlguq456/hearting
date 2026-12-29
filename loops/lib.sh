@@ -44,7 +44,7 @@ run_claude_retry() {
         out="$(AGENT_SESSION_ROLE=worker python3 "$governor" run --class loop -- timeout "$to" "${CODEX_BIN:-codex}" exec --sandbox workspace-write --skip-git-repo-check - < "$pf" 2>&1)" ;;
       opencode)
         _ocbin="${OPENCODE_BIN:-opencode}"; command -v "$_ocbin" >/dev/null 2>&1 || _ocbin="$HOME/.opencode/bin/opencode"
-        out="$(AGENT_SESSION_ROLE=worker python3 "$governor" run --class loop -- timeout "$to" "$_ocbin" run "$(cat "$pf")" 2>&1)" ;;
+        out="$(AGENT_SESSION_ROLE=worker python3 "$governor" run --class loop -- timeout "$to" python3 "$agent_home/utilities/opencode_runtime.py" run --binary "$_ocbin" < "$pf" 2>&1)" ;;
       *)
         out="$(AGENT_SESSION_ROLE=worker python3 "$governor" run --class loop -- timeout "$to" "$HOME/.local/bin/claude" -p "$(cat "$pf")" "$@" 2>&1)" ;;
     esac

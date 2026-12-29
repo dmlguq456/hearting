@@ -56,6 +56,30 @@ class ShellSeatTest(unittest.TestCase):
             self.assertTrue(session_shell.publish_binding(value))
         tag.assert_not_called()
 
+    def test_an_unselected_codex_or_claude_seat_leaves_the_session_to_its_native_record(self):
+        # The host publishes every seat that starts with no session as '-' (12-13). A new Codex
+        # has its thread before its first message and Claude its session before its start hook
+        # reaches the host: the native's own record still names it, as with no seat. OpenCode's
+        # '-' is its home route, which has none.
+        import pane_ownership
+        import peer_address
+        native = self.native["pid"]
+        for harness in sorted(session_shell.HARNESSES):
+            with self.subTest(harness=harness), \
+                 mock.patch.object(pane_ownership, "_runtime",
+                                   side_effect=lambda pid: (harness, False) if pid == native else (None, False)), \
+                 mock.patch.object(pane_ownership, "_native_user_tui", return_value=True), \
+                 mock.patch.object(pane_ownership, "_registered_worker", return_value=False), \
+                 mock.patch.object(pane_ownership, "_native_session",
+                                   side_effect=lambda pid, _h, **_k: self.sid if pid == native else ""):
+                value = self.publish(harness, sid="-")
+                try:
+                    rows = [(row["sid"], row["binding"]) for row in peer_address.native_sessions()
+                            if row["pid"] == native]
+                    self.assertEqual(rows, [("", value)] if harness == "opencode" else [(self.sid, None)])
+                finally:
+                    session_shell.binding_path(harness, value["host_pid"]).unlink()
+
     def test_tmux_agent_reads_the_seat_behind_the_pty_owner(self):
         surface = terminal_surface.TmuxSurface(socket="/private/tmux")
         pane = "%1@/private/tmux"

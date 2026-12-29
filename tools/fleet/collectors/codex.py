@@ -93,6 +93,8 @@ _TURN_CONTEXT_CACHE = OrderedDict()
 _TURN_CONTEXT_CACHE_EVICTIONS = 0
 _SUMMARY_BOUNDARY_SCAN = 1 << 20
 _TCP_UNKNOWN = object()
+_LISTENER_OWNERS = {}  # LISTEN socket inode -> (time of the walk, {owner pid: its start})
+_LISTENER_OWNER_SECONDS = 60.0
 _SYNTHETIC_NATIVE_TITLE_RE = re.compile(
     r"^(?:agents\.md\s*[-—:]\s*)?codex adapter bootstrap$", re.IGNORECASE
 )
@@ -1060,7 +1062,7 @@ def _config_model_effort(home):
 
 
 def _turn_context_values(raw):
-    """Return non-empty model/effort values from one valid ``turn_context`` row."""
+    """Return model, effort and the record's own time from a valid ``turn_context``."""
     if b"turn_context" not in raw:
         return None
     try:
@@ -1076,7 +1078,7 @@ def _turn_context_values(raw):
     effort = payload.get("effort")
     model = model.strip() if isinstance(model, str) and model.strip() else None
     effort = effort.strip() if isinstance(effort, str) and effort.strip() else None
-    return (model, effort) if model or effort else None
+    return (model, effort, _event_timestamp(row.get("timestamp"), 0)) if model or effort else None
 
 
 def _complete_jsonl_end(handle, size, chunk=65536):
@@ -1122,7 +1124,7 @@ def _parse_latest_turn_context(path, chunk=65536):
                 if values is not None:
                     return values, complete_end
             end = start
-    return (None, None), complete_end
+    return (None, None, 0), complete_end
 
 
 def _parse_appended_turn_context(path, offset, size, previous):
@@ -1141,11 +1143,11 @@ def _parse_appended_turn_context(path, offset, size, previous):
     return values, offset + newline + 1
 
 
-def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
-    """Latest per-rollout model/effort with an append-aware, strong-stamp LRU.
+def _rollout_turn_context(path, chunk=65536, *, raise_unread=False):
+    """Latest per-rollout model/effort and its time, cached by file stamp.
 
     With ``raise_unread`` an existing rollout that could not be read raises
-    OSError instead of reading as (None, None).
+    OSError instead of returning empty values.
     """
     global _TURN_CONTEXT_CACHE_EVICTIONS
     canonical = os.path.realpath(os.path.abspath(path))
@@ -1155,7 +1157,7 @@ def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
         _TURN_CONTEXT_CACHE.pop(canonical, None)
         if raise_unread and session_registry.unread_error(error):
             raise
-        return None, None
+        return None, None, 0
     stamp = (
         before.st_dev, before.st_ino, before.st_size,
         before.st_mtime_ns, before.st_ctime_ns,
@@ -1178,7 +1180,7 @@ def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
         _TURN_CONTEXT_CACHE.pop(canonical, None)
         if raise_unread and session_registry.unread_error(error):
             raise
-        return None, None
+        return None, None, 0
     after_stamp = (
         after.st_dev, after.st_ino, after.st_size,
         after.st_mtime_ns, after.st_ctime_ns,
@@ -1197,6 +1199,11 @@ def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
         _TURN_CONTEXT_CACHE.popitem(last=False)
         _TURN_CONTEXT_CACHE_EVICTIONS += 1
     return values
+
+
+def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
+    model, effort, _at = _rollout_turn_context(path, chunk, raise_unread=raise_unread)
+    return model, effort
 
 
 def _rollout_cwd(path):
@@ -1299,6 +1306,43 @@ def exact_rollout_for_session_id(session_id, homes=None):
     return paths.pop() if len(paths) == 1 else None
 
 
+def rollout_exists_for_session_id(session_id, homes=None):
+    """Whether exactly one rollout (plain or Codex-compressed) carries this sid.
+
+    Presence only, for the steward end proof: Codex compresses idle rollouts to
+    ``.jsonl.zst``, which ``exact_rollout_for_session_id`` cannot open or see, so a
+    compressed-only thread read as absent there. A plain file and its compressed
+    twin share one stem (the compression moment) and count once; two different
+    rollout stems fail closed (False) exactly as duplicates do for the exact path.
+    Returns paths for nothing; callers that read rollout JSON keep using
+    ``exact_rollout_for_session_id`` unchanged.
+    """
+    if not isinstance(session_id, str) or _sid("rollout-x-%s.jsonl" % session_id) != session_id:
+        return False
+    raw_homes = list(homes) if homes is not None else [_home()]
+    stems = set()
+    seen_homes = set()
+    for raw_home in raw_homes:
+        if not isinstance(raw_home, (str, bytes, os.PathLike)):
+            continue
+        home = os.path.realpath(os.path.expanduser(os.fspath(raw_home)))
+        if home in seen_homes:
+            continue
+        seen_homes.add(home)
+        root = os.path.join(home, "sessions")
+        for suffix in (".jsonl", ".jsonl.zst"):
+            pattern = "rollout-*-%s%s" % (session_id, suffix)
+            for path in glob.glob(os.path.join(root, "*", "*", "*", pattern)):
+                real = os.path.realpath(path)
+                stems.add(real[:-len(suffix)] if real.endswith(suffix) else real)
+            for path in glob.glob(os.path.join(root, pattern)):
+                real = os.path.realpath(path)
+                stems.add(real[:-len(suffix)] if real.endswith(suffix) else real)
+        if len(stems) > 1:
+            return False
+    return len(stems) == 1
+
+
 def _is_subagent(meta):
     source = meta.get("source")
     return (
@@ -1309,15 +1353,26 @@ def _is_subagent(meta):
     )
 
 
+_OPEN_FILES_SECONDS = 2.0  # macOS: how long one process's open-file reading may take
+
+
 def _rollout_fd_paths(pid):
     """``(paths, partial)``: the rollout files this process holds open, as realpaths.
 
     A rollout is a ``…/sessions/…/rollout-*-<sid>.jsonl`` shape (``_sid``). ``partial``
     is True when some fd link could not be read for a reason other than the fd closing
     under us, so ``paths`` may miss a file. An unreadable fd directory raises OSError.
+    macOS: the kernel already names the resolved file, so no path is followed (one on a
+    network mount that stopped answering would not return).
     """
-    names = os.listdir("/proc/%s/fd" % pid)
     sessions_marker = os.sep + "sessions" + os.sep
+    if sys.platform == "darwin":
+        from .procscan import process_row
+        held = process_row.open_files(int(pid), _OPEN_FILES_SECONDS)
+        if held is None:
+            raise OSError("open files unread")
+        return [path for _fd, path, _directory in held if sessions_marker in path and _sid(path)], False
+    names = os.listdir("/proc/%s/fd" % pid)
     paths = []
     partial = False
     for name in names:
@@ -1399,6 +1454,8 @@ def _open_rollout_paths(pids=None):
     """``(complete, realpaths)`` of the rollouts live same-UID Codex processes hold open,
     or None when the process table cannot be listed (see ``open_rollout_sessions``)."""
     from . import procscan
+    if sys.platform == "darwin":
+        return _macos_open_rollout_paths(pids)
     if pids is None:
         try:
             pids = [int(name) for name in os.listdir("/proc") if name.isdigit()]
@@ -1424,6 +1481,25 @@ def _open_rollout_paths(pids=None):
             continue
         complete = complete and not partial
         held.update(paths)
+    return complete, held
+
+
+def _macos_open_rollout_paths(pids=None):
+    """``_open_rollout_paths`` on macOS. A process of this user that is there and cannot be
+    read may be a Codex holding a rollout, so it leaves the walk incomplete."""
+    from . import procscan
+    read = procscan._macos_processes()
+    if read is None:
+        return None
+    complete, processes = read
+    held = set()
+    for pid, _parent, _age, _tty, name, _args in processes:
+        if name != "codex" or pids is not None and pid not in pids:
+            continue
+        try:
+            held.update(_rollout_fd_paths(pid)[0])
+        except OSError:
+            complete = complete and not procscan.pid_visible(pid)
     return complete, held
 
 
@@ -1747,6 +1823,50 @@ def _socket_owners_by_inode_walk():
     return owners
 
 
+def _known_listener_owners(inodes):
+    """The owners an earlier walk of this process found, while each still holds its socket, else None.
+
+    A walk reads every open file of every process of this user, so one program with tens of
+    thousands of them makes it take seconds. A completion observer asks about the same TUI
+    listener several times each pass, and many observers can wait at once. An inode names one
+    socket for as long as that is open, so the known owner's own fd table answers again. A
+    holder that joins later is seen by the next walk, at most ``_LISTENER_OWNER_SECONDS`` on.
+    """
+    from . import procscan
+    held, owners, now = {}, {}, time.monotonic()
+    for inode in inodes:
+        walked, starts = _LISTENER_OWNERS.get(inode, (None, None))
+        if not starts or not 0 <= now - walked < _LISTENER_OWNER_SECONDS:
+            return None
+        for pid, start in starts.items():
+            if pid not in held:
+                if procscan.read_proc_start(pid) != start:
+                    return None
+                fd_dir, held[pid] = "/proc/%d/fd" % pid, set()
+                try:
+                    for fd in os.listdir(fd_dir):
+                        with contextlib.suppress(FileNotFoundError):  # closed meanwhile
+                            held[pid].add(os.readlink("%s/%s" % (fd_dir, fd)))
+                except OSError:
+                    return None
+            if "socket:[%s]" % inode not in held[pid]:
+                return None
+        owners[inode] = set(starts)
+    return owners
+
+
+def _remember_listener_owners(inodes, by_inode):
+    from . import procscan
+    now = time.monotonic()
+    for inode in [inode for inode, (walked, _starts) in _LISTENER_OWNERS.items()
+                  if inode in inodes or not 0 <= now - walked < _LISTENER_OWNER_SECONDS]:
+        _LISTENER_OWNERS.pop(inode, None)
+    for inode in inodes:
+        starts = {pid: procscan.read_proc_start(pid) for pid in by_inode.get(inode, ())}
+        if starts and all(starts.values()):
+            _LISTENER_OWNERS[inode] = (now, starts)
+
+
 def _proc_net_tcp_rows(path):
     """The data rows of one ``/proc/net/tcp*`` table as field lists, or None if unreadable.
 
@@ -1784,14 +1904,25 @@ def _tcp_listener_snapshot(port, scan=None):
 
     ``scan`` is one observation's shared fd-table read: the ports a caller
     snapshots together reuse a single walk of every process instead of one walk
-    per port. A caller re-observing passes a fresh one.
+    per port. A caller re-observing passes a separate scan. A scan marked
+    ``fresh`` reads the current TCP table and owners for that phase without
+    consulting the collection pass or the remembered owners.
     """
+    if sys.platform == "darwin":
+        from .procscan import process_row
+        shared = {} if scan is None else scan
+        if "macos_listeners" not in shared:
+            shared["macos_listeners"] = process_row.tcp_listeners()
+        table = shared["macos_listeners"]
+        return None if table is None else table.get(port, (frozenset(), frozenset()))
     ports = scan.setdefault("ports", {}) if scan is not None else None
     if ports is not None and port in ports:
         return ports[port]
+    fresh = scan is not None and scan.get("fresh", False)
     table = scan.get("tcp_table") if scan is not None else None
     if table is None:
-        rows = _proc_net_tcp_rows("/proc/net/tcp")
+        read_rows = _proc_net_tcp_rows_read if fresh else _proc_net_tcp_rows
+        rows = read_rows("/proc/net/tcp")
         if rows is None:
             table = _TCP_UNKNOWN
         else:
@@ -1820,10 +1951,16 @@ def _tcp_listener_snapshot(port, scan=None):
         return result
     if scan is not None and "owners" in scan:
         by_inode = scan["owners"]
+    elif fresh:
+        by_inode = scan["owners"] = _socket_owners_by_inode_walk()
     else:
-        by_inode = _socket_owners_by_inode()
-        if scan is not None:
-            scan["owners"] = by_inode
+        by_inode = _known_listener_owners(inodes)
+        if by_inode is None:
+            by_inode = _socket_owners_by_inode()
+            if scan is not None:
+                scan["owners"] = by_inode
+            if by_inode is not None:
+                _remember_listener_owners(inodes, by_inode)
     if by_inode is None:
         result = None
     else:
@@ -1867,17 +2004,42 @@ def _live_tui_start(pid):
 
 def _daemon_session_for_process(pid, environ=None, observation=None, *, fresh=False):
     """The sole root thread whose codex_tui listener belongs to this live TUI PID."""
+    threads = _daemon_threads_for_process(pid, environ, observation, fresh=fresh)
+    return next(iter(threads)) if threads and len(threads) == 1 else None
+
+
+def threads_of_process(pid, origins):
+    """Every root thread Codex names for this live TUI; empty when it named none.
+
+    ``origins`` is one reading of its app-server, None when that did not answer. A TUI that just
+    moved on (/new, /fork, /resume) is named for both threads for a while. A TUI without an
+    app-server is named by the one conversation file it holds open.
+    """
+    threads = _daemon_threads_for_process(pid, origins=origins) if origins else None
+    if threads:
+        return threads
+    from . import procscan
+    path = _proc_rollout(pid, procscan._read_cwd(pid)[0] or "", _home())
+    return {_sid(path)} if path else set()
+
+
+def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=False, origins=None):
+    """The root threads whose codex_tui listener belongs to this live TUI PID, or None unread."""
     from . import procscan
     start = _live_tui_start(pid)
     if not start:
         return None
-    env = environ if isinstance(environ, dict) else procscan.read_environ(pid)
-    origins = _daemon_thread_origins(env, fresh=True) if fresh else _daemon_thread_origins(env)
+    if origins is None:
+        env = environ if isinstance(environ, dict) else procscan.read_environ(pid)
+        origins = _daemon_thread_origins(env, fresh=True) if fresh else _daemon_thread_origins(env)
     if origins is None:
         return None
+    if not fresh and isinstance(observation, DaemonIdentityObservation):
+        scan, recheck = observation.initial_scan, observation.recheck_scan
+    else:
+        scan, recheck = {"fresh": fresh}, {"fresh": fresh}
     listeners = {}
     candidates = set()
-    scan = observation.initial_scan if not fresh and isinstance(observation, DaemonIdentityObservation) else {}
     for thread_id, (port, source) in origins.items():
         if not port or not source or source == "subagent":
             continue
@@ -1893,9 +2055,8 @@ def _daemon_session_for_process(pid, environ=None, observation=None, *, fresh=Fa
         inodes, owners = observed
         if inodes and owners == {int(pid)}:
             candidates.add(thread_id)
-    if len(candidates) != 1:
-        return None
-    recheck = observation.recheck_scan if not fresh and isinstance(observation, DaemonIdentityObservation) else {}
+    if not candidates:
+        return candidates
     if (not _daemon_endpoint_current(origins)
             or any(not _listener_unchanged(port, observed, recheck)
                    for port, observed in listeners.items())
@@ -1904,7 +2065,7 @@ def _daemon_session_for_process(pid, environ=None, observation=None, *, fresh=Fa
         if isinstance(observation, DaemonIdentityObservation):
             observation.invalidate()
         return None
-    return next(iter(candidates))
+    return candidates
 
 
 def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=False):
@@ -1922,7 +2083,8 @@ def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=
     port, source = row
     if not source or source == "subagent":
         return None
-    observed = _tcp_listener_snapshot(port) if port else (frozenset(), frozenset())
+    scan = {"fresh": True} if fresh else None
+    observed = _tcp_listener_snapshot(port, scan) if port else (frozenset(), frozenset())
     if observed is None:
         _invalidate_origins(origins)
         return None
@@ -1940,8 +2102,9 @@ def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=
     start = _live_tui_start(pid)
     if not start:
         return None
+    recheck = {"fresh": True} if fresh else None
     if (not _daemon_endpoint_current(origins)
-            or not _listener_unchanged(port, observed)
+            or not _listener_unchanged(port, observed, recheck)
             or procscan.read_proc_start(pid) != start):
         _invalidate_origins(origins)
         return None
@@ -1958,11 +2121,13 @@ def session_id_of_process(pid, live_codex=None, *, observation=None, fresh=False
     without changing loaded membership, the TUI PID or its listening port.
     """
     try:
+        from . import procscan
         pid = int(pid)
-        cwd = os.readlink("/proc/%d/cwd" % pid)
+        cwd = procscan._read_cwd(pid)[0] if sys.platform == "darwin" else os.readlink("/proc/%d/cwd" % pid)
     except (OSError, ValueError):
         return None
-    from . import procscan
+    if not cwd:
+        return None
     # /proc/<pid>/environ retains the environment supplied at execve. Pass its
     # PWD explicitly as the launch-base candidate; it is independent of current
     # cwd and may differ after Codex applies --cd or otherwise changes directory.
@@ -2007,10 +2172,13 @@ def _process_started_at(sess):
     ``Session.proc_start`` is field 22 from ``/proc/<pid>/stat``: clock ticks
     since boot.  ``btime`` uses the same boot epoch, so the pair is materially
     stronger than the whole-minute ``ps etime`` used by the legacy fallback.
-    Missing/non-Linux evidence stays unknown and never enables attribution.
+    Missing evidence stays unknown and never enables attribution. On macOS the
+    start identity is already whole seconds since the epoch.
     """
     try:
         ticks = int(sess.proc_start)
+        if sys.platform == "darwin":
+            return float(ticks) if ticks > 0 else None
         clock_ticks = int(os.sysconf("SC_CLK_TCK"))
         if ticks < 0 or clock_ticks <= 0:
             return None
@@ -2227,9 +2395,12 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
             # A failed join of an existing attachment can mean a conflicting
             # current claim; do not bypass it. Older wrappers may have no
             # attachment at all, while their native PID still proves its root.
+            # An unselected seat ('-', a new TUI before its first message)
+            # claims no thread, so its native's own proof still counts.
             try:
                 import session_shell
-                attached = {row["native_pid"] for row in session_shell.bindings(harness="codex")}
+                attached = {row["native_pid"] for row in session_shell.bindings(harness="codex")
+                            if row["sid"] != "-"}
             except ImportError:
                 attached = set()  # Independent native proof also works in partial installs.
             except (OSError, ValueError, TypeError, KeyError):
@@ -2544,8 +2715,7 @@ def _apply_token_count(sess, line, path=None):
 def _duration_label(seconds):
     """Human label for a Codex limit_window_seconds value.
 
-    Incident 2026-07-13: Codex primary_window changed to 604800 seconds while fleet still
-    hard-labeled primary as 5h. Known durations get stable labels; unknown durations are
+    A primary window can differ from the previously assumed duration. Known durations get stable labels; unknown durations are
     shown as their actual duration instead of being forced into the old 5h/7d schema.
     """
     if seconds is None:

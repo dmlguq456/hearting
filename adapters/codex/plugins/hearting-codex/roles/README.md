@@ -44,6 +44,7 @@ agent surfaces.
 | `qa` | `qa/failure-mode-check` | `fast reviewer` | `review` | `moderate` | `roles/units/qa/failure-mode-check.md` |
 | `qa` | `qa/ml-debug` | `deep reviewer` | `review` | `high` | `roles/units/qa/ml-debug.md` |
 | `qa` | `qa/plan-review` | `fast reviewer` | `review` | `moderate` | `roles/units/qa/plan-review.md` |
+| `qa` | `qa/root-cause` | `deep reviewer` | `review` | `high` | `roles/units/qa/root-cause.md` |
 | `qa` | `qa/security-review` | `deep reviewer` | `review` | `moderate` | `roles/units/qa/security-review.md` |
 | `qa` | `qa/simplicity-check` | `fast reviewer` | `review` | `moderate` | `roles/units/qa/simplicity-check.md` |
 | `qa` | `qa/test` | `fast reviewer` | `review` | `near-zero` | `roles/units/qa/test.md` |

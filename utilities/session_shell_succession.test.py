@@ -29,11 +29,15 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('shell_succession_fixture', ROOT/'utilities/session_shell_pty.test.py')
 fixture = importlib.util.module_from_spec(spec); sys.modules[spec.name] = fixture; spec.loader.exec_module(fixture)
+# 12-02: the tab row ends in the records tab's name in the screen language (`… │ 기록`, `… │ Records`): both, from the catalog.
+TAB_ROW_ENDS = tuple(' │ '+word for word in json.loads((ROOT/'tools/i18n/messages.json').read_text(encoding='utf-8'))
+                     ['messages']['fleet.session_panel.tab_records'].values())
 
 NATIVE = r"""
 import json,os,select,subprocess,socket,sys,time,tty
 from pathlib import Path
 harness=os.environ['SUCC_HARNESS'];sid=sys.argv[1]
+codex_model=os.environ.get('SUCC_CODEX_MODEL','')
 Path(os.environ['SUCC_PID']).write_text(json.dumps({'pid':os.getpid()}))
 def event(kind):
     raw=open('/proc/self/stat').read(); start=raw.rsplit(') ',1)[1].split()[19]
@@ -50,8 +54,13 @@ def event(kind):
             return
         except OSError:time.sleep(.05)
 def composer():
-    if harness=='codex':return '\x1b[2m›\x1b[0m \r\n\r\n'
+    if codex_model:
+        row=os.get_terminal_size(0).lines-3
+        return f'\x1b[{row};1H› \x1b[2mAsk Codex to do anything\x1b[22m\r\n\r\n  {sid} · Context 19% used · {codex_model}\r\n  ? for shortcuts'
+    if harness=='codex':return '› \x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n'
     if harness=='opencode':return '┃\r\n┃  \r\n┃\r\n'
+    # SUCC_CARET: the caret stands in the box, where the real three leave it.
+    if os.environ.get('SUCC_CARET'):return '❯ \x1b7\r\n'+'─'*18+'\r\n\x1b8'
     return '❯ \r\n'+'─'*18+'\r\n'
 def fill():
     # SUCC_FILL=dense: the rows above filled to the width (rules, Hangul, dim text), as a busy wide window.
@@ -85,6 +94,10 @@ while True:
     while '\r' in pending:
         line,pending=pending.split('\r',1)
         line=line.replace('\x1b[200~','').replace('\x1b[201~','')
+        if codex_model and line=='/model':
+            codex_model='gpt-b high'
+            print('\x1b[2J\x1b[HDONE_/model\r\n'+composer(),end='',flush=True)
+            continue
         if line=='bind' and not bound:
             bound=True;event('select')    # the prompt typed on the home route opened a session
         if bound:event('submit' if harness=='opencode' else 'prompt')
@@ -133,6 +146,10 @@ if(process.argv.some(arg=>arg.endsWith('/session-shell/host.cjs'))){
  }
  const rename=fs.renameSync;
  fs.renameSync=function(a,b){const r=rename.call(this,a,b);
+  // A host from before the key trace, that took a key after the last submitted turn.
+  if(/succession-\d+\.json$/.test(String(b))&&mode()==='older-seed'){const seed=JSON.parse(fs.readFileSync(b,'utf8'));
+   for(const key of ['composer','typed','edited','moused'])delete seed[key];
+   seed.nativeEpoch=seed.submitted+1;fs.writeFileSync(b,JSON.stringify(seed),{mode:0o600});}
   if(/succession-\d+\.json$/.test(String(b)))fs.copyFileSync(b,dir+'/seed-'+process.pid+'-'+String(b).match(/succession-(\d+)/)[1]+'.json');return r;};
  Module._load=function(name,...args){const value=load.call(this,name,...args);
   if(name==='@xterm/headless')return {...value,Terminal:new Proxy(value.Terminal,{construct(Base,args){
@@ -148,7 +165,7 @@ if(process.argv.some(arg=>arg.endsWith('/session-shell/host.cjs'))){
 """
 
 # The popups' backend: `session_shell.py backend` with Fleet's machine collection replaced by a synthetic
-# view model, so an open popup here reads no real session or process.
+# view model, so an open popup here reads no real session or process; the panel draws no RESOURCES (below).
 BACKEND = r"""#!{python}
 import os,sys
 if sys.argv[2:]!=['backend']:os.execv({python!r},[{python!r},*sys.argv[1:]])
@@ -165,6 +182,9 @@ m._popup_view_model=vm
 projection=m.panel_projection
 def with_question(*args,**kwargs):
     value=projection(*args,**kwargs)
+    # 12-02: RESOURCES is the shared producer's sample of this machine, taken once a minute for every window of the
+    # fixture, so it stood or not by the fixture's clock and could land between a test's two screens: none here.
+    value['panel']['resources']=[]
     if os.path.exists(os.path.join(os.environ['SUCC_DIR'],'question')):
         value['questions']=[{{'id':'owned-question','revision':'0'*64,'answerable':True,
             'questions':[{{'id':'q','question':'Pending demo question','choices':['Yes','No']}}]}}]
@@ -225,6 +245,8 @@ class Window:
 
     def __init__(self, case, harness, *, sid, extra=None, gate=False, size=(30, 130), old=None):
         self.case, self.harness, self.sid = case, harness, sid
+        # A native that reports no session (SUCC_NO_SELECT) keeps its seat as '-'.
+        self.unselected = (extra or {}).get('SUCC_NO_SELECT') == '1'
         Window.count += 1
         self.root = case.root/('win-%d-%s' % (Window.count, harness))
         self.root.mkdir(mode=0o700)
@@ -342,7 +364,9 @@ class Window:
         end = time.monotonic()+timeout
         while time.monotonic() < end:
             row = self.binding()
-            if row and row['host_pid'] != other_than:
+            # A host publishes its seat as '-' at start, before the native's start hook selects its
+            # session (12-13): the window's attachment is the selected one.
+            if row and row['host_pid'] != other_than and (row['sid'] != '-' or self.unselected):
                 return row
             self.pump(.05)
         self.case.fail('binding unavailable '+repr(self.binding()))
@@ -460,8 +484,8 @@ class SessionShellSuccessionTest(unittest.TestCase):
         for window in self.windows:
             window.close()
 
-    def window(self, harness='claude', **kwargs):  # noqa: D102
-        window = Window(self, harness, sid='succession-'+harness+'-'+str(len(self.windows)), **kwargs)
+    def window(self, harness='claude', *, sid=None, **kwargs):  # noqa: D102
+        window = Window(self, harness, sid=sid or 'succession-'+harness+'-'+str(len(self.windows)), **kwargs)
         self.windows.append(window)
         return window
 
@@ -482,9 +506,23 @@ class SessionShellSuccessionTest(unittest.TestCase):
         The panel (spec rule 34 (c)) draws its thin rule above the session's content block (a tidy
         notice, which this line takes the slot of, is content), so the rule above the notice
         turns up beside it: that rule is the panel's section divider, not a second line of notice.
-        Any other row changing, or a rule that is not directly above the notice, is a failure.
+        Any other row changing, or a rule that is not directly above the notice, is a failure (the tab row pushed one down is
+        the one other change, see below).
         """
         differing = [index for index, (a, b) in enumerate(zip(after, before)) if a != b]
+        # 12-01: the tab row (`작업 │ 요청 │ 기록`; 12-02: in the screen language) stands right under NOW, so the notice line, which is
+        # content of the block above it, pushes that row one down (the spacer under it gives the row up): the two rows that differ are the
+        # notice and the tab row moved.
+        if len(differing) == 2 and differing[1] == differing[0]+1 and after[differing[1]] == before[differing[0]] \
+                and any(end in before[differing[0]] for end in TAB_ROW_ENDS):
+            return bool(re.search(pattern, after[differing[0]]))
+        # 12-02: the row under the tab row is its rule (`━` under the shown tab), so it moves down with the tab row: three rows differ.
+        if len(differing) == 3 and differing[2] == differing[0]+2 and after[differing[1]:differing[2]+1] == before[differing[0]:differing[1]+1] \
+                and any(end in before[differing[0]] for end in TAB_ROW_ENDS) and '━' in before[differing[1]]:
+            return bool(re.search(pattern, after[differing[0]]))
+        # 12-02: so the tab row stands after it as it stood; a notice standing in its place is not the one change.
+        if any(row not in after for row in before if any(end in row for end in TAB_ROW_ENDS)):
+            return False
         if not differing or not re.search(pattern, after[differing[-1]]):
             return False
         if len(differing) == 1:
@@ -534,6 +572,63 @@ class SessionShellSuccessionTest(unittest.TestCase):
                 self.assertNotIn(b'\x1b[?1049h', bytes(window.raw[before_raw:]))
                 self.assert_keeps_native(window, native)
                 self.assertEqual(len(window.spawns()), 1)
+
+    def test_codex_choice_time_survives_successive_hosts_and_an_untimed_rollout(self):
+        from datetime import datetime, timezone
+        sid = '00000000-0000-4000-8000-000000000052'
+        home = self.root/'codex-model-home'
+        rollout = home/'sessions'/f'rollout-fixture-{sid}.jsonl'
+        rollout.parent.mkdir(parents=True)
+        turn = {'type': 'turn_context', 'timestamp': datetime.now(timezone.utc).isoformat(),
+                'payload': {'model': 'gpt-a', 'effort': 'low'}}
+        rollout.write_text(json.dumps(turn)+'\n')
+        window = self.window('codex', sid=sid, extra={'SUCC_CODEX_MODEL': 'gpt-a low', 'CODEX_HOME': str(home)})
+
+        def expect_model(binding, model, effort):
+            feed = Path(binding['socket']).with_name('native-display.json')
+            end = time.monotonic()+8
+            sample = {}
+            while time.monotonic() < end:
+                window.pump(.05)
+                try:
+                    sample = json.loads(feed.read_bytes())
+                except (OSError, ValueError):
+                    continue
+                values = sample['values']
+                if (sample['host_pid'], values.get('model'), values.get('effort')) == (binding['host_pid'], model, effort):
+                    return
+            self.fail(f'expected host {binding["host_pid"]} to publish {model} {effort}, got {sample}')
+
+        first = window.wait_binding()
+        self.settle(window)
+        expect_model(first, 'gpt-a', 'low')
+        window.type('/model\r'); window.until('DONE_/model')
+        expect_model(first, 'gpt-b', 'high')
+        window.wait_empty()
+        window.point('rel-b'); second = self.switched(window, first['host_pid'])
+        expect_model(second, 'gpt-b', 'high')
+        turn.pop('timestamp')
+        with rollout.open('a') as stream:
+            stream.write(json.dumps(turn)+'\n')
+            stream.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
+                'last_token_usage': {'total_tokens': 82000}, 'model_context_window': 112000}}})+'\n')
+        window.until('70%')
+        expect_model(second, 'gpt-b', 'high')
+        window.wait_empty(); window.pump(.5)
+        window.point('rel-c'); third = self.switched(window, second['host_pid'])
+        expect_model(third, 'gpt-b', 'high')
+        one, two = (json.loads(seed.read_bytes()) for seed in window.seeds())
+        self.assertEqual(third['native_pid'], first['native_pid'])
+        self.assertGreater(one['codexChoiceAt'], 0)
+        self.assertEqual(two['codexChoiceAt'], one['codexChoiceAt'])
+        self.assertEqual((two['displayValues']['model'], two['displayValues']['effort']), ('gpt-b', 'high'))
+        window.wait_empty()
+        turn['timestamp'] = datetime.now(timezone.utc).isoformat()
+        turn['payload'] = {'model': 'gpt-c', 'effort': 'xhigh'}
+        with rollout.open('a') as stream:
+            stream.write(json.dumps(turn)+'\n')
+        self.settle(window, 'next')
+        expect_model(third, 'gpt-c', 'xhigh')
 
     def test_a_wide_window_full_of_text_moves_to_the_new_release(self):
         # 11-27: a wide window's whole screen did not fit one readiness request, so its composer never
@@ -634,6 +729,24 @@ class SessionShellSuccessionTest(unittest.TestCase):
         self.wait_empty_then_switch(window, first)
         self.assert_keeps_native(window, native)
 
+    def test_a_courier_reading_an_opencode_home_composer_empty_starts_no_hand_over(self):
+        # A courier delivering a first input reads the home composer (12-14): here empty. That
+        # reading is the first input's, not the hand-over's: with a new release waiting, the window
+        # still switches only once a session is selected.
+        window = self.window('opencode', extra={'SUCC_NO_SELECT': '1'})
+        first = window.wait_binding()
+        courier = {**first, 'op': 'status', 'courier': True}
+        end = time.monotonic()+15
+        while not rpc(first['socket'], courier).get('empty') and time.monotonic() < end:
+            window.pump(.2)
+        self.assertTrue(rpc(first['socket'], courier).get('empty'))
+        window.point('rel-b')
+        for _ in range(8):  # the courier keeps reading while the new release waits
+            self.assertTrue(rpc(first['socket'], courier).get('empty'))
+            window.pump(.5)
+        self.assertEqual(window.binding()['host_pid'], first['host_pid'])
+        self.assertEqual(window.spawns(), [])
+
     def test_an_opencode_plugin_reload_is_not_new_input_but_a_typed_draft_still_blocks(self):
         # A reload reports deselect then select of the same session. The submitted frontier survives
         # it, so an empty composer is proven again and the window switches; a draft typed before it
@@ -713,6 +826,33 @@ class SessionShellSuccessionTest(unittest.TestCase):
         self.switched(window, first['host_pid'])  # no other event: the stop of that prompt releases it
         self.assertEqual((window.root/'native-read').read_bytes().count(b'draft\r'), 1)
         self.assert_keeps_native(window, native)
+
+    def test_pending_draft_reason_is_published_without_a_status_request(self):
+        window = self.window()
+        first = window.wait_binding(); self.settle(window)
+        window.type('draft'); self.until_read(window, b'draft')
+        window.point('rel-b')
+        feed = Path(first['socket']).parent / 'native-display.json'
+        end = time.monotonic() + 20
+        reason = None
+        while time.monotonic() < end:
+            try:
+                reason = json.loads(feed.read_text()).get('values', {}).get('upgrade_reason')
+            except (OSError, ValueError):
+                pass
+            if reason == 'composer-unconfirmed':
+                break
+            window.pump(.05)
+        self.assertEqual(reason, 'composer-unconfirmed')
+        self.assertEqual(window.binding()['host_pid'], first['host_pid'])
+        # On a busy machine the line says `busy` between two looks at the input box: the screen is read till it says this.
+        end = time.monotonic() + 20
+        while True:
+            lines = window.screen()['lines']
+            if any('New release waiting: input?' in line for line in lines) or time.monotonic() >= end:
+                break
+            window.pump(.1)
+        self.assertTrue(any('New release waiting: input?' in line for line in lines), lines)
 
     def test_a_pending_question_does_not_hold_the_hand_over_and_is_still_answerable_after_it(self):
         # A question left open for days must not keep the window on an old release. The new host draws
@@ -846,10 +986,12 @@ class SessionShellSuccessionTest(unittest.TestCase):
         os.replace(cache.with_suffix('.new'), cache)
         window.until('ROUTE_PAGE'); window.pump(.5)
         # 11-15 (popup design E): a press on the ROUTE section opens the routes popup over the window.
+        # (12-02: the work tab's routes stand in a box per zone, this one's `1 DISPATCH`.)
         point = None
         for y, line in enumerate(window.screen()['lines']):
-            if '1 ROUTE ' in line and '─' in line:
-                point = (line.index('1 ROUTE')+2, y+1)
+            head = next((word for word in ('1 ROUTE ', '1 DISPATCH ', '1 DIRECT ') if word in line), None)
+            if head and '─' in line:
+                point = (line.index(head)+2, y+1)
         self.assertIsNotNone(point, window.screen()['lines'])
         window.type('\x1b[<0;%d;%dM\x1b[<0;%d;%dm' % (point[0], point[1], point[0], point[1])); window.until('╰─ ')
         # The popup read the synthetic view model: nothing here collects this machine's sessions.
@@ -885,6 +1027,38 @@ class SessionShellSuccessionTest(unittest.TestCase):
         window.type(b'\x1b')
         self.wait_empty_then_switch(window, first)
         self.assert_keeps_native(window, native)
+
+    def test_a_window_an_older_host_handed_over_takes_a_message_and_the_next_release(self):
+        # 12-23: what an older host's keys left is not known to the new one, and it held an empty box as
+        # "maybe a draft" until the person's own next prompt: no message went in, no later release either.
+        from unittest import mock
+        import session_shell as shell
+        window = self.window(extra={'SUCC_CARET': '1'})
+        first = window.wait_binding(); self.settle(window)
+        window.fault('older-seed')
+        window.point('rel-b')
+        second = self.switched(window, first['host_pid'])
+        self.assertNotIn('composer', json.loads(window.seeds()[0].read_text()))
+        window.pump(2.5)
+        with mock.patch.dict(os.environ, window.env_for_shell(), clear=True):
+            _text, ref = shell._peer_message().prepare_peer_message(
+                'PEER_AFTER_AN_OLDER_HOST', {'harness': 'codex', 'session_id': 'synthetic-sender'},
+                {'harness': 'claude', 'session_id': window.sid}, defer=True)
+            result = shell.deliver_pending(ref, 'claude', window.sid)
+            self.assertTrue(result.get('ok'), result)
+        self.until_read(window, b'PEER_AFTER_AN_OLDER_HOST')
+        window.point('rel-c')
+        third = self.switched(window, second['host_pid'])
+        self.assertEqual(third['native_pid'], first['native_pid'])
+
+    def test_a_window_with_an_empty_box_and_a_key_of_unknown_effect_moves_to_the_next_release(self):
+        # 12-23: such a window stayed on its old release while it rested, so a fix never reached it.
+        window = self.window(extra={'SUCC_CARET': '1'})
+        first = window.wait_binding(); self.settle(window)
+        window.type('\x1bq'); self.until_read(window, b'\x1bq'); window.pump(2.3)
+        self.assertEqual(window.status().get('hold'), '')
+        window.point('rel-b')
+        self.switched(window, first['host_pid'])
 
     def test_a_delivery_in_flight_defers_the_hand_over_and_is_delivered_once(self):
         from unittest import mock
@@ -1070,6 +1244,7 @@ class SessionShellSuccessionTest(unittest.TestCase):
         return window, first
 
     def assert_switched_without_scrollback(self, window, first, reason):
+        window.pump(1.0)
         before = window.screen()
         window.point('rel-b')
         self.switched(window, first['host_pid'])

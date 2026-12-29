@@ -47,6 +47,10 @@ class OutputEvent:
     label: str = ""
     abbr: str = ""
     stamp: str = ""
+    key: tuple = ()                              # the record's own identity (a record read again keeps it)
+    call: str = ""                               # the native id of the tool call it belongs to
+    source: str = ""                             # the kind of source it was read from (``log`` or a native one)
+    at: float = 0.0                              # when the record says it happened; 0 when it does not say
 
 
 def cell_width(text: str) -> int:
@@ -233,6 +237,18 @@ def record_time(record) -> Optional[float]:
     return None
 
 
+def call_started(record) -> Optional[float]:
+    """When the tool call of an OpenCode database row began (its ``state.time``), else None."""
+    part = record.get("part") if isinstance(record, dict) else None
+    state = part.get("state") if isinstance(part, dict) else None
+    times = state.get("time") if isinstance(state, dict) else None
+    if not isinstance(times, dict):
+        return None
+    began = next((times[name] for name in ("start", "ran", "created")
+                  if isinstance(times.get(name), (int, float)) and not isinstance(times[name], bool)), None)
+    return None if began is None else float(began) / (1000.0 if began > 1e11 else 1.0)
+
+
 def clock_text(epoch, tz=None) -> str:
     return datetime.fromtimestamp(epoch, tz).strftime("%H:%M:%S ")
 
@@ -383,6 +399,7 @@ class OutputReader:
         first_known = next((t for t in (record_time(e.record) for e in entries) if t), 0.0)
         for entry in entries:
             stamp = record_time(entry.record)
+            own = stamp or call_started(entry.record) or 0.0
             if stamp is None:
                 stamp = first_known if older else previous
             if not older and stamp:
@@ -390,7 +407,8 @@ class OutputReader:
             lines = module.format_stream(src.source.harness, [entry.record], src.format_state)
             prefix = clock_text(stamp, self.tz) if stamped and stamp else ""
             src.events[entry.key] = ((stamp, entry.key), [
-                OutputEvent(line.kind, str(line.text), src.plan.label, src.plan.abbr, prefix)
+                OutputEvent(line.kind, str(line.text), src.plan.label, src.plan.abbr, prefix,
+                            entry.key, line.call, src.source.kind, own)
                 for line in lines if line.kind != "supervisor"
             ])
             rows = [row for row in (line_row(line, src.plan.label, src.plan.abbr, prefix) for line in lines)

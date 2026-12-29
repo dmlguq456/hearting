@@ -4,6 +4,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import concurrent.futures
+import gzip
 import io
 import json
 import os
@@ -21,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import artifact_campaign as C
 import artifact_producer as P
 import artifact_manifest as M
+import artifact_manifest_copies as Copies
 
 spec_path = Path(__file__).with_name("artifact_producer.test.py")
 import importlib.util
@@ -833,6 +835,113 @@ class RenameBindingTest(F.ProducerTestBase):
         folded = C.campaign_state(new_root, new_path)
         self.assertEqual((folded.state, folded.last_sequence), ("satisfied", 1))
         self.assertEqual((new_path.parent / C.LEGACY_EVENT_NAME).read_bytes(), raw)
+
+    def _refresh_copy(self):
+        cycle_id = self.result["cycle_id"]
+        self.assertEqual(P.refresh_cycle(self.root, cycle_id, trigger="explicit")["status"], "emitted")
+        document = json.loads((Path(self.result["cycle_dir"]) / "manifest.json").read_bytes())
+        return P.artifact_lifecycle.manifest_snapshot_path(self.root, cycle_id, document["manifest_revision_id"])
+
+    def test_renamed_campaign_reads_a_packed_close_revision(self):
+        for index in range(1050):
+            name = f"synthetic-report-{index:04d}-" + "detail-" * 12 + "output.md"
+            self.write_output(self.result, "plans/cycle/" + name, f"Synthetic report {index}\n".encode())
+        evidence = self._refresh_copy()
+        raw = evidence.read_bytes()
+        self.assertGreaterEqual(len(raw), 1024 * 1024)
+        self.assertEqual(C.close(self.root, self.path, reason="complete")["status"], "satisfied")
+        close = json.loads(self.event_path.read_bytes())
+        row = close["payload"]["snapshot"]["cycles"][0]
+        self.assertEqual(row["manifest_revision_id"], evidence.stem)
+        self.assertEqual(row["manifest_digest"], M.digest_bytes(raw))
+        completed = P.read_cycle_record(self.root, self.result["cycle_id"])["completion"]["revision_id"]
+        self.assertNotEqual(completed, evidence.stem)
+        self.write_output(self.result, "plans/cycle/later.md", b"later evidence\n")
+        current = self._refresh_copy()
+        self.assertNotEqual(current, evidence)
+        self.assertGreater(P.refresh_sweep(self.root, trigger="turn-end")["packed"], 0)
+        self.assertFalse(evidence.exists())
+        self.assertTrue(current.is_file())
+        self.assertTrue(P.artifact_lifecycle.manifest_snapshot_path(
+            self.root, self.result["cycle_id"], completed).is_file())
+
+        new_root, new_path = self._moved_root()
+        packed_rel = Copies.packed_path(evidence).relative_to(self.root)
+        self.assertEqual(gzip.decompress((new_root / packed_rel).read_bytes()), raw)
+        self.assertEqual(C.campaign_state(new_root, new_path).state, "satisfied")
+        row = next(row for row in C.export_current(new_root)["campaigns"] if row["campaign_id"] == self.campaign)
+        self.assertEqual((row["status"], row["state"]), ("valid", "satisfied"))
+        self.assertIn(packed_rel.as_posix(), {item["path"] for item in row["inputs"] if not item.get("missing")})
+
+    def test_v1_close_reads_a_packed_revision_at_the_original_root(self):
+        self.write_output(self.result, "plans/cycle/close-evidence.md", b"evidence at close\n")
+        evidence = self._refresh_copy()
+        expected = evidence.read_bytes()
+        self._write_v1_close(self.path)
+        self.assertEqual(C.campaign_state(self.root, self.path).state, "satisfied")
+        self.write_output(self.result, "plans/cycle/later.md", b"evidence added later\n")
+        self.assertNotEqual(self._refresh_copy(), evidence)
+        with mock.patch.object(Copies, "PACK_MIN_BYTES", 1):
+            self.assertGreater(P.refresh_sweep(self.root, trigger="turn-end")["packed"], 0)
+        self.assertFalse(evidence.exists())
+        self.assertEqual(Copies.read_bytes(evidence), expected)
+
+        self.assertEqual(C.campaign_state(self.root, self.path).state, "satisfied")
+        row = next(row for row in C.export_current(self.root)["campaigns"] if row["campaign_id"] == self.campaign)
+        self.assertEqual((row["status"], row["state"]), ("valid", "satisfied"))
+
+        packed = Copies.packed_path(evidence)
+        limit = len(expected) - 1
+        self.assertLess(packed.stat().st_size, limit)
+        with mock.patch.object(M, "MAX_MANIFEST_BYTES", limit):
+            with self.assertRaisesRegex(C.CampaignError, "rename-evidence-kind-or-size"):
+                C.campaign_state(self.root, self.path)
+
+        reads = C.CampaignReads(self.root)
+        self.assertEqual(C.campaign_state(self.root, self.path, reads=reads).state, "satisfied")
+        relative = packed.relative_to(self.root).as_posix()
+        self.assertNotIn(relative, reads.check_mutation())
+        packed.write_bytes(gzip.compress(expected + b" "))
+        self.assertIn(relative, reads.check_mutation())
+        with self.assertRaisesRegex(C.CampaignError, "rename-evidence-tampered"):
+            C.campaign_state(self.root, self.path)
+
+    def test_sweep_keeps_both_copies_when_a_v1_close_matches_only_the_packed_copy(self):
+        for index in range(1050):
+            name = f"synthetic-report-{index:04d}-" + "detail-" * 12 + "output.md"
+            self.write_output(self.result, "plans/cycle/" + name, b"Synthetic\n")
+        evidence = self._refresh_copy()
+        original = evidence.read_bytes()
+        self.assertGreaterEqual(len(original), Copies.PACK_MIN_BYTES)
+        self._write_v1_close(self.path)
+        self.write_output(self.result, "plans/cycle/later.md", b"newer\n")
+        self.assertNotEqual(self._refresh_copy(), evidence)
+        before = evidence.stat()
+
+        with mock.patch.object(Path, "unlink", side_effect=OSError("stop before removing the plain copy")):
+            self.assertFalse(Copies.pack(evidence))
+        packed = Copies.packed_path(evidence)
+        stored = packed.read_bytes()
+        self.assertEqual(gzip.decompress(stored), original)
+        self.assertEqual(C.campaign_state(self.root, self.path).state, "satisfied")
+
+        changed = original.replace(b"synthetic-report-0000-", b"synthetic-report-9999-")
+        self.assertNotEqual(changed, original)
+        self.assertEqual(len(changed), len(original))
+        evidence.write_bytes(changed)
+        os.utime(evidence, ns=(before.st_atime_ns, before.st_mtime_ns))
+        swept = P.refresh_sweep(self.root, trigger="turn-end")
+        self.assertEqual(swept["packed"], 0)
+        self.assertIn({"cycle_id": self.result["cycle_id"], "revision_id": evidence.stem,
+                       "reason": "manifest-copy-conflict"}, swept["skipped"])
+        self.assertEqual(evidence.read_bytes(), changed)
+        self.assertEqual(packed.read_bytes(), stored)
+        document = P.artifact_lifecycle.find_manifest_snapshot(
+            self.root, self.result["cycle_id"], manifest_digest=M.digest_bytes(original))
+        self.assertEqual(document, json.loads(original))
+        self.assertEqual(C.campaign_state(self.root, self.path).state, "satisfied")
+        row = next(row for row in C.export_current(self.root)["campaigns"] if row["campaign_id"] == self.campaign)
+        self.assertEqual((row["status"], row["state"]), ("valid", "satisfied"))
 
     def test_v2_rename_keeps_manifestless_closed_member_provenance(self):
         route, route_file = self.route(slug="closed-without-manifest", campaign_key="rename-binding")

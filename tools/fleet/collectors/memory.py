@@ -16,8 +16,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-# mirrors tools/memory/mem.py DOCTOR_DURABLE_SOFT_CEILING (D-39) — duplicated constant is
-# intentional (collector must not import mem.py; different module, same number by contract).
+# This collector's own count; no Fleet screen draws it, and `mem doctor` no longer has such a check.
 DOCTOR_DURABLE_SOFT_CEILING = 80
 DISTILL_STALE_MIN = 24 * 60   # silent-death threshold for no distill activity in an active project
 RECENT_LIMIT = 8
@@ -203,6 +202,9 @@ _project_cache = {}
 # themselves; a ``backlog`` tag on them names the topic, not a pending item.
 _FINISHED_TYPES = frozenset(("completion", "observation", "artifact-pointer", "feedback",
                              "user-correction", "decision"))
+# Rules that are kept rather than done: the ``backlog`` tag names their topic too. Unlike the
+# finished kinds, an explicit open ``[백로그]``-style headline marker still opens them.
+_KEPT_TYPES = frozenset(("lesson", "교훈", "preference", "convention", "컨벤션", "contract"))
 _FINISHED_TAGS = frozenset(("resolved", "done", "closed"))
 _OPEN_MARKER_WORDS = ("백로그", "진행", "미확인", "부분 설치", "미해결", "수리")
 _HEADLINE_MARKER = re.compile(r"^\s*\[([^\]]{1,40})\]")
@@ -236,7 +238,7 @@ def open_stage(record, routes=()):
     tags = {str(tag).strip("[]\"' ").casefold() for tag in record.get("tags") or ()}
     if rtype in _FINISHED_TYPES or tags & _FINISHED_TAGS:
         return None
-    if not (rtype in _OPEN_TYPES or "backlog" in tags
+    if not (rtype in _OPEN_TYPES or ("backlog" in tags and rtype not in _KEPT_TYPES)
             or any(word in marker for word in _OPEN_MARKER_WORDS)):
         return None
     refs = tuple(record.get("links") or ()) + tuple(record.get("artifact_refs") or ())
@@ -398,7 +400,7 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
             if not {"id", "scope", "cwd_origin", "type", "headline", "updated"}.issubset(columns):
                 return {"state": "incomplete", "by_repo": {}, "record_count": None}
             fields = ("id", "canonical_id", "cwd_origin", "type", "tags", "links", "artifact_refs",
-                      "headline", "updated", "created")
+                      "entities", "headline", "updated", "created")
             select = ", ".join(name if name in columns else f"NULL AS {name}" for name in fields)
             where = ["scope='project'"]
             if "status" in columns:
@@ -447,8 +449,8 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
 
     by_repo, seen, limited = {}, set(), False
     for values in rows:
-        (rid, canonical, origin, rtype, tags_raw, links_raw, refs_raw, headline, updated,
-         _created, kind, total, today_count) = values
+        (rid, canonical, origin, rtype, tags_raw, links_raw, refs_raw, entities_raw, headline,
+         updated, _created, kind, total, today_count) = values
         repo = _repo_label(origin)
         canonical = canonical or rid
         if repo is None or not rid or canonical in seen:
@@ -456,7 +458,8 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
         seen.add(canonical)
         entry = by_repo.setdefault(repo, {"decisions": [], "decisions_today": 0, "open": [],
                                           "limited": False, "updated": ""})
-        record = {"id": str(rid)[:256], "type": str(rtype or "")[:80],
+        record = {"id": str(rid)[:256], "cwd_origin": str(origin or "")[:512],
+                  "type": str(rtype or "")[:80],
                   "headline": str(headline or "")[:240], "updated": str(updated or "")[:40]}
         if kind == "decision":
             entry["decisions"].append(record)
@@ -465,7 +468,8 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
                 entry["decisions_today"] += int(today_count or 0)
         else:
             record.update(tags=_json_strings(tags_raw), links=_json_strings(links_raw, 256),
-                          artifact_refs=_json_strings(refs_raw, 512))
+                          artifact_refs=_json_strings(refs_raw, 512),
+                          entities=_json_strings(entities_raw, 160))
             if open_stage(record) is None:   # finished, observed or resolved: not open work
                 continue
             entry["open"].append(record)
@@ -506,6 +510,12 @@ SAVED_KEEP = 6
 # own group in the same read, under a key no project's grouping key can be.
 GLOBAL_SAVED = "\0global"
 SAVED_FIELDS = ("ts", "action", "type", "tier", "scope", "snippet", "id")
+# Every way a record is first written; the journal's row of it is the only place its time of day is.
+WRITTEN_ACTIONS = ("add", "note", "tidy-add", "decision-record")
+# Saved like a memory, but a machine's own record that no person reads.
+MACHINE_TYPES = ("herdr-recovery-record",)
+SNIPPET = 80   # characters of a body a row carries, as the journal's own snippet
+WHOLE_BODY = 1 << 18   # characters of one body a ``whole`` read takes at most: more than the popup's answer holds, which says where it cut
 
 
 def _read_saved_journal(path):
@@ -543,9 +553,11 @@ def _saved_rows(repo):
     except OSError:
         return [], str(path)
     if _latest_cache.get("stamp") != stamp:
-        newest, keys = {}, {}
+        newest, keys, written = {}, {}, {}
         newer = lambda item: (item[0], item[1])
         for order, event in enumerate(_read_saved_journal(path)):
+            if event.get("action") in WRITTEN_ACTIONS:
+                written[str(event.get("id"))] = str(event.get("ts") or "")
             if event.get("action") not in SAVED_ACTIONS:
                 continue
             cwd = event.get("cwd")
@@ -563,9 +575,57 @@ def _saved_rows(repo):
                 kept.append(row)
                 if len(kept) > 2 * SAVED_KEEP:
                     kept[:] = sorted(kept, key=newer, reverse=True)[:SAVED_KEEP]
-        _latest_cache.update(stamp=stamp, rows={key: [row for *_order, row in sorted(kept, key=newer, reverse=True)[:SAVED_KEEP]]
+        _latest_cache.update(stamp=stamp, written=written, rows={key: [row for *_order, row in sorted(kept, key=newer, reverse=True)[:SAVED_KEEP]]
                                                 for key, kept in newest.items()})
     return [dict(row) for row in (_latest_cache.get("rows") or {}).get(repo) or ()], str(path)
+
+
+_newest_cache = {}
+
+
+def newest_records(repo, limit, whole=False):
+    """The newest active records of one project and the global ones, newest first, in the journal
+    rows' shape, and the store's paths to watch; ``None`` for the rows where the store cannot be read.
+    ``whole`` (the MEM popup's list, read when it opens; never the panel's redraw) adds each record's
+    ``headline``, ``topics`` and ``body`` with its own line breaks.
+
+    They come from the store, not the journal: the journal keeps its last lines only, so one long
+    expiry pushes every save out of it. The store knows the day a record was made; ``ts`` is the
+    journal's time while it still has the save, else that day alone."""
+    path = _db_path()
+    watch = [str(path), str(path) + "-wal"]
+    _rows, journal = _saved_rows(repo)
+    written = (_latest_cache.get("written") or {}) if Path(journal).is_file() else {}
+    key = (str(path), _db_stamp(path), repo, limit, whole)
+    if _newest_cache.get("key") != key:
+        try:
+            con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+            con.text_factory = lambda raw: raw.decode("utf-8", "replace")      # (one record's broken text hides no other record)
+            try:
+                con.execute("PRAGMA query_only=1")
+                origins = [origin for origin, in con.execute("SELECT DISTINCT cwd_origin FROM records")
+                           if repo and _repo_label(origin) == repo]
+                found = con.execute(
+                    f"SELECT created, type, tier, scope, substr(body, 1, ?), id{', headline, topics' if whole else ''} FROM records"
+                    " WHERE status='active' AND (injection_flag IS NULL OR injection_flag=0)"
+                    f" AND type NOT IN ({', '.join('?' for _ in MACHINE_TYPES)})"
+                    " AND (scope='global' OR cwd_origin IN (SELECT value FROM json_each(?)))"
+                    " ORDER BY created DESC, rowid DESC LIMIT ?",
+                    (WHOLE_BODY if whole else 4 * SNIPPET, *MACHINE_TYPES, json.dumps(origins), max(0, int(limit)))).fetchall()
+            finally:
+                con.close()
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            return None, watch
+        _newest_cache.update(key=key, rows=[
+            {"ts": str(created or "")[:10], "action": "add", "type": kind, "tier": tier, "scope": scope,
+             "snippet": " ".join(str(body or "")[:4 * SNIPPET].split())[:SNIPPET], "id": rid,
+             **({"headline": more[0], "topics": _json_strings(more[1], 160), "body": str(body or "")} if more else {})}
+            for created, kind, tier, scope, body, rid, *more in found])
+    rows = []
+    for row in _newest_cache["rows"]:
+        day, time = row["ts"], written.get(row["id"], "")
+        rows.append({**row, "ts": time if day and time.startswith(day) else day})
+    return rows, watch
 
 
 def latest_saved(repo):

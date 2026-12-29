@@ -30,7 +30,7 @@ PY
 "$HOOK" --prompt 'prompt candidate' --cwd "$TMP/project" --session-id cli-session \
   --turn-id cli-turn --runtime test --format text > "$TMP/cli.out"
 grep -q 'Prompt candidate headline' "$TMP/cli.out"
-! grep -q 'private-body-marker' "$TMP/cli.out"
+[ "$(grep -c 'private-body-marker' "$TMP/cli.out" || true)" = 0 ]   # `! grep` would not stop a `set -e` script
 
 printf '%s\n' \
   '{"type":"user","uuid":"claude-user-turn","message":{"role":"user","content":"prompt candidate"}}' \
@@ -80,6 +80,30 @@ printf 'not json' | "$HOOK" > "$TMP/malformed.out" 2> "$TMP/malformed.err"
 printf '{"hook_event_name":"UserPromptSubmit","prompt":"prompt candidate","cwd":"%s"}\n' "$TMP/project" \
   | AGENT_SESSION_ROLE=worker "$HOOK" > "$TMP/worker.out"
 [ ! -s "$TMP/worker.out" ]
+
+# A child session's prompt is its parent agent's text, not the person's: its candidates as before,
+# and no line on recording a standing correction (D-109).
+"$HOOK" --prompt 'prompt candidate' --cwd "$TMP/project" --session-id child-session \
+  --turn-id child-turn --runtime test --format text --subagent > "$TMP/child.out"
+grep -q 'Prompt candidate headline' "$TMP/child.out"
+[ "$(grep -c 'record it before going on' "$TMP/child.out" || true)" = 0 ]   # `! grep` would not stop a `set -e` script
+"$HOOK" --prompt 'prompt candidate' --cwd "$TMP/project" --session-id typed-session \
+  --turn-id typed-turn --runtime test --format text > "$TMP/typed.out"
+grep -q 'record it before going on' "$TMP/typed.out"
+
+# A declared non-English language adds nothing: with no candidates, a typed input gets only the
+# line on recording a standing correction (D-109), and an input nobody typed gets no output.
+printf '{"hook_event_name":"UserPromptSubmit","prompt":"zzqx unrelated words","cwd":"%s","session_id":"ko-miss","turn_id":"turn-ko"}\n' \
+  "$TMP/project" | AGENT_HOME="$ROOT" FLEET_NOW_LANG=ko "$HOOK" > "$TMP/ko-miss.out"
+python3 - "$TMP/ko-miss.out" <<'PY'
+import json, sys
+context = json.load(open(sys.argv[1], encoding="utf-8"))["hookSpecificOutput"]["additionalContext"]
+assert context.startswith("If this message sets or corrects how to work from now on"), context
+assert "\n" not in context and 'mem add durable preference "<rule>"' in context, context
+PY
+printf '{"hook_event_name":"UserPromptSubmit","prompt":"/clear","cwd":"%s","session_id":"ko-cmd","turn_id":"turn-cmd"}\n' \
+  "$TMP/project" | AGENT_HOME="$ROOT" "$HOOK" > "$TMP/cmd.out"
+[ ! -s "$TMP/cmd.out" ]
 
 "$HOOK" --help | grep -q 'capsule candidates'
 echo 'memory recall prompt bridge: PASS'

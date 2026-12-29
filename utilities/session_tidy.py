@@ -59,6 +59,7 @@ supervisor's pane id gets no card, ledger line or notice.
 from __future__ import annotations
 
 import argparse
+import codecs
 import contextlib
 import contextvars
 import copy
@@ -89,7 +90,7 @@ CARD_BODY_MAX_BYTES = 8 * 1024
 CARD_FIELDS = tuple(f["label"] for f in card_format.fields())
 CARD_FIELD_IDS = tuple(f["id"] for f in card_format.fields())
 CARD_FIELDS_BY_ID = dict(zip(CARD_FIELD_IDS, CARD_FIELDS))
-CARD_FIXED_FIELD_IDS = ("original_goal", "user_request_quote", "requirements_prd_location")
+CARD_FIXED_FIELD_IDS = ("original_goal", "requirements_prd_location")
 CARD_FIXED_FIELDS = tuple(CARD_FIELDS_BY_ID[field_id] for field_id in CARD_FIXED_FIELD_IDS)
 COMPACT_SUMMARY_MAX_BYTES = 256 * 1024
 COMPACT_RECENT_MAX_BYTES = 8 * 1024
@@ -123,27 +124,6 @@ AUTHOR_STALE_SEC = 10 * 60
 COMPACT_LOCK_WAIT_SEC = 1.0         # a compact hook waits this long for the seat lock, never longer
 COMPACT_HOOK_BUDGET_SEC = 3.5       # worker-state bridge has a hard 4 s timeout
 COMPACT_CARD_SEAT_KINDS = ("pane", "native")   # seats of one session; never the shared project seat
-# The runtime compaction summary doubles as the seat card (capabilities/session-tidy.md):
-# the card's fields and order, in the user's language.
-COMPACT_CARD_INSTRUCTIONS = (
-    "Write this summary as a session handoff card in the user's language, with these fields "
-    "in this order: " + " → ".join(CARD_FIELDS) + ". Keep the details needed to continue the work "
-    "inside those fields, within about 90 lines. Carry forward the previous card's "
-    + " / ".join(CARD_FIXED_FIELDS)
-    + " verbatim; do not re-summarize them. Preserve dated original user quotes and append "
-    "new material without re-summarizing. Remove only items the user explicitly replaced. "
-    "Before the first real work, reread the full card and the PRD section its fixed fields point to. "
-    "Carry the source description and distinguishing comparison condition before the "
-    "original identifier; preserve document/revision and checkpoint references when they "
-    "affect meaning. Keep failed, interrupted and unfinished states with their next action, "
-    "and leave unexplained identifiers unresolved. In the existing related or other fields, "
-    "keep a session's confirmed Fleet number together with its observed pane and full exact "
-    "native SID; leave any unknown number, pane or SID unknown."
-    " Some recent turns may remain verbatim after compaction, depending on the runtime. "
-    "Do not infer that an omitted request or reply was undelivered. When known, say which "
-    "last turn this summary covers; note when the preserved transcript needs checking. "
-    "Do not assume a later turn is visible or available."
-)
 
 
 class StateError(Exception):
@@ -398,14 +378,37 @@ def cached_project_key(cwd, cache=None) -> str:
     return str(hit.get("key") or "") if fresh else ""
 
 
+def working_folder() -> str:
+    """This process's folder, never raising: ``os.getcwd()``, or where its path cannot be read
+    (12-11: a macOS network mount answers EPERM, a removed folder ENOENT) the inherited ``PWD``
+    when it names this same folder; else ''."""
+    try:
+        return os.getcwd()
+    except OSError:
+        named = os.environ.get("PWD", "")
+        with contextlib.suppress(OSError):
+            if os.path.isabs(named) and os.path.samestat(os.stat(named), os.stat(".")):
+                return named
+        return ""
+
+
+class FolderUnnamed(OSError):
+    """No project seat: the folder cannot be named (12-11: its path cannot be read and the inherited
+    ``PWD`` is not this folder). An empty key would be one ledger, card and lock that every such
+    session shares (``sessions/.jsonl``), so ``resolve_seat`` makes none. It is an ``OSError``, as
+    ``os.getcwd()`` raised at the same place before, so callers fail as they did then."""
+
+
 def project_key_for(cwd) -> str:
     """The memory tool's project key (origin, common root, marker), never raising.
 
     ``mem.project_key`` runs three ``git`` calls (slow on a loaded NFS box), and a
     pane-less prompt hook needs it every turn, so the answer is cached per cwd for
-    a few hours next to the rest of the state.
+    a few hours next to the rest of the state. No folder to name: '' (nothing cached).
     """
-    cwd = str(cwd or os.getcwd())
+    cwd = str(cwd or working_folder())
+    if not cwd:
+        return ""
     if cwd in _PROJECT_KEYS:
         return _PROJECT_KEYS[cwd]
     now = now_epoch()
@@ -777,10 +780,13 @@ def codex_pane_for_session(sid: str, cwd: str = "", source: str = "") -> str:
 
 
 def resolve_seat(harness: Optional[str], cwd=None, env=None, sid: Optional[str] = None,
-                 source: str = "", *, project: bool = True, hook: bool = False) -> Seat:
+                 source: str = "", *, project: bool = True, hook: bool = False,
+                 pid: Optional[int] = None) -> Seat:
     """The pane, native or project seat; ``project=False`` skips the project key (an empty one).
+    A project seat where no folder can be named raises ``FolderUnnamed`` (an ``OSError``).
     ``hook``: the caller is the runtime's own hook for ``sid`` (a Codex daemon hook carries no
-    thread id of its own; see ``pane_ownership.codex_caller_binding``)."""
+    thread id of its own; see ``pane_ownership.codex_caller_binding``). ``pid``: the pane proof
+    runs as this process (``verified_pane``), not as the caller."""
     env = os.environ if env is None else env
     live_caller = env is os.environ
     # Outside Herdr, the caller's tmux pane is the hint; the same live proof decides.
@@ -821,13 +827,13 @@ def resolve_seat(harness: Optional[str], cwd=None, env=None, sid: Optional[str] 
     if (live_caller or harness != "codex") and not endpoint_unproven:
         hint = pane
         pane = verified_pane(pane, harness, sid, executable=_herdr_executable(),
-                             server=server, socket_path=socket_path)
+                             server=server, socket_path=socket_path, pid=pid)
         tmux_hint = terminal_tmux_pane(env)
         if not pane and tmux_hint and tmux_hint != hint:
             # A tmux server started under herdr hands its panes a herdr pane id that is not
             # theirs; the pane's own tmux hint gets the same live proof.
             hint, pane = tmux_hint, verified_pane(tmux_hint, harness, sid, executable=_herdr_executable(),
-                                                  server=server, socket_path=socket_path)
+                                                  server=server, socket_path=socket_path, pid=pid)
         if steps:
             steps.update(pane_hint=steps["pane_hint"] or bool(hint), verified_pane=pane or "")
     if pane:
@@ -848,7 +854,10 @@ def resolve_seat(harness: Optional[str], cwd=None, env=None, sid: Optional[str] 
         return Seat("project", "", harness=harness or "", sid=sid or "")
     if hook and steps.get("caller") == "codex":
         _note_seat_fallback("codex", str(sid), steps)
-    found = seat_for_project(harness or "unknown", project_key_for(cwd))
+    key = project_key_for(cwd)
+    if not key:
+        raise FolderUnnamed("no folder to name for a project seat")
+    found = seat_for_project(harness or "unknown", key)
     return session_seat(found, harness or "", sid or "")
 
 
@@ -1023,23 +1032,85 @@ def _handover_origin(row) -> Optional[tuple[str, str]]:
     return harness, origin
 
 
+# What JSON leaves unread when a record stops inside an escape, a number or a bare word.
+_CUT_TOKEN = re.compile(r"\s*|u[0-9a-fA-F]{0,4}|-|\.|[eE][+-]?|t(ru?)?|f(a(ls?)?)?|n(ul?)?"
+                        r"|Na?|-?I(n(f(i(n(it?)?)?)?)?)?")
+
+
+def _cut_off_record(piece: bytes) -> bool:
+    """Whether these bytes are the beginning of one JSON object and stop before it closes."""
+    try:
+        # A record can stop inside a character; bad bytes before the end are damage.
+        text = codecs.getincrementaldecoder("utf-8")().decode(piece)
+        if text.startswith("{"):
+            json.loads(text)
+    except json.JSONDecodeError as exc:
+        return (exc.msg.startswith("Unterminated string")
+                or _CUT_TOKEN.fullmatch(text, exc.pos) is not None)
+    except ValueError:
+        pass
+    return False
+
+
+def _joined_record(piece: bytes) -> Optional[dict]:
+    """The whole record an older writer put on the same line behind a cut-off one."""
+    start = piece.find(b'{"', 1)
+    while start > 0:
+        with contextlib.suppress(ValueError):
+            value = json.loads(piece[start:].decode("utf-8"))
+            # A cut-off record can also end on one of its own nested objects.
+            if {"ts", "harness", "sid"} <= value.keys() and _cut_off_record(piece[:start]):
+                return value
+        start = piece.find(b'{"', start + 1)
+    return None
+
+
+def _damaged_line_values(line: bytes) -> Iterator[tuple[object, bool]]:
+    """What one line that is not a JSON value still holds, as ``_ledger_values`` yields it."""
+    torn = b"\0" in line
+    for piece in line.split(b"\0"):
+        if not piece.strip():
+            continue
+        text = piece.decode("utf-8", "replace")
+        try:
+            value = json.loads(text)
+        except ValueError:
+            value = _joined_record(piece)
+            if value is not None:
+                yield value, True
+            elif not torn and not _cut_off_record(piece):
+                yield None, False
+            continue
+        if isinstance(value, dict) or not torn:
+            yield value, text.encode("utf-8") == piece
+
+
+def _ledger_values(raw: Optional[bytes]) -> Iterator[tuple[object, bool]]:
+    """Every ``(JSON value, sound)`` of a ledger's lines; damage yields ``(None, False)``.
+
+    A write the machine stopped in leaves zero bytes where its data never reached the disk, or a
+    record cut off part-way, and an older writer put the next record on that same line. Only that
+    fragment is lost: it yields nothing, and the whole records around it are read. No writer
+    produces a zero byte (JSON escapes it), so one always marks such a write.
+    """
+    for line in (raw or b"").split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line.decode("utf-8"))
+        except ValueError:
+            yield from _damaged_line_values(line)
+        else:
+            yield value, True
+
+
 def _parse_ledger_lines(raw: Optional[bytes], *, strict: bool = False) -> list[dict]:
     """Preserve observation health while parsing one ledger incarnation."""
     entries = _LedgerLines()
     entries.usable = raw is not None
-    if raw is not None:
-        try:
-            raw.decode("utf-8")
-        except UnicodeDecodeError:
+    for item, sound in _ledger_values(raw):
+        if not sound:
             entries.usable = False
-    for line in (raw or b"").decode("utf-8", "replace").splitlines():
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line)
-        except ValueError:
-            entries.usable = False
-            continue
         if not isinstance(item, dict):
             entries.usable = False
             continue
@@ -1167,13 +1238,8 @@ def _append_ledger_entry(seat: Seat, entry: dict) -> None:
         ensure_dir(path.parent)
         _reject_symlink(path)
         if transition:
-            raw = read_bytes(path) or b""
             found = False
-            for line in raw.decode("utf-8", "replace").splitlines():
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
+            for row, _sound in _ledger_values(read_bytes(path)):
                 if (isinstance(row, dict)
                         and row.get("event") == entry.get("event")
                         and row.get("snapshot_id") == entry.get("snapshot_id")
@@ -1186,15 +1252,22 @@ def _append_ledger_entry(seat: Seat, entry: dict) -> None:
                     break
             if found:
                 continue
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, encoded)
+            # A write that stopped part-way left no newline; this record starts its own line.
+            size = os.fstat(fd).st_size
+            joined = size > 0 and os.pread(fd, 1, size - 1) != b"\n"
+            os.write(fd, b"\n" + encoded if joined else encoded)
         finally:
             os.close(fd)
     _invalidate_ledger_read(seat)
     _fold_ledger(seat)
     if physical != _native_ledger_path(seat):
         _fold_ledger(physical_seat(seat))
+    if transition:
+        with contextlib.suppress(Exception):
+            import dispatch_seat_handover as handover
+            handover.carry_successor_messages(entry)
 
 
 def record_tidy_claim(seat: Seat, *, harness: str, sid: str, claim_id: str, nonce: str,
@@ -1325,7 +1398,10 @@ def _record_tidy_clear_succession_locked(seat: Seat, harness: str, sid: str, now
         if graph is not None:
             _end, state = handover._chain_end(graph, harness, old)
             target, target_state = handover._chain_end(graph, harness, sid)
-            if state != "self" or target_state == "unresolved" or target == old:
+            # An unreadable handover file leaves ``old`` unresolved only for want of the record made here.
+            unrecorded = (harness, old) in graph.unread and not any(
+                edge[:2] == (harness, old) for edge in graph.edges)
+            if not (state == "self" or unrecorded) or target_state == "unresolved" or target == old:
                 return False
         if any(row.get("event") == "succession" and row.get("harness") == harness
                and row.get("sid") == sid and row.get("from") == old
@@ -1390,7 +1466,7 @@ def _summarize_sessions(rows) -> dict[tuple[str, str], dict]:
     out: dict[tuple[str, str], dict] = {}
     for item in rows:
         if item.get("event") in {"handover", "succession", "steward-release", "tidy-claim",
-                                  "real-prompt", "native-address", "resume-notice"}:
+                                  "real-prompt", "native-address", "resume-notice", SESSION_END}:
             # Relations, revocation and prompt provenance are not session activity.
             continue
         key = (str(item.get("harness") or ""), str(item["sid"]))
@@ -1433,7 +1509,7 @@ def _project_seat_lineage(rows: list[dict], cards: dict, locations: dict,
             outgoing.setdefault((edge_harness, source), set()).add(target)
     for row in rows:
         name, session = str(row.get("harness") or ""), str(row.get("sid") or "")
-        if not name or not session or row.get("event") in {"native-address", "resume-notice"}:
+        if not name or not session or row.get("event") in {"native-address", "resume-notice", SESSION_END}:
             continue
         key = (name, session)
         edge = None if graph is not None else tidy_lineage_edge(row)
@@ -2114,6 +2190,40 @@ def session_start_context(harness: str, sid: str, pane: str, *, endpoint=None) -
     return {}
 
 
+# The row a session's own end notice leaves in its ledger. It is no activity of the session.
+SESSION_END = "session-end"
+
+
+def record_session_end(harness: str, sid: str, reason: str, boot_id: str) -> None:
+    """Keep that this session said it ended, why, and in which boot of the machine, in its own ledger."""
+    key = _native_session_key(harness, sid)
+    if not key:
+        return
+    seat = session_seat(Seat("native", key, harness=harness), harness, sid)
+    with session_state_lock(seat, wait=1.0):
+        _append_ledger_entry(seat, {"ts": now_epoch(), "harness": harness, "sid": sid, "event": SESSION_END,
+                                    "source": str(reason)[:64], "boot_id": boot_id})
+        if capture := _active_handoff_capture(seat):
+            _stop_handoff_capture(seat, capture)
+
+
+def session_rows(harness: str, sid: str) -> list[dict]:
+    """This session's own rows, from its own ledger alone."""
+    key = _native_session_key(harness, sid)
+    raw = read_bytes(state_root() / "sessions" / f"{key}.jsonl") if key else None
+    return [row for row in (_parse_ledger_lines(raw) if raw else ()) if (row.get("harness"), row.get("sid")) == (harness, sid)]
+
+
+def recorded_end(rows: list[dict]) -> Optional[dict]:
+    """The end these rows of one session record, or None: it never said so, or it was opened or written to since."""
+    ends = [row for row in rows if row.get("event") == SESSION_END]
+    last = max(ends, key=lambda row: float(row.get("ts") or 0), default=None)
+    if last is None or any(row.get("event") in {"start", "prompt", "real-prompt", "summary"}
+                           and float(row.get("ts") or 0) > float(last.get("ts") or 0) for row in rows):
+        return None
+    return last
+
+
 def record_event(seat: Seat, harness: str, sid: str, event: str, *, source: str = "",
                  transcript: str = "", cwd: str = "", now: Optional[float] = None,
                  bump_epoch: bool = False, compact_identity: str = "",
@@ -2230,7 +2340,9 @@ def _fold_ledger(seat: Seat) -> None:
     native_addresses: dict[tuple[str, str], dict] = {}
     resume_notices: dict[tuple[str, str], dict] = {}
     activity = [l for l in lines if l.get("event") not in {
-        "handover", "succession", "steward-release", "tidy-claim", "real-prompt", "native-address", "resume-notice"}]
+        "handover", "succession", "steward-release", "tidy-claim", "real-prompt", "native-address", "resume-notice",
+        SESSION_END}]
+    ends: dict[tuple[str, str], dict] = {}
     for item in lines:
         if item.get("event") == "tidy-claim" and item.get("claim_id"):
             claims[str(item["claim_id"])] = item
@@ -2243,6 +2355,8 @@ def _fold_ledger(seat: Seat) -> None:
             native_addresses[(str(item.get("harness") or ""), str(item.get("sid") or ""))] = item
         elif item.get("event") == "resume-notice":
             resume_notices[(str(item.get("harness") or ""), str(item.get("sid") or ""))] = item
+        elif item.get("event") == SESSION_END:
+            ends[(str(item.get("harness") or ""), str(item.get("sid") or ""))] = item
     claim_rows = sorted(claims.values(), key=lambda row: float(row.get("ts", 0) or 0))[-TIDY_CLAIM_KEEP_ROWS:]
     provenance = claim_rows + list(real_frontiers.values())
     recent = activity[-LEDGER_KEEP_RAW:]
@@ -2280,7 +2394,7 @@ def _fold_ledger(seat: Seat) -> None:
                 row[field] = item[field]
     body = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n"
                     for r in list(folded.values()) + relations + provenance
-                    + list(native_addresses.values()) + list(resume_notices.values()) + recent)
+                    + list(native_addresses.values()) + list(resume_notices.values()) + list(ends.values()) + recent)
     # Retained edges are bounded above; a fold that drops one changes reachability.
     dropped_edges = any(index not in keep_relation_indices for index, _row in handovers)
     try:
@@ -2486,13 +2600,8 @@ def prepare_native_session_state(seat: Seat) -> bool:
         # Import only this author's old session rows; the physical ledger remains
         # intact and continues to serve pane-bound readers.
         source_ledger = state_root() / "sessions" / f"{source_key}.jsonl"
-        raw_ledger = read_bytes(source_ledger) or b""
         rows = []
-        for line in raw_ledger.decode("utf-8", "replace").splitlines():
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
+        for row, _sound in _ledger_values(read_bytes(source_ledger)):
             if not isinstance(row, dict):
                 continue
             exact = (row.get("harness"), row.get("sid")) == (harness, sid)
@@ -2627,7 +2736,7 @@ def card_name_advice(body: str, cwd: str) -> str:
         context = experiment_catalog.card_context(cwd)
         if context is None or not body:
             return ""
-        verbatim = {field["id"] for field in card_format.policy()["preserved"]}
+        verbatim = {field["id"] for field in card_format.policy()["preserved"]} | {"user_request_quote"}
         text = "\n".join(part for key, _title, part in card_format._sections(body) if key not in verbatim)
         pairs: list[str] = []
         for hit in experiment_catalog.scan_text(text, context[1]):
@@ -2657,8 +2766,49 @@ def _lab_block(cwd: str, room: int) -> str:
         return ""
 
 
+def take_goal_lines(body: str) -> tuple[str, list[str]]:
+    """``(the writer's card, the goal lines an earlier save put in its original-goal field)``. The
+    person's words a hand-over showed under that line leave too, when the writer copied them."""
+    taken: list[str] = []
+
+    def edit(section):
+        taken.extend(line for line in section[1:] if goal_line.written_name(line))
+        return section[:1] + [line for line in section[1:] if not goal_line.written_name(line)]
+
+    try:
+        import goal_line
+        body = goal_line.drop_words(body)
+        edited = card_format.edit_field(body, "original_goal", edit)
+    except Exception:  # noqa: BLE001 -- the card is saved as written
+        return body, []
+    return (edited, taken) if taken else (body, [])
+
+
+def _put_goal_lines(body: str, sid: str, carried: list[str], cwd: str) -> str:
+    """Put the latest goal document this session's work pointed at first in the original-goal field
+    (without one, this window's line the card already carried), unless the writer named that file there."""
+    try:
+        import goal_line
+        found = goal_line.recent_goals([sid])[:goal_line.CARD_GOALS]
+        if found:
+            t = _ui_translator()
+            lines = [(os.path.basename(goal["path"]), goal_line.line(goal, root, t)) for goal, root in found]
+        else:
+            kept = goal_line.own_lines(carried, sid, cwd)[:goal_line.CARD_GOALS]
+            lines = [(goal_line.written_name(line), line) for line in kept]
+
+        def edit(section):
+            added = [line for name, line in lines if not any(name in said for said in section)]
+            return section[:1] + added + section[1:]
+
+        return card_format.edit_field(body, "original_goal", edit) if lines else body
+    except Exception:  # noqa: BLE001 -- the card is saved as written
+        return body
+
+
 def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
                now: Optional[float] = None, prompt_seq: Optional[int] = None,
+               handoff_prompt_seq: Optional[int] = None,
                origin: Optional[str] = None, compact_context: Optional[dict] = None) -> dict:
     """Write this author's newest card (caller holds the shared seat lock)."""
     seat = session_seat(seat, harness, sid)
@@ -2689,7 +2839,7 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
         compact["source"] = compact.get("transcript") or ""
         body = _compact_body(compact)
     else:
-        body = _normalize_body(body)
+        body, carried = take_goal_lines(_normalize_body(body))
     summary = session_summary(seat).get((harness, sid))
     previous = read_latest_card(seat)
     generation = int(previous.get("generation", 0)) + 1 if previous else 1
@@ -2709,19 +2859,22 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
         card["origin"] = origin
     if prompt_seq is not None:
         card["prompt_seq"] = int(prompt_seq)    # lets enqueue notice a prompt typed after the card
+    if handoff_prompt_seq is not None:
+        card["handoff_prompt_seq"] = handoff_prompt_seq
     if previous and isinstance(previous.get("memory_refs"), dict):
         card["memory_refs"] = previous["memory_refs"]   # layer B outlives the card: only its revision moves it
     if compact is None:
         history = state_root() / "card-history" / card_key(seat)
         full_path = history / f"{generation:08d}.json"
         bounded = card_format.bounded_body(body, CARD_BODY_MAX_BYTES, str(full_path))
+        # The tool's goal line goes on top of the limit: the writer's lines are cut as without it.
         if bounded != body:
             # Save the complete incoming generation first. A failed history
             # write must leave the previous latest card intact.
             ensure_dir(history)
-            atomic_write_json(full_path, card)
+            atomic_write_json(full_path, dict(card, body=_put_goal_lines(body, sid, carried, cwd)))
             card["source_history"] = str(full_path)
-            card["body"] = bounded
+        card["body"] = _put_goal_lines(bounded, sid, carried, cwd)
     _write_card_pair(seat, card, rollback_on_error=compact is not None)
     if previous:
         try:
@@ -2807,12 +2960,13 @@ def update_compact_card_locked(seat: Seat, generation: int, identity: str, *, re
     return True
 
 
-def mark_card_handed_off(seat: Seat) -> None:
+def mark_card_handed_off(seat: Seat, *, generation: Optional[int] = None) -> None:
     """The latest card went to a peer session: this seat's window is not continued from it
     (takes the seat lock; a newer card starts unmarked)."""
     with seat_lock(seat_state_key(seat)):
         card = read_latest_card(seat)
-        if card and not card.get("handed_off"):
+        if (card and not card.get("handed_off")
+                and (generation is None or card.get("generation") == generation)):
             card["handed_off"] = True
             atomic_write_json(card_json_path(seat), card)
 
@@ -2850,6 +3004,41 @@ def render_card_text(card: dict) -> str:
 STATUS_LABEL = {"applied": "정돈 결과", "partial": "일부만 반영", "failed": "정돈을 끝내지 못함"}
 
 
+def annotate_memory_changes(memory: dict, project: str) -> Optional[dict]:
+    """Project currently visible references without modifying the stored card; None means unavailable."""
+    try:
+        from tidy_decisions import load_mem
+        mem = load_mem()
+        if not project or (memory.get("project") and memory["project"] != project):
+            return None
+        refs = memory.get("refs") or []
+        # Legacy cards lack a digest. A sentinel permits checking a replacement
+        # chain, but must never manufacture an update for an unchanged record.
+        comparison = [dict(r, body_sha256=r.get("body_sha256") or "0" * 64)
+                      for r in refs if isinstance(r, dict)]
+        visible, changes = mem.reference_view(comparison, project=project, labels=None, main_session=True)
+        baselined = {r.get("id") for r in refs if isinstance(r, dict) and r.get("body_sha256")}
+        changes = [change for change in changes if change.get("to") or change.get("id") in baselined]
+        annotations = {}
+        for change, _line in mem.reference_change_lines(changes, titles_only=True):
+            rid = change["id"]
+            annotations[rid] = {"id": f"{rid} → {change['to']}" if "to" in change else rid,
+                                "kind": f"이후 {change['kind']}", "headline": change["headline"]}
+        projected = []
+        for ref in refs:
+            if not isinstance(ref, dict):
+                continue
+            rid = ref.get("id")
+            annotation = annotations.get(rid)
+            if annotation and (ref.get("body_sha256") or annotation["kind"] == "이후 대체"):
+                projected.append(ref | annotation)
+            elif rid in visible:
+                projected.append(ref)
+        return dict(memory, refs=projected, more=memory.get("more", 0) if memory.get("project") == project else 0)
+    except Exception:  # A card can still be delivered when memory is unavailable.
+        return None
+
+
 def build_memory_injection(refs: dict, room: int) -> str:
     """The "참고할 기억" section within ``room`` UTF-8 bytes: ids and headlines only, never a record body.
 
@@ -2864,24 +3053,20 @@ def build_memory_injection(refs: dict, room: int) -> str:
              if isinstance(r, dict)]
     hidden = int(refs.get("more") or 0)
     path = f"전체 결과: {refs['result_path']}" if refs.get("result_path") else ""
-    fixed = [head] + tail + ([path] if path else [])
     room = max(0, room)
-    used = sum(len(x.encode("utf-8")) + 1 for x in fixed)
-    shown: list = []
-    for line in items:
-        size = len(line.encode("utf-8")) + 1
-        if used + size + (24 if len(shown) + 1 < len(items) or hidden else 0) > room:
-            break
-        shown.append(line)
-        used += size
-    omitted = len(items) - len(shown) + hidden
-    lines = [head] + shown + ([f"외 {omitted}건"] if omitted else []) + tail + ([path] if path else [])
-    return _cut_bytes("\n".join(lines), room)[0] if room else ""
+    for count in range(len(items), -1, -1):
+        omitted = len(items) - count + hidden
+        lines = [head] + items[:count] + ([f"외 {omitted}건"] if omitted else []) + tail + ([path] if path else [])
+        text = "\n".join(lines)
+        if len(text.encode("utf-8")) <= room:
+            return text
+    return _cut_bytes(text, room)[0] if room else ""
 
 
 def update_memory_refs(seat: Seat, *, batch: str, status: str, refs: list, more: int = 0, coverage: str = "",
                        detail: str = "", result_path: str = "", source_generation: Optional[int] = None,
-                       now: Optional[float] = None) -> Optional[dict]:
+                       now: Optional[float] = None, project: Optional[str] = None,
+                       project_from_card: bool = False) -> Optional[dict]:
     """Set the latest card's layer B ("참고할 기억") for a finished tidy batch; takes the seat lock.
 
     Only ``memory_refs`` changes: the card's body, author, time and generation stay, so layer A is
@@ -2890,15 +3075,30 @@ def update_memory_refs(seat: Seat, *, batch: str, status: str, refs: list, more:
     batch that finishes after a newer card was written still lands here (marked with the generation
     it was queued under).  No card, no layer: ``None``.
     """
+    def visible_refs(refs):
+        return [{k: v for k, v in ref.items() if k != "body_sha256"} if isinstance(ref, dict) else ref
+                for ref in refs]
+
     now = now_epoch() if now is None else now
     with seat_lock(seat_state_key(seat)):
         card = read_latest_card(seat)
         if not card:
             return None
+        if project_from_card:
+            project = None
+            with contextlib.suppress(Exception):
+                from tidy_decisions import load_mem
+                cwd = card.get("cwd")
+                if cwd and Path(cwd).is_dir():
+                    project = load_mem().project_key(Path(cwd))
         old = card.get("memory_refs") if isinstance(card.get("memory_refs"), dict) else {}
         new = {"batch": batch, "status": status, "refs": refs, "more": int(more), "coverage": coverage,
                "detail": detail, "result_path": result_path}
-        if old and all(old.get(k) == v for k, v in new.items()):
+        if project:
+            new["project"] = project
+        # An unchanged batch presentation keeps its original comparison baseline and receipt.
+        if (old and isinstance(old.get("refs"), list) and visible_refs(old["refs"]) == visible_refs(refs)
+                and all(old.get(k) == v for k, v in new.items() if k != "refs")):
             return old
         new["revision"] = int(old.get("revision", 0) or 0) + 1
         new["source_generation"] = int(card.get("generation", 0) or 0) if source_generation is None \
@@ -3032,22 +3232,60 @@ def read_prompt_seq(seat: Seat) -> int:
         return 0
 
 
-def bump_prompt_seq(seat: Seat, harness: str, sid: str, now: float) -> int:
+_HANDOFF_CAPTURE_UNREAD = object()
+
+
+def _read_prompt_frontier(seat: Seat) -> Optional[dict]:
+    """Only an absent file may initialize a counter."""
+    try:
+        fd = os.open(_prompt_seq_path(seat), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        previous = json.load(stream)
+    harness, sid = session_identity(seat)
+    if (not isinstance(previous, dict) or type(previous.get("seq")) is not int or previous["seq"] < 0
+            or (previous.get("harness", harness), previous.get("sid", sid)) != (harness, sid)):
+        raise ValueError("prompt-frontier-invalid")
+    return previous
+
+
+def bump_prompt_seq(seat: Seat, harness: str, sid: str, now: float, *,
+                    handoff_capture=_HANDOFF_CAPTURE_UNREAD) -> int:
     """Count one physical prompt boundary before its source is classified (caller holds the seat lock).
 
     A file of its own, written for every prompt: the ledger throttles prompt lines and
     folds old ones. The source tag is filled immediately by the shared claim classifier.
     """
     seat = session_seat(seat, harness, sid)
-    previous = read_json(_prompt_seq_path(seat))
-    seq = read_prompt_seq(seat) + 1
-    prior_human = last_human_prompt_seq(seat) if isinstance(previous, dict) else 0
-    display = {key: previous[key] for key in ("last_human_prompt", "received_inputs")
-               if isinstance(previous, dict) and previous.get("harness") == harness
-               and previous.get("sid") == sid and key in previous}
-    atomic_write_json(_prompt_seq_path(seat), {**display, "schema": SCHEMA, "seq": seq, "at": now,
-                                              "harness": harness, "sid": sid, "source": "pending",
-                                              "last_human_seq": seq, "prior_human_seq": prior_human})
+    try:
+        previous = _read_prompt_frontier(seat)
+        if previous is None:
+            if handoff_capture is _HANDOFF_CAPTURE_UNREAD:
+                handoff_capture = _active_handoff_capture(seat)
+            if handoff_capture is not None:
+                raise ValueError("prompt-frontier-missing-during-handoff")
+            _reset_recent_handoff_inputs(seat)
+        previous = previous or {"seq": 0}
+        seq = previous["seq"] + 1
+        prior_human = previous.get("last_human_seq")
+        if type(prior_human) is not int or not 0 <= prior_human < seq:
+            prior_human = seq - 1
+        display = {key: previous[key] for key in ("last_human_prompt", "received_inputs")
+                   if previous.get("harness") == harness and previous.get("sid") == sid and key in previous}
+        atomic_write_json(_prompt_seq_path(seat), {**display, "schema": SCHEMA, "seq": seq, "at": now,
+                                                  "harness": harness, "sid": sid, "source": "pending",
+                                                  "prior_at": previous.get("at"),
+                                                  "last_human_seq": seq, "prior_human_seq": prior_human})
+    except (OSError, ValueError, StateError):
+        if handoff_capture is _HANDOFF_CAPTURE_UNREAD or handoff_capture is None:
+            handoff_capture = _active_handoff_capture(seat)
+        if handoff_capture is not None:
+            try:
+                publish_handoff_file(handoff_capture / "input-unobserved", b"input-number-unavailable\n")
+            except (OSError, ValueError, StateError):
+                _stop_handoff_capture(seat, handoff_capture)
+        raise
     return seq
 
 
@@ -3200,13 +3438,37 @@ def _prompt_shape(text: str, lines=None) -> tuple:
     return count, bool(wrapped)
 
 
+def _person_said(seat: Seat, harness: str, sid: str, sequence: int, prompt_text: str, line: str) -> bool:
+    """Whether ``line``, all a timeline row keeps of a prompt, is known to be the person's own words.
+
+    Judged on the whole prompt: another session's or a runtime's mark can stand in a later line.
+    The first prompt after the session's process opened is not known to be: a launch command can
+    carry it (``peer-steward start … -- <brief>``, a handover, a resume with text) and every
+    runtime reports it like a typed one. An answer to a secret question is not said to be either:
+    what reads these words shows them again."""
+    try:
+        import goal_line
+        import human_wait_state
+        starts = [row for row in _read_ledger_lines(seat) if row.get("event") == "start"
+                  and (row.get("harness"), row.get("sid")) == (harness, sid)]
+        last = starts[-1] if starts else {}
+        if last.get("source") not in {"clear", "compact"} and sequence == int(last.get("prompt_seq") or 0) + 1:
+            return False
+        return (bool(goal_line.own_words(prompt_text))
+                and prompt_first_line(_PROMPT_PASTE_BLOCK.sub("", prompt_text)) == line
+                and not human_wait_state.may_answer_secret(harness, sid, prompt_text))
+    except Exception:  # noqa: BLE001 -- not known to be the person's
+        return False
+
+
 def _record_prompt_timeline(harness: str, sid: str, sequence: int, now: float, text: str,
                             prompt_text: str, answered: bool, transcript: str,
-                            lines=None) -> None:
+                            lines=None, said: bool = False) -> None:
     """One bounded line of the person's prompt beside the session's NOW record.
 
     Only the one-line display text is kept (never the original); ``from`` is the
     conversation file's size when the hook saw it, the cursor a later reader can start at.
+    ``said`` is ``_person_said``'s verdict, which a reader follows instead of judging the line again.
     """
     tools = str(Path(__file__).resolve().parents[1] / "tools")
     if tools not in sys.path:
@@ -3214,7 +3476,7 @@ def _record_prompt_timeline(harness: str, sid: str, sequence: int, now: float, t
     from fleet import titles
     lines, paste = _prompt_shape(prompt_text, lines)
     row = {"kind": "prompt", "at": now, "seq": sequence, "text": text, "lines": lines,
-           "paste": paste, "answer": bool(answered)}
+           "paste": paste, "answer": bool(answered), "said": said}
     with contextlib.suppress(OSError, TypeError, ValueError):
         if transcript and os.path.isfile(transcript):
             row["from"] = os.stat(transcript).st_size
@@ -3307,9 +3569,274 @@ def record_received_peer(harness: str, sid: str, text: str, origin: dict, now: O
     return True
 
 
+_HANDOFF_INPUT_BYTES = 64 * 1024 * 1024
+_RECENT_HANDOFF_INPUTS = 8
+_HANDOFF_INPUT_NAME = re.compile(r"([1-9][0-9]*)\.(?:json|txt|payload\.txt)")
+
+
+def handoff_capture_path(seat: Seat, capture: str) -> Path:
+    key = _native_session_key(*session_identity(seat))
+    if not key or not isinstance(capture, str) or not re.fullmatch(r"[0-9a-f]{32}", capture):
+        raise ValueError("handoff-capture-identity-invalid")
+    directory = state_root() / "handoff-inputs" / key / capture
+    for part in (directory.parent.parent, directory.parent, directory, directory / "refs", directory / "writers"):
+        _reject_symlink(part)
+    return directory
+
+
+def _recent_handoff_inputs(seat: Seat) -> Optional[Path]:
+    key = _native_session_key(*session_identity(seat))
+    if not key:
+        return None
+    directory = state_root() / "handoff-inputs" / key / "recent"
+    for part in (directory.parent.parent, directory.parent, directory):
+        _reject_symlink(part)
+    return directory
+
+
+def _reset_recent_handoff_inputs(seat: Seat) -> None:
+    # A replacement frontier starts numbering again. Its old bytes cannot
+    # stand for any input in the new sequence.
+    with contextlib.suppress(OSError, ValueError, StateError):
+        directory = _recent_handoff_inputs(seat)
+        if directory is not None:
+            for path in directory.iterdir():
+                if _HANDOFF_INPUT_NAME.fullmatch(path.name):
+                    path.unlink(missing_ok=True)
+
+
+def _recent_handoff_floor(sequence: int) -> int:
+    return max(1, sequence - _RECENT_HANDOFF_INPUTS + 1)
+
+
+def _seed_handoff_capture(seat: Seat, directory: Path, sequence: int) -> None:
+    floor = _recent_handoff_floor(sequence)
+    with contextlib.suppress(OSError, ValueError, StateError):
+        recent = _recent_handoff_inputs(seat)
+        for path in recent.iterdir() if recent is not None else ():
+            match = _HANDOFF_INPUT_NAME.fullmatch(path.name)
+            if match and floor <= int(match[1]) <= sequence:
+                _reject_symlink(path)
+                os.link(path, directory / path.name, follow_symlinks=False)
+    atomic_write_json(directory / "recent-from.json", floor)
+
+
+def _recent_handoff_frontiers(seat: Seat, sequence: int) -> list[dict]:
+    with contextlib.suppress(OSError, ValueError, StateError):
+        if (directory := _recent_handoff_inputs(seat)) is not None:
+            floor = _recent_handoff_floor(sequence)
+            rows = []
+            for number in range(floor, sequence + 1):
+                saved = read_json(directory / f"{number}.json")
+                if isinstance(saved, dict):
+                    rows.append({"sequence": number, "at": saved.get("at")})
+                    if number == floor and floor > 1 and saved.get("prior_at") is not None:
+                        # The first retained original still witnesses the input just before it.
+                        rows.append({"sequence": floor - 1, "at": saved["prior_at"]})
+            return rows
+    return []
+
+
+def _active_handoff_capture(seat: Seat) -> Optional[Path]:
+    key = _native_session_key(*session_identity(seat))
+    if not key:
+        return None
+    root = state_root() / "handoff-inputs" / key
+    _reject_symlink(root.parent)
+    _reject_symlink(root)
+    capture = read_json(root / "active.json")
+    return handoff_capture_path(seat, capture) if capture is not None else None
+
+
+def _has_handoff_writer(directory: Path) -> bool:
+    if any((directory / "refs").glob("*.json")):
+        return True
+    for path in (directory / "writers").glob("*.lock"):
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+    return False
+
+
+def _stop_handoff_capture(seat: Seat, directory: Path) -> None:
+    if _active_handoff_capture(seat) == directory:
+        (directory.parent / "active.json").unlink(missing_ok=True)
+
+
+def _discard_idle_handoff_capture(seat: Seat, directory: Path) -> None:
+    if not _has_handoff_writer(directory):
+        _stop_handoff_capture(seat, directory)
+        if not any((directory / "refs").glob("*")):
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def handoff_capture_locked(seat: Seat):
+    """Begin capture inside the card writer's lock; keep it armed until send seals a ref."""
+    directory = _active_handoff_capture(seat)
+    frontier = None
+    if directory is None:
+        frontier = _read_prompt_frontier(seat)
+        if frontier is None:
+            _reset_recent_handoff_inputs(seat)
+            harness, sid = session_identity(seat)
+            frontier = {"schema": SCHEMA, "harness": harness, "sid": sid, "seq": 0}
+            atomic_write_json(_prompt_seq_path(seat), frontier)
+        directory = handoff_capture_path(seat, secrets.token_hex(16))
+    lease = ensure_dir(directory / "writers") / (secrets.token_hex(16) + ".lock")
+    fd = os.open(lease, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if frontier is not None:
+            _seed_handoff_capture(seat, directory, frontier["seq"])
+        atomic_write_json(directory.parent / "active.json", directory.name)
+    except BaseException:
+        os.close(fd)
+        lease.unlink(missing_ok=True)
+        raise
+    try:
+        yield directory.name
+    finally:
+        os.close(fd)
+        with seat_lock(seat_state_key(seat)):
+            lease.unlink(missing_ok=True)
+            _discard_idle_handoff_capture(seat, directory)
+
+
+def retain_handoff_capture(seat: Seat, capture: str, ref: str) -> None:
+    """The existing card has been sealed for a carrier, even if delivery is still pending."""
+    if not re.fullmatch(r"[0-9a-f]{32}", ref):
+        raise ValueError("handoff-capture-ref-invalid")
+    with seat_lock(seat_state_key(seat)):
+        directory = handoff_capture_path(seat, capture)
+        if _active_handoff_capture(seat) != directory:
+            raise ValueError("handoff-capture-inactive")
+        atomic_write_json(directory / "refs" / (ref + ".json"), ref)
+
+
+def retire_handoff_capture(context: dict, *, pruned_ref=None, cancelled_ref=None, unsettled=False) -> bool:
+    """Stop capture at proven exit. Keep the originals until the existing history prune."""
+    capture = context.get("capture")
+    if not capture:
+        return True
+    seat = seat_from_dict(context["source_seat"])
+    predecessor = context["predecessor"]
+    if session_identity(seat) != (predecessor["harness"], predecessor["session_id"]):
+        raise ValueError("handoff-capture-identity-invalid")
+    directory = handoff_capture_path(seat, capture)
+    with seat_lock(seat_state_key(seat)):
+        if pruned_ref is not None and re.fullmatch(r"[0-9a-f]{32}", pruned_ref):
+            if unsettled and _active_handoff_capture(seat) == directory:
+                return False
+            ref_path = directory / "refs" / (pruned_ref + ".json")
+            for marker in (ref_path, ref_path.with_suffix(".closed")):
+                if read_json(marker) == pruned_ref:
+                    marker.unlink()
+                    _discard_idle_handoff_capture(seat, directory)
+                    break
+        elif cancelled_ref is not None and re.fullmatch(r"[0-9a-f]{32}", cancelled_ref):
+            ref_path = directory / "refs" / (cancelled_ref + ".json")
+            if read_json(ref_path) == cancelled_ref:
+                ref_path.replace(ref_path.with_suffix(".closed"))
+                _discard_idle_handoff_capture(seat, directory)
+        elif pruned_ref is None and cancelled_ref is None:
+            _stop_handoff_capture(seat, directory)
+    return True
+
+
+def keep_recent_handoff_inputs(context: dict, capture: str) -> bool:
+    """Keep the saved inputs a closed window took after its same-seat card, as that handoff's own capture."""
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError, StateError):
+        seat = seat_from_dict(context["source_seat"])
+        directory = handoff_capture_path(seat, capture)
+        with seat_lock(seat_state_key(seat)):
+            frontier = _read_prompt_frontier(seat)
+            if frontier is None or frontier["seq"] <= context["prompt_seq"]:
+                return False
+            if not (directory / "recent-from.json").exists():
+                shutil.rmtree(directory, ignore_errors=True)  # what an interrupted copy left
+                ensure_dir(directory)
+                _seed_handoff_capture(seat, directory, frontier["seq"])
+            atomic_write_json(directory / "refs" / (capture + ".json"), capture)
+        return True
+    return False
+
+
+def publish_handoff_file(path: Path, payload: bytes) -> None:
+    """Publish complete private bytes once; later readers check the sealed hash."""
+    if path.exists():
+        return
+    directory = ensure_dir(path.parent)
+    pending = directory / (".capture-" + secrets.token_hex(16))
+    try:
+        atomic_write(pending, payload)
+        with contextlib.suppress(FileExistsError):
+            os.link(pending, path, follow_symlinks=False)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _capture_handoff_input(seat: Seat, sequence: int, body: str, ref, now: float, *,
+                           directory=_HANDOFF_CAPTURE_UNREAD, attachments=False, prior_at=None) -> None:
+    if directory is _HANDOFF_CAPTURE_UNREAD:
+        directory = _active_handoff_capture(seat)
+    if directory is not None and not _has_handoff_writer(directory):
+        _discard_idle_handoff_capture(seat, directory)
+        directory = None
+    recent = None
+    with contextlib.suppress(OSError, ValueError, StateError):
+        candidate = _recent_handoff_inputs(seat)
+        if candidate is not None:
+            floor = _recent_handoff_floor(sequence)
+            if candidate.exists():
+                for path in candidate.iterdir():
+                    match = _HANDOFF_INPUT_NAME.fullmatch(path.name)
+                    if match and int(match[1]) < floor:
+                        path.unlink(missing_ok=True)
+            recent = candidate
+    if (directory is None and recent is None) or not body or len(body) > _HANDOFF_INPUT_BYTES:
+        return  # The existing retirement check waits on this absent original.
+    original = body.encode("utf-8")
+    if len(original) <= _HANDOFF_INPUT_BYTES:
+        evidence = {"sha256": hashlib.sha256(original).hexdigest(), "ref": ref, "at": now}
+        if type(prior_at) in (int, float) and math.isfinite(prior_at) and prior_at > 0:
+            evidence["prior_at"] = prior_at
+        if attachments:
+            evidence["attachments_omitted"] = True
+        full = None
+        if isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{32}", ref):
+            from dispatch_seat_handover import _peer_message
+            payload = _peer_message().read_peer_payload(ref)
+            if payload is not None:
+                full = payload["body"].encode("utf-8")
+                if len(full) > _HANDOFF_INPUT_BYTES:
+                    return
+                evidence["payload"] = hashlib.sha256(full).hexdigest()
+        metadata = json.dumps(evidence).encode("utf-8")
+        for target in (directory, recent):
+            if target is None:
+                continue
+            with contextlib.suppress(OSError, ValueError, StateError):
+                path = target / f"{sequence}.txt"
+                if path.exists():
+                    continue  # The first observation owns this sequence.
+                if full is not None:
+                    publish_handoff_file(path.with_suffix(".payload.txt"), full)
+                publish_handoff_file(path, original)
+                publish_handoff_file(path.with_suffix(".json"), metadata)
+
+
 def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
                           prompt_text: str, now: float, answered: bool = False,
-                          transcript: str = "", prompt_meta: Optional[dict] = None) -> None:
+                          transcript: str = "", prompt_meta: Optional[dict] = None, *,
+                          handoff_capture=_HANDOFF_CAPTURE_UNREAD) -> None:
     """Retain only the existing classifier's final result in its existing frontier.
 
     ``prompt_meta`` is what the harness knows of the prompt itself: ``child`` (an OpenCode task
@@ -3321,6 +3848,13 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
     if (not isinstance(current, dict) or current.get("harness") != harness
             or current.get("sid") != sid or current.get("seq") != sequence):
         return
+    origin = current.get("request_origin")
+    origin = origin if isinstance(origin, dict) else {}
+    meta = prompt_meta if isinstance(prompt_meta, dict) else {}
+    with contextlib.suppress(OSError, ValueError, StateError):
+        _capture_handoff_input(seat, sequence, prompt_text, origin.get("transfer_ref"), now,
+                               directory=handoff_capture, attachments=meta.get("attachments") is True,
+                               prior_at=current.get("prior_at"))
     source = current.get("source")
     if source != "real" and source not in NON_HUMAN_SOURCES:
         return
@@ -3329,8 +3863,6 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
     if source == "real":
         current["last_human_prompt"] = row
     else:
-        origin = current.get("request_origin")
-        origin = origin if isinstance(origin, dict) else {}
         row["text"] = _received_prompt_line(prompt_text, origin)
         fallback = "하팅" if source == "claim" else "peer" if source == "peer" else "runtime"
         row["sender"] = prompt_first_line(str(origin.get("name") or fallback))[:96]
@@ -3348,11 +3880,11 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
         # notices never pushes a received peer message out.
         current["received_inputs"] = _latest_by_class(rows, _row_sequence)
     atomic_write_json(path, current)
-    meta = prompt_meta if isinstance(prompt_meta, dict) else {}
     if source == "real" and meta.get("child") is not True:
         with contextlib.suppress(Exception):    # the timeline never fails the prompt hook
             _record_prompt_timeline(harness, sid, sequence, now, row["text"], prompt_text,
-                                    answered, transcript, lines=meta.get("lines"))
+                                    answered, transcript, lines=meta.get("lines"),
+                                    said=_person_said(seat, harness, sid, sequence, prompt_text, row["text"]))
 
 
 def prompt_display(seat: Seat, harness: str, sid: str, *, current=_PROMPT_DISPLAY_UNREAD, peers=None) -> dict:
@@ -3458,9 +3990,16 @@ def _bound_delivery_source(prompt_text: str, sid: str) -> str:
         return ""
 
 
+# Each envelope form peer-message's ``prompt_origin`` accepts contains one of these
+# literals: the `(peer-from:` / `(runtime-from:` trailer, a form-2 display text's
+# `↳ ` line or `— ` tail, Claude's `<cross-session-message`. A prompt with none of
+# them has no origin, so the reader (about 45 modules) is not loaded for it.
+_TRANSFER_PROMPT_MARKS = ("-from:", "↳ ", "— ", "<cross-session-message")
+
+
 def _current_request_origin(prompt_text: str, harness: str, sid: str) -> Optional[dict]:
     """Use the common transfer reader on this prompt only; never search nearby receipts."""
-    if not prompt_text:
+    if not isinstance(prompt_text, str) or not any(mark in prompt_text for mark in _TRANSFER_PROMPT_MARKS):
         return None
     try:
         import importlib.util
@@ -3632,6 +4171,67 @@ def waiting_notice_display(seat: Seat, harness: str, sid: str, *,
     return text, paths, (str(notices[-1].get("level") or "") if notices else "")
 
 
+def stage_notice_display(seat: Seat, harness: str, sid: str) -> tuple:
+    """Read-only: the in-progress tidy stage line for this session, or "".
+
+    The stages ride the existing reservation record (no new record is made)
+    and are shown only on their own evidence: a booked card whose snapshot is
+    not deferred, a /compact actually typed (its typing anchor recorded), and
+    a compaction confirmed while a continue still remains. An idle booking
+    that compacted with continue_off is finished, and any stage past its
+    existing deadline is silent. Ambiguous records paint nothing. The
+    reservation path is returned either way so the panel watches for the
+    booking's first appearance. A finished result notice
+    (``waiting_notice_display``) always takes precedence at the callers."""
+    try:
+        import session_tidy_clear
+        key = session_tidy_clear.booking_seat(seat).key
+        paths = [str(session_tidy_clear.reservation_path(key))]
+    except Exception:
+        return "", []
+    try:
+        req = session_tidy_clear.read_reservation(key)
+    except Exception:
+        return "", paths
+    if not isinstance(req, dict):
+        return "", paths
+    if req.get("harness") not in (None, harness):
+        return "", paths
+    if sid not in (req.get("sid"), req.get("new_session")):
+        return "", paths
+
+    def _deadline(table):
+        due = table.get("deadline") if isinstance(table, dict) else None
+        return due if type(due) in (int, float) else None
+
+    now = now_epoch()
+    status = req.get("status")
+    claim = req.get("clear_claim") if isinstance(req.get("clear_claim"), dict) else {}
+    continued = req.get("continued") if isinstance(req.get("continued"), dict) else {}
+    t = _ui_translator()
+    if status == "compacted" and req.get("origin") == "idle" and req.get("continue_off"):
+        return "", paths                       # finished idle compaction: nothing remains
+    if status == "compacted" or (status == "cleared"
+                                 and continued.get("state") in ("pending", "sending")):
+        due = _deadline(continued)
+        if due is not None and now > due:
+            return "", paths
+        return t("tidy.stage_compacted"), paths
+    if status in ("reserved", "unverified"):
+        due = _deadline(req)
+        if due is not None and now > due:
+            return "", paths
+        typed = req.get("compact_typed") if isinstance(req.get("compact_typed"), dict) else {}
+        # `sending` is the claim taken before the key goes out (the send can
+        # still fail); only a recorded typed /compact or a `sent` claim proves it.
+        if typed or (claim.get("command") == "compact" and claim.get("state") == "sent"):
+            return t("tidy.stage_compacting"), paths
+        if req.get("snapshot_state") == "deferred":
+            return "", paths                   # the card snapshot is not saved yet
+        return t("tidy.stage_reserved"), paths
+    return "", paths
+
+
 def _appeared_after(sessions: dict, harness: str, sid: str, author_key: tuple[str, str]) -> bool:
     """Whether this session began after the author's last recorded activity."""
     author = sessions.get(author_key)
@@ -3672,15 +4272,59 @@ def previous_transcript_line(harness: str, sid: str, location, t=None) -> str:
     return t("tidy.card.previous", harness=harness, sid=sid[:8], detail=detail)
 
 
+def _board_line(card: dict, t) -> str:
+    """12-08: the project's memo board, when it stands: one line. 12-09 (sian SIAN-PANEL-BOARD-SKIM-1209 §3.4): its rule and the
+    command that shows and writes it in place of its path, and what runs over now (the board read by the panel's one rule)."""
+    try:
+        tools = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        from fleet import session_board
+        from fleet.collectors.project_status import artifact_root
+        root = artifact_root(str(card.get("cwd") or "")) if card.get("cwd") else None
+        parts = session_board.read_parts(root) if root else None
+        if parts is None:
+            return ""
+        tally = session_board.counts(parts)
+        said = " · ".join(t(name, n=tally[key]) for key, name in (("over", "fleet.board.over"), ("hidden", "fleet.board.hidden"))
+                          if tally[key])
+        return "\n" + t("tidy.card.board", cells=session_board.LINE_CELLS, items=session_board.PART_ITEMS,
+                        now=" · " + t("tidy.card.board_now", said=said) if said else "")
+    except Exception:  # noqa: BLE001 -- the card is injected without the line
+        return ""
+
+
+def card_tool_lines(card: dict) -> tuple[str, list[str]]:
+    """``(the writer's card, the lines the tool puts under its original goal)``: the goal document's
+    line, then the person's own words, read now from that document or this session's prompt record."""
+    body, lines = take_goal_lines(str(card.get("body") or ""))
+    try:
+        import goal_line
+        root = None
+        if card.get("cwd"):
+            tools = str(Path(__file__).resolve().parents[1] / "tools")
+            if tools not in sys.path:
+                sys.path.insert(0, tools)
+            from fleet.collectors.project_status import artifact_root
+            root = artifact_root(str(card["cwd"]))
+        field = [text for key, _title, text in card_format._sections(body) if key == "original_goal"]
+        lines = lines + goal_line.card_words("\n".join(lines + field), card.get("author") or {}, root, _ui_translator())
+    except Exception:  # noqa: BLE001 -- the card is handed on without the words
+        pass
+    return body, lines
+
+
 def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
-                         previous_transcript: Optional[dict] = None) -> str:
-    """Card text within ``cap`` UTF-8 bytes; guidance is part of the fixed header."""
+                         previous_transcript: Optional[dict] = None,
+                         prepared: Optional[tuple[str, list[str]]] = None) -> str:
+    """Card text within ``cap`` UTF-8 bytes; guidance is part of the fixed header. The tool's lines
+    (``card_tool_lines``) are added on top of ``cap``: the writer's are carried exactly as without them."""
     t = _ui_translator()
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(card.get("authored_at_epoch") or now)))
     prefix = t("tidy.card.prefix", stamp=stamp, ago=_ago(now - float(card.get("authored_at_epoch") or now), t))
     identity = f" · {_card_author_label(card)}"
     header = f"{prefix}{identity}\n{t('tidy.card.first_reply', fields='·'.join(CARD_FIXED_FIELDS))}"
-    footer = t("tidy.card.full_card", path=card_path)
+    footer = t("tidy.card.full_card", path=card_path) + _board_line(card, t)
     previous_line = ""
     if isinstance(previous_transcript, dict):
         previous_line = previous_transcript_line(
@@ -3688,7 +4332,14 @@ def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
             str(previous_transcript.get("sid") or ""),
             previous_transcript.get("transcript"), t)
     cut_note = t("tidy.card.cut")
-    body = card.get("body", "")
+    body, tool = prepared or card_tool_lines(card)
+
+    def with_tool(shown: str) -> str:      # right under the original-goal heading, else above the card
+        if not tool:
+            return shown
+        put = card_format.edit_field(shown, "original_goal", lambda section: section[:1] + tool + section[1:])
+        return put if put != shown else "\n".join(tool + ([shown] if shown else []))
+
     fixed = (len(header.encode("utf-8")) + len(footer.encode("utf-8")) + 2
              + (len(previous_line.encode("utf-8")) + 1 if previous_line else 0))
     if fixed > cap and previous_line:
@@ -3705,12 +4356,12 @@ def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
     if room <= 0:
         return _cut_bytes(f"{header}\n{footer}" + (f"\n{previous_line}" if previous_line else ""), cap)[0]
     if len(body.encode("utf-8")) <= room:
-        return f"{header}\n{body}\n{footer}" + (f"\n{previous_line}" if previous_line else "")
+        return f"{header}\n{with_tool(body)}\n{footer}" + (f"\n{previous_line}" if previous_line else "")
     if room > len(cut_note.encode("utf-8")) + 1:
         room -= len(cut_note.encode("utf-8")) + 1
-        trimmed = card_format.complete_lines(body, room) + "\n" + cut_note
+        trimmed = with_tool(card_format.complete_lines(body, room)) + "\n" + cut_note
     else:
-        trimmed = card_format.complete_lines(body, room)
+        trimmed = with_tool(card_format.complete_lines(body, room))
     return f"{header}\n{trimmed}\n{footer}" + (f"\n{previous_line}" if previous_line else "")
 
 
@@ -3796,6 +4447,13 @@ def answer_wait_text(questions, limit: int = 3) -> list[str]:
             for text, count in list(counts.items())[:limit]]
 
 
+def _reply_summary_line() -> str:
+    try:
+        return _ui_module().reply_line("reply.summary_line")
+    except Exception:  # a missing preference or catalog never holds up compaction
+        return ""
+
+
 def run_hook(*args, **kwargs) -> str:
     """Record the session and print its card / notices (see ``_run_hook``).
 
@@ -3806,12 +4464,6 @@ def run_hook(*args, **kwargs) -> str:
     try:
         result = _run_hook(*args, _closed=closed, **kwargs)
         if len(args) >= 3 and args[1] == "start" and kwargs.get("source") == "resume":
-            # Only the reopening itself takes over this session's running routes
-            # (before the notice filter, once per resume generation); the steward's
-            # periodic `register` pass does not.
-            with contextlib.suppress(Exception):
-                import session_route_resume
-                session_route_resume.reopened(args[0], args[2], env=kwargs.get("env"))
             with contextlib.suppress(Exception):
                 import session_resume
                 session_resume.register(args[0], args[2], source="resume", env=kwargs.get("env"))
@@ -3871,7 +4523,9 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             return "booking=pending" if observed else ""
         return ""
     if event == "compact" and phase == "before":
-        text = ""  # Native compaction owns its summary; no second tidy workflow.
+        # Native compaction owns its summary; no second tidy workflow and no card
+        # instructions. Only the declared reply language, one line (else nothing).
+        text = _reply_summary_line()
         if text and emit:
             emit(text)
         return text
@@ -3915,7 +4569,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
     if event == "start":
         with contextlib.suppress(BaseException):
             import session_tidy_clear
-            req = session_tidy_clear.read_reservation(seat.key)
+            req = session_tidy_clear.read_reservation(session_tidy_clear.booking_seat(seat).key)
             if req and req.get("harness") == harness and req.get("sid") == sid:
                 session_tidy_clear.reconcile_pending(seat)
     if event in ("start", "prompt"):
@@ -3988,7 +4642,10 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                 emit(text)
             return text
         if event == "prompt":
-            sequence = bump_prompt_seq(seat, harness, sid, now)
+            handoff_capture = None
+            with contextlib.suppress(OSError, ValueError, StateError):
+                handoff_capture = _active_handoff_capture(seat)
+            sequence = bump_prompt_seq(seat, harness, sid, now, handoff_capture=handoff_capture)
             runtime_source = runtime_turn_source(prompt_text)
             request_origin = None if runtime_source else _current_request_origin(prompt_text, harness, sid)
             if not runtime_source and not request_origin:
@@ -4041,7 +4698,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             with contextlib.suppress(Exception):
                 record_prompt_display(seat, harness, sid, sequence, prompt_text, now,
                                       answered=answered_wait, transcript=transcript,
-                                      prompt_meta=prompt_meta)
+                                      prompt_meta=prompt_meta, handoff_capture=handoff_capture)
         sessions = session_summary(seat)
         prior = sessions.get((harness, sid))
         # SessionStart(source=compact) and a separate compact event describe the same
@@ -4158,6 +4815,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                     predecessor["harness"], predecessor["sid"]):
                 card, card_seat, predecessor_card = inherited, predecessor_seat, True
         card_due = False
+        tool_bytes = 0              # the goal line and the person's words ride on top of the byte budget
         memory_due = False
         memory = None
         resume_text = ""
@@ -4198,10 +4856,17 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             room = INJECTION_MAX_BYTES - used - 1  # reserve the CLI emitter's trailing newline
             memory_text = ""
             if memory_due:
-                wanted = build_memory_injection(memory, MEMORY_REFS_BYTES + 600)
-                memory_text = build_memory_injection(
-                    memory, min(len(wanted.encode("utf-8")), room - CARD_MIN_WHEN_BUNDLED - 1) if card_due else room)
-                room -= len(memory_text.encode("utf-8")) + 1
+                projected = None
+                with contextlib.suppress(Exception):
+                    from tidy_decisions import load_mem
+                    if cwd and Path(cwd).is_dir():
+                        projected = annotate_memory_changes(memory, load_mem().project_key(Path(cwd)))
+                if projected is not None:
+                    memory = projected
+                    wanted = build_memory_injection(memory, MEMORY_REFS_BYTES + 600)
+                    memory_text = build_memory_injection(
+                        memory, min(len(wanted.encode("utf-8")), room - CARD_MIN_WHEN_BUNDLED - 1) if card_due else room)
+                    room -= len(memory_text.encode("utf-8")) + 1
             if resume_text:
                 parts.append(resume_text)
             if card_due:
@@ -4210,8 +4875,10 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                     with contextlib.suppress(BaseException):
                         lineage = seat_lineage(seat, harness=harness, sid=sid)
                         previous = _confirmed_predecessor(lineage, harness, sid)
+                prepared = card_tool_lines(card)
+                tool_bytes = sum(len(line.encode("utf-8")) + 1 for line in prepared[1])
                 parts.append(build_card_injection(
-                    card, card_text_path(card_seat), now, room, previous_transcript=previous))
+                    card, card_text_path(card_seat), now, room, previous_transcript=previous, prepared=prepared))
             if memory_text:
                 parts.append(memory_text)
         if not card and handed and handover is not None:
@@ -4233,8 +4900,10 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                     repeat_entries.append(dict(entry, kind="repeat-seen", name="answer-needed"))
         parts.extend(answer_wait_lines + open_question_lines)
         if card_due or event == "start" or (event == "prompt" and (startup_context or {}).get("due")):
-            # The experiment catalog's names, after everything else and inside the same 2400-byte budget.
-            lab = _lab_block(cwd, INJECTION_MAX_BYTES - 1 - len("\n".join(parts).encode("utf-8")) - 1)
+            # The experiment catalog's names, after everything else and inside the same 2400-byte budget
+            # (the card's goal line and the person's words ride on top of it).
+            said = "\n".join(parts)
+            lab = _lab_block(cwd, INJECTION_MAX_BYTES - 1 - len(said.encode("utf-8")) - 1 + tool_bytes)
             if lab:
                 parts.append(lab)
         text = "\n".join(parts)
@@ -4264,7 +4933,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                              "path": str(_consumed_path(card_seat)),
                              "generation": card["generation"],
                              "receipt": _receipt(harness, sid, epoch)})
-        if memory_due:
+        if memory_due and memory_text:
             receipts.append({"kind": "memory-consumed",
                              "path": str(_consumed_path(card_seat)),
                              "revision": memory["revision"],
@@ -4296,8 +4965,12 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
         # already received instead of replacing it.
         earlier = read_json(_reread_path(harness, sid))
         kept = str(earlier.get("text") or "") if isinstance(earlier, dict) and earlier.get("epoch") == epoch else ""
-        cached = _cut_bytes(kept + "\n" + text, 2 * INJECTION_MAX_BYTES)[0] if kept else text
-        atomic_write_json(_reread_path(harness, sid), {"schema": SCHEMA, "epoch": epoch, "text": cached, "at": now})
+        cached = kept + "\n" + text if kept else text
+        if kept:
+            tool_bytes += int(earlier.get("tool_bytes") or 0)
+            cached = _cut_bytes(cached, 2 * INJECTION_MAX_BYTES + tool_bytes)[0]
+        atomic_write_json(_reread_path(harness, sid), {"schema": SCHEMA, "epoch": epoch, "text": cached, "at": now,
+                                                       "tool_bytes": tool_bytes})
         return text
 
 
@@ -4390,7 +5063,8 @@ def resolve_caller(harness, sid, cwd: str, *, project: bool = True) -> Optional[
 
 
 def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
-                       prompt_seq: Optional[int] = None) -> dict:
+                       prompt_seq: Optional[int] = None, capture=None,
+                       handoff_prompt_seq: Optional[int] = None) -> dict:
     """Seal one card generation through the existing ledger event and card writer.
 
     Callers hold no lock here: the helper takes the same shared seat lock, records
@@ -4402,8 +5076,12 @@ def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: st
         previous = read_latest_card(seat)
         generation = int(previous.get("generation", 0) or 0) + 1 if previous else 1
         record_event(seat, harness, sid, "card", cwd=cwd, card_generation=generation)
-        return write_card(seat, harness, sid, body, cwd=cwd,
-                          prompt_seq=read_prompt_seq(seat) if prompt_seq is None else prompt_seq)
+        card = write_card(seat, harness, sid, body, cwd=cwd,
+                          prompt_seq=read_prompt_seq(seat) if prompt_seq is None else prompt_seq,
+                          handoff_prompt_seq=handoff_prompt_seq)
+        if capture is not None and _native_session_key(harness, sid):
+            card["_handoff_capture"] = capture.enter_context(handoff_capture_locked(seat))
+        return card
 
 
 def _hand_caller(args) -> tuple[Optional[tuple[Seat, str, str]], str]:
@@ -4425,23 +5103,115 @@ def _hand_caller(args) -> tuple[Optional[tuple[Seat, str, str]], str]:
     return caller, cwd
 
 
-def _write_caller_card(args) -> tuple[Optional[tuple[Seat, str, str]], str, str]:
-    """Write the calling session's card; (caller, printed line, cwd), caller None when nothing was written."""
+def _read_stamped_card(stream) -> tuple[str, Optional[int]]:
+    """Only a stable regular file supplies a body timestamp."""
+    try:
+        before, started = os.fstat(stream.fileno()), time.time_ns()
+    except (AttributeError, OSError, ValueError):
+        return stream.read(), None
+    if not stat.S_ISREG(before.st_mode):
+        return stream.read(), None
+    body = stream.read()
+    after = os.fstat(stream.fileno())
+    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    stable = all(getattr(before, key) == getattr(after, key) for key in fields)
+    return body, before.st_mtime_ns if stable and 0 < before.st_mtime_ns < started else None
+
+
+def _card_file_frontier(frontier: dict, written_ns: Optional[int], recent=()) -> int:
+    """Use only observations strictly before these already-written bytes."""
+    if written_ns is None or not frontier:
+        return 0
+    received = frontier.get("received_inputs")
+    rows = [frontier, frontier.get("last_human_prompt"), *(received if isinstance(received, list) else []), *recent]
+    before = [0]
+    after = frontier["seq"] + 1
+    identity = frontier.get("harness"), frontier.get("sid")
+    for row in rows:
+        if not isinstance(row, dict) or (row.get("harness", identity[0]), row.get("sid", identity[1])) != identity:
+            continue
+        number, at = row.get("sequence", row.get("seq")), row.get("at")
+        if type(number) is not int or not 0 < number <= frontier["seq"]:
+            continue
+        if type(at) in (float, int) and math.isfinite(at) and 0 < at * 1_000_000_000 < written_ns:
+            before.append(number)
+        else:
+            after = min(after, number)
+    return max(number for number in before if number < after)
+
+
+def _write_caller_card(args, *, capture=None, reuse_saved=False) -> tuple[Optional[tuple[Seat, str, str]], str, str, Optional[dict]]:
+    """Prepare the calling session's card, or read its saved card if requested."""
+    caller = None
+    frontier, capture_id, written_ns = {}, None, None
+    recent = []
+    if capture is not None:
+        caller, cwd = _hand_caller(args)
+        if caller is None:
+            return None, "card=none reason=no-seat", cwd, None
+        seat, harness, sid = caller
+        if _native_session_key(harness, sid):
+            try:
+                with session_state_lock(seat):
+                    capture_id = capture.enter_context(handoff_capture_locked(seat))
+                    frontier = _read_prompt_frontier(seat)
+                    if frontier is None:
+                        raise ValueError("prompt-frontier-missing-during-handoff")
+                    if args.file:
+                        recent = _recent_handoff_frontiers(seat, frontier["seq"])
+            except (OSError, ValueError, StateError):
+                return None, "card=none reason=handoff-input-unobserved", cwd, None
     if args.text is not None:
         body = args.text
     elif args.file:
-        body = Path(args.file).read_text(encoding="utf-8", errors="replace")
-    else:
+        with Path(args.file).open(encoding="utf-8", errors="replace") as stream:
+            body, written_ns = _read_stamped_card(stream)
+    elif not reuse_saved or not sys.stdin.isatty():
         body = sys.stdin.read()
+    else:
+        body = ""
+    if reuse_saved and args.text is None and not args.file and not body.strip():
+        card = read_latest_card(caller[0])
+        if card is not None and capture_id is not None:
+            card["_handoff_capture"] = capture_id
+        return caller, "", cwd, card
     if not sanitize_body(body):
-        return None, "card=none reason=empty-body", ""
-    caller, cwd = _hand_caller(args)
+        return None, "card=none reason=empty-body", "", None
     if caller is None:
-        return None, "card=none reason=no-seat", cwd
+        caller, cwd = _hand_caller(args)
+        if caller is None:
+            return None, "card=none reason=no-seat", cwd, None
+        if written_ns is not None:
+            with contextlib.suppress(OSError, ValueError, StateError):
+                frontier = _read_prompt_frontier(caller[0]) or {}
     seat, harness, sid = caller
-    card = write_session_card(seat, harness, sid, body, cwd=cwd)
+    included = _card_file_frontier(frontier, written_ns, recent) if args.file else frontier.get("seq")
+    if getattr(args, "edit", False):
+        # Edit mode: the input carries only the sections that changed; they
+        # replace their counterparts in the previous card and every other
+        # section keeps its previous bytes. No previous card (or an unreadable
+        # one) falls back to writing the input as the whole card, as before.
+        previous = read_latest_card(seat)
+        previous_body = previous.get("body") if isinstance(previous, dict) else None
+        source_history = previous.get("source_history") if isinstance(previous, dict) else None
+        if isinstance(source_history, str) and source_history:
+            try:
+                full = json.loads(Path(source_history).read_text(encoding="utf-8"))
+                if isinstance(full, dict) and isinstance(full.get("body"), str):
+                    previous_body = full["body"]
+            except (OSError, ValueError):
+                pass
+        if isinstance(previous_body, str) and previous_body.strip():
+            body = card_format.merge_card_sections(previous_body, body)
+            previous_included = previous.get("handoff_prompt_seq", previous.get("prompt_seq"))
+            if previous_included is not None:
+                included = previous_included if included is None else min(included, previous_included)
+    card = write_session_card(seat, harness, sid, body, cwd=cwd, handoff_prompt_seq=included)
+    if capture_id is not None:
+        card["_handoff_capture"] = capture_id
     advice = card_name_advice(card.get("body", "") if isinstance(card, dict) else "", cwd)
-    return caller, f"card={card_text_path(seat)} seat={seat.key}" + ("\n" + advice if advice else ""), cwd
+    line = f"card={card_text_path(seat)} seat={seat.key}" + ("\n" + advice if advice else "")
+    return caller, line, cwd, card
 
 
 def cmd_card(args) -> int:
@@ -4516,24 +5286,29 @@ def cmd_enqueue(args) -> int:
     return 0
 
 
-def _ui_translator():
-    """The shared UI-text catalog (English by default, Korean when declared)."""
+def _ui_module():
+    """``tools/i18n/ui_text.py`` of this tree."""
     import importlib.util
     path = Path(__file__).resolve().parents[1] / "tools" / "i18n" / "ui_text.py"
     spec = importlib.util.spec_from_file_location("ui_text", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.translator()
+    return module
 
 
-def tidy_report_line(booked: str, *, handoff: bool = False, origin: str = "", harness: str = "") -> str:
+def _ui_translator():
+    """The shared UI-text catalog (English by default, Korean when declared)."""
+    return _ui_module().translator()
+
+
+def tidy_report_line(booked: str, *, origin: str = "", harness: str = "") -> str:
     """The one line the session shows the user after a tidy, from the enqueue ``clear=`` words."""
     t = _ui_translator()
     fields = str(booked or "").split()
     outcome = next((field for field in fields if field.startswith("clear=")), "")
     if outcome == "clear=scheduled":
         # /compact waits for this turn to end with an empty input box; typing first keeps it as is.
-        if handoff or origin == "idle" or "continue=off" in fields:
+        if origin == "idle" or "continue=off" in fields:
             return t("tidy.say.compact_soon")
         return t("tidy.say.compact_and_continue")
     command = "/compact"
@@ -4552,24 +5327,26 @@ def cmd_tidy(args) -> int:
     if is_worker():
         print("card=none reason=worker")
         return 0
-    caller, line, cwd = _write_caller_card(args)
-    print(line)
-    if caller is None:
-        # No card means no queue and no clear booking, exactly as a failed card step did.
-        print("enqueue=none reason=no-card")
-        return 1
-    handoff = bool(args.handoff)
-    line, idle_context = _enqueue_caller(caller, cwd, no_clear=bool(args.no_clear),
-                                         no_continue=bool(args.no_continue))
-    print(line)
-    code = 0
-    if handoff:
-        import session_tidy_runner as runner
-        handoff_line, code = runner.handoff(caller[0], args.handoff, caller=caller)
-        print(handoff_line)
-    origin = str((idle_context or {}).get("origin") or "")
-    print("say=" + tidy_report_line(line, handoff=handoff, origin=origin, harness=caller[1]))
-    return code
+    with contextlib.ExitStack() as capture:
+        caller, line, cwd, card = _write_caller_card(args, capture=capture if args.handoff else None)
+        print(line)
+        if caller is None:
+            # No card means no queue and no clear booking, exactly as a failed card step did.
+            print("enqueue=none reason=no-card")
+            if args.handoff:
+                _report_named_handoff("prompted=false reason=no-card")
+            return 1
+        line, idle_context = _enqueue_caller(caller, cwd, no_clear=bool(args.no_clear),
+                                             no_continue=bool(args.no_continue))
+        print(line)
+        if args.handoff:
+            import session_tidy_runner as runner
+            line, code = runner.handoff(caller[0], args.handoff, caller=caller, card=card)
+            _report_named_handoff(line)
+            return code
+        origin = str((idle_context or {}).get("origin") or "")
+        print("say=" + tidy_report_line(line, origin=origin, harness=caller[1]))
+        return 0
 
 
 def cancel_report_line(cancelled: str) -> str:
@@ -4663,6 +5440,34 @@ def accept_reply_card(harness: str, sid: str, cwd: str, reply: str, *,
     return "reply-card=accepted " + line
 
 
+def _handoff_own_seat(args) -> int:
+    """``인계`` with no receiver: card, a successor in this window's own cell, and this window's
+    close once that successor accepts. A failed start leaves this session as it was."""
+    if args.text is None and not args.file and not sys.stdin.isatty():
+        args.text = sys.stdin.read()
+    caller, cwd = _hand_caller(args)
+    if args.file or sanitize_body(args.text or ""):
+        caller, line, cwd, _card = _write_caller_card(args)
+        print(line)
+    if caller is None:
+        print("prompted=false reason=no-seat")
+        return 1
+    import session_tidy_runner as runner
+    line, code = runner.own_seat_handoff(caller, kind=args.kind, name=args.name)
+    if code == 0:
+        print(_enqueue_caller(caller, cwd, no_clear=True, no_continue=True)[0])
+    print(line)
+    return code
+
+
+def _report_named_handoff(line: str, advice: str = "") -> None:
+    import session_tidy_runner as runner
+    print(line)
+    if advice:
+        print(advice)
+    print("say=" + runner.named_handoff_report_line(line))
+
+
 def cmd_handoff(args) -> int:
     if is_worker():
         print("prompted=false reason=worker")
@@ -4682,31 +5487,53 @@ def cmd_handoff(args) -> int:
         import session_tidy_runner as runner
         line, code = runner.supervised_handoff(
             source, kind=args.kind, target=args.target, name=args.name)
-        print(line)
+        if args.target is not None:
+            _report_named_handoff(line)
+        else:
+            print(line)
+            if said := runner._with_unread_window("", runner.sent_window_wait(line)):
+                print("say=" + said)
         return code
-    if args.kind is not None:
-        raise StateError("handoff-kind-requires-source")
     if args.target is None:
-        raise StateError("handoff-target-required")
-    caller = resolve_caller(args.harness, args.session_id, args.cwd or os.getcwd())
-    if caller is None:
-        print("prompted=false reason=no-seat")
-        return 1
+        return _handoff_own_seat(args)
+    if args.kind is not None:
+        raise StateError("handoff-kind-with-target")
     import session_tidy_runner as runner
     if args.target == "accept":
+        caller = resolve_caller(args.harness, args.session_id, args.cwd or os.getcwd())
+        if caller is None:
+            print("prompted=false reason=no-seat")
+            return 1
         if not args.transfer_ref:
             raise StateError("handoff-transfer-ref-required")
         try:
             line, code = runner.accept_handoff(args.transfer_ref, caller)
         except ValueError as exc:
             raise StateError(str(exc)) from exc
-    else:
-        line, code = runner.handoff(caller[0], args.target, caller=caller)
-        advice = card_name_advice((read_latest_card(caller[0]) or {}).get("body", ""), args.cwd or os.getcwd())
-        if advice:
-            line += "\n" + advice
-    print(line)
-    return code
+        print(line)
+        return code
+    with contextlib.ExitStack() as capture:
+        caller, card_line, _cwd, card = _write_caller_card(args, capture=capture, reuse_saved=True)
+        if card_line:
+            print(card_line)
+        if caller is None:
+            _report_named_handoff("prompted=false " + card_line.partition(" ")[2])
+            return 1
+        advice = "" if card_line else card_name_advice((card or {}).get("body", ""), args.cwd or os.getcwd())
+        line, code = runner.handoff(caller[0], args.target, caller=caller, card=card)
+        _report_named_handoff(line, advice)
+        return code
+
+
+def prompt_attachment_meta(payload: dict) -> dict:
+    """A non-text part was passed along with this prompt, without copying it."""
+    parts = payload.get("parts")
+    attachments = payload.get("attachments")
+    if (isinstance(attachments, list) and attachments
+            or isinstance(parts, list) and any(isinstance(part, dict) and part.get("type") in
+                {"file", "image", "image_url", "document", "attachment"} for part in parts)):
+        return {"attachments": True}
+    return {}
 
 
 def cmd_hook(args) -> int:
@@ -4737,6 +5564,8 @@ def cmd_hook(args) -> int:
                 # person's own line count): display facts only, never the prompt's source.
                 meta = payload.get("prompt_meta")
                 if isinstance(meta, dict):
+                    if meta.get("attachments") is True:
+                        prompt_meta["attachments"] = True
                     if meta.get("child") is True:
                         prompt_meta["child"] = True
                     if type(meta.get("lines")) is int and 0 < meta["lines"] <= 100000:
@@ -4793,6 +5622,16 @@ def _queue_counts(seat: Seat) -> dict:
     return counts
 
 
+def cmd_structure(args) -> int:
+    """``structure``: an explicit, foreground classification of older records (memory-system D-91)."""
+    import memory_structure
+    harness = args.harness or session_from_env(None)[0] or "claude"
+    return memory_structure.run(args.cwd or os.getcwd(), harness, batch_size=args.batch_size,
+                                batches=args.batches, dry_run=args.dry_run,
+                                include_reviewed=args.include_reviewed, list_only=args.list,
+                                everywhere=args.everywhere)
+
+
 def cmd_status(args) -> int:
     harness, sid = session_from_env(None)
     seat = resolve_seat(harness, args.cwd or os.getcwd(), sid=sid)
@@ -4845,6 +5684,9 @@ def build_parser() -> argparse.ArgumentParser:
     card.add_argument("--cwd")
     card.add_argument("--file")
     card.add_argument("--text")
+    card.add_argument("--edit", action="store_true",
+                      help="input carries only the sections that changed; they replace their "
+                           "counterparts in the previous card (no previous card: write as new)")
     card.set_defaults(func=cmd_card)
     hook = sub.add_parser("hook", help="record the session; print the card/notice it is due")
     hook.add_argument("--harness", required=True)
@@ -4876,6 +5718,9 @@ def build_parser() -> argparse.ArgumentParser:
     tidy.add_argument("--cwd")
     tidy.add_argument("--file")
     tidy.add_argument("--text")
+    tidy.add_argument("--edit", action="store_true",
+                      help="input carries only the sections that changed; they replace their "
+                           "counterparts in the previous card (no previous card: write as new)")
     tidy.add_argument("--no-clear", action="store_true", help="as enqueue --no-clear (정리만)")
     tidy.add_argument("--no-continue", action="store_true", help="as enqueue --no-continue (정리하고 끝)")
     tidy.add_argument("--handoff", metavar="TARGET", help="then deliver the card to this peer (인계)")
@@ -4886,22 +5731,37 @@ def build_parser() -> argparse.ArgumentParser:
     cancel.add_argument("--session-id")
     cancel.add_argument("--cwd")
     cancel.set_defaults(func=cmd_cancel)
-    handoff = sub.add_parser("handoff", help="deliver this seat's card to a peer session")
+    handoff = sub.add_parser("handoff", help="hand this seat to a new session in its own cell and close "
+                                             "this one after it accepts; with a target, deliver the card there")
     handoff.add_argument("target", nargs="?")
     handoff.add_argument("transfer_ref", nargs="?")
     handoff.add_argument("--from", dest="source", metavar="SESSION",
                          help="observed live session to transfer from (supervisor form)")
     handoff.add_argument("--kind", choices=HARNESSES,
-                         help="start a successor of this harness beside --from")
-    handoff.add_argument("--name", help="successor name for --kind (default <kind>-<sid8>)")
+                         help="harness of the new session (default: this session's own; needed with --from)")
+    handoff.add_argument("--name", help="name of the new session (default: the closed window's)")
     handoff.add_argument("--harness", choices=HARNESSES)
     handoff.add_argument("--session-id")
     handoff.add_argument("--cwd")
+    handoff.add_argument("--file")
+    handoff.add_argument("--text")
+    handoff.add_argument("--edit", action="store_true", help="as tidy --edit (card on stdin, --file or --text)")
     handoff.set_defaults(func=cmd_handoff)
     status = sub.add_parser("status", help="show state location and what is waiting")
     status.add_argument("--json", action="store_true")
     status.add_argument("--cwd")
     status.set_defaults(func=cmd_status)
+    structure = sub.add_parser("structure", help="classify older unclassified memory records (memory-system D-91)")
+    structure.add_argument("--cwd")
+    structure.add_argument("--harness", choices=HARNESSES)
+    structure.add_argument("--batch-size", type=int, default=40)
+    structure.add_argument("--batches", type=int, default=1)
+    structure.add_argument("--dry-run", action="store_true")
+    structure.add_argument("--include-reviewed", action="store_true")
+    structure.add_argument("--list", action="store_true")
+    structure.add_argument("--global", dest="everywhere", action="store_true",
+                           help="parts (once listed) and short titles for the records of every project, no topics")
+    structure.set_defaults(func=cmd_structure)
     return parser
 
 

@@ -41,6 +41,11 @@ def _run(*argv):
     return code, out.getvalue(), err.getvalue()
 
 
+def _others_are_live():
+    """The other sessions of a case are running ones: the fixture has no process of theirs to show it."""
+    return mock.patch("human_gate_observation._session_liveness_probe", return_value=lambda *owner: "live")
+
+
 class SeveralQuestionsTest(unittest.TestCase):
     def setUp(self):
         from fixtures.message_questions import MessageQuestionFixture
@@ -176,9 +181,61 @@ class SeveralQuestionsTest(unittest.TestCase):
             self.f.consume(b, wire)
             self.assertEqual(json.loads(_run("close", b["id"], "--json")[1])["state"], "answered")
             other, _ = self.f.ask(sid="another-session", text="Not yours")
-            code, _out, err = _run("close", other["id"])
+            with _others_are_live():
+                code, _out, err = _run("close", other["id"])
             self.assertEqual((code, err.strip()), (2, "questions: question-not-in-this-session"))
         self.assertEqual(self.source(other)["lifecycle"], "open")
+
+    def test_close_takes_an_ownerless_question_and_records_who_closed_it(self):
+        # The real command, in its own process, with the asker's end proved by its own
+        # session-end receipt: no liveness or lineage answer is faked.
+        asker = "0100000f-0000-7000-8000-000000000041"
+        successor = "0100000f-0000-7000-8000-000000000042"
+
+        def ask(sid, text):
+            return self.f.ask("codex", sid, text=text)[0]
+
+        def end(sid):
+            path = self.f.peer.steward_marker_path("codex", sid)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"harness": "codex", "session_id": sid,
+                                        "session_end": {"reason": "exit", "at": time.time()}}))
+
+        def close(item_id, **identity):
+            env = dict(os.environ, HOME=str(self.f.root), **identity)
+            result = subprocess.run([sys.executable, str(ROOT / "utilities" / "questions.py"), "close", item_id],
+                                    env=env, capture_output=True, text=True, timeout=60)
+            return result.returncode, result.stdout.strip(), result.stderr.strip()
+
+        by_session, by_person = ask(asker, "Ownerless, a session closes it"), ask(asker, "Ownerless, a person does")
+        other = {"CODEX_THREAD_ID": "0100000f-0000-7000-8000-000000000043"}
+        refused = (2, "", "questions: question-owner-unverified (cannot tell whether the asking session "
+                          "has ended; try again shortly)")
+        # The asker is not proved ended: nobody else closes its question.
+        self.assertEqual(close(by_session["id"], **other), refused)
+        self.assertEqual(close(by_session["id"]), refused)
+        end(asker)
+        # A worker still cannot.
+        self.assertEqual(close(by_session["id"], AGENT_DISPATCH_CHILD="1", **other),
+                         (2, "", "questions: question-caller-is-worker"))
+        self.assertEqual(self.source(by_session)["lifecycle"], "open")   # nothing closed by itself
+        self.assertEqual(close(by_session["id"], **other),
+                         (0, "questions: %s cancelled" % by_session["id"], ""))
+        self.assertEqual(close(by_person["id"]), (0, "questions: %s cancelled" % by_person["id"], ""))
+        closed = self.source(by_session)["closed"]
+        self.assertEqual((closed["actor"], closed["harness"], closed["session_id"]),
+                         ("session", "codex", other["CODEX_THREAD_ID"]))
+        self.assertEqual(self.source(by_person)["closed"]["actor"], "person")
+        self.assertEqual(waits.closed_question(by_person["id"])["status"], "cancelled")
+
+        # A successor that has not ended keeps the question; once it ends too, it can go.
+        handed = ask(asker, "Handed over")
+        tidy._append_ledger_entry(self.f.seat("codex", asker), dict(
+            event="succession", source="tidy-clear", harness="codex",
+            **{"from": asker}, sid=successor, ts=time.time()))
+        self.assertEqual(close(handed["id"], **other), refused)
+        end(successor)
+        self.assertEqual(close(handed["id"], **other)[0], 0)
 
     def test_list_panel_popup_and_fleet_count_every_question(self):
         for count in (0, 1, 2, 3, 5, 10):
@@ -271,9 +328,18 @@ console.log(JSON.stringify([block.summary().count,block.references().length,(lin
         health = []
         self.assertEqual([s for s in waits.read_signals(health=health) if s["session_id"] == SID], [])
         self.assertIn({"source": "S4", "state": "unknown", "reason": "question-file-unreadable"}, health)
-        with self.assertRaisesRegex(ValueError, "question-storage-unreadable"):
-            self.f.ask(text="Over it?")
+        # A write moves the broken file aside (kept, timestamped) and continues fresh:
+        # the new question registers, the kept bytes are never deleted, and `a` is gone
+        # from the store (its prompt is no longer an answer) until its bytes are restored.
+        import contextlib, io
         self.prompt(a, "1")                                          # not an answer while unknown
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            added, _ = self.f.ask(text="Over it?")
+        self.assertEqual(len([line for line in err.getvalue().splitlines() if line.strip()]), 1)
+        aside = sorted(path.parent.glob(path.name + ".broken-*"))
+        self.assertEqual([p.read_bytes() for p in aside], [b"{broken"])
+        self.assertEqual(self.open_ids(), [added["id"]])
         path.write_bytes(kept)
         self.assertEqual(self.source(a)["lifecycle"], "open")
         self.assertEqual(self.open_ids(), [a["id"]])
@@ -411,8 +477,19 @@ console.log(JSON.stringify([block.summary().count,block.references().length,(lin
                 with self.caller():
                     code, out, _err = _run("list", "--json")
                     self.assertEqual((code, json.loads(out)["complete"]), (0, False))
-                    for argv in (("ask", "C?"), ("close", b["id"]), ("close", other["id"])):
-                        self.assertEqual(_run(*argv)[::2], (2, "questions: question-storage-unreadable\n"))
+                    if name == "foreign file":
+                        # Another session's file at this address is never moved or taken over.
+                        for argv in (("ask", "C?"), ("close", b["id"]), ("close", other["id"])):
+                            self.assertEqual(_run(*argv)[::2], (2, "questions: question-storage-unreadable\n"))
+                        self.assertEqual(path.read_bytes(), raw)
+                    else:
+                        # This session's own broken file is kept aside and the session continues.
+                        self.assertEqual(_run("ask", "C?")[0], 0)
+                        self.assertIn(raw, [p.read_bytes() for p in
+                                            path.parent.glob(path.name + ".broken-*")])
+                        with _others_are_live():
+                            for argv in (("close", b["id"]), ("close", other["id"])):
+                                self.assertEqual(_run(*argv)[::2], (2, "questions: question-not-in-this-session\n"))
                 self.assertEqual(self.source(other)["lifecycle"], "open")
         path.write_bytes(kept)
         self.assertEqual(self.open_ids(), sorted([a["id"], b["id"]]))

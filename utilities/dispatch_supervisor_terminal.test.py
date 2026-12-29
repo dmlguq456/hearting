@@ -272,6 +272,36 @@ class SupervisorTerminalIntegrationTest(unittest.TestCase):
         self.assertEqual(SUPERVISOR.reconcile_supervisor_terminal(self.jobs, attempt, later), "already-terminal")
         self.assertEqual(self.jobs.read_bytes(), committed)
 
+    def test_blocked_rows_carry_no_guessed_kind_and_old_values_change_nothing(self):
+        from dispatch_contract import launched_attempt_identity, parse_registry_metadata
+
+        attempt = "att-fixture-blocked"
+        opened = self.row("open", attempt, "PASS", "none")
+        self.jobs.write_text(opened, encoding="utf-8")
+        terminal = SUPERVISOR._handoff_terminal(
+            "artifact: -\nverdict: BLOCKED\nblocker: permission denied: tool command", event="stop", process_exit=0)
+        events = []
+        self.assertEqual(SUPERVISOR.reconcile_supervisor_terminal(
+            self.jobs, attempt, terminal, emit=events.append), "closed")
+        closed = self.jobs.read_text(encoding="utf-8").rstrip("\n")
+        self.assertNotIn("blocked_kind", closed)
+        self.assertNotIn("blocked_kind", json.dumps(events))
+        self.assertNotIn("blocked_kind", SUPERVISOR.classify_parent_deploy_wait_blocked(
+            "permission denied while deploying").evidence())
+
+        # An earlier release logged the value beside the writer input and on the row.
+        old_event = {**events[0], "blocked_kind": "tool"}
+        self.assertEqual(SUPERVISOR.supervisor_terminal_from_event(old_event), terminal)
+        old_row = closed + ",blocked_kind=tool"
+        self.jobs.write_text(old_row + "\n", encoding="utf-8")
+        self.assertEqual(SUPERVISOR.reconcile_supervisor_terminal(self.jobs, attempt, terminal), "already-terminal")
+        self.assertEqual(self.jobs.read_text(encoding="utf-8"), old_row + "\n")
+        self.assertEqual(parse_registry_metadata(old_row.split("\t")[5])["blocked_kind"], "tool")
+        # A watcher that saw the row open still recognises the same attempt.
+        before = launched_attempt_identity(opened.rstrip("\n").split("\t"))
+        self.assertEqual(launched_attempt_identity(old_row.split("\t")), before)
+        self.assertEqual(launched_attempt_identity(closed.split("\t")), before)
+
     def test_interrupted_terminal_write_is_recovered_with_the_refused_pair(self):
         from unittest import mock
         from dispatch_contract import ProcessQuiescence, SUPERVISOR_LEASE_KIND
@@ -670,6 +700,69 @@ class RuntimeFailureClassifierTest(unittest.TestCase):
             live = SUPERVISOR.codex_turn_failure_terminal(rows[0])
             self.assertEqual(result, live)
 
+    def test_raw_codex_and_direct_opencode_first_call_limits_are_capacity(self):
+        # The recorded raw shapes that never pass an App Server/session supervisor:
+        # Codex `exec` ends on `turn.failed` carrying only the usage-limit message,
+        # and a direct OpenCode run ends on its native `error` row (statusCode 429).
+        message = ("You've hit your usage limit. Upgrade to Pro, visit "
+                   "https://chatgpt.com/codex/settings/usage or try again at 3:05 PM.")
+        raw = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"},
+               {"type": "error", "message": message},
+               {"type": "turn.failed", "error": {"message": message}}]
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "att.codex.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in raw), encoding="utf-8")
+            result = SUPERVISOR.classify_supervisor_log(str(log), "codex")
+            self.assertEqual((result.note, result.failure_class), ("dead-capacity", "capacity"))
+            self.assertEqual(result, SUPERVISOR.codex_turn_failure_terminal(raw[-1]))
+            refusal = SUPERVISOR.codex_turn_failure_terminal(
+                {"type": "turn.failed", "error": {"message": "Internal server error"}})
+            self.assertEqual(refusal.failure_class, "runtime")
+        direct = [{"type": "error", "timestamp": 1, "sessionID": "ses_x",
+                   "error": {"name": "APIError", "data": {
+                       "message": "Rate limit exceeded: you have reached the usage limit for this model, try again later.",
+                       "statusCode": 429, "isRetryable": True,
+                       "responseBody": "{\"error\":{\"code\":\"rate_limit_exceeded\"}} " + "x" * 120}}}]
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "att.opencode.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in direct), encoding="utf-8")
+            result = SUPERVISOR.classify_supervisor_log(str(log), "opencode")
+            self.assertEqual((result.note, result.failure_class, result.api_status),
+                             ("dead-capacity", "capacity", "429"))
+            upstream = SUPERVISOR.classify_session_result(
+                {"type": "error", "sessionID": "ses_x",
+                 "error": {"name": "APIError", "data": {"message": "Upstream", "statusCode": 504}}},
+                70, runtime="opencode")
+            self.assertEqual(upstream.failure_class, "runtime")
+
+    def test_raw_overload_message_without_limit_evidence_stays_runtime(self):
+        # The real transient-overload rows (retained 2026-10-26): a bare
+        # Codex `error` + `turn.failed` pair whose only text is the overload
+        # sentence, with no structured code and no status. That sentence
+        # alone is congestion, not an account limit, so it must not seal
+        # `dead-capacity` the way the usage-limit message above does.
+        message = "Selected model is at capacity. Please try a different model."
+        raw = [{"type": "error", "message": message},
+               {"type": "turn.failed", "error": {"message": message}}]
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "att.codex.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in raw), encoding="utf-8")
+            result = SUPERVISOR.classify_supervisor_log(str(log), "codex")
+            self.assertEqual((result.note, result.failure_class),
+                             ("dead-runtime-error", "runtime"))
+            self.assertEqual(result, SUPERVISOR.codex_turn_failure_terminal(raw[-1]))
+        # A direct OpenCode message-only error row with the same sentence and
+        # no 429 status is likewise not capacity evidence.
+        direct = [{"type": "error", "timestamp": 1, "sessionID": "ses_x",
+                   "error": {"name": "APIError", "data": {"message": message}}}]
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "att.opencode.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in direct), encoding="utf-8")
+            result = SUPERVISOR.classify_supervisor_log(str(log), "opencode")
+            self.assertNotEqual(result.failure_class, "capacity")
+            self.assertEqual((result.note, result.failure_class),
+                             ("dead-protocol", "protocol"))
+
     def test_missing_result_opencode_capacity(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -768,6 +861,66 @@ class TerminalCommitErrorClassificationTest(unittest.TestCase):
             self.assertEqual(metadata["terminal_commit_detail"], "binding unavailable next")
         finally:
             fixture.tearDown()
+
+
+
+class ApiUnreachableTest(unittest.TestCase):
+    """The cause an attempt's own last error names, whatever note its row was closed with."""
+
+    # The result row of the 2026-12-25 outage, without its usage fields.
+    CLAUDE = {"type": "result", "subtype": "success", "is_error": True, "api_error_status": None,
+              "api_error": "connection_failed", "terminal_reason": "api_error",
+              "result": "API Error: Can't reach the API server \u2014 check your internet or DNS (EAI_AGAIN)"}
+
+    def cause(self, harness, *rows):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "attempt.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            return SUPERVISOR.api_unreachable({"harness": harness, "log_file": str(log)})
+
+    def test_each_harness_names_an_unreached_server_in_its_own_words(self):
+        self.assertEqual(self.cause("claude", self.CLAUDE), "EAI_AGAIN")
+        self.assertEqual(self.cause("claude", {**self.CLAUDE, "result": "API Error: Can't reach the API server"}),
+                         "connection failed")
+        self.assertEqual(self.cause("codex", {
+            "type": "dispatch.supervisor.turn.failed", "codex_error_info": "other", "additional_details": "",
+            "message": "stream disconnected before completion: failed to lookup address information: Try again"}),
+            "name lookup failed")
+        self.assertEqual(self.cause("opencode", {
+            "type": "error", "sessionID": "ses_1", "error": {"name": "UnknownError", "data": {
+                "message": "Transport error (cause: TypeError: getaddrinfo ETIMEOUT opencode.ai)"}}}),
+            "name lookup failed")
+        for harness, row in (("claude", self.CLAUDE), ("opencode", {**self.CLAUDE, "api_error": None})):
+            self.assertEqual(self.cause(harness, {**row, "result": "connect ECONNREFUSED 192.0.2.1:443"}),
+                             "ECONNREFUSED")
+
+    def test_another_cause_is_not_the_network(self):
+        for harness, row in (
+                ("claude", {**self.CLAUDE, "api_error": "overloaded", "api_error_status": 529,
+                            "result": "API Error: 529 overloaded"}),
+                ("claude", {**self.CLAUDE, "api_error_status": 502, "result": "502 upstream ECONNREFUSED"}),
+                ("claude", {**self.CLAUDE, "api_error": None, "result": "EPERM: operation not permitted, open 'x'"}),
+                ("claude", {**self.CLAUDE, "is_error": False}),
+                # What the work itself connected to, and a server that was reached but not trusted.
+                ("claude", {**self.CLAUDE, "api_error": None, "subtype": "error_during_execution", "result": "",
+                            "errors": ["MCP server x: getaddrinfo ENOTFOUND mcp.test"]}),
+                ("claude", {**self.CLAUDE, "api_error": None, "result": "",
+                            "errors": ["connect ECONNREFUSED 127.0.0.1:3000"]}),
+                ("claude", {**self.CLAUDE, "api_error": None, "result": "connect ECONNREFUSED 127.0.0.1:3000"}),
+                ("claude", {**self.CLAUDE, "result": "API Error: self-signed certificate in chain",
+                            "errors": ["getaddrinfo ENOTFOUND mcp.test"]}),
+                ("claude", {**self.CLAUDE, "result": "Can't reach the API server (SELF_SIGNED_CERT_IN_CHAIN)"}),
+                ("codex", {"type": "dispatch.supervisor.turn.failed", "codex_error_info": "serverOverloaded",
+                           "message": "Selected model is at capacity"})):
+            with self.subTest(row=row):
+                self.assertEqual(self.cause(harness, row), "")
+        self.assertEqual(SUPERVISOR.api_unreachable({"harness": "claude", "log_file": "/nonexistent/x.jsonl"}), "")
+        self.assertEqual(SUPERVISOR.api_unreachable({"harness": "claude"}), "")
+
+    def test_an_earlier_turns_outage_is_not_the_latest_turns_cause(self):
+        started = {"type": "dispatch.supervisor.turn-started", "turn_ordinal": 2}
+        self.assertEqual(self.cause("claude", self.CLAUDE, started), "")
+        self.assertEqual(self.cause("claude", started, self.CLAUDE), "EAI_AGAIN")
 
 
 if __name__ == "__main__":

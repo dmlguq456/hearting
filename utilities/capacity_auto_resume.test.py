@@ -5,6 +5,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 from itertools import product
+import errno
 import json
 import sys
 import tempfile
@@ -33,9 +34,9 @@ class ArmTest(unittest.TestCase):
         self.route = self.root / "route.json"
         self.spawned = []
 
-    def arm(self, result=PAUSE, env=None):
+    def arm(self, result=PAUSE, env=None, *, spawn=None):
         return C.arm(result, self.route, self.jobs, environ=env or {}, now=lambda: RETRY_EPOCH - 3600,
-                     spawn=lambda argv, **kw: self.spawned.append((argv, kw["env"])))
+                     spawn=spawn or (lambda argv, **kw: self.spawned.append((argv, kw["env"]))))
 
     def test_one_resume_per_route_and_reset_time(self):
         armed = self.arm()
@@ -45,6 +46,28 @@ class ArmTest(unittest.TestCase):
         self.assertEqual(self.spawned[0][1][C.CHAIN_ENV], "1")
         record = json.loads(Path(armed["record"]).read_text())
         self.assertEqual((record["state"], record["route_file"]), ("armed", str(self.route.resolve())))
+
+    def test_failed_spawn_releases_the_exact_record_for_one_retry(self):
+        refused = mock.Mock(side_effect=BlockingIOError(errno.EAGAIN, "fixture spawn"))
+        path = C.record_path(self.jobs, PAUSE["route_id"], PAUSE["retry_at"])
+        with self.assertRaises(BlockingIOError):
+            self.arm(spawn=refused)
+        refused.assert_called_once()
+        self.assertFalse(path.exists())
+        self.assertEqual(self.arm()["record"], str(path))
+        self.assertEqual(self.arm()["state"], "already-armed")
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_interruption_after_spawn_keeps_the_existing_owner(self):
+        def spawn(argv, **kwargs):
+            self.assertEqual(self.arm()["state"], "already-armed")
+            self.spawned.append((argv, kwargs["env"]))
+
+        with mock.patch.object(C, "end_with_test", side_effect=OSError("fixture post-spawn")):
+            with self.assertRaisesRegex(OSError, "fixture post-spawn"):
+                self.arm(spawn=spawn)
+        self.assertEqual(self.arm()["state"], "already-armed")
+        self.assertEqual(len(self.spawned), 1)
 
     def test_unit_carrier_arms_only_for_the_parent_and_only_once(self):
         source = "att-unit"
@@ -65,6 +88,66 @@ class ArmTest(unittest.TestCase):
             C.run(path, now=lambda: RETRY_EPOCH, call=mock.Mock(side_effect=AssertionError("unit already settled")),
                   follow=lambda _: None)
         self.assertEqual(json.loads(path.read_text())["notice"], "skipped-unit-no-longer-pending")
+
+    def test_armed_record_without_a_runner_does_not_hold_retirement(self):
+        # An armed record whose runner never started (the caller died between
+        # writing it and spawning, or the spawn failed in an older release)
+        # must not hold retirement forever; an unconfirmable runner still does.
+        route = {"route_id": PAUSE["route_id"], "route_hash": "sha256:sealed", "capability": "unit"}
+        closed = {"terminal_gate_proven": False, "autoclose": {"reason": "fixture"}}
+        armed = self.arm()
+        self.assertEqual(armed["state"], "armed")
+        self.assertFalse(C.pending_capacity_resume(self.jobs, self.route, route, closed))
+        with mock.patch.object(C, "_record_runner_alive", return_value=None):
+            self.assertTrue(C.pending_capacity_resume(self.jobs, self.route, route, closed))
+
+    def test_armed_record_with_a_live_runner_still_holds_retirement(self):
+        import subprocess
+
+        route = {"route_id": PAUSE["route_id"], "route_hash": "sha256:sealed", "capability": "unit"}
+        closed = {"terminal_gate_proven": False, "autoclose": {"reason": "fixture"}}
+        retry_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        path = C.record_path(self.jobs, PAUSE["route_id"], retry_at)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(
+            {"schema": "capacity-resume-v1", "route_id": PAUSE["route_id"],
+             "route_file": str(self.route.resolve()), "jobs": str(self.jobs),
+             "retry_at": retry_at, "chain": 1, "state": "armed", "cause": "capacity",
+             "harness": "", "source_attempt_id": "", "usage_state": "",
+             "armed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
+        proc = subprocess.Popen([sys.executable, str(HERE / "capacity_auto_resume.py"),
+                                 "run", "--record", str(path)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                if C._record_runner_alive(path):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(C._record_runner_alive(path))
+            self.assertTrue(C.pending_capacity_resume(self.jobs, self.route, route, closed))
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+
+    def test_retirement_uses_the_same_pending_unit_check_as_the_timer(self):
+        source = "att-unit"
+        offer = {**PAUSE, "reason": C.UNIT_CAPACITY_PAUSE, "source_attempt_id": source}
+        pending = {"route_id": offer["route_id"], "route_file": str(self.route),
+                   "route_hash": "sha256:sealed", "source_attempt_id": source, "source": {"parent_sid": "parent"}}
+        route = {"route_id": offer["route_id"], "route_hash": pending["route_hash"], "capability": "unit"}
+        closed = {"terminal_gate_proven": False, "autoclose": {"reason": "fixture"}}
+        with mock.patch("dispatch_replacement.unit_capacity_pause", return_value=pending) as eligible, \
+                mock.patch("session_identity.identity", return_value=SimpleNamespace(known=True, session_id="parent")), \
+                mock.patch("route_authority.owns", return_value=True):
+            armed = self.arm(offer)
+            with mock.patch.object(C, "_record_runner_alive", return_value=True):
+                self.assertTrue(C.pending_capacity_resume(self.jobs, self.route, route, closed))
+            eligible.return_value = None
+            self.assertFalse(C.pending_capacity_resume(self.jobs, self.route, route, closed))
+            C.run(Path(armed["record"]), now=lambda: RETRY_EPOCH + C.SLACK_SECONDS,
+                  call=mock.Mock(side_effect=AssertionError("unit no longer pending")), follow=lambda _: None)
+            self.assertEqual(json.loads(Path(armed["record"]).read_text())["notice"],
+                             "skipped-unit-no-longer-pending")
 
     def test_the_record_names_the_paused_harness_attempt_and_usage_state(self):
         armed = self.arm({**PAUSE, "harness": "claude", "source_attempt_id": "att-dead",
@@ -503,7 +586,7 @@ class RunTest(unittest.TestCase):
                     clock[0] += seconds
                 with mock.patch.object(Q, "attempt_model", return_value="gpt-x"), \
                      mock.patch.object(Q, "usage_states", return_value={"codex": "ok" if ok else "limited(later)"}), \
-                     mock.patch.object(C, "_notify", side_effect=lambda rec, rcp, capped=False: notices.append((rec, capped))):
+                     mock.patch.object(C, "_notify", side_effect=lambda rec, rcp, capped=False, env=None: notices.append((rec, capped))):
                     C.run(path, sleep=sleep, now=lambda: clock[0], cleared=C._cleared,
                           call=lambda argv, **kw: starts.append(clock[0]) or done)
                 self.assertEqual(len(starts), 1)
@@ -595,6 +678,31 @@ class ReceiptAndNoticeTest(unittest.TestCase):
         self.assertEqual((result["state"], result["retry_at"]), ("waiting-capacity", armed["resume_at"]))
         with mock.patch.object(C, "arm", return_value=None):
             self.assertEqual(work_start._arm_capacity_resume(dict(pause), "/r", "/j"), pause)   # unarmed: unchanged
+
+    def test_unarmed_frame_replacement_requires_receipt_inspection(self):
+        import work_start
+        pause = {"state": "needs-attention", "reason": "replacement-launch-not-started",
+                 "required_action": "resume-later", "parent_next": "bounded-wait"}
+        with mock.patch.object(C, "arm", return_value=None):
+            result = work_start._arm_capacity_resume(pause, "/r", "/j")
+        self.assertEqual((result["required_action"], result["parent_next"], result["parent_next_command"]),
+                         ("inspect-preparation", "inspect-receipt", ""))
+        self.assertIn("will not restart automatically", result["next_step"])
+
+    def test_frame_and_unit_recheck_notice_does_not_claim_restart(self):
+        record = {"route_id": "rt-probe", "jobs": "/tmp/jobs", "route_file": "/tmp/route",
+                  "retry_at": "2026-10-07T12:00:00Z", "cause": "launch-not-started"}
+        with mock.patch("session_identity.identity", return_value=SimpleNamespace(
+                known=True, harness="codex", session_id="sid-test")), \
+             mock.patch("session_notice.notify") as notify:
+            for reason in ("frame-outcome-needs-inspection", "unit-outcome-needs-inspection"):
+                C._notify(record, {"state": "needs-attention", "reason": reason,
+                    "parent_next": "compose", "parent_next_command": "compose-fixture"})
+                text = notify.call_args.kwargs["text"]
+                self.assertIn("replacement did not restart", text)
+                self.assertNotIn("started again", text)
+                if reason.startswith("unit-"):
+                    self.assertIn("compose-fixture", text)
 
     def test_a_start_budget_resume_receipt_ends_the_turn_instead_of_asking_for_a_report(self):
         import work_start

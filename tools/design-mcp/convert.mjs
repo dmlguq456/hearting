@@ -11,6 +11,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { launch, unavailable } from "./browser.mjs";
 
 const [, , cmd, input, ...rest] = process.argv;
 if (!cmd || !input) {
@@ -71,8 +72,7 @@ async function doBundle() {
 }
 
 async function doPdf() {
-  const { chromium } = await import("playwright");
-  const b = await chromium.launch();
+  const b = await launch();
   const p = await b.newPage();
   await p.goto("file://" + inPath, { waitUntil: "load" });
   const dest = path.resolve(out || inPath.replace(/\.html?$/i, ".pdf"));
@@ -82,12 +82,11 @@ async function doPdf() {
 }
 
 async function doPptx() {
-  const { chromium } = await import("playwright");
   let pptxgen;
   try { pptxgen = (await import("pptxgenjs")).default; }
-  catch { console.error("pptxgenjs missing. Run npm i pptxgenjs in this design-mcp package."); process.exit(2); }
+  catch (cause) { console.error(unavailable(cause).message); process.exit(2); }
 
-  const b = await chromium.launch();
+  const b = await launch();
   const p = await b.newPage();
   await p.setViewportSize({ width: 1920, height: 1080 });
   await p.goto("file://" + inPath, { waitUntil: "load" });

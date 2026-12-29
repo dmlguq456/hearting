@@ -108,8 +108,9 @@ class RetainedReviewTest(unittest.TestCase):
             blocked["completed_counts"]["scientific_levels"] = 1
         self.evidence.write_text(json.dumps(blocked))
         self.register("att-retained-rejected", harness, "BLOCKED", self.report)
-        # Seed the historical writer defect, not a new permitted production path.
-        with mock.patch("codex_dispatch_terminal.artifact_declared_verdict", return_value="unstated"), \
+        # Seed the historical writer defect (a BLOCKED report recorded as a PASS), not a new permitted
+        # production path: today's writer refuses both that verdict and one it cannot read.
+        with mock.patch("codex_dispatch_terminal.artifact_declared_verdict", return_value="PASS"), \
              mock.patch("review_source_subject.marker_subject",return_value=None):
             R.complete_node(self.route, self.node, self.node["id"], self.evidence, self.f.jobs, "att-retained-rejected")
         D.reconcile_attempt_terminal(self.f.jobs, "att-retained-rejected", "dead-worker-blocked",

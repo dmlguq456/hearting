@@ -515,6 +515,7 @@ def _decode_tfrecord(raw, path, *, with_offset=False):
             break
         if len(raw) - offset < length + 4:
             warnings.append("tfevents-partial-record")
+            offset = start  # the next pass reads this record from its beginning
             break
         payload = raw[offset:offset + length]
         data_crc = struct.unpack("<I", raw[offset + length:offset + length + 4])[0]

@@ -3,14 +3,17 @@
 The host (this checkout's, or an older release's from git) runs a synthetic native with a
 private HOME; no model, user pane or account is used. The native acts as its harness does:
 lifecycle events over the shell socket, its composer painted as the readiness reader expects,
-the real Claude UserPromptSubmit hooks (or OpenCode's plugin receive helper) on every prompt it
-takes, and local commands (``/model``) that open and close a menu with no prompt event (OpenCode's
-``/models`` paints the real dialog of ``fixtures/opencode-2.0.32-dialogs``). ``ARI_NATIVE_MODE`` makes
+the real Claude UserPromptSubmit hooks (or OpenCode's plugin receive helper, run as OpenCode 2.0
+runs its plugin: in a shared service process outside the native's tree, ``OPENCODE_SERVICE``) on
+every prompt it takes, and local commands (``/model``) that open and close a menu with no prompt
+event (OpenCode's ``/models`` paints the real dialog of ``fixtures/opencode-2.0.32-dialogs``; its ``/new`` goes back to the home
+route with a deselect). ``ARI_NATIVE_MODE`` makes
 it slow to call back after an Enter (``slow``) or slow to paint a key (``lag``). It reads its keys as a
 terminal app does: cursor keys, focus and mouse reports and the terminal's own replies are taken without a
 paint, and Up on an empty composer brings back the last prompt. ``ARI_NATIVE_MOUSE`` makes it turn on mouse
 reporting, and a ``bgshell`` prompt ends its turn as Claude does while a background shell still runs
-(session record ``shell``). The obligation runner's own pass is called in-process, so a suite owns every
+(session record ``shell``); a ``bgworkflow`` prompt ends it as Claude does while dynamic workflows it
+started still run (the record keeps the ``busy`` its start wrote). The obligation runner's own pass is called in-process, so a suite owns every
 process it starts.
 """
 import contextlib
@@ -51,11 +54,13 @@ def record(status,waiting=None):
     with open(path+'.tmp','w') as f:f.write(json.dumps({'pid':os.getpid(),'procStart':start_of(os.getpid()),'sessionId':sid,
         'status':status,**({'waitingFor':waiting} if waiting else {}),'statusUpdatedAt':int(time.time()*1000)}))
     os.replace(path+'.tmp',path)
-def event(kind):
+def event(kind,keep=False):
     import socket
-    record('busy' if kind=='prompt' else 'idle')
+    if not keep:record('busy' if kind=='prompt' else 'idle')
     request={'op':'event','event':kind,'harness':harness,'sid':sid,'pid':os.getpid(),'start':start_of(os.getpid()),
              'token':os.environ['HEARTING_SHELL_TOKEN'],'seq':time.monotonic_ns()//1000}
+    if kind=='start' and os.environ.get('ARI_CODEX_MODEL'):
+        request['native_model']=os.environ['ARI_CODEX_MODEL']
     with socket.socket(socket.AF_UNIX) as channel:
         channel.settimeout(5);channel.connect(os.environ['HEARTING_SHELL_SOCKET'])
         channel.sendall((json.dumps(request)+'\n').encode());channel.recv(8192)
@@ -71,7 +76,9 @@ def dialog_screen():
     size=os.get_terminal_size(0)
     path=os.path.join(root,'utilities','fixtures','opencode-2.0.32-dialogs',os.environ.get('ARI_DIALOG_SCREEN','models-120x50.txt'))
     rows=open(path,encoding='utf-8').read().rstrip('\n').split('\n')[-size.lines:]
-    return '\r\n'.join(row[:size.columns-1] for row in rows)
+    # Its search line takes the caret from the composer, as the real dialog's does.
+    at=next((n for n,row in enumerate(rows) if 'Search' in row),0)
+    return '\r\n'.join(row[:size.columns-1] for row in rows)+'\x1b[%d;%dH'%(at+1,rows[at].find('Search')+1)
 sized=None
 def fill():
     # `ARI_NATIVE_FILL=dense`: every row above the composer filled to the width, as a busy transcript
@@ -89,40 +96,92 @@ def fill():
     rows=['\u2500'*size.columns if n%3==0 else '\ud55c\uae00'*(size.columns//4) if n%3==1
           else '\x1b[2m'+('dim transcript '*size.columns)[:size.columns]+'\x1b[22m' for n in range(size.lines-5)]
     return ''.join(row+'\r\n' for row in rows)
+def caret(draft,margin):
+    # Its rows, the caret saved after the last one or, after Ctrl-A (`home`), before it.
+    *above,row=draft.split('\n')
+    return ''.join(line+'\r\n'+margin for line in above)+('\x1b7'+row if home else row+'\x1b7')
+stashed='';home=False
+def notice():
+    # A background task's end starts a turn the person did not send (Claude's task notification).
+    global last
+    event('prompt');last='DONE_NOTICE';paint(draft);event('stop')
 def paint(draft=''):
+    # The caret stays right after the draft, as in the three real composers (`\x1b7` ... `\x1b8`).
     if menu and harness=='opencode':
         print('\x1b[2J\x1b[H'+dialog_screen(),end='',flush=True);return
     if menu:
         # A local command's menu (`/model`): a form, never a composer.
-        box='Select model\r\n  1. Default\r\n  2. Synthetic\r\nEnter to select \u00b7 Esc to cancel\r\n'
+        if os.environ.get('ARI_CODEX_MODEL'):
+            title='Select Model and Effort' if last=='/model' else 'Session Status'
+            box=f'  \x1b[1m{title}\x1b[22m\r\n\r\n› 1. Synthetic\r\n\r\n  enter default · s session · esc back\r\n'
+        else:box='Select model\r\n  1. Default\r\n  2. Synthetic\r\nEnter to select \u00b7 Esc to cancel\r\n'
     elif harness=='claude':
         # `ARI_NATIVE_SUGGEST`: Claude's dim suggestion in an empty composer (not a draft).
+        # A draft's later rows stand two columns in; the note over the box says that Ctrl-S put one away.
         hint=os.environ.get('ARI_NATIVE_SUGGEST','') if not draft else ''
-        box='\u276f '+draft+('\x1b[2m'+hint+'\x1b[22m' if hint else '')+'\r\n'+'\u2500'*18+'\r\n'
-    elif harness=='codex':box='\u203a '+draft+'\r\n\r\n'
-    else:box='\u2503  '+draft+'\r\n\u2503  Build  synthetic-model\r\n'
-    print('\x1b[2J\x1b[H'+fill()+last+'\r\n'+box,end='',flush=True)
+        box=(' '*30+'draft stashed\r\n'+'\u2500'*18+'\r\n' if stashed else '')+'\u276f '+caret(draft,'  ')+('\x1b[2m'+hint+'\x1b[22m' if hint else '')+'\r\n'+'\u2500'*18+'\r\n'+'\x1b8'
+    elif harness=='codex':
+        hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
+        box='\u203a '+draft+'\x1b7'+hint+'\r\n\r\n'+'\x1b8'
+        if os.environ.get('ARI_CODEX_MODEL'):
+            hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
+            box=f'\x1b[{os.get_terminal_size().lines-2};1H› {draft}\x1b7{hint}\r\n\r\n  {sid}\x1b8'
+        elif os.environ.get('ARI_CODEX_AGENTS'):
+            hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
+            help_row='  ← for agents · ? for shortcuts' if not draft else ''
+            box=f'\x1b[{os.get_terminal_size().lines-3};1H› {draft}\x1b7{hint}\r\n\r\n  {sid}\r\n{help_row}\x1b8'
+    else:box='\u2503  '+caret(draft,'\u2503  ')+'\r\n\u2503  Build  synthetic-model\r\n\x1b8'
+    prefix='\x1b[2J\x1b[H'+fill()
+    if os.environ.get('ARI_CODEX_MODEL') and last.startswith('• '):
+        at=os.get_terminal_size().lines-4-last.count('\n')
+        prefix+=f'\x1b[{at};1H\x1b[2m• \x1b[22m'+last[2:].replace('\n','\r\n')+'\r\n'
+    else:prefix+=last+'\r\n'
+    print(prefix+box,end='',flush=True)
 def run(argv,line,payload=None):
     done=subprocess.run([sys.executable,*argv],input=payload if payload is not None else line,
         capture_output=True,text=True,timeout=30,env=dict(os.environ,AGENT_HOME=root))
     return done.stdout
+def service(argv,line):
+    # OpenCode 2.0 runs its plugin in the shared `opencode serve` service: chat.message's helper is
+    # that service's child, never this TUI's (ARI_OPENCODE_SERVICE: the rig's stand-in's socket).
+    import socket
+    with socket.socket(socket.AF_UNIX) as channel:
+        channel.settimeout(40);channel.connect(os.environ['ARI_OPENCODE_SERVICE'])
+        channel.sendall((json.dumps({'argv':argv,'input':line})+'\n').encode())
+        data=b''
+        while not data.endswith(b'\n'):
+            chunk=channel.recv(65536)
+            if not chunk:break
+            data+=chunk
+    return json.loads(data or b'{}').get('stdout','')
+def tidy_hook(event,payload,*more):
+    # ``ARI_NATIVE_TIDY_HOOKS``: the session-tidy hook Claude runs for a prompt and after a compaction.
+    run([os.path.join(root,'utilities','session_tidy.py'),'hook','--harness',harness,'--event',event,
+         '--session-id',sid,'--cwd',os.getcwd(),*more],'',json.dumps(payload))
 def take(line):
+    if harness=='claude' and os.environ.get('ARI_NATIVE_TIDY_HOOKS'):tidy_hook('prompt',{'prompt':line})
     if harness=='claude':
         # Claude's UserPromptSubmit order: the session sweep, then the peer-message recorder.
         payload=json.dumps({'session_id':sid,'cwd':os.getcwd(),'prompt':line,'hook_event_name':'UserPromptSubmit'})
         return (run([os.path.join(root,'hooks','dispatch-session-sweep.py')],line,payload)
                 +run([os.path.join(root,'hooks','peer-message-record.py'),'prompt'],line,payload))
+    if harness=='codex':return '' # tests supply the exact Codex receive callback after selection
     # The OpenCode plugin's chat.message callback (`spawnPeerNotice`): the same helper and arguments.
     if 'peer-from:' in line or 'runtime-from:' in line or re.search(r'(?m)^— (?:\[[0-9a-f?]{1,2}\]|claude|codex|opencode)( .*)?$',line) or line.lstrip().startswith('↳ '):
-        run([os.path.join(root,'utilities','peer-message.py'),'receive','--from-project',os.path.basename(os.getcwd()),
-             '--to-harness','opencode','--to-session-id',sid],line)
+        service([os.path.join(root,'utilities','peer-message.py'),'receive','--from-project',os.path.basename(os.getcwd()),
+                 '--to-harness','opencode','--to-session-id',sid],line)
     return ''
 menu=False
 def close_menu(word):
     # The menu closes and the composer is empty again; a local command starts no turn, so no
     # prompt or stop callback is sent (Claude's UserPromptSubmit does not run for it either).
     global menu,last
-    menu=False;last=word;record('idle');note(local=word);paint()
+    menu=False;last=word;record('idle');note(local=word)
+    if word=='MODEL_CHOSEN' and os.environ.get('ARI_CODEX_MODEL'):
+        last=os.environ.get('ARI_CODEX_CHOICE_NOTICE','• Model changed to gpt-b high')
+    elif word=='MENU_DISMISSED' and os.environ.get('ARI_CODEX_CANCEL_NOTICE'):
+        last='• Model changed to gpt-b high for Plan mode.'
+    paint()
 tty.setraw(0)
 # `ARI_NATIVE_UNSELECTED`: as OpenCode on its home route, no session is selected until the first
 # prompt's start hook (sent with the prompt, after an `ARI_NATIVE_GATE` a `slow` prompt waits on).
@@ -133,21 +192,24 @@ buffer='';draft='';pasting=False;prompts=0;warmed=False;history=[]
 while True:
     data=os.read(0,65536)
     if not data or data==b'\x03':break
+    if os.environ.get('ARI_CODEX_AGENTS'):note(keys=data.hex())
     buffer+=data.decode(errors='replace')
     while buffer:
         if pasting:
             end=buffer.find('\x1b[201~')
             if end<0:draft+=buffer;buffer='';break
-            draft+=buffer[:end];buffer=buffer[end+6:];pasting=False;paint(draft);continue
+            draft+=buffer[:end].replace('\r','\n');buffer=buffer[end+6:];pasting=False;paint(draft);continue
         if buffer.startswith('\x1b[200~'):pasting=True;buffer=buffer[6:];continue
         if buffer=='\x1b':
             # A lone Esc (its own key, not the start of a sequence) dismisses an open menu.
             buffer=''
             if menu:close_menu('MENU_DISMISSED')
+            # `ARI_NATIVE_ESC_CLEARS`: Esc empties the composer, as Claude's does (`?`, a draft).
+            elif draft and os.environ.get('ARI_NATIVE_ESC_CLEARS'):draft='';paint()
             continue
         if menu:
             char,buffer=buffer[0],buffer[1:]
-            if char=='\r':close_menu('MODEL_CHOSEN')
+            if char=='\r' or char=='s' and os.environ.get('ARI_CODEX_MODEL'):close_menu('MODEL_CHOSEN')
             continue
         if buffer.startswith('\x1b') and len(buffer)<6 and '\x1b[200~'.startswith(buffer):break
         # The terminal's own replies (OSC, DCS strings) are read whole, never as typed text.
@@ -156,6 +218,12 @@ while True:
         if re.match(r'\x1b[\]P_][^\x07]*$',buffer) and len(buffer)<512:break
         key=re.match(r'\x1b\[[0-9;?<>=$]*[A-Za-z~]',buffer)
         if key:
+            if os.environ.get('ARI_CODEX_CLICK_REPLY') and re.match(r'\x1b\[<\d+;\d+;\d+M',key.group()):
+                last='• Model changed to gpt-b high';paint()
+            # `ARI_NATIVE_CLICK_DIALOG`: a mouse press opens the model dialog (the real OpenCode
+            # pane/dialog focus a click can take), painted from its fixture screen.
+            if os.environ.get('ARI_NATIVE_CLICK_DIALOG') and re.match(r'\x1b\[<\d+;\d+;\d+M',key.group()):
+                menu=True;buffer=buffer[key.end():];paint();continue
             # Up on an empty composer brings back the last prompt (a draft, painted).
             if key.group()=='\x1b[A' and not draft and history:
                 if mode=='slow-up':time.sleep(float(os.environ.get('ARI_NATIVE_LAG','4')))
@@ -163,29 +231,84 @@ while True:
             # Any other cursor key, a focus or mouse report or a terminal reply changes nothing on
             # screen: taken, never painted.
             buffer=buffer[key.end():];continue
+        # Alt+letter, and below a control byte that means nothing here or a Backspace with nothing left
+        # of it: taken and never painted, as the real three do over an empty composer (measured 12-23).
+        if re.match(r'\x1b[a-zA-NQ-Z]',buffer):buffer=buffer[2:];continue
         char,buffer=buffer[0],buffer[1:]
+        home=char=='\x01'
+        if home:paint(draft);continue
+        if char=='\x13':   # Claude's Ctrl-S puts the draft away, and gives it back to an empty composer
+            if draft or stashed:
+                if not draft:time.sleep(float(os.environ.get('ARI_NATIVE_BACK_LAG','0')))   # a native that paints it late
+                stashed,draft=(draft,'') if draft else ('',stashed);paint(draft)
+            continue
+        if char<' ' and char not in '\r\n' or char=='\x7f' and not draft:continue
         if char=='\x7f':draft=draft[:-1];paint(draft);continue
         if char!='\r':
             if mode=='lag' and warmed:
                 paint(draft);time.sleep(float(os.environ.get('ARI_NATIVE_LAG','1.5')))
             draft+=char if char>=' ' or char=='\n' else '';paint(draft);continue
-        line,draft=draft,''
+        if stashed and not draft:continue   # an Enter over an empty box sends nothing, so gives nothing back
+        line,draft,stashed=draft,stashed,''   # the person's own Enter gives a put-away draft back
         history.append(line)
+        if line=='bgtask':
+            import threading;threading.Timer(4,notice).start()
         if line=='warm':
             event('prompt');last='DONE_warm';paint();event('stop');warmed=True;continue
         if mode=='slow' and line.startswith('slow'):
             note(taken=line);paint()
             while not os.path.exists(os.environ['ARI_NATIVE_GATE']):time.sleep(0.05)
+        if line=='/compact':   # Claude starts the session anew (its start hook); no turn, no stop callback
+            last='COMPACTED';paint(draft);event('start');note(local=line)
+            if os.environ.get('ARI_NATIVE_TIDY_HOOKS'):tidy_hook('compact',{'summary':'compacted'},'--phase','after')
+            continue
+        if line=='limit':   # a turn a usage limit ended: its prompt callback came, no stop callback does
+            event('prompt');last='LIMIT_REACHED';paint(draft);record('idle');note(local=line);continue
         if line.startswith('/') and harness!='opencode' or line.startswith('/models'):
+            if os.environ.get('ARI_CODEX_MODEL'):last=line
             menu=True;record('waiting','dialog open');note(local=line);paint();continue
+        if harness=='opencode' and line=='/new' and not unselected:
+            # OpenCode's `/new`: back to its home route, no session selected (its TUI plugin's deselect).
+            event('deselect');unselected=True;last='HOME';note(local=line);paint();continue
         prompts+=1
         context=take(line)
         if unselected:unselected=False;event('start')
         event('prompt')
         note(number=prompts,prompt=line,context=context)
-        last='DONE_PROMPT_%d'%prompts;paint();event('stop')
+        last='• Model changed to gpt-b high' if os.environ.get('ARI_CODEX_BODY_REPLY') else 'DONE_PROMPT_%d'%prompts
+        paint(draft)
+        # The turn ended with dynamic workflows still running: Claude leaves the `busy` it wrote at
+        # the turn's start past the stop callback (12-15), a moment after it.
+        if line=='bgworkflow':time.sleep(0.02)
+        event('stop',keep=line=='bgworkflow')
         # The turn ended with a background shell still running: Claude writes `shell`, not `idle`.
         if line=='bgshell':record('shell')
+"""
+
+
+# OpenCode 2.0's shared service, as the native's plugin host: one process outside the window's tree
+# (started by the rig, not by the native or its shell) runs each `chat.message` helper as its own
+# child, with its own environment, never the window's.
+OPENCODE_SERVICE = r"""
+import json,os,socket,subprocess,sys
+path,root=sys.argv[1],sys.argv[2]
+server=socket.socket(socket.AF_UNIX);server.bind(path);server.listen(8)
+while True:
+    channel,_=server.accept()
+    with channel:
+        data=b''
+        while not data.endswith(b'\n'):
+            chunk=channel.recv(65536)
+            if not chunk:break
+            data+=chunk
+        try:
+            request=json.loads(data)
+            done=subprocess.run([sys.executable,*request['argv']],input=request['input'],capture_output=True,
+                                text=True,timeout=30,env=dict(os.environ,AGENT_HOME=root))
+            reply={'stdout':done.stdout}
+        except Exception as error:
+            reply={'error':repr(error)}
+        channel.sendall((json.dumps(reply)+'\n').encode())
 """
 
 
@@ -245,6 +368,7 @@ class ShellRig:
         self.raw = bytearray()
         self.lock = threading.Lock()
         self.process = None
+        self.service = None
         self.master = None
         self.binding = None
 
@@ -253,16 +377,19 @@ class ShellRig:
 
         ``selected=False`` (a native started with ``ARI_NATIVE_UNSELECTED``): stop at the seat's
         unselected attachment (``sid="-"``), before any key or turn."""
+        self.test.addCleanup(self.stop)
+        env = dict(self.env)
+        if self.harness == "opencode":
+            env["ARI_OPENCODE_SERVICE"] = self._start_service()
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
         command = [sys.executable, str(self.entry), self.harness, sys.executable, str(self.test.root / "native.py"),
                    self.harness, SID, str(ROOT), str(self.log)]
-        self.process = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=self.env,
+        self.process = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=env,
                                         cwd=self.test.root / "project", start_new_session=True, close_fds=True)
         os.close(slave)
         self.master = master
         threading.Thread(target=self._drain, daemon=True).start()
-        self.test.addCleanup(self.stop)
         self.wait_for(b"READY", "the native never painted")
         if not selected:
             self.binding = self.wait(lambda: next((row for row in self.session_shell.bindings(
@@ -275,6 +402,17 @@ class ShellRig:
         if idle:
             self.wait(self.idle_empty, "the window never became idle with an empty composer")
         return self
+
+    def _start_service(self):
+        """OpenCode 2.0's shared plugin service for this window: the rig's child, never the window's."""
+        script, socket_path = self.directory / "service.py", self.directory / "service.sock"
+        script.write_text(OPENCODE_SERVICE)
+        self.service = subprocess.Popen([sys.executable, str(script), str(socket_path), str(ROOT)],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        env=self.env, cwd=self.test.root / "project", start_new_session=True,
+                                        close_fds=True)
+        self.wait(socket_path.exists, "the OpenCode service never listened", timeout=10)
+        return str(socket_path)
 
     @property
     def session_shell(self):
@@ -344,6 +482,11 @@ class ShellRig:
         return [row["local"] for row in self.notes() if "local" in row]
 
     def stop(self):
+        service, self.service = self.service, None
+        if service is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(service.pid, signal.SIGKILL)
+            service.wait(timeout=10)
         if self.process is None:
             return
         process, self.process = self.process, None

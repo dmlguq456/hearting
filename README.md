@@ -11,7 +11,7 @@
 <p align="center"><strong>Different agents. A consistent way of working.</strong></p>
 
 <p align="center">
-<strong>Your way.</strong> Before work you ask for starts it confirms what you meant. What you corrected and decided is remembered and offered to your next sessions, on any of the three agents (Claude Code, Codex, OpenCode).<br>
+<strong>Your way.</strong> Before work you ask for starts, it confirms what you meant. What you corrected and decided is remembered and offered to your next sessions, on any of the three agents (Claude Code, Codex, OpenCode).<br>
 <strong>The same everywhere.</strong> Hearting is a layer on top of all three, so the work runs with the same requests, stages, and checks.<br>
 <strong>Across sessions, in view.</strong> Sessions on Claude Code, Codex, and OpenCode hand work to each other, and any session can start workers on any of them. Every step shows in the panel and in Fleet (a terminal view of all your sessions), so you can correct it at any point.<br>
 <strong>Sound fundamentals, your own way.</strong> Hearting holds to the fundamentals each field agrees on and leaves the rest to you.
@@ -36,7 +36,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/fleet/seat.png" alt="A Claude Code session in project web-api, session [4f]. On the left an illustrative conversation: a request for a rate limit, the intent card, Proceed, the route line, and a partial report from session [b2]. On the right the Hearting panel: project and Git state with the STATUS button, model Opus 5.5 xhigh and context 46%, the title Rate limiting and what it is doing now; the route box with the Rate limiting route (code(standard) in blue, its time at the right end of the first line) at 2/4 execute: its owner with a context gauge row and what it is doing now, and the execute worker in a box under the stage text, with its own context row and what it is doing now, under the dispatch rule, and, under the request rule, the peer request Test run to [b2] at a partial answer; MESSAGES with a reply from [b2] and a note to [9c]; MEM with a project decision, a global lesson, and a correction; RESOURCES with one row for each of the two hosts: its busy GPUs and the sessions that hold them, the top GPU use, CPU and memory; USAGE with Claude, Codex, and OpenCode; and on the window's last line the working folder and hearting v4.46.0." width="100%">
+  <img src="docs/fleet/seat.png" alt="A Claude Code session in project web-api, session [4f]. On the left an illustrative conversation: a request for a rate limit, the intent card, Proceed, the route line, and a partial report from session [b2]. On the right the Hearting panel: project and Git state with the STATUS button, model Opus 5.5 xhigh and context 46%, the title Rate limiting and what it is doing now; the route box with the Rate limiting route (code(standard) in blue, its time at the right end of the first line) at 2/4 execute: its owner with a context gauge row and what it is doing now, and the execute worker in a box under the stage text, with its own context row and what it is doing now, under the dispatch rule, and, under the request rule, the peer request Test run to [b2] at a partial answer; MESSAGES with a reply from [b2] and a note to [9c]; MEM with a project decision, a global lesson, and a correction; RESOURCES with one row for each of the two hosts: its busy GPUs and the sessions that hold them, the top GPU use, CPU and memory; USAGE with Claude, Codex, and OpenCode; and on the window's last line the working folder and the hearting version." width="100%">
 </p>
 <p align="center"><sub>Session <code>[4f]</code> at work, with its Hearting panel on the right. A route is the staged work this session started. Demo data; the conversation is illustrative.</sub></p>
 
@@ -69,7 +69,7 @@ layout, and per-runtime details are in
 [docs/session-panel.md](docs/session-panel.md).
 
 <p align="center">
-  <img src="docs/fleet/panel.png" alt="Session [4f]'s window in project web-api with the STATUS button on its REPO row pressed: the project status document in a popup in the middle of the window, with the one line, the decisions needed, what is next, and what closed recently; behind it the conversation and the panel in gray, and on the popup's bottom line STATUS, NOW, ROUTE, and MESSAGES. On the window's last line the working folder and hearting v4.46.0." width="100%">
+  <img src="docs/fleet/panel.png" alt="Session [4f]'s window in project web-api with the STATUS button on its REPO row pressed: the project status document in a popup in the middle of the window, with the one line, the decisions needed, what is next, and what closed recently; behind it the conversation and the panel in gray, and on the popup's bottom line STATUS, NOW, ROUTE, and MESSAGES. On the window's last line the working folder and the hearting version." width="100%">
 </p>
 <p align="center"><sub><b>STATUS pressed</b> — the project's status document opens whole in a popup; the rest goes gray. Demo data.</sub></p>
 
@@ -132,18 +132,18 @@ the machine and every worker Hearting dispatched from them: whether each one is
 running, stuck, or waiting for you.
 
 <p align="center">
-  <img src="docs/fleet/overview.png" alt="Fleet's OVERVIEW at the same moment: eight sessions in four projects across Claude Code, Codex, and OpenCode. Session [4f] runs Rate limiting at 46%, the Codex session [b2] runs the Test run for [4f] with 31 of 40 suites passing, and [9c] waits for an answer; below, the two open routes with their stage lines, staged 2/4 execute and staged 2/4 eval-asr." width="100%">
+  <img src="docs/fleet/overview.png" alt="Fleet's OVERVIEW at the same moment: eight sessions in four projects across Claude Code, Codex, and OpenCode. Session [4f] runs Rate limiting at 46%, the Codex session [b2] owes [4f] the rest of a half-answered request, [d1] supervises [e8] right under it, and [9c] waits for an answer; below, the two open routes with their stage lines, staged 2/4 execute and staged 2/4 eval-asr." width="100%">
 </p>
 <p align="center"><sub>Fleet's OVERVIEW at the same moment: every session on the machine, by project.</sub></p>
 
 | Screen | What it tells you |
 |---|---|
-| **OVERVIEW** | Every session, grouped by project, with each project's open requests, questions waiting for you, and latest result. Each session shows runtime, model, context left, what it is doing now, and its age; expand it for your last input and the messages it received. |
+| **OVERVIEW** | Every session, grouped by project, with each project's open requests, questions waiting for you, and latest result. Each session shows runtime, model, context left, what it is doing now, and its age. A supervised session stands under its supervisor, and `LINK` names the most pressing open relation: `→` a request it waits on, `←` one it owes, `⚑` a session it watches, with `+N` for the rest (a narrow window leaves `LINK` out first). Expand a session for your last input and the messages it received. |
 | **ROUTES** | Each request: who does it now and where it stands (`code(quick)` when its owner does it alone, or `code(standard) · staged 3/7: execute` for one worker per stage), with the workers running under it. |
 | **QUESTIONS** | Every agent waiting for your answer or approval, since when, and how to answer. Answer from Fleet when the runtime offers a reply path; otherwise Fleet points you to the session. |
 | **RESOURCES** | CPU, memory, and per-GPU use on this machine and any configured hosts, with the session that owns each GPU process. |
 | **PEERS** | The sessions linked by messages, requests, supervision, or a handover, and the newest link of each kind. |
-| **Others** | HISTORY, MEMORY, MODELS · SYSTEM. Select a project for its status, open work, routes, and results. |
+| **Others** | HISTORY; MODELS · MEMORY · SYSTEM on the last row of the left column. RESOURCES opens from its block above that row, and **Tab** walks through every screen. Select a project for its status, open work, routes, and results. |
 
 <table>
   <tr>
@@ -279,16 +279,24 @@ this on small demo files with measured times.
 ```bash
 hearting runtime status --runtime all   # active release, freshness, and whether a session must restart
 hearting update                         # stage and verify a release, switch, roll back on failure
+hearting connect                        # which agent CLIs get work, and Herdr: installed, signed in, connected
 hearting config status                  # every user-owned config file and its state
 hearting session shell status           # whether new terminals open with the panel
+hearting session recovery list           # saved Herdr layouts other hosts published (restore: see core/references/herdr-host-recovery.md)
 ```
 
 An update does not reload instructions in sessions that are already open;
 `runtime status` says whether each runtime needs a re-invocation, a new
-session, or a restart. To pin a release or skip scheduled checks, use that
-release's installer with `--no-auto-update`. The checksum detects transfer or
-asset corruption; publisher authenticity rests on this repository's GitHub
-Releases over HTTPS, and there is no separate signature.
+session, or a restart. The daily check follows the latest release. To pin a
+release or skip scheduled checks, use that release's installer with
+`--no-auto-update`; `hearting update --version <tag>` also pins a release.
+`hearting update --version latest` follows new releases again; an install from
+an earlier installer, which pinned its own release, needs it once. On macOS, an
+install from v4.105.2 or earlier needs `hearting update` run by hand twice: its
+daily check ran as a throttled background job that could not finish an update,
+and the second run registers it again as a standard job. The checksum
+detects transfer or asset corruption; publisher authenticity rests on this
+repository's GitHub Releases over HTTPS, and there is no separate signature.
 
 ## Artifacts and memory
 
@@ -299,7 +307,8 @@ worktree of the project. Planned work uses one cycle folder in
 requests; small direct changes and automatic turn records go to one daily
 journal per campaign (`journals/YYYY-MM-DD.md`). A saved record does not mean
 tests passed. `hearting reports` lists recent results, `hearting open <number
-or words>` opens one, and `hearting view` serves a local viewer. Do not delete
+or words>` opens one, and `hearting view` serves a local viewer;
+`hearting show <page>` is how agents hand you an HTML page. Do not delete
 `.agent_reports/` to unblock a task; the next stage reads the evidence it
 holds.
 
@@ -430,6 +439,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 | First task, common questions, contributing | [QUICKSTART.md](docs/QUICKSTART.md), [FAQ.md](docs/FAQ.md), [CONTRIBUTING.md](CONTRIBUTING.md) |
 | The session panel: keys, settings, layouts, per-runtime details | [docs/session-panel.md](docs/session-panel.md) |
 | How the parts fit together | [MANUAL.md](docs/MANUAL.md) |
+| User manual, in Korean | [MANUAL.ko.md](docs/MANUAL.ko.md) |
 | Installation and runtime projections | [INSTALL_LAYOUT.md](docs/INSTALL_LAYOUT.md) |
 | Releases and versioning | [RELEASE_POLICY.md](docs/RELEASE_POLICY.md) |
 | Capabilities and roles | [capabilities/README.md](capabilities/README.md), [roles/README.md](roles/README.md), [roles/MODES.md](roles/MODES.md) |

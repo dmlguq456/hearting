@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import datetime
+import hashlib
 import json
 import os
 import signal
@@ -33,8 +34,11 @@ sys.path.insert(0, str(ROOT.parent / "tools"))
 from fixture_processes import unique_attempt_id  # noqa: E402
 
 
-def controlled_proc_root(root, processes):
-    """Keep live fixture PID data while placing ancestry behind a test root."""
+def controlled_proc_root(root, processes, parent_name="probe-fixture-root"):
+    """Keep live fixture PID data while placing ancestry behind a test root.
+
+    `parent_name` names that root (for example `sshd-session`, a live connection).
+    """
     proc_root = root / "proc"
     proc_root.mkdir()
     fixture_parent_pid = 2_000_000_000
@@ -46,31 +50,148 @@ def controlled_proc_root(root, processes):
     parent_fields = ["S", "0", str(os.getpgrp())] + ["0"] * 17
     parent_fields[19] = "1"
     (parent / "stat").write_text(
-        f"{fixture_parent_pid} (probe-fixture-root) {' '.join(parent_fields)}\n",
+        f"{fixture_parent_pid} ({parent_name}) {' '.join(parent_fields)}\n",
         encoding="utf-8",
     )
     uid = os.geteuid()
     (parent / "status").write_text(
-        f"Name:\tprobe-fixture-root\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+        f"Name:\t{parent_name}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
         encoding="utf-8",
     )
     (parent / "environ").write_bytes(b"")
     (parent / "cmdline").write_bytes(b"")
-    (parent / "comm").write_text("probe-fixture-root\n", encoding="utf-8")
+    (parent / "comm").write_text(parent_name + "\n", encoding="utf-8")
 
+    fixture_pids = {str(process.pid) for process in processes}
     for process in processes:
         live = Path("/proc") / str(process.pid)
         raw_stat = (live / "stat").read_text(encoding="utf-8")
         prefix, suffix = raw_stat.rsplit(")", 1)
         fields = suffix.split()
-        fields[1] = str(fixture_parent_pid)
+        # A fixture's own fixture parent stays its parent; any other parent is fenced.
+        if fields[1] not in fixture_pids:
+            fields[1] = str(fixture_parent_pid)
         fixture = proc_root / str(process.pid)
         fixture.mkdir()
         (fixture / "stat").write_text(
             prefix + ") " + " ".join(fields) + "\n", encoding="utf-8")
         for name in ("status", "environ", "cmdline", "comm"):
             (fixture / name).symlink_to(live / name)
+        with contextlib.suppress(OSError):
+            (fixture / "exe").symlink_to(os.readlink(live / "exe"))
     return proc_root
+
+
+def proc_net_endpoint(address, port):
+    import socket
+    return "%08X:%04X" % (int.from_bytes(socket.inet_aton(address), "little"), port)
+
+
+def write_ssh_client(proc_root, environ, client, server, *, pid=4321, inode=9101,
+                     control_master=False):
+    """A local `ssh` client in a synthetic procfs: one established TCP socket.
+
+    `control_master` gives it the Unix listener an OpenSSH ControlMaster holds.
+    """
+    entry = proc_root / str(pid)
+    (entry / "fd").mkdir(parents=True)
+    (proc_root / "net").mkdir(exist_ok=True)
+    fields = ["S", "1", str(pid), str(pid), "0", "-1"] + ["0"] * 13 + ["777"]
+    (entry / "stat").write_text("%d (ssh) %s\n" % (pid, " ".join(fields)), encoding="ascii")
+    uid = os.geteuid()
+    (entry / "status").write_text("Name:\tssh\nUid:\t%d\t%d\t%d\t%d\n" % ((uid,) * 4),
+                                  encoding="ascii")
+    (entry / "comm").write_text("ssh\n", encoding="ascii")
+    (entry / "cmdline").write_bytes(b"ssh\0gpu-host\0")
+    (entry / "environ").write_bytes(b"\0".join(
+        ("%s=%s" % item).encode() for item in environ.items()) + b"\0")
+    (entry / "fd" / "3").symlink_to("socket:[%d]" % inode)
+    (proc_root / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
+        "   uid  timeout inode\n"
+        "   0: %s %s 01 00000000:00000000 00:00000000 00000000  %d        0 %d\n"
+        % (proc_net_endpoint(*client), proc_net_endpoint(*server), uid, inode),
+        encoding="ascii")
+    unix = "Num       RefCount Protocol Flags    Type St Inode Path\n"
+    if control_master:
+        (entry / "fd" / "4").symlink_to("socket:[%d]" % (inode + 1))
+        unix += "0000000000000000: 00000002 00000000 00010000 0001 01 %d /tmp/cm\n" % (inode + 1)
+    (proc_root / "net" / "unix").write_text(unix, encoding="ascii")
+
+
+def write_proc_process(proc_root, pid, comm, *, parent=1, environ=None, fds=(), children=()):
+    """One process of this user in a synthetic procfs; `fds` are readlink targets from fd 0."""
+    entry = proc_root / str(pid)
+    (entry / "fd").mkdir(parents=True)
+    fields = ["S", str(parent), str(pid), str(pid), "0", "-1"] + ["0"] * 13 + [str(700 + pid % 97)]
+    (entry / "stat").write_text("%d (%s) %s\n" % (pid, comm, " ".join(fields)), encoding="ascii")
+    uid = os.geteuid()
+    (entry / "status").write_text("Name:\t%s\nUid:\t%d\t%d\t%d\t%d\n" % ((comm,) + (uid,) * 4),
+                                  encoding="ascii")
+    (entry / "comm").write_text(comm + "\n", encoding="ascii")
+    (entry / "cmdline").write_bytes(comm.encode() + b"\0")
+    (entry / "environ").write_bytes(b"\0".join(
+        ("%s=%s" % item).encode() for item in (environ or {}).items()) + b"\0")
+    for number, target in enumerate(fds):
+        (entry / "fd" / str(number)).symlink_to(target)
+    if children:
+        task = entry / "task" / str(pid)
+        task.mkdir(parents=True)
+        (task / "children").write_text(" ".join(map(str, children)) + " ", encoding="ascii")
+
+
+def write_proc_net(proc_root, tcp=(), unix=()):
+    """`tcp` rows are (client, server, inode); `unix` rows are (inode, listening)."""
+    (proc_root / "net").mkdir(parents=True, exist_ok=True)
+    uid = os.geteuid()
+    (proc_root / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
+        "   uid  timeout inode\n" + "".join(
+            "   0: %s %s 01 00000000:00000000 00:00000000 00000000  %d        0 %d\n"
+            % (proc_net_endpoint(*client), proc_net_endpoint(*server), uid, inode)
+            for client, server, inode in tcp), encoding="ascii")
+    (proc_root / "net" / "unix").write_text(
+        "Num       RefCount Protocol Flags    Type St Inode Path\n" + "".join(
+            "0000000000000000: 00000002 00000000 %s 0001 %s %d\n"
+            % ("00010000" if listening else "00000000", "01" if listening else "03", inode)
+            for inode, listening in unix), encoding="ascii")
+
+
+def write_ssh_proxy_client(proc_root, ssh_environ, proxy_environ, client, server, *,
+                           ssh_pid=4321, proxy_pid=4322, inode=9101, control_master=False,
+                           proxy_uid=None, proxy_parent=None,
+                           proxy_argv=(b"/usr/bin/sss_ssh_knownhostsproxy", b"-p", b"1689",
+                                       b"gpu-host")):
+    """An `ssh` client whose ProxyCommand child holds the TCP transport.
+
+    The ssh keeps only pipes; its direct child (by default the
+    `sss_ssh_knownhostsproxy` a host-wide `ProxyCommand` starts) holds the one
+    established socket. `proxy_parent` rewrites the child's stat parent and
+    `proxy_uid` its owner; `control_master` gives the ssh a Unix listener.
+    """
+    write_ssh_client(proc_root, ssh_environ, client, server, pid=ssh_pid, inode=inode,
+                     control_master=control_master)
+    (proc_root / str(ssh_pid) / "fd" / "3").unlink()
+    (proc_root / str(ssh_pid) / "fd" / "3").symlink_to("pipe:[%d]" % (inode + 10))
+    task = proc_root / str(ssh_pid) / "task" / str(ssh_pid)
+    task.mkdir(parents=True)
+    (task / "children").write_text("%d " % proxy_pid, encoding="ascii")
+    entry = proc_root / str(proxy_pid)
+    (entry / "fd").mkdir(parents=True)
+    parent = ssh_pid if proxy_parent is None else proxy_parent
+    fields = ["S", str(parent), str(ssh_pid), str(ssh_pid), "0", "-1"] + ["0"] * 13 + ["778"]
+    comm = os.path.basename(proxy_argv[0].decode())[:15]
+    (entry / "stat").write_text("%d (%s) %s\n" % (proxy_pid, comm, " ".join(fields)),
+                                encoding="ascii")
+    uid = os.geteuid() if proxy_uid is None else proxy_uid
+    (entry / "status").write_text("Name:\t%s\nUid:\t%d\t%d\t%d\t%d\n" % ((comm,) + (uid,) * 4),
+                                  encoding="ascii")
+    (entry / "comm").write_text(comm + "\n", encoding="ascii")
+    (entry / "cmdline").write_bytes(b"\0".join(proxy_argv) + b"\0")
+    (entry / "environ").write_bytes(b"\0".join(
+        ("%s=%s" % item).encode() for item in proxy_environ.items()) + b"\0")
+    (entry / "fd" / "0").symlink_to("pipe:[%d]" % (inode + 11))
+    (entry / "fd" / "3").symlink_to("socket:[%d]" % inode)
 
 
 def terminate_and_reap(process, timeout=2):
@@ -416,6 +537,41 @@ class RunGPUObservationTest(unittest.TestCase):
         meta = json.loads((self.run_root / receipt["run_id"] / "meta.json").read_text())
         self.assertEqual(meta["provenance"]["session"], receipt["provenance"]["session"])
         return receipt["provenance"]["session"], launch.call_args.kwargs["input"]
+
+    def test_a_run_started_with_an_output_folder_fills_its_public_record_once_it_is_there(self):
+        import gpu_leases
+        import resource_progress
+        base = self.run_root.parent.resolve()
+        args = self.module.parse_argv(
+            ["run", "here", "--cwd", str(base), "--output-dir", "log/curves", "--json", "--", "true"])
+        output, notes = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_ARTIFACT_ROOT": str(base / "artifacts")}, clear=True), \
+                mock.patch.object(gpu_leases, "state_path", return_value=base / "gpu-leases.json"), \
+                mock.patch.object(self.module, "load_config", return_value=self.config), \
+                mock.patch.object(self.module, "_run_gpu_observation", return_value={}), \
+                mock.patch.object(self.module, "remote", return_value=subprocess.CompletedProcess(
+                    [], 0, '{"gpus": null}', "")), \
+                mock.patch.object(self.module, "_launcher_provenance", return_value={}), \
+                mock.patch.object(self.module, "_launcher_route", return_value=None), \
+                mock.patch.object(self.module, "_spawn_completion_watch", return_value=False), \
+                mock.patch("sys.stdout", output), mock.patch("sys.stderr", notes):
+            self.assertEqual(self.module.cmd_run(args), 0)
+        self.assertNotIn("--output-dir", notes.getvalue())           # declared: no note about declaring one
+        run_dir = self.run_root / json.loads(output.getvalue())["run_id"]
+        meta = json.loads((run_dir / "meta.json").read_text())
+        folder = base / "log" / "curves"                 # relative to --cwd, and not there yet
+        self.assertEqual(meta["output_dir"], str(folder))
+
+        def observe(now):
+            with mock.patch.object(resource_progress, "_observation_state_path", return_value=base / "state.json"):
+                self.module._observe_compute_experiment(meta, run_dir, now)
+            record = resource_progress.read_public_run_record(base / "artifacts", meta["run_id"])
+            return record["output_dir_state"], record["output_dir_reason"], record["output_dir"]
+        now = time.time()
+        self.assertEqual(observe(now), ("unknown", "declared-unresolved", None))
+        (folder / "logs").mkdir(parents=True)
+        (folder / "logs" / "epochs.jsonl").write_text('{"epoch":1,"split":"valid","losses":{"L_se":-8.0}}\n')
+        self.assertEqual(observe(now + 61), ("present", None, str(folder)))
 
     def test_clear_alias_conflict_records_and_exports_the_route_writer_session(self):
         tools = str(ROOT.parent / "tools")
@@ -1120,6 +1276,75 @@ class ComputeHostsTest(unittest.TestCase):
             self.assertEqual(module.cmd_runs(SimpleNamespace(limit=10, host=None, json=True)), 0)
         self.assertEqual(output.getvalue().strip(), "[]")
 
+    def test_runs_orders_by_creation_time_before_limit(self):
+        module = load_module()
+        fixtures = [(f"host-c-20261201-{i:06d}-old", "host-c", None) for i in range(20)]
+        fixtures += [("host-a-20261202-090414-mid", "host-a", None),
+                     ("host-b-20261215-090414-new", "host-b", None),
+                     ("host-b-20261215-090414-aaa", "host-b", None),
+                     ("legacy", "host-a", "2026-12-03T09:04:14"),
+                     ("unknown", "host-a", None),
+                     ("host-20250101-000000-20251201-000000-label-20270101-000000", "host-20250101-000000", None)]
+        for name, host, started in fixtures:
+            path = self.run_root / name
+            path.mkdir(parents=True)
+            (path / "meta.json").write_text(json.dumps({"run_id": name, "host": host, "started_at": started}))
+            (path / "exit_code").write_text("0")
+        (self.run_root / ".hidden").mkdir()
+        config = {"run_root": self.run_root}
+        def invoke(host=None, limit=20, as_json=True):
+            with mock.patch.object(module, "load_config", return_value=config), \
+                    mock.patch.object(module, "_tmux_session_alive", side_effect=AssertionError("unexpected probe")), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                module.cmd_runs(SimpleNamespace(limit=limit, host=host, json=as_json))
+            return json.loads(out.getvalue()) if as_json else out.getvalue()
+        rows = invoke()
+        ids = [row["run_id"] for row in rows]
+        self.assertEqual(ids[:2], ["host-b-20261215-090414-aaa", "host-b-20261215-090414-new"])
+        self.assertIn("host-a-20261202-090414-mid", ids)
+        self.assertLess(ids.index("legacy"), ids.index("host-a-20261202-090414-mid"))
+        self.assertEqual(invoke(limit=1)[0]["run_id"], ids[0])
+        self.assertEqual([r["run_id"] for r in invoke(host="host-b")], ids[:2])
+        self.assertIn("host-b-20261215-090414-new", invoke(as_json=False))
+        self.assertEqual(invoke(limit=100)[-1]["run_id"], "unknown")
+        for name, _, _ in fixtures:
+            (self.run_root / name / "exit_code").unlink()
+        config["hosts"] = {host: {"ssh_host": "local"} for _, host, _ in fixtures}
+        with mock.patch.object(module, "load_config", return_value=config), \
+                mock.patch.object(module, "_tmux_session_alive", return_value=True) as probe, \
+                contextlib.redirect_stdout(io.StringIO()):
+            module.cmd_runs(SimpleNamespace(limit=1, host=None, json=True))
+        self.assertEqual([call.args[1] for call in probe.call_args_list], [ids[0]])
+
+    def test_runs_reads_metadata_only_when_needed(self):
+        module = load_module()
+        for name, host, started in [
+            *((f"host-c-20261201-{i:06d}-old", "host-c", None) for i in range(25)),
+            ("host-b-20261215-090414-new", "host-b", None),
+            ("legacy", "host-c", "2026-12-02T00:00:00"),
+            ("host-20250101-000000-20251201-000000-label-20270101-000000", "host-20250101-000000", None),
+        ]:
+            path = self.run_root / name
+            path.mkdir(parents=True)
+            (path / "meta.json").write_text(json.dumps({"host": host, "started_at": started}))
+            (path / "exit_code").write_text("0")
+        original = Path.read_text
+        reads = []
+        def read(path, *args, **kwargs):
+            if path.name == "meta.json":
+                reads.append(path.parent.name)
+            return original(path, *args, **kwargs)
+        config = {"run_root": self.run_root}
+        for host in (None, "host-b"):
+            reads.clear()
+            with mock.patch.object(module, "load_config", return_value=config), \
+                    mock.patch.object(Path, "read_text", read), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                module.cmd_runs(SimpleNamespace(limit=1, host=host, json=True))
+            self.assertEqual(json.loads(output.getvalue())[0]["run_id"], "host-b-20261215-090414-new")
+            self.assertIn("legacy", reads)
+            self.assertFalse(any(name.startswith("host-c-") for name in reads), reads)
+
     def test_unknown_host_is_rejected(self):
         result = self.run_tool("list", "--static", "nope")
         self.assertEqual(result.returncode, 2)
@@ -1306,6 +1531,7 @@ class ComputeHostsTest(unittest.TestCase):
 
         proc_root = self.root / "proc"
         (proc_root / "12").mkdir(parents=True)
+        (proc_root / "12" / "comm").write_text("ssh\n", encoding="ascii")
         candidate = {
             "_pid": 12,
             "_proc_start": 77,
@@ -1321,8 +1547,344 @@ class ComputeHostsTest(unittest.TestCase):
                 mock.patch.object(module, "_unix_listener_inodes",
                                   side_effect=[set(), set()]), \
                 mock.patch.object(module, "_ssh_session_bridges_for_pid",
-                                  return_value=[candidate]):
+                                  return_value=[candidate]) as bridges_for_pid:
             self.assertEqual(module.collect_ssh_session_bridges(proc_root), [])
+        bridges_for_pid.assert_called_once()
+
+    def test_empty_session_aliases_read_as_absent_for_the_ssh_bridge(self):
+        """A headless worker's lineage carries the other harnesses' aliases as empty values.
+
+        `process_owner` reads an empty alias as absent; the bridge does the same, so one
+        exact remaining alias still bridges a live ssh client and its remote row.
+        """
+        module = load_module()
+        empty = {key: "" for key, _harness in module.SESSION_ENV_KEYS}
+        self.assertIsNone(module._unique_session_owner(empty))
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                values = {**empty, module.CANONICAL_SESSION_KEY[harness]: "parent-7f-session"}
+                self.assertEqual(module._unique_session_owner(values),
+                                 {"kind": "session", "harness": harness, "id": "parent-7f-session"})
+        self.assertIsNone(module._unique_session_owner({**empty, "CLAUDE_CODE_SESSION_ID": " padded"}))
+        self.assertIsNone(module._unique_session_owner(
+            {**empty, "CLAUDE_CODE_SESSION_ID": "sid-one", "CODEX_THREAD_ID": "sid-two"}))
+
+        client, server = ("192.0.2.10", 41000), ("198.51.100.20", 22)
+
+        shapes = {
+            # What a lease-free payload inherits once resource-runner pins its route parent.
+            "pinned-parent": {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "parent-7f-session"},
+            # An ssh a worker starts itself: one exact alias, the others present but empty.
+            "empty-foreign": {**empty, "PATH": "/usr/bin",
+                              "CLAUDE_CODE_SESSION_ID": "parent-7f-session"},
+        }
+        for shape, environ in shapes.items():
+            with self.subTest(shape=shape):
+                proc_root = self.root / ("proc-" + shape)
+                write_ssh_client(proc_root, environ, client, server)
+                bridges = module.collect_ssh_session_bridges(proc_root)
+                self.assertEqual(bridges, [{
+                    "client_address": client[0], "client_port": client[1],
+                    "server_address": server[0], "server_port": server[1],
+                    "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"},
+                }])
+                remote = probe_namespace()
+                remote["SSH_SESSION_BRIDGES"] = remote["load_ssh_session_bridges"](bridges)
+                remote["OWNER_CLAIMS"] = []
+                remote["proc_stat"] = mock.Mock(return_value={"ppid": 0, "pgid": 7, "start": 99,
+                                                              "state": "S"})
+                remote["same_euid"] = mock.Mock(return_value=True)
+                remote["harness_process"] = mock.Mock(return_value=None)
+                remote["identity_env"] = mock.Mock(return_value={
+                    "SSH_CONNECTION": "%s %d %s %d" % (*client, *server)})
+                owner, reason, session_owner = remote["process_owner"](7, 99)
+                self.assertIsNone(reason)
+                self.assertEqual((owner["source"], owner["harness"], owner["id"]),
+                                 ("ssh-connection+ancestry", "claude", "parent-7f-session"))
+                self.assertEqual((session_owner["harness"], session_owner["id"]),
+                                 ("claude", "parent-7f-session"))
+
+    @staticmethod
+    def _remote_owner_through(bridges, ssh_connection):
+        """The remote probe's owner for one GPU process carrying `ssh_connection` only."""
+        remote = probe_namespace()
+        remote["SSH_SESSION_BRIDGES"] = remote["load_ssh_session_bridges"](bridges)
+        remote["OWNER_CLAIMS"] = []
+        remote["proc_stat"] = mock.Mock(return_value={"ppid": 0, "pgid": 7, "start": 99,
+                                                      "state": "S"})
+        remote["same_euid"] = mock.Mock(return_value=True)
+        remote["harness_process"] = mock.Mock(return_value=None)
+        remote["identity_env"] = mock.Mock(return_value={"SSH_CONNECTION": ssh_connection})
+        return remote["process_owner"](7, 99)
+
+    def test_proxy_command_child_carries_the_ssh_session_bridge(self):
+        """A host-wide `ProxyCommand` leaves the ssh client only pipes; its child holds the socket.
+
+        The child's established socket bridges the ssh's session only when both name the same
+        one session, the child is this user's and still the ssh's child, and the ssh holds no
+        ControlMaster listener.
+        """
+        module = load_module()
+        empty = {key: "" for key, _harness in module.SESSION_ENV_KEYS}
+        session = {**empty, "PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "parent-7f-session"}
+        client, server = ("192.0.2.10", 41000), ("198.51.100.20", 1689)
+
+        proc_root = self.root / "proc-proxy"
+        write_ssh_proxy_client(proc_root, session, session, client, server)
+        bridges = module.collect_ssh_session_bridges(proc_root)
+        self.assertEqual(bridges, [{
+            "client_address": client[0], "client_port": client[1],
+            "server_address": server[0], "server_port": server[1],
+            "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"},
+        }])
+        owner, reason, session_owner = self._remote_owner_through(
+            bridges, "%s %d %s %d" % (*client, *server))
+        self.assertIsNone(reason)
+        self.assertEqual((owner["source"], owner["harness"], owner["id"]),
+                         ("ssh-connection+ancestry", "claude", "parent-7f-session"))
+        self.assertEqual((session_owner["harness"], session_owner["id"]),
+                         ("claude", "parent-7f-session"))
+
+        other = {**session, "CLAUDE_CODE_SESSION_ID": "other-session"}
+        cases = {
+            "control-master parent": {"control_master": True},
+            "proxy without session": {"proxy_environ": {"PATH": "/usr/bin"}},
+            "proxy with another session": {"proxy_environ": other},
+            "proxy with two sessions": {"proxy_environ": {**session, "CODEX_THREAD_ID": "sid-two"}},
+            "ssh without session": {"ssh_environ": {"PATH": "/usr/bin"}},
+            "another user's proxy": {"proxy_uid": os.geteuid() + 1},
+            "reparented proxy": {"proxy_parent": 1},
+        }
+        for index, (name, change) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                proc_root = self.root / ("proc-proxy-%d" % index)
+                ssh_environ = change.pop("ssh_environ", session)
+                proxy_environ = change.pop("proxy_environ", session)
+                write_ssh_proxy_client(proc_root, ssh_environ, proxy_environ, client, server,
+                                       **change)
+                self.assertEqual(module.collect_ssh_session_bridges(proc_root), [])
+
+    def test_control_persist_first_client_forms_no_bridge(self):
+        """ControlPersist forks the master off the first client P. P keeps no Unix listener but
+        still holds what the master holds: the TCP socket itself (direct) or the pipes to its
+        ProxyCommand child, which keeps the TCP socket under P. The master carries another
+        session B's channels over that one connection, so neither shape may bridge P's session.
+
+        The shapes follow a real OpenSSH 9.6 run (review A of #2441, `fx.sh`/`fx2.sh`)."""
+        module = load_module()
+        a = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "fx-session-A"}
+        b = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "fx-session-B"}
+        client, server = ("127.0.0.1", 38538), ("127.0.0.1", 38857)
+        tty = ["/dev/pts/3"] * 3
+        quiet = ["/dev/null"] * 3
+        expected = [{"client_address": client[0], "client_port": client[1],
+                     "server_address": server[0], "server_port": server[1],
+                     "owner": {"kind": "session", "harness": "claude", "id": "fx-session-A"}}]
+
+        def proxy_shape(root, master_pipes):
+            # P: the mux client socket and the pipes to nc; nc: those pipes and the TCP socket.
+            write_proc_process(root, 4321, "ssh", environ=a, children=[4322],
+                               fds=tty + ["socket:[9301]", "pipe:[9201]", "pipe:[9202]"])
+            write_proc_process(root, 4322, "nc", parent=4321, environ=a,
+                               fds=["pipe:[9201]", "pipe:[9202]", "/dev/pts/3", "socket:[9101]"])
+            write_proc_process(root, 4400, "ssh", environ=a,
+                               fds=quiet + ["socket:[9300]"] + master_pipes + ["socket:[9302]"])
+            write_proc_process(root, 4500, "ssh", environ=b, fds=tty + ["socket:[9303]"])
+            write_proc_net(root, tcp=[(client, server, 9101)],
+                           unix=[(9300, True), (9301, False), (9302, False), (9303, False)])
+
+        def direct_shape(root, master_tcp):
+            # P and the master hold the one TCP socket; P also holds its mux client socket.
+            write_proc_process(root, 4321, "ssh", environ=a,
+                               fds=tty + ["socket:[9101]", "socket:[9301]"])
+            write_proc_process(root, 4400, "ssh", environ=a,
+                               fds=quiet + [master_tcp, "socket:[9300]", "socket:[9302]"])
+            write_proc_process(root, 4500, "ssh", environ=b, fds=tty + ["socket:[9303]"])
+            write_proc_net(root, tcp=[(client, server, 9101), (client, ("127.0.0.1", 38858), 9102)],
+                           unix=[(9300, True), (9301, False), (9302, False), (9303, False)])
+
+        cases = {
+            "proxy, master shares the pipes": (proxy_shape, ["pipe:[9201]", "pipe:[9202]"], []),
+            "direct, master shares the socket": (direct_shape, "socket:[9101]", []),
+            # Controls: a master holding only its own objects leaves P's bridge as it was.
+            "proxy, unrelated master": (proxy_shape, ["pipe:[9211]", "pipe:[9212]"], expected),
+            "direct, unrelated master": (direct_shape, "socket:[9102]", expected),
+        }
+        for index, (name, (shape, master_objects, bridges)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                proc_root = self.root / ("proc-persist-%d" % index)
+                shape(proc_root, master_objects)
+                self.assertEqual(module.collect_ssh_session_bridges(proc_root), bridges)
+
+        # A same-user ssh whose descriptors cannot be read may be such a master: no bridge.
+        proc_root = self.root / "proc-persist-unreadable"
+        proxy_shape(proc_root, ["pipe:[9211]", "pipe:[9212]"])
+        shutil.rmtree(proc_root / "4400" / "fd")
+        self.assertEqual(module.collect_ssh_session_bridges(proc_root), [])
+
+    def test_a_master_forked_during_the_pass_is_found_on_the_reread(self):
+        """ControlPersist detaches its master while the probe walks /proc: the master is a new
+        PID the pass never listed, so the re-read lists the ssh processes again."""
+        module = load_module()
+        a = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "fx-session-A"}
+        client, server = ("127.0.0.1", 38538), ("127.0.0.1", 38857)
+        proc_root = self.root / "proc-persist-late"
+        write_proc_process(proc_root, 4321, "ssh", environ=a, children=[4322],
+                           fds=["/dev/pts/3"] * 3 + ["pipe:[9201]", "pipe:[9202]"])
+        write_proc_process(proc_root, 4322, "nc", parent=4321, environ=a,
+                           fds=["pipe:[9201]", "pipe:[9202]", "/dev/pts/3", "socket:[9101]"])
+        write_proc_net(proc_root, tcp=[(client, server, 9101)], unix=[(9300, True)])
+        listeners = module._unix_listener_inodes
+        calls = []
+
+        def between_passes(root):
+            calls.append(root)
+            if len(calls) == 2:
+                write_proc_process(root, 4400, "ssh", environ=a,
+                                   fds=["/dev/null"] * 3 + ["socket:[9300]", "pipe:[9201]",
+                                                            "pipe:[9202]"])
+            return listeners(root)
+
+        with mock.patch.object(module, "_unix_listener_inodes", side_effect=between_passes):
+            self.assertEqual(module.collect_ssh_session_bridges(proc_root), [])
+        self.assertEqual(len(calls), 2)
+
+    def test_proxy_bridge_rereads_the_child_after_the_pass(self):
+        """The proxy child must be the same process, still the ssh's child, still holding the
+        socket when the pass is re-read; otherwise its socket forms no bridge."""
+        module = load_module()
+        session = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "parent-7f-session"}
+        client, server = ("192.0.2.10", 41000), ("198.51.100.20", 1689)
+        listeners = module._unix_listener_inodes
+
+        def rewrite_stat(entry, index, value):
+            head, rest = (entry / "stat").read_text(encoding="ascii").rsplit(")", 1)
+            fields = rest.split()
+            fields[index] = value
+            (entry / "stat").write_text(head + ") " + " ".join(fields) + "\n", encoding="ascii")
+
+        changes = {
+            "unchanged": lambda proxy: None,
+            "restarted": lambda proxy: rewrite_stat(proxy, 19, "779"),
+            "reparented": lambda proxy: rewrite_stat(proxy, 1, "1"),
+            "socket closed": lambda proxy: (proxy / "fd" / "3").unlink(),
+        }
+        for index, (name, change) in enumerate(changes.items()):
+            with self.subTest(change=name):
+                proc_root = self.root / ("proc-reread-%d" % index)
+                write_ssh_proxy_client(proc_root, session, session, client, server)
+                calls = []
+
+                def between_passes(root, change=change, proxy=proc_root / "4322"):
+                    calls.append(root)
+                    if len(calls) == 2:  # after the pass, before its re-read
+                        change(proxy)
+                    return listeners(root)
+
+                with mock.patch.object(module, "_unix_listener_inodes",
+                                       side_effect=between_passes):
+                    bridges = module.collect_ssh_session_bridges(proc_root)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(bridges), 1 if name == "unchanged" else 0, bridges)
+
+    def test_relayed_proxies_attribute_nothing_without_the_remote_tuple(self):
+        """ProxyJump's `ssh -W` child and a relaying proxy (`nc` through SOCKS) hold a socket to
+        the relay, not to the GPU host: the GPU host's `SSH_CONNECTION` names the relay's side,
+        so no bridge matches it and nothing is attributed, as before."""
+        module = load_module()
+        session = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "parent-7f-session"}
+        client = ("192.0.2.10", 41000)
+        shapes = {
+            "proxy-jump": (("203.0.113.5", 22),
+                           (b"ssh", b"-W", b"[198.51.100.20]:22", b"jump")),
+            "socks-nc": (("203.0.113.6", 1080),
+                         (b"nc", b"-X", b"5", b"-x", b"203.0.113.6:1080",
+                          b"198.51.100.20", b"22")),
+        }
+        for index, (name, (relay, argv)) in enumerate(shapes.items()):
+            with self.subTest(shape=name):
+                proc_root = self.root / ("proc-relay-%d" % index)
+                write_ssh_proxy_client(proc_root, session, session, client, relay,
+                                       proxy_argv=argv)
+                bridges = module.collect_ssh_session_bridges(proc_root)
+                self.assertEqual([(row["server_address"], row["server_port"]) for row in bridges],
+                                 [relay])
+                owner, reason, session_owner = self._remote_owner_through(
+                    bridges, "%s 52000 198.51.100.20 22" % relay[0])
+                self.assertEqual((owner, reason, session_owner), (None, "no-exact-owner", None))
+
+    def test_remote_session_alias_takes_precedence_over_the_ssh_bridge(self):
+        """A remote process that names its own session keeps it; the bridge only fills a gap.
+
+        Review A of #2426 (🟡1): a local ssh with `CLAUDE_CODE_SESSION_ID=L` and empty
+        aliases now bridges, and a remote process naming `CODEX_THREAD_ID=R` on the same
+        connection must stay R, as before the bridge existed, not turn ambiguous.
+        """
+        module = load_module()
+        local_ssh = {key: "" for key, _harness in module.SESSION_ENV_KEYS}
+        local_ssh["CLAUDE_CODE_SESSION_ID"] = "local-L"
+        bridge_owner = module._unique_session_owner(local_ssh)
+        self.assertEqual(bridge_owner, {"kind": "session", "harness": "claude", "id": "local-L"})
+        connection = "192.0.2.10 41000 198.51.100.20 22"
+        bridges = [{"client_address": "192.0.2.10", "client_port": 41000,
+                    "server_address": "198.51.100.20", "server_port": 22,
+                    "owner": bridge_owner}]
+
+        def remote_owner(chain):
+            """`chain` lists each ancestor's environment from the GPU process upward."""
+            probe = probe_namespace()
+            probe["SSH_SESSION_BRIDGES"] = probe["load_ssh_session_bridges"](bridges)
+            probe["OWNER_CLAIMS"] = []
+            probe["same_euid"] = lambda pid: True
+            probe["harness_process"] = lambda pid: None
+            probe["proc_stat"] = lambda pid: {"ppid": pid - 1 if pid > 100 - len(chain) + 1 else 0,
+                                              "pgid": 50, "start": pid, "state": "S"}
+            probe["identity_env"] = lambda pid: chain[100 - pid]
+            return probe["process_owner"](100, 100)
+
+        own = {"CODEX_THREAD_ID": "remote-R", "SSH_CONNECTION": connection}
+        for name, chain in (("same process", [own]),
+                            ("ssh shell above it", [own, {"SSH_CONNECTION": connection}])):
+            with self.subTest(case=name):
+                owner, reason, session_owner = remote_owner(chain)
+                self.assertIsNone(reason)
+                self.assertEqual((owner["kind"], owner["harness"], owner["id"], owner["source"]),
+                                 ("session", "codex", "remote-R", "environment+ancestry"))
+                self.assertEqual((session_owner["harness"], session_owner["id"]), ("codex", "remote-R"))
+        owner, reason, session_owner = remote_owner(
+            [{**own, "AGENT_DISPATCH_ATTEMPT_ID": "att-remote-job"}])
+        self.assertEqual((owner["kind"], owner["id"], reason), ("job", "att-remote-job", None))
+        self.assertEqual((session_owner["harness"], session_owner["id"]), ("codex", "remote-R"))
+        # A remote process with no session alias of its own still reaches L through the bridge.
+        owner, reason, session_owner = remote_owner([{"SSH_CONNECTION": connection},
+                                                     {"SSH_CONNECTION": connection}])
+        self.assertIsNone(reason)
+        self.assertEqual((owner["id"], owner["source"]), ("local-L", "ssh-connection+ancestry"))
+        self.assertEqual((session_owner["harness"], session_owner["id"]), ("claude", "local-L"))
+
+    def test_probe_and_bridge_read_the_same_declared_session_aliases(self):
+        """Review A of #2426 (🟡4): both read every declared alias, the legacy one included."""
+        module = load_module()
+        probe = probe_namespace()
+        self.assertEqual(set(probe["PROBE_SESSION_ENV_KEYS"]), set(module.SESSION_ENV_KEYS))
+        self.assertTrue({key for key, _harness in module.SESSION_ENV_KEYS} <= probe["ENV_KEYS"])
+        probe["OWNER_CLAIMS"] = []
+        probe["same_euid"] = lambda pid: True
+        probe["harness_process"] = lambda pid: None
+        probe["proc_stat"] = lambda pid: {"ppid": 0, "pgid": 7, "start": 99, "state": "S"}
+        empty = {key: "" for key, _harness in module.SESSION_ENV_KEYS}
+        for values, expected in (
+                ({**empty, "CLAUDE_SESSION_ID": "legacy-S2"}, ("claude", "legacy-S2")),
+                ({**empty, "CLAUDE_CODE_SESSION_ID": "sid-one", "CLAUDE_SESSION_ID": "sid-one"},
+                 ("claude", "sid-one")),
+                ({**empty, "CLAUDE_CODE_SESSION_ID": "sid-one", "CLAUDE_SESSION_ID": "sid-two"}, None)):
+            with self.subTest(values={key: value for key, value in values.items() if value}):
+                bridge = module._unique_session_owner(values)
+                self.assertEqual((bridge["harness"], bridge["id"]) if bridge else None, expected)
+                probe["identity_env"] = lambda pid, values=values: dict(values)
+                _owner, _reason, session_owner = probe["process_owner"](7, 99)
+                self.assertEqual((session_owner["harness"], session_owner["id"])
+                                 if session_owner else None, expected)
 
     def test_conflicting_local_owners_for_one_connection_fail_closed(self):
         module = load_module()
@@ -1362,6 +1924,466 @@ class ComputeHostsTest(unittest.TestCase):
         self.assertIn("HEARTING_SSH_SESSION_BRIDGES_JSON", captured["script"])
         self.assertIn("sid-one", captured["script"])
         self.assertEqual(captured["timeout"], module.GPU_PROBE_TIMEOUT)
+
+    BRIDGE_CONNECTION = "192.0.2.10 41000 198.51.100.20 22"
+    BRIDGE_ROW = {"client_address": "192.0.2.10", "client_port": 41000,
+                  "server_address": "198.51.100.20", "server_port": 22,
+                  "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"}}
+
+    def _bridge_probe(self, table, bridges, claims=()):
+        """The probe helpers over a process table (pid -> stat, env, flags)."""
+        probe = probe_namespace()
+        probe["SSH_SESSION_BRIDGES"] = probe["load_ssh_session_bridges"](list(bridges))
+        probe["OWNER_CLAIMS"] = list(claims)
+        probe["proc_stat"] = lambda pid: dict(table[pid]["stat"]) if pid in table else None
+        probe["same_euid"] = lambda pid: table.get(pid, {}).get("own", True)
+        probe["identity_env"] = lambda pid: (dict(table.get(pid, {}).get("env", {}))
+                                             if table.get(pid, {}).get("own", True) else {})
+        probe["harness_process"] = lambda pid: table.get(pid, {}).get("harness")
+        probe["channel_login_shell"] = lambda pid, start: table[pid].get("login_shell", False)
+        probe["sshd_process"] = lambda pid: table.get(pid, {}).get("sshd", False)
+        probe["proc_cmdline_sha256"] = lambda pid: "%064x" % pid
+        return probe
+
+    def test_bridge_claim_names_the_launched_root_and_refuses_any_other_attribution(self):
+        """Only a row the live bridge alone attributes proposes a claim, for its work's root,
+        and only while that root still runs under the connection's live sshd."""
+        C = self.BRIDGE_CONNECTION
+        D = "192.0.2.10 41001 198.51.100.20 22"
+
+        def proc(pid, ppid, sid, env=None, start=None, **flags):
+            return {"stat": {"ppid": ppid, "pgid": sid, "sid": sid,
+                             "start": pid * 10 if start is None else start, "state": "S"},
+                    "env": {"SSH_CONNECTION": C} if env is None else env, **flags}
+
+        # The connection's sshd (the user-side session process): started first, no SSH_CONNECTION.
+        sshd = {50: proc(50, 1, 50, env={}, start=5, sshd=True)}
+        roots = {
+            # sshd's channel shell (login shell, session leader) -> python -> GPU child.
+            "channel login shell above": ({103: proc(103, 102, 101), 102: proc(102, 101, 101),
+                                           101: proc(101, 50, 101, login_shell=True)}, 102),
+            # bash exec'd into the launcher (torchrun, mp.spawn): the leader is the work.
+            "exec'd leader": ({103: proc(103, 102, 102), 102: proc(102, 50, 102)}, 102),
+            "the row is its own leader": ({103: proc(103, 50, 103)}, 103),
+            "login shell right above the row": ({103: proc(103, 101, 101),
+                                                 101: proc(101, 50, 101, login_shell=True)}, 103),
+            # `& wait` keeps the channel open while nohup/setsid detach the work below it.
+            "setsid below a shell": ({103: proc(103, 102, 102), 102: proc(102, 101, 102),
+                                      101: proc(101, 50, 101, login_shell=True)}, 102),
+            "harness process above": ({103: proc(103, 102, 101), 102: proc(102, 101, 101),
+                                       101: proc(101, 50, 101, harness="claude")}, 102),
+        }
+        for name, (table, root) in roots.items():
+            with self.subTest(root=name):
+                probe = self._bridge_probe({**sshd, **table}, [self.BRIDGE_ROW])
+                owner, reason, session_owner = probe["process_owner"](103, 1030)
+                self.assertIsNone(reason)
+                self.assertEqual(owner["source"], "ssh-connection+ancestry")
+                claim = probe["bridge_claim"](103, 1030, owner, session_owner)
+                self.assertEqual(claim, {
+                    "root_pid": root, "root_start": root * 10,
+                    "root_cmdline_sha256": "%064x" % root,
+                    "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"}})
+
+        chain = {**sshd, 103: proc(103, 102, 101), 102: proc(102, 101, 101),
+                 101: proc(101, 50, 101, login_shell=True)}
+
+        def with_env(pid, **env):
+            table = {key: dict(value) for key, value in chain.items()}
+            table[pid] = {**table[pid], "env": {**table[pid]["env"], **env}}
+            return table
+
+        other_owner = {"kind": "session", "harness": "codex", "id": "other-T"}
+        refusals = {
+            "env alias on the row": (with_env(103, CODEX_THREAD_ID="remote-R"), [self.BRIDGE_ROW], ()),
+            "env alias above": (with_env(101, CLAUDE_CODE_SESSION_ID="remote-R"),
+                                [self.BRIDGE_ROW], ()),
+            "existing claim on the root": (chain, [self.BRIDGE_ROW], [{
+                "root_pid": 102, "root_start": 1020, "root_cmdline_sha256": "%064x" % 102,
+                "owner": {"kind": "session", "harness": "codex", "id": "claimed-session"}}]),
+            "two owners for one connection": (chain, [self.BRIDGE_ROW,
+                                                      {**self.BRIDGE_ROW, "owner": other_owner}], ()),
+            "two bridged connections": (with_env(101, SSH_CONNECTION=D), [
+                self.BRIDGE_ROW, {**self.BRIDGE_ROW, "client_port": 41001, "owner": other_owner}], ()),
+            "job above": (with_env(101, AGENT_DISPATCH_ATTEMPT_ID="att-remote-job"),
+                          [self.BRIDGE_ROW], ()),
+            "run above": (with_env(102, HEARTING_RESOURCE_RUN_ID="remote-run"), [self.BRIDGE_ROW], ()),
+            "row without the connection": ({**chain, 103: {**chain[103], "env": {}}},
+                                           [self.BRIDGE_ROW], ()),
+            "another user's row": ({**chain, 103: {**chain[103], "own": False}}, [self.BRIDGE_ROW], ()),
+            "another user above": ({**chain, 101: {**chain[101], "own": False}}, [self.BRIDGE_ROW], ()),
+            "no bridge": (chain, [], ()),
+            # Review A of #2429, A: a job detached long ago under session OLD (parent init,
+            # its ssh gone before any probe); a later connection of session NEW reuses the
+            # same local port, so the stale SSH_CONNECTION matches NEW's live bridge.
+            "port reused by a later connection": (
+                {103: proc(103, 1, 101), 900: proc(900, 1, 900, env={}, start=90000, sshd=True)},
+                [{**self.BRIDGE_ROW, "owner": {"kind": "session", "harness": "codex",
+                                               "id": "NEW-unrelated-session"}}], ()),
+            "detached after the shell exited": ({**sshd, 103: proc(103, 102, 101),
+                                                 102: proc(102, 1, 101)}, [self.BRIDGE_ROW], ()),
+            # Review A of #2429, A2: B's connection made the tmux session; A's ssh opened a
+            # window in it, so the window carries B's four-tuple under a daemonized server.
+            "tmux window of another connection": (
+                {**sshd, 200: proc(200, 1, 200), 201: proc(201, 200, 201, login_shell=True),
+                 103: proc(103, 201, 201)},
+                [self.BRIDGE_ROW, {**self.BRIDGE_ROW, "client_port": 41001,
+                                   "owner": {"kind": "session", "harness": "claude",
+                                             "id": "A-session-launcher"}}], ()),
+            "channel of another connection": (
+                {**chain, 101: proc(101, 50, 101, env={"SSH_CONNECTION": "192.0.2.99 5 198.51.100.20 22"},
+                                    login_shell=True)}, [self.BRIDGE_ROW], ()),
+            "sshd younger than the root": ({**chain, 50: proc(50, 1, 50, env={}, start=99999, sshd=True)},
+                                           [self.BRIDGE_ROW], ()),
+        }
+        for name, (table, bridges, claims) in refusals.items():
+            with self.subTest(refused=name):
+                probe = self._bridge_probe(table, bridges, claims)
+                owner, _reason, session_owner = probe["process_owner"](103, 1030)
+                self.assertIsNone(probe["bridge_claim"](103, 1030, owner, session_owner))
+                probe["record_bridge_claim"](103, 1030, owner, session_owner)
+                self.assertEqual(probe["BRIDGE_CLAIMS"], {})
+
+        # Two GPU children of one root propose that root once.
+        table = {**chain, 104: proc(104, 102, 101)}
+        probe = self._bridge_probe(table, [self.BRIDGE_ROW])
+        for pid in (103, 104):
+            owner, _reason, session_owner = probe["process_owner"](pid, pid * 10)
+            probe["record_bridge_claim"](pid, pid * 10, owner, session_owner)
+        self.assertEqual(list(probe["BRIDGE_CLAIMS"]), [(102, 1020)])
+
+    def test_a_recorded_handover_claim_comes_before_a_probe_claim(self):
+        """Review A of #2429 (🔴2): `claim` on the GPU pid after the probe claimed its root
+        names the new session, with the ssh still live and after it ended."""
+        module = load_module()
+        C = self.BRIDGE_CONNECTION
+
+        def proc(pid, ppid, sid, **flags):
+            return {"stat": {"ppid": ppid, "pgid": sid, "sid": sid, "start": pid * 10,
+                             "state": "S"}, "env": {"SSH_CONNECTION": C}, **flags}
+
+        # zsh login shell 101 -> `bash train.sh` 102 -> python 103 (GPU), under sshd 50.
+        table = {50: {**proc(50, 1, 50, sshd=True), "env": {}},
+                 101: proc(101, 50, 101, login_shell=True), 102: proc(102, 101, 101),
+                 103: proc(103, 102, 101)}
+        probe = self._bridge_probe(table, [self.BRIDGE_ROW])
+        owner, _reason, session_owner = probe["process_owner"](103, 1030)
+        auto = probe["bridge_claim"](103, 1030, owner, session_owner)
+        self.assertEqual(auto["root_pid"], 102)
+        auto = {**auto, "host": "gpu", "recorded_by": "probe-ssh-bridge"}
+        handover = {"host": "gpu", "root_pid": 103, "root_start": 1030,
+                    "root_cmdline_sha256": "%064x" % 103,
+                    "owner": {"kind": "session", "harness": "codex", "id": "B-took-over"}}
+        for live in (True, False):
+            with self.subTest(ssh_live=live):
+                probe = self._bridge_probe(table, [self.BRIDGE_ROW] if live else [], [auto])
+                owner, reason, _session_owner = probe["process_owner"](103, 1030)
+                self.assertEqual(((owner or {}).get("id"), (owner or {}).get("source"), reason),
+                                 ("parent-7f-session", "persistent-claim+ancestry", None))
+                probe = self._bridge_probe(table, [self.BRIDGE_ROW] if live else [],
+                                           [auto, handover])
+                owner, reason, session_owner = probe["process_owner"](103, 1030)
+                self.assertEqual(((owner or {}).get("id"), (owner or {}).get("source"), reason),
+                                 ("B-took-over", "persistent-claim+ancestry", None))
+                self.assertEqual((session_owner or {}).get("id"), "B-took-over")
+                # Two recorded claims that disagree stay ambiguous, as before.
+                rival = {**handover, "root_pid": 102, "root_start": 1020,
+                         "root_cmdline_sha256": "%064x" % 102,
+                         "owner": {"kind": "session", "harness": "claude", "id": "C-also"}}
+                probe = self._bridge_probe(table, [self.BRIDGE_ROW] if live else [],
+                                           [auto, handover, rival])
+                owner, reason, _session_owner = probe["process_owner"](103, 1030)
+                self.assertEqual((owner, reason), (None, "ambiguous-session"))
+        self.assertEqual(probe_namespace()["PROBE_CLAIM_RECORDER"], module.BRIDGE_CLAIM_RECORDER)
+
+    def test_channel_login_shell_reads_the_account_shell_and_exact_start(self):
+        import pwd
+        shell = pwd.getpwuid(os.geteuid()).pw_shell
+        if not shell or not os.access(shell, os.X_OK) or Path(shell).name in {"nologin", "false"}:
+            self.skipTest("this account has no runnable login shell")
+        probe = probe_namespace()
+        leader = subprocess.Popen([shell, "-c", "sleep 30; :"], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=True)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            leader_start = probe["proc_stat"](leader.pid)["start"]
+            child_start = probe["proc_stat"](child.pid)["start"]
+            self.assertTrue(probe["channel_login_shell"](leader.pid, leader_start))
+            self.assertFalse(probe["channel_login_shell"](leader.pid, leader_start + 1))
+            self.assertFalse(probe["channel_login_shell"](child.pid, child_start))
+        finally:
+            os.killpg(leader.pid, signal.SIGTERM)
+            leader.wait(timeout=2)
+            terminate_and_reap(child)
+
+    def test_probe_records_a_bridge_attributed_root_once_and_keeps_it_after_ssh_ends(self):
+        """(a) one claim while the ssh is live, the same session after it ends;
+        (c) a reused root PID is not attributed by that claim; (d) no rewrite;
+        a ControlMaster connection forms no bridge and records nothing."""
+        module = load_module()
+        fakebin = self.root / "bridge-bin"
+        fakebin.mkdir()
+        fake_smi = fakebin / "nvidia-smi"
+        fake_smi.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "if any(a.startswith('--query-gpu=') for a in sys.argv):\n"
+            " print('0, GPU-A, NVIDIA A100, 61, 40960, 12288')\n"
+            "else:\n"
+            " print('GPU-A, %s, python, 12288' % os.environ['BRIDGED_GPU_PID'])\n",
+            encoding="utf-8")
+        fake_smi.chmod(0o755)
+        identity = ({key for key, _harness in module.SESSION_ENV_KEYS}
+                    | {"AGENT_DISPATCH_ATTEMPT_ID", "AGENT_DISPATCH_SELF_SLUG",
+                       "HEARTING_COMPUTE_RUN_ID", "HEARTING_RESOURCE_RUN_ID", "SSH_CONNECTION"})
+        clean = {key: value for key, value in os.environ.items() if key not in identity}
+        gpu_pid_file = self.root / "bridged-gpu.pid"
+        root_code = ("import pathlib, subprocess, sys; "
+                     "gpu = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                     "pathlib.Path(sys.argv[1]).write_text(str(gpu.pid)); gpu.wait()")
+        # The remote work as an ssh channel leaves it: its own session, no session variable,
+        # only the transport's SSH_CONNECTION.
+        root = subprocess.Popen([sys.executable, "-c", root_code, str(gpu_pid_file)],
+                                env={**clean, "SSH_CONNECTION": self.BRIDGE_CONNECTION},
+                                start_new_session=True)
+        try:
+            for _ in range(200):
+                if gpu_pid_file.is_file() and gpu_pid_file.read_text():
+                    break
+                time.sleep(0.01)
+            gpu_pid = int(gpu_pid_file.read_text())
+            # The fixture root's parent plays the connection's live `sshd-session`.
+            proc_root = controlled_proc_root(self.root, [root, SimpleNamespace(pid=gpu_pid)],
+                                             parent_name="sshd-session")
+            probe_env = {**clean, "BRIDGED_GPU_PID": str(gpu_pid),
+                         "PATH": str(fakebin) + os.pathsep + clean.get("PATH", "")}
+
+            def fake_remote(_host, command, *, timeout, input):
+                self.assertEqual(command, "bash -s")
+                done = subprocess.run(["bash", "-s"], input=input, text=True,
+                                      capture_output=True, env=probe_env, timeout=timeout)
+                return done
+
+            ssh_proc = self.root / "local-proc"
+            collect = module.collect_ssh_session_bridges
+            local_ssh = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "parent-7f-session"}
+            client, server = ("192.0.2.10", 41000), ("198.51.100.20", 22)
+            run_root = self.root / "bridge-runs"
+            run_root.mkdir()
+            claims_path = run_root / module.OWNER_CLAIMS
+            selected = [("gpu", {"ssh_host": "gpu.invalid"})]
+
+            def probe():
+                with mock.patch.object(module, "PROBE_SCRIPT", module.PROBE_SCRIPT.replace(
+                        'Path("/proc")', f"Path({str(proc_root)!r})")), \
+                        mock.patch.object(module, "remote", side_effect=fake_remote), \
+                        mock.patch.object(module, "collect_ssh_session_bridges",
+                                          side_effect=lambda: collect(ssh_proc)):
+                    rows = module._probe_selected(selected, run_root)
+                self.assertTrue(rows[0]["reachable"], rows)
+                self.assertNotIn("_ssh_bridge_claims", rows[0])
+                return rows[0]["gpus"][0]["processes"][0]
+
+            # A ControlMaster-held connection: no bridge, so nothing to record.
+            write_ssh_client(ssh_proc, local_ssh, client, server, control_master=True)
+            row = probe()
+            self.assertIsNone(row.get("session_owner"))
+            self.assertFalse(claims_path.exists())
+            shutil.rmtree(ssh_proc)
+
+            write_ssh_client(ssh_proc, local_ssh, client, server)
+            row = probe()
+            self.assertEqual((row["session_owner"]["id"], row["session_owner"]["source"]),
+                             ("parent-7f-session", "ssh-connection+ancestry"))
+            claims = json.loads(claims_path.read_text())["claims"]
+            root_start = int((proc_root / str(root.pid) / "stat").read_text()
+                             .rsplit(")", 1)[1].split()[19])
+            self.assertEqual(len(claims), 1)
+            self.assertEqual({key: claims[0][key] for key in
+                              ("host", "root_pid", "root_start", "root_cmdline_sha256", "owner")}, {
+                "host": "gpu", "root_pid": root.pid, "root_start": root_start,
+                "root_cmdline_sha256": hashlib.sha256(
+                    Path(f"/proc/{root.pid}/cmdline").read_bytes()).hexdigest(),
+                "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session",
+                          "label": "claude:parent-7"}})
+            written = claims_path.stat()
+
+            # The same bridge on the next probe: the claim now attributes it, nothing is rewritten.
+            row = probe()
+            self.assertEqual((row["session_owner"]["id"], row["session_owner"]["source"]),
+                             ("parent-7f-session", "persistent-claim+ancestry"))
+            # The ssh client ends: no bridge, the claim keeps the session.
+            shutil.rmtree(ssh_proc)
+            row = probe()
+            self.assertEqual((row["owner"]["id"], row["session_owner"]["id"],
+                              row["session_owner"]["source"]),
+                             ("parent-7f-session", "parent-7f-session", "persistent-claim+ancestry"))
+            self.assertEqual((claims_path.stat().st_mtime_ns, claims_path.stat().st_ino),
+                             (written.st_mtime_ns, written.st_ino))
+
+            # The root PID now names another process (a new start): the old claim does not attach.
+            stat_path = proc_root / str(root.pid) / "stat"
+            prefix, suffix = stat_path.read_text().rsplit(")", 1)
+            fields = suffix.split()
+            fields[19] = str(root_start + 7)
+            stat_path.write_text(prefix + ") " + " ".join(fields) + "\n")
+            row = probe()
+            self.assertIsNone(row["owner"])
+            self.assertIsNone(row.get("session_owner"))
+            self.assertEqual(row["attribution_reason"], "no-exact-owner")
+            # A live bridge for that new process records its own claim beside the old one.
+            write_ssh_client(ssh_proc, {"PATH": "/usr/bin", "CODEX_THREAD_ID": "next-session"},
+                             client, server)
+            row = probe()
+            self.assertEqual(row["session_owner"]["id"], "next-session")
+            claims = json.loads(claims_path.read_text())["claims"]
+            self.assertEqual([(claim["root_start"], claim["owner"]["id"]) for claim in claims],
+                             [(root_start, "parent-7f-session"), (root_start + 7, "next-session")])
+        finally:
+            os.killpg(root.pid, signal.SIGTERM)
+            root.wait(timeout=2)
+
+    def test_bridge_claim_write_never_replaces_a_claim_or_changes_the_probe(self):
+        """(b) an existing claim is kept; (d) a known claim is not rewritten;
+        (e) a failed or refused write leaves the probe rows as they were."""
+        module = load_module()
+        proposal = {"root_pid": 4242, "root_start": 777, "root_cmdline_sha256": "ab" * 32,
+                    "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"}}
+
+        def fake_remote(_host, _command, *, timeout, input):
+            payload = {"hostname": "gpu", "gpus": [], "observed_at": 1.0,
+                       "ssh_bridge_claims": [proposal]}
+            return subprocess.CompletedProcess([], 0, json.dumps(payload), "")
+
+        def probe(run_root, bridges=(self.BRIDGE_ROW,)):
+            with mock.patch.object(module, "remote", side_effect=fake_remote), \
+                    mock.patch.object(module, "collect_ssh_session_bridges",
+                                      return_value=list(bridges)):
+                return module._probe_selected([("gpu", {"ssh_host": "gpu.invalid"})], run_root)
+
+        expected = probe(None)
+        self.assertNotIn("_ssh_bridge_claims", expected[0])
+        expected[0].pop("observed_at")
+
+        def same_rows(rows):
+            self.assertEqual([{k: v for k, v in row.items() if k != "observed_at"} for row in rows],
+                             expected)
+
+        run_root = self.root / "write-runs"
+        run_root.mkdir()
+        claims_path = run_root / module.OWNER_CLAIMS
+        same_rows(probe(run_root))
+        claims = json.loads(claims_path.read_text())["claims"]
+        self.assertEqual([(claim["host"], claim["root_pid"], claim["owner"]["id"],
+                           claim["recorded_by"]) for claim in claims],
+                         [("gpu", 4242, "parent-7f-session", "probe-ssh-bridge")])
+        with mock.patch.object(module, "_write_claims", wraps=module._write_claims) as write:
+            same_rows(probe(run_root))
+            # Another process recorded it after this probe read the claims: still no rewrite.
+            with mock.patch.object(module, "_load_claims", return_value=[]):
+                same_rows(probe(run_root))
+        write.assert_not_called()
+
+        held = {"schema_version": 1, "claims": [{
+            "host": "gpu", "root_pid": 4242, "root_start": 777, "root_cmdline_sha256": "cd" * 32,
+            "owner": {"kind": "session", "harness": "codex", "id": "claimed-session",
+                      "label": "codex:claimed-"}}]}
+        unreadable = "{not json"
+        for name, content in (("held claim", json.dumps(held)), ("unreadable record", unreadable)):
+            with self.subTest(record=name):
+                claims_path.write_text(content)
+                same_rows(probe(run_root))
+                self.assertEqual(claims_path.read_text(), content)
+
+        claims_path.unlink()
+        with mock.patch.object(module, "_write_claims", side_effect=OSError("read-only")):
+            same_rows(probe(run_root))
+        self.assertFalse(claims_path.exists())
+        missing = self.root / "missing-runs"
+        same_rows(probe(missing))
+        self.assertFalse(missing.exists())
+        # A proposal whose owner is not among the bridges this probe sent is ignored.
+        same_rows(probe(run_root, bridges=[{**self.BRIDGE_ROW, "owner": {
+            "kind": "session", "harness": "codex", "id": "someone-else"}}]))
+        self.assertFalse(claims_path.exists())
+        for bad in ({"root_pid": 0}, {"root_start": -1}, {"root_cmdline_sha256": "ab"},
+                    {"owner": {"kind": "session", "harness": "claude", "id": " padded"}}):
+            with self.subTest(bad=bad):
+                self.assertEqual(module._bridge_claim_proposals(
+                    "gpu", [{**proposal, **bad}], [self.BRIDGE_ROW]), [])
+
+    def test_bridge_claim_write_skips_a_busy_lock_and_keeps_recorded_claims_at_the_cap(self):
+        """Review A of #2429 (🟡1, 🟡2): a held claim lock never stalls the probe, and at the
+        1024-row cap probe-recorded claims go first, never a claim a person recorded."""
+        module = load_module()
+        proposal = {"root_pid": 4242, "root_start": 777, "root_cmdline_sha256": "ab" * 32,
+                    "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"}}
+
+        def fake_remote(_host, _command, *, timeout, input):
+            payload = {"hostname": "gpu", "gpus": [], "observed_at": 1.0,
+                       "ssh_bridge_claims": [proposal]}
+            return subprocess.CompletedProcess([], 0, json.dumps(payload), "")
+
+        def probe(run_root):
+            with mock.patch.object(module, "remote", side_effect=fake_remote), \
+                    mock.patch.object(module, "collect_ssh_session_bridges",
+                                      return_value=[self.BRIDGE_ROW]):
+                return module._probe_selected([("gpu", {"ssh_host": "gpu.invalid"})], run_root)
+
+        run_root = self.root / "lock-runs"
+        run_root.mkdir()
+        claims_path = run_root / module.OWNER_CLAIMS
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl, sys, time; handle = open(sys.argv[1], 'a+'); "
+             "fcntl.flock(handle, fcntl.LOCK_EX); print('held', flush=True); time.sleep(30)",
+             str(run_root / module.OWNER_CLAIMS_LOCK)],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "held")
+            began = time.monotonic()
+            rows = probe(run_root)
+            self.assertLess(time.monotonic() - began, 2.0)
+            self.assertTrue(rows[0]["reachable"])
+            self.assertFalse(claims_path.exists())
+        finally:
+            terminate_and_reap(holder)
+        probe(run_root)
+        self.assertEqual([claim["root_pid"] for claim in
+                          json.loads(claims_path.read_text())["claims"]], [4242])
+
+        def recorded(index):
+            return {"host": "gpu", "root_pid": 10 + index, "root_start": index,
+                    "root_cmdline_sha256": "cd" * 32,
+                    "owner": {"kind": "session", "harness": "codex", "id": "manual-%d" % index}}
+
+        def probe_recorded(index):
+            return {**recorded(index), "recorded_by": module.BRIDGE_CLAIM_RECORDER}
+
+        def write(rows):
+            claims_path.write_text(json.dumps({"schema_version": 1, "claims": rows}))
+
+        # Full of recorded claims: the probe's claim is not added and nothing is rewritten.
+        full = [recorded(index) for index in range(module.OWNER_CLAIMS_MAX)]
+        write(full)
+        before = claims_path.read_bytes()
+        probe(run_root)
+        self.assertEqual(claims_path.read_bytes(), before)
+        # The oldest probe-recorded claim makes room; every recorded claim stays.
+        write([probe_recorded(5000)] + full[1:])
+        probe(run_root)
+        after = json.loads(claims_path.read_text())["claims"]
+        self.assertEqual(len(after), module.OWNER_CLAIMS_MAX)
+        self.assertEqual(after[:-1], full[1:])
+        self.assertEqual((after[-1]["root_pid"], after[-1]["recorded_by"]),
+                         (4242, module.BRIDGE_CLAIM_RECORDER))
+        # A person's `claim` at the cap also drops a probe-recorded claim, even a newer one.
+        write(full[1:] + [probe_recorded(5000)])
+        module._record_claim(run_root, recorded(7000))
+        after = json.loads(claims_path.read_text())["claims"]
+        self.assertEqual(after, full[1:] + [recorded(7000)])
 
     def test_options_before_the_separator_are_not_swallowed(self):
         # argparse.REMAINDER would capture --name/--dry-run as part of the
@@ -2249,8 +3271,7 @@ class ComputeHostsTest(unittest.TestCase):
 class LauncherProvenanceTest(unittest.TestCase):
     """The launcher forwards runtime-known provenance into detached payloads.
 
-    Regression cover for the 2026-10-06 KWS_Net eval loss
-    (`mgpu-a1-20261006-102542`): the payload's guard read exactly
+    Regression cover for a payload whose guard read exactly
     `AGENT_HOME` and `AGENT_DISPATCH_ATTEMPT_ID` with strict lookups and died
     with `KeyError` before the first inference, while the launch receipt
     (`env=null`, no `AGENT_*`) shows the launcher forwarded neither. The
@@ -3490,17 +4511,28 @@ class CompletionWatchTest(unittest.TestCase):
                                      "path_namespace": {target: str(self.root / "absent-mount")}},
             # a remote host without a namespace, outside the shared run root
             "plain-remote-run": {"output_dir": "/host-only/private/output", "path_namespace": None},
+            # ... nor there, but the shared run root opens here at its own path: the folder does too
+            "own-path-run": {"output_dir": str(source), "run_root": str(self.root / "nas-source" / "runs"),
+                             "path_namespace": {str(self.root / "nas-source"): str(self.root / "absent-mount")}},
+            # a remote host without a namespace, on the mount that holds the shared run root
+            "shared-mount-run": {"output_dir": str(source), "run_root": str(self.root / "nas-source" / "runs"),
+                                 "path_namespace": None},
             # no declaration at all stays not-declared
             "undeclared-remote-run": {"output_dir": None, "path_namespace": None},
         }
+        (self.root / "nas-source" / "runs").mkdir()
         for run_id, change in variants.items():
             variant = {**meta, **change, "run_id": run_id}
             with mock.patch.object(resource_progress, "_observation_state_path",
-                                   return_value=state.with_name(run_id + ".json")):
+                                   return_value=state.with_name(run_id + ".json")), \
+                 mock.patch.object(resource_progress.os.path, "ismount",
+                                   side_effect=lambda path: Path(path) in (self.root / "nas-source", Path("/"))):
                 module._observe_compute_experiment(variant, self.run_dir, 7200)
         self.assertEqual(reason("unmounted-source-run"), ("unknown", "remote-unmapped", None))
         self.assertEqual(reason("plain-remote-run"), ("unknown", "remote-unmapped", None))
         self.assertEqual(reason("undeclared-remote-run"), ("unknown", "not-declared", None))
+        for run_id in ("own-path-run", "shared-mount-run"):
+            self.assertEqual(reason(run_id), ("present", None, str(source)), run_id)
 
     def test_a_run_a_worker_starts_in_a_route_tells_the_routes_parent_session(self):
         module = load_module()
@@ -3532,9 +4564,10 @@ class CompletionWatchTest(unittest.TestCase):
                       sweep.delivery_context([(state / "dispatch", parents)]))
 
     def _end_of_a_worker_run(self, harness, carrier, *, attempt_status="open", code=0, seconds=30,
-                             metric=False, claimed=False, with_session=True, token="1", then=None):
+                             metric=False, claimed=False, with_session=True, token="1", then=None, receipt=False):
         """One run end a registered worker started under a `harness` supervisor, as the supervisor's
-        carrier sees it: (subject, whether the notice waits for the supervisor's next delivery)."""
+        carrier sees it: (subject, whether the notice waits for the supervisor's next delivery), or
+        with `receipt` the stored notice receipt itself."""
         module = load_module()
         attempt, supervisor = f"att-worker-{harness}-{token}", f"sid-supervisor-{harness}-{token}"
         state = self.root / f"state-{harness}-{token}"
@@ -3569,8 +4602,58 @@ class CompletionWatchTest(unittest.TestCase):
             self.assertEqual(records, [])
             return None
         self.assertEqual(len(records), 1)
+        if receipt:
+            return records[0]["receipt"]
         return (records[0]["receipt"]["subject"],
                 session_notice.waits_for_next_delivery(records[0], harness, supervisor, jobs))
+
+    def test_every_carrier_receives_the_runs_exit_code_and_host_as_receipt_fields(self):
+        # The run's end states how and where it ended in fields its readers judge it by (not its words),
+        # in one receipt shape for every harness's carrier.
+        import dispatch_session_sweep as sweep
+        import session_notice
+        carriers = (("claude", "claude-parent-runtime"), ("codex", "codex-native-queue"),
+                    ("opencode", "opencode-turn"))
+        for harness, carrier in carriers:
+            for code, kind in ((0, session_notice.ROUTINE), (6, session_notice.ATTENTION)):
+                with self.subTest(harness=harness, code=code):
+                    stored = self._end_of_a_worker_run(harness, carrier, token=f"fields-{code}", code=code,
+                                                       attempt_status="done", receipt=True)
+                    self.assertEqual(set(stored), session_notice.KEYS | session_notice.RUN_FIELDS)
+                    self.assertEqual((stored["exit_code"], stored["host"]), (code, "here"))
+                    self.assertEqual(session_notice.classify(stored), kind)
+                    # The readers judge by the fields alone: rewording the text changes nothing.
+                    mutated = dict(stored, text="run whatever on mars ended with exit 999")
+                    self.assertEqual(session_notice.compute_run_exit(mutated), code)
+                    record = {"receipt": dict(stored, key="compute-run:here-20260101-000000",
+                                              text="run here-20260101-000000 on mars ended with exit 999"),
+                              "recipient_kind": carrier}
+                    self.assertEqual(sweep._compute_run_notice(record)["exit"], code)
+
+    def test_run_end_text_comes_from_the_catalog_in_both_languages(self):
+        # English stays byte-identical to the pre-catalog assembly (an older reader parses the
+        # words); Korean carries the same fields, and both are judged by those fields.
+        import dispatch_session_sweep as sweep
+        import session_notice
+        module = load_module()
+        for code in (0, 6):
+            with self.subTest(lang="en", code=code), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+                stored = self._end_of_a_worker_run("codex", "codex-native-queue", token=f"catalog-{code}",
+                                                   code=code, attempt_status="done", receipt=True)
+                run_id = f"here-catalog-{code}"
+                expected = (f"run {run_id} on here ended with exit {code}"
+                            + f"; started by attempt att-worker-codex-catalog-{code} in route rt-0123456789abcdef"
+                            + module._compute_observation_summary(None)
+                            + f"; read it with: compute-hosts tail {run_id}")
+                self.assertEqual(stored["text"], " ".join(expected.split()))
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+            stored = self._end_of_a_worker_run("codex", "codex-native-queue", token="catalog-ko",
+                                               code=6, attempt_status="done", receipt=True)
+        self.assertIn("종료 코드 6", stored["text"])
+        self.assertEqual(session_notice.compute_run_exit(stored), 6)
+        record = {"receipt": dict(stored, key="compute-run:here-20260101-000000"),
+                  "recipient_kind": "codex-native-queue"}
+        self.assertEqual(sweep._compute_run_notice(record)["exit"], 6)
 
     def test_a_quiet_normal_end_waits_for_the_supervisor_only_while_the_worker_is_open(self):
         carriers = (("claude", "claude-parent-runtime"), ("codex", "codex-native-queue"),
@@ -3710,6 +4793,62 @@ class CompletionWatchTest(unittest.TestCase):
         with mock.patch.object(module, "load_config", side_effect=module.ConfigError("missing", "x")):
             self.assertIsNone(module._run_session_alive(self.run_dir))
 
+    def test_a_run_without_a_log_closes_on_the_exit_code_its_host_kept(self):
+        # No `log` in the shared folder: the payload wrote its exit_code on the
+        # host's own filesystem. An unanswered look keeps the watch, the next
+        # look (one QUIET_PROBE_SECONDS later at the earliest) closes the run.
+        module = load_module()
+        config = {"run_root": self.run_dir.parent,
+                  "hosts": {"here": {"ssh_host": "fixture.example"}}}
+        clock, slept = [0.0], []
+        def sleep(seconds):
+            slept.append(seconds)
+            clock[0] += module.QUIET_PROBE_SECONDS
+            if len(slept) >= 5:      # before the fix this is how the watch would ever end
+                (self.run_dir / "exit_code").write_text("9\n")
+
+        unreachable = subprocess.CompletedProcess([], 255, "", "timed out")
+        finished = subprocess.CompletedProcess([], 0, "0\n", "")
+        with mock.patch.object(module, "load_config", return_value=config), \
+                mock.patch.object(module, "remote", side_effect=[unreachable, finished]) as remote, \
+                mock.patch("session_notice.notify") as notify:
+            self.assertEqual(module.cmd_watch_run(SimpleNamespace(run_dir=str(self.run_dir)),
+                                                  sleep=sleep, now=lambda: clock[0]), 0)
+        self.assertEqual(remote.call_count, 2)
+        for call in remote.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], module.CONNECT_TIMEOUT)
+            self.assertIn("exit_code", call.args[1])
+        self.assertEqual(slept, [module.COMPLETION_POLL_SECONDS])
+        self.assertEqual((self.run_dir / "exit_code").read_text(), "0\n")
+        notify.assert_called_once()
+        self.assertIn("run here-1 on here ended with exit 0", notify.call_args.kwargs["text"])
+        record = json.loads((self.root / "artifacts" / "resource-runs" / "here-1.json").read_text())
+        self.assertEqual(record["status"], "finished")
+
+    def test_a_run_with_a_log_never_asks_its_host_for_the_exit_code(self):
+        # An ordinary run has its `log` from the payload's first moment, so the
+        # watch never connects to the host: the local exit_code is the end.
+        module = load_module()
+        (self.run_dir / "log").write_text("epoch 1\n")
+        slept = []
+        def sleep(seconds):
+            slept.append(seconds)
+            (self.run_dir / "exit_code").write_text("3\n")
+
+        config = {"run_root": self.run_dir.parent,
+                  "hosts": {"here": {"ssh_host": "fixture.example"}}}
+        with mock.patch.object(module, "load_config", return_value=config), \
+                mock.patch.object(module, "remote",
+                                  return_value=subprocess.CompletedProcess([], 0, "0\n", "")) as remote, \
+                mock.patch("session_notice.notify") as notify:
+            self.assertEqual(module.cmd_watch_run(SimpleNamespace(run_dir=str(self.run_dir)),
+                                                  sleep=sleep, now=lambda: 0.0), 0)
+        remote.assert_not_called()
+        self.assertEqual(slept, [module.COMPLETION_POLL_SECONDS])
+        self.assertEqual((self.run_dir / "exit_code").read_text(), "3\n")
+        notify.assert_called_once()
+        self.assertIn("run here-1 on here ended with exit 3", notify.call_args.kwargs["text"])
+
     def test_a_run_that_writes_again_is_still_watched(self):
         module = load_module()
         self._make_quiet(module)
@@ -3821,8 +4960,11 @@ class CatalogNameTest(unittest.TestCase):
 
     def test_the_ended_notice_leads_with_the_name_and_an_unnamed_run_keeps_its_text(self):
         import dispatch_session_sweep as sweep
-        named = self.watch(self.RUN)[0]["text"]
-        stray = self.watch("here-20261110-101011-stray")[0]["text"]
+        # The ended notice now speaks the declared language; this one's literal
+        # English wording is pinned here (Korean is covered in CompletionWatchTest).
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+            named = self.watch(self.RUN)[0]["text"]
+            stray = self.watch("here-20261110-101011-stray")[0]["text"]
         self.assertTrue(named.startswith("잔향 줄임: run " + self.RUN + " on here ended with exit 0; "), named)
         self.assertTrue(stray.startswith("run here-20261110-101011-stray on here ended with exit 0; "), stray)
         self.assertEqual(named[len("잔향 줄임: "):].replace(self.RUN, "X"), stray.replace("here-20261110-101011-stray", "X"))
@@ -3857,7 +4999,7 @@ class CatalogNameTest(unittest.TestCase):
         self.assertEqual({keys[id(item)][:2] for item in mixed}, {(1, 2)})  # whatever their names
         # Within the line the order is by name: 잔향 줄임 twice, then 잡음 줄임.
         self.assertEqual(sorted(mixed, key=lambda item: keys[id(item)]), [mixed[0], mixed[2], mixed[1]])
-        line = sweep._notice_layout([("/r", item) for item in mixed])["routine_line"]
+        line = sweep._notice_layout([("/r", item) for item in mixed], "en")["routine_line"]
         self.assertEqual(line, "Routine, nothing to do (3 runs): 3 ended normally -- 잔향 줄임, 잡음 줄임")
 
 
@@ -4143,11 +5285,13 @@ class PathNamespaceInventoryTest(unittest.TestCase):
         cwd = Path(self.tmp.name)
         (cwd / "cfg.json").write_text(json.dumps({"output_dir": "out"}))
         config = {"run_root": cwd / "runs"}
-        self.assertIn("--config", module._progress_declaration_note(["python", "train.py"], str(cwd), {}, config, None))
+        self.assertIn("--output-dir", module._progress_declaration_note(["python", "train.py"], str(cwd), {}, config, None))
         self.assertIsNone(module._progress_declaration_note(["python", "train.py", "--config", "./cfg.json"],
                                                             str(cwd), {}, config, None))
         self.assertIsNone(module._progress_declaration_note(["python", "train.py"], str(cwd), {}, config,
                                                             {"output_dir": "/declared"}))
+        self.assertIsNone(module._progress_declaration_note(["python", "train.py"], str(cwd), {}, config, None,
+                                                            "/declared"))
 
 if __name__ == "__main__":
     unittest.main()

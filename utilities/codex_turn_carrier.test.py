@@ -188,8 +188,8 @@ class StopTest(CarrierCase):
                                     "request": "rq-6813d5"}])
         self.assertIn("another session's request rq-6813d5 arrived", text)
         self.assertNotIn("report arrived", text)
-        self.assertIn('peer-steward.py" show rq-6813d5', text)
-        self.assertIn('peer-steward.py" report rq-6813d5', text)
+        self.assertIn('hearting run peer-steward show rq-6813d5', text)
+        self.assertIn('hearting run peer-steward report rq-6813d5', text)
         # An ordinary peer message still reads as before.
         self.assertIn("another session's report arrived",
                       carrier.nudge_text([{"kind": "peer-report", "required_action": "follow-through"}]))
@@ -688,8 +688,8 @@ class EquivalentInputTest(CarrierCase):
                     self.receive(harness, sid, tid, text)
                     out = self.stop(harness, sid, tid)
                     self.assertEqual(len(out), 1)
-                    self.assertIn('peer-steward.py" show rq-abcdef', out[0]["reason"])
-                    self.assertIn('peer-steward.py" report rq-abcdef --rev 2', out[0]["reason"])
+                    self.assertIn('hearting run peer-steward show rq-abcdef', out[0]["reason"])
+                    self.assertIn('hearting run peer-steward report rq-abcdef --rev 2', out[0]["reason"])
 
     def test_a_sealed_handoff_card_without_a_marker_is_owed_once_in_both_harnesses(self):
         # The card arrives as written; its sealed transfer (``handoff``) says it is to be

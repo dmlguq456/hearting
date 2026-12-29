@@ -32,8 +32,7 @@ Detail lives here and in the core sections it names.
 - Claude hooks realize portable invariants for workflow signals, spec-read
   observations, memory, and design checks. Main-session memory lifecycle does
   not run for workers. Session end never owns destructive worktree cleanup.
-- If the memory prompt hook is unavailable, record `recall` or `skip` with
-  `mem recall-gate`.
+- If the memory prompt hook is unavailable, search memory with `mem recall`.
 - Use `statusline.sh` only for runtime status.
 - Repo-root `skills/` is the canonical Skill authoring tree;
   `tools/sync-entry-skill-layer.py` projects it into `adapters/claude/skills/`
@@ -67,9 +66,9 @@ so that residual runtime input is reported separately from profile masking.
 | artifact root | primary checkout's canonical root via `utilities/artifact-root.sh`; linked-worktree snapshots are read-only |
 | worktree cleanup | `adapters/claude/bin/worktree-cleanup.sh`; dry-run first, apply only after merge + integrated verification + push |
 | interactive owner completion | `hooks/dispatch-owner-rewake.py`; `PostToolUse(Bash)` `asyncRewake` arms from the start receipt or the registry's same-session dispatch-depth-1 owner row — never from command text; `Stop` and `SessionStart` (a reopened conversation) watch every unwatched attempt of the session and wake once for the first due. The arm ledger keeps one waiter per attempt and re-arms after the owner's gate closes (SD-129); supervision wakes return their notice claims to the immediate prompt sweep. It waits outside the model and returns one exact-attempt receipt. |
-| in-turn records | `hooks/peer-message-record.py post-tool` hands the running turn the notices owed to this session (a due check, a report notice) through the shared sweep the prompt carrier uses, and ACKs what it showed. It carries no completion: the `asyncRewake` hook sends it, and `stop` makes up what the transcript does not show received (a turn cut by Esc or an API error runs no `stop`, so the next prompt does) |
+| in-turn records | `hooks/peer-message-record.py post-tool` hands the running turn the notices owed to this session (a due check, a report notice) through the shared sweep the prompt carrier uses, and ACKs what it showed. It carries no completion: the `asyncRewake` hook sends it, and `stop` makes up what the transcript does not show received (a turn cut by Esc or an API error runs no `stop`, so the next prompt does). In a registered owner it adds only the owner's queued corrections |
 | steward watch completion | `hooks/peer-steward-rewake.py`; `PostToolUse(Bash)` `asyncRewake` arms only from a same-session `peer-steward.py watch` armed line with `wake=hook`, waits on the watch receipt outside the model, acks it, and returns one exit-2 notice per watch; `hooks/peer-message-record.py prompt` sweeps un-acked receipts at the next prompt if the hook dies |
-| memory candidate exposure | `UserPromptSubmit` runs `hooks/mem-recall-inject.sh`: active current-project/global capsule headlines and IDs only, maximum three / 600 UTF-8 bytes, fail-open. The model decides relevance and reads full records. The bridge publishes the same-turn receipt required by main-session material mutation; explicit `recall-gate` is the fallback |
+| memory candidate exposure | `UserPromptSubmit` runs `hooks/mem-recall-inject.sh`: active current-project/global capsule headlines and IDs only, maximum two / 600 UTF-8 bytes, fail-open. The model decides relevance and reads full records. The bridge publishes a same-turn receipt that no material change waits on; explicit `recall` is the fallback search and `recall-gate` can record the decision |
 | stage-session capacity | `dispatch-headless.py` projects the portable sub-session axes, phase brief, fixed-file fence, and `_internal/state/<attempt_id>.md`. `PreCompact` flushes the ledger, `PostCompact` re-reads it, and the edit hook denies missing/stale/out-of-list state. Sub-sessions carry `stage_authority=0`; only the dispatch-depth-1 owner aggregates the one stage gate. |
 
 ## Runtime Home Projection
@@ -122,16 +121,16 @@ Route-bound registered work uses a second, independent execution-budget axis:
 | Model profile | Claude realization | Registered topology use |
 |---|---|---|
 | `deep` | `opus` / `xhigh` | team ownership, convergence, and highest-risk legs |
-| `balanced-deep` | `opus` / `medium` | quick one-shot conduction and subordinate deep-model judgment at lower coordination cost |
+| `balanced-deep` | `opus` / `high` | quick one-shot conduction and subordinate deep-model judgment at lower coordination cost |
 | `balanced` | `sonnet` / `high` | long multi-step execution after the decision is settled |
-| `light` | `sonnet` / `medium` | routine implementation, verification, reporting, and breadth legs |
-| `mini` | `sonnet` / `low` | lifecycle and micro-semantic helpers only; substantive dispatch-depth-1/2 work is rejected |
-| `top` | `fable` / `max` | exception above deep: the main-session-only model, reachable only from a route that seals the explicit `top` profile on a dispatch-depth-1 owner, or, at intensity `strong`+, on a depth-2 stage worker or review/verification leg the person named in `--explicit-profiles` (`model_source=profile-top`; the wrapper refuses `top` without that route); no cascade in or out, no `--model` override |
+| `light` | `haiku` / `xhigh` | routine implementation, verification, reporting, and breadth legs |
+| `mini` | `haiku` / `high` | lifecycle and micro-semantic helpers only; substantive dispatch-depth-1/2 work is rejected |
+| `top` | `fable` / `xhigh` | route-sealed exception above deep for the owner, frame, or a person-named stage or review leg at `strong`+ (`model_source=profile-top`). Use a model name or `:top` in `compose --pin` only when the person requests it (`model_source=pin`). The capacity cascade excludes this model |
 
 These are the shipped defaults and equal the maintainer's runtime mapping
 (2026-09-09 maintainer decision: a runtime value changed by instruction becomes
 the shipped default).
-The top model is reserved for the main session, so both deep-side profiles ride
+Both deep-side profiles ride
 `opus` and separate by effort. The deep-tier capacity cascade is `opus -> sonnet`.
 
 The route compiler seals `model_profile`; the wrapper resolves it through the
@@ -141,13 +140,11 @@ complete user copy at `$CLAUDE_CONFIG_DIR/agent-config/models.conf` (default
 or removes it. The wrapper may also receive the independently sealed
 `model_role`. A dispatch-depth-1 `_kernel/owner` is valid with a profile and no
 stage `worker_mode`. Non-route jobs retain explicit role/concrete-model
-selection. Config-declared interactive-main-only models are rejected before
-launch, and so is registered inheritance while that list names a model (one
-rule for every adapter, `utilities/model_config.py`). The shipped `CFG_MAIN_SESSION_ONLY_MODELS`
-list names `fable`, so a registered headless or native delegated launch of Fable
-is refused with a typed reason instead of being silently remapped; the deep tier
-launches `opus` there. A user copy with a different list replaces this one whole —
-and that list is checked against the *generated* agent definitions, which are built
+selection. `CFG_MAIN_SESSION_ONLY_MODELS` reserves listed models from ordinary
+headless selection, inheritance and native delegation (one rule for every
+adapter, `utilities/model_config.py`). The shipped list names `fable`.
+A user copy with a different list replaces this one whole. That list is checked
+against the *generated* agent definitions, which are built
 from the **shipped** file. Restricting a model those definitions pin denies the
 matching subagent type outright (`native-subagent-main-session-only-model`), so a
 user copy naming `opus` today would deny `deep` and `general-purpose`. The same
@@ -216,9 +213,9 @@ A profile value may name a tier (`deep:high`) or an explicit model
 (`model/<id>:high`). This keeps existing user tier keys intact when two profiles
 need different models. The shipped deep point is the `deep` tier (`opus`/xhigh);
 balanced-deep rides its own `balanced-deep` tier (`opus`/medium), so the two
-deep-side profiles currently share a model and differ only in effort. The `top`
-tier (`fable`/max) is the one exception to `CFG_MAIN_SESSION_ONLY_MODELS`, and
-only through a route that sealed the `top` profile for its owner (or a person-named depth-2 stage worker or review/verification leg at `strong`+). A user-selected legacy tier continues to override the shipped profile.
+deep-side profiles currently share a model and differ only in effort. A route
+can select the top model with a sealed `top` profile or a model pin the person requested.
+A user-selected legacy tier continues to override the shipped profile.
 
 ## Window contract
 

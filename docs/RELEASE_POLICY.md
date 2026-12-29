@@ -52,15 +52,18 @@ event, branch, completion and success state, full `head_sha`,
 `head_commit.id`, and repository and head repository names and IDs all match.
 The existing main Checks policy may skip expensive suites for documentation
 only changes or a previously validated identical tree; a successful run still
-has the same admission authority as before. The gate does not inspect artifacts
-or execute candidate code.
+has the same admission authority as before.
 
-If no trusted result exists, or the Actions API is missing, malformed, or
-unavailable, the request runs the existing reusable Checks workflow on the
-same requested SHA. For a manual request on `main`, that called run selects
-its expensive suites as the `main` push run of the commit does: they are
-skipped only when a successful same-repository pull request run already
-validated the identical tree in full, and any doubt runs them. Invalid
+When that run has not finished, the admission job asks what the called Checks
+would ask for a manual request on `main`: whether a successful same-repository
+pull request run already validated the identical tree in full. If so, the
+release does not call Checks, so it does not wait for a runner per job. The
+gate reads only the Actions API's records; it does not download artifacts or
+execute candidate code.
+
+If neither exists, or the Actions API is missing, malformed, or unavailable,
+the request runs the existing reusable Checks workflow on the same requested
+SHA; any doubt about the tree runs its expensive suites. Invalid
 repository, event, ref, or SHA identity is denied
 before lookup. Tag pushes and manual runs on `v*` tag refs always run the full
 reusable Checks workflow; tag runs never reuse main Checks. The admission job

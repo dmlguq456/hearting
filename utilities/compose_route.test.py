@@ -100,6 +100,11 @@ class CampaignInputSnapshotTest(unittest.TestCase):
                 with R.compose_campaign_snapshot():
                     R.compose_campaign_selection(route)
                 self.assertEqual(folds.call_count, 2)
+                with mock.patch.object(P, "campaign_summary_scope", wraps=P.campaign_summary_scope) as scope, \
+                        mock.patch.object(sys, "argv", ["capability-route.py", "compose", "--help"]), \
+                        mock.patch.object(sys, "stdout"), self.assertRaises(SystemExit):
+                    R.main()
+                self.assertEqual(scope.call_count, 1, "the compose command itself runs inside one snapshot")
 
     def test_failed_scan_stays_unavailable_and_empty_stays_empty_for_one_input(self):
         import artifact_producer as P

@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import plistlib
+import queue
 import re
 import shutil
 import stat
@@ -93,8 +94,8 @@ class _LeafState(NamedTuple):
     target: str | None = None
 
 
-def _env_path(name: str, default: Path) -> Path:
-    value = os.environ.get(name)
+def _env_path(name: str, default: Path, environ=None) -> Path:
+    value = (os.environ if environ is None else environ).get(name)
     path = Path(value).expanduser() if value else default.expanduser()
     if not path.is_absolute():
         raise DistributionError(f"{name} must be an absolute path: {path}")
@@ -416,12 +417,18 @@ def managed_status() -> Optional[dict]:
     state = _load_state()
     if state is None:
         return None
+    failure = state.get("auto_update_failure")
+    if not (isinstance(failure, dict) and all(
+        isinstance(failure.get(key), str) for key in ("at", "reason", "detail")
+    )):
+        failure = None
     return {
         "channel": "managed-release",
         "version": state["version"],
         "release_root": state["release_root"],
         "runtimes": list(state["runtimes"]),
         "pinned_version": state.get("pinned_version"),
+        "auto_update_failure": failure,
     }
 
 
@@ -1129,6 +1136,205 @@ def _repair_managed_pointers(state: dict) -> bool:
     return changed
 
 
+# A registered worker runs under a private config home that its builder
+# (`tools/profile/build-home.py`) marks with `worker-home.json`, naming the
+# home it replaced. Update and its scheduler are the user's own operations, so
+# they read and activate the user's homes behind that mask, followed through
+# nested workers, as the shared runner does (`utilities/peer_obligations.py`).
+# A home the user chose (a custom or isolated config dir) is kept.
+_WORKER_MASKED_HOMES = (("CLAUDE_CONFIG_DIR", ".claude"), ("CODEX_HOME", ".codex"))
+
+
+def _is_worker_built_home(path) -> bool:
+    try:
+        return (Path(path).expanduser() / "worker-home.json").is_file()
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
+def _same_directory(left, right) -> bool:
+    try:
+        return (Path(left).expanduser().resolve(strict=False)
+                == Path(right).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
+def _usable_worker_pin(pinned) -> Optional[Path]:
+    """The pinned home behind a worker, when it is a real non-worker directory."""
+    if not isinstance(pinned, str) or not pinned:
+        return None
+    pin = Path(pinned).expanduser()
+    if not pin.is_absolute() or _is_worker_built_home(pin) or not pin.is_dir():
+        return None
+    return pin
+
+
+def _home_behind_worker(value: str, pinned=None) -> Optional[Path]:
+    # A missing, legacy, damaged or circular manifest falls back to the pin
+    # (as `utilities/peer_obligations._original_home` does); with no usable
+    # pin the home behind the worker is unknown and None is returned.
+    pin = _usable_worker_pin(pinned)
+    current = Path(value).expanduser()
+    for _hop in range(8):
+        manifest = current / "worker-home.json"
+        if not os.path.isfile(manifest):
+            return current
+        try:
+            recorded = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return pin
+        step = (
+            recorded.get("model_config_home") or recorded.get("codex_config_home")
+            if isinstance(recorded, dict) else None
+        )
+        if not isinstance(step, str) or not Path(step).is_absolute():
+            return pin
+        current = Path(step)
+    return pin
+
+
+def _data_root_from_state(environ) -> Optional[Path]:
+    """The managed data root recorded in the (user-pinned) distribution state."""
+    state_root = environ.get("HARNESS_STATE_ROOT")
+    if state_root:
+        path = Path(state_root).expanduser() / "distribution.json"
+    else:
+        home = Path(environ.get("HOME") or Path.home()).expanduser()
+        path = Path(environ.get("XDG_STATE_HOME") or home / ".local/state").expanduser() / "hearting/distribution.json"
+    try:
+        recorded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    root = recorded.get("release_root") if isinstance(recorded, dict) else None
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        return None
+    release = Path(root)
+    return release.parent.parent if release.parent.name == "releases" else None
+
+
+def _user_environment(environ) -> dict:
+    """`environ` with each worker-built config home replaced by the user's own."""
+    env = dict(environ)
+    home = Path(env.get("HOME") or Path.home()).expanduser()
+    worker_home = env.get("HEARTING_WORKER_HOME") or None
+    pinned = env.get("HEARTING_MODEL_CONFIG_HOME")
+    masked = []
+    for name, default in _WORKER_MASKED_HOMES:
+        value = env.get(name)
+        if not value:
+            continue
+        own = bool(worker_home) and _same_directory(value, worker_home)
+        if own or _is_worker_built_home(value):
+            masked.append((name, default, value, own))
+    # The pin names the home this worker replaced, so it may only restore that
+    # worker's own masked variable (or the sole masked one when the worker
+    # marker is absent); applying it to another harness would cross homes.
+    own_names = {name for name, _, _, own in masked if own}
+    if own_names:
+        pin_names = own_names
+    elif len(masked) == 1 and not worker_home:
+        # No marker: the sole masked variable is taken as the pin's harness, an estimate.
+        pin_names = {masked[0][0]}
+    else:
+        pin_names = set()
+    for name, default, value, own in masked:
+        if own and not _is_worker_built_home(value):
+            restored = _usable_worker_pin(pinned) if name in pin_names else None
+        else:
+            restored = _home_behind_worker(value, pinned if name in pin_names else None)
+        if restored is None:
+            # Unknown behind a broken manifest: keep the worker value so the
+            # runtime is skipped there instead of writing the default home.
+            continue
+        if restored.resolve(strict=False) == (home / default).resolve(strict=False):
+            env.pop(name)
+        else:
+            env[name] = str(restored)
+
+    # A v1 OpenCode worker also masks XDG_CONFIG_HOME/XDG_DATA_HOME (its
+    # runtime/config/opencode links back to its worker home), which would
+    # hide the user's OpenCode home and move data_root() under the worker.
+    opencode_worker = None
+    opencode_dir = env.get("OPENCODE_CONFIG_DIR")
+    if opencode_dir and ((worker_home and _same_directory(opencode_dir, worker_home))
+                          or _is_worker_built_home(opencode_dir)):
+        opencode_worker = Path(opencode_dir).expanduser()
+    xdg_config = env.get("XDG_CONFIG_HOME")
+    if xdg_config:
+        linked = (Path(xdg_config).expanduser() / "opencode").resolve(strict=False)
+        if _is_worker_built_home(linked):
+            opencode_worker = opencode_worker or linked
+    restored_opencode = None
+    if opencode_worker is not None:
+        own_opencode = bool(worker_home) and _same_directory(opencode_worker, worker_home)
+        use_pin = own_opencode or (not worker_home and not masked)
+        if _is_worker_built_home(opencode_worker):
+            restored_opencode = _home_behind_worker(
+                str(opencode_worker), pinned if use_pin else None)
+        elif own_opencode:
+            restored_opencode = _usable_worker_pin(pinned) if use_pin else None
+        if restored_opencode is not None:
+            default_opencode = home / ".config" / "opencode"
+            if restored_opencode.resolve(strict=False) == default_opencode.resolve(strict=False):
+                env.pop("XDG_CONFIG_HOME", None)
+            else:
+                env["XDG_CONFIG_HOME"] = str(restored_opencode.parent)
+            if opencode_dir:
+                env["OPENCODE_CONFIG_DIR"] = str(restored_opencode)
+        runtime = opencode_worker.resolve(strict=False) / "runtime"
+        xdg_data = env.get("XDG_DATA_HOME")
+        if xdg_data and _same_directory(xdg_data, runtime / "data"):
+            # With HARNESS_DATA_ROOT already pinned, data_root() needs no
+            # recovery and the state path must not rewrite XDG_DATA_HOME.
+            data_root = _data_root_from_state(env) if "HARNESS_DATA_ROOT" not in env else None
+            if data_root is not None and data_root.name == "hearting":
+                env["XDG_DATA_HOME"] = str(data_root.parent)
+            else:
+                auth = runtime / "data/opencode/auth.json"
+                if auth.is_symlink():
+                    env["XDG_DATA_HOME"] = str(auth.resolve(strict=False).parent.parent)
+                elif data_root is not None:
+                    env["HARNESS_DATA_ROOT"] = str(data_root)
+                    env.pop("XDG_DATA_HOME", None)
+                elif restored_opencode is not None:
+                    env.pop("XDG_DATA_HOME", None)
+        xdg_state = env.get("XDG_STATE_HOME")
+        if xdg_state and _same_directory(xdg_state, runtime / "state"):
+            pinned_state = env.get("HARNESS_STATE_ROOT")
+            if pinned_state and Path(pinned_state).name == "hearting":
+                env["XDG_STATE_HOME"] = str(Path(pinned_state).expanduser().parent)
+            elif restored_opencode is not None:
+                env.pop("XDG_STATE_HOME", None)
+    if env.pop("HEARTING_WORKER_HOME", None):
+        # The worker's model-home pin names one harness's home for every harness.
+        env.pop("HEARTING_MODEL_CONFIG_HOME", None)
+    return env
+
+
+@contextlib.contextmanager
+def _as_user_environment():
+    names = (*(name for name, _ in _WORKER_MASKED_HOMES),
+             "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+             "OPENCODE_CONFIG_DIR", "HARNESS_DATA_ROOT",
+             "HEARTING_WORKER_HOME", "HEARTING_MODEL_CONFIG_HOME")
+    saved = {name: os.environ.get(name) for name in names}
+    user = _user_environment(os.environ)
+    for name in names:
+        if name in user:
+            os.environ[name] = user[name]
+        else:
+            os.environ.pop(name, None)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def _runtime_home(runtime: str) -> Path:
     if runtime == "claude":
         return _env_path("CLAUDE_CONFIG_DIR", _home() / ".claude")
@@ -1150,8 +1356,57 @@ def _activation_state(runtime: str) -> Optional[dict]:
     return value if isinstance(value, dict) else None
 
 
+def _activation_source(runtime: str) -> Optional[Path]:
+    activation = _activation_state(runtime)
+    value = activation.get("source_root") if activation else None
+    return Path(value).resolve(strict=False) if value else None
+
+
+def _version_key(value) -> Optional[tuple]:
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"v?(\d+(?:\.\d+)*)(?:[-._].*)?", value.strip())
+    return tuple(int(part) for part in match.group(1).split(".")) if match else None
+
+
+def _version_less(left: tuple, right: tuple) -> bool:
+    width = max(len(left), len(right))
+    return left + (0,) * (width - len(left)) < right + (0,) * (width - len(right))
+
+
+def _managed_release_version(source: Path, releases: Path) -> Optional[tuple]:
+    """Version of a real managed release under `releases/`, else None (garbage)."""
+    if source.parent != releases:
+        return None
+    version = _version_key(source.name)
+    if version is None:
+        return None
+    metadata = source / ".hearting-release.json"
+    if metadata.is_file():
+        try:
+            recorded = json.loads(metadata.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(recorded, dict) or recorded.get("version") != source.name:
+            return None
+    marker = source / "RELEASE_VERSION"
+    if marker.is_file():
+        try:
+            if marker.read_text(encoding="utf-8").strip() != source.name:
+                return None
+        except OSError:
+            return None
+    elif not metadata.is_file():
+        return None
+    return version
+
+
 def _selected_update_runtimes(state: dict, requested: Iterable[str]) -> tuple[list[str], dict]:
     old_root = Path(state["release_root"]).resolve(strict=False)
+    # An earlier release of this managed install is still its own: a runtime an
+    # earlier update skipped (it read another config home, or ran with a
+    # `--runtime` subset) catches up instead of staying behind as foreign.
+    releases = (data_root() / "releases").resolve(strict=False)
     selected = []
     skipped = {}
     for runtime in requested:
@@ -1164,7 +1419,9 @@ def _selected_update_runtimes(state: dict, requested: Iterable[str]) -> tuple[li
         source = Path(source_value).resolve(strict=False) if source_value else None
         if mode == "linked":
             skipped[runtime] = "linked"
-        elif mode != "packaged" or source != old_root:
+        elif mode != "packaged" or source is None or (
+            source != old_root and _managed_release_version(source, releases) is None
+        ):
             skipped[runtime] = "foreign"
         else:
             selected.append(runtime)
@@ -1236,9 +1493,15 @@ def _activate_release(root: Path, runtimes: Iterable[str]) -> dict:
     )
     env = os.environ.copy()
     env["AGENT_HOME"] = str(root)
-    result = subprocess.run(
-        command, env=env, capture_output=True, text=True, timeout=300
-    )
+    try:
+        result = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=300
+        )
+    except subprocess.TimeoutExpired as exc:
+        # The expired command's text carries the release and home paths.
+        raise DistributionError(
+            f"runtime activation timed out after {exc.timeout:g}s"
+        ) from exc
     try:
         report = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -1263,6 +1526,36 @@ def _activate_release(root: Path, runtimes: Iterable[str]) -> dict:
         },
         "report": report,
     }
+
+
+def _runtime_installed() -> bool:
+    """Hearting already works in some runtime here: an install from before managed releases has no
+    release state, but it is not a first one."""
+    return any(os.path.lexists(_runtime_home(runtime) / ".harness" / record)
+               for runtime in RUNTIMES for record in ("activation.json", "manifest.json"))
+
+
+def _first_connection(root: Path, activation: dict) -> list[str]:
+    """Connect what is signed in after a first install, and the table that says so.
+
+    Only for a policy file this activation made. Activation asks no runtime CLI, so the sign-in
+    check runs here; if it cannot, the file stays as made and one line says so.
+    """
+    report = activation.get("report")
+    rows = report.get("runtimes") if isinstance(report, dict) else None
+    made = [row["routing_config"].get("status") for row in (rows if isinstance(rows, list) else [report])
+            if isinstance(row, dict) and isinstance(row.get("routing_config"), dict)]
+    if "created" not in made:
+        return []
+    try:
+        done = subprocess.run(
+            ["sh", str(root / "tools/install/harness.sh"), "connect", "--first", *activation["runtimes"], "--json"],
+            env={**os.environ, "AGENT_HOME": str(root)}, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=90)
+        lines = json.loads(done.stdout)["lines"]
+        return [line for line in lines if isinstance(line, str)]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        return [f"harness connection: unchanged (sign-in not checked: {type(exc).__name__}); see `hearting connect`"]
 
 
 def _model_follow_lines_of(report) -> list[str]:
@@ -1316,6 +1609,7 @@ def _activation_failure_detail(stdout: str, stderr: str) -> str:
         for char in selected
     )
     selected = re.sub(r"\s+", " ", selected).strip()
+    selected = re.sub(r"(?i)\b(bearer)\s+[^\s,;]+", r"\1 [REDACTED]", selected)
     assignment = re.compile(
         r"(?i)\b(token|password|secret|authorization|api[-_]?key)\b"
         r"(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;?&#]+)"
@@ -4322,7 +4616,7 @@ def _process_started_at(entry: Path) -> float | None:
 
 
 # The pointer's previous move, kept by this update before it moves `current`
-# and the runtime `hearting` links: {pointer path: (previous move time, previous target)}.
+# and the runtimes' projected links: {pointer path: (previous move time, previous target)}.
 _PRIOR_POINTER_MOVES: dict[str, tuple[float, str]] = {}
 
 
@@ -4345,6 +4639,39 @@ def _remember_prior_pointer_move(pointer: Path) -> None:
                                                   os.path.realpath(pointer))
     except OSError:
         pass
+
+
+def _names_linked_bundle(target: Path) -> bool:
+    """Whether a link's text leads into a `<runtime home>/.harness/bundles/<key>/source`."""
+    parts = target.parts
+    return any(parts[index:index + 2] == (".harness", "bundles") and parts[index + 3] == "source"
+               for index in range(len(parts) - 3))
+
+
+def _remember_prior_projection_moves(home: Path) -> None:
+    """Remember every link of a runtime home that activation moves, not only `hearting`.
+
+    Hook files, `tools`, `utilities` and `statusline.sh` are links of their own. On a
+    busy machine one of those hooks is running in most updates, and a single process
+    behind a link without its previous move kept every superseded release (measured
+    2026-12-25: about nine new hook processes a second; five updates kept 11 releases
+    this way). The links a process is started through lie in the home and in its
+    direct folders.
+    """
+    try:
+        folders = [home, *(Path(entry.path) for entry in os.scandir(home)
+                           if entry.is_dir(follow_symlinks=False))]
+    except OSError:
+        return
+    for folder in folders:
+        try:
+            links = [entry.path for entry in os.scandir(folder) if entry.is_symlink()]
+        except OSError:
+            continue
+        for link in links:
+            with contextlib.suppress(OSError):
+                if _names_linked_bundle(folder / os.readlink(link)):
+                    _remember_prior_pointer_move(Path(link))
 
 
 def _projection_pointer(value: str, family: str) -> Path | None:
@@ -4380,10 +4707,8 @@ def _projection_pointer(value: str, family: str) -> Path | None:
         if location.name == "current" and os.path.realpath(location.parent) == family_parent:
             return location
         hop = Path(os.path.join(location.parent, raw))
-        parts = hop.parts
-        for index in range(len(parts) - 3):
-            if parts[index:index + 2] == (".harness", "bundles") and parts[index + 3] == "source":
-                return location
+        if _names_linked_bundle(hop):
+            return location
         if ".." in Path(raw).parts:
             try:
                 hop = Path(os.path.realpath(location))
@@ -4394,7 +4719,13 @@ def _projection_pointer(value: str, family: str) -> Path | None:
     return None
 
 
-def _projection_targets(entry: Path, projections: list[str], family: str) -> set[str] | None:
+def _release_root_of(target: str, family: str) -> str:
+    """The release a resolved link leads into: a hook's own link names a file inside it."""
+    return family + target[len(family):].split("/", 1)[0] if target.startswith(family) else target
+
+
+def _projection_targets(started: float | None, projections: list[str],
+                        family: str) -> set[str] | None:
     """The releases a process started through a moving link can lean on, or None.
 
     A process that holds its code root open -- `dispatch_contract._CODE_ROOT_FD`
@@ -4415,7 +4746,6 @@ def _projection_targets(entry: Path, projections: list[str], family: str) -> set
     So a window older than its link's last move keeps the family until it is
     started again, and then holds its own release through its descriptor.
     """
-    started = _process_started_at(entry)
     if not projections or started is None:
         return None
     margin = _POINTER_ROTATION_MARGIN_SECONDS
@@ -4426,14 +4756,14 @@ def _projection_targets(entry: Path, projections: list[str], family: str) -> set
             return None
         try:
             moved = _pointer_moved_at(pointer)
-            target = os.path.realpath(pointer)
+            target = _release_root_of(os.path.realpath(pointer), family)
         except OSError:
             return None
         prior = _PRIOR_POINTER_MOVES.get(str(pointer))
         if started >= moved + margin:
             targets.add(target)
         elif prior is not None and prior[0] <= moved and started >= prior[0] + margin:
-            targets.update({target, prior[1]})
+            targets.update({target, _release_root_of(prior[1], family)})
         else:
             return None
     return targets
@@ -4477,6 +4807,223 @@ def _named_descriptors(arguments: list[str], pid: str) -> list[str]:
     return numbers
 
 
+class _ProcEntry:
+    """One Linux `/proc` entry, read exactly as the release scan always read it."""
+
+    def __init__(self, entry: Path) -> None:
+        self.entry, self.pid = entry, entry.name
+
+    def owner(self) -> int | None:
+        try:
+            return self.entry.stat().st_uid
+        except OSError:
+            return None
+
+    def words(self, name: str) -> str | None:
+        """`environ` or `cmdline` as NUL-separated text; None when unread."""
+        try:
+            return (self.entry / name).read_text(encoding="utf-8", errors="replace")
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def paths(self) -> list[tuple[str, int | None]]:
+        """`(path, descriptor)` for cwd, exe and each descriptor read; cwd and exe have none."""
+        links = [self.entry / "cwd", self.entry / "exe"]
+        try:
+            links.extend((self.entry / "fd").iterdir())
+        except OSError:
+            pass
+        found = []
+        for link in links:
+            try:
+                value = os.readlink(link)
+            except OSError:
+                continue
+            found.append((value, int(link.name) if link.parent == self.entry / "fd" else None))
+        return found
+
+    def identity(self, descriptor: int) -> tuple[int, int] | None:
+        try:
+            info = (self.entry / "fd" / str(descriptor)).stat()
+        except OSError:
+            return None
+        return info.st_dev, info.st_ino
+
+    def is_directory(self, descriptor: int) -> bool:
+        return os.path.isdir(self.entry / "fd" / str(descriptor))
+
+    def named_descriptors(self, arguments: list[str]) -> list[str]:
+        return _named_descriptors(arguments, self.pid)
+
+    def descriptor(self, number: str) -> str:
+        return os.readlink(self.entry / "fd" / number)
+
+    def alive(self) -> bool:
+        return self.entry.exists()
+
+    def started_at(self) -> float | None:
+        return _process_started_at(self.entry)
+
+
+class _LibprocProcess:
+    """One macOS process, read through `utilities/process_row.py` (libproc, sysctl).
+
+    The same kinds of facts as `_ProcEntry`: environment, argv, cwd, executable,
+    open files. One differs: macOS withholds the environment of its platform
+    binaries (`/bin/zsh`, `/bin/sh`, `/bin/bash`, `/bin/sleep`, `ssh`) and of some
+    app helpers -- `KERN_PROCARGS2` ends after argv, so `environ()` reads an empty
+    list (402 of 454 own processes on a Mac, 12-10). Such a process is judged by
+    argv, cwd, executable and open files alone, and is not counted as unreadable.
+    """
+
+    def __init__(self, reader, pid: int) -> None:
+        self.reader, self.number, self.pid = reader, pid, str(pid)
+        self.directories: set[int] = set()
+
+    def owner(self) -> int | None:
+        # Another user's process reads as nothing (pid 1 too), like a gone one.
+        row = self.reader.row(self.number)
+        return None if row is None else row["uid"]
+
+    def words(self, name: str) -> str | None:
+        read = self.reader.environ if name == "environ" else self.reader.argv
+        words = read(self.number)
+        return None if words is None else b"\0".join(words).decode("utf-8", "replace")
+
+    def paths(self) -> list[tuple[str, int | None]] | None:
+        """As `_ProcEntry.paths`; None when the reads have not answered in time.
+
+        libproc fills a stat of the cwd and of each open file (`vn_stat`), so a
+        process working on a network mount that stopped answering stalls here.
+        """
+        answered, found = _answered(("paths", self.number), self._paths)
+        return found if answered else None
+
+    def _paths(self) -> list[tuple[str, int | None]]:
+        found = [(_darwin_path(value), None)
+                 for value in (self.reader.cwd(self.number), self.reader.executable(self.number))
+                 if value]
+        files = self.reader.open_files(self.number) or []
+        self.directories = {descriptor for descriptor, _path, is_dir in files if is_dir}
+        return found + [(_darwin_path(path), descriptor) for descriptor, path, _is_dir in files]
+
+    def identity(self, descriptor: int) -> tuple[int, int] | None:
+        # Asked only of this process's own descriptors.
+        try:
+            info = os.fstat(descriptor)
+        except OSError:
+            return None
+        return info.st_dev, info.st_ino
+
+    def is_directory(self, descriptor: int) -> bool:
+        return descriptor in self.directories
+
+    def named_descriptors(self, arguments: list[str]) -> list[str]:
+        # `/proc/self/fd/N` names nothing on macOS: there is no `/proc`.
+        return []
+
+    def started_at(self) -> float | None:
+        row = self.reader.row(self.number)
+        return None if row is None else float(row["start"])  # whole seconds since the epoch
+
+
+def _darwin_path(value: str) -> str:
+    """A path macOS may name through the data volume, as the same path from `/`."""
+    data = "/System/Volumes/Data/"
+    return value[len(data) - 1:] if value.startswith(data) else value
+
+
+# A Mac's network mount stops answering while its tunnel is down (12-10: 4 of
+# 453 own processes had an argv path on nfs or autofs). Pruning runs inside the
+# update's distribution lock and the dispatch admission locks, and the
+# scheduled job has no time bound: one such path held every lock until it
+# answered, asked again for each release (measured: 8 s per ask, 24 s for three).
+# The same holds for libproc's cwd and open-file reads and for following a
+# projected argv path to its pointer (review 2026-12-11).
+_PATH_ANSWER_SECONDS = 5.0
+_UNANSWERED_PATHS: set = set()  # what did not answer: ("path", p), ("paths", pid), ("pointer", ps)
+_PATH_WORKER: list = []  # the requests queue of the thread answering now
+
+
+def _answered(key: tuple, call) -> tuple[bool, object]:
+    """`(True, call())`; on macOS `(False, None)` when it has not answered in time.
+
+    The call runs on one daemon thread. A key that did not answer is not asked
+    again in this process; the thread left waiting on it stays behind, and the
+    next call gets a thread of its own. Linux calls directly, as before.
+    """
+    if sys.platform != "darwin":
+        return True, call()
+    if key in _UNANSWERED_PATHS:
+        return False, None
+    if not _PATH_WORKER:
+        requests = queue.SimpleQueue()
+
+        def serve() -> None:
+            while True:
+                asked, answer, done = requests.get()
+                try:
+                    answer.append((True, asked()))
+                except Exception as exc:  # noqa: BLE001 - raised again by the asker
+                    answer.append((False, exc))
+                done.set()
+
+        threading.Thread(target=serve, name="release-path-resolver", daemon=True).start()
+        _PATH_WORKER.append(requests)
+    answer, done = [], threading.Event()
+    _PATH_WORKER[0].put((call, answer, done))
+    if not done.wait(_PATH_ANSWER_SECONDS):
+        _UNANSWERED_PATHS.add(key)
+        _PATH_WORKER.clear()
+        return False, None
+    succeeded, value = answer[0]
+    if not succeeded:
+        raise value
+    return True, value
+
+
+def _resolved(value: str) -> str | None:
+    """`os.path.realpath(value)`; on macOS None when it has not answered in time."""
+    answered, resolved = _answered(("path", value), lambda: os.path.realpath(value))
+    return resolved if answered else None
+
+
+@functools.cache
+def _process_row_module():
+    """`utilities/process_row.py` of the release this file runs from, or None.
+
+    The standalone copy in install.sh runs outside any release and has none.
+    """
+    here = Path(__file__).resolve()
+    if here.parent.name != "install" or here.parent.parent.name != "tools":
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "_hearting_process_row", here.parents[2] / "utilities" / "process_row.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        return None
+
+
+def _live_processes() -> list | None:
+    """Every process the release scan reads, or None when the list cannot be read.
+
+    Linux reads `/proc`. macOS has none; `utilities/process_row.py` reads the
+    same facts through libproc and sysctl, and without it the list is unreadable.
+    """
+    if sys.platform == "darwin":
+        reader = _process_row_module()
+        pids = None if reader is None else reader.pids()
+        return None if pids is None else [_LibprocProcess(reader, pid) for pid in pids]
+    try:
+        return [_ProcEntry(entry) for entry in Path("/proc").iterdir() if entry.name.isdigit()]
+    except OSError:
+        return None
+
+
 def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
     """Is any live process running out of this release right now?
 
@@ -4501,41 +5048,44 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
     Contract: a harness script or service resolves its own code from
     `Path(__file__).resolve()` or `AGENT_HOME`, never from a projection path
     it receives as an argument; the assumption relies on that contract.
-    A `/proc` that cannot be
+    A process list that cannot be
     enumerated returns in-use: undecidable is in use, like every other source
     here. A pid that disappears mid-scan is skipped -- that one is decidable
-    (it is gone).
+    (it is gone). Linux reads `/proc`; macOS reads the same facts through
+    libproc (`_live_processes`), and the verdict below is the same for both.
+    Known macOS limit, stated rather than hidden: most processes there (shells,
+    `sleep`, `ssh`) show no environment, so a release named only in such a
+    process's environment is not seen. On Linux (12-10) 1 of 55 holds came from
+    the environment alone, an opencode process -- a kind macOS does read. Also
+    macOS only: a path read that does not answer (`_answered`: an argv path, the
+    cwd and open files libproc stats, a projected path's pointer) keeps the
+    release instead of holding the update and its locks until it does.
     """
 
     real = os.path.realpath(candidate)
     prefix = real.rstrip("/") + "/"
-    proc = Path("/proc")
-    try:
-        entries = [entry for entry in proc.iterdir() if entry.name.isdigit()]
-    except OSError:
+    processes = _live_processes()
+    if processes is None:
         return True, "proc-unreadable"
     uid = os.getuid()
     opaque = 0
     owned_fds = _registry_lock_owned_fds()
-    for entry in entries:
-        try:
-            if entry.stat().st_uid != uid:
-                # Noise reduction, not a correctness gate: another user's
-                # process cannot be running out of this user's
-                # `~/.local/share` release tree, and skipping them keeps the
-                # opaque-process count below from naming hundreds of foreign
-                # pids. Because unreadable processes are skipped rather than
-                # treated as undecidable, removing this filter changes no
-                # verdict -- so no test claims otherwise.
-                continue
-        except OSError:
+    for process in processes:
+        if process.owner() != uid:
+            # Noise reduction, not a correctness gate: another user's
+            # process cannot be running out of this user's
+            # `~/.local/share` release tree, and skipping them keeps the
+            # opaque-process count below from naming hundreds of foreign
+            # pids. Because unreadable processes are skipped rather than
+            # treated as undecidable, removing this filter changes no
+            # verdict -- so no test claims otherwise. A process gone
+            # before it was read (no owner) is skipped too.
             continue
         readable = False
         arguments = []
         for name, separator in (("environ", "\0"), ("cmdline", "\0")):
-            try:
-                blob = (entry / name).read_text(encoding="utf-8", errors="replace")
-            except (OSError, UnicodeDecodeError):
+            blob = process.words(name)
+            if blob is None:
                 continue
             readable = True
             for field in blob.split(separator):
@@ -4543,14 +5093,9 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
                     continue
                 value = field.split("=", 1)[1] if name == "environ" and "=" in field else field
                 if value == real or value.startswith(prefix):
-                    return True, f"live-process:{entry.name}"
+                    return True, f"live-process:{process.pid}"
                 if name == "cmdline":
                     arguments.append(value)
-        links = [entry / "cwd", entry / "exe"]
-        try:
-            links.extend((entry / "fd").iterdir())
-        except OSError:
-            pass
         release_reference = False
         family = str(candidate.parent.resolve()).rstrip("/") + "/"
         # Assumption: a process whose python or shell script is a real path
@@ -4568,49 +5113,41 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
         # superseded.
         script = _interpreted_script(arguments)
         if (script and script.startswith(family)
-                and os.path.realpath(script) == script):
+                and _resolved(script) == script):
             release_reference = True
-        for link in links:
-            try:
-                value = os.readlink(link)
-            except OSError:
-                continue
+        paths = process.paths()
+        if paths is None:
+            return True, f"live-process:{process.pid}:path-unanswered"
+        for value, descriptor in paths:
             readable = True
-            if entry.name == str(os.getpid()) and link.parent == entry / "fd":
-                try:
-                    fd_number = int(link.name)
-                    descriptor_stat = link.stat()
-                except (OSError, ValueError):
-                    fd_number = -1
-                    descriptor_stat = None
-                exact = owned_fds.get(fd_number)
-                if (exact is not None and descriptor_stat is not None
-                        and (descriptor_stat.st_dev, descriptor_stat.st_ino) == exact):
+            if process.pid == str(os.getpid()) and descriptor is not None:
+                exact = owned_fds.get(descriptor)
+                if exact is not None and process.identity(descriptor) == exact:
                     # Exclude only this thread's exact boundary-owned fd in
                     # this process. A second open of the same lock inode has
                     # another descriptor number and remains genuine use.
                     continue
             if value == real or value.startswith(prefix):
-                return True, f"live-process:{entry.name}"
-            if (link.parent == entry / "fd" and Path(value).parent == candidate.parent.resolve()
-                    and os.path.isdir(link)):
+                return True, f"live-process:{process.pid}"
+            if (descriptor is not None and Path(value).parent == candidate.parent.resolve()
+                    and process.is_directory(descriptor)):
                 release_reference = True
         # A descriptor the process names in its own arguments (dispatch passes
         # `--worktree /proc/self/fd/5`) is one it means to use. Read it again
         # here: if it cannot be read while the process still lives, it keeps
         # the release; only a process that is gone, or a closed descriptor,
         # leaves it (review 2026-11-27: one PermissionError dropped the hold).
-        for number in _named_descriptors(arguments, entry.name):
+        for number in process.named_descriptors(arguments):
             try:
-                value = os.readlink(entry / "fd" / number)
+                value = process.descriptor(number)
             except FileNotFoundError:
                 continue
             except OSError:
-                if entry.exists():
-                    return True, f"live-process:{entry.name}:descriptor-unreadable"
+                if process.alive():
+                    return True, f"live-process:{process.pid}:descriptor-unreadable"
                 continue
             if value == real or value.startswith(prefix):
-                return True, f"live-process:{entry.name}"
+                return True, f"live-process:{process.pid}"
         if not release_reference and candidate.parent.name == "releases":
             # Only actual absolute argv paths, never arbitrary command text.
             # A `/proc/self/...` argument (dispatch passes `--worktree
@@ -4618,14 +5155,25 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
             # boundary its descriptors include lock files inside releases, so
             # it read as a projection into the family. The process's own
             # descriptors are read directly above.
-            projections = [value for value in arguments if value.startswith("/")
-                           and not value.startswith("/proc/")
-                           and os.path.realpath(value) != value
-                           and os.path.realpath(value).startswith(family)]
+            projections = []
+            for value in arguments:
+                if not value.startswith("/") or value.startswith("/proc/"):
+                    continue
+                resolved = _resolved(value)
+                if resolved is None:
+                    # It may lead anywhere, this release included.
+                    return True, f"live-process:{process.pid}:path-unanswered"
+                if resolved != value and resolved.startswith(family):
+                    projections.append(value)
             if projections:
-                targets = _projection_targets(entry, projections, family)
+                started = process.started_at()
+                answered, targets = _answered(
+                    ("pointer", tuple(projections)),
+                    lambda: _projection_targets(started, projections, family))
+                if not answered:
+                    return True, f"live-process:{process.pid}:path-unanswered"
                 if targets is None or real in targets:
-                    return True, f"live-process:{entry.name}:unsealed-projection"
+                    return True, f"live-process:{process.pid}:unsealed-projection"
             # Started through `current` after a known move: it holds only the
             # targets that pointer has named since, not this candidate.
         if not readable:
@@ -5660,6 +6208,7 @@ def _install_or_update(
         previous_state = _load_state()
         if bootstrap and previous_state:
             bootstrap = False
+        first_install = bootstrap and not _runtime_installed()
         if not bootstrap and not previous_state:
             raise DistributionError("no managed release is installed")
         release = _release_metadata(repository, version)
@@ -5676,12 +6225,33 @@ def _install_or_update(
                 repaired = _repair_managed_pointers(previous_state)
                 launcher_result = _reconcile_codex_launcher()
                 adopted, _ = _selected_update_runtimes(previous_state, requested)
+                # A runtime still on an earlier managed release catches up now,
+                # not only when the next version is published.
+                current_root = Path(previous_state["release_root"])
+                # Catch-up only moves forward: a runtime on a newer (or
+                # unrecognised) release is left exactly where it is.
+                releases = (data_root() / "releases").resolve(strict=False)
+                current_version = _version_key(previous_state.get("version")) or _version_key(current_root.name)
+                behind = []
+                for runtime in adopted:
+                    source = _activation_source(runtime)
+                    if source is None or source == current_root.resolve(strict=False):
+                        continue
+                    source_version = _managed_release_version(source, releases)
+                    if (source_version is not None and current_version is not None
+                            and _version_less(source_version, current_version)):
+                        behind.append(runtime)
+                caught_up = (
+                    _activate_release(current_root, behind) if behind
+                    else {"runtimes": [], "session_action": {}}
+                )
                 previous_state["runtimes"] = _ordered_runtimes(
                     previous_state.get("runtimes", []), adopted
                 )
                 previous_state["channel"] = channel
                 previous_state["pinned_version"] = pinned_version
                 previous_state["last_checked_at"] = _utc_now()
+                previous_state.pop("auto_update_failure", None)
                 state_postimage = _write_distribution_state(
                     previous_state, expected=previous_state_leaf
                 )
@@ -5715,16 +6285,21 @@ def _install_or_update(
                     {Path(previous_state["release_root"])},
                     force_prune_unproven=True,
                 )
-            return {
-                "status": "repaired" if repaired else "up-to-date",
+            result = {
+                "status": "repaired" if repaired or caught_up["runtimes"] else "up-to-date",
                 "version": release["version"],
                 "release_root": previous_state["release_root"],
                 "archive_sha256": checksum,
-                "runtimes": [],
+                "runtimes": caught_up["runtimes"],
                 "skipped": {},
-                "session_action": {},
+                "session_action": caught_up["session_action"],
                 "launcher": launcher_result,
             }
+            if caught_up["runtimes"]:
+                result["preserved"], result["report_lines"] = _activation_report_lines(
+                    caught_up.get("report")
+                )
+            return result
 
         if bootstrap:
             selected = requested
@@ -5738,10 +6313,10 @@ def _install_or_update(
         previous_current = _capture_leaf(current)
         _remember_prior_pointer_move(current)
         for runtime in RUNTIMES:
-            # Activation moves each runtime's `hearting` link below; a window
-            # started since its last move then holds that move's two targets.
+            # Activation moves each runtime's projected links below; a window or
+            # hook started since its link's last move then holds that move's two targets.
             with contextlib.suppress(DistributionError):
-                _remember_prior_pointer_move(_runtime_home(runtime) / "hearting")
+                _remember_prior_projection_moves(_runtime_home(runtime))
         if (
             (previous_current_raw is None and previous_current.kind != "missing")
             or (
@@ -5962,6 +6537,8 @@ def _install_or_update(
                 file=sys.stderr,
             )
         preserved, report_lines = _activation_report_lines(activation.get("report"))
+        if first_install:
+            report_lines += _first_connection(target, activation)
         return {
             "status": "installed" if previous_state is None else "updated",
             "version": release["version"],
@@ -5987,7 +6564,11 @@ def bootstrap(
     runtimes: Iterable[str],
     auto_update: bool,
 ) -> dict:
-    channel = "stable" if version == "latest" else "pinned"
+    # A release-bound installer always names its own tag, so that tag is not a
+    # person's pin: with the daily check on, the install follows the latest
+    # release.  `--no-auto-update` keeps the installer's release, and
+    # `update --version <tag>` remains the explicit pin.
+    channel = "stable" if version == "latest" or auto_update else "pinned"
     result = _install_or_update(
         repository=repository,
         version=version,
@@ -6103,25 +6684,91 @@ def _handled_runtimes(runtimes: Optional[Iterable[str]]) -> list[str]:
         return []
 
 
+# Fixed reason words for a failed scheduled update, first match wins.
+_UPDATE_FAILURE_REASONS = (
+    ("rollback-incomplete", "rollback was incomplete"),
+    ("activation-timeout", "runtime activation timed out"),
+    ("activation-failed", "runtime activation failed"),
+    ("release-unavailable", "release request failed"),
+    ("release-unavailable", "release download failed"),
+    ("release-unavailable", "invalid release metadata"),
+)
+
+
+def _short_path(text: str) -> str:
+    """The memory exchange's `_short_where` rule: home, a top-level dir, or `/…`."""
+    target = Path(text)
+    with contextlib.suppress(OSError, RuntimeError):
+        for home in (_home(), _home().resolve(strict=False)):
+            if target == home:
+                return "~"
+            if home in target.parents:
+                return "~/…"
+    return text if len(target.parts) <= 2 else "/…"
+
+
+def _record_update_failure(error: BaseException, started: str) -> None:
+    """Keep when and why the scheduled update failed in the install state.
+
+    Only a fixed reason word and one short line with secrets redacted and every
+    absolute path shortened are kept; a message of several lines is joined so
+    its first, the cause, stays. A later successful update writes the state
+    without them, and an update that succeeded after this one `started` (one
+    run by hand that waited for the lock) is not written over. Never raises:
+    the failure itself is what is reported.
+    """
+    message = " ".join(line.strip() for line in str(error).splitlines() if line.strip())
+    reason = next(
+        (word for word, text in _UPDATE_FAILURE_REASONS if text in message),
+        "update-failed",
+    )
+    detail = re.sub(
+        r"(?<![\w.~])/[^\s'\"`,;:()\[\]{}<>]*",
+        lambda match: _short_path(match.group(0)),
+        _activation_failure_detail("", message[:1000]),
+    )[:200]
+    with contextlib.suppress(Exception):
+        with _distribution_lock():
+            state = _load_state()
+            if not state:
+                return
+            with contextlib.suppress(TypeError, ValueError):
+                checked = dt.datetime.fromisoformat(state.get("last_checked_at"))
+                if checked > dt.datetime.fromisoformat(started):
+                    return
+            state["auto_update_failure"] = {
+                "at": _utc_now(), "reason": reason, "detail": detail,
+            }
+            _write_distribution_state(state)
+
+
 def update(
     version: Optional[str] = None,
     runtimes: Optional[Iterable[str]] = None,
     automatic: bool = False,
     force_prune_unproven: bool = False,
 ) -> dict:
-    handled = _handled_runtimes(runtimes)
-    token = _list_refresh_begin(handled)
-    try:
-        result = _update_release(version, runtimes, automatic, force_prune_unproven)
-        lines, written = _model_follow_pass(handled)
-        if written and isinstance(result, dict):
+    with _as_user_environment():
+        started = _utc_now()
+        handled = _handled_runtimes(runtimes)
+        token = _list_refresh_begin(handled)
+        try:
             try:
-                root = Path(result.get("release_root") or _load_state()["release_root"])
-                lines = [*lines, *_redraw_agent_definitions(root, written)]
-            except Exception:
-                pass
-    finally:
-        _list_refresh_end(token)
+                result = _update_release(version, runtimes, automatic, force_prune_unproven)
+            except Exception as exc:
+                # No one reads a scheduled run's output; a run by hand says it on the terminal.
+                if automatic:
+                    _record_update_failure(exc, started)
+                raise
+            lines, written = _model_follow_pass(handled)
+            if written and isinstance(result, dict):
+                try:
+                    root = Path(result.get("release_root") or _load_state()["release_root"])
+                    lines = [*lines, *_redraw_agent_definitions(root, written)]
+                except Exception:
+                    pass
+        finally:
+            _list_refresh_end(token)
     if lines and isinstance(result, dict):
         result["report_lines"] = list(dict.fromkeys([*result.get("report_lines", []), *lines]))
     return result
@@ -6148,7 +6795,8 @@ def _update_release(
                 "runtimes": [],
                 "skipped": {},
                 "session_action": {},
-            }
+            },
+            automatic,
         )
     if version is None:
         requested_version = pinned_version if channel == "pinned" else "latest"
@@ -6169,7 +6817,8 @@ def _update_release(
             channel=channel,
             pinned_version=pinned_version,
             force_prune_unproven=force_prune_unproven,
-        )
+        ),
+        automatic,
     )
 
 
@@ -6203,14 +6852,21 @@ def _scheduler_environment() -> dict[str, str]:
         "XDG_STATE_HOME": str(_xdg_state_home()),
         "HARNESS_BIN_DIR": str(bin_dir()),
     }
+    user = _user_environment(os.environ)
+    for name, default in (
+        ("XDG_CONFIG_HOME", _home() / ".config"),
+        ("XDG_DATA_HOME", _home() / ".local/share"),
+        ("XDG_STATE_HOME", _home() / ".local/state"),
+    ):
+        values[name] = str(_env_path(name, default, user))
     for name in (
         "HARNESS_DATA_ROOT",
         "HARNESS_STATE_ROOT",
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
     ):
-        if os.environ.get(name):
-            values[name] = str(_env_path(name, Path("/unused")))
+        if user.get(name):
+            values[name] = str(_env_path(name, Path("/unused"), user))
     # A named memory store: a scheduled update has to see it too, or activation would
     # take the machine for a first install and create an empty default store.
     store = Path(os.environ.get("MEM_STORE") or ".").expanduser()
@@ -6326,16 +6982,25 @@ def _launch_agent_path() -> Path:
     return _home() / "Library/LaunchAgents/com.hearting.update.plist"
 
 
+# launchd throttles a `Background` job's CPU and I/O so hard that on a real Mac
+# the runtime activation ran past its 300 s bound (over 480 s; 23 s as
+# `Standard`) and every scheduled update rolled back. `Standard` is launchd's
+# default class, the one a job without ProcessType gets.
+_LAUNCH_AGENT_TEMPLATE = {
+    "Label": "com.hearting.update",
+    "RunAtLoad": False,
+    "StartInterval": 86400,
+    "ProcessType": "Standard",
+}
+
+
 def _write_launch_agent() -> Path:
     path = _launch_agent_path()
     before = _owned_scheduler_state(path, "launch-agent")
     payload = plistlib.dumps(
         {
-            "Label": "com.hearting.update",
+            **_LAUNCH_AGENT_TEMPLATE,
             "ProgramArguments": [str(launcher_path()), "update", "--auto"],
-            "RunAtLoad": False,
-            "StartInterval": 86400,
-            "ProcessType": "Background",
             "EnvironmentVariables": _scheduler_environment(),
         },
         fmt=plistlib.FMT_XML,
@@ -6343,6 +7008,45 @@ def _write_launch_agent() -> Path:
     )
     _atomic_bytes(path, payload, 0o644, expected=before)
     return path
+
+
+def _refresh_launch_agent() -> dict:
+    """Keep an owned LaunchAgent on the current template and registered.
+
+    As with the systemd service, the baked ProgramArguments and
+    EnvironmentVariables stay. launchd only reads a plist when the job is
+    bootstrapped, so a changed plist is registered again (`refreshed`), and a
+    current one launchd does not hold, left so by a `bootstrap` that failed
+    after its `bootout`, is bootstrapped (`registered`). One attempt per call,
+    under the distribution lock, so a scheduled run is never stopped
+    mid-transaction. A missing or foreign plist is left untouched (`absent`,
+    `skipped`); an owned one this could not register is `configured-manual`.
+    """
+
+    path = _launch_agent_path()
+    state = _owned_scheduler_state(path, "launch-agent")
+    result = {"kind": "launch-agent", "files": [str(path)]}
+    if state.kind == "missing":
+        return {**result, "status": "absent"}
+    domain = f"gui/{os.getuid()}"
+    status = "registered"
+    try:
+        current = plistlib.loads(path.read_bytes())
+        wanted = {**current, **_LAUNCH_AGENT_TEMPLATE}
+        if wanted == current and _probe_command(
+            ["launchctl", "print", f"{domain}/com.hearting.update"]
+        )[0]:
+            return {**result, "status": "current"}
+        with _distribution_lock():
+            if wanted != current:
+                payload = plistlib.dumps(wanted, fmt=plistlib.FMT_XML, sort_keys=True)
+                _atomic_bytes(path, payload, 0o644, expected=state)
+                _run_scheduler(["launchctl", "bootout", domain, str(path)])
+                status = "refreshed"
+            active, detail = _run_scheduler(["launchctl", "bootstrap", domain, str(path)])
+    except Exception as exc:  # launchctl that cannot run, a write or lock refused
+        active, detail = False, str(exc)
+    return {**result, "status": status if active else "configured-manual", "detail": detail}
 
 
 def _run_scheduler(command: list[str]) -> tuple[bool, str]:
@@ -6623,19 +7327,26 @@ def _refresh_systemd_timer() -> dict:
     }
 
 
-def _refresh_update_timer(result: dict) -> dict:
-    if scheduler_kind() != "systemd-user":
-        result["timer_refresh"] = {
-            "status": "not-applicable",
-            "kind": scheduler_kind(),
-        }
+def _refresh_update_timer(result: dict, automatic: bool = False) -> dict:
+    kind = scheduler_kind()
+    refresh = {
+        "systemd-user": _refresh_systemd_timer,
+        "launch-agent": _refresh_launch_agent,
+    }.get(kind)
+    if refresh is None:
+        result["timer_refresh"] = {"status": "not-applicable", "kind": kind}
+        return result
+    if automatic and kind == "launch-agent":
+        # Registering the job again stops its running process, which is this
+        # scheduled run. The next update run by hand moves it.
+        result["timer_refresh"] = {"status": "deferred", "kind": kind}
         return result
     try:
-        result["timer_refresh"] = _refresh_systemd_timer()
+        result["timer_refresh"] = refresh()
     except Exception as exc:  # a scheduler refresh must not fail an update
         result["timer_refresh"] = {
             "status": "skipped",
-            "kind": "systemd-user",
+            "kind": kind,
             "detail": str(exc),
         }
     return result
@@ -6751,9 +7462,13 @@ def _print_result(result: dict, as_json: bool, *, install_notice: bool = False) 
         print("activated: " + ", ".join(result["runtimes"]))
     for runtime, reason in result.get("skipped", {}).items():
         print(f"skipped: {runtime} ({reason})")
+    panel = []  # an off panel is the last thing this output says
     for line in result.get("report_lines", []):
         if isinstance(line, str):
-            print(line)
+            if "session shell: " in line:
+                panel.append(line)
+            else:
+                print(line)
     scheduler = result.get("auto_update")
     if scheduler:
         print(f"auto-update: {scheduler['status']} ({scheduler['kind']})")
@@ -6761,6 +7476,8 @@ def _print_result(result: dict, as_json: bool, *, install_notice: bool = False) 
         print(f"PATH: ensure {result['path_hint']} is on PATH")
     if install_notice and "claude" in (result.get("runtimes") or ()):
         print(PERMISSION_NOTICE)
+    for line in panel:
+        print(line)
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -614,11 +614,11 @@ def build(
                     idempotency_key, ", ".join(conflict_codes)
                 )
             )
-        earlier_documents = [
+        earlier_documents = (  # read one at a time as they are folded: a copy can be 250 MB
             old for old in (preserved or {}).get(
                 (document.get("cycle") or {}).get("cycle_id") if isinstance(document.get("cycle"), dict) else None, ())
             if old.get("manifest_revision_id") != document.get("manifest_revision_id")
-        ]
+        )
         declared = declared_streams(document)
         for stream_id in declared:
             stream_sequences.setdefault(stream_id, {})

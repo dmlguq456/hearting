@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -684,6 +685,156 @@ class OutOfBandHealingTest(F.ProducerTestBase, IndexEquivalenceMixin):
             self.assertIsNone(loc.parse_index_markdown(corrupt))
 
 
+class ScanReadsTest(F.ProducerTestBase, IndexEquivalenceMixin):
+    """What one scan opens on a slow share, and what it still refuses.
+
+    A begin scans the whole root and its own campaign. Neither opens the same small file twice,
+    and leaving a file unopened changes no answer."""
+
+    def setUp(self):
+        super().setUp()
+        self.activate()
+
+    _sealed_cycle = OutOfBandHealingTest._sealed_cycle
+
+    def _open_cycle(self, slug, key):
+        _route, route_file = self.route(slug=slug, gate_source=slug)
+        result = P.begin(self.root, route_file=route_file, capability="autopilot-code",
+                         intensity="direct", campaign_key=key)
+        self.write_output(result)
+        return result
+
+    def _opened(self, act):
+        """`act()`'s answer and the name of every small file it read, in order."""
+        names, real = [], Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            names.append(path.name)
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read_text):
+            return act(), names
+
+    def test_folders_without_identity_do_not_reopen_the_campaign_s_records(self):
+        cycles = [self._sealed_cycle(f"reads-{i}", "reads") for i in range(3)]
+        cycles.append(self._open_cycle("reads-open", "reads"))
+        lost = self._open_cycle("reads-lost", "reads")   # its marker is gone: its record's locator still finds it
+        (Path(lost["cycle_dir"]) / loc.CYCLE_BINDING).unlink()
+        cycles.append(lost)
+        campaign = Path(lost["cycle_dir"]).parent
+        plain = loc.scan_campaign(self.root, campaign)
+        for name in ("2026-01-01_by-hand", "2026-01-02_by-hand", "2026-12-31_by-hand"):
+            (campaign / name / "artifacts").mkdir(parents=True)
+            (campaign / name / "artifacts/verdict.md").write_text("kept\n", encoding="utf-8")
+        rows, names = self._opened(lambda: loc.scan_campaign(self.root, campaign))
+        self.assertEqual(rows, plain)   # the hand-made folders are nobody's cycle and take nobody's row
+        self.assertEqual({row["cycle_id"] for row in cycles} | {lost["campaign_id"]}, set(rows))
+        self.assertEqual({row["cycle_id"]: names.count(f"{row['cycle_id']}.json") for row in cycles},
+                         {row["cycle_id"]: 1 for row in cycles})
+        self.assertEqual(names.count(loc.CYCLE_BINDING), len(cycles) - 1)
+
+    def test_the_layout_scan_opens_no_record_and_each_marker_once(self):
+        cycles = [self._sealed_cycle(f"layout-{i}", f"layout-{i % 2}") for i in range(3)]
+        cycles.append(self._open_cycle("layout-open", "layout-0"))
+        scan, names = self._opened(lambda: P._scan_layout(self.root))
+        self.assertEqual(scan.cycles, {row["cycle_id"]: Path(row["cycle_dir"]) for row in cycles})
+        self.assertTrue(scan.complete, scan.blockers)
+        self.assertEqual([name for name in names if name.startswith("cyc_")], [])
+        self.assertEqual(names.count(loc.CYCLE_BINDING), len(cycles))
+        # The same answer as when every folder is opened to look for an execution.
+        import artifact_request
+        with mock.patch.object(artifact_request, "has_execution_folder", return_value=True):
+            self.assertEqual(P._scan_layout(self.root), scan)
+
+    def test_the_layout_scan_answers_the_same_however_many_folders_are_read_at_once(self):
+        import artifact_producer_store as ST
+        cycles = [self._sealed_cycle(f"wide-{i}", f"wide-{i % 3}") for i in range(6)]
+        folders = [Path(row["cycle_dir"]) for row in cycles]
+        shutil.copytree(folders[0], folders[1].with_name("copy-of-another"))      # an ID seen twice
+        (folders[2].parent / "2026-01-01_by-hand" / "artifacts").mkdir(parents=True)
+        (folders[2].parent / "2026-01-01_by-hand" / "note.md").write_text("kept\n", encoding="utf-8")
+        (folders[3].parent / "a-link").symlink_to(folders[3].name)
+        (folders[4].parent / "cycles").mkdir()
+        (folders[5].parent / "a-file").write_text("", encoding="utf-8")
+        (self.root / "campaigns/2026-01-01_no-campaign").mkdir()
+        (self.root / "campaigns/zz-link").symlink_to(folders[0].parent.name)
+        wide = P._scan_layout(self.root)
+        with mock.patch.object(ST, "_READERS", 1):
+            one = P._scan_layout(self.root)
+        self.assertEqual(wide, one)
+        for part in ("campaigns", "cycles", "folder_campaign"):   # the order is an answer too
+            self.assertEqual(list(getattr(wide, part).items()), list(getattr(one, part).items()))
+        self.assertEqual({reason.split(" ")[0] for _where, reason in wide.blockers},
+                         {"id-seen-twice", "not-a-cycle", "symbolic-link", "old-cycles-layout", "no-campaign-id"})
+        self.assertEqual([where for where, _reason in wide.blockers], sorted(where for where, _reason in wide.blockers))
+
+    def test_a_reconcile_waits_for_several_folders_at_once(self):
+        # On a network share each of these reads is a round trip; one after another they were most of a begin.
+        import artifact_producer_cycle_ops as OPS
+        import artifact_producer_history as HIST
+        for i in range(2):
+            self._sealed_cycle(f"together-{i}", "together")
+        for module, name in ((OPS, "_look_at_folder"), (HIST, "_control_keys")):
+            with self.subTest(read=name):
+                real, under_way, together = getattr(module, name), [], threading.Event()
+
+                def read(*args):
+                    under_way.append(args)
+                    if len(under_way) > 1:
+                        together.set()
+                    self.assertTrue(together.wait(timeout=20), "read one after another")
+                    return real(*args)
+
+                with mock.patch.object(module, name, read):
+                    out = P.reconcile_root(self.root)
+                self.assertEqual(out["status"], "unchanged", out)
+                self.assertTrue(together.is_set())
+
+    def test_a_damaged_marker_stops_a_reconcile_before_anything_is_recorded(self):
+        # The campaign's index refuses a damaged marker. A hand-made change beside one, once recorded, would
+        # leave the index at the old place for good: the next look finds record and folder in agreement.
+        def rename(folder):
+            folder.rename(folder.with_name("renamed-" + folder.name))
+
+        for act in (rename, shutil.rmtree):
+            for beside in (True, False):   # in the damaged marker's campaign, and in another
+                with self.subTest(act=act.__name__, beside=beside):
+                    tag = f"{act.__name__}-{beside}".lower()
+                    damaged = self._sealed_cycle(f"damaged-{tag}", f"damaged-{tag}")
+                    changed = self._sealed_cycle(f"changed-{tag}", f"{'damaged' if beside else 'other'}-{tag}")
+                    marker = Path(damaged["cycle_dir"]) / loc.CYCLE_BINDING
+                    whole = marker.read_bytes()
+                    marker.write_text("{", encoding="utf-8")
+                    act(Path(changed["cycle_dir"]))
+                    kept = [P.cycle_record_path(self.root, changed["cycle_id"]), adm._index_path(self.root),
+                            self.root / "campaigns/INDEX.json", self.root / "campaigns/INDEX.md"]
+                    before = [path.read_bytes() for path in kept]
+                    for _look in range(2):
+                        out = P.reconcile_root(self.root)
+                        self.assertEqual((out["status"], out.get("reason")), ("skipped", "LocatorError"), out)
+                        self.assertIn(loc.CYCLE_BINDING, out["detail"])
+                        self.assertEqual([path.read_bytes() for path in kept], before)
+                    marker.write_bytes(whole)   # the change is found once the marker reads again
+                    self.assertEqual(P.reconcile_root(self.root)["status"], "reconciled")
+                    self.assert_index_matches_full_rebuild(tag)
+
+    def test_a_damaged_marker_is_refused_by_the_index_only_where_it_names_the_cycle(self):
+        cycle = self._sealed_cycle("marker-0", "marker")
+        folder = Path(cycle["cycle_dir"])
+        plain = loc.scan_campaign(self.root, folder.parent)
+        (folder / loc.CYCLE_BINDING).write_text("{", encoding="utf-8")
+        with self.assertRaisesRegex(loc.LocatorError, "locator-cycle-binding-invalid"):
+            loc.scan_campaign(self.root, folder.parent)
+        # An old `cycles/<id>` folder is named by its manifest; its marker was never its identity.
+        legacy = folder.parent / "cycles" / cycle["cycle_id"]
+        legacy.parent.mkdir()
+        folder.rename(legacy)
+        rows = loc.scan_campaign(self.root, legacy.parents[1])
+        self.assertEqual(rows.pop(cycle["cycle_id"]), {**plain.pop(cycle["cycle_id"]),
+                                                       "path": legacy.relative_to(self.root).as_posix()})
+        self.assertEqual(rows, plain)
+
+
 class ConcurrentSealTest(F.ProducerTestBase, IndexEquivalenceMixin):
     """Two real Python processes, real flock. Local disk only -- this proves
     the in-process/inter-process serialization discipline, not NFS NLM
@@ -1129,6 +1280,58 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
         self.assertEqual(self.scans, [self._campaign_rel(first)])   # was 2 on main
         self.assertEqual(self.update_scans, [[]])
 
+    def test_competing_begin_reprepares_outside_lock_and_keeps_names_unique(self):
+        first = self._begin(campaign_key="optimistic-competing")[2]
+        route_a, file_a = self.route(slug="same-name", gate_source="optimistic-a")
+        _route_b, file_b = self.route(slug="same-name", gate_source="optimistic-b")
+        real_prepare = loc.prepare_index_update
+        lock_states = []
+        other = []
+
+        def prepare(root, ids, **kwargs):
+            lock_states.append(adm.holds_lock(root))
+            result = real_prepare(root, ids, **kwargs)
+            if not other:
+                other.append(None)  # prevent recursion when B prepares
+                other[0] = P.begin(root, route_file=file_b, capability="autopilot-code",
+                                   intensity="direct", campaign_id=first["campaign_id"], _reconcile=False)
+            return result
+
+        with mock.patch.object(loc, "prepare_index_update", side_effect=prepare):
+            a = P.begin(self.root, route_file=file_a, capability="autopilot-code",
+                        intensity="direct", campaign_id=first["campaign_id"], _reconcile=False)
+            again = P.begin(self.root, route_file=file_a, capability="autopilot-code",
+                            intensity="direct", campaign_id=first["campaign_id"], _reconcile=False)
+        b = other[0]
+        self.assertGreaterEqual(len(lock_states), 3)  # A, B, then A's fresh scan
+        self.assertEqual(lock_states, [False] * len(lock_states))
+        self.assertNotEqual(a["cycle_id"], b["cycle_id"])
+        self.assertNotEqual(a["cycle_dir"], b["cycle_dir"])
+        self.assertEqual(again["cycle_id"], a["cycle_id"])
+        self.assertEqual(again["status"], "resumed")
+        self.assert_index_matches_full_rebuild("competing begins")
+
+    def test_scan_error_after_concurrent_publication_is_retried(self):
+        first = self._begin(campaign_key="optimistic-error")[2]
+        _route_a, file_a = self.route(slug="error-a", gate_source="error-a")
+        _route_b, file_b = self.route(slug="error-b", gate_source="error-b")
+        real_prepare = loc.prepare_index_update
+        injected = []
+
+        def prepare(root, ids, **kwargs):
+            if not injected:
+                injected.append(True)
+                P.begin(root, route_file=file_b, capability="autopilot-code", intensity="direct",
+                        campaign_id=first["campaign_id"], _reconcile=False)
+                raise loc.LocatorError("transient-scan-error")
+            return real_prepare(root, ids, **kwargs)
+
+        with mock.patch.object(loc, "prepare_index_update", side_effect=prepare):
+            result = P.begin(self.root, route_file=file_a, capability="autopilot-code", intensity="direct",
+                             campaign_id=first["campaign_id"], _reconcile=False)
+        self.assertEqual(result["status"], "begun")
+        self.assert_index_matches_full_rebuild("scan error after publication")
+
     def test_new_campaign_still_scans_once(self):
         result = self._counted_begin(campaign_key="once-new-stream")
         self.assertEqual((result["status"], result["campaign_created"]), ("begun", True))
@@ -1349,14 +1552,23 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
             self.assertEqual(self.scans, [])   # nothing changed: the handed-over scan answers
         finally:
             adm._release_lock(self.root, fd)
-        # After another begin (its campaign record and folders changed) the old precheck is stale: rescan.
+        # After another begin the old scan takes its published line and new folder; nothing is rescanned.
         route, route_file, opened = self._begin(campaign_id=first["campaign_id"])
         fd = adm._acquire_lock(self.root, timeout=5.0)
         try:
             self.scans.clear()
-            stale = loc.update_indexes(self.root, [first["campaign_id"]], prepared=prepared)
+            carried = loc.update_indexes(self.root, [first["campaign_id"]], prepared=prepared)
+            self.assertEqual(self.scans, [])
+            self.assertEqual(carried.status, "unchanged")
+        finally:
+            adm._release_lock(self.root, fd)
+        # A folder no published line accounts for is a rescan.
+        (Path(first["cycle_dir"]).parent / "made-by-hand").mkdir()
+        fd = adm._acquire_lock(self.root, timeout=5.0)
+        try:
+            self.scans.clear()
+            loc.update_indexes(self.root, [first["campaign_id"]], prepared=prepared)
             self.assertEqual(self.scans, [rel])
-            self.assertEqual(stale.status, "unchanged")
         finally:
             adm._release_lock(self.root, fd)
         self.assert_index_matches_full_rebuild("direct calls")
@@ -1407,9 +1619,10 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
             self.pre_prepare = self.post_prepare = self.lands_after = None
 
     def _then(self, first, then, refused=None):
-        """What follows: the campaign's next begin (after its root reconcile), or a locked repair."""
+        """What follows: a root reconcile and the campaign's next begin, or a locked repair."""
         if then == "next-begin":
             with self._against_main():
+                P.reconcile_root(self.root)   # a begin walks the root itself only for a place it uses
                 if refused is not None:
                     with self.assertRaises(loc.LocatorError) as caught:
                         self._begin(campaign_id=first["campaign_id"])
@@ -1595,7 +1808,7 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
                 published = loc.parse_index_markdown(self._index_bytes()[1])
                 self.assertEqual(published[first["cycle_id"]]["title"], title)
             self._hand_write_begin(first, retitle_then_residue, journal=journal)
-            self.assertEqual(self.update_scans, [[Path(first["cycle_dir"]).parent.name]])
+            self.assertEqual(self.update_scans, [[]])   # the changed line's cycle is read again, not the campaign
             self.assertEqual(loc.parse_index_markdown(self._index_bytes()[1])[first["cycle_id"]]["title"], title)
             self._then(first, then)
         self._each_scene(scene)
@@ -1621,7 +1834,7 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
                 same.update(json=before[0] == after[0], md=before[1] == after[1])
             self._hand_write_begin(first, retitle_and_republish, journal=journal)
             self.assertEqual(same, {"json": True, "md": False})
-            self.assertEqual(self.update_scans, [[Path(first["cycle_dir"]).parent.name]])
+            self.assertEqual(self.update_scans, [[]])   # the changed line's cycle is read again, not the campaign
             self.assertEqual(loc.parse_index_markdown(self._index_bytes()[1])[first["cycle_id"]]["title"], title)
             self._then(first, then)
         self._each_scene(scene)
@@ -1694,6 +1907,59 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
                                 link.unlink()
                     self._then(first, then)
         self._each_scene(scene)
+
+
+class FinalizeScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
+    """A finalize scans its campaign once: its index precheck hands its scan to
+    the same seal's index update (the begin's hand-over, on the finalize side),
+    so the campaign is not read twice under the admission lock."""
+
+    def setUp(self):
+        super().setUp()
+        self.activate()
+        self.scans = []
+        self.counting = True
+        real_scan = loc.scan_campaign
+
+        def counted(*args, **kwargs):
+            if self.counting:
+                self.scans.append(Path(args[1]).name)
+            return real_scan(*args, **kwargs)
+
+        patcher = mock.patch.object(loc, "scan_campaign", side_effect=counted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.n = 0
+
+    def _sealed(self):
+        self.n += 1
+        gate = f"fin-once-{self.n}"
+        route, route_file = self.route(slug=gate, gate_source=gate)
+        result = P.begin(self.root, route_file=route_file, capability="autopilot-code",
+                         intensity="direct")
+        self.write_output(result)
+        self.close(route, route_file)
+        P.finalize(self.root, cycle_id=result["cycle_id"])
+        return result
+
+    def test_finalize_reads_its_campaign_once_and_the_index_matches(self):
+        for _ in range(40):
+            self._sealed()
+        self.n += 1
+        route, route_file = self.route(slug=f"fin-once-{self.n}", gate_source=f"fin-once-{self.n}")
+        result = P.begin(self.root, route_file=route_file, capability="autopilot-code",
+                         intensity="direct")
+        self.write_output(result)
+        self.close(route, route_file)
+        rel = Path(result["cycle_dir"]).parent.name
+        self.scans.clear()
+        P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(self.scans.count(rel), 1)
+        self.counting = False
+        try:
+            self.assert_index_matches_full_rebuild("finalize hand-over")
+        finally:
+            self.counting = True
 
 
 class BeginBesideARequestTest(Q.S.SourceRepoStartBase):
@@ -1846,6 +2112,50 @@ class BeginBesideARequestTest(Q.S.SourceRepoStartBase):
                         self._locked(lambda: loc.rebuild_indexes(self.root))
                     self.assertEqual((outcome(True), outcome(False)), (("members", [folder.name]),) * 2)
 
+    def test_a_request_folder_carried_before_its_executions_are_read_loses_none(self):
+        # Every folder of the root is looked at before the first request is asked for its executions. A request
+        # renamed in between has none under its old name, which is not a word about where they are.
+        import artifact_producer_cycle_ops as OPS
+        _frame, execution, folder = self._request()
+        cycle_id, first = execution["cycle_id"], folder.parents[2]
+        state = {"at": first, "renames": 0, "left": 0}
+        real_read, real_scan, scans = OPS._read_many, OPS._scan_layout, []
+
+        def read_many(read, items):
+            out = real_read(read, items)
+            if read is OPS._look_at_folder and state["left"]:
+                state["left"] -= 1
+                state["renames"] += 1
+                target = first.with_name(f"{first.name}-r{state['renames']}")
+                state["at"].rename(target)
+                state["at"] = target
+            return out
+
+        def scan(root):
+            out = real_scan(root)
+            scans.append((cycle_id in out.cycles, out.complete))
+            return out
+
+        for renames in (0, 1, 2):   # two: one in the scan, one in the look again before anything is taken for gone
+            with self.subTest(renames=renames):
+                scans.clear()
+                state["left"] = renames
+                index = self._index_bytes()
+                with mock.patch.object(OPS, "_read_many", read_many), mock.patch.object(OPS, "_scan_layout", scan):
+                    out = P.reconcile_root(self.root)
+                self.assertEqual(out["status"], "unchanged", out)
+                self.assertNotIn("deleted_at", P.read_cycle_record(self.root, cycle_id))
+                self.assertEqual(self._index_bytes(), index)
+                if not renames:
+                    self.assertEqual(scans, [(True, True)])
+                # The next look finds the request where it was carried to, its execution in it.
+                state["left"] = 0
+                self.assertEqual(P.reconcile_root(self.root)["status"], "reconciled" if renames else "unchanged")
+                self.assertEqual(self._rows()[cycle_id]["path"], (state["at"] / folder.relative_to(first))
+                                 .relative_to(self.root).as_posix())
+                self.assert_index_matches_full_rebuild(f"after {renames} renames")
+                self.assertNotIn((False, True), scans)   # a scan that missed the execution says it is not complete
+
 
 _WRITER_FUNCTIONS = ("_write_cycle_record", "_write_campaign", "_write_cycle_binding", "_publish_event")
 
@@ -1884,7 +2194,8 @@ def _writer_census():
 # here; this table is the enumeration half of the guard -- LE §5).
 _EXPECTED_WRITER_CENSUS = {
     ("artifact_cross_root_move.py", "move"): "incremental",
-    ("artifact_producer.py", "_begin_cycle_record"): "incremental",
+    ("artifact_cross_root_move.py", "prepare"): "incremental",  # a replay catches the record up; `move` updates the indexes
+    ("artifact_producer.py", "_begin_cycle_record_once"): "incremental",
     ("artifact_producer.py", "_create_campaign_locked"): "incremental",  # begin and cross-root _ensure_campaign update the indexes
     ("artifact_producer_interim.py", "_remove_empty_cycle"): "incremental",
     ("artifact_producer_refresh.py", "_commit_sealed"): "incremental",
@@ -1893,6 +2204,7 @@ _EXPECTED_WRITER_CENSUS = {
     ("artifact_producer_cycle_ops.py", "set_campaign_related"): "no-row-effect",
     ("artifact_producer_finalize.py", "_finalize"): "no-row-effect",  # the no-lineage cycle-record write
     ("artifact_producer_finalize.py", "_recover_locked"): "no-row-effect",  # the dropped-record write
+    ("artifact_producer_finalize.py", "_undo_root_moves"): "no-row-effect",  # restores the pre-seal record of a moved root report
     ("artifact_producer_refresh.py", "_refresh_journal_resume"): "no-row-effect",  # pending history; row changes use _commit_sealed
     ("artifact_producer_history.py", "_observe_control_changes"): "no-row-effect",  # observation digests and pending history only
     ("artifact_producer_routes.py", "_bind_cycle_route_locked"): "no-row-effect",  # D-120: `route_bindings[]` is audit-only, never a judgment input
@@ -1911,6 +2223,180 @@ _EXPECTED_WRITER_CENSUS = {
     ("artifact_campaign.py", "_materialize"): "incremental",
     ("artifact_campaign.py", "supersede_locked"): "incremental",
 }
+
+
+class RecordLookupReadsTest(unittest.TestCase):
+    """A sealed record is found through its campaign's folder. The index lets every other campaign's
+    folder stay closed; the answer (one, `missing`, `ambiguous`) is the one reading them all gives."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self._use("reports")
+
+    def _use(self, name):
+        self.root = self.tmp / name
+        self.campaigns = self.root / "campaigns"
+
+    @staticmethod
+    def _campaign_id(number):
+        return f"camp_{number:032x}"
+
+    def _add(self, number, name=None):
+        folder = self.campaigns / (name or f"2026-12-01_topic-{number}")
+        cycle = folder / "2026-12-02_work"
+        cycle.mkdir(parents=True)
+        campaign_id, cycle_id = self._campaign_id(number), f"cyc_{number:032x}"
+        (cycle / loc.CYCLE_BINDING).write_bytes(loc.cycle_binding_bytes(campaign_id, cycle_id))
+        (cycle / "manifest.json").write_text(json.dumps(
+            {"campaign": {"campaign_id": campaign_id},
+             "cycle": {"cycle_id": cycle_id, "state": "completed"}}), encoding="utf-8")
+        (folder / "campaign.json").write_text(json.dumps(
+            {"campaign_id": campaign_id, "title": f"Topic {number}", "state": "active",
+             "created_on": "2026-12-01T00:00:00Z", "cycles": [cycle_id]}), encoding="utf-8")
+        return folder
+
+    def _index(self, count):
+        for number in range(1, count + 1):
+            self._add(number)
+        loc.rebuild_indexes(self.root)
+        listed = json.loads((self.campaigns / loc.INDEX_JSON).read_text(encoding="utf-8"))
+        self.assertEqual(sum(key.startswith("camp_") for key in listed), count)
+
+    def _find(self, number=1):
+        """(the folder that answered, or the refusal's detail; the `campaign.json` files read)."""
+        record = {"campaign_id": self._campaign_id(number), "cycle_id": f"cyc_{number:032x}",
+                  "locator": "2026-12-02_work"}
+        reads, original = [], Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path.name == "campaign.json":
+                reads.append(path.parent.name)
+            return original(path, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", read_text):
+            try:
+                answer = P._record_cycle_manifest_path(self.root, record)
+            except P.ProducerError as exc:
+                self.assertEqual(exc.code, "sealed-cycle-state-unknown")
+                return exc.detail.split(": ", 1)[1], reads
+        self.assertEqual(answer.name, "manifest.json")
+        return answer.parent.parent.name, reads
+
+    def test_reads_do_not_grow_with_the_number_of_campaigns(self):
+        for count in (10, 40):
+            shutil.rmtree(self.root, ignore_errors=True)
+            self._index(count)
+            for number in (1, count):
+                with self.subTest(count=count, number=number):
+                    name = f"2026-12-01_topic-{number}"
+                    self.assertEqual(self._find(number), (name, [name]))
+
+    def test_a_renamed_folder_answers_at_its_new_name(self):
+        self._index(5)
+        self._find()
+        (self.campaigns / "2026-12-01_topic-1").rename(self.campaigns / "2026-12-01_renamed")
+        self.assertEqual(self._find()[0], "2026-12-01_renamed")
+
+    def test_two_folders_that_swapped_names_answer_at_their_new_names(self):
+        self._index(5)
+        self._find()
+        one, two, aside = (self.campaigns / name for name in
+                           ("2026-12-01_topic-1", "2026-12-01_topic-2", "aside"))
+        one.rename(aside)
+        two.rename(one)
+        aside.rename(two)
+        self.assertEqual(self._find(1)[0], two.name)
+        self.assertEqual(self._find(2)[0], one.name)
+
+    def test_a_folder_newer_than_the_index_is_found(self):
+        self._index(5)
+        self.assertEqual(self._find(6)[0], "campaign-locator=missing")
+        self._add(6)
+        self.assertEqual(self._find(6)[0], "2026-12-01_topic-6")
+        self.assertEqual(self._find(1)[0], "2026-12-01_topic-1")
+
+    def test_a_second_folder_with_the_same_id_is_refused(self):
+        self._index(5)
+        self._find()
+        original = self.campaigns / "2026-12-01_topic-1"
+        for name in ("2026-12-01_copy", ".copy"):   # a hidden folder counts too, and the index never lists one
+            with self.subTest(copy=name):
+                shutil.copytree(original, self.campaigns / name)
+                self.assertEqual(self._find()[0], "campaign-locator=ambiguous")
+                with contextlib.suppress(loc.LocatorError):
+                    loc.rebuild_indexes(self.root)
+                self.assertEqual(self._find()[0], "campaign-locator=ambiguous")
+                shutil.rmtree(self.campaigns / name)
+                self.assertEqual(self._find()[0], original.name)
+
+    def test_a_half_written_campaign_is_not_remembered(self):
+        self._index(5)
+        folder = self._add(6)
+        whole = (folder / "campaign.json").read_bytes()
+        for half in (whole[:20], None):
+            with self.subTest(half=half):
+                (folder / "campaign.json").unlink()
+                if half is not None:
+                    (folder / "campaign.json").write_bytes(half)
+                self.assertEqual(self._find(6)[0], "campaign-locator=missing")
+                self.assertEqual(self._find(1)[0], "2026-12-01_topic-1")
+                (folder / "campaign.json").write_bytes(whole)
+                self.assertEqual(self._find(6)[0], folder.name)
+        # The half-written one is the copy: it counts from the moment it can be read.
+        copy = self.campaigns / "2026-12-01_copy"
+        copy.mkdir()
+        whole = (self.campaigns / "2026-12-01_topic-1" / "campaign.json").read_bytes()
+        (copy / "campaign.json").write_bytes(whole[:20])
+        self.assertEqual(self._find()[0], "2026-12-01_topic-1")
+        (copy / "campaign.json").write_bytes(whole)
+        self.assertEqual(self._find()[0], "campaign-locator=ambiguous")
+
+    def test_an_absent_or_damaged_index_reads_every_folder(self):
+        self._index(5)
+        for damage in (lambda path: path.write_text("{", encoding="utf-8"), Path.unlink):
+            damage(self.campaigns / loc.INDEX_JSON)
+            answer, reads = self._find()
+            self.assertEqual((answer, len(reads)), ("2026-12-01_topic-1", 5))
+
+    def test_only_the_last_index_of_each_root_is_held(self):
+        with mock.patch.dict(loc._HINT_CACHE, clear=True):
+            for name in ("one", "two"):
+                self._use(name)
+                self._index(3)
+            for number in (4, 5, 6):
+                for name in ("one", "two"):
+                    self._use(name)
+                    self._add(number)
+                    loc.rebuild_indexes(self.root)
+                    self.assertEqual(self._find(number)[0], f"2026-12-01_topic-{number}")
+            self.assertEqual(len(loc._HINT_CACHE), 2)
+
+    def test_roots_looked_up_in_turn_do_not_push_each_other_out(self):
+        for name in ("one", "two"):
+            self._use(name)
+            self._index(3)
+        with mock.patch.object(loc, "_load_index", side_effect=loc._load_index) as load:
+            for _ in range(3):
+                for name in ("one", "two"):
+                    self._use(name)
+                    self.assertEqual(self._find(), ("2026-12-01_topic-1", ["2026-12-01_topic-1"]))
+        self.assertEqual(load.call_count, 2)
+
+    def test_a_reader_that_finishes_late_does_not_leave_its_older_index(self):
+        self._index(3)
+        load = loc._load_index
+
+        def overtaken(root):
+            older = load(root)
+            self._add(4)
+            loc.rebuild_indexes(root)
+            with mock.patch.object(loc, "_load_index", load):   # another thread reads the newer index meanwhile
+                self.assertIn(self._campaign_id(4), loc.indexed_campaign_folders(root))
+            return older
+        with mock.patch.object(loc, "_load_index", overtaken):
+            self.assertNotIn(self._campaign_id(4), loc.indexed_campaign_folders(self.root))
+        self.assertIn(self._campaign_id(4), loc.indexed_campaign_folders(self.root))
 
 
 class RowWriterCensusTest(unittest.TestCase):

@@ -1124,8 +1124,8 @@ class HerdrPeerPromptScenario(Scenario):
         ev["herdr_agents_seen"] = [a.get("agent") for a in agents]
         detected = any(a.get("agent") == run.harness for a in agents)
         returned = waited.returncode == 0
-        run.note(f"pane prompt {'arrived' if arrived else 'did not arrive'}"
-                 f" ({' '.join(re.findall(r'(?:prompted|verify|state_before)=\S+', sent.stdout))})"
+        receipt = " ".join(re.findall(r"(?:prompted|verify|state_before)=\S+", sent.stdout))
+        run.note(f"pane prompt {'arrived' if arrived else 'did not arrive'} ({receipt})"
                  f"; {run.harness} detected={detected} (agents {ev['herdr_agents_seen']}); agent wait returned={returned}"
                  + (f"; suggestion visible={ev['suggestion_visible']}" if run.harness == "claude"
                     else ""))
@@ -1172,8 +1172,8 @@ try:
     out["network"] = bool(wrapper.nested_headless_network_enabled(ns))
     out["network_source"] = "codex dispatch-headless nested_headless_network_enabled"
 except Exception as exc:
-    from dispatch_contract_base import codex_owner_network_posture
-    out["network"] = bool(codex_owner_network_posture(
+    from dispatch_contract_base import codex_worker_network_posture
+    out["network"] = bool(codex_worker_network_posture(
         dispatch_depth=1, worker_type="owner", sandbox="workspace-write",
         observation_only=bool(projection["observation_only"])))
     out["network_source"] = "fallback %s" % type(exc).__name__
@@ -1507,18 +1507,16 @@ class OwnerPublishRegisteredScenario(OwnerPublishScenario):
 
     @staticmethod
     def render_opencode_guard(run) -> list[str]:
-        """Render the guard package the way release activation does (unresolved root).
-
-        A source install writes the import from the resolved checkout path, which the
-        headless probe's guard check rejects (`opencode-guard-projection-invalid`)."""
+        """Render the guard package from the root the headless probe checks a home without an activation
+        record against: the resolved checkout (`preflight.sh headless --check`)."""
         env = run.home.env
         code = ("import json,pathlib,sys; sys.path.insert(0, sys.argv[1]); import projector\n"
                 "home = pathlib.Path(sys.argv[2]); fixture = pathlib.Path(sys.argv[3]); out = []\n"
-                "for e in projector.opencode_guard_layout(home / 'hearting', home)['entries']:\n"
+                "for e in projector.opencode_guard_layout((home / 'hearting').resolve(), home)['entries']:\n"
                 "    dest = pathlib.Path(e['dest'])\n"
                 "    if e.get('guard') and e.get('action') == 'render' and fixture in dest.parents:\n"
                 "        dest.write_text(e['content']); out.append(str(dest.relative_to(fixture)))\n"
-                "layout = projector.opencode_guard_layout(home / 'hearting', home)\n"
+                "layout = projector.opencode_guard_layout((home / 'hearting').resolve(), home)\n"
                 "print(json.dumps({'rendered': out, 'issues': projector.opencode_guard_health(layout)}))")
         home = Path(env["XDG_CONFIG_HOME"]) / "opencode"
         done = subprocess.run([sys.executable, "-B", "-c", code, str(_base().SOURCE / "tools/install"),
@@ -1535,6 +1533,7 @@ class OwnerPublishRegisteredScenario(OwnerPublishScenario):
                 "path = model_config.user_path(sys.argv[2]); out = {}\n"
                 "for name in sys.argv[3:]:\n"
                 "    try: out[name] = model_profile.resolve_profile(sys.argv[2], path, name)['model']\n"
+                "    except model_profile.ProfileNotSet: continue\n"  # off: no model can be reached
                 "    except Exception as exc: out[name] = 'error: %s' % exc\n"
                 "print(json.dumps(out))")
         done = subprocess.run([sys.executable, "-B", "-c", code, str(_base().SOURCE / "utilities"),

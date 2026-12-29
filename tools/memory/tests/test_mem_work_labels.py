@@ -44,7 +44,6 @@ class WorkLabelsTest(unittest.TestCase):
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MEM_", "AGENT_", "CODEX_", "OPENCODE_", "CLAUDE", "FLEET_"))}
-        env.pop("PYTHONPYCACHEPREFIX", None)
         env.update({"HOME": str(self.root / "home"), "XDG_STATE_HOME": str(self.root / "state"),
                     "MEM_STORE": str(self.root / "store"), "MEM_EXCHANGE_AUTO": "0", "TMPDIR": "/tmp",
                     "MEM_RECALL_EVENTS": str(self.root / "events.jsonl"),
@@ -140,6 +139,7 @@ class WorkLabelsTest(unittest.TestCase):
             row = con.execute("SELECT id FROM records ORDER BY rowid DESC LIMIT 1").fetchone()
             if body:
                 row = con.execute("SELECT id FROM records WHERE body=?", (body,)).fetchone()
+                self.assertIsNotNone(row, f"Expected a stored record for {body!r}")
             topics = sorted(t for (t,) in con.execute("SELECT topic FROM record_topics WHERE record_id=?", row))
         return row[0], topics
 
@@ -163,6 +163,27 @@ class WorkLabelsTest(unittest.TestCase):
         self.assertTrue(self.found("field:docs"))
         self.assertFalse(self.found("field:code"))
         self.assertFalse(self.found("unit:qa/code-review"))
+
+    def test_direct_origin_precedes_a_stronger_observed_default_of_the_same_label(self):
+        # Handed to a worker, what the user stated comes before an observed
+        # default of the same label even when the default is stronger.
+        observed_body = "Observed default keeps two spaces after a period."
+        direct_body = "Directly stated rule keeps one space everywhere."
+        observed, _ = self.add("--tags", "preference-origin:observed", "--links",
+                               "approval:question:q-1", "--topic", "field:docs",
+                               "--source", "origin-order-observed", body=observed_body)
+        direct, _ = self.add("--tags", "preference-origin:direct", "--links",
+                             f"evidence:session:{self.harness}:{SESSION}",
+                             "--topic", "field:docs", "--source", "origin-order-direct",
+                             body=direct_body)
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            con.execute("UPDATE records SET strength=9 WHERE id=?", (observed,))
+            con.execute("UPDATE records SET strength=1 WHERE id=?", (direct,))
+        out = self.mem("bootstrap-context", "--cwd", str(self.root / "project"),
+                       "--topic", "field:docs").stdout
+        self.assertIn(observed_body, out)
+        self.assertIn(direct_body, out)
+        self.assertLess(out.index(direct_body), out.index(observed_body))
 
     def test_several_routes_or_none_name_nothing(self):
         self.assertEqual(self.add()[1], [])
@@ -247,6 +268,20 @@ class WorkLabelsTest(unittest.TestCase):
         self.assertEqual(topics, ["field:docs", "unit:editorial/write"])
         self.add(body=text)
         self.assertEqual(self.add(body=text)[1], ["field:docs", "unit:editorial/write"])
+
+    def test_symbol_or_case_only_difference_is_a_new_record_not_a_reinforcement(self):
+        spaced, _topics = self.add(body="Margin x>=5 applies here always.")
+        self.assertEqual(self.strength(spaced), 1)
+        self.mem("add", "durable", "preference", "Margin x>=5   applies  here always.",
+                 "--scope", "global")
+        self.assertEqual(self.strength(spaced), 2)  # whitespace-only difference still reinforces
+        for one, two in [("x>=5", "x<=5"), ("+5", "-5"), ("1.5", "1-5"),
+                         ("BuildFlag", "buildflag"), ("file/one", "file.one")]:
+            with self.subTest(first=one, second=two):
+                first, _ = self.add(body=f"Threshold {one} applies here always.")
+                second, _ = self.add(body=f"Threshold {two} applies here always.")
+                self.assertNotEqual(first, second)
+                self.assertEqual((self.strength(first), self.strength(second)), (1, 1))
 
     def test_the_same_record_again_only_adds_a_missing_kind_once(self):
         text = f"{BODY} Unit only."
@@ -427,6 +462,7 @@ class WorkLabelsTest(unittest.TestCase):
         self.route("code")
         self.assertEqual(self.add(AGENT_DISPATCH_DEPTH="1")[1], [])
         self.assertEqual(self.add(AGENT_DISPATCH_DEPTH="2")[1], [])
+        self.assertEqual(self.add(AGENT_SESSION_ROLE="worker")[1], [])
 
 
 class CorrectionLabelsTest(unittest.TestCase):

@@ -303,8 +303,10 @@ class PromptReceiptTest(unittest.TestCase):
         fleet.interaction = types.SimpleNamespace(clear_wait=lambda *a, **kw: None)
         projection = types.ModuleType("herdr_session_projection")
         projection.project = lambda *a, **kw: None
-        with mock.patch.dict(sys.modules, {"context_alert": context_alert, "fleet": fleet,
+        with tempfile.TemporaryDirectory() as carrier_root, \
+             mock.patch.dict(sys.modules, {"context_alert": context_alert, "fleet": fleet,
                                            "herdr_session_projection": projection}), \
+             mock.patch("codex_turn_carrier._roots", return_value=[Path(carrier_root)]), \
              mock.patch.object(hook, "is_worker_session", return_value=False), \
              mock.patch.object(hook, "load_payload", return_value={"session_id": sid}), \
              mock.patch.object(hook, "interaction_session_id", return_value=sid), \
@@ -317,10 +319,15 @@ class PromptReceiptTest(unittest.TestCase):
              mock.patch.object(hook, "candidate_context", return_value=("", None)), \
              mock.patch.object(hook, "run_preflight", return_value=""), \
              mock.patch.object(hook, "token_budget_context", return_value=""), \
-             mock.patch.object(hook, "emit_context"), \
+             mock.patch.object(hook, "emit_context") as emit, \
+             mock.patch("dispatch_session_sweep.release_claims") as release, \
              mock.patch("dispatch_session_sweep.ack_delivered") as ack:
             self.assertEqual(hook.main(), 0)
+            # The same pending delivery swept again on the next prompt is not drawn a second time.
+            self.assertEqual(hook.main(), 0)
         ack.assert_not_called()
+        self.assertEqual([[p for p in c.args[1] if p] for c in emit.call_args_list], [["receipt"], []])
+        self.assertEqual([c.args[1] for c in release.call_args_list], [batches, batches])
 
     def test_prompt_guidance_receives_exact_codex_payload_identity(self):
         import types

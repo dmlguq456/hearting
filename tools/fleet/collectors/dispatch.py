@@ -68,6 +68,7 @@ from runtime_observation import ProjectionCache, retained_size, observe_once  # 
 from codex_dispatch_terminal import terminal_envelope_observed  # noqa: E402
 from claude_project_dir import encode_project_dir  # noqa: E402
 from attempt_view import owned_attempt_log_path as _shared_owned_attempt_log_path  # noqa: E402
+from session_identity import session_label as _session_label  # noqa: E402
 
 try:  # W7D read-side layout resolver; absent on a pre-cutover checkout.
     import artifact_reader  # noqa: E402
@@ -1303,6 +1304,9 @@ def _dispatch_mode_axes(meta, worker_type=None, unit=None):
 
 
 def _pid_namespace_identity(pid="self"):
+    if sys.platform == "darwin":  # one process table: what dispatch records on every row there
+        from process_row import MACOS_PID_NAMESPACE
+        return MACOS_PID_NAMESPACE
     observed = _COLLECTION_INPUTS.get() if pid == "self" else None
     key = ("pid-namespace",)
     if observed is not None and key in observed:
@@ -2182,8 +2186,8 @@ def _dispatch_liveness(job, now, track=True, codex_index=None):
     proc_start_match = None
     actual_proc_start = None
     if job.pid is not None:
-        proc_path = "/proc/%s" % job.pid
-        visible = os.path.exists(proc_path)
+        visible = (procscan.pid_visible(job.pid) if sys.platform == "darwin"
+                   else os.path.exists("/proc/%s" % job.pid))
         if not visible:
             pid_alive = False
             proc_start_match = False if job.proc_start else None
@@ -4807,6 +4811,17 @@ def _dispatch_env_candidate(comm, args):
     )
 
 
+def _proc_parent_session_id(env):
+    """The session a scanned process runs under: the registered parent, else the
+    session id the process inherited from whichever harness started it."""
+
+    return (
+        env.get("AGENT_DISPATCH_PARENT_SESSION_ID")
+        or _session_label(env, default="")
+        or None
+    )
+
+
 def _scan_processes():
     jobs = []
     seen = set()
@@ -4881,7 +4896,7 @@ def _scan_processes():
             if dkey in seen:
                 continue
             seen.add(dkey)
-            parent_sid = env.get("AGENT_DISPATCH_PARENT_SESSION_ID") or env.get("CLAUDE_CODE_SESSION_ID")
+            parent_sid = _proc_parent_session_id(env)
             parent_slug = env.get("AGENT_DISPATCH_PARENT_SLUG")
             depth = _parse_depth(env.get("AGENT_DISPATCH_DEPTH"))
             attempt_contract = _attempt_contract({
@@ -4943,7 +4958,7 @@ def _scan_processes():
                 jcwd = ""
             if jcwd.endswith(" (deleted)"):
                 jcwd = jcwd[: -len(" (deleted)")]
-            parent_sid = env.get("AGENT_DISPATCH_PARENT_SESSION_ID") or env.get("CLAUDE_CODE_SESSION_ID")
+            parent_sid = _proc_parent_session_id(env)
             parent_slug = env.get("AGENT_DISPATCH_PARENT_SLUG")
             parent_cwd = env.get("AGENT_DISPATCH_PARENT_CWD") or (env.get("PWD") if parent_sid else None)
             is_child = env.get("AGENT_SESSION_ROLE", "").lower() == "worker" or env.get("CLAUDE_CODE_CHILD_SESSION") == "1" or bool(parent_slug or parent_sid)

@@ -154,6 +154,13 @@ def _drain_owned_residue(child_meta: Mapping[str, str], attempt_id: str, grace: 
         if not members:
             return True
         for pid, start in sorted(members, reverse=True):
+            if sys.platform == "darwin":  # no pidfd: signal right after the exact start check
+                if process_start_ticks(pid) == start:
+                    try:
+                        os.kill(pid, signum)
+                    except OSError:
+                        pass  # it ended; the next observation decides
+                continue
             try:
                 fd = pidfd_open(pid)
                 try:
@@ -383,7 +390,9 @@ def _run_watchdog(
         child = subprocess.Popen(
             _bind_launch_fence_parent(child_argv, os.getpid()),
             start_new_session=True,
-            preexec_fn=require_parent_death_signal if os.name == "posix" else None,
+            # macOS has no such signal: the fence's gate and its governor watch this parent there.
+            preexec_fn=(require_parent_death_signal
+                        if os.name == "posix" and sys.platform != "darwin" else None),
             **frame_repository.child_process_options(pass_fds=tuple(pass_fds)),
             close_fds=True,
             env=frame_repository.child_environment({**os.environ, "AGENT_DISPATCH_ATTEMPT_ID": attempt_id}),

@@ -9,7 +9,6 @@
 # checkers that walk those trees there.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-export PYTHONDONTWRITEBYTECODE=1
 COPY_PARENT=$(mktemp -d)
 trap 'rm -rf "$COPY_PARENT"' EXIT
 . "$ROOT/tools/checkout-copy.sh"
@@ -52,7 +51,7 @@ else
 fi
 rm -rf tools/memory/__pycache__ tools/install/__pycache__ adapters/claude/tools/memory/__pycache__
 rm -f tools/install/probe.pyc
-unset PYTHONDONTWRITEBYTECODE PYTHONPYCACHEPREFIX
+unset PYTHONPYCACHEPREFIX
 unset AGENT_HOME
 HARNESS_STATE_ROOT="$COPY_PARENT/state"
 export HARNESS_STATE_ROOT

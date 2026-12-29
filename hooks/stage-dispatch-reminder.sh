@@ -46,21 +46,23 @@ owner_makes_route() {
   [ -n "$route_file" ] && [ -r "$route_file" ] || return 1
   hook_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) || return 1
   [ -r "$hook_dir/../utilities/route_form.py" ] || return 1
-  python3 -I -c 'import json,sys
+  "${HEARTING_PYTHON:-python3}" -I -c 'import json,sys
 sys.path.insert(0, sys.argv[1])
 import route_form
 sys.exit(0 if route_form.one_shot_owner(json.load(open(sys.argv[2]))) else 1)' "$hook_dir/../utilities" "$route_file" 2>/dev/null
 }
 
 _json_wrap() { # $1=message ; emit PreToolUse hookSpecificOutput additionalContext
-  printf '%s' "$1" | python3 -c 'import sys,json
+  printf '%s' "$1" | "${HEARTING_PYTHON:-python3}" -c 'import sys,json
 out={"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":sys.stdin.read()}}
 print(json.dumps(out, ensure_ascii=False))'
 }
 
 emit_reminder() { # $1=skill
   node=${1#code-}
-  msg="📌 stage-dispatch: this session is a dispatch-depth-1 conductor (intensity=${AGENT_DISPATCH_INTENSITY:-?}). Dispatch ${1} route-bound with python3 \"\$AGENT_HOME/utilities/stage-dispatch-fallback.py\" --node ${node} --start (route, slug, parent and harness come from this owner); capture the emitted attempt_id, then yield for the runtime-owned exact-batch join and harvest the typed receipt before completing that route/node/attempt (dev-pipeline steps 1-7). Use dispatch-wait only when the wrapper reports poll-fallback. Invoke the Skill in-session only for direct inline work, a quick one-shot worker, or a checked runtime fallback."
+  # Only an owner reads this: name its own release, the launcher may be on no PATH.
+  home=${AGENT_HOME:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
+  msg="📌 stage-dispatch: this session is a dispatch-depth-1 conductor (intensity=${AGENT_DISPATCH_INTENSITY:-?}). Dispatch ${1} route-bound with python3 ${home}/utilities/stage-dispatch-fallback.py --node ${node} --start (route, slug, parent and harness come from this owner); capture the emitted attempt_id, then yield for the runtime-owned exact-batch join and harvest the typed receipt before completing that route/node/attempt (dev-pipeline steps 1-7). Use dispatch-wait only when the wrapper reports poll-fallback. Invoke the Skill in-session only for direct inline work, a quick one-shot worker, or a checked runtime fallback."
   _json_wrap "$msg"
 }
 

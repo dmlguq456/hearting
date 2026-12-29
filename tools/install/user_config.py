@@ -14,6 +14,7 @@ import fleet_config
 import herdr_integration
 import memory_sync_config
 import paths
+import personal_setup
 import report_bundle_config
 import routing_config
 import user_model_config  # noqa: F401  (documents the models.conf owner)
@@ -55,10 +56,28 @@ def _session_tidy_policy():
     return validate_user_config()
 
 
+def _show_config():
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+    from page_delivery import validate_user_config
+    return validate_user_config()
+
+
+def _cairn_register_config():
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+    from cairn_register import validate_user_config
+    return validate_user_config()
+
+
 def _herdr_history_key():
     path = herdr_integration._history_path()
     return {"status": "valid" if herdr_integration.history_key_available() else "absent",
-            "ok": True, "path": str(path), "detail": "optional managed previous-conversation command"}
+            "ok": True, "path": str(path),
+            "detail": "disconnected by choice; hearting connect herdr" if fleet_config.herdr_disconnected()
+            else "optional managed previous-conversation command"}
 
 
 def _session_shell_policy():
@@ -112,11 +131,34 @@ SURFACES = (
         "validate": report_bundle_config.validate,
     },
     {
+        "id": "show",
+        "title": "page hand-over (hearting show)",
+        "seeded_by": "first `hearting show` records its port; the user adds the optional laptop entry",
+        "when_absent": "the first `hearting show` picks a free port from 5501 and records it",
+        "validate": _show_config,
+    },
+    {
+        "id": "cairn-register",
+        "title": "Cairn registration of handed pages (hearting show)",
+        "seeded_by": "user (optional JSON with cli_path and server_root, or on a host without Cairn inbox_path and host, "
+                     "or cairn_server, the registered server that has it; \"laptop_copy\": \"keep\" keeps the laptop "
+                     "copy beside it; never created by install)",
+        "when_absent": "`hearting show` registers nothing on Cairn and copies to the laptop as before",
+        "validate": _cairn_register_config,
+    },
+    {
         "id": "memory-sync",
         "title": "memory exchange policy",
         "seeded_by": "harness memory join --remote-url <git>",
         "when_absent": "memory stays local to this host",
         "validate": memory_sync_config.validate,
+    },
+    {
+        "id": "personal-setup",
+        "title": "your own check of this device (memory join, verify)",
+        "seeded_by": "user (optional JSON naming one command; never created by install)",
+        "when_absent": "`hearting memory join` says there is no check; `hearting verify` says nothing",
+        "validate": personal_setup.validate,
     },
     {
         "id": "session-tidy",

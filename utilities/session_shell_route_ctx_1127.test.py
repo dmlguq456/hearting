@@ -97,8 +97,12 @@ console.log(JSON.stringify(scenes.map(({question,...scene}) => view.render({
     return json.loads(result.stdout)
 
 
+# (12-02, the work tab's boxes: the one route is in its zone's box, `╭─ 1 DISPATCH` (a `1 ROUTE` box only at the tightest step).)
+ROUTE_TOP = re.compile(r"╭─ 1 (?:ROUTE|DIRECT|DISPATCH)")
+
+
 def route_rows(panel):
-    start = next(i for i, line in enumerate(panel) if "╭─ 1 ROUTE" in line)
+    start = next(i for i, line in enumerate(panel) if ROUTE_TOP.search(line))
     end = next(i for i in range(start + 1, len(panel)) if panel[i].startswith("│ ╰"))
     return panel[start:end + 1]
 
@@ -175,7 +179,7 @@ class WorkerTimeTest(unittest.TestCase):
     @staticmethod
     def now_rows(panel, now):
         # The first worker's NOW rows: the rows under its who row up to the next worker's.
-        rows = route_rows(panel) if any("╭─ 1 ROUTE" in line for line in panel) else []
+        rows = route_rows(panel) if any(ROUTE_TOP.search(line) for line in panel) else []
         at = next((i for i, line in enumerate(rows) if "gpt-6.2-sol" in line), None)
         if at is None:
             return []    # (the worker's rows have gone at this height)

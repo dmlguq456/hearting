@@ -37,6 +37,7 @@ import artifact_producer  # noqa: E402
 import model_config  # noqa: E402
 import model_profile  # noqa: E402
 import work_intent  # noqa: E402
+import opencode_enabled_fixture  # noqa: E402
 
 HARNESSES = ("claude", "codex", "opencode")
 RESET = "2026-11-20T05:56:46Z"
@@ -51,6 +52,8 @@ class OwnerChangeVisibleTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.jobs = self.root / "jobs.log"
+        # A `deep` owner on every harness; OpenCode ships `deep` off.
+        self.opencode_home = opencode_enabled_fixture.use(self).parents[1]
         self.language = mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "Korean"})
         self.language.start()
 
@@ -73,7 +76,8 @@ class OwnerChangeVisibleTest(unittest.TestCase):
         return route, path
 
     def model(self, harness, profile):
-        config, _ = model_config.resolve_config(harness, runtime=self.root / "no-user-config")
+        runtime = self.opencode_home if harness == "opencode" else self.root / "no-user-config"
+        config, _ = model_config.resolve_config(harness, runtime=runtime)
         return model_profile.resolve_profile_values(harness, config, profile)["model"]
 
     def select(self, route, path, requested, states, supported=HARNESSES):

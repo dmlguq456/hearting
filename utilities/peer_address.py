@@ -17,6 +17,9 @@ from what Hearting already holds, never from a Herdr or tmux answer:
   Herdr configuration. Another server's window with the same number never matches.
   A session a native service process hosts (Claude's background daemon) carries the
   value that service inherited, not one a window gave it, so it never matches.
+  A window whose one seat is OpenCode's home route (``-``: no session yet) resolves, for a
+  caller that delivers a first input (``unselected=True``), to the window itself: no
+  session id, the window and the seat's native birth. That first input makes the session.
 
 What cannot be resolved is refused with a named reason; nothing is guessed.
 """
@@ -26,6 +29,8 @@ import os
 import re
 import sys
 from pathlib import Path
+
+import process_row
 
 HARNESSES = ("claude", "codex", "opencode")
 _SID = re.compile(r"^[A-Za-z0-9._-]{1,256}$")
@@ -42,11 +47,13 @@ def _tools_path():
 
 def _environ(pid):
     try:
-        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
-    except (OSError, ValueError, TypeError):
+        raw = process_row.environ(int(pid))
+    except (ValueError, TypeError):
+        return None
+    if raw is None:
         return None
     env = {}
-    for item in raw.split(b"\0"):
+    for item in raw:
         key, sep, value = item.partition(b"=")
         if sep:
             env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
@@ -125,6 +132,34 @@ def _shell_rows():
         return []
 
 
+class NativeSessions(list):
+    """The live sessions read. ``unread`` names the harnesses that may have one more: a session
+    missing from the table is then unknown, not absent."""
+
+    unread = frozenset()
+
+
+def _own_pids(found):
+    """The pids of this uid's live processes, read now; what cannot be read is noted in ``found``."""
+    listed = process_row.own_pids() if sys.platform == "darwin" else process_row.pids()
+    if listed is None:
+        found.unread = frozenset(HARNESSES)
+        return
+    uid = os.getuid()
+    for pid in listed:
+        try:
+            if sys.platform == "darwin":
+                if process_row.live(pid) is None:
+                    continue
+            elif os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+        except OSError:
+            if sys.platform == "darwin":  # there and unread: it may be any harness's
+                found.unread = frozenset(HARNESSES)
+            continue
+        yield pid
+
+
 def native_sessions():
     """Live user-facing native TUIs of this uid: ``{harness, sid, pid, env}``.
 
@@ -133,9 +168,15 @@ def native_sessions():
     A registered worker or a service process is never a peer seat.
     """
     from pane_ownership import _native_session, _native_user_tui, _registered_worker, _runtime
-    found, seen = [], set()
+    found, seen = NativeSessions(), set()
     # A shell attachment is itself birth-bound proof of its native session process.
     for binding in _shell_rows():
+        if binding.get("sid") == "-" and binding.get("harness") != "opencode":
+            # An unselected Codex or Claude seat is a native the host has not been told a session
+            # of yet (a new Codex selects its thread at its first message, Claude at its start
+            # hook); its own native record below still names it, as it did before the seat was
+            # published. OpenCode's '-' is its home route, which has no session: it stays.
+            continue
         pid = binding.get("native_pid")
         env = _environ(pid)
         if env is None or _registered_worker(pid):
@@ -144,19 +185,8 @@ def native_sessions():
         found.append({"harness": binding["harness"], "sid": sid, "pid": pid, "env": env,
                       "binding": binding})
         seen.add(pid)
-    uid = os.getuid()
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return found
-    for entry in entries:
-        if not entry.isdigit() or int(entry) in seen:
-            continue
-        pid = int(entry)
-        try:
-            if os.stat(f"/proc/{pid}").st_uid != uid:
-                continue
-        except OSError:
+    for pid in _own_pids(found):
+        if pid in seen:
             continue
         harness, service = _runtime(pid)
         if harness not in HARNESSES or service or not _native_user_tui(pid, harness):
@@ -168,8 +198,18 @@ def native_sessions():
         env = _environ(pid)
         if env is None:
             continue
+        if harness == "codex" and not sid and sys.platform == "darwin":
+            from fleet.collectors import codex
+            if codex._tcp_listener_snapshot(0) is None:
+                # Its thread is told by the listener it holds, and no listener could be read.
+                found.unread |= {"codex"}
         found.append({"harness": harness, "sid": sid, "pid": pid, "env": env, "binding": None})
     return found
+
+
+def _not_found(sessions, reason):
+    """``(None, reason)`` when every session was read; an incomplete table cannot say it is not there."""
+    return None, "target-observation-unavailable" if getattr(sessions, "unread", ()) else reason
 
 
 def _registry_name(harness, sid):
@@ -204,6 +244,8 @@ def presence(harness, sid, *, sessions=None):
             from fleet.collectors import codex
             if codex.process_for_thread(sid):
                 return "present"
+        if harness in getattr(sessions, "unread", ()):
+            return "unknown"
     except Exception:
         return "unknown"
     # Not observed live. Callers that act on absence (expiry) still prove the
@@ -283,10 +325,10 @@ def started_pane_address(entry, endpoint):
     return None
 
 
-def pane_sessions(target, endpoint):
+def pane_sessions(target, endpoint, sessions=None):
     tmux = _TMUX_PANE.fullmatch(target)
     matches = []
-    for row in native_sessions():
+    for row in native_sessions() if sessions is None else sessions:
         env = row["env"]
         if tmux:
             socket = _real(str(env.get("TMUX") or "").split(",", 1)[0].strip())
@@ -299,25 +341,95 @@ def pane_sessions(target, endpoint):
     return [row for row in matches if row.get("binding") is not None or not _service_hosted(row["pid"])]
 
 
-def _resolve_pane(target, endpoint):
+def window_seat(target, endpoint, sessions=None):
+    """The one native seat ``(harness, sid, rows)`` a window holds now, else ``(None, reason)``.
+
+    ``sid`` is ``""`` while that session's id is not seen; ``sessions`` is one already-read
+    ``native_sessions()`` table."""
     try:
-        matches = pane_sessions(target, endpoint)
+        sessions = native_sessions() if sessions is None else sessions
+        matches = pane_sessions(target, endpoint, sessions)
     except Exception:
         return None, "target-observation-unavailable"
     seats = {(row["harness"], row["sid"]) for row in matches}
+    if not seats:
+        return _not_found(sessions, "target-pane-unresolved")
     if len(seats) > 1:
         return None, "target-pane-ambiguous"
-    if not seats:
-        return None, "target-pane-unresolved"
-    harness, sid = next(iter(seats))
-    if not sid:
-        return None, "target-session-unresolved"
-    return _identity(harness, sid, pane=target), None
+    return (*next(iter(seats)), matches), None
 
 
-def _resolve_name(target):
+def unselected_seat(seat):
+    """``[native_pid, native_start]`` when a ``window_seat`` answer is one OpenCode home seat, else None.
+
+    The host publishes OpenCode's home route as ``-`` (host.cjs): a native with no session yet,
+    whose first submitted input makes one. Only that shell seat is window-bound; a census row
+    with no seat (no host to take a first input) and Codex or Claude ``-`` seats (skipped in
+    ``native_sessions``: their native record names the session) never are."""
+    if seat is None or seat[0] != "opencode" or seat[1] or len(seat[2]) != 1:
+        return None
+    binding = seat[2][0].get("binding") or {}
+    if binding.get("sid") != "-" or binding.get("native_pid") != seat[2][0].get("pid"):
+        return None
+    return [binding["native_pid"], binding.get("native_start")]
+
+
+def _resolve_pane(target, endpoint, *, unselected=False):
+    seat, reason = window_seat(target, endpoint)
+    if seat is not None and not seat[1] and unselected and (birth := unselected_seat(seat)):
+        # The home round the seat is in (its host's `round`), when the host publishes one.
+        home_round = (seat[2][0].get("binding") or {}).get("round")
+        return _identity(seat[0], None, pane=target, seat=birth,
+                         **({"round": home_round} if type(home_round) is int else {})), None
+    if seat is None or not seat[1]:
+        return None, reason or "target-session-unresolved"
+    return _identity(seat[0], seat[1], pane=target), None
+
+
+def _named_by_registry(harness):
+    """Whether this harness's sessions carry a registry name (``session_registry.WRITER_SUPPORT``)."""
+    _tools_path()
     try:
-        sessions = native_sessions()
+        from fleet.session_registry import WRITER_SUPPORT
+    except Exception:
+        return True
+    return WRITER_SUPPORT.get(harness) != "not-implemented"
+
+
+def _started_window(target, started, endpoint, sessions, unselected):
+    """The window a caller's own start of ``target`` opened, while the same native holds it.
+
+    Only for a harness whose sessions get no registry name (OpenCode): its start name is
+    otherwise never found. The start record's process (``start_process``) must be the
+    window's live seat now (same pid and birth), so a reused window id never matches."""
+    found = {}
+    for entry in started or ():
+        if (not isinstance(entry, dict) or entry.get("source") != "start" or entry.get("name") != target
+                or entry.get("harness") not in HARNESSES or _named_by_registry(entry["harness"])):
+            continue
+        process = entry.get("start_process")
+        pane = started_pane_address(entry, endpoint)
+        if not pane or not isinstance(process, list) or len(process) != 2:
+            continue
+        seat, _reason = window_seat(pane, endpoint, sessions)
+        if seat is None or seat[0] != entry["harness"] or len(seat[2]) != 1:
+            continue
+        row = seat[2][0]
+        binding = row.get("binding") or {}
+        birth = binding.get("native_start") if binding.get("native_pid") == row["pid"] else None
+        if birth is None:
+            birth = (process_row.row(row["pid"]) or {}).get("start")
+        if [row["pid"], str(birth or "")] == [process[0], str(process[1])]:
+            found[pane] = seat
+    if len(found) != 1:
+        return (None, "target-name-ambiguous") if found else _not_found(sessions, "target-name-not-found")
+    pane = next(iter(found))
+    return _resolve_pane(pane, endpoint, unselected=unselected)
+
+
+def _resolve_name(target, *, started=None, endpoint=None, unselected=False, sessions=None):
+    try:
+        sessions = native_sessions() if sessions is None else sessions
     except Exception:
         return None, "target-observation-unavailable"
     seats = set()
@@ -327,7 +439,12 @@ def _resolve_name(target):
     if len(seats) > 1:
         return None, "target-name-ambiguous"
     if not seats:
-        return None, "target-name-not-found"
+        if started and endpoint is not None:
+            try:
+                return _started_window(target, started, endpoint, sessions, unselected)
+            except Exception:
+                return None, "target-observation-unavailable"
+        return _not_found(sessions, "target-name-not-found")
     return _follow_parked(_identity(*next(iter(seats)))), None
 
 
@@ -343,10 +460,24 @@ def is_herdr_pane_address(target):
     return is_pane_address(target) and _TMUX_PANE.fullmatch(target) is None
 
 
-def resolve(target, *, server=None, environ=None, namespace=None):
+def nobody_at(identity, reason):
+    """Whether a ``resolve`` answer says no one session holds the address. A session there whose
+    id is not seen yet, or sessions that could not be read, are not that answer."""
+    return identity is None and bool(reason) and not reason.endswith(("-unavailable", "-session-unresolved"))
+
+
+def resolve(target, *, server=None, environ=None, namespace=None, unselected=False, started=None,
+            sessions=None):
     """``(identity, reason)``: identity is ``{harness, session_id[, pane]}`` or None.
 
-    ``namespace`` is a retained message's recorded Herdr socket (``caller_endpoint``)."""
+    ``namespace`` is a retained message's recorded Herdr socket (``caller_endpoint``).
+    ``unselected`` takes a window whose one seat is OpenCode's home route as
+    ``{harness, session_id: None, pane, seat: [native_pid, native_start]}`` (a first input
+    makes its session); without it that window stays ``target-session-unresolved``.
+    ``started`` is the caller's own steward entries: a name found nowhere else may name the
+    window the caller started under it (``_started_window``).
+    ``sessions`` is one already-read ``native_sessions()`` table a name is looked up in; a
+    caller that acts on a found name resolves it again without the table."""
     if not isinstance(target, str) or not target:
         return None, "target-not-found"
     if ":" in target and target.split(":", 1)[0] in HARNESSES:
@@ -358,8 +489,11 @@ def resolve(target, *, server=None, environ=None, namespace=None):
     if tag:
         return _resolve_tag(tag.group(1))
     if is_pane_address(target):
-        return _resolve_pane(target, caller_endpoint(environ, server=server, namespace=namespace))
-    found, reason = _resolve_name(target)
+        return _resolve_pane(target, caller_endpoint(environ, server=server, namespace=namespace),
+                             unselected=unselected)
+    found, reason = _resolve_name(
+        target, started=started, unselected=unselected, sessions=sessions,
+        endpoint=caller_endpoint(environ, server=server, namespace=namespace) if started else None)
     if found is None and reason == "target-name-not-found" and _BARE_TAG.fullmatch(target):
         return _resolve_tag(target)
     return found, reason

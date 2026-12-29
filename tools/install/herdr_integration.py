@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import tomllib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,8 @@ _HERDR_INTEGRATION_ID = re.compile(r"^(?:#|//)\s*HERDR_INTEGRATION_ID=(\S+)\s*$"
 _HISTORY_BEGIN = "# BEGIN hearting previous-conversation"
 _HISTORY_END = "# END hearting previous-conversation"
 _HISTORY_META = re.compile(r"(?m)^# HEARTING_HISTORY_META=(\{[^\n]+\})\n")
+AUTOSTART_UNIT = "hearting-herdr.service"
+_AUTOSTART_MARK = b"\nDescription=Start the Herdr server at boot (hearting)\n"
 
 
 def _history_path(env=None) -> Path:
@@ -47,15 +50,18 @@ def _history_path(env=None) -> Path:
     return config_home / "herdr" / "config.toml"
 
 
-def _herdr_executable(env, which=None) -> str | None:
+def _herdr_command(env, which=None) -> Path | None:
     which = shutil.which if which is None else which
     found = which("herdr", path=env.get("PATH"))
     if found:
-        return str(Path(found).expanduser().resolve())
+        return Path(found).expanduser().absolute()
     local = Path(env.get("HOME", str(Path.home()))) / ".local/bin/herdr"
-    if local.is_file() and os.access(local, os.X_OK):
-        return str(local.resolve())
-    return None
+    return local if local.is_file() and os.access(local, os.X_OK) else None
+
+
+def _herdr_executable(env, which=None) -> str | None:
+    found = _herdr_command(env, which)
+    return str(found.resolve()) if found else None
 
 
 def _has_history_binding(keys: dict) -> bool:
@@ -284,6 +290,153 @@ def restore_history_key(*, dry_run=False, env=None, runner=None, which=None) -> 
     except (OSError, UnicodeError, ValueError, tomllib.TOMLDecodeError, safe_fs.SafetyError,
             subprocess.SubprocessError) as exc:
         return {**result, "status": "preserved-modified", "detail": type(exc).__name__}
+
+
+def _systemctl(*arguments: str) -> tuple[bool, str]:
+    import distribution
+    return distribution._run_scheduler(["systemctl", "--user", *arguments])
+
+
+def _autostart_unavailable() -> str:
+    """Why this system cannot hold a user service, in one line; empty when it can."""
+    import distribution
+    if distribution.scheduler_kind() != "systemd-user":
+        return "this system has no systemd user manager"
+    ok, detail = _systemctl("show", "--property=Version")
+    return "" if ok else "no systemd user manager answers (" + detail.splitlines()[0] + ")"
+
+
+def _autostart_search_path(command: Path) -> str:
+    """PATH for Herdr and every window it opens: install locations, then the user manager's own.
+
+    Never the caller's. An agent session puts folders of its own first (its guarded
+    `rm`, a worker's home); in the unit they would reach every window after the
+    session is gone, and each session would write a different file. Each window's
+    shell startup adds the rest, as it does today.
+    """
+    import distribution
+    import session_shell_install
+    _, report = _systemctl("show-environment")
+    system = next((row[len("PATH="):] for row in report.splitlines() if row.startswith("PATH=/")),
+                  "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    installed = (session_shell_install._bin(), distribution.bin_dir(), command.parent)
+    return ":".join(dict.fromkeys([*map(str, installed), *system.split(":")]))
+
+
+def _autostart_body(command: Path, env) -> bytes:
+    """The unit that starts what a person's first `herdr` starts.
+
+    Every window and detached worker lives in this unit's cgroup, where the
+    defaults of a service are harsher than those of the login session Herdr
+    otherwise runs in. KillMode: stopping Herdr, or replacing it in place during
+    its own update, must not end the detached workers or the replacement. The
+    OOM lines: one worker killed for memory must not end every window, and the
+    windows are not the first to be picked.
+    """
+    import distribution
+    values = {"PATH": _autostart_search_path(command),
+              **{name: env[name] for name in ("XDG_CONFIG_HOME", "HERDR_CONFIG_PATH") if env.get(name)}}
+    environment = "".join(
+        distribution._systemd_environment_line(name, value) + "\n" for name, value in values.items())
+    return (
+        "[Unit]"
+        + _AUTOSTART_MARK.decode()
+        + "\n[Service]\n"
+        + environment
+        + f"ExecStart={distribution._systemd_quote(command)} server\n"
+        "KillMode=process\n"
+        "OOMPolicy=continue\n"
+        "OOMScoreAdjust=100\n"
+        "ManagedOOMPreference=omit\n"
+        "\n[Install]\n"
+        "WantedBy=default.target\n"
+    ).encode("utf-8")
+
+
+def _autostart_file():
+    """The unit's path, its captured state, and whether the file is someone else's."""
+    import distribution
+    path = distribution._systemd_paths()[0].with_name(AUTOSTART_UNIT)
+    before = safe_fs.capture_state(path, include_payload=True)
+    foreign = before.kind != "missing" and _AUTOSTART_MARK not in (before.payload or b"")
+    return path, before, foreign
+
+
+def _linger_note() -> str:
+    import distribution
+    ok, value = distribution._run_scheduler(
+        ["loginctl", "show-user", str(os.getuid()), "--property=Linger", "--value"])
+    return ("it waits for your first login; `loginctl enable-linger` removes that wait"
+            if ok and value == "no" else "")
+
+
+def autostart_status() -> dict:
+    result = {"path": "", "changed": False, "detail": ""}
+    try:
+        path, before, foreign = _autostart_file()
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {**result, "status": "failed", "detail": str(exc)}
+    result["path"] = str(path)
+    if before.kind == "missing" or foreign:
+        return {**result, "status": "disabled"}
+    reason = _autostart_unavailable()
+    if reason:
+        return {**result, "status": "skipped", "detail": reason}
+    if not _systemctl("is-enabled", AUTOSTART_UNIT)[0]:
+        return {**result, "status": "disabled"}
+    return {**result, "status": "enabled", "detail": _linger_note()}
+
+
+def set_autostart(enabled: bool, *, dry_run=False, env=None, which=None) -> dict:
+    """Write and enable, or disable and remove, the one user service that runs `herdr server`.
+
+    Neither direction starts or stops a Herdr: the choice takes effect at the next boot.
+    """
+    env = os.environ if env is None else env
+    result = {"path": "", "changed": False, "detail": ""}
+    try:
+        path, before, foreign = _autostart_file()
+        result["path"] = str(path)
+        if not enabled and before.kind == "missing":
+            return {**result, "status": "disabled"}
+        if foreign:
+            return {**result, "status": "preserved-foreign", "detail": f"{path} is not Hearting's"}
+        reason = _autostart_unavailable()
+        if reason:
+            return {**result, "status": "skipped", "detail": reason}
+        auth = safe_fs.authority(path, owner="herdr-autostart", allowed_paths=(path,), expected=before)
+        if not enabled:
+            if dry_run:
+                return {**result, "status": "planned", "changed": True}
+            ok, detail = _systemctl("disable", AUTOSTART_UNIT)
+            if not ok:
+                return {**result, "status": "failed", "detail": detail}
+            if _systemctl("is-active", AUTOSTART_UNIT)[0]:
+                # A reload without the file would put a service's default stop rules
+                # on the Herdr, and every window, that runs from this unit now.
+                return {**result, "status": "disabled", "changed": True, "detail":
+                        "Herdr runs from it now, so the inert file stays; repeat after the next boot"}
+            safe_fs.remove_exact(auth)
+            _systemctl("daemon-reload")
+            return {**result, "status": "disabled", "changed": True}
+        command = _herdr_command(env, which)
+        if command is None:
+            return {**result, "status": "skipped", "detail": "herdr is not installed"}
+        body = _autostart_body(command, env)
+        if before.payload == body and _systemctl("is-enabled", AUTOSTART_UNIT)[0]:
+            return {**result, "status": "enabled", "detail": _linger_note()}
+        if dry_run:
+            return {**result, "status": "planned", "changed": True}
+        if before.payload != body:
+            safe_fs.atomic_write_bytes(auth, body, 0o644, create_parents=True)
+        for arguments in (("daemon-reload",), ("enable", AUTOSTART_UNIT)):
+            ok, detail = _systemctl(*arguments)
+            if not ok:
+                return {**result, "status": "failed", "changed": True, "detail": detail}
+        return {**result, "status": "enabled", "changed": True,
+                "detail": _linger_note() or "Herdr starts at the next boot"}
+    except (OSError, ValueError, RuntimeError) as exc:  # SafetyError, DistributionError included
+        return {**result, "status": "failed", "detail": str(exc)}
 
 
 def installed_by_herdr(path: Path, integration_id: str) -> bool:
@@ -649,7 +802,8 @@ def _owned_state_hook(command: Any) -> bool:
     ))
 
 
-def migrate_hook_data(data: dict, runtime: str, *, register: bool = True) -> bool:
+def migrate_hook_data(data: dict, runtime: str, *, register: bool = True,
+                      remove_existing: bool = True) -> bool:
     """Replace Hearting-owned Herdr lifecycle writers with one SessionStart report."""
     if runtime not in {"claude", "codex"}:
         raise ValueError(f"unsupported hook runtime: {runtime}")
@@ -669,6 +823,7 @@ def migrate_hook_data(data: dict, runtime: str, *, register: bool = True) -> boo
             kept = [hook for hook in group["hooks"]
                     if not isinstance(hook, dict)
                     or hook.get("command") == command
+                    or not remove_existing
                     or not _owned_state_hook(hook.get("command"))]
             changed |= len(kept) != len(group["hooks"])
             if kept:
@@ -697,10 +852,11 @@ def migrate_hook_data(data: dict, runtime: str, *, register: bool = True) -> boo
     return changed
 
 
-def _write_config(path: Path, before: bytes | None, after: bytes, *, dry_run: bool) -> dict:
+def _write_config(path: Path, before: bytes | None, after: bytes, *, dry_run: bool,
+                  already_locked: bool = False) -> dict:
     if dry_run:
         return {"status": "planned", "changed": before != after}
-    with safe_fs.TargetLock(path):
+    with nullcontext() if already_locked else safe_fs.TargetLock(path):
         expected = safe_fs.capture_state(path, include_payload=True)
         if before is not None and (expected.kind != "file" or expected.payload != before):
             return {"status": "changed-during-migration", "changed": False}
@@ -713,8 +869,13 @@ def _write_config(path: Path, before: bytes | None, after: bytes, *, dry_run: bo
 
 
 def migrate_hook_file(path: Path, runtime: str, *, dry_run: bool = False,
-                      source_root: Path | None = None) -> dict:
-    """Migrate an existing harness hook file without following user symlinks."""
+                      source_root: Path | None = None,
+                      remove_existing: bool = True,
+                      already_locked: bool = False) -> dict:
+    """Migrate an existing harness hook file without following user symlinks.
+
+    ``already_locked``: the caller holds this file's target lock, and taking it again would wait forever.
+    """
     path = Path(path)
     result = {"action": f"herdr-{runtime}-session-hook", "dest": str(path), "status": "unchanged"}
     if path.is_symlink():
@@ -741,11 +902,11 @@ def migrate_hook_file(path: Path, runtime: str, *, dry_run: bool = False,
                  else Path(source_root) / "adapters/codex/hooks/herdr-agent-state.sh")
         expected_version = VERSIONS[runtime]
         register = version_marker(asset, runtime, expected_version)
-        changed = migrate_hook_data(data, runtime, register=register)
+        changed = migrate_hook_data(data, runtime, register=register, remove_existing=remove_existing)
         after = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         if not changed or after == before:
             return result
-        written = _write_config(path, before, after, dry_run=dry_run)
+        written = _write_config(path, before, after, dry_run=dry_run, already_locked=already_locked)
         receipt = ({"event": "SessionStart", "command": command}
                    if register and not was_registered
                    and written["status"] in {"updated", "planned"}
@@ -949,6 +1110,66 @@ def migrate_opencode_configs(home: Path, source_root: Path, *, dry_run: bool = F
                                 "status": "blocked", "detail": str(exc), "changed": False})
     return {"kind": "herdr-opencode-registration", "actions": actions,
             "managed_config": {"files": receipts}}
+
+
+_OPENCODE_SKILLS_SOURCE = ("opencode_setting", "opencode-skills")
+
+
+def _legacy_opencode_skill_path(value: Any) -> bool:
+    """A ``skills.paths`` entry the installer itself wrote until 2026-11-04.
+
+    It wrote one spelling, ``<harness root>/opencode_setting/opencode-skills``. The root is Hearting's when it
+    still holds the harness manifest, or when it is a managed release folder (which an update may have
+    removed). Anything else, a removed checkout included, is not known to be ours and stays.
+    """
+    import distribution
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        return False
+    path = Path(value)
+    if path.parts[-2:] != _OPENCODE_SKILLS_SOURCE:
+        return False
+    root = path.parent.parent
+    return (root / "harness-manifest.json").is_file() or root.parent == distribution.data_root() / "releases"
+
+
+def retire_opencode_skill_paths(home: Path, *, dry_run: bool = False, already_locked: bool = False) -> dict:
+    """Drop the installer's own former ``skills.paths`` entries from ``opencode.json``.
+
+    They list every Hearting skill, the withheld ones included, in each OpenCode session; the skills meant
+    to be listed are projected under ``<home>/skills``, which OpenCode reads by itself. Only those entries go:
+    every other byte of the user's file stays, and a file that cannot be edited that way is left as it is.
+    ``already_locked``: the caller holds this file's target lock, and taking it again would wait forever.
+    """
+    target = Path(home) / "opencode.json"
+    result = {"kind": "opencode-skill-paths-retired", "action": "retire-skill-paths", "dest": str(target),
+              "status": "unchanged", "removed": []}
+    if target.is_symlink() or not target.is_file():
+        return result
+    try:
+        before = target.read_bytes()
+        text = before.decode("utf-8")
+        skills = parse_jsonc(text).get("skills")
+        # V1 keeps the list under `skills.paths`; V2 writes `skills` itself as the list.
+        values = skills.get("paths") if isinstance(skills, dict) else skills
+        removed = [value for value in values if _legacy_opencode_skill_path(value)] if isinstance(values, list) else []
+        if not removed:
+            return result
+        start, end, key = 0, len(text), "skills"
+        if isinstance(skills, dict):
+            start, end = next((start, end) for name, start, end in _root_properties(text)[2] if name == "skills")
+            key = "paths"
+        edited = edit_plugin_list(text[start:end], key=key, remove=tuple(removed))
+        opened, closed = next((opened, closed) for name, opened, closed in _root_properties(edited)[2] if name == key)
+        if not edited[opened + 1:closed - 1].strip():
+            edited = edited[:opened] + "[]" + edited[closed:]   # no blank lines where the only entries stood
+        after = text[:start] + edited + text[end:]
+        outcome = _write_config(target, before, after.encode("utf-8"), dry_run=dry_run, already_locked=already_locked)
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, StopIteration, safe_fs.SafetyError) as exc:
+        return {**result, "status": "preserved", "detail": str(exc)}
+    if outcome["status"] in {"updated", "planned"}:
+        line = f"OpenCode config: removed {len(removed)} skill path(s): {', '.join(removed)}"
+        result.update(removed=removed, detail=line, report_lines=[line])
+    return {**result, "status": outcome["status"]}
 
 
 def remove_opencode_configs(home: Path, record: dict, *, dry_run: bool = False) -> list[str]:

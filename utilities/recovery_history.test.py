@@ -135,7 +135,7 @@ class RecoveryHistoryTests(unittest.TestCase):
         self.route_file.unlink()
         with mock.patch.object(HISTORY, "reconstruct_batch_input", side_effect=AssertionError("current reconstruction")):
             payload = self.partial_input()
-            source = REPLACEMENT._input(self.jobs, self.rows[-1])
+            source = HISTORY.read_batch_input(self.jobs, [self.rows[-1]])
         self.assertEqual(payload, source)
         self.assertEqual(payload["manifest"], self.manifest)
         self.assertEqual(payload["manifest_digest"], self.digest)
@@ -158,7 +158,7 @@ class RecoveryHistoryTests(unittest.TestCase):
                 if key.startswith("batch_") and key not in {"batch_manifest_sha256", "batch_leg_sha256"}:
                     row.pop(key)
         self.write_rows()
-        self.assertEqual(REPLACEMENT._input(self.jobs, self.rows[0])["manifest"], self.manifest)
+        self.assertEqual(HISTORY.read_batch_input(self.jobs, [self.rows[0]])["manifest"], self.manifest)
         self.assertEqual(self.partial_input()["manifest_digest"], self.digest)
 
     def test_partial_uses_current_admitted_tuple_and_keeps_original_manifest(self):

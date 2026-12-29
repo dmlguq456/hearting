@@ -710,7 +710,7 @@ class ReconcileDutyTest(IsolatedCase):
     def test_manual_call_is_unchanged_and_bounded_call_stops_at_the_limit(self):
         self._open_records(5)
         unlimited = join.reconcile_pending_delivery(self.jobs)
-        self.assertEqual(set(unlimited), {"materialized", "expired", "skipped",
+        self.assertEqual(set(unlimited), {"expired", "skipped",
                                           "pruned_records", "pruned_locks", "prune_skipped"})
         full = join.reconcile_pending_delivery(self.jobs, max_rows=500,
                                                time_budget_s=30)
@@ -1090,6 +1090,47 @@ class ReconcileDutyTest(IsolatedCase):
             peer_steward.peer_message.peer_state_root(), "claude", "A").is_file())
         second = peer_steward._publish_peer_indexes(self.root)
         self.assertFalse(second["published"])
+
+    def test_peer_index_duty_resumes_from_its_record_and_publishes_both_slices(self):
+        pm = peer_steward.peer_message
+        sender = {"harness": "codex", "session_id": "sender"}
+        recipient = {"harness": "claude", "session_id": "A"}
+        refs = sorted(pm.prepare_peer_message(f"report {i}", sender, recipient, defer=True)[1]
+                      for i in range(2))
+        recipient_index = pm.recipient_index_path(self.root, "claude", "A")
+        send_hints = recipient_index.read_bytes()
+        raw_read = pm._raw_pending_row
+        elapsed = 0.0
+        opened = []
+
+        def read(path):
+            nonlocal elapsed
+            elapsed += 1.1
+            opened.append(path.stem)
+            return raw_read(path)
+
+        clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: elapsed})
+        with mock.patch.object(pm, "time", clock), mock.patch.object(pm, "_raw_pending_row", read):
+            first = peer_steward._publish_peer_indexes(self.root)
+            record = peer_obligations.read_runner_duty_state(self.root, "peer-index")
+            self.assertFalse(first["complete"])
+            self.assertEqual(record["last_pass_ns"], 0)
+            self.assertEqual(record["scan"]["offset"], 1)
+            self.assertEqual(recipient_index.read_bytes(), send_hints)
+            self.assertFalse(pm.read_recipient_index(self.root, "claude", "A").complete)
+            second = peer_steward._publish_peer_indexes(self.root)
+
+        self.assertEqual(opened, refs)
+        self.assertTrue(second["complete"])
+        for endpoint, field in ((recipient, "rows"), (sender, "sent")):
+            index = pm.read_recipient_index(self.root, endpoint["harness"], endpoint["session_id"],
+                                            sent=True)
+            self.assertTrue(index.complete)
+            self.assertEqual([row["ref"] for row in (index.sent if field == "sent" else index)], refs)
+        record = peer_obligations.read_runner_duty_state(self.root, "peer-index")
+        self.assertNotIn("scan", record)
+        self.assertGreater(record["last_pass_ns"], 0)
+        self.assertFalse(peer_steward._publish_peer_indexes(self.root)["due"])
 
     def test_steward_relations_publish_and_refresh_on_edge_change(self):
         marker_dir = peer_steward.peer_message.peer_state_root() / "peer-steward" / "claude"
@@ -1625,6 +1666,46 @@ class RunStatesPublishTest(IsolatedCase):
         # A second pass inside the due window does not rescan.
         again = peer_steward._publish_run_states(self.store, self.duties())
         self.assertFalse(again["published"])
+
+    def test_publish_never_reads_the_route_of_a_run_without_a_notice(self):
+        artifact_root = self.root / "artifacts"
+        public = artifact_root / "resource-runs" / "run-1.json"
+        public.parent.mkdir(parents=True)
+        public.write_text(json.dumps({"schema_version": 1, "run_id": "run-1",
+                                      "status": "succeeded", "ended_at": 42.0}))
+        routes, runs = self.root / "routes", {}
+        routes.mkdir()
+        for run_id in ("run-1", "run-2"):
+            (routes / f"{run_id}.json").write_text(json.dumps(
+                {"route_id": f"rt-{run_id}", "artifact_root": str(artifact_root)}))
+            runs[run_id] = {"run_id": run_id, "status": "running", "exit_code": 0,
+                            "ended_at": 41.0, "route": str(routes / f"{run_id}.json"),
+                            "route_id": f"rt-{run_id}", "jobs": str(self.jobs)}
+        registry_path = self.root / "runs.json"
+        registry_path.write_text(json.dumps({"schema_version": 1, "runs": runs}))
+        index_path = self.root / "resource-runs.index.json"
+        index_path.write_text(json.dumps({"schema_version": 1, "registries": {
+            "fixture": {"path": str(registry_path)}}}))
+        os.environ["AGENT_RESOURCE_RUN_INDEX"] = str(index_path)
+        _notice("claude", "A", key="experiment:run-1:final:1:claude:A",
+                subject="experiment final (1/1)", text="experiment finished",
+                jobs=self.jobs)
+        read, original = [], Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path.parent == routes:
+                read.append(path.name)
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read_text):
+            result = peer_steward._publish_run_states(self.store, self.duties())
+        self.assertEqual(result["runs"], 1)
+        self.assertEqual(read, ["run-1.json"])
+        payload = inbox.read_run_states(inbox.dispatch_inbox_root())
+        self.assertEqual(payload["runs"], {"run-1": {
+            "status": "succeeded", "exit_code": 0, "ended_at": 42.0,
+            "artifact_root": str(artifact_root), "parent_attempt_id": None,
+            "jobs": str(self.jobs)}})
 
 
 if __name__ == "__main__":

@@ -89,13 +89,13 @@ DEFAULT_NO_PROGRESS_MINUTES = 30.0
 MAX_NO_PROGRESS_MINUTES = 1440.0
 CONFIRMATION_MODES = ("hybrid", "both", "post-frame-only")
 DEFAULT_CONFIRMATION_MODE = "hybrid"
-# SD-136: how a `direct`/`solo`(quick) route is confirmed before material work.
-# `notice` replaces the blocking five-field card with one `[경로]` line (the
-# route is atomic or one bounded owner and reversible); `card` keeps the
-# blocking §0.4 card. Destructive or external-facing work keeps the card under
-# either value -- the route seals the value, WORKFLOW §0.4 owns the rule.
+# SD-136: `confirmation.small_work`, sealed into each route as route metadata
+# (`card`, the default, or `notice`). WORKFLOW §0.4 owns who sees what: a turn
+# the person typed gets the card even for `direct`/`solo`(quick), a received peer
+# envelope one `[경로]` line, and destructive or external-facing work keeps the
+# card under either value.
 SMALL_WORK_CONFIRMATION_MODES = ("notice", "card")
-DEFAULT_SMALL_WORK_CONFIRMATION = "notice"
+DEFAULT_SMALL_WORK_CONFIRMATION = "card"
 STEWARD_CHILD_PERMISSION_MODES = ("bypass", "inherit")
 DEFAULT_STEWARD_CHILD_PERMISSION_MODE = "bypass"
 STEWARD_KEYS = {"child_permission_mode", "check_interval_seconds", "max_supervisors_per_repo"}
@@ -139,6 +139,40 @@ def _repo_root():
     return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 
+# The launcher names the person's own files here (a JSON list, in reading order) so a
+# worker can read them live. It is deliberately not DISPATCH_DEFAULTS_CONFIG: that names
+# the file in use for reads and saves alike, and no save path is ever taken from this one.
+USER_CONFIG_SOURCES_ENV = "HEARTING_USER_DISPATCH_DEFAULTS"
+
+
+def _worker_paths(path, environment):
+    """``(save, person's files)`` for the policy file this environment resolves as ``path``.
+
+    Outside a worker a save goes to ``path``. In a dispatched worker a ``path`` that is
+    one of the person's files is only read: the save goes to a private file in the worker
+    home. A process that pointed its config elsewhere (its own HOME, XDG or override)
+    keeps that place for both; with no file named, any ``path`` counts as the person's.
+    """
+    try:
+        named = json.loads(environment.get(USER_CONFIG_SOURCES_ENV) or "[]")
+    except ValueError:
+        named = []
+    worker_home = environment.get("HEARTING_WORKER_HOME")
+    if not worker_home:
+        return path, named or [path]
+    # The layout an OpenCode worker's private XDG_CONFIG_HOME already has.
+    private = os.path.join(worker_home, "runtime", "config", "hearting", "dispatch-defaults.yaml")
+    guarded = {os.path.realpath(item) for item in [private, *(named or [path])]}
+    if os.path.realpath(path) in guarded:
+        return private, named or [path]
+    return path, [path]
+
+
+def save_path(path, environ=None):
+    """Where a save to ``path`` lands: ``path``, or a worker's private copy of it."""
+    return _worker_paths(os.fspath(path), os.environ if environ is None else environ)[0]
+
+
 def default_config_path(environ=None):
     """Resolve the user config from the supplied environment when provided."""
     environment = os.environ if environ is None else environ
@@ -153,9 +187,12 @@ def default_config_path(environ=None):
         elif environ is None:
             config_home = os.path.join(os.path.expanduser("~"), ".config")
     if config_home:
-        user_path = os.path.join(config_home, "hearting", "dispatch-defaults.yaml")
-        if os.path.isfile(user_path):
-            return user_path
+        save, person = _worker_paths(
+            os.path.join(config_home, "hearting", "dispatch-defaults.yaml"), environment)
+        # A worker reads back what it saved itself; everyone else reads the person's file.
+        for path in ([save, *person] if environment.get("HEARTING_WORKER_HOME") else person):
+            if os.path.isfile(path):
+                return path
     return os.path.join(_repo_root(), "profiles", "dispatch-defaults.yaml")
 
 
@@ -171,6 +208,16 @@ def field_vocabulary(topology_path=None):
     except (OSError, ValueError):
         return ()
     return tuple(n for n in names if isinstance(n, str)) if isinstance(names, list) else ()
+
+
+def kind_vocabulary(topology_path=None):
+    """Kind names the registry's `kind_harness_lean` declares; empty when unreadable."""
+    try:
+        with open(topology_path or default_topology_path(), encoding="utf-8") as f:
+            kinds = (json.load(f).get("kind_harness_lean") or {}).get("kinds")
+    except (OSError, ValueError, AttributeError):
+        return ()
+    return tuple(kinds) if isinstance(kinds, dict) else ()
 
 
 SHIPPED_CONFIG_PATH = os.path.join(_repo_root(), "profiles", "dispatch-defaults.yaml")
@@ -506,17 +553,20 @@ def _validate(config, capmap, topology_path=None):
                 optional("allocation.usage_gate_used_percent must be an integer from 0 to 100",
                          ("allocation", "usage_gate_used_percent"))
             depth_affinity = allocation.get("depth_affinity", {})
+            # A kind name (`kind_harness_lean`) overrides that kind's lean: a harness, or `none`.
+            kinds = set(kind_vocabulary(topology_path)) if isinstance(depth_affinity, dict) else set()
             if not isinstance(depth_affinity, dict):
                 optional("allocation.depth_affinity keys must be a subset of owner and worker",
                          ("allocation", "depth_affinity"))
-            elif not set(depth_affinity) <= {"owner", "worker"}:
-                optional("allocation.depth_affinity keys must be a subset of owner and worker",
+            elif not set(depth_affinity) <= {"owner", "worker"} | kinds:
+                optional("allocation.depth_affinity keys must be owner, worker or a kind of work",
                          *[("allocation", "depth_affinity", key) for key in depth_affinity
-                           if key not in {"owner", "worker"}])
-            elif any(not _one_of(value, DISPATCHABLE_HARNESSES) for value in depth_affinity.values()):
+                           if key not in {"owner", "worker"} | kinds])
+            elif any(not _one_of(value, DISPATCHABLE_HARNESSES | ({"none"} if key in kinds else set()))
+                     for key, value in depth_affinity.items()):
                 optional("allocation.depth_affinity values must name known harnesses",
                          *[("allocation", "depth_affinity", key) for key, value in depth_affinity.items()
-                           if not _one_of(value, DISPATCHABLE_HARNESSES)])
+                           if not _one_of(value, DISPATCHABLE_HARNESSES | ({"none"} if key in kinds else set()))])
             if "owner_order" in allocation and not valid_owner_order(allocation["owner_order"]):
                 optional("allocation.owner_order must be a list of distinct known harnesses",
                          ("allocation", "owner_order"))
@@ -690,15 +740,15 @@ def policy_warnings(config):
 
     None of these reject the file: `normalize_policy` reads the file the way
     the warnings describe and the caller prints each line as `warning=<text>`.
-    W1 band names a disabled harness (ignored) · W2 one harness in several
-    bands (first band wins) · W3 OpenCode in a deep/balanced-deep primary band
-    · W4 deep/balanced-deep primary empty or disjoint (no quality-peer family)
-    · W5 a profile holds no enabled harness (all enabled harnesses become its
-    last resort) · W6 affinity, depth_affinity or harness_weights name a
-    disabled harness (that cell is ignored). A harness absent from a profile is
-    a normal "this profile does not use it", never a finding. W3/W4 only apply
-    while claude or codex is enabled: an OpenCode-only user has no
-    recommendation left to break.
+    W2 one harness in several bands (first band wins) · W3 OpenCode in a
+    deep/balanced-deep primary band · W4 deep/balanced-deep primary empty or
+    disjoint (no quality-peer family) · W5 a profile holds no enabled harness
+    (all enabled harnesses become its last resort). A harness absent from a
+    profile is a normal "this profile does not use it", never a finding, and so
+    is a row that names a disconnected harness: `hearting disconnect` keeps its
+    rows for the day it is connected again, and readers skip them until then.
+    W3/W4 only apply while claude or codex is enabled: an OpenCode-only user has
+    no recommendation left to break.
     """
     warnings = list(user_rules_opencode(config)[1])
     headless = config.get("headless")
@@ -718,10 +768,8 @@ def policy_warnings(config):
             for band, values in _band_lists(policy).items():
                 for h in values:
                     if h not in enabled:
-                        warnings.append(
-                            f"profiles.{name}.{band} names disabled harness {h!r}: ignored"
-                        )
-                    elif h in seen:
+                        continue
+                    if h in seen:
                         warnings.append(
                             f"profiles.{name} repeats {h!r} in {seen[h]} and {band}: "
                             f"keeping {seen[h]}"
@@ -736,7 +784,7 @@ def policy_warnings(config):
         if {"claude", "codex"} & set(enabled):
             for deep_band in ("deep", "balanced-deep"):
                 primary = (profiles.get(deep_band) or {}).get("primary")
-                if isinstance(primary, list) and "opencode" in primary:
+                if isinstance(primary, list) and "opencode" in primary and "opencode" in enabled:
                     warnings.append(
                         f"profiles.{deep_band}.primary includes opencode "
                         "(quality-peer bands are recommended to be claude/codex)"
@@ -756,36 +804,6 @@ def policy_warnings(config):
                         "harness: no quality-peer family (a parallel peer gate is recorded as "
                         "sole-gate-non-peer-harness instead of refused)"
                     )
-        capabilities = config.get("capabilities")
-        if isinstance(capabilities, dict):
-            for cap_name, stagemap in capabilities.items():
-                if not isinstance(stagemap, dict):
-                    continue
-                for stage_name, value in stagemap.items():
-                    if value in DISPATCHABLE_HARNESSES and value not in enabled:
-                        warnings.append(
-                            f"affinity {cap_name}.{stage_name} targets disabled harness "
-                            f"{value!r}: ignored"
-                        )
-    allocation = config.get("allocation")
-    if isinstance(allocation, dict):
-        for name in allocation.get("owner_order", []):
-            if name not in enabled:
-                warnings.append(f"allocation.owner_order names disabled harness {name!r}: ignored")
-        depth_affinity = allocation.get("depth_affinity")
-        if isinstance(depth_affinity, dict):
-            for key, value in depth_affinity.items():
-                if value in DISPATCHABLE_HARNESSES and value not in enabled:
-                    warnings.append(
-                        f"allocation.depth_affinity.{key} names disabled harness {value!r}: ignored"
-                    )
-        weights = allocation.get("harness_weights")
-        if isinstance(weights, dict):
-            for name in weights:
-                if name in DISPATCHABLE_HARNESSES and name not in enabled:
-                    warnings.append(
-                        f"allocation.harness_weights.{name} names a disabled harness: ignored"
-                    )
     return warnings
 
 
@@ -793,7 +811,8 @@ def normalize_policy(config):
     """Return the policy the readers should use: recommendation findings applied.
 
     Pure function over a structurally valid config (see `policy_warnings` for
-    W1/W2/W5/W6). W3/W4 change nothing here. The input is not mutated.
+    W2/W5): rows that name a disconnected harness are skipped, whichever block
+    they are in. W3/W4 change nothing here. The input is not mutated.
     """
     result = copy.deepcopy(config)
     headless = result.get("headless")
@@ -838,7 +857,7 @@ def normalize_policy(config):
             allocation["owner_order"] = [h for h in allocation["owner_order"] if h in enabled]
         depth_affinity = allocation.get("depth_affinity")
         if isinstance(depth_affinity, dict):
-            for key in [k for k, v in depth_affinity.items() if v not in enabled]:
+            for key in [k for k, v in depth_affinity.items() if v not in enabled and v != "none"]:
                 del depth_affinity[key]
         weights = allocation.get("harness_weights")
         if isinstance(weights, dict):
@@ -1091,6 +1110,39 @@ def query_field_weights(config, field, table):
     return row
 
 
+def query_kind_lean(config, kinds, table, cells=("owner", "worker")):
+    """`(kind_lean, weight)` for a route of `kinds` (the registry's `kind_harness_lean`
+    kinds it is, in table order), or `(None, None)`.
+
+    `kind_lean` names the kinds and the preferred cell each leans: `owner` and `worker`, or
+    only `owner` for a kind that is the owner of a team route; a later kind wins a cell. The
+    user's `depth_affinity.<kind>` replaces a kind's harness (`none` drops it), and a
+    disabled harness is not written, nor a cell the user's `depth_affinity` already fills (it
+    is never read). `weight` is the table's strength, sealed as `depth_affinity_weight` only
+    when a cell is written and the user did not write that key. Only strategies that
+    read the depth preference (`capacity-aware`, `balanced`) get one. `cells` limits the
+    cells a route may lean (a route whose frame legs read the owner cell passes `worker`).
+    """
+    allocation = config.get("allocation")
+    rows = (table or {}).get("kinds") if isinstance(table, dict) else None
+    if (not kinds or not isinstance(rows, dict) or not isinstance(allocation, dict)
+            or allocation.get("strategy") not in ("capacity-aware", "balanced")):
+        return None, None
+    overrides = allocation.get("depth_affinity") if isinstance(allocation.get("depth_affinity"), dict) else {}
+    enabled, lean, named = query_owners(config), {}, []
+    cells = [cell for cell in cells if not overrides.get(cell)]   # a cell the user wrote is the user's
+    for kind in kinds:
+        row = rows.get(kind) or {}
+        harness = overrides.get(kind, row.get("lean"))
+        leaned = [cell for cell in (("owner",) if row.get("owner_of") else ("owner", "worker")) if cell in cells]
+        if harness in enabled and leaned:
+            lean.update(dict.fromkeys(leaned, harness))
+            named.append(kind)
+    if not lean:
+        return None, None
+    return {"kind": "+".join(named), **lean}, None if "depth_affinity_weight" in allocation else table.get("weight")
+
+
 def query_allocation(config):
     neutral = {"depth_affinity": {}, "depth_affinity_weight": 0.5, "usage_headroom_exponent": 1}
     allocation = config.get("allocation")
@@ -1102,6 +1154,9 @@ def query_allocation(config):
             "harness_order": list(query_owners(config)),
         }
         result.update({key: allocation.get(key, value) for key, value in neutral.items()})
+        # Kind-name entries are read by `query_kind_lean`; the sealed preference keeps the two cells.
+        if isinstance(result["depth_affinity"], dict):
+            result["depth_affinity"] = {k: v for k, v in result["depth_affinity"].items() if k in ("owner", "worker")}
         # Optional and absent by default, so a config without weights seals
         # the same allocation bytes as before this key existed.
         flat = flat_harness_weights(allocation.get("harness_weights"))
@@ -1197,7 +1252,7 @@ def query_confirmation_mode(config):
 
 def query_small_work_confirmation(config):
     """SD-136: `direct`/`solo` confirmation surface. Returns the default
-    (`notice`) whenever the `confirmation` block or its `small_work` key is
+    (`card`) whenever the `confirmation` block or its `small_work` key is
     absent, including for schema_version < 4."""
     confirmation = config.get("confirmation")
     if isinstance(confirmation, dict):
@@ -1336,15 +1391,23 @@ def _scan_user_rules(text):
     return found
 
 
-def user_config_path(environ=None):
-    """The user-owned file a person edits: the override, else the XDG path even if absent."""
+def user_config_sources(environ=None):
+    """The person's own files in reading order: the override, then the XDG path even if absent.
+
+    In a worker they are the files its launcher named: to read or show, never to save.
+    """
     environment = os.environ if environ is None else environ
-    override = environment.get("DISPATCH_DEFAULTS_CONFIG")
-    if override:
-        return override
     config_home = environment.get("XDG_CONFIG_HOME") or os.path.join(
         environment.get("HOME") or os.path.expanduser("~"), ".config")
-    return os.path.join(config_home, "hearting", "dispatch-defaults.yaml")
+    person = _worker_paths(
+        os.path.join(config_home, "hearting", "dispatch-defaults.yaml"), environment)[1]
+    override = environment.get("DISPATCH_DEFAULTS_CONFIG")
+    return [override, *(path for path in person if path != override)] if override else person
+
+
+def user_config_path(environ=None):
+    """The user-owned file a person edits: the override, else the XDG path even if absent."""
+    return user_config_sources(environ)[0]
 
 
 def load_user_rules_opencode(config_path=None):
@@ -1413,6 +1476,195 @@ def allocation_warnings(config, config_path=None):
     for key, why in inert_allocation_keys(allocation).items():
         warnings.append(f"allocation.{key} is inert: {why}")
     return warnings
+
+
+PREVIEW_OWNER_PROFILE = "deep"
+PREVIEW_WIDE_PROFILE = "balanced"
+PREVIEW_LIGHT_PROFILE = "light"
+
+
+def allocation_preview(config, *, t=None, now=None, scenes=None) -> list[str]:
+    """Made-up scenes run through today's selector, as `preview.<scene>=` lines.
+
+    Each scene gives the shared selector (`harness-capacity.choose`, through the same
+    `work_intent` code the `[경로]` card uses) invented gauges and recent attempts under
+    this config's own allocation and profile bands, and prints whom it picks with the
+    card's line. Nothing is read from the live gauges or registry and nothing is written:
+    the preview and a real allocation run the same code on different facts. A `scenes` list
+    receives each scene's facts and pick, for `allocation_policy_lines` to run again."""
+    import importlib.util
+    import time as _time
+    import work_intent
+    from dispatch_allocation import automatic_line, usage_words, with_light_history
+
+    t = t or work_intent.ui_translator()
+    now = _time.time() if now is None else now
+    allocation = with_light_history(query_allocation(config))
+    if allocation["strategy"] not in ("balanced", "capacity-aware"):
+        return [f"preview={t('allocation.preview.unsupported', strategy=allocation['strategy'])}"]
+    spec = importlib.util.spec_from_file_location(
+        "dispatch_defaults_preview_capacity", os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                                           "harness-capacity.py"))
+    capacity = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(capacity)
+    enabled = tuple(current_enabled_harnesses(config))
+    owner_policy = restrict_harness_policy(query_profile_policy(config, PREVIEW_OWNER_PROFILE), enabled)
+    light_policy = restrict_harness_policy(query_profile_policy(config, PREVIEW_LIGHT_PROFILE), enabled)
+    members = lambda policy: [h for band in QUALITY_BANDS for h in policy[band]]
+    owners = members(owner_policy)
+    lines = [f"preview={t('allocation.preview.head', owner_profile=PREVIEW_OWNER_PROFILE, owners=', '.join(owners) or '-', light_profile=PREVIEW_LIGHT_PROFILE, light=', '.join(members(light_policy)) or '-')}"]
+    if not owners:
+        return lines
+    route = {"route_id": "rt-allocation-preview", "capability": "preview", "dispatch_allocation": allocation,
+             "owner_harness_policy": owner_policy, "owner_model_profile": PREVIEW_OWNER_PROFILE,
+             "work_request": {"owner_harness": None}, "nodes": []}
+    gate = 100 - float(allocation["usage_gate_used_percent"])
+    hour = 3600.0
+    week = 7 * 24 * hour
+
+    def scored(used_reset):
+        """`{harness: score}` for `{harness: (left %, hours to reset or None)}` on a week window."""
+        out = {}
+        for name, (left, hours) in used_reset.items():
+            out[name] = (float(left) if hours is None else
+                         capacity.windows_score([(100.0 - left, now + hours * hour, week)], now))
+        return out
+
+    def later(policy):
+        """Candidates in a band after the first band that has any: ranked after the others."""
+        first = next((band for band in QUALITY_BANDS if policy[band]), None)
+        return {h for band in QUALITY_BANDS if band != first for h in policy[band]} if first else set()
+
+    def scene(key, label, scores, counts, *, policy=owner_policy, profile=PREVIEW_OWNER_PROFILE, depth=1,
+              target="owner", resets=None, tier=PREVIEW_OWNER_PROFILE):
+        names = members(policy)
+        given_scores, given_counts = scores, counts
+        scores = {name: scores.get(name) for name in names}
+        choice = work_intent.automatic_choice(
+            {**route, "dispatch_allocation": allocation}, policy, depth, scores, enabled=enabled,
+            profile=profile, owner_like=depth == 1, counts={name: counts.get(name, 0) for name in names})
+        behind = later(policy)
+        facts = [t("allocation.preview.usage", usage=usage_words(
+                     names, {name: capacity.raw_headroom(scores, name) for name in names}, t)),
+                 t("allocation.preview.recent", counts=" · ".join(
+                     f"{name} {counts.get(name, 0)}" + (t("allocation.preview.later") if name in behind else "")
+                     for name in names))]
+        if resets:
+            facts.append(t("allocation.preview.resets", resets=" · ".join(
+                f"{name} " + (t("allocation.preview.hours", hours=f"{hours:g}") if hours is not None
+                              else t("allocation.usage_unknown")) for name, hours in resets.items())))
+        if not choice or not choice[0].name:
+            return None
+        line = automatic_line(target, choice[0].name, choice[0].reason, t)
+        title = t("allocation.preview.tier", scene=label, tier=tier) if target == "owner" else label
+        lines.append(f"preview.{key}=" + t("allocation.preview.line", scene=title, facts=" · ".join(facts), line=line))
+        if scenes is not None:
+            # Kept for every enabled harness, not only today's members: the policy compare re-runs
+            # the scene under a table whose tier bands may name a harness today's bands do not.
+            scenes.append({"key": key, "label": title, "name": label, "policy": policy, "profile": profile, "depth": depth,
+                           "scores": {name: given_scores.get(name) for name in enabled},
+                           "counts": {name: given_counts.get(name, 0) for name in enabled},
+                           "pick": choice[0].name, "reason": choice[0].reason})
+        return choice[0].name
+
+    if len(owners) == 1:
+        scene("same", t("allocation.preview.same"), {owners[0]: 60.0}, {owners[0]: 5})
+        return lines
+    a, b = owners[:2]
+    even = {a: 5, b: 5}
+    winner = scene("same", t("allocation.preview.same"), {a: 60.0, b: 60.0}, even)
+    loser = b if winner == a else a
+    scene("near_limit", t("allocation.preview.near_limit", harness=winner),
+          {winner: max(gate - 3, 1.0), loser: gate + 10}, even)
+    low = {winner: max(gate - 8, 1.0), loser: max(gate - 3, 2.0)}
+    scene("all_near_limit", t("allocation.preview.all_near_limit"), low, even)
+    wide_policy = restrict_harness_policy(query_profile_policy(config, PREVIEW_WIDE_PROFILE), enabled)
+    if set(members(wide_policy)) - set(owners):
+        # The tier most code work runs its owner in may have a later candidate the deep tier has not:
+        # the same scarce gauges can pick it there, and the card shows that tier's answer.
+        scene("all_near_limit_" + PREVIEW_WIDE_PROFILE, t("allocation.preview.all_near_limit"), low, even,
+              policy=wide_policy, profile=PREVIEW_WIDE_PROFILE, tier=PREVIEW_WIDE_PROFILE)
+    # The deep tier with its first-choice harnesses low on usage, every enabled harness scored:
+    # a policy that puts another harness in this tier's relief band (promoted when the firsts run
+    # low) changes the pick here, so the compare can name the sentence behind it.
+    low_wide = {**low, **{name: 60.0 for name in enabled if name not in low}}
+    scene("primary_low", t("allocation.preview.primary_low"), low_wide, even)
+    soon = {loser: (45.0, 2.0), winner: (45.0, 96.0)}
+    scene("reset_soon", t("allocation.preview.reset_soon", harness=loser), scored(soon), even,
+          resets={loser: 2.0, winner: 96.0})
+    unknown = {loser: (45.0, 2.0), winner: (45.0, None)}
+    scene("reset_unknown", t("allocation.preview.reset_unknown", harness=winner), scored(unknown), even,
+          resets={loser: 2.0, winner: None})
+    light = members(light_policy)
+    if light:
+        light_scores = {name: 60.0 for name in light}
+        light_counts = {name: (3 if name == winner else 1 if name == loser else 0) for name in light}
+        scene("light", t("allocation.preview.light"), light_scores, light_counts, policy=light_policy,
+              profile=PREVIEW_LIGHT_PROFILE, depth=2, target="worker")
+    named_scores = {winner: 80.0, loser: 40.0}
+    named = work_intent.harness_choice_lines(
+        {**route, "work_request": {"owner_harness": loser}}, t=t, scores=named_scores, enabled=enabled,
+        counts=even)
+    facts = " · ".join([t("allocation.preview.usage", usage=usage_words([loser, winner], named_scores, t)),
+                        t("allocation.preview.recent", counts=f"{loser} 5 · {winner} 5")])
+    named_name = t("allocation.preview.named", harness=loser)
+    named_title = t("allocation.preview.tier", scene=named_name, tier=PREVIEW_OWNER_PROFILE)
+    for line in named[:1] or [t("allocation.preview.no_line")]:
+        lines.append("preview.named=" + t("allocation.preview.line", scene=named_title, facts=facts, line=line))
+    if scenes is not None:
+        # A named harness is used as named (`work_request.owner_harness`): no automatic input decides it.
+        scenes.append({"key": "named", "label": named_title, "name": named_name, "pinned": loser, "pick": loser,
+                       "reason": {"codes": ["named"]}})
+    return lines
+
+
+def allocation_policy_lines(config, config_path, scenes, *, t=None, environ=None, now=None) -> list[str]:
+    """The person's allocation policy text as read (`policy=`, `policy.<n>=`), and each preview scene
+    picked again by the same selector with the read table's inputs laid on today's (`compare=`,
+    `compare.<scene>=`). Nothing when the file has no policy start marker; one `policy=` line naming
+    why when a start marker is there but its section cannot be read. The real allocation never
+    reads the table (`utilities/allocation_policy.py`)."""
+    import allocation_policy as policy_text
+    section = policy_text.read_section(config_path)
+    if section["found"] is None and section["reason"] is None:
+        return []
+    import work_intent
+    from dispatch_allocation import with_light_history
+
+    t = t or work_intent.ui_translator()
+    if section["reason"] is not None:
+        return [f"policy={t('allocation.policy.unreadable', reason=t('allocation.policy.unreadable.' + section['reason']))}"]
+    found = section["found"]
+    if not found:
+        return []
+    state = policy_text.current(found, full=section["full"], environ=environ, now=now)
+    allocation = with_light_history(query_allocation(config))
+    enabled = tuple(current_enabled_harnesses(config))
+    route = {"route_id": "rt-allocation-preview", "capability": "preview",
+             "owner_harness_policy": None, "owner_model_profile": PREVIEW_OWNER_PROFILE,
+             "work_request": {"owner_harness": None}, "nodes": []}
+
+    def pick(scene, applied):
+        if scene.get("pinned"):
+            return scene["pinned"] if scene["pinned"] in enabled else None
+        policy = scene["policy"]
+        override = (applied.get("profile_bands") or {}).get(scene["profile"])
+        if override:
+            policy = policy_text.apply_profile_override(policy, override)
+        choice = work_intent.automatic_choice(
+            {**route, "dispatch_allocation": {k: v for k, v in applied.items() if k != "profile_bands"}},
+            policy, scene["depth"], scene["scores"],
+            enabled=enabled, profile=scene["profile"], owner_like=scene["depth"] == 1, counts=scene["counts"])
+        return choice[0].name if choice and choice[0].name else None
+
+    profiles = {}
+    for name in MODEL_PROFILES:
+        try:
+            profiles[name] = restrict_harness_policy(query_profile_policy(config, name), enabled)
+        except Exception:  # noqa: BLE001 -- a tier without today's bands reads as a change below
+            pass
+    return policy_text.lines(found, state, allocation, enabled, scenes, pick, t,
+                             truncated=section["truncated"], profiles=profiles)
 
 
 def _arg(args, flag, default=None):
@@ -1486,6 +1738,19 @@ def main(argv):
         if allocation.get("harness_weights"):
             weights = allocation["harness_weights"]
             print("harness_weights=" + ",".join(f"{key}:{weights[key]}" for key in sorted(weights)))
+        # Made-up scenes through the real selector: who would be picked and the card's line for it.
+        scenes = []
+        try:
+            preview = allocation_preview(config, scenes=scenes)
+        except Exception as exc:  # noqa: BLE001 -- the preview never fails the settings read
+            preview, scenes = [f"preview=unavailable:{type(exc).__name__}"], []
+        # The person's policy text, as read and beside each scene: shown only, never applied.
+        try:
+            preview += allocation_policy_lines(config, config_path, scenes)
+        except Exception as exc:  # noqa: BLE001 -- the policy lines never fail the settings read
+            preview.append(f"policy=unavailable:{type(exc).__name__}")
+        for line in preview:
+            print(line)
         return 0
     if op == "opencode-policy":
         print(query_opencode_policy(config))

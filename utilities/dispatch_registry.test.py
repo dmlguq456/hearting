@@ -2338,7 +2338,7 @@ class ArtifactProofReceiptSealTest(RegistryFixtureTestCase):
   self.assertEqual(record["decisions"][0]["category"],"terminal-settled",record)
   self.assertFalse(record["decisions"][0]["closed"])
   self.assertEqual(record["pending_delivery"],
-                   {"applied":{"materialized":0},"scope":"exact-attempt-only"})
+                   {"scope":"exact-attempt-only"})
   self.assertEqual(self.jobs.read_bytes(),before_jobs)
   self.assertEqual(unrelated.read_bytes(),before_outbox)
   names=sorted(path.name for path in unrelated.parent.iterdir())
@@ -2458,15 +2458,14 @@ class ArtifactProofReceiptSealTest(RegistryFixtureTestCase):
 
 
 class ExactAttemptDeliveryBackstopTest(RegistryFixtureTestCase):
- """Normal exact --attempt --apply repairs its target's own backstop only.
+ """Normal exact --attempt --apply makes no completion record.
 
- Crash-window shape (proven by ReconcilePendingDeliveryTest): the row is
- closed with delivery intent while trigger 1 is skipped, so no record
- exists yet. The exact apply must materialize that one target record
- through the exact per-attempt API and leave every unrelated outbox row
- (including prune-eligible terminal records) untouched.
+ The row is closed with delivery intent while the close's first call is
+ skipped, so no record exists. The carrier that waits for that execution
+ makes it; the exact apply leaves the outbox untouched, including
+ prune-eligible terminal records of unrelated recipients.
  """
- def test_exact_apply_materializes_only_its_target_attempt(self):
+ def test_exact_apply_makes_no_record_and_leaves_the_outbox_untouched(self):
   with tempfile.TemporaryDirectory() as td:
    base=Path(td);jobs=base/"jobs.log"
    attempt="att-exact-backstop-1"
@@ -2493,19 +2492,18 @@ class ExactAttemptDeliveryBackstopTest(RegistryFixtureTestCase):
    record=json.loads(result.stdout)
    self.assertEqual(record["attempted"],1,record)
    self.assertEqual(record["pending_delivery"],
-                    {"applied":{"materialized":1},"scope":"exact-attempt-only"})
+                    {"scope":"exact-attempt-only"})
    root=jobs.resolve(strict=False).parent
    outbox=root/"pending-delivery"
    peers=sorted(path for path in outbox.glob("*/*.json") if path != unrelated)
-   self.assertEqual(len(peers),1)
-   self.assertIn(attempt,peers[0].read_text(encoding="utf-8"))
+   self.assertEqual(peers,[])
    self.assertEqual(unrelated.read_bytes(),before_outbox)
    self.assertEqual(sorted(path.name for path in unrelated.parent.iterdir()),
                     ["unrelated-acked.json"])
    self.assertEqual(list(outbox.rglob("*.pruned")),[])
 
 
- def test_exact_apply_honors_prune_tombstone_for_its_target(self):
+ def test_exact_apply_leaves_a_pruned_target_alone(self):
   # Recheck shape: a record already acked and pruned (tombstone present,
   # record absent, zero-byte tombstone just like prune() leaves it) must
   # not resurrect as a pending record under exact scope either -- the same
@@ -2536,7 +2534,7 @@ class ExactAttemptDeliveryBackstopTest(RegistryFixtureTestCase):
    record=json.loads(result.stdout)
    self.assertEqual(record["attempted"],1,record)
    self.assertEqual(record["pending_delivery"],
-                    {"applied":{"materialized":0},"scope":"exact-attempt-only"})
+                    {"scope":"exact-attempt-only"})
    self.assertEqual(list((root/"pending-delivery").glob("*/*.json")),[])
    self.assertEqual(tomb.read_bytes(),before_tomb)
 

@@ -31,6 +31,7 @@ from execution_access import (
     load_parent_effective_grant,
 )
 from split_module_fixture import patch_split
+import opencode_enabled_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -81,6 +82,8 @@ class OwnerGrantStartFixture(unittest.TestCase):
         for path in (self.worktree, self.artifacts, self.home, self.state, self.data):
             path.mkdir(parents=True)
         (self.home / ".codex").mkdir()
+        # The owners start on a `deep` route on every adapter; OpenCode ships `deep` off.
+        opencode_enabled_fixture.write_config_home(self.home / ".config")
         self.jobs = self.state / "jobs.log"
         self.jobs.touch()
         for args in (("init", "-q"), ("config", "user.email", "fixture@example.com"),
@@ -286,8 +289,6 @@ class OwnerGrantStartFixture(unittest.TestCase):
                 nested_codex_home.mkdir(parents=True, exist_ok=True)
                 stack.enter_context(mock.patch.object(wrapper, "prepare_nested_codex_home",
                                                       return_value=nested_codex_home))
-                stack.enter_context(mock.patch.object(wrapper, "_core_grounding_dir",
-                                                      return_value=self.root / "bootstrap/core"))
             stack.enter_context(mock.patch.object(wrapper.shutil, "which", return_value=sys.executable))
             stack.enter_context(mock.patch.object(wrapper, "resolve_artifact_root", return_value=str(self.artifacts)))
             build_native_command = wrapper.shell_command
@@ -602,6 +603,7 @@ class OwnerGrantStartTest(OwnerGrantStartFixture):
                 self.assertIn(self.data, parent.writable_roots)
 
     def test_exact_attempt_reentry_spawns_one_real_child_on_each_adapter(self):
+        head = subprocess.check_output(["git", "-C", str(self.worktree), "rev-parse", "HEAD"], text=True).strip()
         for adapter in ("codex", "claude", "opencode"):
             with self.subTest(adapter=adapter):
                 attempt = unique_attempt_id("att-" + hashlib.sha256(("single-spawn-" + adapter).encode()).hexdigest()[:32])
@@ -611,6 +613,8 @@ class OwnerGrantStartTest(OwnerGrantStartFixture):
                 marker = self.root / (attempt + ".started")
                 first_pid = marker.read_text(encoding="utf-8")
                 fields, first_row = self.row(attempt)
+                # What a later FAIL is compared with to tell that the owner changed no source.
+                self.assertEqual(first_row["launch_clean_head"], head)
                 second, duplicate = self.start(adapter, attempt, self.request(attempt), route=route)
                 self.assertNotEqual(second, 0, duplicate)
                 self.assertIn("reason=attempt-identity-conflict", duplicate)
@@ -621,6 +625,26 @@ class OwnerGrantStartTest(OwnerGrantStartFixture):
                 self.assertEqual(len(rows), 1)
                 self.assertIn(f"pid={first_row['pid']}", rows[0])
                 self.assertTrue(fields[1] in {"open", "running"})
+
+    def test_a_start_in_an_edited_checkout_records_no_clean_head(self):
+        (self.worktree / "README").write_text("edited before the start\n")
+        result, output = self.start("claude", DEFAULT, None, route=self.route("claude"))
+        self.assertEqual(0, result, output)
+        self.assertNotIn("launch_clean_head", self.row(DEFAULT)[1])
+
+    def test_the_source_state_is_read_beside_the_launch_steps(self):
+        import threading
+        import dispatch_headless_main as main
+        released = threading.Event()
+        args = mock.Mock(spec_set=["dispatch_depth", "worker_type", "registered_worker", "capability",
+                                   "worktree", "artifact_root", "clean_head_reader"],
+                         dispatch_depth=1, worker_type="owner", registered_worker="1",
+                         capability="autopilot-code", worktree="w", artifact_root="a")
+        with mock.patch("dispatch_replacement.clean_source_head",
+                        side_effect=lambda *_: released.wait(30) and "head"):
+            main.begin_clean_head_read(args)   # returns while the read is still waiting
+            released.set()
+            self.assertEqual(main.clean_head_read(args), "head")
 
     def test_owner_without_request_keeps_default_grants(self):
         route = self.route("codex")

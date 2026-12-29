@@ -1,1 +1,0 @@
-../../../../../../loops/drill/cases_growing/a_core_first_adapter_edit/prompt.md

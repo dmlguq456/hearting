@@ -16,6 +16,8 @@ import subprocess
 import sys
 import time
 
+import process_row
+
 
 # Every entry (hook, CLI script, import) resolves `fleet.collectors` here, not
 # only after `_native_session` has run. Appended so `tools/` never shadows a
@@ -49,6 +51,13 @@ _CODEX_STATUS_ONLY_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} · (?:[^·]* · )*Context \d{1,3}% used(?: ·|$)")
 # A thread-id the TUI clipped at the right edge of the status line.
 _CLIPPED_THREAD_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f-]{0,27}…")
+# The line Codex draws under the composer when the terminal names no background
+# color. It starts at the screen's left edge; a draft's own rows are indented.
+_CODEX_COMPOSER_LINE_RE = re.compile(r"─+")
+# What stands in the help row's place while a draft does: the queue key of a running turn, the notices.
+_CODEX_DRAFT_ROW_RE = re.compile(r"(?:" + _CODEX_KEY_LABEL + r" to queue message)?\s*"
+                                 r"(?:⚠ \d+(?: warnings?)? · " + _CODEX_KEY_LABEL + r"(?: to view)?)?")
+_CODEX_MENU_OPTION_RE = re.compile(r"›\s*\d+\.\s")
 _WORKER_ENV = ("AGENT_DISPATCH_CHILD", "AGENT_DISPATCH_DEPTH", "OPENCODE_DISPATCH_SLUG",
                "FLEET_TITLE_REFRESH", "MEM_DISTILL")
 
@@ -68,8 +77,60 @@ def _codex_status_only(row):
                 and fields[0].startswith(repeated[:-1]))
 
 
+def _joined(rows):
+    """The one line these rows were wrapped from: a break after a hyphen dropped no blank."""
+    return "".join(row if row.endswith("-") else row + " " for row in rows).rstrip()
+
+
+def _codex_footer_rows(below, blank):
+    """``(status line, help row or "")`` of the rows under the composer, else None.
+
+    ``blank`` is how many empty rows end the screen. Codex 0.177 wraps a status line
+    wider than its window, at a blank or after a hyphen (so inside a thread-id too),
+    over up to three rows with one more for the help. While a draft stands, that last
+    row holds the queue key or notices, or nothing, or a fourth row of the status line.
+    Wrapped rows are joined only in that exact layout, one block right under the
+    composer's end: a draft's own row or an unknown last row is no part of it.
+    """
+    line = max((i for i, row in enumerate(below)
+                if _CODEX_COMPOSER_LINE_RE.fullmatch(row.rstrip())), default=-1)
+    if any(row.strip() for row in below[:max(line, 0)]):
+        return None
+    under = [row.strip() for row in below[line + 1:]]
+    tail = [row for row in under if row]
+    if not tail:
+        return None
+    if len(tail) == 1:
+        return tail[0], ""
+    last = tail[-1]
+    helped = (any(token in "".join(last.lower().split()) for token in _CODEX_FOOTER_HINT)
+              or _CODEX_COMPACT_FOOTER_HINT_RE.match(last))
+    if helped and len(tail) == 2:
+        return tail[0], last
+    first = under.index(tail[0])
+    if under[first:first + len(tail)] != tail or (line < 0 and not first):
+        return None
+    if helped or _CODEX_DRAFT_ROW_RE.fullmatch(last):
+        tail.pop()
+    elif not blank and len(tail) == 4:
+        # The fourth row can also be a hint this reader does not know, under a whole line.
+        fields = _joined(tail[:3]).split("·")
+        if tail[2].endswith("…") or (_THREAD_ID_RE.fullmatch(fields[-1].strip())
+                                     and fields[-1].strip() != fields[0].strip()):
+            return None
+        return _joined(tail), ""
+    elif blank != 1:
+        return None
+    return (_joined(tail), last if helped else "") if len(tail) <= 3 else None
+
+
 def _codex_current_footer(lines):
-    """Classify only a complete, visible native Codex current footer field."""
+    """Classify only a complete, visible native Codex current footer field.
+
+    ``current`` names the thread the footer shows, ``invalid`` is a standing
+    conversation-location menu, and ``none`` is a screen that names no thread: it
+    refuses nothing, so an independent process-native proof decides there.
+    """
     if not isinstance(lines, (list, tuple)):
         return "none", ""
     cleaned = [_ANSI_ESCAPE_RE.sub("", line).replace("\r", "").replace("\u00a0", " ")
@@ -80,25 +141,19 @@ def _codex_current_footer(lines):
                    if cleaned[i].lstrip().startswith("›")), None)
     if prompt is None:
         return "none", ""
-    tail = [line.strip() for line in cleaned[prompt + 1:] if line.strip()]
-    flat = "".join("".join(tail).split()).lower()
+    # The menu's own cursor is the same mark: on its last option only that row names the menu.
+    option = _CODEX_MENU_OPTION_RE.match(cleaned[prompt].lstrip())
+    flat = "".join("".join(cleaned[prompt if option else prompt + 1:]).split()).lower()
     if any(token in flat for token in _CODEX_LOCATION_MENU):
         return "invalid", ""
-    hint_row = "".join(tail[-1].lower().split()) if tail else ""
-    if len(tail) == 1 and _codex_status_only(tail[0]):
-        # Codex 0.163 draws a configured status line with no help row under an
-        # idle composer: the composer is followed only by that status line,
-        # whose first field is the whole thread-id and which carries Context.
-        tail = [tail[0], ""]
-    elif not any(token in hint_row for token in _CODEX_FOOTER_HINT):
-        # The compact hint counts only in the exact status/help-row layout.
-        if len(tail) != 2 or not _CODEX_COMPACT_FOOTER_HINT_RE.match(tail[-1]):
-            return "none", ""
-    if len(tail) != 2:
-        return "invalid", ""
-    fields = tail[0].split("·")
+    status, hint = _codex_footer_rows(cleaned[prompt + 1:], len(lines) - len(cleaned)) or ("", "")
+    # With no help row the composer may hold a draft: only a status line whose first
+    # field is the whole thread-id and which carries Context (or that id again) counts.
+    if not status or not hint and not _codex_status_only(status):
+        return "none", ""
+    fields = status.split("·")
     first_field, last_field = fields[0].strip(), fields[-1].strip()
-    # Hearting puts thread-id first so a narrow pane clips telemetry, not the
+    # Hearting puts thread-id first so a narrow pane loses telemetry, not the
     # UUID; installs not yet refreshed still show it last.
     first = _THREAD_ID_RE.fullmatch(first_field)
     last = _THREAD_ID_RE.fullmatch(last_field)
@@ -120,7 +175,7 @@ def _codex_current_footer(lines):
 
 
 class _CodexFooterThreads(set):
-    """Set-compatible footer result that preserves malformed-visible evidence."""
+    """Set-compatible footer result that preserves a standing location menu."""
 
     def __init__(self, values=(), *, state="none"):
         super().__init__(values)
@@ -218,11 +273,13 @@ def _read_codex_footer_threads(pane, *, executable=None, socket_path=None, tmux=
 def _registered_worker(pid):
     """Whether this candidate frontend carries the existing registered-worker markers."""
     try:
-        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
-    except (OSError, ValueError, TypeError):
+        raw = process_row.environ(int(pid))
+    except (ValueError, TypeError):
+        return True
+    if raw is None:
         return True
     env = {}
-    for item in raw.split(b"\0"):
+    for item in raw:
         key, sep, value = item.partition(b"=")
         if sep:
             env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
@@ -231,16 +288,14 @@ def _registered_worker(pid):
 
 
 def _process(pid):
+    """(pid, parent, pgid, tty, tpgid, start) of a live process of this user (Linux /proc, macOS libproc)."""
     try:
-        pid = int(pid)
-        path = Path(f"/proc/{pid}")
-        fields = (path / "stat").read_text().rsplit(")", 1)[1].split()
-        if fields[0] in {"Z", "X"} or path.stat().st_uid != os.getuid():
-            return None
-        return (pid, int(fields[1]), int(fields[2]), int(fields[4]),
-                int(fields[5]), fields[19])  # pid, parent, pgid, tty, tpgid, start
-    except (OSError, ValueError, IndexError, TypeError):
+        row = process_row.row(int(pid))
+    except (ValueError, TypeError):
         return None
+    if row is None or row["state"] in {"Z", "X"} or row["uid"] != os.getuid():
+        return None
+    return (row["pid"], row["parent"], row["pgid"], row["tty"], row["tpgid"], row["start"])
 
 
 def _native_claude_executable(command):
@@ -301,7 +356,7 @@ def _native_user_tui(pid, harness):
 
 def _runtime(pid):
     try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        argv = process_row.argv(int(pid)) or []
         words = [part.decode("utf-8", "replace") for part in argv if part]
         name = Path(words[0]).name
         # Native daemon children rewrite argv[0] to a process title. They
@@ -340,7 +395,7 @@ def _runtime(pid):
             return "codex", command == "app-server"
         if name == "opencode":
             return "opencode", any(w in {"serve", "web"} for w in words[1:3])
-    except (OSError, IndexError):
+    except (OSError, IndexError, ValueError, TypeError):
         pass
     return "", False
 
@@ -404,7 +459,7 @@ def _native_session(pid, harness, *, codex_observation=None):
             from fleet import session_registry
             record = claude.read_registry(pid) or {}
             live = _process(pid)
-            if live and str(record.get("procStart") or "") == live[5]:
+            if live and process_row.same_start(str(record.get("procStart") or ""), live[5]):
                 # A parked frontend still names its original conversation.
                 if session_registry.holds_parked_job(record):
                     return ""
@@ -578,9 +633,16 @@ def _wrapped_native_session(pane, harness, pid=None, session_id=None, *, executa
         if not isinstance(info, dict) or info.get("pane_id") != pane:
             return ""
         join = sys.modules[name]._pane_shell_binding_result
-        binding, reason = join(pane, harness, info=info,
+        options = {"allow_unselected": True} if harness == "codex" else {}
+        binding, reason = join(pane, harness, info=info, **options,
                                **({"expected": expected} if expected is not None else {}))
-        if binding is None or reason or session_id is not None and binding["sid"] != session_id:
+        if binding is None or reason:
+            return ""
+        # A reopened Codex has no start hook until its first turn: its seat names no thread
+        # yet, so the one it was reopened with is asked for and Codex confirms it below.
+        reopened = harness == "codex" and binding["sid"] == "-"
+        sid = session_shell.codex_reopened_thread(binding) if reopened else binding["sid"]
+        if not sid or session_id is not None and sid != session_id:
             return ""
         inner = binding["native_pid"]
         owner = binding.get("broker_pid", binding["host_pid"])
@@ -606,19 +668,20 @@ def _wrapped_native_session(pane, harness, pid=None, session_id=None, *, executa
                                     socket_path=socket_path, tmux=tmux)
         if not latest or latest.get("pane_id") != pane:
             return ""
-        current, reason = join(pane, harness, expected=binding, info=latest)
+        current, reason = join(pane, harness, expected=binding, info=latest, **options)
         if current is None or reason:
             return ""
         # Attachment identity alone does not authorize input into a loaded-but-
         # unselected root. This is the same fresh check used by shell answers.
-        selected = (session_shell._codex_current_root(inner, binding["native_start"], binding["sid"])
-                    if harness == "codex" else _native_session(inner, harness) == binding["sid"])
+        selected = (session_shell.codex_reopened_shown(binding, sid) if reopened else
+                    session_shell._codex_current_root(inner, binding["native_start"], sid)
+                    if harness == "codex" else _native_session(inner, harness) == sid)
         if not selected:
             return ""
         if harness == "claude" and (_runtime(inner) != (harness, False)
                                      or _registered_worker(inner)):
             return ""
-        return binding["sid"] if _process(inner) == record else ""
+        return sid if _process(inner) == record else ""
     except (ImportError, OSError, subprocess.SubprocessError, ValueError, TypeError,
             AttributeError, KeyError):
         return ""
@@ -720,8 +783,10 @@ def _loader_verified_pane(pane, session_id, owner_pid, owner_start, *,
 
 
 def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
-                               codex_observation=None):
-    """Return exact live Codex TUI PID/start bindings for one native thread."""
+                               codex_observation=None, pids=None):
+    """Return exact live Codex TUI PID/start bindings for one native thread.
+
+    ``pids`` limits the look to those processes; each other window costs its own pane read."""
     if not _THREAD_ID_RE.fullmatch(session_id or ""):
         return []
     from fleet.collectors import procscan
@@ -731,9 +796,8 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
     tmux_found = shutil.which("tmux")
     if not executable and not tmux_found:
         return []
-    try:
-        process_ids = [int(item) for item in os.listdir("/proc") if item.isdigit()]
-    except OSError:
+    process_ids = process_row.pids() if pids is None else pids
+    if process_ids is None:
         return []
     candidates = {}
     from fleet.collectors import codex as codex_collector
@@ -782,11 +846,11 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
 
 
 def codex_tui_pane_endpoint(session_id, *, pane_hint=None, executable=None,
-                            codex_observation=None):
+                            codex_observation=None, pids=None):
     """Return the unique proven ``(pane, socket_path)`` for a current Codex thread."""
     bindings = codex_tui_process_bindings(
         session_id, pane_hint=pane_hint, executable=executable,
-        codex_observation=codex_observation)
+        codex_observation=codex_observation, pids=pids)
     endpoints = {(item["pane"], item["socket_path"]) for item in bindings}
     return next(iter(endpoints)) if len(endpoints) == 1 else None
 
@@ -795,9 +859,8 @@ def codex_tui_processes_for_session(session_id, *, codex_observation=None):
     """Return exact live native Codex TUI process identities for a thread."""
     if not _THREAD_ID_RE.fullmatch(session_id or ""):
         return []
-    try:
-        process_ids = [int(item) for item in os.listdir("/proc") if item.isdigit()]
-    except OSError:
+    process_ids = process_row.pids()
+    if process_ids is None:
         return []
     found = []
     from fleet.collectors import codex as codex_collector
@@ -974,8 +1037,7 @@ def verified_pane(pane, harness, sid=None, *, pid=None, executable=None, server=
                         and str(target["start"]) == str(own[5])
                         and record.get("sessionId") == sid
                         and record.get("jobId") == target["job"]):
-                    words = [part for part in Path(f"/proc/{foreground[0]}/cmdline")
-                             .read_bytes().split(b"\0") if part]
+                    words = [part for part in process_row.argv(foreground[0]) or () if part]
                     job = target["job"].encode()
                     attached_bg = (len(words) == 3 and _native_claude_executable(os.fsdecode(words[0]))
                                    and words[1:] == [b"attach", job])

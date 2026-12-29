@@ -10,8 +10,10 @@ import tempfile
 import tomllib
 
 
-# `thread-id` leads: Codex clips an overflowing footer from the right, so a
-# narrow pane loses trailing telemetry instead of the identity Fleet reads.
+# `thread-id` leads: a footer wider than its pane wraps over up to three rows
+# (four while a draft leaves the help row free; measured on Codex 0.177.4) and
+# only then ends in `…`; earlier releases clipped the one row. Either way a narrow
+# pane loses trailing telemetry instead of the identity Fleet reads.
 DEFAULT_STATUS_LINE = (
     "thread-id", "thread-title", "git-branch", "context-used", "model-with-reasoning",
     "five-hour-limit", "weekly-limit",
@@ -540,6 +542,13 @@ def restore_status_line_text(text: str, record) -> str:
     return result
 
 
+def ensure_codex_home(home) -> None:
+    """Create a missing Codex home for its owner alone, whatever the umask; an existing one keeps its mode.
+
+    Native history is read only from a home no one else can write."""
+    Path(home).mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
 def apply_status_line(config_path, fragment_path, *, dry_run=False) -> dict:
     """Apply shared Codex defaults with the shell installer's backup contract."""
     config_path, fragment_path = Path(config_path), Path(fragment_path)
@@ -554,7 +563,7 @@ def apply_status_line(config_path, fragment_path, *, dry_run=False) -> dict:
         startup_error = str(exc)
     changed = updated != original
     if changed and not dry_run:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_codex_home(config_path.parent)
         write_path = config_path.resolve(strict=False) if config_path.is_symlink() else config_path
         if config_path.exists():
             backup = config_path.with_name(BACKUP_NAME)

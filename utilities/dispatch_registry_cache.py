@@ -175,7 +175,11 @@ def resolve_lineage(jobs, from_key, to_key) -> tuple[int, str] | None:
             return None
         successors = {}
         for entry in data["entries"]:
-            successors.setdefault(_key_tuple(entry["p"]), []).append(entry)
+            parent = _key_tuple(entry["p"])
+            successors.setdefault(parent, []).append(entry)
+            # A retired key observed again makes the recorded generations ambiguous.
+            if parent == target or _key_tuple(entry["c"]) in successors:
+                return None
         best = None
         stack = [(start, [])]
         seen = set()
@@ -307,6 +311,22 @@ class RegistryRecord:
         return dict(self._handover_pairs or _handover_metadata(self.fields[5]))
 
 
+def open_parent_leg(status: str, metadata) -> bool:
+    """An open launched depth-1 row that is not an owner (unit, review, frame) and has a parent to tell."""
+    return (status in _LIVE_STATUSES and metadata.get("launch_started") == "1"
+            and metadata.get("registered_worker") == "1" and metadata.get("dispatch_depth") == "1"
+            and metadata.get("worker_type") not in (None, "", "owner")
+            and bool(metadata.get("parent_sid")) and bool(metadata.get("parent_completion_delivery")))
+
+
+def owes_runner_settlement(status: str, metadata) -> bool:
+    """Whether the runner settles this row once its execution ended: a supervised owner, whose
+    finished row can still owe its workflow, or an open leg that has no supervisor to settle it."""
+    if metadata.get("worker_type") == "owner":
+        return metadata.get("launch_started") == "1" and metadata.get("supervisor_lease") == "flock-v1"
+    return open_parent_leg(status, metadata)
+
+
 class _RegistrySegment:
     """One run of consecutive rows (a chunk of a full read, or one append batch) and its indexes."""
 
@@ -419,9 +439,7 @@ class _RegistrySegment:
             for alias in {completion_meta.get(key) for key in
                           ("route_id", "route_hash", "owner_route_id", "owner_route_hash")} - {None, ""}:
                 completion_by_route_alias.setdefault(alias, []).append(record)
-            if (completion_meta.get("worker_type") == "owner"
-                    and completion_meta.get("launch_started") == "1"
-                    and completion_meta.get("supervisor_lease") == "flock-v1"):
+            if owes_runner_settlement(fields[1], completion_meta):
                 settlement_owners.append(record)
             if completion_meta.get("worker_type") == "owner":
                 observation_owners.append(record)
@@ -1069,10 +1087,7 @@ class RegistryView:
         """Return the latest current row only when it still names a settlement owner."""
         record, _error = self.completion_attempt(attempt_id)
         if record is not None:
-            metadata = record.completion_metadata()
-            if (metadata.get("worker_type") == "owner"
-                    and metadata.get("launch_started") == "1"
-                    and metadata.get("supervisor_lease") == "flock-v1"):
+            if owes_runner_settlement(record.status, record.completion_metadata()):
                 return record
         # Compatibility rows without attempt_schema_version are still
         # settlement candidates; their small active set is resolved here.
@@ -1661,6 +1676,111 @@ def _pinned_lines(entry: list) -> tuple[str, ...]:
     return entry[1]
 
 
+# ---------------------------------------------------------------------------
+# held generation
+#
+# A launch command asks the registry many times within seconds. Once it calls
+# ``hold_registry`` it keeps the generation it read: an unchanged file is not
+# read again, a change recorded in the lineage sidecar costs its suffix, its own
+# writes come from memory, and anything else is read whole as before. A process
+# that never calls it reads exactly as it did.
+# ---------------------------------------------------------------------------
+
+_HELD = False
+_HELD_LINES: tuple | None = None      # ``(view, its text lines)``
+
+
+def hold_registry() -> None:
+    """Keep the registry this process reads, for a short-lived launch command."""
+    global _HELD
+    _HELD = True
+
+
+def _held_view(path: Path) -> "RegistryView | None":
+    """The held generation while the file is unchanged, without reading it; never scoped."""
+    os.close(os.open(path, os.O_RDONLY))    # a network file system refreshes what stat reports on open
+    return _current_cached(path, str(path.absolute()))
+
+
+def _held_generation(path: Path) -> list:
+    """``[view, lines]`` as ``_observe_generation`` gives it, without reading an unchanged file again."""
+    current = _held_view(path)
+    if current is not None and current._prefix_reuse_eligible and not current.has_invalid_utf8:
+        return [current, None]
+    return _observe_generation(path)
+
+
+def registry_file_lines(jobs, *, errors: str = "replace") -> list[str]:
+    """``jobs.read_text(encoding="utf-8", errors=errors).splitlines()``, as a new list.
+
+    The answer is always the file as it is now, so a check made under the jobs
+    lock sees every row written before it.
+    """
+    global _HELD_LINES
+    path = Path(jobs)
+    if _HELD:
+        try:
+            with _LOCK:
+                view, text_lines = _held_generation(path)
+                if text_lines is None:
+                    if _HELD_LINES is None or _HELD_LINES[0] is not view:
+                        _HELD_LINES = (view, view.lines)
+                    return list(_HELD_LINES[1])
+                if errors == "replace" or not view.has_invalid_utf8:
+                    return list(text_lines)
+        except FileNotFoundError:
+            raise
+        except OSError:
+            pass    # no stable generation to hold: the plain read below answers
+    return path.read_text(encoding="utf-8", errors=errors).splitlines()
+
+
+def hold_registry_write(jobs, parent_key, child_key, data: bytes, fd: int, *, appended: bool) -> None:
+    """A holding process takes its own write from memory instead of reading it back.
+
+    ``data`` is the appended rows (``appended``) or the whole new content;
+    ``child_key`` is the ``registry_key`` of the writing descriptor ``fd`` after
+    the write. Anything that does not add up is dropped and read from the file.
+    """
+    if not _HELD or child_key is None:
+        return
+    path = Path(jobs)
+    identity = str(path.absolute())
+    with _LOCK:
+        cached = _CACHE.get(identity)
+        if cached is None or cached._fd < 0:
+            return
+        try:
+            signature = (*child_key[:4], child_key[5])
+            resolved = str(path.resolve(strict=True))
+            if resolved != cached.resolved_path or not _path_matches_fd(path, resolved, signature, fd):
+                return
+            if appended:
+                # Only an extension of exactly the generation held here.
+                if (parent_key is None or cached._asserted_suffix or cached.has_partial_tail
+                        or (*parent_key[:4], parent_key[5]) != cached.signature
+                        or signature[:2] != cached.signature[:2]
+                        or signature[2] != cached.signature[2] + len(data)):
+                    return
+                owned, cached._fd = cached._fd, -1    # the same inode, opened for reading
+                _drop(identity, keep_parse=True)
+                view = RegistryView(identity, resolved, signature, data, previous=cached,
+                                    fd=owned, settled=True)
+                _METRICS["append_reuses"] += 1
+                _METRICS["metadata_rows_parsed"] += view.record_count - cached.record_count
+            else:
+                if signature[2] != len(data):
+                    return
+                reuse = _reusable_prefix(cached, data, resolved)
+                _drop(identity, keep_parse=bool(reuse and reuse[0]))
+                view = RegistryView(identity, resolved, signature, data, fd=os.dup(fd),
+                                    settled=True, reuse=reuse)
+                _count_generation(view, reuse)
+            _remember(identity, view)
+        except Exception:  # noqa: BLE001 - a shortcut never changes the write result
+            _drop(identity)
+
+
 def current_registry_view(jobs: Path, *, append_only: bool = False) -> RegistryView:
     """Return the Fleet-pinned view when a registry scope is active."""
     scope = _READ_SCOPE.get()
@@ -1712,6 +1832,10 @@ def registry_view(jobs: Path, *, append_only: bool = False) -> RegistryView:
     scope = _READ_SCOPE.get()
     if scope is not None:
         return current_registry_view(jobs, append_only=append_only)
+    if _HELD:
+        with _LOCK:
+            path = Path(jobs)
+            return _held_view(path) or _observe_generation(path)[0]
     return _registry_view_fresh(jobs, append_only=append_only)
 
 
@@ -1722,6 +1846,7 @@ def _registry_view_fresh(jobs: Path, *, append_only: bool = False) -> RegistryVi
     successful view is never returned as authority for a missing/unreadable path.
     ``append_only`` is an assertion by a caller executing the supported dispatch
     writer protocol: same-inode growth is used as a suffix only on that path.
+    An atomic replacement on that path can also reuse a proven lineage prefix.
     Arbitrary files and direct rewrites must leave it false; stat size alone is
     not evidence that an arbitrary writer preserved the old prefix.
     """
@@ -1772,29 +1897,35 @@ def _registry_view_fresh(jobs: Path, *, append_only: bool = False) -> RegistryVi
                 previous = None
         started_ns = time.time_ns()
         reuse = None
+        raw_base = 0
         if previous is None:
             # The cached generation stays until the new bytes are read: its
             # segment digests decide how much of its parse they may keep.
-            stale, cached = cached, None
-            try:
-                resolved, signature, raw, fd = _stable_read(path, identity)
-            except OSError:
-                if _drop(identity) is not None:
-                    _METRICS["invalidations"] += 1
-                raise
-            reuse = _reusable_prefix(stale, raw, resolved)
-            if stale is not None:
+            delta = None
+            if (append_only and cached is not None
+                    and cached.signature[:2] != signature[:2]):
+                delta = _lineage_generation(path, cached)
+            if delta is None:
+                try:
+                    resolved, signature, raw, fd = _stable_read(path, identity)
+                except OSError:
+                    if _drop(identity) is not None:
+                        _METRICS["invalidations"] += 1
+                    raise
+                reuse = _reusable_prefix(cached, raw, resolved)
+            else:
+                resolved, signature, raw, fd, reuse, raw_base = delta
+            if cached is not None:
                 _drop(identity, keep_parse=bool(reuse and reuse[0]))
                 _METRICS["invalidations"] += 1
-            stale = None
         else:
             _drop(identity, keep_parse=True)
-            cached = None
             _METRICS["invalidations"] += 1
+        cached = None
         view = RegistryView(identity, resolved, signature, raw, previous=previous, fd=fd,
                             asserted_suffix=previous is not None,
                             settled=previous is None and _settled_read(fd, started_ns),
-                            reuse=reuse)
+                            reuse=reuse, raw_base=raw_base)
         if previous is None:
             _count_generation(view, reuse)
         else:
@@ -1879,9 +2010,10 @@ def reset_metrics() -> None:
 
 
 def clear_cache() -> None:
-    """Test helper: discard process-local views."""
-    global _CACHE_BYTES
+    """Discard process-local views; the next read rebuilds what it needs."""
+    global _CACHE_BYTES, _HELD_LINES
     with _LOCK:
+        _HELD_LINES = None
         for view in _CACHE.values():
             _close_view_fd(view)
         _CACHE.clear()

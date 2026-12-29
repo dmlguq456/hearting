@@ -214,11 +214,10 @@ def session_id_for_address(address: object, *, config_dir: object = None) -> Opt
 
 
 def session_id_for_derived_name(name: object, *, home: object = None) -> Optional[str]:
-    """A Claude derived session name (``kws-net-15``) → that session's id, else ``None``.
+    """A Claude derived session name (``example-project-15``) → that session's id, else ``None``.
 
     The inverse of the name the badge is read off. Older ledger rows carry a peer's name
-    but no id, and a name and a badge for the same peer are two shapes for one relation —
-    the inconsistency the user reported (2026-09-09). Only a record that still says
+    but no id, and a name and a badge for the same peer are two shapes for one relation. Only a record that still says
     ``nameSource == "derived"`` counts, for the same reason `derived_tag` insists on it: a
     user-set ``release-1a`` has the identical shape and is not a badge.
 

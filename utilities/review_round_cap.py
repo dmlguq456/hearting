@@ -31,6 +31,7 @@ from dispatch_attempt_policy import (
     SUCCESS_NOTES,
     deferred_completion,
     readable_result,
+    own_fail_pending,
     terminal_conflict_pending,
 )
 
@@ -267,7 +268,45 @@ def reuse_deterministic_pass(route, node, jobs, budget):
             "review_independence": marker.get("review_independence", "degraded")}
 
 
-def recovery_fields(node_kind, state="exhausted", *, route=None, node=None, jobs=None, route_file=None):
+def recovery_fields(node_kind, state="exhausted", *, route=None, node=None, jobs=None, route_file=None,
+                    budget=None):
+    fields = _recovery_fields(node_kind, state, route=route, node=node, jobs=jobs, route_file=route_file)
+    return _convergence_fields(fields, node_kind, state, route=route, node=node, jobs=jobs, budget=budget)
+
+
+def _convergence_fields(fields, node_kind, state, *, route, node, jobs, budget):
+    """Name a stalled or ended review convergence on a refused start (advisory text only).
+
+    The refusal came from the shared admission; its budget carries the same
+    `review_convergence` judgment. Without that budget (an exception-path refusal)
+    the admission is previewed again, read-only.
+    """
+    if (node_kind != "review-worker" or state not in {"review-correction-required", "exhausted"}
+            or not route or not isinstance(node, Mapping) or jobs is None):
+        return fields
+    try:
+        if budget is None:
+            from review_input import _dispatch_node_module
+            budget = _dispatch_node_module().admit_round(route, dict(node), jobs, record_auto_revisions=False).budget
+        convergence = getattr(budget, "review_convergence", None)
+    except Exception:  # advisory: an unreadable judgment claims nothing
+        return fields
+    import review_convergence
+    text = review_convergence.owner_text(convergence)
+    if not text:
+        return fields
+    from route_form import one_shot_review_node_ids
+    if convergence.terminal and node.get("id") in one_shot_review_node_ids(route):
+        left = review_convergence.findings_text([convergence]) or "listed in its last report"
+        text += (f" Write the remaining findings ({left}) in your report and end with `verdict: FAIL`. You cannot open "
+                 "this review again yourself: a correction your parent session sends to this work does, and the "
+                 "corrected content is then reviewed again.")
+    hint = fields.get("recovery_hint") or ""
+    return {**fields, "review_convergence": convergence.stall,
+            "recovery_hint": hint if text in hint else text + (" " + hint if hint else "")}
+
+
+def _recovery_fields(node_kind, state="exhausted", *, route=None, node=None, jobs=None, route_file=None):
     fields = _review_recovery_fields(node_kind, state, route=route, node=node, jobs=jobs,
                                      route_file=route_file)
     from route_form import one_shot_test_node
@@ -421,7 +460,10 @@ def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=No
         lineage = verified_route_lineage(route)
         identities = {(r["route_id"], r["route_hash"]) for r in lineage}
         rows = []
-        for line in Path(jobs).read_text().splitlines():
+        lines = Path(jobs).read_text(encoding="utf-8").splitlines()
+        from dispatch_registry_archive import moved_rows
+        lines = [*moved_rows(jobs, lines, [route_id for route_id, _hash in identities]), *lines]
+        for line in lines:
             cols = line.split("\t")
             if len(cols) != 6:
                 continue
@@ -472,7 +514,7 @@ def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=No
                 return fields
             observe_terminal_review_failure(
                 attempt_route, attempt_node, latest["attempt_id"], review_artifact,
-                evidence_digest(review_artifact), Path(jobs).read_text(encoding="utf-8").splitlines(),
+                evidence_digest(review_artifact), lines,
             )
         except (DispatchContractError, OSError, ValueError, KeyError, TypeError):
             return fields
@@ -580,7 +622,8 @@ def classify_round_row(status, metadata, *, worker_type):
     """
     if status in OPEN_STATES:
         return "live"
-    if deferred_completion(metadata) == "pending" or terminal_conflict_pending(metadata):
+    if deferred_completion(metadata) == "pending" or (
+            terminal_conflict_pending(metadata) and not own_fail_pending(metadata)):
         return "unsettled"
     note = metadata.get("note", "")
     if status == "done" and (
@@ -616,12 +659,18 @@ class RoundBudget:
     next_action: str
     closure_check_used: bool
     progress_reset: bool = False
+    # Review convergence (`review_convergence.assess`): a review-worker with a known content
+    # subject admits checks of corrected content by what its findings did, not by count.
+    convergence: str = ""           # stall class of the latest check ("" while progressing)
+    cause_check: bool = False       # the next check is the episode's one last check after a stall
+    episode_verdicts: int = 0       # blocking verdicts since the lineage's last PASS
+    review_convergence: object = None
 
 
 
-def round_budget(route, node, rows, *, revisions=(), source_subject_digest=None):
+def round_budget(route, node, rows, *, revisions=(), source_subject_digest=None, registry=None):
     from route_authority import decide_continuation
-    facts = ({"source_subject_digest": source_subject_digest}
+    facts = ({"source_subject_digest": source_subject_digest, "registry": registry}
              if source_subject_digest is not None else None)
     return decide_continuation(route, action="round", node=node, rows=rows,
                                revisions=revisions, facts=facts).budget

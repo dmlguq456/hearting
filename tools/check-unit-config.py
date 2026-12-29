@@ -178,6 +178,10 @@ def check_unit_file(path: Path, violations: list[str]) -> None:
         value, ln = fields["read_only"]
         if value not in BOOLS:
             violations.append(f"{rel(path)}:{ln}: read_only '{value}' must be true or false")
+    if "writes" in fields:
+        value, ln = fields["writes"]
+        if value != "output" or fields.get("read_only", ("",))[0] != "false":
+            violations.append(f"{rel(path)}:{ln}: writes '{value}' must be output, and only with read_only: false")
     if "io" in fields:
         for sub in ("verdict", "return"):
             if f"io.{sub}" not in nested:

@@ -23,14 +23,13 @@ simple factual or explanatory answer that requests no new durable artifact, or
 an explicit conversational/no-files constraint, or the tiny-fix path in §0.2.1.
 The tiny-fix path in §0.2.1 records an inline change automatically; explicit `direct` remains an intensity inside an entry route.
 
-Before material work or read-only context recovery proceeds, confirm that the
-current main-session prompt received its bounded capsule candidate probe. The
-probe searches mechanically but does not decide relevance; inspect a candidate's
-full record before applying it and ignore unrelated candidates. If the prompt
-hook is unavailable or failed, record `recall` with one focused query or `skip`
-with a short contextual reason through `mem recall-gate`. Neither path stores the
-raw prompt, classifies it, or prescribes topic categories. Registered route-bound
-workers do not run this main-session lifecycle and remain exempt from its receipt.
+Look at memory first in material work and read-only context recovery. Each
+main-session prompt gets a bounded capsule candidate probe that searches
+mechanically but does not decide relevance; inspect a candidate's full record
+before applying it and ignore unrelated candidates. If the prompt hook is
+unavailable or failed, search with `mem recall` and one focused query. Neither
+stores the raw prompt, classifies it, or prescribes topic categories. Registered
+route-bound workers do not run this main-session lifecycle.
 
 ### 0.1. Read-Only Orientation Before Capability Routing
 
@@ -44,12 +43,11 @@ keyword classifier.
 Read-only orientation invokes no capability and writes no artifact. Recover
 context in this order:
 
-1. Record `recall` at the memory opportunity gate with one targeted query from
-   the task, then search before broad discovery. This is an agent judgment for
-   orientation, not a prompt-keyword classifier. A shortened, ellipsized, or
-   otherwise insufficient hit is only an index: read the full body by record ID
-   before using it as evidence. Record `applied` or `miss` against the gate id
-   after the evidence decision.
+1. Search memory (`mem recall`) with one targeted query from the task before
+   broad discovery. This is an agent judgment for orientation, not a
+   prompt-keyword classifier. A shortened, ellipsized, or otherwise insufficient
+   hit is only an index: read the full body by record ID before using it as
+   evidence.
 2. Use the adapter status surface and `utilities/artifact-root.sh` to resolve
    the project-wide canonical artifact root. In a linked worktree, ignore its
    tracked artifact snapshot and read the primary worktree's canonical root.
@@ -108,7 +106,7 @@ deciding that reanalysis is needed.
 | code work under `plans/` | `autopilot-code` | `plans/<date>_<slug>/` |
 | documents | `autopilot-draft` or `autopilot-refine` | `_internal/versions/v{N}/` for major refinement; minor history in `pipeline_summary.md` |
 | experiments | `autopilot-lab` | `_RUNLOG.md` |
-| DB records with `type=profile` | `analyze-user` or `mem profile-append` | changelog inside the record body |
+| DB records with `type=preference` | `analyze-user` or a directed durable preference write | one rule per record |
 
 This document plus the runtime adapter bootstrap is the routing source of truth. Violation signals include ad-hoc artifact edits, code before its gates, or updating an artifact through a capability that does not own it.
 
@@ -219,9 +217,9 @@ and the next action (`git init` and restart, or continue this session with `--sh
 The classification comes from the compiled write scope, not a capability-name list.
 A later compose in a Git repository follows the
 existing Git behavior.
-Likewise, code review within an implementation/debug cycle belongs to
-`autopilot-code --mode audit`; independent inspection of completed work belongs
-to `audit`. Both may inspect code; purpose, not file type, decides the owner.
+Likewise, review during implementation is the route's review node (`--intensity standard`
+or higher) or a `qa/code-review` unit; inspecting finished work belongs to `audit`.
+Both may inspect code; purpose, not file type, decides the owner.
 
 Collecting existing artifacts into a delivery archive uses
 `autopilot-ship --mode package`: reuse the delivery template, named model
@@ -292,7 +290,10 @@ A new file can belong to that unit. A small component's full suite can be a focu
 check. `fix`, `outcome` and `edit` follow the same scope judgment regardless of file, line
 or verb count. In the current Git worktree, read, edit, check and reply. Turn hooks record
 successive edits automatically. A new worktree or exploring several modules to find a cause
-uses an explicit route.
+uses an explicit route. When an error names the line to fix, or reading from the failing spot
+toward its cause shows it, the session fixes it; when that does not show the cause, it runs
+`--unit qa/root-cause` and, from the report's narrowed fix, fixes a small one itself or opens
+`--shape solo --field code`.
 
 Keep small document edits that fit this scope in the opening session's conversation.
 When a separate reading or writing task becomes clear, delegate only that task. In a
@@ -345,10 +346,10 @@ requested tests. An optional second look is a short check that keeps no record (
 | One reversible local completion unit in the current Git worktree, including a small feature with its tests and README | read → edit → check → reply | automatic record; no start/finish round trip |
 | Explicit direct source change needing preparation | `compose --start --shape direct --field <field> --prompt-file <task>` | isolated worktree, inline node, dispatch depth 0 |
 | One reversible local completion unit already made in place | `compose --shape direct --field <field>` | records the in-place change as an inline node |
-| New work whose direction is clear | `compose --start --shape solo\|team --capability <kind> --prompt-file <task>` | opened directly; a sign may add the one advice line below |
+| New work whose direction is clear | `compose --start --shape solo\|team --field <field> [--capability <kind>] --prompt-file <task>` | opened directly |
 | Other new work (more than one reading is plausible) | `compose --start --prompt-file <task>` | framed; frame proposes the smallest route and the existing interview confirms it |
 
-Handing one read-only job to another worker opens that unit as a route of its own, with no owner
+Handing one read-only job, or collecting material into its own folder (`material/*`), to another worker opens that unit as a route of its own, with no owner
 (decisions 2026-11-17 and 2026-11-26: every call to another agent is a route, and one that needs no record keeps none).
 A short check (a sentence, a term, whether a bounded finding was applied, a second look at a direct change) or
 gathering material (a lookup, many files to read) keeps none: `compose --start --unit editorial/review --ephemeral
@@ -376,6 +377,31 @@ Examples of the same boundary:
 - **Full frame:** shared contracts, external API/schema changes, migrations,
   security or data risk, even when the edit is short.
 
+**Discussing a direction with the person** (12-22). The talk stays in the window, and
+`hearting run discuss` keeps its one record, `<artifact root>/research/<date>_<title>/DISCUSSION.md`:
+what is decided, disputed and still open, what changed and why, the grounds, and at the end
+the roadmap, with the person's words as said and the agent's proposals marked apart. It starts
+when the person asks for it, or says yes to one line offered once when their words set a
+direction rather than a task; with no answer, or when they simply go on talking, the offer is
+not made again and nothing starts. A discussion this window opens with another session
+(`peer-steward request --discussion`) while no record is open here begins one by itself, as its
+first round. Every call prints the next step, so there is no procedure
+to remember. It is no route and adds no gate, approval or question: looking something up on
+the way is an ordinary unit, and work that follows from it opens as any other work does. The
+panel's work tab shows the record's counts, and a press opens it (`core/references/session-shell.md`).
+
+One topic goes on through several discussions with another session, each a **round** of the
+record: `hearting run discuss round <session> "<what to ask>"` opens the next one with the
+earlier conclusions, what is disputed and open and the person's words along by itself, and its
+end is written into the record by itself. What the person says about the topic in the window
+goes in as said, with `hearting run discuss say "<their words>"`: into the round that runs,
+else into the next. No round opens by itself, and the person has nothing to press or type in
+the panel (`core/OPERATIONS.md §5.14`). A third voice joins as a
+round opens, with `--with <session>`; one that runs stays as it is. Either place may be
+`temporary`: a read-only member for that round alone. Use `temporary:<harness>[:<model|top>]`
+only when the person names the harness or model. A named model may match another member's model.
+Automatic choice uses a different model. Widening a round is the person's to ask for.
+
 `solo` means one registered owner that makes the work itself; from `standard` the runtime
 adds the kind's declared verification nodes to the same route. `team` (recorded as `staged`,
 which `--shape` still accepts) means an owner and separate stages. Shape omission starts a
@@ -390,8 +416,8 @@ the kind's default, `frame` when a frame proposal's leg names it or its proposed
 kind supplies it. A `direct`, `solo` or `team` compose names `--capability`,
 `--field`, or both; naming neither is refused with the missing option named,
 and nothing silently becomes code. A field alone opens its default kind;
-`admin` and `other` have none and come with a kind (`--capability
-autopilot-draft --field admin`). A framed route records no field of its own; its
+`other` has none and comes with a kind (`--capability autopilot-draft
+--field other`). A framed route records no field of its own; its
 frame proposes one per leg. A route sealed before fields reads its kind's
 default field below; its record is not rewritten. Field names are the same
 English words in every language.
@@ -404,7 +430,7 @@ English words in every language.
 | `lab` | `autopilot-lab` setup | `autopilot-lab` |
 | `research` | `autopilot-research` | `autopilot-research` |
 | `docs` | `autopilot-draft` | `autopilot-draft`, `autopilot-refine`, `autopilot-apply`, `analyze-project` doc and paper |
-| `admin` | — (name a kind) | — |
+| `admin` | `autopilot-draft` doc | — |
 | `other` | — (name a kind) | `analyze-user` |
 
 `capabilities/topologies.json` (`fields`, `field_default_recipes`, each recipe's
@@ -421,34 +447,39 @@ When more than one reading is plausible, omit the shape and let a frame settle
 it. The main session also judges whether follow-up stays within an approved
 scope. Use the decided shape explicitly; a person-named
 stage list uses `--shape team --capability <kind> --graph <stage,…>`.
+An approved role a sealed team route has no slot for (another `unit_choices` unit) opens this way from that node on with `--parent-cycle`; the `correct` receipt prints the filled command as `new_role_route` (OPERATIONS §5.10a).
 
-**Direction advice.** Where the request shows a sign that settling the direction
-first is worth it — a protected path (`core/`, `capabilities/`, `roles/`,
-`spec/`, a PRD), two or more adapters, or a spec or ship kind — the `[경로]` card of a `solo` or `team` route adds
-one line, `방향 잡기 권함: <reason>` (`Direction check advised: <reason>` in
-English), and the receipt's stderr one machine line, `frame_advice=<reason>`.
-It is advice only: nothing blocks, no input is required, and the route is open
-whether or not the session follows it; `--explain` shows the line before the
-route starts. These are the signs the frame width
-already reads (`route_plan.frame_signals`); a unit route, `direct`, a framed
-route and a route made from a proposal get no advice.
+For design or research, the `[경로]` card adds one line when the request names an
+existing project file, and the receipt's stderr one machine line, `result-path=<path>`. When the request asks the
+result to replace existing project files, open the route with `--replace <path>`
+for each; the completion receipt then prints the apply task for exactly those files.
 
 **Screen first.** Development that changes what the person sees (layout,
 color, wording, the order of lines) shows a mockup before it opens, and opens
 from the mockup the person chose. The opening session judges whether the screen
-changes; no path signal is added. A small fix handled inline (one line of screen
+changes, and nothing is blocked.
+A small fix handled inline (one line of screen
 wording, read→edit→check→reply) is not covered by this default. A change in one or two places: the opening
 session draws one mockup (one HTML page) itself. A larger change: open a design
 route (`--capability autopilot-design`) whose end product is one to three
 options with their comparison. The choice is one registered question
 (`hearting run questions ask`) whose options are the mockups, not a unit and
-not a series of free questions. Hand the chosen mockup's path to the
-development task as a decision (받는 것: 결정); development does not decide the
-look again. Development that changes no screen opens at once. When the person
+not a series of free questions. Hand the chosen mockup to the development task
+as a decision (받는 것: 결정): compose the development route with `--chosen <path>`
+(and `--parent-cycle <design cycle>` when a design route made the options). The
+development worker sees the decision and the deliverables list shows the chosen
+design; nothing else is asked of the person. A mockup or any other HTML page reaches the person through
+`hearting show` (`roles/response-policy.md`, Pages through one command). Development that changes no screen opens at once. When the person
 says to go without a mockup, open at once: this is a default, not a gate, and
 no flag or check refuses it. To open the design route ahead of the choice, leave
 the packaging stage for the development job that follows:
 `--shape team --capability autopilot-design --graph refs,build,visual-verify,critic-review`.
+
+For a screen-changing development task, the first implementation is built once
+without an automatic review, and the result is shown to the person as a picture
+(`hearting show`) before any review. What the person says next is folded into
+the same work through its `correction_command`. Only once the look has settled
+does the work take its one independent review.
 
 A route made from a
 proposal (`compose --route-plan <record>#<i>`, a command the runtime prints)
@@ -525,8 +556,13 @@ it with the question. An interview that writes `route_proposals` itself is read
 as written and offers only routes a brief proposed, started as the brief wrote them;
 the one exception is a `solo` leg of a kind that declares one review, whose card says
 `standard` where the brief reads `strong`, `thorough` or `adversarial` (a card an
-earlier version drew), which starts at `standard`. After the answers, the
-same `start` records the decision, compiles and starts the first leg only
+earlier version drew), which starts at `standard`.
+The selected option's frame mark identifies that brief throughout start and replay.
+Graph compatibility alone does not establish identity: automatic agreement and
+single-option presentation also require the same completion, verification,
+handover, parallel, extra-stage, left-for-later, execution-scope and preparation boundaries.
+An unmarked legacy choice with ambiguous different boundaries is not verified.
+After the answers, the same `start` records the decision, compiles and starts the first leg only
 (`--route-plan <record>#0`, `--parent-cycle <frame cycle>`), and closes the frame
 route once that start receipt exists; its receipt is the first leg's own.
 With no valid, chosen and approved proposal it records `selected: none` and
@@ -572,7 +608,9 @@ The owner may use `parallel` to assign workers or permitted sub-sessions; these
 notes are owner guidance, not route nodes or parallel groups, and a slice without
 a result is unfinished. A `qa/*` stage records
 each item beside its artifact as `<artifact>.items.json` (`leg_items_v1`, read by
-`route_plan.read_leg_items`). A leg may name its existing worktree with optional
+`route_plan.read_leg_items`). A proposal's optional `later` names requested results its
+legs leave out: the route question and every leg's plan show them, no leg starts them,
+and every leg's summary names them as remaining. A leg may name its existing worktree with optional
 `cwd`; validation, first launch, later legs and the printed compose command use
 that folder and check dispatch there. Relative paths are based on the frame's
 original cwd. Omission keeps the existing worktree preparation and inheritance;
@@ -581,6 +619,12 @@ An explicit `--route-plan` is binding: read/validation errors stop compose befor
 preparation or publication. Absolute record paths may name another artifact root;
 relative paths stay inside the selected root. A manual first leg's receipt lists
 the existing complete/close/finalize commands for its frame, retaining the decision.
+Optional leg `delivers` states the purpose of research or design; code leg
+`applies` names approved replacement paths, while `hands_over` names material to
+read. A finished design or research route whose `--replace` files are still not
+applied gets an informational compose command for exactly those files; other
+unapplied results get an information line without a command. That compose command
+uses `--parent-cycle <cycle> --apply <path>` for each requested replacement.
 An unanswered interview can be corrected in its existing round; recorded answers
 and decisions are immutable. Native full and partial replies commit under the
 same interview lock and belong only to the exact registered interview bytes.
@@ -636,7 +680,7 @@ the primary checkout; another session or artifact root supplies no default),
 else to the one active stream of the routes sealed for this folder, and otherwise
 is an existing or new stream key, `--parent-cycle`, or an explicit `--unassigned`
 (the refusal names this folder's streams first, then the root's active keys; a
-folder name or close spelling of one active key joins it); `--profile light` or `--owner <harness>` is an explicit choice.
+folder name or close spelling of one active key joins it); `--profile light` or `--owner <harness>` is an explicit choice. Leave the harness out unless the person named it: the runtime already leans by kind of work, and independent review needs another model, not another harness.
 The task file contains the requested work, not instructions for running the
 parent. The runtime seals it, prepares its cycle, starts the frame pair when
 declared, and returns one receipt. Reuse that receipt's `resume_command` after
@@ -806,11 +850,13 @@ fields and this order. In Korean, the canonical card is:
 
 원문: "<compose가 붙인 사람 말 발췌>"
 의도: <무엇을 어떤 결과로 만들지>
+왜: <무엇을 위해 — 사람이 말한 목적, 읽어 낸 것이면 끝에 (짐작)>
 범위: <포함 범위 — 결과를 쓸 폴더는 경로로>
 안 할 것: <중요한 제외 대상 또는 없음>
 완료: <산출물과 검증 기준>
 경로: <primary entry capability> · <mode/intensity> — <선택 이유>
 시작 승인 (필요 시): <선택한 경로가 표시한 승인 대상 부품 — 이 leg의 실행 범위>
+하네스 (애매할 때만): <[경로]가 붙인 `하네스:` 또는 `검토:` 줄 그대로>
 
 → 진행 / 수정: <틀린 부분> / 중단
 ```
@@ -822,11 +868,13 @@ In English, the same fields in the same order are:
 
 Original: "<the excerpt of the person's words compose kept>"
 Intent: <what to produce, and the expected result>
+Why: <what it is for — the purpose the person gave, or your reading ending in (assumed)>
 Scope: <what is included — name the folder the result is written to as a path>
 Not doing: <the important exclusions, or none>
 Done: <deliverables and verification criteria>
 Route: <primary entry capability> · <mode/intensity> — <why this route>
 Start approval (if needed): <the marked part this route asks approval for — this leg's execution scope>
+Harness (only when unclear): <the `Harness:` or `Review:` line the [Route] notice printed, as is>
 
 → Proceed / Edit: <what is wrong> / Stop
 ```
@@ -837,6 +885,10 @@ the `[경로]` notice, whose marker prints as `[Route]` in English.
 
 `원문` (Original) appears only when the task explicitly quotes the person's words;
 an absent or uncertain quotation is omitted, including old unbound excerpts.
+`왜` (Why) is the purpose the result serves: what the person said, or your
+reading ending in `(짐작)` / `(assumed)`, so a wrong one is corrected at this card
+(`roles/response-policy.md`, Ask when the outcome changes). The `[의도]` notice
+prints the line only when the task file has it.
 `경로` (Route) is
 information, not a second question. `범위` (Scope) stays the approved scope that
 execution access reads for an owner's write roots (`OPERATIONS` execution
@@ -845,7 +897,9 @@ anything, so the card can come before `compose --start`. When the runtime
 can register a Hearting question (`hearting run questions ask`), register this
 confirmation as one: the card's fields form the question text; the optional
 start-approval line is scope metadata, and the choices are exactly 진행 / 수정 /
-중단 (in English Proceed / Edit / Stop) with 진행 (Proceed) recommended. Then end the
+중단 (in English Proceed / Edit / Stop), plus the one harness choice below when
+the harness line appears; 진행 (Proceed) is recommended unless that choice says
+otherwise. Then end the
 turn; the answer arrives as the next prompt. The plain-text card above is the
 fallback when registration is unavailable or fails. The registered form changes
 only the delivery surface — never the fields, their order, the one-time approval
@@ -853,7 +907,7 @@ semantics, or the exemptions below.
 
 Keep each confirmation value to one line. Include the start-approval line only
 when the route carries marked parts; it is not an additional required answer.
-Do not include alternative menus, internal
+Do not include alternative menus (beyond the harness choice below), internal
 sub-Skills, or extended reasoning. The card applies when any of these observable
 conditions holds:
 
@@ -883,21 +937,63 @@ intent, decision record, or work request; no owner asks for another entry
 approval mid-run. New compiles finish their chosen scope without an intermediate
 approval wait. Existing sealed routes retain their gates and continuation.
 
+The optional `하네스` (Harness) line appears only when the `[경로]` notice or
+`compose --explain` prints a `하네스:` or `검토:` line, which the runtime does in
+two cases and no other: a harness the person named (`--owner`, `--pin`, a review
+pin included) that automatic allocation would not pick now, where that pick is
+an enabled harness outside the usage gate with at least 10 points more usage
+left (a closer pair is a tie broken by order and prints nothing); or a single
+review leg whose usage-first harness would judge with its producer's model, so
+that it would run one profile down there (`CONVENTIONS.md §1.1`), and another
+enabled harness outside the usage gate keeps the tier on another model. Copy the
+line as printed and add one choice: 「자동 배분으로」 (Automatic allocation,
+recommended) for a named harness, answered by composing again without that
+`--owner` or `--pin`; or 「등급 유지」 (Keep the tier) for a review, answered by
+composing again with `--pin review=<the harness the line names>`, which places
+every review node of the route; 진행 keeps the usage-first choice and stays
+recommended. A gauge the cache does not know prints no line. The answer applies
+to this request only. A unit route prints the line in `[경로]` and asks nothing.
+No line, no extra choice: a clear setup is not asked about. A review pair's legs
+are placed together at launch and get no `검토:` line.
+
+When no owner harness was named, `[경로]` also prints one
+`하네스: owner <harness> · <reason> — 남은 사용량 …` line: the harness automatic
+allocation chose and why, as closed codes from `utilities/dispatch_allocation.py`
+`REASON_CODES` in the user's language. A reason is a fact that, set equal
+between that harness and the one it was compared with, would change the pick,
+and whose words hold in the values the selection used
+(`harness-capacity.choose`, `words_hold`); a rule that outranks the automatic
+order (a pin, a closure check) names itself. A reason about a reset adds that
+side's time to reset when that reset is the window whose usage the line shows.
+Without what decides (recent attempts unread) the line reads `자동 배분`. It reads `(예정)` until the start's owner receipt
+(`allocation_reason=`) names the harness that ran. It is information only:
+copy it and ask nothing.
+
+A person may write how they want harnesses shared, one sentence per comment
+line, between `# 배분 방침 시작` and `# 배분 방침 끝` at the head of their
+`dispatch-defaults.yaml`. `hearting run dispatch-defaults allocation` then adds,
+below its unchanged lines, how each sentence was read (`policy.<n>=`: changes,
+same as now, or not translated with a closed reason) and each `preview.*` scene
+picked again by the same selector with those inputs (`compare.<scene>=`). A new
+text version is read once by the light read-only unit, started by that read
+without waiting; the table stays derived state (`utilities/allocation_policy.py`).
+No allocation reads it, and nothing writes the person's text.
+
 **Small-work confirmation (SD-136).** User-authored turns receive the card even
 for `direct` or `solo` (`quick`). A received peer envelope (the existing
 `(peer-from: …)` trailer or notice path) uses one non-blocking `[경로]` line
 `compose` prints (capability · shape · route id · human gates) plus one clause
 of scope and proceeds in the same turn; a steward cannot approve for the user.
-Compose's notice and receipt name this confirmation method from the current
-turn's existing peer-receive observation. Peer origin is known only when the
+The receipt names this method. Unconfirmed human launches replace `[Route]`
+with a stop notice. Peer origin is known only when the
 current prompt boundary is bound to the exact validated transfer or native
 Claude envelope it contains. A previous receipt or a later notice cannot
 classify this prompt. Runtime completion transfers retain their producer
 binding and runtime source independently of the courier. Unknown or mixed
 origin uses the card method;
 the label is observational, with existing approval and routing unchanged.
-`confirmation.small_work` and its sealed value retain their existing route
-metadata meaning, without changing this distinction. The card stays blocking,
+`confirmation.small_work` (shipped default `card`) and its sealed value retain
+their existing route metadata meaning, without changing this distinction. The card stays blocking,
 whatever the sealed value, when the work is destructive (data, history, or
 worktree loss), mutates an external system, deploys, or the user asked to be
 asked. The
@@ -908,11 +1004,18 @@ instruction that already approves the same route and scope satisfies the gate;
 do not repeat the card. After approval, capability-owned stages, validation,
 records, commits, dispatch, and handoffs proceed without further confirmation.
 Reconfirm only a material change to the primary capability, scope, completion
-criterion, destructive risk, or touched external system.
+criterion, destructive risk, or touched external system. A request added
+mid-run, spoken or relayed with `correct`, is held against the approved scope
+first: work inside it continues, and only a new choice it opens that changes
+the result, cost, or compatibility is asked, once and alone, as a
+`roles/response-policy.md` Decision request while that work goes on (an owner
+returns it on its `BLOCKED` blocker line after finishing what does not depend
+on it). An answer to an open decision, or a restatement of what is already
+agreed, opens no new choice.
 
 **Sealed intent.** The prompt file's optional leading lines `의도:` /
-`Intent:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:` (up to three,
-`;`-separated) and `완료:` / `Done:` are the intent; they are read from the
+`Intent:`, `왜:` / `Why:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:` (`;`-separated)
+and `완료:` / `Done:` are the intent; they are read from the
 sealed request text whenever needed, and without an intent line the request's
 first sentence is a marked draft. When a route is first written, the runtime
 may keep the person's words explicitly quoted in its assignment in
@@ -921,7 +1024,8 @@ credentials masked and the first write kept. A latest session utterance is not
 proof of this task's intent. Old unbound excerpts remain stored but are not
 displayed. Every leg uses its confirmed frame assignment, not the session. Nothing is
 required or refused. The `[경로]` notice shows these as `[의도]` lines, and a
-route without a frame-review release hands them to its owner and every worker.
+route without a frame-review release hands them to its owner and the request as written
+to its stage, review and support workers.
 Questions and gates are unchanged.
 
 Source work remains traceable through an explicit workflow or the §0.2.1
@@ -935,8 +1039,15 @@ activation and judgment failures retain their exemptions.
 
 At turn end the existing detached recorder stores changes, bounded native
 command termination facts, and the final reply with source references. It uses
-the existing automatic direct route in its associated campaign (otherwise the unassigned container) and appends
-later changing turns. Open explicit workflows also retain bounded exact-session observations for
+the existing automatic direct route in its associated campaign (the hook's campaign, else the active campaign
+of the session's latest own route in that root; otherwise the unassigned container) and appends
+later changing turns. Files the turn's own native file-write tool calls named in the artifact root
+or outside the Git work tree count as a change of unknown size; shell writes are not read, apart from
+a Codex patch's own file headers. A work tree whose `git status -uall` outlasts
+its limit is snapshotted with `-unormal`. When the start and end use different
+listings, a turn goes unrecorded if its only changes are to folders shown
+whole or to files inside them. A recorded change has an unknown file count
+when either listing shows folders whole. Open explicit workflows also retain bounded exact-session observations for
 Fleet and continuation, without closing or taking over their routes. The route-side
 `.held.md` has a 256 KiB total cap as well as its 64 KiB append cap; oldest
 history is trimmed first with a visible truncation marker. Git snapshots run
@@ -1031,20 +1142,24 @@ the person's to choose: a supervisor answer choosing it is not recorded and the
 same registered question goes to the person. This meaning is shared
 by Claude, Codex and OpenCode.
 
-When there is nothing to choose — both frame legs return valid, equal
-proposals (a one-leg frame needs only its one valid proposal), no start
-approval is in scope, no part needs the repository prepared, and every
-`read_notes` entry is one of the harmless kinds (`kept:`, `blocks:`,
-`section-8-heading-missing`, `card-copy-kept`; any other note keeps the person
-asked), the proposal stays
-inside the intent's `안 할 것`, and no brief's section 7 lists a
-question only the user can answer — the runtime records that interview itself as
+This paragraph is the one home of the "nothing to choose" condition; other
+documents point here. Only a `framed` route (§0.2.1,
+`capabilities/route-frame.md`) has it. When there is nothing to choose — both
+frame legs return valid, equal proposals (a one-leg frame needs only its one
+valid proposal), no start approval is in scope, no part needs the repository
+prepared, every `read_notes` entry is one of the harmless kinds (`kept:`,
+`blocks:`, `section-8-heading-missing`, `card-copy-kept`; any other note keeps
+the person asked), the proposal stays inside the intent's `안 할 것`, no brief's
+section 7 lists a question only the user can answer, the interview drafted
+from the brief validates, and the `start` is not a registered worker's — the
+runtime records that interview itself as
 the depth-0 session's on-behalf answer (`supervisor`, basis
 `automatic-agreement`), releases frame-review through the same commands, and
 the first leg's start receipt (each repeat too) carries a one-line direction
 notice (`[Direction notice]`, `[방향 통지]` when Korean is declared) the session
 shows in its reply; nothing waits. A hand-written answer cannot
-carry that basis. Every other case asks as below.
+carry that basis. A recipe's own preset frame pair (below) has no such path.
+Every other case asks as below, even at zero questions.
 
 The interview proceeds in this order:
 
@@ -1098,7 +1213,7 @@ answers cover the route and the start approvals of the parts the person actually
 saw in it, for every leg of the selected proposal: each leg composed from the
 same decision seals the same execution scope, and a start approval given for that
 leg removes its intermediate wait. A later leg's unapproved part, a `next_leg`
-the main session changed, and a deploy under `small_work_confirmation=notice`
+the main session changed, and a deploy (even under `small_work_confirmation=notice`)
 still go through the card above; neither the owner nor a worker waits for an entry
 approval mid-run.
 
@@ -1120,8 +1235,10 @@ work, or user-impacting limit, asks for at most one decision the person must
 make in the self-contained form of `roles/response-policy.md` Decision requests
 (a clear recommended follow-up is reported as proceeding, not asked), and gives
 one pointer to the detailed record. Preserve unknowns and explicitly requested
-output or format. Render any labels in the
-user's communication language. In Korean, one optional presentation is:
+output or format. The record pointer names the record; the result itself is
+listed in the artifact entrance's results section with its place and version.
+Render any labels in the user's communication language. In Korean, one optional
+presentation is:
 
 ```text
 [완료 보고]
@@ -1154,23 +1271,33 @@ A continuation or recovery notice resumes that same original task; its receipt
 adds context but does not replace, narrow, or discharge the user's requested
 content, evidence, or output format.
 Writing a report file does not by itself complete the user-facing report.
+Compare the request's Done with the evidence: a result without it — a plan's `later` item, an unmet or unconfirmed `done_when` item, a leg or PR that delivered part of it — is remaining, not the whole request done. A printed plan (`--explain`), a composed route or a registered request is not a start.
 
 **Runtime completion summary.** When the runtime seals a registered owner's
 completion it also writes `completion-summary.md`, once, beside the owner
-envelope: the intent (§0.4) with any task-bound quotation, the result (one leg of a
-plan says a later leg remains), one cost line (time from the route's first
+envelope: the intent (§0.4) with any task-bound quotation and, when there is room, the requested
+done line right under it, the result (one leg of a plan says a later leg remains; an unmet item
+reads as failed or unfinished, an unconfirmed one as some done-when items unconfirmed; the last leg
+names how many requested results the plan left outside it), for code work in a project with a shared spec one
+line on that spec (updated or on hold, from its publication; else the worker's own words about it, unjudged; else
+not confirmed, on the route's first close only), one cost line (time from the route's first
 registered attempt to the seal, and the session tokens its owner, workers and
 retries wrote into their own attempt logs, summed; a session that wrote none is
 counted as `unknown`, and one whose started turn or step left no count makes
 the total `at least`; the line shows token counts, not a share of a plan), the
 owner harness and model that ran when they differ from the requested owner, what
 changed, what was checked, what stayed
-unverified or remains, nodes closed without an independent review, and the
+unverified or remains (led by the plan's `later` results, on every leg's summary, and the unmet or unconfirmed `done_when` items read from the items files of the owner report and the verification stage (`qa/test`), where an item the file leaves out or marks `unknown`, or a malformed file, is unconfirmed), for committed code whether an independent review is still called for (passed inside the
+work; not run, up to 50 product lines made on the deep or top tier's own model; otherwise none yet, with the count; after a
+review that passed on the same branch, only the lines changed since it), the
+command that gives this same work a fix, nodes closed without an independent review, and the
 artifact path, in the shared UI-text catalog's language (English by default,
 Korean when declared). Section meaning, rather than ordinal numbers, capability
 or filename, determines its summary field. Mixed or unknown headings stay
-unclassified and linked to the report; missing extracted checks or remaining
-work mean unknown, not absent. Existing report formats remain valid. The Claude
+unclassified and linked to the report; a field the report does not state adds no
+line, which means unknown, not absent. A section whose title names something left undone,
+unknown or handed over (`재지 못한 것`, `정리 · 남은 것`, `Not verified`) is shown without
+changing the result, and a result that points at lines below with none there says to read the report. Existing report formats remain valid. The Claude
 wake receipt, Codex queue item, and OpenCode carrier preserve this text for
 agent context and record keeping; it does not change the short first-close
 contract above.
@@ -1624,7 +1751,10 @@ non-terminal stage with no registered continuation. Before the turn ends,
 either the continuation is registered (supervisor armed, next stage dispatched,
 human gate recorded, or monitor armed) or the same turn states plainly that
 automatic follow-up is impossible and names the checked fallback the user can
-run. A promise to act "when it finishes" is not a continuation. Status claims
+run. A promise to act "when it finishes" is not a continuation, and a promise
+not to repeat a mistake is not a fix: a correction that outlives the turn goes
+into one backlog job with its `verify:` line and linked work, where the next
+session can look at the result (`ARTIFACT_META.md` `backlog.md`). Status claims
 cross-check PID identity, sentinel/exit evidence, log modification time, and
 declared artifacts; a registry status word alone is not state. Reaching a
 terminal condition never widens authority: stop only for a human gate or a
@@ -1642,7 +1772,7 @@ projection mechanics; `CONVENTIONS §3` carries the cross-document invariants.
 [apps]                    autopilot-spec ↻ → autopilot-design → autopilot-code ↻ → autopilot-ship ↻
 ```
 
-`↻` marks an iteration point. Common post-work capabilities are read-only `audit` and Markdown correction through `autopilot-refine`. Cross-project profile updates go through `analyze-user` and `mem profile-append`.
+`↻` marks an iteration point. Common post-work capabilities are read-only `audit` and Markdown correction through `autopilot-refine`. Cross-project preference updates go through `analyze-user` (one durable preference per rule).
 
 ## 1.1. Form, Intensity and Model Role
 
@@ -1700,7 +1830,7 @@ the §0.2 semantic precedence.
 | `research` | Experiment roadmap (step ladder plus decision protocols) and reproducibility | train/eval/config and model skeleton plus Phase 1.5 checkpoint preflight |
 | composite or `auto` | Multiple aspects or inferred mode | Common contract plus independent sections per selected mode, with confirmation after inference |
 
-Reference priority is internal `similar_models` or `--ref`, then `research/<topic>/code_resources`, then generic scaffolds. Prepend conventions from `analysis_project/code/experiment_conventions.md`; fall back to `mem profile 07_coding_convention`, with project-local conventions winning conflicts.
+Reference priority is internal `similar_models` or `--ref`, then `research/<topic>/code_resources`, then generic scaffolds. Prepend conventions from `analysis_project/code/experiment_conventions.md`; fall back to the delivered coding-convention preferences, with project-local conventions winning conflicts.
 
 ## 4. Atomic PRD Updates
 
@@ -1730,7 +1860,7 @@ under §0.4, and internal routing is automatic. Portable model roles come from
 | `analyze-project` | One capability analyzing code, paper, or document mode itself |
 | `autopilot-spec` | Planning role for PRD, material role for research import, and setup logic for hosting and CI/CD |
 | `autopilot-design` | Design maker and critic plus material web-image-search |
-| `autopilot-code` | Direct is dispatch-depth-0 inline. From `quick`, depth-0 first runs the two-leg frame bootstrap (see above). A `quick` owner defaults to `balanced` (dev) or `balanced-deep` (debug and audit, whose result is itself the judgment; research and spec stay at their recipe's `balanced-deep` too), a `team` conductor to `deep` and a `solo` owner at `standard` or higher to the `balanced` its recipe declares; explicit profile choices take precedence. Each uses one registered dispatch-depth-1 owner. On a `team` route at `strong+`, plan, plan-check and implementation-review open asymmetric declared groups; `thorough+` adds each group's declared third leg (implementation-risk, simplicity check, failure-mode). Planning, implementation, test, report, and task-aware review remain separate file-handoff stages. |
+| `autopilot-code` | Direct is dispatch-depth-0 inline. From `quick`, depth-0 first runs the two-leg frame bootstrap (see above). A `quick` owner defaults to `balanced` (research and spec stay at their recipe's `balanced-deep`), a `team` conductor to `deep` and a `solo` owner at `standard` or higher to the `balanced` its recipe declares; explicit profile choices take precedence. Each uses one registered dispatch-depth-1 owner. On a `team` route at `strong+`, plan, plan-check and implementation-review open asymmetric declared groups; `thorough+` adds each group's declared third leg (implementation-risk, simplicity check, failure-mode). Planning, implementation, test, report, and task-aware review remain separate file-handoff stages. |
 | `autopilot-code` in app mode | General code flow plus design critique at plan review and after render, DB migration safety, and automatic deploy after an authorized push |
 | `autopilot-draft` | Material figure/data/reference work, writing implementation, editorial polish, and research fact-check |
 | `autopilot-refine` | Reuse the draft roles plus editorial review |
@@ -1755,8 +1885,13 @@ Code uses sibling `spec/` and `plans/` buckets.
 | Code blueprint | `spec/`: current `prd.md`, `stack.md`, optional `design/`, `ship.md`, `pipeline_state.yaml`, and prior specs under `_internal/versions/v{N}/` |
 | Code work | `plans/<date>_<slug>/`: plans, dev logs, test logs, and `_internal`, regardless of whether a spec exists |
 | Experiment prototype | `experiments/<date>_<slug>/` plus `experiments/_RUNLOG.md` |
-| Document | `documents/<date>_<name>/` |
+| Document | the document stays at its project path; `documents/<date>_<name>/` holds its records |
 | Prior research and analysis | `research/<topic>/` and `analysis_project/<mode>/` |
+
+Deliverables, work material and records: `core/CORE.md` §3. When opening a
+research route, pass `--delivers deliverable` if the person asked for research
+itself and `--delivers reference` if it only feeds other work; without it the
+report shows as a candidate in the results list.
 
 Numeric prefixes such as `00_`, `01_`, `02_`, and `05_` are retired. Use plain names inside `spec/`, separating user-facing files from machine-oriented `_internal/`. The spec transaction helper snapshots the exact prior `prd.md` automatically whenever an existing PRD changes, regardless of intensity; initial creation and no-op updates do not allocate a version. See `CONVENTIONS §§5 and 6.5`.
 

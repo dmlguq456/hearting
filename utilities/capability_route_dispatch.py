@@ -155,7 +155,23 @@ def _fallback_chain(
         cross=[row for row in cross if row["launch_authority"]=="conductor"]
         has_direct=any(row["status"]=="supported" for row in same+cross)
         if not has_direct:
-            raise ValueError("no supported direct headless tuple")
+            # Keep the `no supported direct headless tuple` name other readers
+            # match on, and name beside it why each child harness was refused,
+            # one line -- the probe's own failure word per harness, as the
+            # quick-path refusal in `capability_route_base` already does. The
+            # cause rides only in this transient message; the sealed tuple
+            # shape is unchanged.
+            causes = {}
+            for row in sorted(same + cross, key=lambda row: (
+                str(row.get("child_harness") or ""), str(row.get("parent_harness") or ""))):
+                harness = row.get("child_harness")
+                if harness and harness not in causes:
+                    causes[harness] = " ".join(str(
+                        row.get("reason") or row.get("failure_class") or row.get("status") or "unknown"
+                    ).split())[:160]
+            detail = " · ".join(
+                f"{harness}: {causes[harness]}" for harness in sorted(causes))
+            raise ValueError("no supported direct headless tuple: " + detail if detail else "no supported direct headless tuple")
     elif contract_version==2:
         has_broker=any(
             row["status"]=="supported" and row["launch_authority"]=="ancestor-broker" and row.get("broker_root")

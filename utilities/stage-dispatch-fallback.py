@@ -18,7 +18,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 from model_config import ModelConfigError, resolve_config  # noqa: E402
-from route_authority import decide_continuation, harness_admitted, new_owner_request, retry_predecessor, route_in_force, sealed_pin_harness  # noqa: E402
+from route_authority import decide_continuation, harness_admitted, new_owner_request, retry_predecessor, route_in_force, sealed_pin_harness, selection_pin, node_pin_worker_type, move_pin_command  # noqa: E402
 from route_form import one_shot_review_node_ids  # noqa: E402
 
 
@@ -55,6 +55,7 @@ LAUNCH_CONFIRM_DEFAULT = 45.0
 DIRECT_TIMEOUT_UNSTARTED_REASON = "direct-timeout-proven-never-started"
 
 from dispatch_contract import (  # noqa: E402
+    process_start_ticks,
     PRELAUNCH_PROCESS_BLOCK_REASONS,
     ROUTE_STATE_REFUSAL_REASONS,
     DispatchContractError,
@@ -90,11 +91,12 @@ from dispatch_attempt_policy import decide_attempt, committed_outcome, readable_
 from codex_dispatch_terminal import REVIEW_BLOCKING_NOTE  # noqa: E402
 from review_round_cap import classify_round_row  # noqa: E402
 from dispatch_degradation import record_degradation  # noqa: E402
-from model_profile import tier_note, top_stage_selected  # noqa: E402
+from model_profile import tier_note, top_model_pin, top_stage_selected  # noqa: E402
 from dispatch_allocation_receipt import (  # noqa: E402
     changed_raw_headroom, raw_headroom_lines, record_allocation_receipt,
 )
 from dispatch_allocation import allocation_for_profile, effective_harness_weights, inert_allocation_keys  # noqa: E402
+from dispatch_allocation import light_reason, rank_harnesses_with_reason, reason_receipt_lines, replaced_reason  # noqa: E402
 import dispatch_launch_tuple as LAUNCH_TUPLE  # noqa: E402
 from dispatch_quality_peer import quality_peer_families  # noqa: E402
 from dispatch_allocation import (  # noqa: E402
@@ -158,7 +160,7 @@ def run_wrapper(args: argparse.Namespace, command: list[str], *, route=None, nod
         reason, detail = None, ""
         try:
             if harness not in DISPATCH_NODE.current_launch_harnesses():
-                pin = sealed_pin_harness(route, worker_type="stage")
+                pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node))
                 if (harness == replay_harness or
                         harness == pin and harness_admitted(route, harness, node=node)):
                     print("policy_note=disabled-since-admission", file=sys.stderr)
@@ -488,7 +490,16 @@ def _failed_attempt(rows: CandidateOutcomes, failures: list[dict], ordinal: int,
     reason = diagnostic_token(reason)
     failures.append({"attempt_id": diagnostic_token(attempt_id, 120),
                      "exit": diagnostic_token(str(exit_code), 16),
-                     "reason": reason, "detail": candidate_detail(reason, detail)})
+                     "reason": reason, "detail": candidate_detail(reason, detail),
+                     "said": diagnostic_line(detail)})
+
+
+def _parent_access_refusal(failures: list[dict]) -> str:
+    """What the wrapper said when it could not read this owner's own access record, for the
+    printed receipt only: which recorded root leads where now. The ledger keeps the reason."""
+    last = failures[-1] if failures else {}
+    return (f"{last['reason']}: {last['said']}"
+            if str(last.get("reason", "")).startswith("execution-access-parent-") and last.get("said") else "")
 
 
 def _record_leg_failure(route: dict, node: dict, hop: dict, reason: str,
@@ -640,19 +651,20 @@ def _owner_harness(hops: list[dict], parent_identity: dict | None) -> str | None
     return next(iter(native)) if len(native) == 1 else None
 
 
-def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None) -> list[dict]:
+def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None, node: dict | None = None) -> list[dict]:
     """Keep a sealed `--pin worker=<harness>` step on that harness.
 
     A headless candidate on another harness is marked ``_worker_pin_skip`` so
     the loop records ``skipped-worker-pin`` instead of launching it; the
     native-subagent and inline hops run on the owner's harness and stay only
-    when that is the pinned one. Without a pin the hops are returned as they
-    are.
+    when that is the pinned one and the pin does not require a top model.
     """
-    pin = sealed_pin_harness(route, worker_type="stage")
+    worker_type = node_pin_worker_type(node)
+    pin = sealed_pin_harness(route, worker_type=worker_type)
     if not pin:
         return hops
     owner = _owner_harness(hops, parent_identity)
+    headless_only = top_model_pin(selection_pin(route, worker_type=worker_type), source_root=ROOT)
     pinned = []
     for hop in hops:
         if hop.get("fallback_hop") in HEADLESS_HOPS:
@@ -660,7 +672,7 @@ def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None
                 row if row.get("child_harness") == pin else {**row, "_worker_pin_skip": pin}
                 for row in hop.get("candidates", [])
             ]})
-        elif owner == pin:
+        elif owner == pin and not headless_only:
             pinned.append(hop)
         else:
             pinned.append({**hop, "_worker_pin_skip": pin})
@@ -669,7 +681,7 @@ def apply_worker_pin(route: dict, hops: list[dict], parent_identity: dict | None
 
 def ordered_fallback_hops(
     route: dict, node: dict, jobs: Path, *, parent_identity: dict | None = None, recheck: bool = False,
-    handed_over: int = 0, prefer_unsandboxed: str | None = None,
+    handed_over: int = 0, prefer_unsandboxed: str | None = None, closure_harness: str | None = None,
 ) -> tuple[list[dict], dict | None]:
     """Rank the checked direct-headless band from the sealed allocation policy.
 
@@ -678,6 +690,7 @@ def ordered_fallback_hops(
     (``handed_over_count``). When it is positive and neither a pin nor an unsandboxed
     sealed affinity decides the head, the best-ranked harness without an OS sandbox
     takes the affinity slot under the same rules a sealed affinity follows.
+    `closure_harness` (a closure check's blocking reviewer) takes that slot first within the head's band.
 
     Both paths end in ``apply_worker_pin``: a pinned step is never moved to
     another tool.
@@ -690,7 +703,7 @@ def ordered_fallback_hops(
     if (config.get("schema_version") in {3, 4} and isinstance(allocation, dict)
             and isinstance(allocation.get("harness_order"), list)):
         allowed.intersection_update(allocation["harness_order"])
-    worker_pin = sealed_pin_harness(route, worker_type="stage")
+    worker_pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node))
     if worker_pin in enabled or harness_admitted(route, worker_pin, node=node):
         allowed.add(worker_pin)  # only its existing checked rows, not other automatic candidates
     hops = []
@@ -714,12 +727,19 @@ def ordered_fallback_hops(
         # Only the allocation path collapses the chain to one row per
         # harness (via headless.setdefault below) and therefore needs the
         # parent filter.
-        return apply_worker_pin(route, hops, parent_identity), None
+        return apply_worker_pin(route, hops, parent_identity, node), None
     profile = node.get("model_profile")
+    full_allocation = allocation
     allocation = allocation_for_profile(allocation, profile)
     counts = attempt_counts(jobs, window=int(allocation["window"]), allocation=allocation, profile=profile)
-    states = _usage_states(jobs, profile, recheck=recheck)
-    worker_pin = sealed_pin_harness(route, worker_type="stage")
+    pin = selection_pin(route, worker_type=node_pin_worker_type(node)) or {}
+    worker_pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node))
+    if top_model_pin(pin, source_root=ROOT):
+        from dispatch_capacity_evidence import usage_states
+
+        states = usage_states(jobs, models={worker_pin: pin["model"]}, recheck=recheck)
+    else:
+        states = _usage_states(jobs, profile, recheck=recheck)
     if worker_pin in states and states[worker_pin].startswith("limited(provider-model-"):
         # A sealed pin is an explicit choice: automatic provider/model
         # eligibility does not move it. Its launcher still refuses a confirmed
@@ -757,6 +777,7 @@ def ordered_fallback_hops(
     capacity_sources = None
     quality_band = None
     relief_promoted = False
+    reason = None  # why `ranked[0]` leads, set where each step below decides it
     if allocation["strategy"] in {"capacity-aware", "balanced"} and isinstance(node.get("harness_policy"), dict):
         capacity_read = CAPACITY.capacity_report()
         scores = capacity_read["scores"]
@@ -772,7 +793,7 @@ def ordered_fallback_hops(
         if worker_pin in available and worker_pin not in {
                 h for band in ("primary", "relief", "last_resort") for h in policy[band]}:
             policy["primary"] = [worker_pin, *policy["primary"]]
-        _selected, quality_band, ranks, relief_promoted = CAPACITY.select(
+        _selected, quality_band, ranks, relief_promoted, reason = CAPACITY.choose(
             policy,
             states,
             counts,
@@ -784,7 +805,16 @@ def ordered_fallback_hops(
             affinity_weight=allocation.get("depth_affinity_weight", 0.5),
             headroom_exponent=allocation.get("usage_headroom_exponent", 1),
             harness_weights=effective_harness_weights(allocation),
+            preferred_for="owner" if int(node.get("dispatch_depth", 2)) == 1 else "worker",
         )
+        # Light work leaves out the set shares: whether that decided is the same selection with them.
+        reason = light_reason(reason, full_allocation, profile, lambda full: CAPACITY.select(
+            policy, states, counts, full.get("harness_order") or ALLOCATION_HARNESSES, scores,
+            strategy=full["strategy"], usage_gate_used_percent=full.get("usage_gate_used_percent", 90),
+            preferred=CAPACITY.preferred_for_depth(full, int(node.get("dispatch_depth", 2))),
+            affinity_weight=full.get("depth_affinity_weight", 0.5),
+            headroom_exponent=full.get("usage_headroom_exponent", 1),
+            harness_weights=effective_harness_weights(full))[0])
         band_order = ("relief", "primary", "last_resort") if relief_promoted else (
             "primary", "relief", "last_resort"
         )
@@ -797,17 +827,38 @@ def ordered_fallback_hops(
             )
         ]
     else:
-        ranked = rank_harnesses(
+        ranked, reason = rank_harnesses_with_reason(
             eligible,
             counts,
             declared_order=allocation.get("harness_order") or ALLOCATION_HARNESSES,
         )
+
+    def moved(code, before, **facts):
+        # A step after the shared selection that changed the head names itself as the reason.
+        nonlocal reason
+        if ranked and ranked[0] != before:
+            reason = replaced_reason(reason, code, ranked[0], **facts)
+
+    def applied(code, harness, **facts):
+        # A rule that outranks the automatic order and placed `harness` first names itself, even
+        # when the automatic order had the same head; a rule that could not lift it names nothing.
+        nonlocal reason
+        if ranked and ranked[0] == harness:
+            reason = replaced_reason(reason, code, harness, **facts)
     sealed_affinity = affinity = node.get("harness_affinity")
     # SD-100's quality-peer sole-gate protection binds a review node launched under a known owner.
     owner_family = (parent_identity or {}).get("parent_harness")
     peer_node = node.get("kind") == "review-worker" or node.get("parent_cross_preference") is True
     quality_peer = quality_peer_families(_policy_by_profile(route, node)) if peer_node else None
     peers_bind = quality_peer is not None and bool(owner_family)
+    # A closure check goes back to the harness whose review blocked (CONVENTIONS §1.1) only inside what
+    # the pin, limits, usage gate, band and quality peers leave: ranked, in the head's band, not gated
+    # where the head is not, and a quality peer where one binds. Otherwise the order stays as it is.
+    gated = lambda name: scores is not None and CAPACITY.is_gated(
+        scores, name, usage_gate_used_percent=allocation.get("usage_gate_used_percent", 90))
+    if (closure_harness in ranked and (quality_band is None or closure_harness in ranks[quality_band])
+            and gated(closure_harness) <= gated(ranked[0]) and (not peers_bind or closure_harness in quality_peer)):
+        affinity = closure_harness
     # A sealed `--pin worker=<harness>` leads the order (CONVENTIONS §2.1) while that harness is ranked,
     # i.e. outside a usage limit and the node's policy. The soft usage gate does not move it; a limited
     # pin is in `limited` and goes to the tail below, as before.
@@ -825,7 +876,9 @@ def ordered_fallback_hops(
             handed_over_affinity = affinity = open_harnesses[0]
     if pinned_head:
         ranked = [worker_pin] + [harness for harness in ranked if harness != worker_pin]
+        applied("named", worker_pin)
     elif affinity in ranked:
+        lifted = True
         # B-1: mirrors the HARNESS_CAPACITY_BIAS gate-class constraint in
         # `rank_band` — a sealed affinity may reorder within its own gate
         # class but must never lift a gated harness above an ungated one.
@@ -838,7 +891,7 @@ def ordered_fallback_hops(
             if all_gated:
                 # Scarcity fallback is global maximum-headroom first; affinity
                 # may only break a tie already preserved by the stable order.
-                pass
+                lifted = False
             elif any(gated_of(h) != affinity_gated for h in ranked):
                 own_class = [h for h in ranked if gated_of(h) == affinity_gated]
                 other_class = [h for h in ranked if gated_of(h) != affinity_gated]
@@ -852,6 +905,10 @@ def ordered_fallback_hops(
                 ranked = [affinity] + [harness for harness in ranked if harness != affinity]
         else:
             ranked = [affinity] + [harness for harness in ranked if harness != affinity]
+        if lifted:
+            applied("closure-reviewer" if affinity == closure_harness and affinity != handed_over_affinity
+                    else "unsandboxed-checks" if affinity == handed_over_affinity
+                    else "stage-affinity", affinity)
     # SD-160 supersedes the SD-101 cross-family preference, including old
     # sealed parent_cross_preference fields. A separate reviewer persona is
     # independent on the owner's harness too; placement keeps the capacity
@@ -871,8 +928,25 @@ def ordered_fallback_hops(
                     qp_eligible = [h for h in ranked if h in quality_peer]
                     if qp_eligible:
                         ranked = qp_eligible + [h for h in ranked if h not in qp_eligible]
+                        moved("quality-peer", head)
                     else:
                         sole_gate = "degraded"
+    # Independent review needs another model, not another harness: after usage, the gate, the band
+    # and any pin have ordered the harnesses, a review leg whose head would judge with its
+    # producer's model runs another model of the same harness, else the next harness the same
+    # rules admit, else the same model, recorded (`model_profile.review_model_choice`).
+    review_model = None
+    if node.get("kind") == "review-worker" and ranked:
+        head = ranked[0]
+        review_model = _review_model_choice(
+            route, node, ranked, jobs,
+            movable=lambda name: (not pinned_head and gated(name) <= gated(head)
+                                  and (quality_band is None or name in ranks[quality_band])
+                                  and (not peers_bind or name in quality_peer)
+                                  and (handed_over_affinity != head or unsandboxed_harness(name))))
+        if review_model and review_model["harness"] != head:
+            ranked = [review_model["harness"]] + [h for h in ranked if h != review_model["harness"]]
+            moved("review-other-model", head)
     # The reason is recorded only when the observation actually decided the head.
     affinity_source = (unsandboxed_reason if handed_over_affinity and ranked
                        and ranked[0] == handed_over_affinity else None)
@@ -886,7 +960,7 @@ def ordered_fallback_hops(
         ordered.append({**hop, "candidates": [candidate]})
     ordered.extend({**hop, "candidates": [dict(row)]} for hop, row in trailing_rows)
     ordered.extend(tail_hops)
-    return apply_worker_pin(route, ordered, parent_identity), {
+    return apply_worker_pin(route, ordered, parent_identity, node), {
         "strategy": allocation["strategy"],
         "window": allocation["window"],
         "allocation": allocation,
@@ -911,7 +985,77 @@ def ordered_fallback_hops(
         "affinity_source": affinity_source,
         "owner_family": owner_family,
         "quality_peer_set": quality_peer,
+        "review_model": review_model,
+        "reason": reason if ranked and isinstance(reason, dict) and (reason.get("facts") or {}).get("chosen") == ranked[0]
+        else None,
     }
+
+
+def _review_model_choice(route, node, ranked, jobs, *, movable):
+    """`model_profile.review_model_choice` for this launch; None when nothing is compared (no known
+    producer model, an explicit model pin, an unreadable config)."""
+    pin = selection_pin(route, worker_type=node_pin_worker_type(node))
+    if isinstance(pin, dict) and pin.get("model"):
+        return None  # the person named the model
+    try:
+        from model_config import resolve_config
+        from model_profile import review_model_choice, review_producer_models
+        producers = review_producer_models(route, node, jobs)
+        if not producers:
+            return None
+
+        def limited(harness, candidate):
+            from dispatch_capacity_evidence import usage_states
+            state = usage_states(jobs, profile=candidate["profile"], models={harness: candidate["model"]},
+                                 recheck=False).get(harness, "unknown")
+            return str(state).startswith("limited(")
+
+        return review_model_choice(
+            ranked, node.get("model_profile"), producers,
+            config_for=lambda harness: resolve_config(harness, source_root=ROOT)[0],
+            movable=movable, rotation_limited=limited)
+    except Exception:  # noqa: BLE001 -- the comparison never stops a launch; the order stands
+        return None
+
+
+def _sealed_model_settings(harness, node):
+    """(model, budget) the node's sealed profile resolves to on ``harness``, or None."""
+    try:
+        from model_profile import resolve_profile_values
+        values = resolve_profile_values(harness, resolve_config(harness, source_root=ROOT)[0],
+                                        str(node.get("model_profile")))
+        return values["model"], values["budget"]
+    except Exception:  # noqa: BLE001 -- an unresolvable seal leaves the cascade as configured
+        return None
+
+
+def _cascade_past_producer(route, node, jobs, harness, model, paired):
+    """The first cascade entry from ``model`` on that is not this review leg's producer model, else
+    ``model`` itself; any other node, or an unreadable record, keeps ``model``."""
+    try:
+        from model_profile import review_producer_models, same_model
+        producers = review_producer_models(route, node, jobs)
+        current, steps = (model, paired), len(capacity_cascade(harness))
+        while producers and same_model(current[0], producers) and steps > 0:
+            further = capacity_cascade_next(harness, current[0])
+            if not further:
+                return model, paired  # every later entry is a producer model: the cascade as configured
+            current, steps = further, steps - 1
+        return current
+    except Exception:  # noqa: BLE001 -- the cascade stays as configured
+        return model, paired
+
+
+def review_model_lines(context) -> list[str]:
+    """The receipt lines for a review leg's model choice; [] when nothing was compared."""
+    choice = (context or {}).get("review_model")
+    if not choice:
+        return []
+    lines = [f"review_model={choice['status']}",
+             f"review_model_from={choice['sealed_profile']}/{'|'.join(choice['producer_models'])}"]
+    if choice.get("profile"):
+        lines.append(f"review_model_profile={choice['profile']}")
+    return lines
 
 
 def _recompute_verdicts_for_child(context, child_harness):
@@ -926,6 +1070,14 @@ def _recompute_verdicts_for_child(context, child_harness):
     if context is None:
         return context
     updated = dict(context)
+    # The reason describes the ranked head; a later hop started because the ones before it did not.
+    rank = context.get("rank") or []
+    if rank and child_harness != rank[0]:
+        updated["reason"] = replaced_reason(context.get("reason"), "next-after-start-failure", child_harness,
+                                            planned=rank[0])
+    # A review model choice describes the harness it chose; a later hop's own receipt says the rest.
+    if (context.get("review_model") or {}).get("harness") not in (None, child_harness):
+        updated["review_model"] = None
     # The handed-over reason names the launched child only when it is the harness it chose.
     if context.get("affinity_source") and child_harness != context.get("handed_over_affinity"):
         updated["affinity_source"] = None
@@ -989,7 +1141,7 @@ def _persist_allocation_receipt(args, route, node, context, row, *, attempt_id=N
         parent_cross=context.get("parent_cross"), sole_gate=context.get("sole_gate"),
         affinity=context.get("affinity"), handed_over_affinity=context.get("handed_over_affinity"),
         affinity_source=context.get("affinity_source"), owner_family=context.get("owner_family"),
-        field=route.get("field"), jobs=getattr(args, "jobs", None),
+        field=route.get("field"), jobs=getattr(args, "jobs", None), reason=context.get("reason"),
     )
 
 
@@ -1001,6 +1153,8 @@ def emit_allocation(context: dict | None) -> None:
     for harness in ALLOCATION_HARNESSES:
         print(f"attempt_count.{harness}={context['counts'][harness]}")
     print("allocation_rank=" + ",".join(context["rank"]))
+    for line in reason_receipt_lines(context.get("reason")):
+        print(line)
     if context.get("capacity") is not None:
         for harness in ALLOCATION_HARNESSES:
             value = context["capacity"].get(harness)
@@ -1024,6 +1178,8 @@ def emit_allocation(context: dict | None) -> None:
     print(f"parent_cross={context.get('parent_cross') or 'not-applicable'}")
     print(f"parent_cross_cause={context.get('parent_cross_cause') or '-'}")
     print(f"sole_gate={context.get('sole_gate') or 'ok'}")
+    for line in review_model_lines(context):
+        print(line)
 
 
 TUPLE_FAILURE_CLASS = "launch-tuple"
@@ -1372,12 +1528,7 @@ def native_child_proof(args: argparse.Namespace, route: dict, node: dict) -> tup
                     and meta.get("route_node") == node["id"]
                     and valid_native_axes(meta)
                     and meta.get("pid", "").isdigit() and meta.get("pid_start")):
-                pid = int(meta["pid"])
-                try:
-                    actual = (Path("/proc") / str(pid) / "stat").read_text().split()[21]
-                except (OSError, IndexError):
-                    continue
-                if actual == meta["pid_start"]:
+                if process_start_ticks(int(meta["pid"])) == meta["pid_start"]:
                     return "registry-exact-pid", args.native_attempt_id
     if args.native_artifact:
         path = args.native_artifact.resolve()
@@ -1849,6 +2000,10 @@ def wrapper_command(
         command += ["--foreground-timeout", str(args.foreground_timeout)]
     command += ["--model-role", _unit_role(node.get("unit")) or node.get("role", "fast implementer")]
     command += ["--model-profile", getattr(args, "profile_override", None) or node["model_profile"]]
+    rotated = (getattr(args, "review_model_profiles", None) or {}).get(harness)
+    if rotated and not capacity_settings and not getattr(args, "profile_override", None):
+        # The launcher re-derives this from the registry; a hint it cannot prove keeps the seal.
+        command += ["--pair-model-profile", rotated]
     if capacity_settings:
         model, paired = capacity_settings
         command += ["--model", model]
@@ -1962,6 +2117,10 @@ def settle_dead_latest_attempt(jobs: Path, route_id: str, node_id: str) -> str:
     except (DispatchContractError, OSError, ValueError, TypeError, RuntimeError):
         return ""
     return attempt_id
+
+
+# Refusals about the reviewed source or input the work recorded: no other harness would answer differently.
+WORK_RECORD_REFUSAL_PREFIXES = ("review-source-", "review-input-")
 
 
 def pin_last_reason(jobs: Path, route_id: str, node_id: str, pin: str,
@@ -2161,7 +2320,8 @@ def capacity_retry(
 
     harness = row["child_harness"]
     failed_model = failed.get("model", "")
-    if node.get("model_profile") == "top":
+    pin = selection_pin(route, worker_type=node_pin_worker_type(node))
+    if node.get("model_profile") == "top" or top_model_pin(pin, source_root=ROOT):
         # The top exception profile has no cascade in either direction: the
         # person who asked for the top model decides what happens when it is
         # rate-limited. A silent step down to the deep tier would hand them a
@@ -2175,16 +2335,27 @@ def capacity_retry(
     # re-tried at lower effort. Opus exhausted -> sonnet, SOL -> LUNA, etc.
     alt_model = args.capacity_model
     alt_paired = capacity_pair(args, harness)
+    sealed_fallback = False
     if not alt_model:
         derived = capacity_cascade_next(harness, failed_model)
         if derived:
             alt_model, alt_paired = derived
+            # A review leg's cascade passes over its producer's model when the cascade holds another
+            # (CONVENTIONS §1.1); without one it runs that model and its receipt says so.
+            alt_model, alt_paired = _cascade_past_producer(route, node, args.jobs, harness, alt_model, alt_paired)
+        elif failed.get("model_diversity") == "rotated" and node.get("kind") == "review-worker":
+            # A review that turned to another model for independence and died on capacity goes back
+            # once to its sealed model, which the cascade may not hold: the review still starts, and
+            # its receipt records the same model (CONVENTIONS §1.1).
+            sealed = _sealed_model_settings(harness, node)
+            if sealed and not _declared_model_matches(sealed[0], failed_model):
+                (alt_model, alt_paired), sealed_fallback = sealed, True
     rejected = ""
     if not alt_model or not alt_paired:
         rejected = "capacity-alternative-unpaired"
     elif alt_model in context["cooled"] or alt_model == failed_model:
         rejected = "capacity-alternative-cooled"
-    elif not allowed_capacity_settings(harness, alt_model, alt_paired):
+    elif not sealed_fallback and not allowed_capacity_settings(harness, alt_model, alt_paired):
         rejected = "capacity-alternative-unproved"
     if rejected:
         attempts.append(f"{ordinal}:{tuple_key(row)}:{rejected}")
@@ -2511,7 +2682,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             result = review_dialogue.run(args, raw_route, sealed_node)
         except Exception as exc:  # Advisory failures leave the existing correction path available.
             result = {"state": "skipped", "reason": str(exc)[:160]}
-        print(json.dumps({"review_dialogue": result, "next": "Continue the existing correction."},
+        # The line says why a dialogue did not answer, whether the brief is at fault, and what to do.
+        print(json.dumps({"review_dialogue": result, "next": review_dialogue.next_step(result)},
                          ensure_ascii=False))
         return 0
 
@@ -2532,12 +2704,12 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     args.review_source_subject_digest = None
     if DISPATCH_NODE.REVIEW_ROUND_CAP.is_round_capped_node(node):
         own_registration = own_registered_attempt(args, route, node)
-        round_rows = DISPATCH_NODE.prior_round_attempts(
-            args.jobs, route["route_id"], node["id"], exclude_attempt=own_registration,
-            route=route if node.get("kind") == "review-worker" else None,
-        )
         admission_options = {"record_auto_revisions": False} if args.action == "dry-run" else {}
         try:
+            round_rows = DISPATCH_NODE.prior_round_attempts(
+                args.jobs, route["route_id"], node["id"], exclude_attempt=own_registration,
+                route=route if node.get("kind") == "review-worker" else None,
+            )
             node_round_admission = DISPATCH_NODE.admit_round(
                 route, node, args.jobs, owner_attempt_id=args.parent_attempt_id,
                 exclude_attempt=own_registration,
@@ -2558,7 +2730,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             fields = {"next_action": choice.next_action, "retry_when": choice.retry_when}
             if choice.state in {"exhausted", "verdictless-bound", "review-correction-required"}:
                 fields.update(DISPATCH_NODE.review_budget_recovery_fields(node.get("kind"), choice.state,
-                    route=route, node=node, jobs=args.jobs, route_file=args.route))
+                    route=route, node=node, jobs=args.jobs, route_file=args.route, budget=node_round_budget))
             return fail(choice.reason, 78 if choice.state == "blocked-live" else 65,
                 route_id=route["route_id"], route_node=node["id"],
                 effective_intensity=route["effective_intensity"],
@@ -2571,7 +2743,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
         # blind to its prior rounds.
         round_block = DISPATCH_NODE.round_protocol_block(
             node_round_budget, round_rows, worker_type_for_kind(node["kind"]), node["id"],
-            jobs=args.jobs,
+            jobs=args.jobs, preserve=args.action == "start",
             current_manifest=(getattr(node_round_admission, "source_subject_manifest", ())
                               if node_round_admission.source_subject_digest else None),
         )
@@ -2598,6 +2770,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                              and escalation["launch_profile"] != node.get("model_profile") else None)
     # Usage gates and allocation read the profile this launch actually runs at.
     launch_node = {**node, "model_profile": args.profile_override} if args.profile_override else node
+    pin = selection_pin(route, worker_type=node_pin_worker_type(launch_node)) or {}
+    pinned_models = {pin["harness"]: pin["model"]} if top_model_pin(pin, source_root=ROOT) else {}
 
     prior_failures = registry_failures(args.jobs, route["route_id"], node["id"])
     prior_rows = registry_rows(args.jobs, route["route_id"], node["id"])
@@ -2617,15 +2791,17 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
         return fail("prior-result-requires-inspection", 78, child_spawned="0",
                     next_action="inspect-done-failure",
                     **({"continuation_followup": guidance} if guidance else {}))
+    from review_source_subject import subject_moved
+    current_subject = getattr(node_round_admission, "source_subject_digest", None)
     args.automatic_retry_of = retry_predecessor(
-        prior_rows, jobs=args.jobs, task=request_task)
+        prior_rows, jobs=args.jobs, task=request_task,
+        subject_moved=lambda row: subject_moved(args.jobs, route, node, row, current_subject))
     if semantic_predecessor:
         args.automatic_retry_of = ""
     refused_harness = None
     if args.automatic_retry_of:
         from dispatch_replacement import SAME_PROVIDER_REFUSAL, refused_profile_harness
         predecessor = next((row for row in prior_rows if row.get("attempt_id") == args.automatic_retry_of), {})
-        pin = (route.get("selection_pins") or {}).get("worker")
         refused_harness = refused_profile_harness(
             predecessor, launch_node.get("model_profile"), pin=pin, source_root=ROOT)
     failed_tuples = set(args.failed_tuple) | set(prior_failures)
@@ -2638,12 +2814,17 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             handed_over=handed_over_count(route, node, args.route),
             **({"prefer_unsandboxed": "repeat-environment-failure"}
                if escalation and escalation["kind"] == "place" else {}),
+            **({"closure_harness": node_round_admission.closure_harness}
+               if getattr(node_round_admission, "closure_harness", None) else {}),
         )
         if escalation and escalation["kind"] == "owner-inline":
             fallback_hops = owner_inline_hops(fallback_hops)
     except DISPATCH_NODE.DispatchNodeError as exc:
         return fail(exc.reason, 65, child_spawned="0", **exc.fields)
     if allocation_context is not None:
+        choice = allocation_context.get("review_model") or {}
+        if choice.get("status") == "rotated":
+            args.review_model_profiles = {choice["harness"]: choice["profile"]}
         os.environ["AGENT_DISPATCH_PARENT_CROSS"] = str(
             allocation_context.get("parent_cross") or "not-applicable"
         )
@@ -2713,12 +2894,13 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 # cannot be cured by changing models later in this same chain.
                 from dispatch_capacity_evidence import active_limits, model_hold
                 quota = active_limits(args.jobs, profile=launch_node.get("model_profile"),
+                                      **({"models": pinned_models} if pinned_models else {}),
                                       recheck=row.get("child_harness") == "claude"
                                       and getattr(args, "action", "start") != "dry-run").get(row.get("child_harness"))
                 if quota:
                     row = {**row, "_allocation_skip": f"quota-until-{quota['reset_epoch']}"}
                 elif (not row.get("_allocation_skip")
-                      and row.get("child_harness") != sealed_pin_harness(route, worker_type="stage")):
+                      and row.get("child_harness") != sealed_pin_harness(route, worker_type=node_pin_worker_type(node))):
                     # Provider/model eligibility also binds a route without an
                     # allocation policy, whose chain is the compiled order.
                     hold = model_hold(row.get("child_harness"), launch_node.get("model_profile"))
@@ -3153,6 +3335,15 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 attempts.append(f"{ordinal}:native-subagent:skipped-child-proof-missing")
         else:
             # The owner's own tier, from the parent row resolved at the start (never re-read here).
+            # A last direct failure over this work's own record is named in
+            # `detail` below, beside the inline hop's kept `runtime-unavailable`
+            # name -- the same naming the pinned path gives it (below).
+            work_refusal = (direct_failures[-1] if direct_failures
+                            and direct_failures[-1]["reason"].startswith(WORK_RECORD_REFUSAL_PREFIXES)
+                            else None)
+            work_detail = (f"the direct starts were refused: {work_refusal['reason']}; the cause is "
+                           f"this work's own record, not the harnesses' availability"
+                           if work_refusal else "")
             note = (tier_note(node, surface="inline", observed=args.parent_attempt_row,
                               harness=(args.parent_attempt_row.get("harness")
                                        or _owner_harness(fallback_hops, parent_identity)))
@@ -3165,6 +3356,9 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             print("registered_worker=0")
             print("fallback_hop=inline")
             print(f"reason={hop['reason_enum']}")
+            shown_detail = work_detail or _parent_access_refusal(direct_failures)
+            if shown_detail:
+                print(f"detail={shown_detail}")
             print("fleet_visibility=none")
             print("route_reuse=required")
             print(f"route_id={route['route_id']}")
@@ -3191,6 +3385,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 route_hash=route.get("route_hash"), dispatch_depth=node.get("dispatch_depth", 2),
                 fallback_hop="inline", execution_surface="inline",
                 writer="stage-dispatch-fallback.py", reason=hop.get("reason_enum") or "inline-degraded",
+                detail=work_detail or None,
                 attempt_trace="|".join(attempts), fallback_ordinal=ordinal,
                 candidate_outcomes=candidate_outcomes,
                 candidate_outcomes_omitted=candidate_outcomes.omitted,
@@ -3207,14 +3402,36 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             if next_line:
                 print(next_line)
             return 79
-    worker_pin = sealed_pin_harness(route, worker_type="stage") if pin_skipped else None
+    worker_pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node)) if pin_skipped else None
+    refused = direct_failures[-1] if direct_failures else None
+    if worker_pin and refused and refused["reason"].startswith(WORK_RECORD_REFUSAL_PREFIXES):
+        # The pinned harness was asked and the start was refused over the work's own record, which every
+        # harness reads alike: say that reason, and offer no pin move.
+        detail = (f"the start was refused: {refused['reason']}; the cause is this work's own record, not "
+                  f"the pinned {worker_pin}, so moving the worker pin does not change it")
+        ledger = record_degradation(
+            route_id=route.get("route_id"), route_node=node.get("id"),
+            route_hash=route.get("route_hash"), dispatch_depth=node.get("dispatch_depth", 2),
+            writer="stage-dispatch-fallback.py", kind="chain-exhausted",
+            reason=refused["reason"], detail=detail, attempt_trace="|".join(attempts),
+            candidate_outcomes=candidate_outcomes,
+            candidate_outcomes_omitted=candidate_outcomes.omitted,
+            last_direct_failure=f"{refused['reason']}:exit-{refused['exit']}",
+            route_file=str(args.route), completion_gate=node.get("completion_gate"), parent=args.parent,
+        )
+        return fail(refused["reason"], 73, detail=detail, child_spawned="0",
+                    candidate_outcomes=candidate_outcomes,
+                    attempt_trace="|".join(attempts),
+                    degradation_ledger=str(ledger) if ledger else "-",
+                    **_last_failure_fields(direct_failures))
     if worker_pin:
         # The pinned harness cannot take this step now, and the step was not
         # moved to another tool: say so in one line instead of "exhausted".
         last = pin_last_reason(args.jobs, route["route_id"], node["id"], worker_pin,
                                attempts, direct_failures)
         detail = (f"the worker is pinned to {worker_pin}; {worker_pin} cannot take this step "
-                  f"now ({last}), and a pinned step is not moved to another tool")
+                  f"now ({last}), and a pinned step is not moved to another tool; the route's parent session "
+                  f"moves the pin: `{move_pin_command(route, node_pin_worker_type(node))}`")
         ledger = record_degradation(
             route_id=route.get("route_id"), route_node=node.get("id"),
             route_hash=route.get("route_hash"), dispatch_depth=node.get("dispatch_depth", 2),
@@ -3227,15 +3444,25 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 if direct_failures else None),
             route_file=str(args.route), completion_gate=node.get("completion_gate"), parent=args.parent,
         )
-        return fail("worker-pin-unavailable", 79, detail=detail, worker_pin=worker_pin,
+        said = _parent_access_refusal(direct_failures)
+        return fail("worker-pin-unavailable", 79, detail=detail + (f"; {said}" if said else ""), worker_pin=worker_pin,
                     candidate_outcomes=candidate_outcomes,
                     attempt_trace="|".join(attempts),
                     degradation_ledger=str(ledger) if ledger else "-")
+    # Unpinned and over this work's own record (the pinned case returned
+    # above): name that refusal here too, beside the kept chain name.
+    tail_refusal = (direct_failures[-1] if direct_failures
+                    and direct_failures[-1]["reason"].startswith(WORK_RECORD_REFUSAL_PREFIXES)
+                    else None)
+    tail_detail = (f"the direct starts were refused: {tail_refusal['reason']}; the cause is "
+                   f"this work's own record, not the harnesses' availability"
+                   if tail_refusal else "")
     ledger = record_degradation(
         route_id=route.get("route_id"), route_node=node.get("id"),
         route_hash=route.get("route_hash"), dispatch_depth=node.get("dispatch_depth", 2),
         writer="stage-dispatch-fallback.py", kind="chain-exhausted",
-        reason="fallback-chain-exhausted", attempt_trace="|".join(attempts),
+        reason="fallback-chain-exhausted", detail=tail_detail or None,
+        attempt_trace="|".join(attempts),
         candidate_outcomes=candidate_outcomes,
         candidate_outcomes_omitted=candidate_outcomes.omitted,
         last_direct_failure=(
@@ -3245,7 +3472,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     )
     return fail("fallback-chain-exhausted", 79, attempt_trace="|".join(attempts),
                 candidate_outcomes=candidate_outcomes,
-                degradation_ledger=str(ledger) if ledger else "-")
+                degradation_ledger=str(ledger) if ledger else "-",
+                **({"detail": shown} if (shown := tail_detail or _parent_access_refusal(direct_failures)) else {}))
 
 
 def main() -> int:

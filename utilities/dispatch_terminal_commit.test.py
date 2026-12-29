@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -2373,6 +2374,61 @@ class OwnerTerminalPlacementReplayTest(unittest.TestCase):
             (leases / "unverifiable.json").write_text("corrupt unknown lease")
             self.assertNotEqual(terminal.owner_completion_state(jobs, "done", meta).state, "complete")
 
+    def test_settled_work_whose_boot_is_no_longer_listed_stays_complete(self):
+        # A row of an earlier release names only its boot, and the host's journal drops old boots:
+        # measured again, that process reads `process-boot-unverifiable` for good.
+        fixture, terminal, route, path, jobs, owner, report, meta = self._settled("claude", "owner-report.md")
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs), "AGENT_ARTIFACT_ROOT": str(fixture.root)}):
+            self.assertEqual(terminal.settle_owner_completion(jobs, "done", meta).result, "completed")
+            claims, rows = {}, []
+            for index, line in enumerate(jobs.read_text().splitlines(), 1):
+                fields = line.split("\t")
+                values = terminal.dispatch_contract.parse_registry_metadata(fields[5])
+                values.update(pid=str(index), pid_start="1", pid_ns="pid:[1]", artifact_root=str(fixture.root))
+                claims[str(index)] = {"claimant_identity": {
+                    "pid": index, "starttime": "1", "pid_namespace": 1,
+                    "boot_id": "10000094-0000-4000-8000-0000000000a3"}}
+                rows.append((fields, values))
+            jobs.write_text("".join("\t".join([*fields[:5], ",".join(f"{k}={v}" for k, v in values.items())]) + "\n"
+                                    for fields, values in rows))
+            governor = fixture.root / ".runtime/model-worker-governor/state.json"
+            governor.parent.mkdir(parents=True, exist_ok=True)
+            governor.write_text(json.dumps({"claims": claims}))
+            for _fields, values in rows:
+                measured = terminal.dispatch_contract.attempt_process_quiescence(values, terminal_receipt=True)
+                self.assertEqual((measured.state, measured.reason), ("unverifiable", "process-boot-unverifiable"))
+            from dispatch_completion_join import exact_attempt_row
+            meta = exact_attempt_row(jobs, owner).metadata
+            with terminal.dispatch_contract.quiescence_record_scope() as quiescence:
+                state = terminal.owner_completion_state(jobs, "done", meta)
+            self.assertEqual((state.state, state.reason), ("complete", ""))
+            self.assertEqual(quiescence.observed, 0)
+            self.assertIn("verdict: PASS", terminal.completed_owner_handoff(jobs, "done", meta))
+            # The registry still decides: a related row that is open again is not finished work.
+            settled = jobs.read_text()
+            for row in settled.splitlines(keepends=True):
+                with self.subTest(reopened=row.split("\t")[4]):
+                    jobs.write_text(settled.replace(row, row.replace("\tdone\t", "\topen\t", 1)))
+                    self.assertNotEqual(terminal.owner_completion_state(jobs, "done", meta).state, "complete")
+
+    def test_a_worker_result_its_parent_closed_and_sealed_first_settles_over_the_same_bytes(self):
+        fixture = PRODUCER_FIXTURE.TerminalTransactionIntegrationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        route, route_file, jobs, owner, cycle, _artifact, request = fixture._prepare_fixture()
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs), "AGENT_ARTIFACT_ROOT": str(fixture.root)}):
+            fixture._closed_owner(jobs, owner)
+            closed, _created = ROUTE.close_route(route, route_file, None, "taken", jobs=jobs)
+            self.assertIs(closed["terminal_gate_proven"], True)
+            artifact_producer.finalize(fixture.root, cycle_id=cycle["cycle_id"], jobs=jobs)
+            before = ROUTE.outcome_path(route_file).read_bytes()
+            self.assertEqual(T.settle_terminal_commit(request).result, "completed")
+            state = json.loads(T._commit_state_path(request).read_text())
+            self.assertEqual(state["state"], "owner-envelope-sealed")
+            self.assertIn("verdict: PASS", T._observe_settled_transaction(request, state)[0])
+            self.assertEqual(T.settle_terminal_commit(request).result, "completed")
+            self.assertEqual(ROUTE.outcome_path(route_file).read_bytes(), before)
+
     def test_historical_inline_owner_marker_keeps_original_digest(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2667,6 +2723,91 @@ class OwnerTerminalPlacementReplayTest(unittest.TestCase):
             self.assertIn(f"artifact: {report}", completed.envelope_text)
             self.assertFalse((report.parent / "prd.md").exists())
             self.assertEqual(artifact_producer.list_references(fixture.root, "spec"), [])
+
+
+class RootReportSealTerminalTest(unittest.TestCase):
+    """A report left directly under the cycle folder is adopted by the seal and completes to the end."""
+
+    def _owner(self, *, collision=False):
+        from dispatch_completion_join import exact_attempt_row
+        fixture = PRODUCER_FIXTURE.TerminalTransactionIntegrationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        route, route_file, jobs, owner, cycle, report, request = fixture._prepare_quick_root_report("claude")
+        cycle_dir = Path(cycle["cycle_dir"])
+        self.assertEqual(report, cycle_dir / "report.md")
+        if collision:
+            (cycle_dir / "artifacts" / "report.md").write_bytes(b"an earlier copy\n")
+        log = jobs.parent / "owner.jsonl"
+        text = f"artifact: {report}\nverdict: PASS\nblocker: none"
+        log.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                   "result": text}) + "\n")
+        jobs.write_text(jobs.read_text().replace(
+            "worker_type=owner", f"attempt_schema_version=2,worker_type=owner,log_file={log},workflow_completion=runtime-v1"))
+        fixture._closed_owner(jobs, owner)
+        meta = exact_attempt_row(jobs, owner).metadata
+        return fixture, route, route_file, jobs, owner, cycle_dir, report, request, meta
+
+    def test_a_root_report_with_pass_seals_and_the_completion_names_the_new_path(self):
+        fixture, route, route_file, jobs, owner, cycle_dir, report, request, meta = self._owner()
+        moved = cycle_dir / "artifacts" / "report.md"
+        body = report.read_bytes()
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs),
+                                          "AGENT_ARTIFACT_ROOT": str(fixture.root)}):
+            first = T.settle_owner_completion(jobs, "done", meta)
+            self.assertEqual(first.result, "completed", first)
+            self.assertFalse(report.exists())
+            self.assertEqual(moved.read_bytes(), body)
+            slot = T._commit_state_path(request).parent
+            envelope = json.loads((slot / "owner-envelope.json").read_text())
+            self.assertEqual(envelope["primary_path"], str(moved.resolve()))
+            self.assertIn(f"artifact: {moved.resolve()}", T.completed_owner_handoff(jobs, "done", meta))
+            summary = (slot / "completion-summary.md").read_text(encoding="utf-8")
+            self.assertIn(str(moved.resolve()), summary)
+            self.assertEqual(T.owner_completion_state(jobs, "done", meta).state, "complete")
+            record = artifact_producer.read_cycle_record(
+                fixture.root, json.loads((cycle_dir / ".cycle.json").read_text())["cycle_id"])
+            self.assertEqual([row["from"] for row in record["root_report_moves"]], ["report.md"])
+            # The gate still names the worker's own path; reading it follows the move.
+            row = ROUTE.terminal_gate_observation(route, jobs=jobs, exact_terminal=True)["one-shot"]
+            self.assertTrue(row["passed"], row)
+            self.assertEqual(row["evidence"], str(report))
+            self.assertEqual(row["evidence_digest"], ROUTE.evidence_digest(report))
+            self.assertEqual(ROUTE.evidence_digest(report), ROUTE.evidence_digest(moved))
+            # A retry after the seal delivers the same completion.
+            second = T.settle_owner_completion(jobs, "done", meta)
+            self.assertEqual(second.result, "completed", second)
+            self.assertEqual(json.loads((slot / "owner-envelope.json").read_text()), envelope)
+
+    def test_a_colliding_root_report_is_a_held_refusal_that_a_person_can_clear(self):
+        fixture, route, route_file, jobs, owner, cycle_dir, report, request, meta = self._owner(collision=True)
+        earlier = cycle_dir / "artifacts" / "report.md"
+        calls = []
+        real = artifact_producer.finalize_exact_cycle
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs),
+                                          "AGENT_ARTIFACT_ROOT": str(fixture.root)}), \
+                mock.patch.object(artifact_producer, "finalize_exact_cycle", side_effect=counted):
+            for _ in range(3):
+                if T.owner_completion_pending(jobs, "done", meta):
+                    T.settle_terminal_commit(request)
+            self.assertEqual(len(calls), 1, "the same refusal is held, not retried by every pass")
+            state = T.owner_completion_state(jobs, "done", meta)
+            self.assertEqual((state.state, state.reason), ("blocked", "producer-finalize-refused"))
+            refusal = T.inspect_owner_completion(jobs, "done", meta)["last_refusal"]
+            self.assertIn("root-report-target-exists:report.md", refusal["detail"])
+            self.assertIn("root-report-target-exists:artifacts/report.md", refusal["detail"])
+            self.assertEqual((report.read_bytes(), earlier.read_bytes()),
+                             (b"verified fixture report\n", b"an earlier copy\n"))
+            earlier.unlink()   # a person removes the overlapping copy
+            self.assertTrue(T.owner_completion_pending(jobs, "done", meta))
+            self.assertEqual(T.settle_terminal_commit(request).result, "completed")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(earlier.read_bytes(), b"verified fixture report\n")
 
 
 class CodeRouteSpecPublicationIntegrationTest(unittest.TestCase):
@@ -3591,6 +3732,481 @@ class TerminalCommitCatalogVerdictTest(unittest.TestCase):
         outcome = json.loads(PRODUCER_FIXTURE.R.outcome_path(route_file).read_text(encoding="utf-8"))
         self.assertIs(outcome["terminal_gate_proven"], True)
         self.assertIs(outcome["registry_current"], False)
+
+
+
+class LegItemsInSealedSummaryTest(unittest.TestCase):
+    """The sealed completion summary reads the leg's `done_when` items files (WORKFLOW §0.5)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.slot = self.root / "slot"
+        self.slot.mkdir()
+        self.report = self.root / "final_report.md"
+        self.report.write_text("## 검증\n- 가상 확인\n\n## 남은 것\n- 없음\n", encoding="utf-8")
+        self.route = {"route_id": "rt-1111111111111111", "route_hash": "sha256:" + "1" * 64,
+                      "capability": "autopilot-code", "cwd": str(self.root), "artifact_root": str(self.root)}
+        self.request = SimpleNamespace(jobs=str(self.root / "jobs.log"), owner_attempt_id="att-owner",
+                                       route_file=str(self.root / "route.json"))
+        os.environ["FLEET_NOW_LANG"] = "Korean"
+        self.addCleanup(os.environ.pop, "FLEET_NOW_LANG", None)
+
+    def seal(self, items):
+        with mock.patch("route_plan.route_leg_items", return_value=items) as read:
+            T._seal_completion_summary(self.request, self.route, self.report, self.slot)
+        return read, (self.slot / "completion-summary.md").read_text(encoding="utf-8")
+
+    def test_an_unmet_item_is_named_and_the_report_saying_nothing_remains_does_not_hide_it(self):
+        read, text = self.seal({"ids": ["d1", "d2"], "unmet": ["d2"], "unconfirmed": [],
+                                "texts": {"d1": "첫째", "d2": "둘째를 집계한다"}})
+        read.assert_called_once_with(self.route, self.report, jobs=self.request.jobs)
+        self.assertIn("결과: 끝남 — 실패·못 한 것 있음(아래)", text)
+        self.assertIn("d2 미충족: 둘째를 집계한다", text)
+        self.assertNotIn("남은 것: 없음", text)
+
+    def test_without_a_reading_the_summary_is_what_it_was(self):
+        for reading in (None,):
+            with self.subTest(reading=reading):
+                self.slot = self.root / "plain"
+                self.slot.mkdir(exist_ok=True)
+                _, text = self.seal(reading)
+                self.assertIn("결과: 완료", text)
+                self.assertNotIn("미충족", text)
+
+    def test_the_sealed_summary_says_how_code_work_stands_to_the_shared_spec(self):
+        Path(self.request.route_file).with_name("route.outcome.json").write_text(json.dumps({"head_commit": "b" * 40}))
+        def seal(name, report="## 바뀐 것\n- 화면\n", publication=None):
+            if report:
+                self.report.write_text(report, encoding="utf-8")
+            slot = self.root / "slots" / name                         # one route's closes lie side by side
+            slot.mkdir(parents=True)
+            T._seal_completion_summary(self.request, self.route, report and self.report, slot, publication=publication)
+            return (slot / "completion-summary.md").read_text(encoding="utf-8")
+        reference = self.root / "shared/spec/ref_1/reference.json"
+        reference.parent.mkdir(parents=True)
+        reference.write_text("{}")
+        self.assertIn("명세: 확인 안 됨", seal("first"))
+        self.assertNotIn("명세:", seal("second"))                       # said once for this route
+        self.assertIn("명세: 안 바꿈 — 작업자의 말: 「결함 수정」", seal("third", "- spec-significance: 결함 수정\n"))
+        # A report that names a carrier marker in that line still has its sealed summary read back whole.
+        import work_intent
+        with mock.patch.object(T, "terminal_slot", return_value=self.root / "slots/marker"):
+            text = seal("marker", "- spec-significance: PRD uses HEARTING_RECEIPT_V1 as a wire format.\nPRD는 고치지 않았다.\n")
+            Path(self.request.route_file).write_text(json.dumps(self.route), encoding="utf-8")
+            self.assertEqual(work_intent.sealed_summary({"route_file": self.request.route_file}, "att-owner"), text.strip())
+        self.assertIn("명세: 안 바꿈 — 작업자의 말: 「PRD는 고치지 않았다.」", text)
+        # A close without a report keeps its summary, and still names a publication that did not happen.
+        self.assertIn("명세: 보류 — 게시 안 됨: x", seal("fourth", None, {"status": "pending", "detail": "x"}))
+        self.assertNotIn("명세:", seal("fifth", None))
+
+    def test_an_unreadable_items_reading_leaves_the_summary_unchanged_and_never_fails_the_commit(self):
+        self.slot = self.root / "broken"
+        self.slot.mkdir()
+        with mock.patch("route_plan.route_leg_items", side_effect=OSError("unreadable")):
+            T._seal_completion_summary(self.request, self.route, self.report, self.slot)
+        self.assertIn("결과: 완료", (self.slot / "completion-summary.md").read_text(encoding="utf-8"))
+        self.assertIsNone(T._leg_items(self.request, {"route_id": None}, None))
+
+
+class ReviewAndCorrectionInSealedSummaryTest(unittest.TestCase):
+    """The sealed summary says whether a review is still called for and how this same work takes a fix."""
+
+    HEAD, START = "a" * 40, "b" * 40
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.report = self.root / "report.md"
+        self.report.write_text("## 검증\n- 시험 통과\n", encoding="utf-8")
+        self.jobs = self.root / "jobs.log"
+        language = mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"})
+        language.start(); self.addCleanup(language.stop)
+        self.slots = 0
+
+    SOLO = [{"id": "one-shot", "unit": "_kernel/owner", "dispatch_depth": 1}]
+    REVIEW = {"id": "impl-review", "kind": "review-worker", "unit": "qa/code-review",
+              "completion_gate": "code-impl-review", "dispatch_depth": 2}
+    TEAM = [{"id": "execute", "unit": "dev/backend", "dispatch_depth": 2},
+            {"id": "plan-check", "kind": "review-worker", "unit": "qa/plan-review", "dispatch_depth": 2}, REVIEW]
+
+    def lines(self, *, nodes=None, lines=42, profile="deep", harness="claude", outcome=(), reviewer=None,
+              reason="", source=None, **route):
+        """The `검토:` and `고칠 것이 나오면:` lines of one sealed summary."""
+        route = {"route_id": "rt-1111111111111111", "route_hash": "sha256:" + "1" * 64, "capability": "autopilot-code",
+                 "cwd": str(self.root), "artifact_root": str(self.root), "source_commit": self.START,
+                 "source_repository": {"git_common_dir": {"path": str(self.root / ".git")}},
+                 "nodes": self.SOLO if nodes is None else nodes, **route}
+        route_file = self.root / "route.json"
+        (self.root / "route.outcome.json").write_text(json.dumps({"head_commit": self.HEAD, **dict(outcome)}))
+        rows = [("att-owner", {"worker_type": "owner", "harness": harness, "model_profile": profile, "model_source": source,
+                               "failure_class": "pass", "reconcile_reason": reason})]
+        if reviewer is not None:
+            rows.append(("att-reviewer", {"worker_type": "review", **reviewer}))
+        self.jobs.write_text("".join(
+            f"2026-12-24T00:00:00Z\tdone\t/r\t/w\tt\tattempt_schema_version=2,attempt_id={aid},"
+            + ",".join(f"{k}={v}" for k, v in meta.items() if v is not None) + "\n" for aid, meta in rows))
+        self.slots += 1
+        slot = self.root / f"slot-{self.slots}"
+        slot.mkdir()
+        request = SimpleNamespace(jobs=str(self.jobs), owner_attempt_id="att-owner", route_file=str(route_file))
+        counted = {"side_effect": lines} if isinstance(lines, Exception) or callable(lines) else {"return_value": lines}
+        with mock.patch("deliverables.product_lines", **counted) as count:
+            T._seal_completion_summary(request, route, self.report, slot)
+        self.counted = count.call_args
+        text = (slot / "completion-summary.md").read_text(encoding="utf-8")
+        self.assertIn(f"산출물: {self.report}", text)
+        return ([line for line in text.splitlines() if line.startswith("검토:")],
+                [line for line in text.splitlines() if line.startswith("고칠 것이 나오면:")])
+
+    NOT_RUN = ["검토: 하지 않습니다 — 제품 코드 42줄, deep 등급이 만듦"]
+    NONE_YET = ["검토: 작업 안에는 아직 없음 — 제품 코드 42줄. 필요하면 --unit qa/code-review로 한 번"]
+    PASSED = ["검토: 작업 안에서 통과했습니다 — 다시 띄우지 않습니다"]
+
+    def test_a_small_change_made_at_the_deep_tier_reads_the_same_from_every_harness(self):
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                self.assertEqual(self.lines(harness=harness)[0], self.NOT_RUN)
+                self.assertEqual(self.counted, mock.call(str(self.root / ".git"), self.HEAD))
+                self.assertEqual(self.lines(harness=harness, profile="balanced")[0], self.NONE_YET)
+        self.assertEqual(self.lines(profile=None)[0], self.NONE_YET)      # no recorded tier claims none
+        self.assertIn("제품 코드 218줄", self.lines(lines=218)[0][0])
+
+    def test_a_pinned_model_is_not_called_the_tier_it_runs_under(self):
+        for source in ("pin", "pin+capacity"):
+            self.assertEqual(self.lines(source=source)[0], self.NONE_YET)
+        for source in ("profile", "profile+capacity", "profile+diversity"):
+            self.assertEqual(self.lines(source=source)[0], self.NOT_RUN)
+
+    def test_a_review_inside_the_work_counts_only_on_its_own_pass(self):
+        closed = {"review_independence": {"impl-review": {"review_independence": "independent",
+                                                         "reviewer_identity": "att-reviewer"}}}
+        for nodes in (self.TEAM, [*self.SOLO, self.REVIEW]):
+            self.assertEqual(self.lines(nodes=nodes, outcome=closed, reviewer={"failure_class": "pass"})[0], self.PASSED)
+            # Closed over a FAIL, by the owner itself or not recorded: not a passed review, and not "not run" either.
+            self.assertEqual(self.lines(nodes=nodes, outcome=closed, reviewer={"failure_class": "fail"})[0], self.NONE_YET)
+            for state in ("owner-overridden", "degraded"):
+                over = {"review_independence": {"impl-review": {"review_independence": state, "reviewer_identity": "att-owner"}}}
+                self.assertEqual(self.lines(nodes=nodes, outcome=over)[0], self.NONE_YET)
+            self.assertEqual(self.lines(nodes=nodes)[0], self.NONE_YET)
+            self.assertEqual(self.lines(nodes=nodes, outcome=closed)[0], [])   # its reviewer's row cannot be read
+        # A plan review is not a review of the code.
+        self.assertEqual(self.lines(nodes=self.TEAM[:2])[0], self.NONE_YET)
+
+    def test_after_a_review_that_passed_beside_the_work_only_the_later_lines_count(self):
+        seen = {"commit": "c" * 40, "later": 1, "route_id": "rt-" + "2" * 16, "attempt_id": "att-2"}
+
+        def review(whole, later, passed=seen, **case):
+            def count(common, head, *, since=None):
+                return whole if since is None else later if since == seen["commit"] else self.fail(since)
+            with mock.patch("review_seen.last_passed", side_effect=[passed]) as asked, \
+                    mock.patch("deliverables.default_branch", return_value="d" * 40):
+                line = self.lines(lines=count, **case)[0]
+            self.asked = asked.call_args
+            return line
+
+        self.assertEqual(review(300, 12), ["검토: 하지 않습니다 — 앞 검토가 통과한 뒤 제품 코드 12줄, deep 등급이 만듦"])
+        self.assertEqual(self.asked, mock.call(str(self.jobs), str(self.root), str(self.root), self.HEAD, "d" * 40))
+        after = ["검토: 앞 검토가 통과한 뒤 제품 코드 {}줄이 바뀜. 필요하면 --unit qa/code-review로 한 번"]
+        self.assertEqual(review(300, 80), [after[0].format(80)])
+        self.assertEqual(review(300, 12, profile="balanced"), [after[0].format(12)])
+        whole = [self.NONE_YET[0].replace("42줄", "300줄")]
+        for passed, later in ((None, 12), (seen, None), (seen, 300), (seen, 900), (OSError("nas"), 12)):
+            self.assertEqual(review(300, later, passed), whole)
+        # A change this small needs no look at earlier reviews.
+        self.assertEqual(review(42, 12), self.NOT_RUN)
+        self.assertIsNone(self.asked)
+
+    def test_what_is_not_known_adds_no_review_line(self):
+        for name, case in {"no commit": {"outcome": {"head_commit": self.START}}, "no head": {"outcome": {"head_commit": None}},
+                           "not counted": {"lines": None}, "count failed": {"lines": OSError("nas")},
+                           "no repository": {"source_repository": None}, "not a code work": {"capability": "autopilot-research"},
+                           "a unit": {"capability": "unit", "nodes": [{"id": "unit", "unit": "qa/code-review", "dispatch_depth": 1}]},
+                           "ended with findings": {"reason": "completed-audit-with-findings"}}.items():
+            with self.subTest(name):
+                self.assertEqual(self.lines(**case)[0], [])
+
+    def test_the_correction_line_is_the_command_a_start_receipt_prints_and_only_where_it_is_taken(self):
+        from parent_next_directive import correction_command
+        command = correction_command("att-owner", str(self.jobs), agent_home=Path(T.__file__).resolve().parents[1])
+        self.assertIn("capability-route.py correct", command)
+        for taken in ({}, {"nodes": self.TEAM}, {"profile": "balanced"}, {"lines": None}):
+            self.assertEqual(self.lines(**taken)[1], [f"고칠 것이 나오면: {command} --message-file <글>"])
+        for refused in ({"route_plan": {"index": 0}}, {"parent_cycle_id": "cyc_x"}, {"nodes": [*self.SOLO, self.REVIEW]},
+                        {"capability": "unit", "nodes": [{"id": "unit", "unit": "qa/code-review", "dispatch_depth": 1}]}):
+            self.assertEqual(self.lines(**refused)[1], [])
+        with mock.patch("work_start.takes_correction", side_effect=OSError("lineage")):
+            review, correct = self.lines()
+        self.assertEqual((review, correct), (self.NOT_RUN, []))
+
+
+class SameModelReviewNoteTest(unittest.TestCase):
+    """The completion summary names a review that judged with its producer's model, and why."""
+
+    def _record(self, status, /, **meta):
+        meta.setdefault("worker_type", "review")
+        return SimpleNamespace(status=status,
+                               completion_metadata=lambda row=dict(meta): row)
+
+    def _notes(self, records):
+        view = SimpleNamespace(completion_related=lambda *_args: list(records))
+        request = SimpleNamespace(jobs="/nonexistent/jobs.log", owner_attempt_id="att-owner")
+        with mock.patch("dispatch_registry_cache.registry_view", return_value=view):
+            return T._same_model_reviews(request, {"route_id": "rt-x", "route_hash": "sha256:x"})
+
+    def test_latest_started_run_per_review_node_with_its_reason(self):
+        passed = {"note": "completed-marker", "failure_class": "pass"}
+        rows = [
+            self._record("done", route_node="impl-review", launch_started="1", model="sonnet",
+                         model_diversity="same-model", **passed),
+            self._record("done", route_node="impl-review", launch_started="1", model="haiku",
+                         model_diversity="rotated", **passed),
+            self._record("done", route_node="impl-review-alternative", launch_started="1", model="fable",
+                         model_diversity="same-model-selected", **passed),
+            self._record("done", route_node="test", launch_started="0", model="sonnet",
+                         model_diversity="same-model", **passed),
+            self._record("done", route_node="plan-check", launch_started="1", model="opus",
+                         model_diversity="same-model", **passed),
+            self._record("done", route_node="plan-check-alternative", launch_started="1", model="opus",
+                         model_diversity="same-model-unchecked", **passed),
+        ]
+        self.assertEqual(self._notes(rows), [("impl-review-alternative", "fable", "same-model-selected"),
+                                             ("plan-check", "opus", "same-model"),
+                                             ("plan-check-alternative", "opus", "same-model-unchecked")])
+        request = SimpleNamespace(jobs="/nonexistent/jobs.log", owner_attempt_id="att-owner")
+        with mock.patch("dispatch_registry_cache.registry_view", side_effect=OSError("unreadable")):
+            self.assertEqual(T._same_model_reviews(request, {"route_id": "rt-x"}), [])
+
+    def test_a_latest_run_without_a_verdict_is_not_named(self):
+        crashed = {"note": "dead-worker-fail", "failure_class": "fail"}
+        cases = {
+            "crash": [self._record("done", route_node="rev", launch_started="1", model="opus",
+                                   model_diversity="same-model", **crashed)],
+            "capacity": [self._record("done", route_node="rev", launch_started="1", model="opus",
+                                      model_diversity="same-model-selected",
+                                      note="usage-limit-pause", failure_class="fail")],
+            "running": [self._record("running", route_node="rev", launch_started="1", model="opus",
+                                     model_diversity="same-model", note="")],
+            "verdict-then-verdictless": [
+                self._record("done", route_node="rev", launch_started="1", model="opus",
+                             model_diversity="same-model", note="completed-marker", failure_class="pass"),
+                self._record("done", route_node="rev", launch_started="1", model="opus",
+                             model_diversity="same-model", **crashed),
+            ],
+        }
+        for name, rows in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self._notes(rows), [])
+
+    def test_damaged_conflicts_on_other_rows_do_not_hide_a_legit_review(self):
+        passed = {"note": "completed-marker", "failure_class": "pass"}
+        rows = [
+            # An unrelated node's latest row carries malformed conflict evidence.
+            self._record("done", route_node="other-review", launch_started="1", model="sonnet",
+                         model_diversity="rotated", terminal_conflicts_b64="!",
+                         note="completed-marker", failure_class="pass"),
+            # An already-replaced attempt of the legit node is damaged too; the
+            # latest started run judged, so the node is still named.
+            self._record("done", route_node="rev", launch_started="1", model="opus",
+                         model_diversity="same-model", terminal_conflicts_b64="!",
+                         note="dead-worker-fail", failure_class="fail"),
+            self._record("done", route_node="rev", launch_started="1", model="opus",
+                         model_diversity="same-model", **passed),
+            # A same-model candidate whose own conflicts field is damaged is
+            # excluded alone; its legit neighbour stays named.
+            self._record("done", route_node="rev-bad", launch_started="1", model="opus",
+                         model_diversity="same-model", terminal_conflicts_b64="!", **passed),
+        ]
+        self.assertEqual(self._notes(rows), [("rev", "opus", "same-model")])
+
+    def test_a_blocking_verdict_and_an_unstarted_retry_stay_named(self):
+        rows = [
+            self._record("done", route_node="rev-block", launch_started="1", model="opus",
+                         model_diversity="same-model", note="completed-review-blocking",
+                         failure_class="fail"),
+            self._record("done", route_node="rev-pass", launch_started="1", model="opus",
+                         model_diversity="same-model-unchecked", note="completed-marker",
+                         failure_class="pass"),
+            self._record("done", route_node="rev-pass", launch_started="0", model="opus",
+                         model_diversity="same-model", note="dead-worker-fail", failure_class="fail"),
+        ]
+        self.assertEqual(self._notes(rows), [("rev-block", "opus", "same-model"),
+                                             ("rev-pass", "opus", "same-model-unchecked")])
+
+
+class CarrierRecordApprovalTest(unittest.TestCase):
+    """A waiting carrier may create the completion record only once the result is approved.
+
+    The carriers of all three harnesses call `ensure_completion_record`, which reaches the
+    same `materialize_after_terminal_close` the close used. This pins, on a real route, commit
+    and producer fixture (settlement and admission are the real functions, only the process
+    fact and the stored evidence differ), that an unapproved owner result never becomes a
+    completion record, a claim or a body, however often the carrier asks; and that the
+    approved one becomes exactly one record.
+    """
+
+    NATIVE = OwnerTerminalPlacementReplayTest.NATIVE
+    KINDS = (("claude", "claude-parent-runtime"), ("codex", "codex-native-queue"),
+             ("opencode", "opencode-turn"))
+
+    def _owner(self, harness, kind):
+        import dispatch_completion_join as join
+        fixture = PRODUCER_FIXTURE.TerminalTransactionIntegrationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        route, path, jobs, owner, cycle, review, request = fixture._prepare_fixture(
+            harness, "autopilot-spec")
+        report = fixture.write_output(cycle, rel="owner-report.md", data=b"verified transaction report\n")
+        text = f"artifact: {report}\nverdict: PASS\nblocker: none"
+        log = jobs.parent / "owner.jsonl"
+        log.write_text("\n".join(json.dumps(r) for r in self.NATIVE[harness](text)) + "\n")
+        jobs.write_text(jobs.read_text().replace(
+            "worker_type=owner",
+            f"attempt_schema_version=2,worker_type=owner,log_file={log},workflow_completion=runtime-v1"))
+        lines = jobs.read_text().splitlines()
+        for index, line in enumerate(lines):
+            fields = line.split("\t")
+            meta = T.dispatch_contract.parse_registry_metadata(fields[5])
+            if meta.get("attempt_id") != owner:
+                continue
+            meta.update(execution_surface="registered-headless", transport="headless",
+                        fallback_hop="same-harness-headless", failure_class="pass",
+                        note="completed-supervisor", launch_outcome="reaped-before-publish",
+                        launch_claimed="1", parent_sid="fixture-parent",
+                        artifact_root=str(fixture.root), parent_completion_delivery=kind)
+            fields[5] = ",".join(f"{k}={v}" for k, v in meta.items())
+            lines[index] = "\t".join(fields)
+        jobs.write_text("\n".join(lines) + "\n")
+        self.assertTrue(T.dispatch_contract.close_attempt_row(jobs, owner, "completed-supervisor"))
+        row = join.exact_attempt_row(jobs, owner)
+        self.assertEqual(row.metadata["delivery_intent"], "1")
+        return fixture, route, jobs, owner, row.metadata
+
+    def _completion_records(self, jobs, meta):
+        """Completion records (not supervision notices) for the owner's delivery id."""
+        import dispatch_pending_delivery as pending
+        root = jobs.resolve().parent
+        record = pending.read(root, meta["parent_sid"], meta["delivery_id"])
+        return [] if record is None else [record]
+
+    def _supervision_notices(self, jobs):
+        found = []
+        for path in (jobs.resolve().parent / "pending-delivery").glob("*/*.json"):
+            record = json.loads(path.read_text())
+            if (record.get("receipt") or {}).get("kind") == "supervision":
+                found.append(path.name)
+        return sorted(found)
+
+    def _ask(self, jobs, owner, memo, times, start=0.0, step=400.0):
+        import dispatch_completion_join as join
+        outcome = None
+        for turn in range(times):
+            outcome = join.ensure_completion_record(
+                jobs, owner, memo, interval=5.0, now=start + turn * step)
+        return outcome
+
+    def test_unapproved_results_never_become_a_record_then_approval_makes_exactly_one(self):
+        from dispatch_contract_process import ProcessQuiescence
+        import dispatch_completion_join as join
+        route_module = owner_route_binding.ROUTE
+        live = ProcessQuiescence("live", "attempt-process-group-live")
+        for harness, kind in self.KINDS:
+            with self.subTest(parent=kind, held="live-process-group"):
+                fixture, route, jobs, owner, meta = self._owner(harness, kind)
+                memo = {}
+                with mock.patch.object(T.dispatch_contract, "attempt_process_quiescence",
+                                       return_value=live):
+                    outcome = self._ask(jobs, owner, memo, 6)
+                self.assertIsNone(outcome.path)
+                self.assertTrue(outcome.wait)
+                self.assertEqual(self._completion_records(jobs, meta), [])
+                self.assertEqual(
+                    sorted((jobs.resolve().parent / "pending-delivery").glob("*/*.claim*")), [])
+                # The process drains: the same row, asked again, yields exactly one record.
+                outcome = self._ask(jobs, owner, memo, 1, start=10_000.0)
+                self.assertIsNotNone(outcome.path, outcome)
+                self.assertEqual(len(self._completion_records(jobs, meta)), 1)
+                record = self._completion_records(jobs, meta)[0]
+                self.assertEqual(record["recipient_kind"], kind)
+                self.assertEqual(record["state"], "pending")
+                self.assertIsNone(record["claim_owner"])
+                again = self._ask(jobs, owner, memo, 3, start=20_000.0)
+                self.assertEqual(again.reason, "record-present")
+                self.assertEqual(len(self._completion_records(jobs, meta)), 1)
+            with self.subTest(parent=kind, held="marker-absent"):
+                fixture, route, jobs, owner, meta = self._owner(harness, kind)
+                completion = route_module.completion_dir(route["route_id"], jobs=jobs)
+                markers = sorted(completion.glob("*.json"))
+                self.assertTrue(markers)
+                for marker in markers:
+                    marker.unlink()
+                outcome = self._ask(jobs, owner, {}, 4)
+                self.assertIsNone(outcome.path)
+                self.assertEqual(self._completion_records(jobs, meta), [])
+            with self.subTest(parent=kind, held="other-attempt-bound"):
+                fixture, route, jobs, owner, meta = self._owner(harness, kind)
+                completion = route_module.completion_dir(route["route_id"], jobs=jobs)
+                for marker in sorted(completion.glob("*.json")):
+                    body = json.loads(marker.read_text())
+                    body["attempt_id"] = "att-some-other-attempt"
+                    marker.write_text(json.dumps(body))
+                outcome = self._ask(jobs, owner, {}, 4)
+                self.assertIsNone(outcome.path)
+                self.assertEqual(self._completion_records(jobs, meta), [])
+            with self.subTest(parent=kind, held="evidence-unreadable"):
+                fixture, route, jobs, owner, meta = self._owner(harness, kind)
+                with mock.patch.object(T, "_commit_state_path", side_effect=OSError("unreadable")):
+                    outcome = self._ask(jobs, owner, {}, 4)
+                self.assertIsNone(outcome.path)
+                self.assertEqual(self._completion_records(jobs, meta), [])
+
+    def test_repeated_asks_on_a_pending_owner_add_no_duplicate_side_effects(self):
+        from dispatch_contract_process import ProcessQuiescence
+        import dispatch_completion_join as join
+        live = ProcessQuiescence("live", "attempt-process-group-live")
+        fixture, route, jobs, owner, meta = self._owner("claude", "claude-parent-runtime")
+        root = jobs.resolve().parent
+        with mock.patch.object(T.dispatch_contract, "attempt_process_quiescence", return_value=live):
+            self._ask(jobs, owner, {}, 1)
+            notices = self._supervision_notices(jobs)
+            duties = sorted(path.name for path in (root / "peer-obligations").glob("**/*.json")) \
+                if (root / "peer-obligations").is_dir() else []
+            started = time.monotonic()
+            for turn in range(20):
+                join.materialize_after_terminal_close(jobs, owner)
+            per_call = (time.monotonic() - started) / 20
+            self.assertEqual(self._supervision_notices(jobs), notices)
+            after = sorted(path.name for path in (root / "peer-obligations").glob("**/*.json")) \
+                if (root / "peer-obligations").is_dir() else []
+            self.assertEqual(after, duties)
+        self.assertEqual(self._completion_records(jobs, meta), [])
+        print(f"carrier-record-approval: notices={len(notices)} duties={len(duties)} "
+              f"seconds-per-pending-call={per_call:.3f}")
+
+    def test_backoff_calls_the_creator_on_first_absence_on_change_and_after_the_wait(self):
+        from dispatch_contract_process import ProcessQuiescence
+        import dispatch_completion_join as join
+        live = ProcessQuiescence("live", "attempt-process-group-live")
+        fixture, route, jobs, owner, meta = self._owner("claude", "claude-parent-runtime")
+        calls = []
+        real = join.materialize_after_terminal_close
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        memo = {}
+        with mock.patch.object(T.dispatch_contract, "attempt_process_quiescence", return_value=live), \
+             mock.patch.object(join, "materialize_after_terminal_close", side_effect=counted):
+            # A first absence; asks inside the 5 s wait; then waits of 10 s, 20 s, 40 s, 80 s (capped at 300 s).
+            seen = []
+            for now in (0.0, 1.0, 4.0, 5.0, 6.0, 14.0, 15.0, 100.0, 400.0, 1000.0):
+                join.ensure_completion_record(jobs, owner, memo, interval=5.0, now=now)
+                seen.append(len(calls))
+        self.assertEqual(seen, [1, 1, 1, 2, 2, 2, 3, 4, 5, 6])
+        self.assertLessEqual(memo["backoff"], join.RECORD_WAIT_BACKOFF_CAP_SECONDS)
 
 
 if __name__ == "__main__":

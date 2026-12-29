@@ -552,7 +552,7 @@ def collect(sid: str, tid: str, *, budget_seconds: float, skip: set[str] = froze
     the native queue and prompt carriers keep them, so a Stop continuation never
     repeats one. Without that socket nothing else can reach the running turn, so
     such a completion is shown once per session and left pending, never ACKed:
-    the prompt carrier still shows it at the next prompt exactly as before. Its
+    the prompt carrier reads the same session record and does not repeat it. Its
     record is appended to ``shown``. A notice in the same root needs no
     turn binding and is still carried. Only records whose text fits
     ``max_chars`` whole are returned for ACK; the rest are handed back pending.
@@ -763,7 +763,9 @@ def stop(payload: dict, stream) -> int:
     module, watches = None, []
     # The reason is never cut: each part is sized so that every record and
     # watch row it names is whole, and only those are ACKed.
-    room = MAX_REASON_CHARS - len(STOP_HEADER)
+    from notice_text import text as notice_words
+    header = notice_words("notice.header.stop", STOP_HEADER)
+    room = MAX_REASON_CHARS - len(header)
     watch_block = ""
     try:
         module, watches = watch_receipts(sid, budget_seconds=1.5)
@@ -790,7 +792,7 @@ def stop(payload: dict, stream) -> int:
     if watch_block:
         parts.append(watch_block)
     if parts:
-        reason = "\n\n".join([STOP_HEADER, *parts])
+        reason = "\n\n".join([header, *parts])
         if _emit({"decision": "block", "reason": reason}, stream):
             with contextlib.suppress(Exception):
                 _settle_shown(sid, tid, batches, shown)

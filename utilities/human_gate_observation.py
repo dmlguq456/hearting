@@ -20,14 +20,14 @@ if str(ROOT / "utilities") not in sys.path:
 import frame_interview as FI
 import workflow_state as WS
 
-_CACHE_LIMIT = 2048
+_CACHE_LIMIT = 16384
 _JOURNAL_CACHE = OrderedDict()
 _JSON_CACHE = OrderedDict()
 _OBSERVATION_CACHE = OrderedDict()
 _GENERATION_CACHE = OrderedDict()
 _ROUTE_OUTCOME_CACHE = OrderedDict()
 _GENERATION_LIMIT = 2
-_ROUTE_CACHE_LIMIT = 2048
+_ROUTE_CACHE_LIMIT = 16384
 _OBSERVATION_META_KEYS = frozenset((
     "attempt_id", "worker_type", "automatic_retry_of", "replacement_original_attempt_id",
     "prior_attempt_id", "owner_route_file", "owner_route_id", "owner_route_hash",
@@ -284,6 +284,12 @@ def _record_epoch(value):
         return parsed.timestamp()
     except (ValueError, OverflowError):
         return None
+
+
+def gate_wait_id(route_id, gate, raised_at):
+    """Use the ledger raise time to name one instance of the gate on the board."""
+    since = _record_epoch(raised_at)
+    return f"S2:{route_id}:{gate}:{int(since * 1000)}" if since is not None else None
 
 
 def _tail_json_records(path):
@@ -715,7 +721,7 @@ def _waits_for(route_key, raw_record, route_record, outcome, path, ledger_root):
     return _compute_waits(route_key, raw_record, route_record, outcome, path, ledger_root)
 
 
-def _session_liveness_probe():
+def _session_liveness_probe(*, read_context=None):
     """One pass's owner observation: ``live`` / ``ended`` / ``unknown`` per session.
 
     Reuses Fleet's shared session-end proof (``collectors.steward.session_liveness``),
@@ -736,7 +742,8 @@ def _session_liveness_probe():
                     # Its registry fallback probes a recorded pid with a signal;
                     # from another PID namespace an absent pid proves nothing.
                     state["host"] = procscan.initial_pid_namespace()
-                    state["observation"] = steward.end_observation()
+                    state["observation"] = (steward.end_observation() if read_context is None else
+                                            read_context.end_observation(steward.end_observation))
                 if not state["host"]:
                     seen[key] = "unknown"
                     return seen[key]
@@ -753,7 +760,8 @@ def _owner_state(item, liveness):
 
     S2/S3 owners are already the end of the recorded handover lineage
     (``effective_parent``); ``none`` therefore means the proven-ended owner has no
-    successor. S1/S4 belong to the exact native session that asked."""
+    successor. S4's registered questions go the same way (``message_holder``); S1 and S4 marks
+    belong to the exact native session that asked."""
     if item.get("owner_state") in ("live", "successor", "none", "unknown"):
         return item["owner_state"]
     owner = item.get("owner") or {}
@@ -766,6 +774,50 @@ def _owner_state(item, liveness):
     if observed == "live":
         return "successor" if item.get("registered_owner") else "live"
     return "unknown"
+
+
+def _signal_wait(record, holder):
+    message = record.get("mode") == "message"
+    asker = (record.get("harness"), record.get("session_id"))
+    return {"id": record["id"], "source": "S4", "kind": "message" if message else "decision",
+            "question": None if message else record.get("question"), "choices": [], "recommendation": None,
+            "route_id": None, "route_hash": None, "attempt_id": None, "gate_id": None,
+            "since": record["since"], "owner": dict(zip(("harness", "session_id"), holder or asker),
+                                                     seat_key=record.get("seat_key")),
+            "registered_owner": (dict(zip(("harness", "session_id"), asker)) if holder and holder != asker else None),
+            **({} if holder else {"owner_state": "unknown"}),
+            "attribution": "exact", "stale": bool(record.get("stale"))}
+
+
+def _classify_wait(item, now, liveness):
+    from human_wait_state import wait_fold
+
+    try:
+        if now - float(item.get("since", now)) < 0:
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    item["owner_state"] = _owner_state(item, liveness)
+    item["fold"] = wait_fold(item["since"], now, owner_state=item["owner_state"])
+    item["stale"] = item["fold"] is not None
+    if not item.get("registered_owner"):
+        item.pop("registered_owner", None)
+    return item
+
+
+def reobserve_message_waits(signals, *, now, owner_liveness=None):
+    """Apply the collection's wait judgment to exact sources from an expired board."""
+    from human_wait_state import signals_with_holders
+
+    liveness = owner_liveness or _session_liveness_probe()
+    items = []
+    for record, holder in signals_with_holders(signals=signals, liveness=liveness):
+        if holder is None:  # An unreadable lineage supplies no current row in a partial publication.
+            continue
+        item = _classify_wait(_signal_wait(record, holder), now, liveness)
+        if item is not None:
+            items.append(item)
+    return items
 
 
 def _registered_owner(meta, harness, session_id):
@@ -956,14 +1008,9 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
         if only_source in ("S2", "S3"):
             raise _SkipSource
         import human_wait_state
-        for record in human_wait_state.read_signals(now=instant, health=health):
-            message = record.get("mode") == "message"
-            add({"id": record["id"], "source": "S4", "kind": "message" if message else "decision",
-                 "question": None if message else record.get("question"), "choices": [], "recommendation": None,
-                 "route_id": None, "route_hash": None, "attempt_id": None, "gate_id": None,
-                 "since": record["since"], "owner": {"harness": record.get("harness"),
-                 "session_id": record.get("session_id"), "seat_key": record.get("seat_key")},
-                 "attribution": "exact", "stale": bool(record.get("stale"))})
+        # A registered question goes on with its seat once the session that asked it has ended.
+        for record, holder in human_wait_state.signals_with_holders(now=instant, health=health, liveness=liveness):
+            add(_signal_wait(record, holder))
     except _SkipSource:
         pass
     except Exception as exc:
@@ -1141,14 +1188,18 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
                             watched.discard(route_key)
                         for wait in waits:
                             if meta is None:
-                                meta = row.completion_metadata()
-                            parent_sid = meta.get("parent_sid")
-                            parent_harness = meta.get("parent_harness")
+                                meta = asked = row.completion_metadata()
+                                if meta.get("dispatch_depth") == "2":
+                                    # A stage's row has no session of its own: whoever holds its owner is asked.
+                                    owner_row, _error = view.completion_attempt(meta.get("parent_attempt_id"))
+                                    asked = owner_row.completion_metadata() if owner_row else meta
+                            parent_sid = asked.get("parent_sid")
+                            parent_harness = asked.get("parent_harness")
                             lineage_read = effective_parent is not None
                             if lineage_read:
                                 try:
-                                    parent_sid = effective_parent(meta, path, read_context=read_context)
-                                    parent_harness = effective_parent_harness(meta, path,
+                                    parent_sid = effective_parent(asked, path, read_context=read_context)
+                                    parent_harness = effective_parent_harness(asked, path,
                                                                               read_context=read_context)
                                 except Exception:
                                     lineage_read = False
@@ -1158,15 +1209,14 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
                             question, choices, recommendation = (
                                 _frame_question_detail(route_record, path, wait["gate_id"])
                                 if wait["gate_id"] == "frame-review" else (None, [], None))
-                            add({"id": "S2:" + route_id + ":" + wait["gate_id"] + ":" +
-                                 str(int(wait["waiting_since"] * 1000)),
+                            add({"id": gate_wait_id(route_id, wait["gate_id"], since),
                                  "source": "S2", "kind": wait["kind"], "question": question,
                                  "choices": choices, "recommendation": recommendation, "route_id": route_id,
                                  "route_hash": route_digest, "attempt_id": meta.get("attempt_id"),
                                  "gate_id": wait["gate_id"], "since": since,
                                  "owner": {"harness": parent_harness or None,
                                            "session_id": parent_sid or None},
-                                 "registered_owner": _registered_owner(meta, parent_harness, parent_sid),
+                                 "registered_owner": _registered_owner(asked, parent_harness, parent_sid),
                                  "cwd": route_record.get("cwd"),
                                  **({} if lineage_read else {"owner_state": "unknown"}),
                                  "attribution": "lineage" if parent_sid and parent_harness else "unattributed"})
@@ -1199,18 +1249,9 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
 
     retained = []
     for item in items:
-        try:
-            if instant - float(item.get("since", instant)) < 0:
-                continue
-        except (TypeError, ValueError, OverflowError):
-            continue
-        item["owner_state"] = _owner_state(item, liveness)
-        item["fold"] = human_wait_state.wait_fold(item["since"], instant,
-                                                  owner_state=item["owner_state"])
-        item["stale"] = item["fold"] is not None
-        if not item.get("registered_owner"):
-            item.pop("registered_owner", None)
-        retained.append(item)
+        classified = _classify_wait(item, instant, liveness)
+        if classified is not None:
+            retained.append(classified)
     items = retained
     by_session = defaultdict(list)
     for item in items:

@@ -149,8 +149,10 @@ class StewardCheckLabTest(CheckBase):
         self.addCleanup(board.clear_cache)
         self.root = self.fixture.make_root()
         self.now = fixture.NOW
-        self.fixture.register(self.root, {"groups": [fixture.group_spec()], "conditions": [
-            {"display_name": name, "group": "AMI 가변 화자 개선", "refs": {"runs": [{"run_id": rid}]}}
+        group = fixture.group_spec()
+        self.group_name = group["display_name"]
+        self.fixture.register(self.root, {"groups": [group], "conditions": [
+            {"display_name": name, "group": self.group_name, "refs": {"runs": [{"run_id": rid}]}}
             for name, rid in (("작은 모델", "small"), ("큰 모델", "large"))]})
         self.write_run("small", 20.0)
         self.write_run("large", 21.0)
@@ -200,7 +202,7 @@ class StewardCheckLabTest(CheckBase):
                 self.assertEqual(self.notify.call_count, before + 1)
                 notice = self.notice()
                 self.assertIn("LAB: 미확인 1·이름 없음 0·실패 0·정체 0", notice["text"])
-                self.assertIn("지금 볼 것: AMI 가변 화자 개선 — 작은 모델", notice["text"])
+                self.assertIn(f"지금 볼 것: {self.group_name} — 작은 모델", notice["text"])
                 self.assertNotIn("20.4", notice["text"])
                 ack()
                 step(T0 + 3 * INTERVAL + 200)
@@ -418,7 +420,7 @@ class StewardCheckLabTest(CheckBase):
         self.register()
         self.step(T0 + INTERVAL)
         self.assertIn("이름 없음 1", self.notice()["text"])
-        self.assertIn("지금 볼 것: AMI 가변 화자 개선 — 작은 모델", self.notice()["text"])
+        self.assertIn(f"지금 볼 것: {self.group_name} — 작은 모델", self.notice()["text"])
         self.write_run("unlinked-two", 11.0)
         after = REAL_OBSERVE(HARNESS, SID)
         self.assertEqual(SC._signature("tidy-and-release", seen), SC._signature("tidy-and-release", after))
@@ -732,6 +734,55 @@ class StewardCheckUnresolvedTest(CheckBase):
 class StewardCheckRemainingWorkTest(CheckBase):
     """Remaining work turns a quiet check into concrete next actions, never a release."""
 
+    def test_manual_and_periodic_actions_agree_after_42_minutes_waiting(self):
+        self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0,
+                     "open_work": ["#1425 review"]}
+        self.register()
+        observation = dict(self.obs())
+        observation["waiting_since"] = {"sid-e7": T0 + INTERVAL - 42 * 60}
+        self.store.update(self.duty()["id"], observation=observation)
+        self.step(T0 + INTERVAL)
+        sent = self.notice()
+        expected = ("open: #1425 review → one-off: start a route · ongoing duty: "
+                    "give it to a waiting window ([e7] 42 min)")
+        self.assertEqual(sent["required_action"], "assign-next")
+        self.assertIn(expected, sent["text"])
+        manual = self.check(T0 + INTERVAL)
+        self.assertIn("next=" + expected + "\n", manual)
+        self.assertEqual(manual.count("next=open: #1425 review"), 1)
+
+    def test_periodic_check_reminder_includes_both_work_paths(self):
+        self.seen = {"targets": [target("e7", state="working")], "pending_messages": 0,
+                     "open_work": []}
+        self.register()
+        self.step(T0 + INTERVAL)
+        sent = self.notice()
+        self.assertEqual(sent["required_action"], "run-steward-check")
+        self.assertIn("Start a route for one-off work", sent["text"])
+        self.assertIn("give ongoing duties to waiting windows", sent["text"])
+        self.assertNotIn("assign open work to waiting targets", sent["text"])
+        self.assertIn("does not mean nothing remains", sent["text"])
+
+    def test_open_work_options_use_each_eligible_window_once_in_wait_order(self):
+        targets = [target("new", state="idle"), target("old", state="idle"),
+                   dict(target("busy", state="idle"), route_running=True),
+                   dict(target("queued", state="idle"), owed=1)]
+        seen = {"targets": targets, "pending_messages": 0,
+                "open_work": ["one", "two", "three"]}
+        actions = SC.next_actions(seen, {"sid-old": T0 - 7200, "sid-new": T0 - 60}, T0)
+        self.assertEqual(actions, [
+            "open: one → one-off: start a route · ongoing duty: give it to a waiting window ([old] 120 min)",
+            "open: two → one-off: start a route · ongoing duty: give it to a waiting window ([new] 1 min)",
+            "open: three → one-off: start a route",
+        ])
+
+    def test_headline_truncation_and_conditional_options_do_not_depend_on_title(self):
+        headline = "x" * 90
+        seen = {"targets": [target("a", state="idle")], "pending_messages": 0,
+                "open_work": [headline]}
+        self.assertEqual(SC.next_actions(seen, {}, T0), [
+            f"open: {'x' * 69}… → one-off: start a route · ongoing duty: give it to a waiting window ([a])"])
+
     def assert_no_stop_advice(self, text):
         for phrase in ("start no new work", "Start no new work", "steward off"):
             self.assertNotIn(phrase, text)
@@ -746,7 +797,7 @@ class StewardCheckRemainingWorkTest(CheckBase):
         self.step(T0 + 60 + INTERVAL)
         sent = self.notice()
         self.assertEqual(sent["required_action"], "assign-next")
-        self.assertIn("[e7] waiting 120 min · #1425 review → assign now", sent["text"])
+        self.assertIn("open: #1425 review → one-off: start a route · ongoing duty: give it to a waiting window ([e7] 120 min)", sent["text"])
         self.assert_no_stop_advice(sent["text"])
         self.assertLessEqual(len(sent["text"]), session_notice.MAX_TEXT)
 
@@ -756,7 +807,7 @@ class StewardCheckRemainingWorkTest(CheckBase):
         self.step(T0 + INTERVAL)
         sent = self.notice()
         self.assertEqual(sent["required_action"], "assign-next")
-        self.assertIn("open: fix steward wording → assign or do now", sent["text"])
+        self.assertIn("open: fix steward wording → one-off: start a route", sent["text"])
         self.assert_no_stop_advice(sent["text"])
 
     def test_finished_targets_with_open_work_get_the_work_not_a_tidy(self):
@@ -766,7 +817,7 @@ class StewardCheckRemainingWorkTest(CheckBase):
         self.step(T0 + INTERVAL)
         sent = self.notice()
         self.assertEqual(sent["required_action"], "assign-next")
-        self.assertIn("[a] waiting · next slice → assign now", sent["text"])
+        self.assertIn("open: next slice → one-off: start a route · ongoing duty: give it to a waiting window ([a])", sent["text"])
         self.assertNotIn("[b]", sent["text"])  # an ended session gets no assignment
         self.assert_no_stop_advice(sent["text"])
 
@@ -797,7 +848,7 @@ class StewardCheckRemainingWorkTest(CheckBase):
         self.step(T0 + INTERVAL)
         sent = self.notice()
         self.assertEqual(sent["required_action"], "assign-next")
-        self.assertIn("open: next slice → assign or do now", sent["text"])
+        self.assertIn("open: next slice → one-off: start a route", sent["text"])
         self.assertNotIn("queued, not yet delivered", sent["text"])
 
     def test_remaining_work_is_sent_again_every_interval(self):
@@ -818,14 +869,14 @@ class StewardCheckRemainingWorkTest(CheckBase):
         text = self.notice()["text"]
         self.assertLessEqual(len(text), session_notice.MAX_TEXT)
         self.assertIn("more", text)
-        self.assertIn("→ assign now", text)
+        self.assertIn("→ one-off: start a route", text)
 
     def test_cmd_check_prints_next_actions_and_no_release_hint(self):
         self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0,
                      "open_work": ["#1425 review"]}
         self.register()
         out = self.check(T0 + 10)
-        self.assertIn("next=[e7] waiting · #1425 review → assign now", out)
+        self.assertIn("next=open: #1425 review → one-off: start a route · ongoing duty: give it to a waiting window ([e7])", out)
         self.assertIn("open_work=1", out)
         self.assertIn("hint=do the next actions now", out)
         self.assertNotIn("steward off", out)
@@ -834,7 +885,7 @@ class StewardCheckRemainingWorkTest(CheckBase):
         self.seen = {"targets": [], "pending_messages": 0, "open_work": ["#1425 review"]}
         self.register()
         out = self.check(T0 + 10)
-        self.assertIn("next=open: #1425 review → assign or do now", out)
+        self.assertIn("next=open: #1425 review → one-off: start a route", out)
         self.assertNotIn("steward off", out)
 
     def test_nothing_remaining_still_releases(self):
@@ -848,6 +899,51 @@ class StewardCheckRemainingWorkTest(CheckBase):
                      SC.TEXT_ASSIGN_NEXT):
             self.assertNotIn("no new work", text.lower())
         self.assertIn("does not mean nothing remains", SC.TEXT_RUN_CHECK)
+
+
+class StewardCheckWaitingTurnTest(unittest.TestCase):
+    """A target whose last turn changed between observations worked in between: its
+    wait restarts at the later observation. An unchanged or missing mark keeps the
+    earlier start (older observations recorded no mark at all)."""
+
+    @staticmethod
+    def waiting(sid="sid-a", mark="turn-1"):
+        return {"name": "a", "harness": "claude", "session_id": sid,
+                "state": "idle", "liveness": "live", "turn_mark": mark}
+
+    def test_unchanged_mark_keeps_the_first_start(self):
+        first, marks = SC._track_waiting({}, [self.waiting()], 1000.0)
+        again, again_marks = SC._track_waiting(first, [self.waiting()], 1600.0, marks)
+        self.assertEqual(again, {"sid-a": 1000.0})
+        self.assertEqual(again_marks, marks)
+
+    def test_changed_mark_restarts_the_wait_at_this_observation(self):
+        first, marks = SC._track_waiting({}, [self.waiting()], 1000.0)
+        again, _ = SC._track_waiting(first, [self.waiting(mark="turn-2")], 1600.0, marks)
+        self.assertEqual(again, {"sid-a": 1600.0})
+
+    def test_missing_marks_keep_the_earlier_start(self):
+        first, marks = SC._track_waiting({"sid-a": 1000.0}, [self.waiting(mark=None)], 1600.0, {})
+        self.assertEqual(first, {"sid-a": 1000.0})
+        self.assertEqual(marks, {})
+        first, marks = SC._track_waiting(first, [self.waiting()], 2200.0, marks)
+        self.assertEqual(first, {"sid-a": 1000.0}, "a mark appearing later is not a change")
+        first, _ = SC._track_waiting(first, [self.waiting(mark=None)], 2800.0, marks)
+        self.assertEqual(first, {"sid-a": 1000.0}, "a mark going missing is not a change")
+
+    def test_the_stored_binding_is_not_the_mark(self):
+        _, marks = SC._track_waiting({}, [self.waiting(mark="secret-turn-value")], 1000.0)
+        self.assertNotIn("secret-turn-value", str(marks))
+        self.assertEqual(marks["sid-a"], SC._turn_binding("secret-turn-value"))
+        self.assertEqual(len(marks["sid-a"]), 12)
+
+    def test_a_target_that_resumed_work_drops_out_with_its_mark(self):
+        first, marks = SC._track_waiting({}, [self.waiting()], 1000.0)
+        working = dict(self.waiting(mark="turn-2"), state="working")
+        gone, gone_marks = SC._track_waiting(first, [working], 1600.0, marks)
+        self.assertEqual((gone, gone_marks), ({}, {}))
+        back, _ = SC._track_waiting(gone, [self.waiting(mark="turn-2")], 2200.0, gone_marks)
+        self.assertEqual(back, {"sid-a": 2200.0})
 
 
 class StewardCheckOpenWorkSourceTest(unittest.TestCase):
@@ -866,6 +962,37 @@ class StewardCheckOpenWorkSourceTest(unittest.TestCase):
                 mock.patch.object(session_work, "observe", observed):
             self.assertEqual(SC._open_work("claude", SID), (["#1425 review"], []))
         observed.assert_called_once_with("/repo/wt")
+
+    def test_another_sessions_obligation_is_not_offered_here(self):
+        # An obligation record names its maker session in its entities. Another
+        # session's record is not this steward's work, whether that session lives
+        # or has ended; its own and makerless records stay, and a non-obligation
+        # record is never filtered this way.
+        holder = SimpleNamespace(harness="claude", session_id=SID, cwd="/repo/wt")
+        other = SimpleNamespace(harness="claude", session_id="sid-steward-B", cwd="/repo/wt")
+        ended = SimpleNamespace(harness="codex", session_id="sid-steward-C", cwd="/repo/wt")
+        unknown = SimpleNamespace(harness="codex", session_id="sid-steward-D", cwd="/repo/wt")
+        collector = SimpleNamespace(
+            _registry_sessions=lambda: [holder, other, ended, unknown],
+            _session_keys=lambda row: {(row.harness, row.session_id)},
+            _repository_key=lambda cwd: "/repo/.git" if cwd == "/repo/wt" else None)
+        from fleet import session_work
+        rows = [
+            {"type": "unresolved-obligation", "headline": "other live", "entities": ["sid-steward-B"]},
+            {"type": "unresolved-obligation", "headline": "own", "entities": [SID]},
+            {"type": "unresolved-obligation", "headline": "ended maker", "entities": ["sid-steward-C"]},
+            {"type": "unresolved-obligation", "headline": "unknown maker", "entities": ["sid-steward-D"]},
+            {"type": "unresolved-obligation", "headline": "no maker", "entities": []},
+            {"type": "backlog", "headline": "backlog by other", "entities": ["sid-steward-B"]},
+        ]
+        liveness = {"sid-steward-B": "live", "sid-steward-C": "ended", "sid-steward-D": "unknown"}
+        with mock.patch.object(SC, "_collector", return_value=collector), \
+                mock.patch.object(session_work, "observe", return_value=(rows, [])), \
+                mock.patch("dispatch_seat_handover.session_successor", return_value=("", "")), \
+                mock.patch.object(SC, "_session_liveness",
+                                  side_effect=lambda h, s, agents=None, observation=None: liveness.get(s, "unknown")):
+            work, decisions = SC._open_work("claude", SID)
+        self.assertEqual(work, ["own", "no maker", "backlog by other"])
 
     def test_unknown_or_ambiguous_cwd_reads_no_backlog(self):
         rows = [SimpleNamespace(harness="claude", session_id=SID, cwd="/a"),
@@ -893,6 +1020,75 @@ class StewardCheckOpenWorkSourceTest(unittest.TestCase):
         self.assertEqual(seen["targets"][0]["owed"], 1)
         self.assertEqual(seen["pending_messages"], 0)
         self.assertEqual(seen["open_work"], ["w"])
+
+
+class StewardCheckPrebootUnfinishedTest(CheckBase):
+    """Work started before the current boot and never finished, in one bundle line."""
+
+    def _bundle(self, rows, identities):
+        # A fake cached registry view: parent-filtered records, latest row per attempt.
+        # `dispatch_supervision._rows` (the whole-registry re-read) must stay unused.
+        import resource_run_registry as registry
+        records = [SimpleNamespace(status=status, completion_metadata=lambda m=meta: dict(m))
+                   for status, meta in rows.values()]
+        view = SimpleNamespace(
+            completeness_reason=None, record_count=len(records),
+            completion_parent_records=lambda sid: tuple(
+                r for r in records if r.completion_metadata().get("parent_sid") == sid),
+            handover_attempt=lambda aid: rows.get(aid))
+        with mock.patch.object(SC, "_registry_view", return_value=view), \
+                mock.patch.object(registry, "recorded_governor_identity",
+                                  side_effect=lambda meta: identities.get(meta.get("attempt_id"))), \
+                mock.patch.object(registry, "previous_boot_evidence",
+                                  side_effect=lambda ident: {"previous_boot_id": "old"} if ident == "old-boot" else None), \
+                mock.patch("dispatch_supervision._rows", side_effect=AssertionError("whole-registry re-read")):
+            return SC._preboot_unfinished(SID)
+
+    def _meta(self, aid, **extra):
+        return {"attempt_id": aid, "parent_sid": SID, "route_id": "rt-" + aid[4:],
+                "route_file": f"/routes/{aid}.json", **extra}
+
+    def test_an_old_boot_open_attempt_is_the_interrupted_one(self):
+        rows = {"att-old": ("open", self._meta("att-old"))}
+        interrupted, unknown = self._bundle(rows, {"att-old": "old-boot"})
+        self.assertEqual(interrupted, [{"attempt_id": "att-old", "route_id": "rt-old",
+                                        "route_file": "/routes/att-old.json"}])
+        self.assertEqual(unknown, 0)
+
+    def test_a_current_boot_open_attempt_is_not_interrupted(self):
+        rows = {"att-new": ("open", self._meta("att-new"))}
+        interrupted, unknown = self._bundle(rows, {"att-new": "same-boot"})
+        self.assertEqual((interrupted, unknown), ([], 0))
+
+    def test_a_finished_attempt_is_never_interrupted(self):
+        rows = {"att-done": ("done", self._meta("att-done"))}
+        interrupted, unknown = self._bundle(rows, {"att-done": "old-boot"})
+        self.assertEqual((interrupted, unknown), ([], 0))
+
+    def test_an_identity_less_open_attempt_counts_as_unknown(self):
+        rows = {"att-legacy": ("open", self._meta("att-legacy"))}
+        interrupted, unknown = self._bundle(rows, {})
+        self.assertEqual((interrupted, unknown), ([], 1))
+
+    def test_another_sessions_interrupted_attempt_is_not_this_check_bundle(self):
+        rows = {"att-old": ("open", self._meta("att-old"))}
+        rows["att-other"] = ("open", self._meta("att-other", parent_sid="sid-other"))
+        interrupted, unknown = self._bundle(rows, {"att-old": "old-boot", "att-other": "old-boot"})
+        self.assertEqual([item["attempt_id"] for item in interrupted], ["att-old"])
+        self.assertEqual(unknown, 0)
+
+    def test_the_bundle_line_appears_only_when_something_was_interrupted(self):
+        base = {"targets": [], "pending_messages": 0, "open_work": [], "user_decisions": []}
+        bundle = {"attempts": [{"attempt_id": "att-old", "route_id": "rt-old",
+                                 "route_file": "/routes/att-old.json"}], "unknown": 2}
+        line = next(action for action in SC.next_actions({**base, "preboot_unfinished": bundle}, {}, T0)
+                    if "interrupted by reboot" in action)
+        self.assertIn("att-old", line)
+        self.assertIn("unknown boot 2", line)
+        self.assertIn("capability-route.py start --route /routes/att-old.json", line)
+        self.assertIn("capability-route.py close --route /routes/att-old.json", line)
+        self.assertTrue(SC._remaining({**base, "preboot_unfinished": bundle}))
+        self.assertFalse(SC._remaining({**base, "preboot_unfinished": None}))
 
 
 class StewardCheckPeerRequestCountTest(CheckBase):
@@ -924,9 +1120,10 @@ class StewardCheckPeerRequestCountTest(CheckBase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def row(self, harness, sid, *, sender="runtime", state="pending", receipt=None, text="x"):
+    def row(self, harness, sid, *, sender="runtime", state="pending", receipt=None, text="x",
+            refs=()):
         binding = ({"schema": "session-notice-runtime-v1"} if sender == "runtime" else None)
-        row = {"ref": f"{len(self.rows):032x}", "state": state, "text": text,
+        row = {"ref": f"{len(self.rows):032x}", "state": state, "text": text, "refs": list(refs),
                "from": {"harness": sender, "session_id": None if sender == "runtime" else "sid-other"},
                "to": {"harness": harness, "session_id": sid},
                "receipt": receipt or self.RECEIPTS[harness], "producer_binding": binding}
@@ -991,6 +1188,65 @@ class StewardCheckPeerRequestCountTest(CheckBase):
         with mock.patch.object(SC, "_session_liveness", return_value="live"):
             seen = REAL_OBSERVE("claude", SID)
         self.assertEqual(seen["targets"][0]["owed"], 1)
+
+    def test_sender_delay_notices_are_not_peer_requests(self):
+        # The automatic "[notice] … is still pending delivery" tells the holder its
+        # own sent message has not arrived yet; the original recipient is recorded
+        # as its sender, so it must not count as a request received.
+        for harness in self.RECEIPTS:
+            with self.subTest(harness=harness):
+                self.rows.clear()
+                orig = "a" * 32
+                delay_text = ("[notice] Your peer message ref %s is still pending "
+                              "delivery; it was sent at 2026-12-07 18:00 UTC." % orig)
+                self.row(harness, SID, text="route completion")
+                self.row(harness, SID, sender="codex" if harness != "codex" else "claude",
+                         text=delay_text, refs=["delay-notice:" + orig, orig],
+                         receipt="sender-delay-notice")
+                # Body shape alone (no delay ref/receipt) is the same notice.
+                self.row(harness, SID, sender="codex" if harness != "codex" else "claude",
+                         text=delay_text)
+                seen = REAL_OBSERVE(harness, SID)
+                self.assertEqual(seen["pending_messages"], 0)
+                self.assertFalse(SC._remaining(seen))
+                self.assertNotIn("queued for you", " ".join(SC.next_actions(seen, {}, T0)))
+                expected = 1
+                if harness == "codex":
+                    # A held genuine request still counts, but a held delay notice
+                    # (its receipt rewritten by the delivery attempt) does not.
+                    self.row("codex", SID, sender="claude", state="queued",
+                             receipt="native-queue-held-interrupted:draft",
+                             text="held request")
+                    expected += 1
+                    self.row("codex", SID, sender="claude", state="queued",
+                             receipt="native-queue-held-interrupted:draft",
+                             text=delay_text, refs=["delay-notice:" + orig, orig])
+                self.row(harness, SID, sender="claude", text="please review")
+                seen = REAL_OBSERVE(harness, SID)
+                self.assertEqual(seen["pending_messages"], expected)
+                self.assertIn("%d peer request(s) queued for you" % expected,
+                              " ".join(SC.next_actions(seen, {}, T0)))
+
+
+    def test_a_superseded_revision_row_of_a_finished_request_does_not_count(self):
+        # The stale first-revision row of a request that later went final (and of a
+        # cancelled one) is not a queued request; the live latest revision and a
+        # single-revision request still count. `peer_request.withdrawn` is the
+        # delivery side's same judgment, stubbed here by row identity.
+        import peer_request
+        stale = self.row("claude", SID, sender="codex", text="rev1",
+                         refs=["peer-request:rq-stale:1:request"])
+        cancelled = self.row("claude", SID, sender="codex", text="cancelled",
+                             refs=["peer-request:rq-cancelled:1:request"])
+        self.row("claude", SID, sender="codex", text="rev2 live",
+                 refs=["peer-request:rq-live:2:request"])
+        self.row("claude", SID, sender="codex", text="only revision",
+                 refs=["peer-request:rq-one:1:request"])
+        stale_ids = {id(stale), id(cancelled)}
+        with mock.patch.object(peer_request, "withdrawn",
+                               side_effect=lambda row: id(row) in stale_ids):
+            seen = REAL_OBSERVE("claude", SID)
+        self.assertEqual(seen["pending_messages"], 2)
 
 
 class StewardCheckOwnTargetsTest(CheckBase):
@@ -1199,6 +1455,240 @@ class StewardCheckRetireTest(CheckBase):
         self.assertIsNone(SC.settle_session(HARNESS, SID, reason="role-released", store=self.store))
 
 
+class StewardCheckChosenAgainTest(CheckBase):
+    """Scene 11: when the steward chooses its targets again (`chose_again`, called under the grant's
+    or the release's locks, joined after them), a check notice still pending is taken back.
+
+    The notice goes through the real carrier; delivery checks nothing of the targets."""
+
+    def chose_again(self, **where):
+        """Under the choice's locks, then joined after them, as `grant_steward` and the release do."""
+        worker = SC.chose_again(HARNESS, SID, **where)
+        if worker is not None:
+            worker.join(5)
+        return worker
+
+    def delivered(self):
+        claimed, _count = sweep.sweep_deliver(self.tmp, CARRIER, SID)
+        sweep.ack_delivered(self.tmp, SID, claimed, acked_by="test")
+        return len(claimed)
+
+    def test_a_pending_notice_is_taken_back_and_one_current_notice_follows(self):
+        """Live or finished targets: the old notice is rejected at once (the carrier never hands it
+        over), the runner's next pass unsends it and counts from then, the next due check sends one,
+        and a quiet role then stays quiet."""
+        for state in ("working", "done"):
+            with self.subTest(state=state):
+                self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
+                SC._THROTTLE.clear()
+                self.notify.reset_mock()
+                self.seen = {"targets": [target(state=state)], "pending_messages": 0}
+                self.register()
+                self.step(T0 + INTERVAL)
+                record = self.record()
+                self.chose_again()
+                self.assertEqual(SC._notice_record(SID, record["delivery_id"])["state"], "rejected")
+                self.assertEqual(self.delivered(), 0)
+                self.chose_again()  # nothing pending now: nothing more
+                self.assertEqual(SC._notice_record(SID, record["delivery_id"])["state"], "rejected")
+                observation = self.step(T0 + INTERVAL + 100)["observation"]
+                self.assertEqual((observation["phase"], observation["reason"], observation["anchor"]),
+                                 ("scheduled", "notice-rejected", T0 + INTERVAL + 100))
+                self.step(T0 + 2 * INTERVAL + 99)
+                self.assertEqual(self.notify.call_count, 1)
+                self.step(T0 + 2 * INTERVAL + 100)
+                self.assertEqual((self.notify.call_count, self.delivered()), (2, 1))
+                self.step(T0 + 2 * INTERVAL + 200)
+                self.step(T0 + 3 * INTERVAL + 300)
+                self.assertEqual(self.notify.call_count, 2 if state == "done" else 3)
+
+    def test_a_notice_already_out_is_left_to_the_carrier(self):
+        """A quiet role's tidy notice that also announces a new LAB run is claimed and sent
+        (`sent-ambiguous`) when the steward chooses again: nothing is taken back. Received, it
+        keeps what it marked sent: no second tidy notice and no run announced again."""
+        self.seen = {"targets": [target(state="done")], "pending_messages": 0}
+        with mock.patch.object(SC, "_lab_summary", side_effect=lambda seen, notified: ("LAB: 1", "", {"r-new": 1})):
+            for out in ("claimed", "sent-ambiguous"):
+                with self.subTest(out=out):
+                    self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
+                    SC._THROTTLE.clear()
+                    self.notify.reset_mock()
+                    self.register()
+                    self.step(T0 + INTERVAL)
+                    delivery_id = self.obs()["notice_delivery_id"]
+                    pending_delivery.claim(self.tmp, SID, delivery_id, claim_owner="hook", lease_seconds=3600)
+                    if out == "sent-ambiguous":
+                        pending_delivery.mark_sent_ambiguous(self.tmp, SID, delivery_id, claim_owner="hook")
+                    self.chose_again()
+                    self.assertEqual((self.obs()["phase"], pending_delivery.read(self.tmp, SID, delivery_id)["state"]),
+                                     ("notified", out))
+                    pending_delivery.ack(self.tmp, SID, delivery_id, acked_by="transcript")
+                    self.assertEqual(self.step(T0 + INTERVAL + 100)["observation"]["reason"], "notice-acked")
+                    for index in (1, 2, 3):
+                        self.step(T0 + INTERVAL + 100 + index * (INTERVAL + 10))
+                    self.assertEqual((self.notify.call_count, self.obs()["reason"]), (1, "quiet-no-change"))
+
+    def test_a_target_in_another_repository_takes_nothing_back(self):
+        """A wait or watch there is communication; an unknown repository on either side is a choice."""
+        repositories = {"/repo/home": "home", "/repo/far": "far"}
+        collector = SimpleNamespace(_repository_key=lambda cwd: repositories.get(cwd))
+        with mock.patch.object(SC, "_collector", return_value=collector):
+            for cwd, repository, kept in (("/repo/far", "home", True), ("/repo/home", "home", False),
+                                          ("/repo/unknown", "home", False), ("/repo/far", None, False)):
+                with self.subTest(cwd=cwd, repository=repository):
+                    self.store._record_path(SC.duty_id(HARNESS, SID)).unlink(missing_ok=True)
+                    SC._THROTTLE.clear()
+                    self.register()
+                    self.step(T0 + INTERVAL)
+                    self.chose_again(target_cwd=cwd, repository=repository)
+                    self.assertEqual(self.record()["state"], "pending" if kept else "rejected")
+                    self.assertEqual(self.delivered(), 1 if kept else 0)
+
+    def test_the_notice_waiting_at_the_choice_is_the_one_taken_back(self):
+        """Its id is read under the choice's locks: a notice the runner made after that is not taken."""
+        self.register()
+        self.step(T0 + INTERVAL)
+        made_before = self.obs()["notice_delivery_id"]
+        with mock.patch.object(SC.threading.Thread, "start"):  # the take-back has not run yet
+            worker = SC.chose_again(HARNESS, SID)
+        self.deliver_and_ack()  # the waiting notice arrives meanwhile, and a later one is made
+        self.step(T0 + INTERVAL + 100)
+        self.step(T0 + 2 * INTERVAL + 200)
+        made_after = self.obs()["notice_delivery_id"]
+        self.assertNotEqual(made_after, made_before)
+        worker.start()
+        worker.join(5)
+        self.assertEqual(SC._notice_record(SID, made_after)["state"], "pending")
+
+    def test_a_take_back_that_cannot_claim_in_time_lets_the_notice_go(self):
+        """Bounded as #2203 bounds a seat lock: claimed past its deadline, the notice is handed back."""
+        import time
+        self.register()
+        self.step(T0 + INTERVAL)
+        self.assertFalse(SC._retire_notice(SID, self.obs()["notice_delivery_id"], SC.duty_id(HARNESS, SID),
+                                           time.monotonic() - 1))
+        self.assertEqual((self.record()["state"], self.record().get("claim_owner")), ("pending", None))
+        time.sleep(0.2)  # the carrier's own retry spacing after a handed-back claim
+        self.assertEqual(self.delivered(), 1)
+
+    def test_a_steward_check_before_the_runner_keeps_its_record(self):
+        """A `steward check` landing between the take-back and the runner's next pass keeps its own
+        record, and a second choice finds nothing left to take back."""
+        self.register()
+        self.step(T0 + INTERVAL)
+        self.chose_again()
+        self.check(T0 + INTERVAL + 40)
+        self.step(T0 + INTERVAL + 100)
+        self.assertIsNone(self.chose_again())
+        self.assertEqual((self.obs()["phase"], self.obs()["reason"], self.obs()["last_checked"]),
+                         ("scheduled", "checked", T0 + INTERVAL + 40))
+
+    def test_a_dropped_notice_takes_back_the_lab_runs_it_announced(self):
+        self.seen = {"targets": [target(state="done")], "pending_messages": 0}
+        lab = {"r-old": 1}
+        with mock.patch.object(SC, "_lab_summary", side_effect=lambda seen, notified: ("LAB: 1", "", dict(lab))):
+            self.register()
+            self.step(T0 + INTERVAL)
+            self.assertEqual(self.delivered(), 1)
+            self.step(T0 + INTERVAL + 100)
+            lab["r-new"] = 1  # a new run, announced by the next notice alone
+            anchor = self.obs()["anchor"]
+            self.step(anchor + INTERVAL)
+            self.assertEqual([rid for rid, _count in self.obs()["lab_notified"]], ["r-old", "r-new"])
+            self.chose_again()
+            self.assertEqual(self.delivered(), 0)
+            self.step(anchor + INTERVAL + 100)  # the runner unsends it
+            self.assertEqual([rid for rid, _count in self.obs()["lab_notified"]], ["r-old"])
+            self.step(anchor + 2 * INTERVAL + 100)  # the same quiet state, the run still unannounced
+            self.assertEqual((self.notify.call_count, self.delivered()), (3, 1))
+
+
+class StewardCheckRecordTakeOverTest(CheckBase):
+    """The check record's intent has one shape (`duty_intent`); a stale one gives way in place."""
+
+    def stale(self):
+        duty = SC.duty_id(HARNESS, SID)
+        identity = {"harness": HARNESS, "session_id": SID}
+        self.store.create(duty, SC.DUTY_KIND, identity, {"carrier": "renamed-carrier", "schema": 1})
+        self.store.update(duty, state="pending", observation=SC._new_observation(T0))
+        return duty
+
+    def test_register_uses_duty_intent_and_a_same_intent_record_is_never_replaced(self):
+        self.register()
+        intent = self.duty()["intent"]
+        self.assertEqual(intent, {"kind": SC.DUTY_KIND, "identity": {"harness": HARNESS, "session_id": SID},
+                                  **SC.duty_intent(HARNESS)})
+        self.assertIsNone(SC.duty_intent("other"))
+        self.step(T0 + INTERVAL)
+        revision, epoch = self.duty()["revision"], self.obs()["epoch"]
+        with mock.patch.object(peer_obligations.ObligationStore, "_write_record",
+                               side_effect=AssertionError("no rewrite of a same-intent record")):
+            self.assertEqual(self.register(now=T0 + INTERVAL + 5)["revision"], revision)
+        self.assertEqual((self.obs()["epoch"], self.obs()["phase"]), (epoch, "notified"))
+
+    def test_another_intent_is_rewritten_in_place_and_keeps_its_schedule_and_notice(self):
+        self.stale()
+        epoch = self.obs()["epoch"]
+        self.step(T0 + INTERVAL)  # the stale record still runs its check
+        record = self.record()
+        self.assertEqual(self.register(now=T0 + INTERVAL + 5)["intent"]["carrier"],
+                         SC.duty_intent(HARNESS)["carrier"])  # a grant while that notice waits
+        self.assertEqual((self.obs()["epoch"], self.obs()["phase"]), (epoch, "notified"))
+        self.assertTrue(session_notice.notice_is_current(record))
+        claimed, _count = sweep.sweep_deliver(self.tmp, CARRIER, SID)
+        self.assertEqual((len(claimed), self.notify.call_count), (1, 1))
+
+    def test_a_failed_write_leaves_the_old_record_whole(self):
+        duty = self.stale()
+        before = self.duty()
+        with mock.patch.object(peer_obligations.ObligationStore, "_write_record",
+                               side_effect=OSError(28, "No space left on device")):
+            self.assertIsNone(self.register(now=T0 + 50))
+        self.assertEqual(self.store.get(duty), before)  # not removed, not half written
+        self.assertEqual(self.store.list(kinds=[SC.DUTY_KIND])[0]["id"], duty)  # the runner still has it
+        self.assertEqual(self.register(now=T0 + 60)["intent"]["carrier"], SC.duty_intent(HARNESS)["carrier"])
+
+    def test_a_record_this_code_cannot_read_gives_way_but_a_read_error_fails_once(self):
+        """As before this PR, a record this code cannot read is replaced by a new one, so no
+        stored record refuses the role. Only a read that fails with an I/O error removes
+        nothing: this registration fails and the next one, once the file reads, goes on."""
+        self.register()
+        record, path = self.duty(), self.store._record_path(SC.duty_id(HARNESS, SID))
+        bodies = {"read-error": record, "oversized": {**record, "observation": {"pad": "x" * (130 * 1024)}},
+                  "another-schema": {**record, "schema_version": record["schema_version"] + 1},
+                  "broken": "{"}
+        real_read, real_bytes = peer_obligations._read_record, Path.read_bytes
+
+        def read_record(target):  # this one record's read fails with EIO
+            if Path(target) == path:
+                raise peer_obligations.ObligationError("peer-obligation-record-invalid")
+            return real_read(target)
+
+        def read_bytes(target):
+            if target == path:
+                raise OSError(5, "Input/output error")
+            return real_bytes(target)
+        for case, body in bodies.items():
+            with self.subTest(case=case):
+                path.write_text(body if isinstance(body, str) else json.dumps(body), encoding="utf-8")
+                if case == "read-error":
+                    with mock.patch.object(peer_obligations, "_read_record", side_effect=read_record), \
+                            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes):
+                        self.assertIsNone(self.register(now=T0 + 50))
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8")), body)  # kept
+                fresh = self.register(now=T0 + 60)
+                self.assertEqual((fresh["state"], fresh["intent"]["carrier"], fresh["observation"]["anchor"]),
+                                 ("pending", SC.duty_intent(HARNESS)["carrier"],
+                                  T0 if case == "read-error" else T0 + 60))
+
+    def test_an_unreadable_record_gives_way_to_a_new_one(self):
+        duty = SC.duty_id(HARNESS, SID)
+        self.store.ensure_directory()
+        self.store._record_path(duty).write_text("{", encoding="utf-8")
+        record = self.register(now=T0 + 50)
+        self.assertEqual((record["state"], record["observation"]["anchor"]), ("pending", T0 + 50))
+
+
 class StewardCheckReactivationTest(CheckBase):
     def test_register_after_settle_reactivates_with_a_fresh_epoch(self):
         self.register()
@@ -1329,7 +1819,7 @@ class StewardCheckProcessProofTest(CheckBase):
         for target_module, name, replacement in (
                 (SC, "_session_liveness", REAL_SESSION_LIVENESS),
                 (steward, "end_observation", self.factory),
-                (codex, "exact_rollout_for_session_id", lambda sid, homes=None: "/rollout/%s" % sid),
+                (codex, "rollout_exists_for_session_id", lambda sid, homes=None: True),
                 (opencode, "session_activity", lambda sid: (1_000, None))):
             patch = mock.patch.object(target_module, name, replacement)
             patch.start()
@@ -1342,9 +1832,10 @@ class StewardCheckProcessProofTest(CheckBase):
         self.observation = _StubObservation(codex={"complete": complete,
                                                    "open": frozenset(open_sids)})
 
-    def opencode_seen(self, *, visible=(), complete=True, earliest=5_000):
+    def opencode_seen(self, *, visible=(), complete=True, earliest=5_000, boot_ms=None):
         self.observation = _StubObservation(opencode={
-            "complete": complete, "visible": frozenset(visible), "earliest_start_ms": earliest})
+            "complete": complete, "visible": frozenset(visible), "earliest_start_ms": earliest,
+            "boot_ms": boot_ms})
 
     def claude_seen(self, **states):
         """The Claude census, with each recipient's state fixed (default ``unknown``)."""
@@ -1393,6 +1884,27 @@ class StewardCheckProcessProofTest(CheckBase):
         self.assertEqual(duty["observation"]["phase"], "notified")
         self.opencode_seen(complete=False)
         self.assertEqual(self.due("opencode", self.OPENCODE_SID)["state"], "pending")
+
+    def test_s4b_opencode_holder_last_written_before_this_boot_retires_anyway(self):
+        # The session's activity is 1_000 (setUp); a TUI with no session makes it incomplete.
+        self.opencode_seen(complete=False, boot_ms=2_000)
+        duty = self.due("opencode", self.OPENCODE_SID)
+        self.assertEqual((duty["state"], duty["observation"]["reason"]),
+                         ("complete", "session-ended"))
+
+    def test_s4c_shown_or_after_boot_or_unread_opencode_holder_keeps_the_duty(self):
+        from fleet.collectors import opencode
+        for case, sid, seen, activity in (
+                ("shown", "ses_shown000000000000000", dict(boot_ms=2_000), (1_000, None)),
+                ("after-boot", "ses_afterboot00000000000", dict(boot_ms=500), (1_000, None)),
+                ("boot-unknown", "ses_bootunknown000000000", dict(boot_ms=None), (1_000, None)),
+                ("unread", "ses_unread00000000000000", dict(boot_ms=2_000), None)):
+            with self.subTest(case=case), \
+                    mock.patch.object(opencode, "session_activity", return_value=activity):
+                self.opencode_seen(complete=False, visible=[sid] if case == "shown" else (), **seen)
+                self.assertEqual(self.steward._process_proof("opencode", sid, self.observation),
+                                 "live" if case == "shown" else "unknown")
+                self.assertEqual(self.due("opencode", sid)["state"], "pending")
 
     def test_s5_reconcile_all_shares_one_observation_and_skips_the_ended(self):
         sids = {"codex-ended": self.CODEX_SID, "opencode-ended": self.OPENCODE_SID,
@@ -1631,6 +2143,177 @@ class StewardCheckHerdrReachTest(_NativeStewardWorld):
         self.assertEqual(absent["after"], ("pending", "notified"))
 
 
+class StewardCheckClearedTargetTest(_NativeStewardWorld):
+    """3rd live check (12-07): after a person's `/clear` the target's process runs a new session and its registry record
+    keeps the name. A target the steward holds by session id that joins no row stays an unresolved target; it no longer
+    vanishes behind a row of the same name (the check said "no targets" and told the steward to let go). A target held
+    without a session id still joins its row by name."""
+
+    TS = "2026-11-13T00:00:00Z"
+
+    def cleared(self, targets, sessions):
+        env, ledger, _log = self.world("cleared", herdr_answers=False)
+        root = self.tmp / "cleared"
+        marker = ledger / "peer-steward" / "claude" / f"{self.HOLDER}.json"
+        marker.write_text(json.dumps({**json.loads(marker.read_text()), "targets": {
+            name: {"harness": "claude", "session_id": sid, "name": name, "kind": "watch", "source": "watch",
+                   "ts": self.TS} for name, sid in targets.items()}}))
+        for path in (root / "claude" / "sessions").glob("*.json"):
+            path.unlink()
+        for pid, sid, name in ((4194301, self.HOLDER, "steward"), *sessions):
+            (root / "claude" / "sessions" / f"{pid}.json").write_text(json.dumps(
+                {"pid": pid, "sessionId": sid, "cwd": str(root / "repo"), "name": name}))
+        return env
+
+    def test_a_cleared_target_held_by_id_stays_a_target_of_the_check(self):
+        from fleet.collectors import steward
+        env = self.cleared({"hearting-25": self.WORKER}, [(4194302, self.HELPER, "hearting-25")])
+        with mock.patch.dict(os.environ, env, clear=True):
+            unresolved = steward.unresolved_role_targets(HARNESS, self.HOLDER)
+            out = io.StringIO()
+            self.assertEqual(SC.cmd_check(HARNESS, self.HOLDER, now=T0, out=out), 0)
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+        self.assertEqual([(t["session_id"], t["name"]) for t in unresolved], [(self.WORKER, "hearting-25")])
+        self.assertIn("targets=1 ", out.getvalue())
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]], [(self.WORKER, True)])
+        self.assertNotEqual(SC._classify(seen), "release-if-idle")
+
+    def test_a_target_held_without_an_id_still_joins_by_name(self):
+        from fleet.collectors import steward
+        env = self.cleared({"helper": None}, [(4194303, self.HELPER, "helper")])
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(steward.unresolved_role_targets(HARNESS, self.HOLDER), [])
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]], [(self.HELPER, None)])
+
+
+class StewardCheckStartedNullSidTest(_NativeStewardWorld):
+    """13-r2: a `start` entry written before the launched session's id was known
+    (session_id=null, pane recorded) keeps that shape on every read. Its start
+    anchor (`start_process = [pid, tick]`, the one process `start` launched)
+    completes it exactly once — in the steward-check pass, when that very
+    process is alive now with the same tick and its registry row names the
+    session id — filling `session_id` into the marker through the grant lock.
+    A reused pid (same pid, different tick), a missing anchor, or a registry
+    row whose start differs fills nothing: the entry stays an unresolved
+    unknown, and after the fill the ordinary session_id path reads it with no
+    further anchor work."""
+
+    TARGET = "ddddbbbb-1111-4111-8111-000000000004"
+    PANE = "w9:p9"
+    PID = 4194304
+    TICK = "1000"
+
+    def started_world(self, *, anchor="match", row_tick=None):
+        env, ledger, _log = self.world("started", herdr_answers=False)
+        root = self.tmp / "started"
+        marker = ledger / "peer-steward" / "claude" / f"{self.HOLDER}.json"
+        data = json.loads(marker.read_text())
+        target = {"harness": "claude", "session_id": None, "name": "started-name",
+                  "pane": self.PANE, "server": "default", "kind": "start", "source": "start",
+                  "ts": "2026-11-13T00:00:00Z"}
+        if anchor == "match":
+            target["start_process"] = [self.PID, self.TICK]
+        elif anchor == "reused":
+            target["start_process"] = [self.PID, "9999"]
+        data["targets"] = {"started": target}
+        marker.write_text(json.dumps(data))
+        for path in (root / "claude" / "sessions").glob("*.json"):
+            path.unlink()
+        for pid, sid, name in ((4194301, self.HOLDER, "steward"),
+                               (self.PID, self.TARGET, "runtime-other")):
+            record = {"pid": pid, "sessionId": sid, "cwd": str(root / "repo"), "name": name}
+            if pid == self.PID:
+                record["procStart"] = row_tick or self.TICK
+            (root / "claude" / "sessions" / f"{pid}.json").write_text(json.dumps(record))
+        return env, marker
+
+    def live_disposition(self, pid, tick):
+        """The fake host: PID lives now, launched at TICK (its fake pid has no
+        real process to prove it from). An anchor naming another tick is a
+        different, reused process."""
+        return "live" if (pid, str(tick)) == (self.PID, self.TICK) else "dead"
+
+    def marker_target(self, marker):
+        return json.loads(marker.read_text())["targets"]
+
+    def test_the_anchor_process_match_fills_the_session_id_once(self):
+        from fleet.collectors import steward
+        import dispatch_contract_process as proc
+        env, marker = self.started_world()
+        before = json.loads(marker.read_text())
+        seated_calls = []
+        real_seated = steward.Lineage.seated
+
+        def counting_seated(instance, harness):
+            seated_calls.append(harness)
+            return real_seated(instance, harness)
+
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(proc, "process_identity_disposition",
+                                  side_effect=self.live_disposition) as disposition, \
+                mock.patch.object(steward.Lineage, "seated", counting_seated):
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+            filled = marker.read_bytes()
+            # Second pass: the id is in, so no anchor proof and no ledger seat
+            # scan repeat.
+            disposition.reset_mock()
+            seated_calls.clear()
+            again = SC._observe_role(HARNESS, self.HOLDER)
+            unresolved = steward.unresolved_role_targets(HARNESS, self.HOLDER)
+        data = json.loads(filled)
+        self.assertEqual(data["generation"], before["generation"])
+        self.assertEqual(list(data["targets"]), [self.TARGET])
+        entry = data["targets"][self.TARGET]
+        self.assertEqual(entry["session_id"], self.TARGET)
+        self.assertEqual(entry["start_process"], [self.PID, self.TICK])
+        self.assertEqual(entry["ts"], "2026-11-13T00:00:00Z")
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]],
+                         [(self.TARGET, None)])
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in again["targets"]],
+                         [(self.TARGET, None)])
+        self.assertEqual(unresolved, [])
+        disposition.assert_not_called()
+        self.assertEqual(seated_calls, [])
+
+    def test_a_reused_pid_with_a_different_tick_fills_nothing(self):
+        import dispatch_contract_process as proc
+        env, marker = self.started_world(anchor="reused")
+        before = marker.read_bytes()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(proc, "process_identity_disposition",
+                                  side_effect=self.live_disposition):
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]],
+                         [(None, True)])
+
+    def test_a_registry_row_with_a_different_start_fills_nothing(self):
+        import dispatch_contract_process as proc
+        env, marker = self.started_world(row_tick="7777")
+        before = marker.read_bytes()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(proc, "process_identity_disposition",
+                                  side_effect=self.live_disposition):
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]],
+                         [(None, True)])
+
+    def test_without_an_anchor_nothing_fills_and_no_proof_is_asked(self):
+        import dispatch_contract_process as proc
+        env, marker = self.started_world(anchor="none")
+        before = marker.read_bytes()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(proc, "process_identity_disposition",
+                                  side_effect=self.live_disposition) as disposition:
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+        self.assertEqual(marker.read_bytes(), before)
+        disposition.assert_not_called()
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]],
+                         [(None, True)])
+
+
 class StewardCheckWorkerStartedRunnerTest(_NativeStewardWorld):
     """The shared runner is one service of this user: a registered worker's hook may start
     it, and the steward-check duty it runs still reads the user's own native records.
@@ -1783,7 +2466,7 @@ class StewardCheckWindowClosedTest(CheckBase):
         import dispatch_seat_handover as handover
         import session_tidy as tidy
         row = {"harness": HARNESS, "sid": SID, "event": "clear", "ts": T0 - 10}
-        graph = SimpleNamespace(ledger_rows={self.KEY: [row]}, ledger_keys={})
+        graph = SimpleNamespace(ledger_rows={self.KEY: [row]}, ledger_keys={}, unread_seats=frozenset())
         return (mock.patch.object(handover, "lineage_graph", return_value=graph),
                 mock.patch.object(handover, "_chain_end", return_value=("successor", "successor")),
                 mock.patch.object(handover, "read_snapshot", return_value=None),
@@ -1793,6 +2476,7 @@ class StewardCheckWindowClosedTest(CheckBase):
     def test_a_cleared_holder_live_on_a_fresh_reading_keeps_its_role(self):
         # The round's shared reading nominates the clear release; it acts only when a
         # fresh reading agrees the holder is not live.
+        import dispatch_seat_handover as handover
         shared, fresh = object(), object()
         answers = {id(shared): "unknown", id(fresh): "live"}
         SC._end_observation.side_effect = lambda: fresh
@@ -1806,7 +2490,10 @@ class StewardCheckWindowClosedTest(CheckBase):
             answers[id(fresh)] = "unknown"
             released = SC._release_if_window_closed(self.duty(), self.store, HARNESS, SID, T0 + 1,
                                                     shared)
-        self.assertEqual((kept, released), (False, True))
+            # A handover file nobody can read may still wait for the successor's first prompt.
+            handover.lineage_graph.return_value.unread_seats = frozenset({self.KEY})
+            waiting = SC._release_if_window_closed(self.duty(), self.store, HARNESS, SID, T0 + 1, shared)
+        self.assertEqual((kept, released, waiting), (False, True, False))
         self.released.assert_called_once_with(HARNESS, SID, reason="cleared")
 
     def test_unresolved_role_release_keeps_the_duty_for_the_next_pass(self):
@@ -1986,34 +2673,49 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
             ("r3", "feedback", '["backlog"]', "백로그는 기억에 항목별로 쓰고 정본 문서를 만들지 않는다"),
             ("r4", "unresolved-obligation", "[]", "사용자 결정 대기 묶음: D-5"))
 
-    def real_open_work(self, project="proj", env=(), rows=None):
-        """``_open_work`` through the real ``session_work.observe`` on a synthetic store."""
+    def real_open_work(self, project="proj", env=(), rows=None, observe_role=None,
+                       sessions=None, origins=None, remote=None):
+        """``_open_work`` through the real ``session_work.observe`` on a synthetic store; with
+        ``observe_role`` (more collector functions), the whole ``_observe_role`` instead.
+        ``sessions`` replaces the holder-only registry rows; ``origins`` maps a record
+        id to the cwd_origin it is stored with (instead of this project's repo)."""
         import datetime
         import sqlite3
         from fleet.collectors import memory
-        store, repo = self.tmp / "mem", self.tmp / project
+        store, repo = self.tmp / f"mem-{project}", self.tmp / project
         store.mkdir()
         (repo / ".git").mkdir(parents=True)
         (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        if remote:
+            (repo / ".git" / "config").write_text(
+                f'[remote "origin"]\n\turl = {remote}\n', encoding="utf-8")
         con = sqlite3.connect(store / "memory.db")
         con.execute("CREATE TABLE records(id TEXT, canonical_id TEXT, scope TEXT, cwd_origin TEXT,"
-                    " type TEXT, tags TEXT, links TEXT, artifact_refs TEXT, headline TEXT,"
-                    " updated TEXT, created TEXT, status TEXT)")
+                    " type TEXT, tags TEXT, links TEXT, artifact_refs TEXT, entities TEXT,"
+                    " headline TEXT, updated TEXT, created TEXT, status TEXT)")
         today = datetime.date.today().isoformat()
-        for rid, rtype, tags, headline in rows or self.ROWS:
-            con.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (rid, rid, "project", str(repo), rtype, tags, "[]", "[]", headline,
+        for rid, rtype, tags, headline, *entities in rows or self.ROWS:
+            con.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (rid, rid, "project", str((origins or {}).get(rid, repo)), rtype, tags, "[]", "[]",
+                         json.dumps(entities[0] if entities else []), headline,
                          today, today, "active"))
         con.commit()
         con.close()
-        collector = SimpleNamespace(
-            _registry_sessions=lambda: [SimpleNamespace(cwd=str(repo))],
-            _session_keys=lambda row: {(HARNESS, SID)})
+        if sessions is None:
+            collector = SimpleNamespace(
+                _registry_sessions=lambda: [SimpleNamespace(cwd=str(repo))],
+                _session_keys=lambda row: {(HARNESS, SID)}, **(observe_role or {}))
+        else:
+            collector = SimpleNamespace(
+                _registry_sessions=lambda: list(sessions),
+                _session_keys=lambda row: {(getattr(row, "harness", HARNESS),
+                                            getattr(row, "session_id", SID))},
+                **(observe_role or {}))
         memory._project_cache.clear()
         self.addCleanup(memory._project_cache.clear)
         with mock.patch.dict(os.environ, {"MEM_STORE": str(store), **dict(env)}), \
                 mock.patch.object(SC, "_collector", return_value=collector):
-            return SC._open_work(HARNESS, SID)
+            return REAL_OBSERVE(HARNESS, SID) if observe_role else SC._open_work(HARNESS, SID)
 
     ROUTE_RUNNING, ROUTE_FINISHED = "rt-" + "a" * 16, "rt-" + "b" * 16
     HANDED_ROWS = (
@@ -2039,7 +2741,7 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
             work, decisions = self.real_open_work(rows=self.HANDED_ROWS)
         self.assertEqual(sorted(work), sorted([f"완료를 받지 못한 일 {self.ROUTE_FINISHED}", "주인 없이 열린 일"]))
         self.assertEqual(decisions, [f"사용자 결정 대기: {self.ROUTE_RUNNING} 병합"])  # a person's decision stays
-        self.assertEqual(asked, [({self.ROUTE_RUNNING, self.ROUTE_FINISHED}, SID)])
+        self.assertEqual(asked, [({self.ROUTE_RUNNING, self.ROUTE_FINISHED}, {SID})])
 
     def test_a_record_stays_open_unless_every_route_it_names_is_this_sessions_running_route(self):
         """RV-PR1645-1115: another session's route, or a record that also names a finished route,
@@ -2048,6 +2750,28 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
                                lambda ids, sid: {self.ROUTE_RUNNING} & set(ids)):
             work, _ = self.real_open_work(rows=self.MIXED_ROWS)
         self.assertEqual(sorted(work), sorted(row[3] for row in self.MIXED_ROWS[:2]))
+
+    def test_work_a_target_handed_to_its_running_route_is_not_the_stewards_remaining_work(self):
+        """12-01 backlog "steward context cost": a steward hands work to its targets and they
+        launch the routes, so "work remains" kept counting it. A route the holder's own target
+        launched is the holder's hand-off; a route only a stranger session launched is not."""
+        import dispatch_supervision
+        launched_by = {self.ROUTE_RUNNING: "sid-target", self.ROUTE_OTHER: "sid-stranger"}
+
+        def running(_jobs, ids, parents):
+            parents = {parents} if isinstance(parents, str) else set(parents)
+            return {route for route in ids if launched_by.get(route) in parents}
+        rows = (("t1", "unresolved-obligation", "[]", f"[진행 중] 검토를 {self.ROUTE_RUNNING}에 맡김"),
+                ("t2", "unresolved-obligation", "[]", f"다른 세션 route {self.ROUTE_OTHER} 검토의 후속"))
+        target = {"name": "t", "harness": "codex", "session_id": "sid-target"}
+        with mock.patch.object(dispatch_supervision, "running_route_ids", running), \
+                mock.patch.object(SC, "_session_liveness", return_value="live"), \
+                mock.patch.object(SC, "_end_observation", return_value=None), \
+                mock.patch.object(SC, "_observe_lab", return_value={}):
+            seen = self.real_open_work(rows=rows, observe_role={
+                "role_targets": lambda *a, **k: [target], "role_flag": lambda *a, **k: False,
+                "_peer_message_module": lambda: None})
+        self.assertEqual(seen["open_work"], [rows[1][3]])
 
     def test_the_same_work_counts_again_once_its_routes_worker_is_gone(self):
         with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()):
@@ -2058,6 +2782,171 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         with mock.patch.object(SC, "_running_routes", side_effect=OSError("no registry")):
             work, _ = self.real_open_work(rows=self.HANDED_ROWS)
         self.assertEqual(len(work), 3)
+
+    REQUEST = "rq-f814e2"
+    REQUEST_ROWS = (
+        # 11-30 steward [74]: a progress record whose work the flow session runs for the request.
+        ("q1", "unresolved-obligation", "[]", f"백로그 묶음 진행 — {ROUTE_OTHER} 등에서 도는 중",
+         [REQUEST]),)
+
+    def write_request(self, request_id, state, requester=SID, recipient="sid-flow"):
+        folder = self.tmp / "peer-messages" / "requests"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{request_id}.json"
+        path.write_text(json.dumps({
+            "schema": "peer-request-v1", "id": request_id, "state": state, "revisions": [],
+            "reports": [], "sending": [],
+            "requester": {"harness": HARNESS, "session_id": requester},
+            "recipient": {"harness": "claude", "session_id": recipient}}), encoding="utf-8")
+        path.chmod(0o600)
+
+    def request_scene(self, rows, targets=None, ended=(), successors=None):
+        """The idle discussion session beside the holder's open records, through one due check;
+        ``ended`` sessions read as ended, ``successors`` maps a session to its confirmed one."""
+        def liveness(harness, sid, agents=None, observation=None):
+            return "ended" if sid in ended else self.liveness
+
+        def successor(sid, harness=None, read_context=None):
+            return (successors or {}).get(sid, ("", ""))
+        with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()), \
+                mock.patch.object(SC, "_session_liveness", side_effect=liveness), \
+                mock.patch("dispatch_seat_handover.session_successor", side_effect=successor):
+            work, decisions = self.real_open_work(rows=rows)
+        self.seen = {"targets": targets or [target("dd", state="idle")], "pending_messages": 0,
+                     "open_work": work, "user_decisions": decisions}
+        self.register()
+        self.step(T0 + INTERVAL)
+        return work, self.notice()
+
+    def test_work_running_under_an_open_request_this_steward_sent_is_not_assigned_again(self):
+        """Backlog 2026-11-30: a record bound to the holder's open request was offered to an
+        idle session as "assign now" every interval while the recipient's routes ran it."""
+        self.write_request(self.REQUEST, "partial")
+        work, sent = self.request_scene(self.REQUEST_ROWS)
+        self.assertNotIn("백로그 묶음", sent["text"])
+        self.assertNotEqual(sent["required_action"], "assign-next")
+        self.assertEqual(work, [])
+
+    def test_assignable_work_beside_a_handed_request_is_still_assigned(self):
+        self.write_request(self.REQUEST, "open")
+        rows = (*self.REQUEST_ROWS, ("q2", "unresolved-obligation", "[]", "주인 없이 열린 일"))
+        work, sent = self.request_scene(rows)
+        self.assertEqual(work, ["주인 없이 열린 일"])
+        self.assertEqual(sent["required_action"], "assign-next")
+        self.assertIn("open: 주인 없이 열린 일 → one-off: start a route · ongoing duty: give it to a waiting window ([dd])", sent["text"])
+        self.assertNotIn("백로그 묶음", sent["text"])
+
+    def test_a_request_whose_recipient_ended_is_open_work_again(self):
+        """RV-PR2076 r1: a recipient that ended without a final report leaves the request open
+        forever; its record must come back, not advise "nothing remains, release the role"."""
+        self.write_request(self.REQUEST, "open", recipient="sid-gone")
+        work, sent = self.request_scene(
+            self.REQUEST_ROWS, targets=[target("gone", liveness="ended", sid="sid-gone")],
+            ended={"sid-gone"})
+        self.assertEqual(work, [self.REQUEST_ROWS[0][3]])
+        self.assertNotEqual(sent["required_action"], "tidy-and-release")
+        self.assertIn("백로그 묶음", sent["text"])
+
+    def test_a_request_the_stewards_confirmed_predecessor_sent_is_still_handed_off(self):
+        """RV-PR2076 r1: the requester is followed to its confirmed successor, as delivery does."""
+        self.write_request(self.REQUEST, "partial", requester="sid-steward-old")
+        work, sent = self.request_scene(
+            self.REQUEST_ROWS, successors={"sid-steward-old": (SID, HARNESS)})
+        self.assertEqual(work, [])
+        self.assertNotIn("백로그 묶음", sent["text"])
+
+    def test_a_request_record_hands_off_only_while_open_and_sent_by_this_session(self):
+        for state, requester in (("final", SID), ("cancelled", SID), ("open", "sid-other")):
+            with self.subTest(state=state, requester=requester):
+                self.write_request(self.REQUEST, state, requester=requester)
+                with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()), \
+                        mock.patch("dispatch_seat_handover.session_successor", return_value=("", "")):
+                    work, _ = self.real_open_work(project=f"proj-{state}-{requester}",
+                                                  rows=self.REQUEST_ROWS)
+                self.assertEqual(work, [self.REQUEST_ROWS[0][3]])
+
+    ANSWERED = ("rq-a6325c", "rq-3b894b", "rq-16c118")
+
+    def test_an_obligation_whose_requests_all_have_their_final_answer_is_not_remaining_work(self):
+        """12-18: another steward's ended record (no entities, three answered requests) was
+        counted as this steward's work and offered as "assign now" every interval."""
+        for request_id in self.ANSWERED:
+            self.write_request(request_id, "final", requester="sid-steward-2d")
+        headline = "감독은 조사({}), 안내 수정({}), 설치 확인({})의 결과를 남기기로 했다".format(*self.ANSWERED)
+        rows = (("a1", "unresolved-obligation", "[]", headline),
+                ("a2", "unresolved-obligation", "[]", "주인 없이 열린 일"),
+                ("a3", "backlog", "[]", f"{self.ANSWERED[0]}에서 나온 고칠 일"))
+        work, sent = self.request_scene(rows)
+        self.assertEqual(sorted(work), sorted([rows[1][3], rows[2][3]]))
+        self.assertNotIn("감독은 조사", sent["text"])
+
+    def test_an_obligation_stays_work_while_one_of_its_requests_is_not_answered(self):
+        self.write_request(self.ANSWERED[0], "final", requester="sid-steward-2d")
+        rows = (("a1", "unresolved-obligation", "[]", "결과를 모으기로 함 ({}, {})".format(*self.ANSWERED[:2])),)
+        for state in ("open", "rejected", None):   # unanswered, refused, and no record at all
+            with self.subTest(state=state):
+                if state:
+                    self.write_request(self.ANSWERED[1], state, requester="sid-steward-2d")
+                else:
+                    (self.tmp / "peer-messages" / "requests" / f"{self.ANSWERED[1]}.json").unlink()
+                with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()), \
+                        mock.patch("dispatch_seat_handover.session_successor", return_value=("", "")):
+                    work, _ = self.real_open_work(project=f"proj-{state}", rows=rows)
+                self.assertEqual(work, [rows[0][3]])
+
+    def test_an_ended_makers_record_is_known_from_its_requests_and_a_predecessors_stays_own(self):
+        """An ended session leaves the registry rows; its requests still name it. A record
+        this session wrote before its own /clear follows to this session."""
+        ended, old = "0c1d2e3f-ended", "7a8b9c0d-before-clear"
+        self.write_request(self.REQUEST, "open", requester=ended, recipient=old)
+        index = self.tmp / "peer-messages" / "requests" / "index.json"
+        index.write_text(json.dumps({"schema": "peer-request-index-v2", "parties": {
+            self.REQUEST: [f"{HARNESS}:{ended}", f"{HARNESS}:{old}"]}}), encoding="utf-8")
+        index.chmod(0o600)
+        rows = (("e1", "unresolved-obligation", "[]", "끝난 세션의 약속", [ended[:8]]),
+                ("e2", "unresolved-obligation", "[]", "/clear 전의 내 약속", [old[:8]]),
+                ("e3", "unresolved-obligation", "[]", "살아 있는 내 약속", [SID]))
+        work, _ = self.request_scene(rows, successors={old: (SID, HARNESS)})
+        self.assertEqual(sorted(work), sorted(row[3] for row in rows[1:]))
+
+    def test_a_target_waiting_on_its_own_running_route_is_not_offered_work(self):
+        """12-18: a target whose launched route was running was told to "assign now"."""
+        import dispatch_supervision
+        routes = {"sid-busy": self.ROUTE_RUNNING, "sid-over": self.ROUTE_FINISHED}
+
+        def parented(sid):
+            return tuple(SimpleNamespace(
+                status="open", completion_metadata=lambda route=route: {"owner_route_id": route})
+                for owner, route in routes.items() if owner == sid)
+
+        def running(_jobs, ids, parents):
+            return {route for owner, route in routes.items()
+                    if owner in parents and route in ids and route == self.ROUTE_RUNNING}
+        view = SimpleNamespace(completeness_reason="not-under-test", record_count=2,
+                               completion_parent_records=parented)
+        targets = [{"name": name, "harness": "codex", "session_id": sid}
+                   for name, sid in (("busy", "sid-busy"), ("over", "sid-over"))]
+        rows = (("w1", "unresolved-obligation", "[]", "첫째 일"),
+                ("w2", "unresolved-obligation", "[]", "둘째 일"))
+        for flagged in (True, False):
+            with self.subTest(flagged=flagged), \
+                    mock.patch.object(SC, "_registry_view", return_value=view), \
+                    mock.patch.object(SC, "_preboot_unfinished", return_value=([], 0)), \
+                    mock.patch.object(dispatch_supervision, "running_route_ids", running), \
+                    mock.patch("peer_steward_native.native_agent",
+                               return_value={"result": {"agent": {"agent_status": "idle"}}}), \
+                    mock.patch.object(SC, "_session_liveness", return_value="live"), \
+                    mock.patch.object(SC, "_end_observation", return_value=None), \
+                    mock.patch.object(SC, "_observe_lab", return_value={}):
+                seen = self.real_open_work(project=f"proj-{flagged}", rows=rows, observe_role={
+                    "role_targets": lambda *a, **k: targets, "role_flag": lambda *a, **k: flagged,
+                    "_peer_message_module": lambda: None})
+                actions = SC.next_actions(seen, {}, T0)
+                offered = [action for action in actions if "ongoing duty:" in action]
+                self.assertEqual(len(offered), 1, actions)
+                self.assertIn("([over])", offered[0], actions)
+                self.assertNotIn("[busy]", " ".join(actions))
+                self.assertEqual(sum(action.startswith("open: ") for action in actions), 2, actions)
 
     def test_parity_register_rows_are_not_steward_work(self):
         """PR #1443 review P1: register rows stay on the Fleet screen, not in every check."""
@@ -2076,6 +2965,57 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
 
     def test_finished_memory_records_are_not_open_work(self):
         self.assertEqual(self.real_open_work(), ([], ["사용자 결정 대기 묶음: D-5"]))
+
+    def test_open_work_from_another_repository_is_not_assigned(self):
+        """12-11: the hearting steward paired an SR_CorrNet session's unresolved
+        record with its idle target ("assign now"). Candidates from another
+        repository — by stored origin, or by the session they name — never
+        reach ``next=``; this repository's own unresolved record still does."""
+        other = self.tmp / "other" / "proj"   # same project name, another repository
+        (other / ".git").mkdir(parents=True)
+        (other / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        foreign_sid = "5ab577ce" + "f" * 24
+        sessions = [SimpleNamespace(cwd=str(self.tmp / "proj"), harness=HARNESS, session_id=SID),
+                    SimpleNamespace(cwd=str(other), harness="claude", session_id=foreign_sid)]
+        rows = (("own1", "unresolved-obligation", "[]", "같은 저장소 미결 작업"),
+                ("fr1", "unresolved-obligation", "[]", "다른 저장소 미결 작업"),
+                ("fr2", "unresolved-obligation", "[]", "다른 세션 미결 작업", [foreign_sid[:8]]))
+        work, _ = self.real_open_work(rows=rows, sessions=sessions, origins={"fr1": str(other)})
+        self.assertEqual(work, ["같은 저장소 미결 작업"])
+        actions = SC.next_actions(
+            {"targets": [target("dd", state="idle")], "pending_messages": 0, "open_work": work},
+            {}, T0)
+        text = "; ".join(actions)
+        self.assertIn("같은 저장소 미결 작업", text)
+        self.assertNotIn("다른 저장소 미결 작업", text)
+        self.assertNotIn("다른 세션 미결 작업", text)
+
+    def test_open_work_git_origin_same_name_other_remote_is_not_assigned(self):
+        """A ``git:`` origin is compared by its whole normalized remote, not
+        its basename: candidates arrive pre-filtered by basename, so a
+        basename compare would always match and a same-name repository under
+        another remote would be assigned to this steward."""
+        rows = (("own1", "unresolved-obligation", "[]", "같은 원격 미결 작업"),
+                ("fr1", "unresolved-obligation", "[]", "다른 원격 미결 작업"))
+        work, _ = self.real_open_work(
+            rows=rows, remote="git@github.com:team/proj.git",
+            origins={"own1": "git:github.com/team/proj",
+                     "fr1": "git:github.com/other/proj"})
+        self.assertEqual(work, ["같은 원격 미결 작업"])
+
+    def test_unknown_repository_identity_never_hides_open_work(self):
+        """Fail-open: a named session whose cwd has no git identity anywhere
+        (a deleted linked worktree, a moved clone's subpath) is unknown, not
+        another repository — its record stays assigned."""
+        foreign_sid = "deadbeef" + "0" * 24
+        sessions = [SimpleNamespace(cwd=str(self.tmp / "proj"), harness=HARNESS, session_id=SID),
+                    SimpleNamespace(cwd="/old/place/proj/subdir", harness="claude",
+                                    session_id=foreign_sid)]
+        rows = (("own1", "backlog", "[]", "신원 모를 세션의 미결 작업", [foreign_sid[:8]]),)
+        work, _ = self.real_open_work(rows=rows, sessions=sessions)
+        self.assertEqual(work, ["신원 모를 세션의 미결 작업"])
+        self.assertIsNone(SC._same_repository(
+            "/old/place/proj/subdir", SC._repo_key(str(self.tmp / "proj")), "proj", None))
 
     def test_user_decision_and_finished_records_are_never_assigned(self):
         work, decisions = self.real_open_work()
@@ -2162,7 +3102,7 @@ class LabRegressionTest(CheckBase):
             "자식 실패 알림이 쉬고 있는 감독을 깨우지 않는 문제의 세 번째 단계 정정과 수신처 인계를 마무리하고 재현 시험을 남기기",
             "감독 정정 묶음에서 런타임 종료 처리와 남은 자식 정리 그리고 사용자 결정 대기 항목을 따로 나누어 보고서에 적어 두기"]
         groups = [dict(name=name, headline_name=head, unknown=1, failed=0, stagnant=0)
-                  for name, head in (("AMI 가변 화자 개선", "작은 모델"),
+                  for name, head in (("가상 모델 개선", "작은 모델"),
                                      ("VoxConverse 일반화 확인", "큰 모델 기준선 재현"))]
         sid = "0199a1b2-c3d4-7e5f-8a9b-123456789012"
         duty = SC.register(HARNESS, sid, now=T0, store=self.store, ensure_runner=False)
@@ -2175,7 +3115,7 @@ class LabRegressionTest(CheckBase):
         self.assertIn("`peer-steward steward check`", receipt["text"])
 
     def test_totals_and_one_new_unknown_name_pair_with_intact_advice(self):
-        self.seen["open_work"] = [f"task {i} " + "x" * 55 for i in range(4)]
+        self.seen["open_work"] = [f"task {i} " + "x" * 30 for i in range(4)]
         groups = [dict(name=f"healthy-{i}", headline_name="best-model-" + "x" * 20,
                        unknown=0, failed=0, stagnant=0) for i in range(4)]
         groups.append(dict(name="attention-group", headline_name="missing-condition",
@@ -2189,6 +3129,21 @@ class LabRegressionTest(CheckBase):
         self.assertIn("(묶음 5개)", text)
         self.assertNotIn("외 ", text)
         self.assertNotIn("…", text)
+
+    def test_long_actions_keep_lab_totals_when_name_pair_does_not_fit(self):
+        self.seen["open_work"] = [f"task {i} " + "x" * 55 for i in range(4)]
+        groups = [dict(name=f"healthy-{i}", headline_name="best-model-" + "x" * 20,
+                       unknown=0, failed=0, stagnant=0) for i in range(4)]
+        groups.append(dict(name="attention-group", headline_name="missing-condition",
+                           unknown=12, failed=0, stagnant=0))
+        self.tick(self.labs(groups=groups))
+        text = self.record()["receipt"]["text"]
+        self.assertLessEqual(len(text), session_notice.MAX_TEXT)
+        self.assertIn("미확인 12", text)
+        self.assertIn("(묶음 5개)", text)
+        self.assertNotIn("missing-condition", text)  # whole actions take priority over the name pair
+        for work in self.seen["open_work"]:
+            self.assertIn(work, text)
 
     def test_runtime_failure_and_stagnation_display_without_waking(self):
         self.tick(self.labs())
@@ -2303,7 +3258,7 @@ class LabRegressionTest(CheckBase):
             self.assertEqual(self.tick(lab), 0)
 
     def test_healthy_name_does_not_displace_actions_but_counts_remain(self):
-        self.seen["open_work"] = [str(i) + "x" * 69 for i in range(4)]
+        self.seen["open_work"] = [str(i) + "x" * 40 for i in range(4)]
         self.tick(self.labs(groups=[dict(name="healthy" + "가" * 30, headline_name="best" + "나" * 20,
                                         unknown=0, failed=0, stagnant=0)]))
         text = self.notice()["text"]
@@ -2311,6 +3266,19 @@ class LabRegressionTest(CheckBase):
         self.assertIn("LAB: 미확인 0·이름 없음 0·실패 0·정체 0", text)
         for work in self.seen["open_work"]:
             self.assertIn(work, text)
+
+    def test_long_actions_are_omitted_whole_with_an_accurate_count(self):
+        self.seen["open_work"] = [str(i) + "x" * 69 for i in range(4)]
+        self.tick(self.labs(groups=[dict(name="healthy" + "가" * 30,
+                                        headline_name="best" + "나" * 20,
+                                        unknown=0, failed=0, stagnant=0)]))
+        text = self.notice()["text"]
+        self.assertLessEqual(len(text), session_notice.MAX_TEXT)
+        self.assertIn("LAB: 미확인 0·이름 없음 0·실패 0·정체 0", text)
+        self.assertIn("+1 more", text)
+        for work in self.seen["open_work"][:3]:
+            self.assertIn(work, text)
+        self.assertNotIn(self.seen["open_work"][3], text)
 
     def test_new_run_same_condition_and_new_unlinked_run(self):
         lab = self.labs(unknown=1, unlinked=1)
@@ -2604,6 +3572,32 @@ class StewardStreamsTest(CheckBase):
         text = SC._notice_text("", many, "assign-next", "k", {}, T0)
         self.assertTrue(text.startswith(alone), (alone, text))
         self.assertLessEqual(len(text), session_notice.MAX_TEXT)
+
+    def test_a_turn_between_idle_observations_changes_the_assignment_order(self):
+        import peer_steward_native
+
+        rows = [target(n, "idle", harness="opencode") for n in ("a1", "b2")]
+        marks = {"sid-a1": 101, "sid-b2": 202}
+        collector = SimpleNamespace(role_targets=lambda *args, **kw: rows,
+                                    _registry_sessions=lambda: [], _peer_message_module=lambda: None,
+                                    role_flag=lambda *args, **kw: True)
+
+        def observe(harness, sid):
+            return {"result": {"agent": {"agent_status": "idle", "turn_mark": marks[sid]}}}
+
+        with mock.patch.object(SC, "_observe_role", REAL_OBSERVE), \
+                mock.patch.object(SC, "_collector", return_value=collector), \
+                mock.patch.object(SC, "_end_observation", return_value=None), \
+                mock.patch.object(SC, "_open_work", return_value=(["review"], [])), \
+                mock.patch.object(peer_steward_native, "native_agent", side_effect=observe):
+            self.register()
+            self.check(T0)
+            marks["sid-a1"] = 102
+            self.step(T0 + INTERVAL)
+            self.assertIn("open: review → one-off: start a route · ongoing duty: give it to a waiting window ([b2] 120 min)", self.notice()["text"])
+            self.assertIn("next=open: review → one-off: start a route · ongoing duty: give it to a waiting window ([b2] 121 min)", self.check(T0 + INTERVAL + 60))
+            marks["sid-b2"] = 203
+            self.assertIn("next=open: review → one-off: start a route · ongoing duty: give it to a waiting window ([a1] 2 min)", self.check(T0 + INTERVAL + 120))
 
     def test_an_idle_target_waiting_on_its_own_routes_is_counted_from_the_registry(self):
         import peer_steward_native

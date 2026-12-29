@@ -23,10 +23,11 @@ from typing import NamedTuple
 from route_identity import registered_node_identity
 from route_authority import linked_worktree_slice as is_linked_worktree_slice
 
+from dispatch_registry_cache import registry_file_lines
 from dispatch_contract_base import (
     AuthoritativeProcessIdentity, canonical_repository_identity, DispatchContractError,
     owner_closure_shape, PARENT_LIVENESS_METADATA_KEYS, ParentAttemptBinding,
-    parse_registry_metadata, PID_HOST_NAMESPACE_PROOF, ReviewAdmissionCleanup, row_has_attempt,
+    line_may_hold, parse_registry_metadata, PID_HOST_NAMESPACE_PROOF, ReviewAdmissionCleanup, row_has_attempt,
 )
 
 from dispatch_contract_roots import (
@@ -420,7 +421,7 @@ def _launch_registry_transaction(jobs: Path):
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
-            yield jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            yield registry_file_lines(jobs)
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
@@ -503,6 +504,11 @@ def _launch_completion_input(route, node, marker=None):
                         reads["nodes"].append((source["route_id"], dict(node)))
 
 
+# Looking for one text reads every line once. Past this many texts that costs more than parsing
+# the rows outright, which a launch from a long-used worktree does (hundreds of attempt ids).
+_SOUGHT_TEXTS_MAX = 16
+
+
 def _launch_dependencies(lines, fields, callbacks=(), reads=None, parsed=None):
     """Pin prepared row inputs, including absent competitors, without a TTL.
 
@@ -529,7 +535,6 @@ def _launch_dependencies(lines, fields, callbacks=(), reads=None, parsed=None):
     nodes = {metadata.get("route_node")}
     for callback in callbacks:
         nodes.update(getattr(callback, "_dispatch_registry_nodes", ()))
-    rows = (parsed or _RegistryParse()).rows(lines)
     selected = set()
     # Parallel slices of one chain own disjoint files and start side by side: a
     # sibling's claim or process identity changes nothing this launch consumed. A
@@ -539,11 +544,33 @@ def _launch_dependencies(lines, fields, callbacks=(), reads=None, parsed=None):
     if reads and own_chain in reads["groups"]:
         own_chain = ""
     own_lineage = frozenset(attempts)
+    # A row enters the set only through text its line holds: an attempt or group id, a
+    # consumed route id, or this attempt's repository and worktree columns. So a row is
+    # parsed once one of those is in its line, and ids the closure adds are looked for next.
+    parse = parsed if parsed is not None else _RegistryParse()
+    texts = {f"\t{fields[2]}\t{fields[3]}\t"}
+    texts.update(route_id for route_id, _node in (reads or {}).get("nodes", ()))
+    if metadata.get("route_id"):
+        texts.add(metadata["route_id"])
+    rows, unread, sought = [None] * len(lines), range(len(lines)), set()
     # Include ancestors and successors even when an adopted parent has moved
     # to a different route or worktree. This is an in-memory closure only.
     changed = True
     while changed:
         changed = False
+        wanted = (attempts | groups | texts) - sought
+        if wanted:
+            sought |= wanted
+            found, rest = [], []
+            if len(sought) > _SOUGHT_TEXTS_MAX:
+                found = unread
+            else:
+                for index in unread:
+                    line = lines[index]
+                    (found if any(line_may_hold(line, text) for text in wanted) else rest).append(index)
+            unread = rest
+            for index, entry in zip(found, parse.rows([lines[index] for index in found])):
+                rows[index] = entry
         for index, entry in enumerate(rows):
             if entry is None:
                 continue
@@ -624,21 +651,28 @@ def _launch_cancellation_routes(jobs, lines, metadata, parsed=None):
     routes = {}
     related = [metadata]
     from owner_route_binding import OwnerRouteBindingError, resolve_owner_route_lifecycle
-    rows = [entry for entry in (parsed or _RegistryParse()).rows(lines) if entry is not None]
-    by_id = {meta.get("attempt_id"): meta for _fields, meta in rows}
+    parsed = parsed or _RegistryParse()
+
+    def rows_naming(attempt_id):
+        # The walk and the owner's route both look rows up by one attempt id (the owner's own row
+        # and its children), so only rows carrying that text are parsed. No id at all reads them all.
+        return [entry for entry in parsed.naming(lines, attempt_id) if entry is not None]
+
     current, seen = metadata, set()
     while current.get("attempt_id") not in seen:
         seen.add(current.get("attempt_id"))
         if current.get("worker_type") == "owner":
             try:
                 binding, _ = resolve_owner_route_lifecycle(
-                    jobs, owner_attempt_id=current.get("attempt_id"), registry_rows=rows)
+                    jobs, owner_attempt_id=current.get("attempt_id"),
+                    registry_rows=rows_naming(current.get("attempt_id")))
                 if binding is not None:
                     routes[binding.route_id] = binding.route_hash
             except OwnerRouteBindingError:
                 pass  # Same unknown-owner compatibility as row_requested.
             break
-        current = by_id.get(current.get("parent_attempt_id"))
+        parent = current.get("parent_attempt_id")
+        current = {meta.get("attempt_id"): meta for _fields, meta in rows_naming(parent)}.get(parent)
         if current is None:
             break
         related.append(current)
@@ -684,7 +718,7 @@ def _launch_parent_observation(jobs, lines, child_fields, child_meta, binding):
 def _prepare_attempt_launch(jobs, attempt_id, *, parent_binding, respawn_of, preclaim,
                             expected_fields=None, published=False, phase="pre-release"):
     with _launch_completion_reads() as reads:
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         index, fields, metadata = _launch_row(lines, attempt_id)
         validate_attempt_metadata(metadata)
         import route_parent_close
@@ -808,7 +842,7 @@ def resolve_live_parent_attempt(
     ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         candidates: list[tuple[list[str], dict[str, str]]] = []
         for line in lines:
             fields = line.split("\t")

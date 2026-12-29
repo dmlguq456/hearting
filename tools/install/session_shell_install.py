@@ -1,9 +1,10 @@
 """Create-once PATH attachment; native executables and user config stay intact.
 
-Only our private launcher directory and one exact profile block are owned here.
+Only our private launcher directory and one exact block per shell startup file are owned here.
 First global installs seed the default; updates preserve an absent policy.
 """
 from __future__ import annotations
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -12,7 +13,9 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 
 import codex_launcher
 import paths
@@ -30,7 +33,6 @@ def _source():
 
 
 def _client():
-    import sys
     utilities = str(paths.agent_home() / "utilities")
     if utilities not in sys.path:
         sys.path.insert(0, utilities)
@@ -42,9 +44,10 @@ def _bin():
     return paths.xdg_data_home() / "hearting" / "session-shell" / "bin"
 
 
-def _write(path, payload, mode=0o600, *, expected=None):
+def _write(path, payload, mode=0o600, *, expected=None, allow_leaf_symlink=True):
     current = expected or safe_fs.capture_state(path)
-    auth = safe_fs.authority(path, owner="session-shell:exact-owned-leaf", allowed_paths=(path,), expected=current)
+    auth = safe_fs.authority(path, owner="session-shell:exact-owned-leaf", allowed_paths=(path,),
+                             expected=current, allow_leaf_symlink=allow_leaf_symlink)
     return safe_fs.atomic_write_bytes(auth, payload, mode, create_parents=True)
 
 
@@ -89,6 +92,47 @@ def _original(harness, launcher):
     return shutil.which(harness, path=search)
 
 
+def _login_profiles(enabled, skipped):
+    """The files a bash login shell (ssh, a tmux pane) reads in place of ``~/.bashrc``.
+
+    Bash reads only the first that exists. The usual ``~/.profile`` reads ``~/.bashrc`` and then
+    puts ``~/.local/bin`` before everything, so there the native CLI is found ahead of our launcher.
+    None is created, and one we may not edit is left out: other terminals keep the panel.
+    Turning the panel off looks at all three, because the first one can have changed since.
+    """
+    if Path(os.environ.get("SHELL", "")).name.lower() != "bash":
+        return []
+    home = codex_launcher._home()
+    editable = []
+    for name in (".bash_profile", ".bash_login", ".profile"):
+        path = home / name
+        try:
+            linked = path.is_symlink()
+            if linked:
+                skipped[path] = "symlink"
+            if not path.exists():
+                continue
+            if not linked:
+                codex_launcher._validate_profile_path(path)
+                before = safe_fs.capture_state(path, include_payload=True)
+                if before.kind == "file":
+                    editable.append((path, before))
+                else:
+                    skipped[path] = "symlink" if before.kind == "symlink" else "changed"
+        except codex_launcher.CodexLauncherError:
+            skipped[path] = "unsafe"
+        except FileNotFoundError:
+            skipped[path] = "changed"
+        except OSError:
+            skipped.setdefault(path, "unreadable")
+        except safe_fs.SafetyError as exc:
+            # For a regular file, capture_state refuses ownership if the payload exceeds its limit.
+            skipped[path] = "too_large" if exc.code == "ownership-unproved" and exc.path == str(path) else "changed"
+        if enabled:
+            break
+    return editable
+
+
 def _profile(enabled, *, dry_run=False):
     fish = Path(os.environ.get("SHELL", "")).name.lower() == "fish"
     path = (paths.xdg_config_home() / "fish/conf.d/hearting-session-shell.fish"
@@ -97,7 +141,48 @@ def _profile(enabled, *, dry_run=False):
         raise ValueError("cannot identify one supported shell profile")
     codex_launcher._validate_profile_path(path)
     before = safe_fs.capture_state(path, include_payload=True)
-    data = before.payload if before.kind == "file" else b""
+    if before.kind not in ("file", "missing"):
+        raise ValueError(f"unsafe shell profile: {path}")
+    # Check all blocks before writing. Use the same file state for the actual writes.
+    skipped = {}
+    files = [(path, before), *_login_profiles(enabled, skipped)]
+    edits = [(each, state, _profile_payload(state.payload or b"", enabled, fish=fish)) for each, state in files]
+    changed = False
+    login = []
+    for each, state, after in edits:
+        if each != path and len(after) > safe_fs.STATE_PAYLOAD_LIMIT:
+            # Disable must still be able to read the bytes after adding the block.
+            skipped[each] = "too_large"
+            continue
+        edited = after != (state.payload or b"")
+        if edited and not dry_run:
+            mode = state.mode if state.mode is not None else 0o600
+            try:
+                _write(each, after, mode, expected=state, allow_leaf_symlink=False)
+            except (PermissionError, FileNotFoundError) as exc:
+                if each == path:
+                    raise
+                skipped[each] = "changed" if isinstance(exc, FileNotFoundError) else "unsafe"
+                continue
+            except safe_fs.SafetyError as exc:
+                if each == path or exc.code not in ("ownership-unproved", "expected-state-mismatch"):
+                    raise
+                skipped[each] = "symlink" if exc.code == "ownership-unproved" else "changed"
+                continue
+        changed |= edited
+        if each != path:
+            login.append(str(each))
+    result = {"path": str(path), "changed": changed, "login": login}
+    if skipped:
+        result["skipped_login"] = [
+            {"path": str(each), "reason": reason, "block_may_remain": not enabled}
+            for each, reason in skipped.items()
+        ]
+    return result
+
+
+def _profile_payload(data, enabled, *, fish):
+    """Return the profile bytes with the owned block added or removed."""
     line = ("set -gx PATH " + shlex.quote(str(_bin())) + " $PATH\n") if fish else (
         "export PATH=" + shlex.quote(str(_bin())) + ':"$PATH"\n')
     starts, ends = data.count(START), data.count(END)
@@ -107,57 +192,218 @@ def _profile(enabled, *, dry_run=False):
         a = data.index(START); b = data.index(END, a) + len(END)
         joined = data[a:].startswith(NO_FINAL_LF + b"\n")
         block = (NO_FINAL_LF if joined else START) + b"\n" + line.encode() + END
-        if (a and data[a-1:a] != b"\n") or data[a:b] != block:
+        if ((a and data[a-1:a] != b"\n") or data[a:b] != block
+                or (b < len(data) and not data.startswith((b"\n", b"\r\n"), b))):
             raise ValueError("changed session shell profile block preserved")
-        if data[b:b+1] == b"\n": b += 1
+        if data.startswith(b"\r\n", b):
+            b += 2
+        elif data.startswith(b"\n", b):
+            b += 1
         # The owned marker records only the separator this block introduced.
         cut = a-1 if joined and a and b == len(data) else a
-        after = data if enabled else data[:cut] + data[b:]
-    else:
-        joined = bool(data and not data.endswith(b"\n"))
-        block = (NO_FINAL_LF if joined else START) + b"\n" + line.encode() + END + b"\n"
-        after = data + (b"\n" if joined else b"") + block if enabled else data
-    if after != data and not dry_run:
-        _write(path, after, before.mode or 0o600, expected=before)
-    return {"path": str(path), "changed": after != data}
+        return data if enabled else data[:cut] + data[b:]
+    if not enabled:
+        return data
+    joined = bool(data and not data.endswith(b"\n"))
+    block = (NO_FINAL_LF if joined else START) + b"\n" + line.encode() + END + b"\n"
+    return data + (b"\n" if joined else b"") + block
 
 
-def prepare_assets(*, dry_run=False):
-    node, npm = shutil.which("node"), shutil.which("npm")
-    if not node or not npm:
-        raise ValueError("session shell runtime unavailable; native launchers remain in use")
-    spec = importlib.util.spec_from_file_location("hearting_shell_entry", _source() / "entry.py")
+class RuntimeUnavailable(ValueError):
+    """Node or npm is missing, so the panel cannot be prepared on this host yet."""
+
+
+def _entry(directory=None):
+    spec = importlib.util.spec_from_file_location("hearting_shell_entry", (directory or _source()) / "entry.py")
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-    target = module.asset_root(node)
+    return module
+
+
+def _finder():
+    """This installer's own ``entry.py``, to find and record Node.
+
+    ``AGENT_HOME`` can still name an older release (a session opened before an
+    update). Its ``entry.py`` keys the assets but may know nothing of this.
+    """
+    return _entry(Path(__file__).resolve().parents[2] / "utilities" / "session-shell")
+
+
+def _runtime(finder):
+    """``(node, npm, env)`` for the asset build; ``env`` is None when PATH already has that Node."""
+    node = finder.find_node()
+    if not node or node == shutil.which("node"):
+        return node, shutil.which("npm"), None
+    # The installer's copy: npm is its neighbour and finds its own node through PATH.
+    directory = os.path.dirname(node)
+    path = os.pathsep.join(p for p in (directory, os.environ.get("PATH")) if p)
+    return node, shutil.which("npm", path=path), dict(os.environ, PATH=path)
+
+
+def installed_node():
+    """A Node already on this host that can build the panel (usable, with npm), else None."""
+    finder = _finder()
+    node, npm, _env = _runtime(finder)
+    return node if node and npm and not finder._below_minimum(node) else None
+
+
+def _record_node():
+    """Keep the Node the assets were just built with: a later caller's PATH may miss it."""
+    finder = _finder()
+    node = finder.find_node()
+    if not node or finder._below_minimum(node):
+        return
+    path, payload = finder.node_record(), (finder.real_node(node) + "\n").encode()
+    before = safe_fs.capture_state(path, include_payload=True)
+    if before.kind != "file" or before.payload != payload:
+        _write(path, payload, expected=before)
+
+
+def _ready(target):
     try:
-        if json.loads((target / "ready.json").read_text()) == {"key": target.name}:
-            return target
+        return json.loads((target / "ready.json").read_text()) == {"key": target.name}
     except (OSError, ValueError):
-        pass
-    if dry_run:
-        return target
+        return False
+
+
+def panel_gap():
+    """Why an enabled panel would not open in a new window: None, ``node``, ``npm`` or ``not_ready``."""
+    if not _client().policy()[0]:
+        return None
+    finder = _finder()
+    node, npm, _env = _runtime(finder)
+    if not node:
+        return "node"
+    try:
+        ready = _ready(_entry().asset_root(node))
+    except (OSError, subprocess.SubprocessError):
+        ready = False
+    if ready and any((_bin() / harness).is_file() for harness in HARNESSES):
+        return None
+    if finder._below_minimum(node):
+        return "node"
+    return "not_ready" if npm else "npm"
+
+
+def native_here():
+    """The agents that would open without the panel if typed in the caller's own terminal.
+
+    A terminal opened before the panel was turned on keeps its old ``PATH``.
+    The caller checks whether it has a terminal.
+    """
+    if not _client().policy()[0]:
+        return []
+    launcher_bin = _bin()
+    native = []
+    for harness in HARNESSES:
+        launcher = launcher_bin / harness
+        if not launcher.is_file():
+            continue
+        found = shutil.which(harness)
+        if found is None:
+            continue
+        try:
+            if not launcher.samefile(found):
+                native.append(harness)
+        except OSError:
+            # A file can disappear between PATH lookup and comparison.
+            continue
+    return native
+
+
+class BuildFailed(ValueError):
+    """A package build that ended wrong; ``output`` is what its failed step printed."""
+
+    def __init__(self, message, output):
+        super().__init__(message)
+        self.output = output
+
+
+# Outlives the installer. Each line it reads is the process group of the step under way, or empty
+# once that step is over. When the pipe closes, however its holder ended, it ends a step still
+# under way (its download runs in a child, so the whole group) and removes the folder.
+# destructive-ok: reason=remove one preparation's private folder; boundary=the folder private_folder made for this process
+KEEPER = """trap '' HUP INT TERM
+group=
+while read -r line; do group=$line; done
+if [ "$group" ]; then kill -TERM "-$group"; sleep 1; kill -KILL "-$group"; fi
+rm -rf -- "$1"
+"""
+
+
+@contextlib.contextmanager
+def private_folder(parent=None):
+    """``(folder, run)``: a folder for one preparation and what runs its steps.
+
+    Neither outlives the block: not after an error or a deadline, and not after Ctrl-C, a
+    closed terminal or a kill, which can leave this process no time to clean up itself.
+    ``run`` gives a step's ``(exit code, output)``.
+    """
+    folder = tempfile.mkdtemp(prefix=".prepare-", dir=parent)
+    keeper = subprocess.Popen(["sh", "-c", KEEPER, "sh", folder], stdin=subprocess.PIPE, text=True,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def run(argv, *, cwd, env=None, timeout=None):
+        with tempfile.TemporaryFile() as said:
+            step = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=said,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+            print(step.pid, file=keeper.stdin, flush=True)
+            code = step.wait(timeout=timeout)
+            print(file=keeper.stdin, flush=True)
+            said.seek(0)
+            return code, said.read().decode("utf-8", "replace")
+
+    try:
+        yield Path(folder), run
+    finally:
+        keeper.communicate()
+
+
+def build_packages(source, target, *, node, npm, env, probe, failed, whole, timeout=None, ready=None):
+    """Install ``source``'s lock file and publish it as ``target`` once ``node <probe>`` loads it.
+
+    Build away from the published cache. A failed build cannot replace a
+    working runtime and there is no build/network operation in the launcher.
+    ``timeout`` is for the whole build. ``whole(target)`` tells a set another
+    preparation published first, which is used as it is, from an emptied folder.
+    """
+    end = None if timeout is None else time.monotonic() + timeout
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # Build away from the published cache. A failed build cannot replace a
-    # working runtime and there is no build/network operation in the launcher.
-    with tempfile.TemporaryDirectory(prefix=".prepare-", dir=target.parent) as directory:
-        stage = Path(directory)
+    with private_folder(target.parent) as (folder, run):
+        stage = folder / "new"
+        stage.mkdir(mode=0o700)
         for name in ("package.json", "package-lock.json"):
-            shutil.copyfile(_source() / name, stage / name)
-        result = subprocess.run([npm, "ci", "--omit=dev", "--no-audit", "--no-fund"], cwd=stage,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if result.returncode:
-            raise ValueError("session shell asset build failed; native launchers remain in use")
-        subprocess.run([node, "-e", "require('node-pty');require('@xterm/headless');require('@xterm/addon-unicode11')"],
-                       cwd=stage, check=True, stdout=subprocess.DEVNULL)
-        (stage / "ready.json").write_text(json.dumps({"key": target.name}))
-        if target.exists():
-            raise ValueError("incomplete session shell asset directory preserved")
-        # destructive-ok: reason=publish the prepared runtime assets; boundary=one private staging directory and its absent content-keyed cache destination
-        os.rename(stage, target)
+            shutil.copyfile(source / name, stage / name)
+        for step in ([npm, "ci", "--omit=dev", "--no-audit", "--no-fund"], [node, *probe]):
+            left = None if end is None else max(0, end - time.monotonic())
+            code, output = run(step, cwd=stage, env=env, timeout=left)
+            if code:
+                raise BuildFailed(failed, output)
+        if ready is not None:
+            (stage / "ready.json").write_text(json.dumps(ready))
+        # destructive-ok: reason=publish the prepared runtime assets; boundary=one private staging directory and its content-keyed cache destination
+        try:
+            os.rename(stage, target)
+        except OSError:
+            if whole(target):
+                return
+            # destructive-ok: reason=replace an emptied asset folder; boundary=its content-keyed cache destination, moved into the private folder
+            os.rename(target, folder / "old")
+            os.rename(stage, target)
+
+
+def prepare_assets(*, dry_run=False, timeout=None):
+    node, npm, env = _runtime(_finder())
+    if not node or not npm:
+        raise RuntimeUnavailable("session shell runtime unavailable; native launchers remain in use")
+    target = _entry().asset_root(node)
+    if not _ready(target) and not dry_run:
+        build_packages(_source(), target, node=node, npm=npm, env=env, timeout=timeout, ready={"key": target.name},
+                       whole=_ready, probe=["-e", "require('node-pty');require('@xterm/headless');require('@xterm/addon-unicode11')"],
+                       failed="session shell asset build failed; native launchers remain in use")
     return target
 
 
-def ensure(*, dry_run=False, enabled=None, default_enabled=False):
+def ensure(*, dry_run=False, enabled=None, default_enabled=False, timeout=None):
     client = _client()
     # Presence is a user choice, even if invalid or unreadable. Seed only the
     # exact absent leaf observed before preparing assets and launchers.
@@ -176,12 +422,20 @@ def ensure(*, dry_run=False, enabled=None, default_enabled=False):
     if not planned:
         raise ValueError("no native interactive CLI found")
     profile = _profile(True, dry_run=True)
-    assets = prepare_assets(dry_run=dry_run)
+    try:
+        assets = prepare_assets(dry_run=dry_run, timeout=timeout)
+    except RuntimeUnavailable:
+        # The new-install default still stands: status says why the panel is off,
+        # and the next install or update prepares it once Node is there.
+        if seed_default and not dry_run:
+            _write(client.policy_path(), b'{"enabled":true}\n', expected=policy_before)
+        raise
     if not dry_run:
         for launcher, data, before in planned:
             if before.kind != "file" or launcher.read_bytes() != data:
                 _write(launcher, data, 0o755, expected=before)
         profile = _profile(True)
+        _record_node()
         if seed_default:
             _write(client.policy_path(), b'{"enabled":true}\n', expected=policy_before)
     return {"status": "planned" if dry_run else "enabled", "changed": profile["changed"],

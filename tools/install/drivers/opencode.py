@@ -272,11 +272,15 @@ def install(scope="global", plugin=False, dry_run=False):
                 import runtime_activation
                 try:
                     runtime_activation.activate(RUNTIME, state["mode"], state["source_root"], scope)
+                    state = projector.opencode_activation(home)
                     actions.append({"action": "guard-refresh", "status": "refreshed"})
                 except (OSError, ValueError, runtime_activation.ActivationError) as exc:
                     actions.append({"action": "guard-refresh", "status": "blocked", "detail": str(exc)})
                     blocked = True
 
+    # A repeat legacy install must not point activated links back at the
+    # mutable checkout, or undo a user's change to one of those links.
+    activated = {item.get("dest") for item in state.get("owned_paths", [])}
     for entry in entries:
         action = entry["action"]
 
@@ -307,6 +311,10 @@ def install(scope="global", plugin=False, dry_run=False):
         if action == "symlink":
             source = Path(entry["source"])
             dest = Path(entry["dest"])
+
+            if entry["dest"] in activated:
+                actions.append(dict(entry, status="preserved", detail="managed by runtime activation"))
+                continue
 
             preserved = (
                 projector.native_leaf_preservation(RUNTIME, source, dest)
@@ -433,6 +441,10 @@ def install(scope="global", plugin=False, dry_run=False):
             auto_loaded = _auto_loaded_bootstrap()
             our_instructions = None if auto_loaded else _instructions_path()
             our_skills_path = _skills_path()
+
+            retired = herdr_integration.retire_opencode_skill_paths(home, dry_run=dry_run)
+            if retired["status"] != "unchanged":
+                actions.append(retired)
 
             if dry_run:
                 planned = (

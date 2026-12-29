@@ -54,17 +54,42 @@ def _parse(text):
 
 def assigned_tag(harness, sid):
     """Read a confirmed snapshot row without allocation, discovery or locking."""
+    return assigned_tags()(harness, sid)
+
+
+def assigned_tags():
+    """``assigned_tag`` for many sessions from one read of the snapshot (12-11: a pass that looks up several sessions reads the
+    file once): a function of ``(harness, sid)`` that answers the confirmed row's tag or None."""
     try:
         rows = _read(_path())
-        row = rows.get((harness, sid))
-        if row is None:
-            return None
-        # Until normal allocation repairs a legacy collision, only its oldest
-        # owner is addressable. A reader never publishes two owners of a tag.
-        owner = min((r for r in rows.values() if r["tag"] == row["tag"]), key=_order)
-        return row["tag"] if owner is row else None
     except (OSError, ValueError, TypeError):
-        return None
+        rows = {}
+
+    def tag(harness, sid):
+        try:
+            row = rows.get((harness, sid))
+            if row is None:
+                return None
+            # Until normal allocation repairs a legacy collision, only its oldest
+            # owner is addressable. A reader never publishes two owners of a tag.
+            owner = min((r for r in rows.values() if r["tag"] == row["tag"]), key=_order)
+            return row["tag"] if owner is row else None
+        except (ValueError, TypeError):
+            return None
+    return tag
+
+
+def tag_holders():
+    """``{number: (harness, session id, since)}`` of the confirmed snapshot: who holds each number now and since when (a session
+    that continued a seat's number holds it since the seat had it)."""
+    try:
+        rows = sorted(_read(_path()).values(), key=_order)
+    except (OSError, ValueError, TypeError):
+        return {}
+    holders = {}
+    for row in rows:
+        holders.setdefault(row["tag"], (row["harness"], row["session_id"], row["first_seen"]))
+    return holders
 
 
 def _order(row):
@@ -104,7 +129,7 @@ def _inventory(sessions):
     from .session_handle import _claude_tag_candidate, derived_tag
     from .collectors.herdr import list_agents
     from . import session_registry
-    from .collectors.procscan import read_proc_start
+    from .collectors.procscan import read_proc_start, same_start
     live = {}
     claude_processes = {}
     viewers = _parked(sessions)
@@ -137,7 +162,7 @@ def _inventory(sessions):
                 continue
             if harness != "claude" and record.get("procStart") is None:
                 continue
-            if record.get("procStart") is not None and str(record["procStart"]) != str(start):
+            if record.get("procStart") is not None and not same_start(str(record["procStart"]), str(start)):
                 continue
             sid = record.get("sessionId")
             if not isinstance(sid, str) or not sid:
@@ -195,11 +220,11 @@ def _keep(row, agents):
     """Release only proven exited reservations, never uncertain live processes."""
     pid, start = row.get("pid"), row.get("proc_start")
     if pid and start:
-        from .collectors.procscan import read_proc_start, is_terminal_state
+        from .collectors.procscan import read_proc_start, is_terminal_state, pid_visible
         actual = read_proc_start(pid)
         if actual is not None:
             return str(actual) == str(start)
-        return Path("/proc/%s" % pid).exists() and not is_terminal_state(pid)
+        return pid_visible(pid) and not is_terminal_state(pid)
     if agents is None or not row.get("pane_id"):
         return True
     unknown = False
@@ -221,7 +246,11 @@ def _keep(row, agents):
 
 
 def assign(sessions):
-    """Collect normal inventory before attempting the nonblocking shared writer."""
+    """Collect normal inventory before attempting the nonblocking shared writer.
+
+    Once the numbers are published and the lock released, a pane header that still shows
+    another number is redrawn (``herdr_projection.refresh_observed_tag_metadata``): only such
+    panes, each re-checked right before its send, within a bounded time."""
     from . import session_registry
     try:
         try:
@@ -235,10 +264,16 @@ def assign(sessions):
             with session_registry._STEADY_LOCK:
                 carried = {held for (_, viewer), held in viewers.items()
                            if viewer in session_registry._STEADY_UNCONFIRMED}
-        return _assign(live, agents, baseline=baseline,
-                       viewers=viewers, carried=carried)
+        returned = _assign(live, agents, baseline=baseline,
+                           viewers=viewers, carried=carried)
     except (OSError, ValueError, TypeError, ImportError):
         return []
+    try:
+        from .herdr_projection import refresh_observed_tag_metadata
+        refresh_observed_tag_metadata(returned)
+    except Exception:
+        pass  # display only: a failed redraw never costs the pass its numbers
+    return returned
 
 
 def assign_observed(harness, sid, *, pane_id=None, pid=None, proc_start=None):
@@ -503,17 +538,3 @@ def _assign(live, agents, *, observed_only=False, baseline=None, lineage=None, v
         return returned
     except (OSError, ValueError, TypeError, ImportError):
         return []  # observation must not block any session or consumer
-
-
-def refresh(sessions):
-    """Native metadata callers retain assignment followed by pane projection.
-
-    Fleet publishes assign() results first and sends pane writes through its
-    existing detail worker instead of serializing them in basic collection.
-    """
-    agents = assign(sessions)
-    try:
-        from .herdr_projection import refresh_tag_metadata
-        refresh_tag_metadata(agents)
-    except (OSError, ValueError, TypeError, ImportError):
-        pass

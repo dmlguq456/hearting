@@ -69,35 +69,33 @@ this itself; it receives no caller mode signal.
 ### Round Protocol
 
 Applicable command results must cover the reviewed paths, inputs, dependencies,
-and execution conditions. A new source subject still requires its own independent judgment
-(the closure check below after a blocking verdict, otherwise a first review),
-and reusing command evidence never substitutes for that judgment or makes a
-historical PASS current.
+and execution conditions. A new source subject needs its own independent judgment
+(a closure or delta check below, else a first review);
+reusing command evidence never substitutes for it or makes a historical PASS current.
+Reports, marker sequence, timestamps, staging and identical-content commits are not
+a new subject. A PASS remains attached to the content it reviewed.
 
-Returning to earlier content reuses that subject's existing budget (what a
-subject and its budget are: see 참고, "how the runtime helps"). Reports,
-marker sequence, timestamps, staging alone, and identical-content commits do
-not create a new subject. A PASS remains attached to the content it reviewed
-and cannot be reused for changed content.
+The round number and prior review path arrive in the assignment's `Round protocol`
+block (absent: round 1). Every round returns one closed finding set — converge, do
+not peel one layer per pass.
 
-A review node may run more than once on the same route. The round number and the
-prior review path arrive in the dispatch assignment (`Round protocol` block); when
-absent, treat the pass as round 1. Every round returns one closed finding set — the
-gate must converge, not peel one layer per pass.
-
-- **Round 1 — front-load.** List **every** blocker you can substantiate now, grouped
-  by cause, and for each proposed correction also name the follow-on gaps that
-  correction will predictably open (new steps, callers, allowlists, ordering, tests).
-  The 5–7 cap below applies to 🟡 only; 🔴 is never truncated to stay under it.
-- **Round ≥ 2 — closure check, not a fresh audit.** Read the prior round's 🔴 list
-  first. Your verdict is decided by exactly two questions: (1) is every prior 🔴
-  closed, and (2) did the delta since that round introduce a correctness defect?
-  Report each prior 🔴 as `closed` / `open` / `regressed` with evidence. A finding
-  that is neither a prior 🔴 nor a defect introduced by the delta goes to 🟡 as
-  `deferred` and cannot flip the verdict. Do not re-audit unchanged material.
+- **Look first**, in round 1 and in every later change, for a deleted or inverted test
+  assertion that guarded a user decision (it cites a decision number or the decision file).
+  Unless the task text or the decision file has newer words from the user, that is 🔴 (stated
+  requirement violated). This line judges no other removed assertion. Work that kept a
+  decision over the task text and reports it is not Scope unmet.
+- **Round 1.** Block (🔴) only reproducible findings that (1) leave Scope/Done unmet,
+  (2) break requested behavior in ordinary use, or (3) violate a stated requirement or
+  cause critical harm (data loss) — by cause, with `file:line` + reproduction, follow-on
+  gaps named. All else 🟡, most important first, not blocking. The 5–7 cap applies to 🟡 only.
+- **Round ≥ 2 — closure check, not a fresh audit.** This is a new session: read the prior 🔴
+  list from the prior review file first, not from memory. The verdict asks (1) is every prior 🔴 closed, and (2) did this change break the
+  requested behavior in ordinary use? Report each as `closed` / `open` / `regressed` with evidence.
+  Anything else is `late` (stance) or 🟡 `deferred`. Do not re-audit unchanged material.
+- **Delta check** (the lineage passed earlier content): judge the change, what it
+  affects, and whether a closed finding came back.
 - **Verdict.** `✅` when all prior 🔴 are closed and the delta is clean; otherwise
-  `🔴` listing only the open/regressed/new-delta items. Never fail a round on a
-  gap that was visible and unreported in an earlier round you could have raised.
+  `🔴` with only open/regressed/new-delta items and `late` ones that meet the bar.
 
 ### Output
 
@@ -111,21 +109,21 @@ definitions:
 - Item fields: Why it matters / Suggested fix
 
 Verdict tokens: `✅ No issues`, `🔴 N issues (M major)`, `🟡 N suggestions`.
+Unless told `Final verdict:`, add the heading `## Verdict: PASS` or `## Verdict: FAIL` (any 🔴).
 
 Return per the dual return switch (`io.return`).
 
 ### Limits
 
 - Estimates inform review; they are not caps.
-- Limit 🟡 output to the 5–7 most important findings (🔴 is governed by the Round
-  Protocol above). When uncertain, say the behavior may
+- Limit 🟡 output to the 5–7 most important findings. When uncertain, say the behavior may
   be intentional and name the fact to confirm.
 - Unchanged code is NOT a review target (but verify interactions with changed code).
 
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 ### Role and tone
@@ -158,13 +156,10 @@ harness bootstrap.
 ### Round Protocol — how the runtime helps
 
 For implementation reviews, the runtime binds the reviewed source content at
-registration and verifies it at launch. A different content subject gets its
-own verdict budget, but the round kind follows the node lineage: while the
-lineage's latest verdict is blocking, the review of corrected content is the
-closure check above, and the delta is the change since that verdict. Otherwise
-assess the changed source and its interactions using applicable prior findings
-and verification; this is not a full audit of unchanged material or a restart
-of command checks.
+registration and verifies it at launch. Changed content mints no new budget; the
+round kind follows the lineage (closure check while its latest verdict blocks, delta
+check after a PASS), and the next check is admitted by what your ledger says the
+findings did. Neither is a full audit or a restart of command checks.
 
 If continuation reaches a legacy implementation-review PASS without a source
 binding, treat its reviewed source as unknown. The runtime resumes at that

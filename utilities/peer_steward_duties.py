@@ -11,6 +11,7 @@ import re
 import stat
 import sys
 import time
+import typing
 from pathlib import Path
 
 import peer_obligations
@@ -105,7 +106,6 @@ def _settled_handoff_acceptance_duties(store):
                         retired_identity.get("harness"), retired_identity.get("session_id"))
                        != (predecessor.get("server"), predecessor.get("pane"),
                            predecessor.get("harness"), predecessor.get("session_id"))
-                    or (retire.get("intent") or {}).get("target") != target
                     or context.get("target") != target):
                 continue
         except (OSError, ValueError, KeyError, TypeError):
@@ -326,6 +326,8 @@ def _discover_session_notice_duties(store, *, read_context=None):
                         # Its fresh authority/read/write check did not hand this
                         # recoverable notice to a duty. Keep the same waiting owner.
                         observed = False
+                    elif "answer_binding" in receipt:
+                        peer_obligations.reopen_set_aside_answer(store, record)
                 except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                     observed = False
     return observed
@@ -431,7 +433,8 @@ def _publish_run_states(store, notice_duties):
     import resource_run_registry as registry
     from resource_progress import read_public_run_record
 
-    rows, _diagnostics = registry.scan()
+    # Only the noticed runs: normalizing a run reads its route and records.
+    rows, _diagnostics = registry.scan(keep=lambda run: run.get("run_id") in run_ids)
     runs = {}
     for row in rows:
         run_id = row.get("run_id")
@@ -697,6 +700,32 @@ def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None
         if (not isinstance(received, (int, float)) or isinstance(received, bool)
                 or received > cutoff):
             continue
+        context = row.get("handoff") or {}
+        if context:
+            from session_tidy_runner import handoff_as_read
+            context = handoff_as_read(row)
+        if isinstance(context, dict) and context.get("capture"):
+            from session_tidy import StateError, retire_handoff_capture
+            accepted = row.get("acceptance") or {}
+            if not isinstance(accepted, dict):
+                continue
+            try:
+                # Window settlement can precede receipt of a list that still
+                # points into this capture. Keep those paths available.
+                if accepted.get("retire_result") == "target-already-gone":
+                    update = accepted.get("captured_update") or {}
+                    if not isinstance(update, dict):
+                        continue
+                    messages = [peer_message._read_pending(ref)
+                                for ref in (update.get("ref"), update.get("prior_ref")) if ref]
+                    if any(message and message["state"] != "received" and not peer_message._delivery_over(message)
+                           for message in messages):
+                        continue
+                if not retire_handoff_capture(context, pruned_ref=path.stem,
+                        unsettled=accepted.get("read_and_accepted") is True and accepted.get("settled") is not True):
+                    continue
+            except (OSError, ValueError, TypeError, KeyError, StateError):
+                continue
         try:
             os.unlink(path)
         except OSError:
@@ -757,8 +786,7 @@ def _publish_peer_indexes(root, *, deadline_ns=None, expected_root_identity=None
 
     The Stop header retry is bounded by its own 3 s budget and may skip, so the
     runner is the intended steady-state publisher. A pass cut off by its budget
-    publishes nothing (the builder refuses partial indexes) and retries next
-    pass instead of waiting for the 15-minute due window.
+    keeps its scan for the next pass and stays due until the scan finishes.
     """
     state = peer_obligations.read_runner_duty_state(root, "peer-index")
     if not peer_obligations.runner_duty_due(state, PEER_INDEX_DUE_SECONDS):
@@ -779,15 +807,16 @@ def _publish_peer_indexes(root, *, deadline_ns=None, expected_root_identity=None
         remaining = min(remaining, max(
             0.0, (deadline_ns - time.monotonic_ns()) / 1_000_000_000))
     counts = peer_message.rebuild_recipient_index(
-        peer_root, time_budget_s=remaining)
+        peer_root, time_budget_s=remaining, resume=state.get("scan"))
     complete = bool(counts.get("complete"))
+    progress = {"scan": counts["resume"]} if "resume" in counts else {}
     peer_obligations.write_runner_duty_state(
         root, "peer-index", {
             "last_pass_ns": time.time_ns() if complete else 0,
             "scanned": counts.get("scanned", 0),
             "recipients": counts.get("recipients", 0),
             "rows": counts.get("rows", 0),
-            "complete": complete},
+            "complete": complete, **progress},
         expected_root_identity=expected_root_identity)
     return {"published": complete, "due": True, "complete": complete,
             "scanned": counts.get("scanned", 0),
@@ -920,7 +949,7 @@ def _purge_retired_archives(*, now=None):
     return result
 
 
-def _publish_steward_relations(root, *, force=False, expected_root_identity=None, edge_state=None):
+def _publish_steward_relations(root, *, force=False, expected_root_identity=None):
     """Publish the role relation the Stop header may reuse instead of a live walk.
 
     Display-only: the file feeds `fleet.herdr_projection.is_steward` on the Stop
@@ -932,7 +961,7 @@ def _publish_steward_relations(root, *, force=False, expected_root_identity=None
     from dispatch_seat_handover import resolved_steward_relations
 
     state = peer_obligations.read_runner_duty_state(root, "steward-relations")
-    generation = inbox.read_edge_generation(root, state=edge_state)
+    generation = inbox.read_edge_generation(root)
     due = (force or state.get("edge_generation") != generation
            or peer_obligations.runner_duty_due(state, STEWARD_RELATIONS_DUE_SECONDS))
     if not due:
@@ -1096,7 +1125,8 @@ def _prompt_carrier_note(ref, target, outcome):
 _CLEAR_EXIT = {"true": 0, "skipped": 3, "queued": 3, "failed": 1, "unverified": 5}
 _CLEAR_LEDGER_STATUS = {"true": "sent", "failed": "failed", "skipped": "unknown", "queued": "unknown", "unverified": "unknown"}
 _RULE_LINE = re.compile(r"^[\s\u2500-\u257f]*\u2500{8,}[\s\u2500-\u257f]*$")
-_OPENCODE_HOME_PLACEHOLDER = "askanything"
+_OPENCODE_HOME_PLACEHOLDER = re.compile(r'ask anything(?:\u2026|\.{3}) ?"[^"]*"?', re.I)
+_CLAUDE_PUT_AWAY = "draft stashed"
 
 
 def _marker_remainder(cells, marker):
@@ -1134,77 +1164,116 @@ def _claude_suggestion(cells):
     return all(cell[1] or not cell[0].strip() for cell in rest[1:])
 
 
-def _draft_state(harness, lines, *, first_input=False):
+class _ComposerBox(typing.NamedTuple):
+    """The input box one harness drew: ``text`` is whatever shows between its edges besides the
+    harness's own placeholder, faint or not. ``whole``: both of its ends were found, and what is
+    inside is the person's text or nothing."""
+    text: str
+    whole: bool
+    rows: int                       # rows a draft can stand in; an empty box has one
+    first: tuple[int, int]          # (column, row) of its first cell
+    placeholder: str = ""           # `faint`: no typed text looks so; `alike`: typed text can
+    put_away: bool = False          # Claude says over the box that its Ctrl-S put a draft away
+
+
+def _composer_box(harness, lines):
+    """The input box on the screen, or None when no row of it is there.
+
+    Its edges come first and everything between them counts, so no draft can be read past: one
+    that starts with blanks, has the harness's own marker on a later row, or wraps. The first row
+    of Claude's and Codex's starts at the screen's left edge and a draft's other rows, wrapped or
+    not, two columns in (measured 12-22 at 28 to 200 columns)."""
+    if harness in ("claude", "codex"):
+        marker = {"claude": "\u276f", "codex": "\u203a"}[harness]
+        top = next((i for i in range(len(lines) - 1, -1, -1) if _plain(lines[i]).startswith(marker)), None)
+        if top is None:
+            return None
+        body, bright = _marker_remainder(lines[top], marker)
+        first = (2, top)
+        if harness == "codex":
+            # Codex draws its faint placeholder in every empty box, and only there. With none, or
+            # with a popup right below, the row is a draft's or not all of the box.
+            below = lines[top + 1] if top + 1 < len(lines) else None
+            alone = bool(body) and not bright and below is not None and not _plain(below).strip()
+            return _ComposerBox(body if bright else "", alone, 1, first, "faint")
+        placeholder = "" if not body else "faint" if not bright else "alike" if _claude_suggestion(lines[top]) else ""
+        text, rows, closed = ["" if placeholder else body], 1, False
+        for cells in lines[top + 1:]:
+            plain = _plain(cells)
+            if closed := not plain[:1].isspace() and bool(_RULE_LINE.match(plain)):
+                break
+            text.append(plain.strip())
+            rows += 1
+        # Ctrl-S puts a draft away and shows an empty box; Claude says so over it until an Enter
+        # that sends a text gives it back (a background task's turn does not).
+        put_away = any(_plain(cells).rstrip().endswith(_CLAUDE_PUT_AWAY) for cells in lines[max(0, top - 3):top])
+        return _ComposerBox("".join(text), closed, rows, first, placeholder, put_away)
+    if harness == "opencode":
+        end = next((i for i in range(len(lines) - 1, -1, -1) if _plain(lines[i]).lstrip().startswith("\u2503")), None)
+        if end is None:
+            return None
+        top = end
+        while top and _plain(lines[top - 1]).lstrip().startswith("\u2503"):
+            top -= 1
+        left = _plain(lines[end]).index("\u2503") + 1
+        # The border under the box ends where the box does; a sidebar past it (the folder and
+        # branch) is not in it. With no border the box reaches as far as the screen.
+        border = _plain(lines[end + 1]) if end + 1 < len(lines) else ""
+        right = border.rindex("\u2580") + 1 if border.lstrip().startswith("\u2579\u2580") else None
+        inside = [_plain(cells)[left:right].strip() for cells in lines[top:end]]
+        # The last row names the agent and model; in shell mode an Enter runs a command.
+        agent = _plain(lines[end])[left:right].split()
+        text = "\n".join(filter(None, inside))
+        placeholder = "alike" if _OPENCODE_HOME_PLACEHOLDER.fullmatch(text) else ""
+        # A blank margin row above and below the text's own; a synthetic box may have neither.
+        return _ComposerBox("" if placeholder else text, bool(inside) and agent[:1] != ["Shell"],
+                            max(1, len(inside) - 2), (left + 2, top + min(1, max(0, len(inside) - 1))), placeholder)
+    return None
+
+
+def _draft_state(harness, lines, *, message=False, touched=False, caret=None, doubt=""):
     """`empty` | `nonempty` | `unknown` for the input box of one harness's visible screen.
 
-    Only a layout read for that harness decides `empty`; a box that cannot be located, or text
-    below the marker that could be a second draft line, a popup or a footer, is `unknown` --
-    never `empty` (clearing over a draft destroys it)."""
-    if harness == "claude":
-        idx = next((i for i in range(len(lines) - 1, -1, -1)
-                    if _marker_remainder(lines[i], "\u276f") is not None), None)
-        if idx is None:
-            return "unknown"
-        body, bright = _marker_remainder(lines[idx], "\u276f")
-        if bright and not _claude_suggestion(lines[idx]):
-            return "nonempty"
-        for cells in lines[idx + 1:]:
-            if _RULE_LINE.match(_plain(cells)):
-                return "empty"          # the faint remainder, if any, is Claude's own suggestion
-            if _plain(cells).strip():
-                return "nonempty"       # a second draft line before the box closes
+    Anything that shows in the box besides the harness's own placeholder is a draft, whatever the
+    keys and the caret say; a box whose ends are not both there is `unknown` -- never `empty`
+    (clearing over a draft destroys it). ``touched``: a shell host saw keys after the last submitted
+    turn; then they have to go to that box, so ``caret`` (column, row) has to stand in it.
+
+    What is left looks empty, and ``message`` (something typed in and sent) takes it so: nothing that
+    does not show is lost by that. Blanks go in with it, and Claude puts a draft its Ctrl-S put away
+    back into the box after that Enter (measured 12-23 on Claude 2.1.356). Closing the window loses
+    both, so without ``message`` they are looked for: Claude's own note, blanks before the caret, and
+    after ``touched`` keys a faint placeholder or the caret on the first cell, since it stands after
+    everything typed. ``doubt`` is why it may stand before a text instead
+    (`session-shell/composer-keys.cjs`): `moved` over a text that shows, `blanks` that would not, or
+    `kept`, a draft put away (only Claude's Ctrl-S does). With ``touched`` and no caret (an older
+    host) nothing is proved."""
+    box = _composer_box(harness, lines)
+    if box is None:
         return "unknown"
-    if harness == "codex":
-        idx = next((i for i in range(len(lines) - 1, -1, -1)
-                    if _marker_remainder(lines[i], "\u203a") is not None), None)
-        if idx is None:
-            return "unknown"
-        body, bright = _marker_remainder(lines[idx], "\u203a")
-        if bright:
-            return "nonempty"
-        # Codex draws a dim placeholder only for an empty textarea. An arrow alone
-        # may precede blank lines of a draft or be the last visible row of a clipped view.
-        if first_input and (not body or idx + 1 == len(lines)):
-            return "unknown"
-        below = lines[idx + 1] if idx + 1 < len(lines) else []
-        return "empty" if not _plain(below).strip() else "unknown"
-    if harness == "opencode":
-        block, end = [], None
-        for i in range(len(lines) - 1, -1, -1):
-            text = _plain(lines[i]).lstrip()
-            if text.startswith("\u2503"):
-                if end is None:
-                    end = i
-                block.insert(0, text[1:])
-            elif end is not None:
-                break
-        if len(block) < 2:
-            return "unknown"
-        # The last bar line is the agent/model line. Typed text starts right after the bar's
-        # two-space margin; a hint right-aligned in a wide pane (the cwd and branch) sits far
-        # to the right behind a wide gap and is not the draft.
-        typed = " ".join(filter(None, (_opencode_left_text(body) for body in block[:-1])))
-        typed = "".join(typed.split())
-        if not typed or typed.lower().startswith(_OPENCODE_HOME_PLACEHOLDER):
-            return "empty"
+    column, row = caret or (None, None)
+    inside = row == box.first[1]
+    blanks = inside and column != box.first[0]
+    if box.text or box.put_away and not message or blanks and not (message and box.whole):
         return "nonempty"
+    if not box.whole or doubt == "kept" and harness == "claude" and not message:
+        return "unknown"
+    if box.rows > 1:
+        return "nonempty"               # rows of nothing are a draft's own line breaks, or its end
+    if not touched or message and inside:
+        return "empty"
+    if not message and inside and (box.placeholder == "faint" or not doubt
+                                   or doubt == "moved" and not box.placeholder):
+        return "empty"
     return "unknown"
 
 
-def _opencode_left_text(body):
-    """The text at the left edge of one OpenCode input-box line (`body` is the line after its bar)."""
-    rest = body[2:] if not body[:2].strip() else body
-    if not rest[:1].strip():
-        return ""
-    return re.split(r" {6,}", rest, maxsplit=1)[0].strip()
-
-
-def _screen_ready(harness, lines, *, first_input=False):
+def _screen_ready(harness, lines, *, message=False, touched=False, caret=None, doubt=""):
     """None when the visible screen shows no selection/permission form and an empty input box,
-    else the reason (`form-open`, `draft`, `draft-unknown`)."""
+    else the reason (`form-open`, `draft`, `draft-unknown`); the last four as in `_draft_state`."""
     if _blocking_screen(harness, lines):
         return "form-open"
-    draft = _draft_state(harness, lines, first_input=first_input)
+    draft = _draft_state(harness, lines, message=message, touched=touched, caret=caret, doubt=doubt)
     if draft == "nonempty":
         return "draft"
     if draft != "empty":

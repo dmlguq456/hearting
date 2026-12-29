@@ -1,0 +1,1 @@
+../../../../../tools/fleet/collectors/sync_status.py

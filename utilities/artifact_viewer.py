@@ -136,10 +136,27 @@ def _translator():
         import ui_text
         return ui_text.translator()
     except Exception:
-        messages = {'viewer.start': 'Artifact viewer: {url}', 'viewer.busy': 'Port {port} is already in use by another service or root. Try hearting view --port 0 for a free port.',
+        messages = {'show.link.own': 'Link: {url}',
+                    'show.link.server': 'Opens on the server screen only (not on the laptop): {url}',
+                    'show.link.server_note': ('Do not give that address to the person as a link. '
+                                              'To hand them a page, file, or folder, run `hearting show <page|file|folder>`.'),
+                    'viewer.busy': 'Port {port} is already in use by another service or root. Try hearting view --port 0 for a free port.',
                     'viewer.raw': 'View raw', 'viewer.too_large': 'This document is too large to render.',
                     'viewer.empty': 'No visible files.', 'viewer.next': 'Next', 'viewer.previous': 'Previous'}
         return lambda key, **kw: messages.get(key, key).format(**kw)
+
+
+def own_computer():
+    """Whether Hearting runs on the person's own computer (macOS or Windows); anything else is a server."""
+    return sys.platform in ('darwin', 'win32')
+
+
+def address_lines(url, t):
+    """A loopback address as a command prints it: the person's link on their own computer; on a server,
+    where it opens and that it is no link for the person."""
+    if own_computer():
+        return t('show.link.own', url=url)
+    return t('show.link.server', url=url) + '\n' + t('show.link.server_note')
 
 
 class ViewerServer(ThreadingHTTPServer):
@@ -172,6 +189,13 @@ class ViewerServer(ThreadingHTTPServer):
 class ViewerHandler(BaseHTTPRequestHandler):
     server_version = 'HeartingViewer'
     sys_version = ''
+    # Serving policy. `hearting view` keeps all three; `hearting show`
+    # (page_delivery.py) serves pages handed to the person and relaxes them:
+    # a forwarded local port may differ from the server port, and a mockup's
+    # fetch() and module scripts need its own origin, not a sandbox.
+    host_any_port = False
+    content_sandbox = True
+    render_markdown_files = True
 
     def log_message(self, format, *args):
         pass
@@ -189,14 +213,19 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
     def _host_ok(self):
         hosts = self.headers.get_all('Host', [])
+        if len(hosts) != 1: return False
+        if self.host_any_port:
+            # The name decides (DNS rebinding sends another name); the port may
+            # be whatever local port a forwarder such as VS Code chose.
+            return re.fullmatch(r'(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?', hosts[0], re.IGNORECASE) is not None
         port = self.server.server_address[1]
-        return len(hosts) == 1 and hosts[0] in (f'127.0.0.1:{port}', f'localhost:{port}')
+        return hosts[0] in (f'127.0.0.1:{port}', f'localhost:{port}')
 
     def _respond(self, data, content_type='text/html; charset=utf-8', status=200, sandbox=True):
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(data)))
-        if sandbox: self.send_header('Content-Security-Policy', 'sandbox allow-scripts allow-popups')
+        if sandbox and self.content_sandbox: self.send_header('Content-Security-Policy', 'sandbox allow-scripts allow-popups')
         self.end_headers()
         if self.command != 'HEAD': self.wfile.write(data)
 
@@ -255,7 +284,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         size = len(payload) if payload is not None else os.fstat(fd).st_size
         name = parts[-1].lower()
         raw = parse_qs(query).get('raw') == ['1']
-        markdown = name.endswith(('.md', '.markdown')) and not raw
+        markdown = self.render_markdown_files and name.endswith(('.md', '.markdown')) and not raw
         if markdown:
             if size > MAX_MARKDOWN:
                 content = '<p>' + html.escape(self.server.t('viewer.too_large')) + '</p>'
@@ -289,7 +318,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         # Any file may be interpreted as a document, including XML with an
         # XSL stylesheet and MIME types supplied by the host's mime database.
         # A response-wide policy avoids an incomplete active-MIME allowlist.
-        self.send_header('Content-Security-Policy', 'sandbox allow-scripts allow-popups')
+        if self.content_sandbox: self.send_header('Content-Security-Policy', 'sandbox allow-scripts allow-popups')
         self.end_headers()
         if self.command == 'HEAD': return
         if payload is not None:
@@ -311,6 +340,27 @@ class ViewerHandler(BaseHTTPRequestHandler):
         if parts == ['__hearting_viewer__'] and not trailing:
             data = json.dumps({'protocol': PROTOCOL, 'root_key': root_key(self.server.root)}, separators=(',', ':')).encode()
             self._respond(data, 'application/json', sandbox=False); return
+        if len(parts) == 3 and parts[0] == '__hearting_completion__' and not trailing:
+            # Expose only a cycle's verified completion snapshot, never the
+            # hidden runtime tree or arbitrary historical files.
+            import artifact_identity
+            import artifact_producer_store
+            import deliverables
+            cycle_id, revision = parts[1:]
+            if not (artifact_identity.is_well_formed(cycle_id, 'cycle') and
+                    artifact_identity.is_well_formed(revision, 'manifest_revision')):
+                self._error(404); return
+            try:
+                record = artifact_producer_store.read_cycle_record(Path(self.server.root), cycle_id)
+                if not record or (record.get('completion') or {}).get('revision_id') != revision:
+                    self._error(404); return
+                document, error = deliverables.completion_snapshot(Path(self.server.root), record)
+                if error:
+                    self._error(404); return
+                data = json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2).encode('utf-8')
+                self._respond(data, 'application/json; charset=utf-8', sandbox=False); return
+            except (OSError, ValueError, TypeError, artifact_producer_store.ProducerError):
+                self._error(404); return
         # Logical addresses remain browsable even when their bytes are held
         # by an earlier immutable revision. Requested hidden paths were already
         # refused by parse_target; source bytes use the common verified reader.
@@ -418,11 +468,11 @@ def main(argv=None):
         server = ViewerServer(root, port)
     except OSError as exc:
         if exc.errno == getattr(__import__('errno'), 'EADDRINUSE') and port and _probe(root, port):
-            print(_translator()('viewer.start', url=f'http://127.0.0.1:{port}/'), flush=True); return 0
+            print(address_lines(f'http://127.0.0.1:{port}/', _translator()), flush=True); return 0
         print(_translator()('viewer.busy', port=port) if exc.errno == getattr(__import__('errno'), 'EADDRINUSE') else 'viewer: cannot open artifact root or listener', file=sys.stderr); return 2
     except RuntimeError as exc:
         print('viewer: ' + str(exc), file=sys.stderr); return 2
-    print(server.t('viewer.start', url=f'http://127.0.0.1:{server.server_address[1]}/'), flush=True)
+    print(address_lines(f'http://127.0.0.1:{server.server_address[1]}/', server.t), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

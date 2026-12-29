@@ -3,6 +3,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import copy
+import importlib.util
 import json
 import sys
 import tempfile
@@ -15,6 +16,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fleet import display_snapshot, render
 sys.path.append(str(Path(__file__).resolve().parents[3] / "utilities"))  # split_module_fixture
 from split_module_fixture import patch_split  # noqa: E402
+
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def _load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _probe_namespace(compute):
+    """The probe script's helpers, without running its collection body."""
+    source = compute.PROBE_SCRIPT.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    namespace = {}
+    exec(compile(source.split("\npayload = {", 1)[0], "<labels-probe-helpers>", "exec"), namespace)
+    return namespace
 
 
 def owner(harness="codex", sid="sid-one"):
@@ -243,6 +262,78 @@ class GPUSessionLabelsTest(unittest.TestCase):
             self.assertEqual(render._gpu_session_resources(), {})
             render._compute_host_rows(200, [session()])
         self.assertEqual(self.snapshot, before)
+
+
+    def test_lease_free_resource_payload_rows_carry_the_launching_session_tag(self):
+        """12-01 RESOURCES report: a registered owner's lease-free run shows its launching session.
+
+        The owner's payload carries the route parent from jobs.log, so its GPU child here
+        and the row its live ssh reaches on another host both take that session's tag,
+        never the owner's own finished headless session.
+        """
+        from fleet.explorer import live
+        utilities = ROOT / "utilities"
+        runner = _load(utilities / "resource-runner.py", "labels_resource_runner")
+        compute = _load(utilities / "compute-hosts.py", "labels_compute_hosts")
+        parent = "parent-7f-session"
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            base = Path(tmp)
+            jobs = base / "dispatch" / "jobs.log"
+            jobs.parent.mkdir(parents=True)
+            metadata = ",".join(("attempt_id=att-labels-owner", "worker_type=owner",
+                                 "dispatch_depth=1", "owner_route_id=rt-labels",
+                                 "owner_route_hash=sha256:labels", "parent_sid=" + parent))
+            jobs.write_text("\t".join(("2099-01-01T00:00:00Z", "done", "/work", "/work", "owner",
+                                       metadata)) + "\n", encoding="utf-8")
+            ledger = base / "route-chains" / "claude" / (parent + ".jsonl")
+            ledger.parent.mkdir(parents=True)
+            ledger.write_text(json.dumps({"event": "compose", "sid": parent}) + "\n", encoding="utf-8")
+            worker = {key: "" for key, _harness in compute.SESSION_ENV_KEYS}
+            worker.update({"AGENT_DISPATCH_ATTEMPT_ID": "att-labels-owner", "AGENT_DISPATCH_DEPTH": "1",
+                           "AGENT_DISPATCH_JOBS": str(jobs), "AGENT_DISPATCH_CALLER_HARNESS": "claude",
+                           "CLAUDE_CODE_SESSION_ID": "worker-own-session",
+                           "HEARTING_RESOURCE_RUN_ID": "lease-free-run"})
+            with mock.patch.dict("os.environ", {"XDG_STATE_HOME": str(base / "state-home"),
+                                                "FLEET_ROUTE_CHAIN_DIR": str(ledger.parents[1])}):
+                payload = runner.gpu_payload_environment(worker, None, jobs=jobs)
+
+        # The GPU child: the probe reads the payload's inherited identity variables.
+        local = _probe_namespace(compute)
+        local.update(OWNER_CLAIMS=[], same_euid=lambda pid: True, harness_process=lambda pid: None,
+                     proc_stat=lambda pid: {"ppid": 0, "pgid": 700, "start": 22, "state": "S"},
+                     identity_env=lambda pid: {key: value for key, value in payload.items()
+                                               if key in local["ENV_KEYS"]})
+        local_owner, _reason, local_session = local["process_owner"](701, 22)
+        # The payload's ssh client bridges its connection; the remote row follows it.
+        session_keys = {key for key, _harness in compute.SESSION_ENV_KEYS}
+        bridge_owner = compute._unique_session_owner(
+            {key: value for key, value in payload.items() if key in session_keys})
+        connection = {"client_address": "192.0.2.10", "client_port": 41000,
+                      "server_address": "198.51.100.20", "server_port": 22}
+        remote = _probe_namespace(compute)
+        remote.update(OWNER_CLAIMS=[], same_euid=lambda pid: True, harness_process=lambda pid: None,
+                      proc_stat=lambda pid: {"ppid": 0, "pgid": 900, "start": 33, "state": "S"},
+                      identity_env=lambda pid: {"SSH_CONNECTION": "192.0.2.10 41000 198.51.100.20 22"},
+                      SSH_SESSION_BRIDGES=remote["load_ssh_session_bridges"](
+                          [{**connection, "owner": bridge_owner}] if bridge_owner else []))
+        remote_owner, _reason, remote_session = remote["process_owner"](901, 33)
+
+        rows = [dict(self.process, pid=701, owner=local_owner, session_owner=local_session),
+                dict(self.process, pid=901, owner=remote_owner, session_owner=remote_session)]
+        snapshot = {"compute_hosts": {"hosts": [
+                        {"host": "here", "gpus": [{"index": 0, "processes": [rows[0]]}]},
+                        {"host": "gpu-remote", "gpus": [{"index": 1, "processes": [rows[1]]}]}]},
+                    "sessions": [{"harness": "claude", "session_id": parent, "session_tag": "7f"},
+                                 {"harness": "claude", "session_id": "worker-own-session"}]}
+        processes, _unregistered, _summary, _owner = live._gpu_process_records(snapshot)
+        self.assertEqual([(row["host"], row["session_id"], row["session_tag"]) for row in processes],
+                         [("here", parent, "7f"), ("gpu-remote", parent, "7f")])
+
+        self.tags["claude", parent] = "7f"
+        self.gpu["processes"] = rows
+        line = self.rows([session("claude", parent, name=None)])[2]
+        self.assertIn("[7f]", line)
+        self.assertIn("▸ 2", line)
 
 
 if __name__ == "__main__":

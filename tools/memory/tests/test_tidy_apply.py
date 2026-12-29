@@ -22,6 +22,7 @@ import re
 import sqlite3
 import sys
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -114,6 +115,147 @@ class TidyApplyCase(unittest.TestCase):
                 "answers": ["예"], "note": "", "asked_at": "2026-09-30T01:00:00Z"}
 
 
+class TidyAddOwnershipTest(TidyApplyCase):
+    """Interleave a real second writer at reproducible transaction boundaries."""
+
+    def apply_with_writer(self, batch, body, *, before=None, interrupt=None):
+        doc = {"schema_version": 1, "batch_id": batch,
+               "actions": [self.add_action(1, body=body, source_key="fixture-source")]}
+        with self.iso.patched_environ(), contextlib.ExitStack() as stack:
+            mem = load_fresh_mem("mem_tidy_ownership")
+            import tidy_apply
+            import tidy_decisions
+            original = mem.write_record
+
+            def write(*args, **kwargs):
+                if before:
+                    before()
+                if interrupt == "before":
+                    raise OSError("interrupted before the transaction")
+                if interrupt == "rollback":
+                    journal = kwargs.get("before_commit")
+
+                    def rollback(con, operation_id):
+                        if journal:
+                            journal(con, operation_id)
+                        con.rollback()
+                        raise OSError("interrupted before commit")
+
+                    kwargs["before_commit"] = rollback
+                return original(*args, **kwargs)
+
+            stack.enter_context(mock.patch.object(mem, "write_record", write))
+            if interrupt == "committed":
+                stack.enter_context(mock.patch.object(tidy_apply.Journal, "done", side_effect=OSError("after commit")))
+            with tidy_decisions.apply_lock(timeout=30):
+                return tidy_apply.apply_batch(mem, doc, None, str(self.proj))
+
+    def assert_competing_write_survives(self, source, text, reason):
+        saved = {}
+
+        def write_first():
+            rid = self.seed("durable", "lesson", text, "--source", source)
+            saved[rid] = self.rows()[rid]
+
+        result = self.apply_with_writer("competing", "Store this exact lesson from tidy.", before=write_first)
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["added"], [])
+        self.assertEqual([item["reason"] for item in result["skipped"]], [reason])
+        self.assertEqual(self.rows(), saved)
+        undo = self.mem("tidy-undo", "competing")
+        self.assertEqual(undo.returncode, 0, undo.stdout + undo.stderr)
+        self.assertEqual(self.rows(), saved)
+
+    def test_earlier_matching_body_is_not_reinforced_or_undone(self):
+        self.assert_competing_write_survives("other-source", "Store this exact lesson from tidy.", "duplicate")
+
+    def test_earlier_matching_source_is_not_overwritten_or_undone(self):
+        self.assert_competing_write_survives("fixture-source", "Preserve this independent lesson.", "source-exists")
+
+    def assert_no_adoption(self, point):
+        result = self.apply_with_writer("stopped", "An addition that never commits.", interrupt=point)
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(self.rows())
+        self.seed("durable", "lesson", "Saved by a different writer.", "--source", "fixture-source")
+        saved = self.rows()
+        undo = self.mem("tidy-undo", "stopped")
+        self.assertEqual(undo.returncode, 0, undo.stdout + undo.stderr)
+        self.assertEqual(self.rows(), saved)
+
+    def test_interruption_before_write_leaves_no_claim_on_a_later_insert(self):
+        self.assert_no_adoption("before")
+
+    def test_rolled_back_insert_leaves_no_claim_on_a_later_insert(self):
+        self.assert_no_adoption("rollback")
+
+    def test_same_body_refresh_after_commit_is_a_different_write(self):
+        text = "Keep this lesson if a second writer saves the same text."
+        result = self.apply_with_writer("interrupted", text, interrupt="committed")
+        self.assertEqual(result["status"], "partial")
+        rid, = self.rows()
+        self.assertEqual(self.seed("durable", "lesson", text, "--source", "fixture-source"), rid)
+        saved = self.rows()
+        undo = self.mem("tidy-undo", "interrupted")
+        self.assertEqual(undo.returncode, 1, undo.stdout + undo.stderr)
+        self.assertEqual(self.rows(), saved)
+
+    def assert_refreshed_target_survives(self, refuse):
+        old = self.seed("durable", "lesson", "The original lesson must stay active.")
+        body = "The replacement has a different writer before linking."
+        source = "refreshed-target"
+        path, batch = self.actions([{"kind": "supersede", "old_id": old, "body": body, "source_key": source}])
+        targets = []
+        with self.iso.patched_environ():
+            import tidy_apply
+            mem = load_fresh_mem("mem_refresh_before_link")
+            supersede = mem.supersede
+
+            def refresh(rid, by, **kwargs):
+                if rid == old:
+                    targets.append(by)
+                    self.assertEqual(self.seed("durable", "lesson", body, "--source", source), by)
+                    if refuse:
+                        return False
+                return supersede(rid, by, **kwargs)
+
+            args = type("Args", (), {"actions": str(path), "input": None, "cwd": str(self.proj)})()
+            with mock.patch.object(mem, "supersede", refresh), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tidy_apply.apply_command(mem, args), 0)
+        self.assertEqual(len(targets), 1)
+        before = self.rows()
+        self.assertEqual(before[old][0], "active")
+        self.assertEqual(before[targets[0]][0], "active")
+        undo = self.mem("tidy-undo", batch)
+        self.assertEqual(undo.returncode, 1, undo.stdout + undo.stderr)
+        self.assertEqual(self.rows(), before)
+
+    def test_supersede_does_not_link_a_target_after_another_write(self):
+        self.assert_refreshed_target_survives(refuse=False)
+
+    def test_refused_supersede_does_not_retire_a_refreshed_target(self):
+        self.assert_refreshed_target_survives(refuse=True)
+
+    def test_implicit_source_distinguishes_case_across_an_upgrade(self):
+        import hashlib
+        upper = "Keep the exact field name BuildFlag."
+        lower = upper.lower()
+        old_source = "tidy-add:" + hashlib.sha256(lower.encode()).hexdigest()[:24]
+        old = self.seed("durable", "lesson", upper, "--source", old_source)
+        before = self.rows()[old]
+        result, batch = self.apply([self.add_action(1, body=lower), self.add_action(2, body=upper),
+                                    self.add_action(3, body=lower.replace(" ", "  "))])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        doc = self.result_json(batch)
+        self.assertEqual(len(doc["added"]), 1, doc["skipped"])
+        added = doc["added"][0]
+        self.assertEqual(self.rows()[added][5], lower)
+        self.assertEqual(len(doc["skipped"]), 2)
+        self.assertEqual(self.rows()[old], before)
+        self.assertEqual(self.mem("tidy-undo", batch).returncode, 0)
+        self.assertEqual(self.rows()[old], before)
+        self.assertNotEqual(self.rows()[added][0], "active")
+
+
 class ClosedSetTest(TidyApplyCase):
 
     def test_actions_outside_the_closed_set_are_refused_and_nothing_is_deleted(self):
@@ -164,7 +306,7 @@ class ClosedSetTest(TidyApplyCase):
 
     def test_scope_type_body_and_source_rules(self):
         result, batch = self.apply([
-            self.add_action(1, scope="global"),
+            self.add_action(1, scope="everywhere"),
             self.add_action(2, type="profile"),
             self.add_action(3, type="handoff"),
             self.add_action(4, tier="forever"),
@@ -175,7 +317,7 @@ class ClosedSetTest(TidyApplyCase):
         ])
         self.assertEqual(result.returncode, 0, result.stderr)
         reasons = [r["reason"] for r in self.result_json(batch)["rejected"]]
-        self.assertEqual(reasons, ["scope-not-project", "type-invalid", "type-invalid", "tier-invalid",
+        self.assertEqual(reasons, ["scope-invalid", "type-invalid", "type-invalid", "tier-invalid",
                                    "body-too-large", "source-reserved", "duplicate-source",
                                    "supersede-needs-body-xor-new-ref"])
 
@@ -311,6 +453,23 @@ class SummaryAndIdempotenceTest(TidyApplyCase):
 
 class UndoTest(TidyApplyCase):
 
+    def test_undo_of_a_different_operator_preserves_the_first_record(self):
+        original = self.seed("durable", "lesson", "Check the condition x>=5 before continuing.")
+        before = self.rows()[original]
+        changed = "Check the condition x<=5 before continuing."
+        result, batch = self.apply([self.add_action(1, body=changed)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        added = self.result_json(batch)["added"]
+        self.assertEqual(len(added), 1)
+        self.assertEqual(self.rows()[added[0]][5], changed)
+        self.assertEqual(self.rows()[original], before)
+
+        undo = self.mem("tidy-undo", batch)
+        self.assertEqual(undo.returncode, 0, undo.stderr)
+        after = self.rows()
+        self.assertEqual(after[original], before)
+        self.assertNotEqual(after[added[0]][0], "active")
+
     def test_apply_then_undo_returns_the_old_records_and_deletes_nothing(self):
         old = self.seed("durable", "lesson", "an old lesson that the batch will replace")
         hot = self.seed("durable", "lesson", "a lesson that the batch will reinforce")
@@ -337,6 +496,39 @@ class UndoTest(TidyApplyCase):
         again = self.mem("tidy-undo", batch)
         self.assertEqual(again.returncode, 0)
         self.assertIn("이미 되돌렸습니다", self.last_line(again))
+
+    def test_an_undone_batch_applies_again_under_the_same_name_and_undoes_again(self):
+        old = self.seed("durable", "lesson", "an old lesson the batch will replace again")
+        hot = self.seed("durable", "lesson", "a lesson the batch will reinforce again")
+        before = self.rows()
+        actions = [self.add_action(41), self.add_action(42),
+                   {"kind": "supersede", "old_id": old, "body": "the replacement lesson, applied twice"},
+                   {"kind": "reinforce", "target_id": hot}]
+        result, batch = self.apply(actions, batch="s4-reapply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.mem("tidy-undo", batch).returncode, 0)
+        undone_rows = self.rows()
+        for rid in (old, hot):
+            self.assertEqual(undone_rows[rid], before[rid], rid)
+
+        again, same_batch = self.apply(actions, batch="s4-reapply")
+        self.assertEqual(same_batch, batch)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        doc = self.result_json(batch)
+        self.assertFalse(doc.get("already_applied"))
+        self.assertEqual(doc["status"], "applied")
+        reapplied = self.rows()
+        self.assertEqual(reapplied[old][0], "superseded")
+        self.assertEqual(reapplied[hot][1], before[hot][1] + 1)
+        for rid in doc["added"]:
+            self.assertEqual(reapplied[rid][0], "active", rid)
+
+        self.assertEqual(self.mem("tidy-undo", batch).returncode, 0)
+        restored = self.rows()
+        for rid in (old, hot):
+            self.assertEqual(restored[rid], before[rid], rid)
+        for rid in doc["added"]:
+            self.assertNotEqual(restored[rid][0], "active", rid)
 
     def test_undo_refuses_when_a_later_change_touched_a_new_record(self):
         result, batch = self.apply([self.add_action(1)])

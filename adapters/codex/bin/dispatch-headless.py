@@ -60,8 +60,8 @@ from dispatch_contract import (
     PRELAUNCH_PROCESS_BLOCK_REASONS,
     ROUTE_STATE_REFUSAL_REASONS,
     route_state_next_action,
-    codex_owner_network_posture,
     codex_standard_owner_network_enabled,
+    codex_worker_network_posture,
     dispatch_state_root,
     dispatch_state_roots,
     resolve_dispatch_state_root,
@@ -93,7 +93,7 @@ from dispatch_contract import (
 )
 from parent_next_directive import receipt_lines as parent_next_receipt_lines  # noqa: E402
 import launch_receipt  # noqa: E402
-from dispatch_contract_rows import is_unit_leg_launch  # noqa: E402
+from dispatch_contract_rows import caller_attempt_receipt, is_unit_leg_launch  # noqa: E402
 import dispatch_wrapper_common as WRAPPER_COMMON  # noqa: E402
 import dispatch_headless_main as DISPATCH_MAIN  # noqa: E402
 import frame_repository
@@ -198,10 +198,8 @@ from codex_queue_dispatch import launch_codex_queue_completion_sidecar
 import dispatch_parent_completion as parent_completion
 import owner_write_advisory as OWNER_WRITE_ADVISORY
 from execution_access import (  # noqa: E402
-    AccessContext,
     ExecutionAccessError,
     adapter_default_roots,
-    load_parent_effective_grant,
     publish_effective_grant,
     receipt_fragment as execution_access_receipt_fragment,
     request_path as execution_access_request_path,
@@ -536,7 +534,7 @@ def dispatch_prompt(
     )
     sync_wait_clause = ""
     if owner_standard_plus and supervised:
-        sync_wait_clause = supervised_owner_prompt()
+        sync_wait_clause = supervised_owner_prompt(args)
     elif owner_standard_plus:
         sync_wait_clause = (
             "Checked polling fallback (App Server completion bridge unavailable): immediately "
@@ -605,18 +603,41 @@ def apply_gpu_execution_sandbox(args: argparse.Namespace) -> None:
     args.sandbox = selection["sandbox"]
 
 
+def bind_unit_caller(args: argparse.Namespace) -> None:
+    """Use the live caller's sandbox for a unit already running inside it."""
+    if (args.dispatch_depth != 1 or args.sandbox != "workspace-write"
+            or getattr(args, "gpu_execution_scope", False)
+            or args.launch_lifecycle != FOREGROUND_SCOPED
+            or os.environ.get("AGENT_DISPATCH_CHILD") != "1"
+            or tuple(os.environ.get("AGENT_DISPATCH_CURRENT_" + name)
+                     for name in ("HARNESS", "TRANSPORT", "SANDBOX"))
+            != ("codex", "headless", "workspace-write")
+            or args.launch_lifecycle_resolution.evidence.get("lifecycle_selector_source")
+            not in {"nspid-vector", "pid1-class"}
+            or not caller_attempt_receipt(args)):
+        return
+    parent = route_authority.load_unit_caller_grant(args, os.environ["AGENT_DISPATCH_ATTEMPT_ID"])
+    if (parent is None or parent.runtime not in {"codex-exec", "codex-app-server"}
+            or parent.sandbox != "workspace-write" or parent.file_enforcement != "os-sandbox"
+            or parent.network_enforcement not in {"os-sandbox", "none"}
+            or commit_policy.launch_permission_projection(args)["observation_only"]):
+        return
+    args.codex_unit_caller = parent
+
+
 def uses_enclosing_codex_sandbox(args: argparse.Namespace) -> bool:
     """The checked foreground child remains inside the parent's OS sandbox."""
-    return (
-        not getattr(args, "gpu_execution_scope", False)
-        and args.sandbox == "workspace-write"
-        and getattr(args, "launch_lifecycle", DETACHED) == FOREGROUND_SCOPED
-        and os.environ.get("AGENT_DISPATCH_CHILD") == "1"
-        and getattr(args, "dispatch_depth", 1) >= 2
-        and getattr(args, "parent_harness", None) == "codex"
-        and getattr(args, "parent_transport", None) == "headless"
-        and getattr(args, "parent_sandbox", None) == "workspace-write"
-    )
+    if (getattr(args, "gpu_execution_scope", False)
+            or args.sandbox != "workspace-write"
+            or getattr(args, "launch_lifecycle", DETACHED) != FOREGROUND_SCOPED
+            or os.environ.get("AGENT_DISPATCH_CHILD") != "1"):
+        return False
+    if getattr(args, "dispatch_depth", 1) >= 2:
+        enclosing = tuple(getattr(args, name, None)
+                          for name in ("parent_harness", "parent_transport", "parent_sandbox"))
+    else:
+        return getattr(args, "codex_unit_caller", None) is not None
+    return enclosing == ("codex", "headless", "workspace-write")
 
 
 def effective_runtime_sandbox(args: argparse.Namespace) -> str:
@@ -646,7 +667,6 @@ def invalid_codex_mount_target(args: argparse.Namespace, worktree: Path) -> Path
 # this adapter opens it in its OS sandbox.
 spec_read_marker_required = HARNESS_STATE.spec_read_marker_required
 _spec_grounding_dir = HARNESS_STATE.spec_grounding_dir
-_core_grounding_dir = HARNESS_STATE.core_grounding_dir
 route_bound_worker_writable_dirs = HARNESS_STATE.route_bound_worker_writable_dirs
 nested_opencode_store_writable_dirs = HARNESS_STATE.nested_opencode_store_writable_dirs
 progress_writable_dirs = HARNESS_STATE.progress_writable_dirs
@@ -654,10 +674,12 @@ registry_writable_launch = HARNESS_STATE.registry_writable_launch
 
 
 def nested_owner_writable_dirs(args: argparse.Namespace) -> tuple[Path, ...]:
-    """Expose only the runtime scratch roots an owner-network-widened Codex owner
+    """Expose only the runtime scratch roots a network-enabled Codex owner
     may need downstream. A pure query -- see `ensure_owner_writable_dirs` for the
     one place these directories are created before launch."""
 
+    if getattr(args, "worker_type", None) != "owner":
+        return ()
     network_eligible = getattr(
         args, "nested_headless_network_eligible",
         getattr(args, "nested_headless_network", False),
@@ -715,10 +737,6 @@ def ensure_owner_writable_dirs(args: argparse.Namespace) -> None:
         to_create.extend(nested_opencode_store_writable_dirs(args))
     if spec_read_marker_required(args):
         to_create.append(_spec_grounding_dir(args))
-    if getattr(args, "route_id", None) or getattr(
-        args, "nested_headless_network", False
-    ):
-        to_create.append(_core_grounding_dir(args))
     for path in to_create:
         try:
             Path(frame_repository.execution_path(path)).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -754,7 +772,7 @@ def assert_register_mkdir_containment(args: argparse.Namespace, *paths: Path) ->
 def validate_nested_owner_registry_projection(args: argparse.Namespace) -> None:
     """Fail before model launch if the canonical registry is absent from the sandbox."""
 
-    if not getattr(args, "nested_headless_network", False):
+    if args.worker_type != "owner" or not getattr(args, "nested_headless_network", False):
         return
     registry_root = dispatch_state_root(args.jobs_path)
     if registry_root not in nested_owner_writable_dirs(args):
@@ -948,7 +966,7 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         command += ["--model-context-window", args.resolved_model_settings["context_window"]]
         return _writer_shell_command(command, getattr(args, "command_attempt_id", ""),
                                      prompt_path, log_path)
-    from verification_runtime import bound_lab_context
+    from verification_runtime import bound_lab_context, bound_verification_unit
     if bound_lab_context(args) is not None:
         # A legacy exec config can override a named profile with sandbox_mode.
         # This requirement uses the negotiated App Server profile selector.
@@ -974,9 +992,8 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
     if registry_writable_launch(args):
         # A dispatch-depth-1 conductor must update the canonical attempt registry and
         # materialize child prompt/transcript files under the canonical dispatch
-        # state root. A route-bound worker (depth-1 quick owner or depth-2 stage)
-        # needs the same root for its own `complete`/close (SD-OPEN-64). Network
-        # remains owner-only below.
+        # state root. A route-bound worker needs the same root for its own
+        # completion records (SD-OPEN-64).
         cmd += [
             "--add-dir",
             str(dispatch_state_root(args.jobs_path)),
@@ -989,16 +1006,16 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         for progress_dir in progress_writable_dirs(args):
             cmd += ["--add-dir", str(progress_dir)]
     for writable_dir in nested_owner_writable_dirs(args):
-        # Core read markers and Claude's Bash pre-exec snapshot are the only
-        # home-scoped writes needed by a recursive standard+ Codex owner.
+        # Claude's Bash pre-exec snapshot is the only runtime-home write a
+        # recursive standard+ Codex owner needs; the rest are state roots.
         cmd += ["--add-dir", frame_repository.native_path(writable_dir)]
     if spec_read_marker_required(args):
         # The same read obligation and exact grant as the supervisor builder.
         cmd += ["--add-dir", str(_spec_grounding_dir(args))]
     for writable_dir in route_bound_worker_writable_dirs(args):
-        # SD-72: an ordinary route-bound depth-2 worker also runs the portable
-        # core-read guard hook and must record its own .core-grounding marker,
-        # independent of the owner-only nested_headless_network network grant.
+        # A child-spawning owner appends its parent session's route chain.
+        # Nothing here lies in the release tree, which a later install replaces
+        # while the route still runs.
         cmd += ["--add-dir", frame_repository.native_path(writable_dir)]
     for writable_dir in linked_worktree_git_writable_dirs(args):
         # Commit-expected linked-worktree workers get exact Git metadata dirs;
@@ -1022,6 +1039,10 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
             )
             if profile is None:
                 raise RuntimeError("codex-non-git-recordish-profile-unsupported")
+            if unit := bound_verification_unit(args):
+                profile, args.local_network = code_stage_profile_config(
+                    args.worktree, write_roots, effective_runtime_sandbox(args),
+                    args.nested_headless_network, route=unit["route"], node_id=unit["node_id"], base_profile=profile)
             cmd += ["--skip-git-repo-check", *config_arguments(frame_repository.runtime_paths(profile))]
     else:
         stage_route = None
@@ -1098,11 +1119,12 @@ def _recorded_effective_grant(jobs: Path, attempt_id: str, metadata: dict[str, s
             or not isinstance(record.get("writable_roots"), list)):
         raise DispatchContractError("consumer-respawn-launch-record-unavailable",
                                     "execution_access_effective_file")
-    roots = record["writable_roots"]
-    if any(not isinstance(root, str) or not Path(root).is_absolute()
-           or str(Path(root).resolve(strict=False)) != root for root in roots):
-        raise DispatchContractError("consumer-respawn-launch-record-unavailable",
-                                    "execution_access_writable_roots")
+    for root in record["writable_roots"]:
+        if (not isinstance(root, str) or not Path(root).is_absolute()
+                or str(Path(root).resolve(strict=False)) != root):
+            raise DispatchContractError("consumer-respawn-launch-record-unavailable",
+                                        "execution_access_writable_roots" + (
+                                            f":{root}->{os.path.realpath(root)}" if isinstance(root, str) else ""))
     return record
 
 
@@ -1476,7 +1498,10 @@ def _respawn_supervised_owner(jobs, attempt_id, *, expected_identity, check_only
     artifact_env["AGENT_RUNTIME_DIR"] = runtime_dir
     # The raw data folder is named only when the recorded grant already holds it.
     raw_data_dir = artifact_env.get("AGENT_RAW_DATA_DIR") or runtime_dir
+    raw_data_source = launch.get("raw_data_source", "")
     if raw_data_dir not in {str(Path(root)) for root in effective["writable_roots"]}:
+        if raw_data_dir != runtime_dir:
+            raw_data_source = "recorded-grant-missing"
         raw_data_dir = runtime_dir
     artifact_env["AGENT_RAW_DATA_DIR"] = raw_data_dir
 
@@ -1488,7 +1513,8 @@ def _respawn_supervised_owner(jobs, attempt_id, *, expected_identity, check_only
     args = SimpleNamespace(
         attempt_id=attempt_id, command_attempt_id=attempt_id, jobs_path=jobs,
         worktree=row_fields[3], slug=row_fields[4], artifact_root=artifact_root,
-        runtime_dir=runtime_dir, raw_data_dir=raw_data_dir, route_file=route_file, route_id=route_id,
+        runtime_dir=runtime_dir, raw_data_dir=raw_data_dir, raw_data_source=raw_data_source,
+        route_file=route_file, route_id=route_id,
         route_hash=route_hash, route_node=launch.get("route_node") or metadata.get("route_node", ""),
         owner_route_binding=owner_binding, worker_type="owner", dispatch_depth=1,
         capability=resolved.get("capability", ""), capability_mode=resolved.get("capability_mode", ""),
@@ -1746,9 +1772,9 @@ def append_job(jobs: Path, args: argparse.Namespace) -> bool:
 
 
 def nested_headless_network_enabled(args: argparse.Namespace) -> bool:
-    """This launch's network grant: the shared owner rule under the current Git-state fence."""
+    """Apply the shared network grant under the current Git-state fence."""
     projection = commit_policy.launch_permission_projection(args)
-    return codex_owner_network_posture(
+    return codex_worker_network_posture(
         dispatch_depth=args.dispatch_depth,
         worker_type=args.worker_type,
         sandbox=args.sandbox,
@@ -1758,7 +1784,7 @@ def nested_headless_network_enabled(args: argparse.Namespace) -> bool:
 
 
 def nested_headless_network_eligible(args: argparse.Namespace) -> bool:
-    """Resolve the route's stable network capacity, before Git-state projection."""
+    """Resolve the owner's stable network capacity before Git-state projection."""
     return codex_standard_owner_network_enabled(
         dispatch_depth=args.dispatch_depth,
         worker_type=args.worker_type,
@@ -2018,7 +2044,7 @@ def main(argv: list[str]) -> int:
         args.artifact_root = resolve_artifact_root(args.worktree)
         args.runtime_dir = WRAPPER_COMMON.prepare_runtime_root(
             args.artifact_root, repository_kind=args.repository_kind, source_root=args.worktree)
-        args.raw_data_dir = WRAPPER_COMMON.prepare_raw_data_root(
+        args.raw_data_dir, args.raw_data_source = WRAPPER_COMMON.prepare_raw_data_root_with_source(
             args.artifact_root, args.runtime_dir, source_root=args.worktree)
         args.report_bundle_root = resolve_report_bundle_root(args.route_file, args.route_node)
     except ValueError as e:
@@ -2088,7 +2114,7 @@ def main(argv: list[str]) -> int:
             home_root = dispatch_state_root(profile_registry.path) / "homes"
             build_home = resolve_agent_home() / "tools" / "profile" / "build-home.py"
             check_result = subprocess.run(
-                ["python3", str(build_home), args.profile, "--check"],
+                [sys.executable, str(build_home), args.profile, "--check"],
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -2181,6 +2207,7 @@ def main(argv: list[str]) -> int:
     args.task_publish_scope = permission_projection["task_publish_scope"]
     args.nested_headless_network_eligible = nested_headless_network_eligible(args)
     args.nested_headless_network = nested_headless_network_enabled(args)
+    nested_owner_runtime = args.worker_type == "owner" and args.nested_headless_network
     try:
         default_roots = adapter_default_roots(
             args,
@@ -2199,6 +2226,10 @@ def main(argv: list[str]) -> int:
                 else ()
             ),
         )
+        bind_unit_caller(args)
+        unit_caller = getattr(args, "codex_unit_caller", None)
+        if unit_caller is not None:
+            default_roots = unit_caller.writable_roots
         args.execution_access_grant = route_authority.bind_launch_access(
             args,
             runtime=(
@@ -2214,6 +2245,7 @@ def main(argv: list[str]) -> int:
             gpu_resource_scope=(args.gpu_execution_scope
                                 and effective_runtime_sandbox(args) == "danger-full-access"),
             inherit_parent_sandbox=uses_enclosing_codex_sandbox(args),
+            codex_unit_caller=unit_caller,
         )
     except ExecutionAccessError as exc:
         return fail(exc.reason, 64, detail=exc.detail, child_spawned="0")
@@ -2230,9 +2262,9 @@ def main(argv: list[str]) -> int:
         # the child runs: a later pointer change moves neither of them.
         args.nested_codex_home_path = (
             nested_codex_home_path(worktree, args.jobs_path, args.agent_home)
-            if args.nested_headless_network else None
+            if nested_owner_runtime else None
         )
-        if action == "start" and args.nested_headless_network:
+        if action == "start" and nested_owner_runtime:
             args.nested_codex_home = prepare_nested_codex_home(
                 worktree, jobs=args.jobs_path, projection_root=args.agent_home)
     except DispatchContractError as e:
@@ -2260,9 +2292,10 @@ def main(argv: list[str]) -> int:
         return fail(e.reason, 73, detail=e.detail, child_spawned="0")
     # Preparation may create existing bootstrap roots used by the builders.
     # Publish the same defaults that the command below actually applies.
-    default_roots = adapter_default_roots(
-        args, default_roots, nested_owner_writable_dirs(args), route_bound_worker_writable_dirs(args),
-    )
+    if unit_caller is None:
+        default_roots = adapter_default_roots(
+            args, default_roots, nested_owner_writable_dirs(args), route_bound_worker_writable_dirs(args),
+        )
     command = None if action == 'start' else shell_command(args, prompt_path, log_path)
 
     def before_claim():
@@ -2291,7 +2324,7 @@ def main(argv: list[str]) -> int:
             supervised=args.resolved_completion_delivery == "app-server-supervised",
         )
         DISPATCH_MAIN.apply_worker_fields(dispatch_env, args)
-        if args.nested_headless_network:
+        if nested_owner_runtime:
             dispatch_env["AGENT_NESTED_HEADLESS_NETWORK"] = "1"
         else:
             dispatch_env.pop("AGENT_NESTED_HEADLESS_NETWORK", None)
@@ -2332,7 +2365,8 @@ def main(argv: list[str]) -> int:
             ),
             grant_kwargs=lambda: {
                 "unmet": getattr(args, "local_network_unmet", ()),
-                "network_allowed": args.nested_headless_network,
+                "network_allowed": (unit_caller.network_allowed if unit_caller is not None
+                                    else args.nested_headless_network),
                 "execution_selection": args.gpu_execution_selection,
             },
             after_foreground_settle=lambda outcome, terminal, terminal_closed: complete_foreground_wrapper_pass(

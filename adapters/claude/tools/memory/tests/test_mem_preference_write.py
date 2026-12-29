@@ -1,0 +1,1 @@
+../../../../../tools/memory/tests/test_mem_preference_write.py

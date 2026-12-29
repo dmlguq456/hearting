@@ -59,7 +59,7 @@ def write_opencode_db(path, sid, generation, rows):
 # -- demo snapshot, state exploration and frame invariants (end-to-end sweep) ------------------
 
 DECOR = frozenset("─━│┃┈┌┐└┘├┤┬┴┼┳┻┫┣╋╌╍═║┗┏┓┛╭╮╯╰ ")
-KEYS_LINE = " ↑↓ move · ←→ focus · ⏎ go to pane · Tab next view · / filter · u usage · F feed · q quit"
+KEYS_LINE = " ↑↓ move · ←→ focus · ⏎ go to pane · Tab next view · u usage · q quit"
 
 
 def demo_snapshot(now=None):

@@ -16,6 +16,10 @@ import time
 import tty
 from types import SimpleNamespace
 from input_owner import InputOwner
+# The process reader in utilities/, also when only this directory is on the path. Appended: never shadows a caller's.
+if os.path.dirname(os.path.dirname(os.path.realpath(__file__))) not in sys.path:
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+import process_row  # noqa: E402
 
 RELAY_RESET=b'\x1b[0m\x1b[?25h\x1b[2J\x1b[H'
 RESET=b'\x1b[0m\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?25h\x1b[?1049l'
@@ -25,13 +29,18 @@ PREPARE_LIMIT,FREEZE_LIMIT,COMMIT_LIMIT,SWITCH_LIMIT,TERM_LIMIT,MAX_FAILURES=10,
 
 
 class BeforeStartError(OSError):
-    """No native process exists; the caller may still execute the original CLI."""
+    """No native CLI ran; the caller may still execute the original CLI.
+
+    Raised before the fork, and (12-11) after it when the native child failed before its exec:
+    the window then ends as a display and the person gets their original CLI, not a blank window."""
 
 
 def birth(pid):
+    """The process's start token (Linux /proc, macOS libproc); ProcessLookupError when unread."""
     if type(pid) is not int or pid<=1:raise ValueError('unsafe child pid')
-    with open(f'/proc/{pid}/stat') as handle:
-        return handle.read().rsplit(') ',1)[1].split()[19]
+    row=process_row.row(pid)
+    if row is None:raise ProcessLookupError(errno.ESRCH,f'process {pid} unread')
+    return row['start']
 
 
 def resize(master,rows,cols):
@@ -45,7 +54,9 @@ def _pidfd_open(pid):
     Some builds (conda's Python, built against older kernel headers) have no
     os.pidfd_open on a kernel that supports pidfds; the launcher runs whatever
     `python3` the shell finds, so it must not depend on that attribute.
+    Outside Linux there are no pidfds: None, and the birth check guards each signal.
     """
+    if not sys.platform.startswith('linux'):return None
     native=getattr(os,'pidfd_open',None)
     if callable(native):return native(pid)
     from dispatch_contract_process import pidfd_open
@@ -56,6 +67,19 @@ def release_of(path):
     """The installed bundle behind a host path; None while an install is mid-switch."""
     try:return os.path.realpath(path,strict=True)
     except OSError:return None
+
+
+def held_input(directory):
+    """The held-input buffer: an anonymous memfd, or (macOS has none) a private file
+    in the session directory unlinked at once. Append, pread and ftruncate act the same."""
+    create=getattr(os,'memfd_create',None)
+    if callable(create):return create('hearting-held-input',os.MFD_CLOEXEC)
+    path=os.path.join(directory,'held-input')
+    fd=os.open(path,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_CLOEXEC,0o600)
+    try:os.unlink(path)
+    except BaseException:
+        os.close(fd);raise
+    return fd
 
 
 def channels():
@@ -80,35 +104,44 @@ def run(harness,original,wrapped,node,host_path,environment,directory):
     """
     pipes=[]
     first=None;held_fd=None
+    # Anything that fails before the fork leaves no native process: the caller runs the
+    # original CLI instead (BeforeStartError), whatever kind of error it was.
     try:
         saved=termios.tcgetattr(0);blocking={fd:os.get_blocking(fd) for fd in (0,1)}
         size=os.get_terminal_size(1)
-        for _ in range(2):pipes.extend(os.pipe())
+        owner_start=birth(os.getpid())
+        # go, wake and `why`: the native child writes why it could not exec there; its exec closes it (close-on-exec).
+        for _ in range(3):pipes.extend(os.pipe())
         first=channels()
-        held_fd=os.memfd_create('hearting-held-input',os.MFD_CLOEXEC)
+        held_fd=held_input(directory)
         native,master=pty.fork()
-    except OSError as exc:
+    except Exception as exc:
         for fd in pipes:os.close(fd)
         if first is not None:
             for fd in (first.ready_r,first.ready_w,first.status_r,first.status_w):os.close(fd)
             for channel in (first.control,first.display_control,first.succ,first.succ_host):channel.close()
         if held_fd is not None:os.close(held_fd)
         raise BeforeStartError(str(exc)) from exc
-    go_r,go_w,wake_r,wake_w=pipes
+    go_r,go_w,wake_r,wake_w,why_r,why_w=pipes
     owned={*pipes,first.ready_r,first.ready_w,first.status_r,first.status_w}
     if native==0:
         for channel in (first.control,first.display_control,first.succ,first.succ_host):channel.close()
         os.close(held_fd)
         for fd in (*pipes,first.ready_r,first.ready_w,first.status_r,first.status_w):
-            if fd!=go_r:os.close(fd)
+            if fd not in (go_r,why_w):os.close(fd)
         try:
             mode=os.read(go_r,1);os.close(go_r)
             if not mode:os._exit(125)
             for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP,signal.SIGPIPE):signal.signal(sig,signal.SIG_DFL)
-            env=dict(os.environ,PWD=os.getcwd())
+            env=dict(os.environ)
+            # A folder whose path cannot be read (a macOS network mount answers EPERM, a removed folder
+            # ENOENT) keeps the PWD the CLI gets without the shell, and the native starts there all the same.
+            try:env['PWD']=os.getcwd()
+            except OSError:pass
             if mode==b'S':
                 env.update(HEARTING_SHELL_SOCKET=environment['HEARTING_SHELL_SOCKET'],
-                           HEARTING_SHELL_TOKEN=environment['HEARTING_SHELL_TOKEN'])
+                           HEARTING_SHELL_TOKEN=environment['HEARTING_SHELL_TOKEN'],
+                           HEARTING_SHELL_PROCESS_ROW=os.path.join(os.path.dirname(host_path),'process-row.cjs'))
                 # Only the started shell's native child gets the panel-side
                 # native settings; a fallback start keeps the user's own.
                 if 'OPENCODE_CLI_CONFIG_CONTENT' in environment:
@@ -116,10 +149,22 @@ def run(harness,original,wrapped,node,host_path,environment,directory):
             command=wrapped if mode==b'S' else original
             os.execvpe(command[0],command,env)
         except BaseException as exc:
-            os.write(2,(str(exc)+'\r\n').encode(errors='replace'));os._exit(127)
+            # No CLI ran: the owner reads why and hands the window to the original CLI.
+            try:os.write(why_w,(str(exc) or type(exc).__name__).encode(errors='replace'))
+            except OSError:pass
+            os._exit(127)
     os.close(go_r);owned.remove(go_r)
+    os.close(why_w);owned.remove(why_w)
+    os.set_blocking(why_r,False)
+    def unstarted():
+        """Why the native child did not exec, read once it is gone; '' when its exec closed the pipe."""
+        try:return os.read(why_r,4096).decode(errors='replace')
+        except OSError:return ''
+    why=''
+    def finished():
+        if why:raise BeforeStartError(why)
+        return native_code
     resize(master,max(1,size.lines-1),size.columns)
-    owner_start=birth(os.getpid())
     base=dict(environment,HEARTING_SHELL_PTY_FD=str(master),
               HEARTING_SHELL_NATIVE_PID=str(native),HEARTING_SHELL_HELD_FD=str(held_fd),
               HEARTING_SHELL_BROKER_PID=str(os.getpid()),HEARTING_SHELL_BROKER_START=owner_start,
@@ -332,6 +377,8 @@ def run(harness,original,wrapped,node,host_path,environment,directory):
                 pid,status=os.waitpid(native,os.WNOHANG)
                 if pid:
                     code=os.waitstatus_to_exitcode(status);native_code=code if code>=0 else 128-code
+                    # The display still ends as for any exit; then finished() hands over to the original CLI.
+                    why=unstarted()
                     deadline=time.monotonic()+2
                     # A display swap does not outlive the native: the old display handles the exit.
                     abort(failed=False)
@@ -359,10 +406,10 @@ def run(harness,original,wrapped,node,host_path,environment,directory):
                     abort(failed=False)
                 if host_done:plain()
             if native_code is not None:
-                if host_done and (not relay or master_eof) and not outgoing:return native_code
+                if host_done and (not relay or master_eof) and not outgoing:return finished()
                 if time.monotonic()>=deadline:
                     terminate_display(cur)
-                    if host_done and not outgoing:return native_code
+                    if host_done and not outgoing:return finished()
             if relay:
                 interest(0,selectors.EVENT_READ if not input_eof and cur.writer.ref is None and len(incoming)<LIMIT else 0)
                 interest(1,selectors.EVENT_WRITE if outgoing else 0)

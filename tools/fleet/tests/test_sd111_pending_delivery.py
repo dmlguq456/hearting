@@ -723,7 +723,9 @@ class PendingDeliveryCountsTest(unittest.TestCase):
             jobs, _, _, holder = self._intent_fixture("lineage-intent")
             ledger = tidy._ledger_path(tidy.Seat("pane", "registry-lineage-intent"))
             original = ledger.read_bytes()
-            for extra in (b'{"event":"succession",', b'[]\n', b'\xff\n'):
+            ledger.write_bytes(original + b'{"event":"succession",')  # a cut-off write loses only itself
+            self.assertEqual(self._observed_registry_count([jobs], {holder})["no_recipient"], 0)
+            for extra in (b'{"event":"succession"}\n', b'[]\n', b'\xff\n'):
                 ledger.write_bytes(original + extra)
                 self.assertIsNone(self._observed_registry_count([jobs], {holder})["no_recipient"])
                 ledger.write_bytes(original)

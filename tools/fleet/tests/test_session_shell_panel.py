@@ -114,6 +114,7 @@ class RequestRowsTest(unittest.TestCase):
         view['rows'] = {'r1': {'state': 'received'}, 'n1': {'state': 'queued'}}
         row, = self.rows([view])
         self.assertEqual((row['glyph'], row['status'], row['kind']), ('✕', '취소됨', 'request-rejected'))
+        self.assertTrue(any(value == '취소됨 · 필요 없음' for _label, value, _tone in row['details']), row['details'])
         self.assertIn(['DELIVERY', '보임', 'dim'], row['details'])
 
     def test_a_confirmed_ended_peer_changes_only_the_delivery_word(self):

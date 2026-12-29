@@ -103,6 +103,7 @@ class _RepoFixture:
 
 class RepoSupervisionTest(_RepoFixture, unittest.TestCase):
     def test_primary_and_linked_worktree_count_as_one_repository(self):
+        self.claude_seen(holders={"s1", "s2"})
         rows = [self.row("s1", self.primary), self.row("s2", self.linked)]
         result = self.census(rows, [_relation("s1"), _relation("s2")])
         self.assertEqual(result["counted"], 2)
@@ -116,6 +117,7 @@ class RepoSupervisionTest(_RepoFixture, unittest.TestCase):
         self.assertEqual([h["session_id"] for h in result["holders"]], ["s1"])
 
     def test_same_session_with_two_generations_counts_once(self):
+        self.claude_seen(holders={"s1"})
         rows = [self.row("s1", self.primary)]
         result = self.census(rows, [_relation("s1", generation="g1"), _relation("s1", generation="g2")])
         self.assertEqual(result["counted"], 1)
@@ -142,24 +144,28 @@ class RepoSupervisionTest(_RepoFixture, unittest.TestCase):
         result = self.census([self.row("s1", self.other)], [_relation("s1")], markers=markers)
         self.assertEqual(result["counted"], 0)
 
-    def test_ended_holder_frees_the_slot_and_unknown_still_counts(self):
-        rows = [self.row("s1", self.primary), self.row("s2", self.primary)]
+    def test_only_a_holder_seen_open_counts(self):
+        # 12-09: an ended or unobserved holder is listed and takes no place.
+        rows = [self.row(sid, self.primary) for sid in ("s1", "s2", "s3")]
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
         dead.wait()
         self.write_record(dead.pid, "s1")
-        result = self.census(rows, [_relation("s1"), _relation("s2")])
-        by_sid = {h["session_id"]: h for h in result["holders"]}
-        self.assertEqual((by_sid["s1"]["liveness"], by_sid["s1"]["counted"]), ("ended", False))
-        self.assertEqual((by_sid["s2"]["liveness"], by_sid["s2"]["counted"]), ("unknown", True))
+        self.claude_seen(holders={"s3"})
+        result = self.census(rows, [_relation(sid) for sid in ("s1", "s2", "s3")])
+        by_sid = {h["session_id"]: (h["liveness"], h["counted"], h["count_reason"]) for h in result["holders"]}
+        self.assertEqual(by_sid, {"s1": ("ended", False, "ended"), "s2": ("unknown", False, "not-seen-open"),
+                                  "s3": ("live", True, "live")})
         self.assertEqual(result["counted"], 1)
 
     def test_over_limit_is_shown_and_nothing_is_dropped(self):
+        self.claude_seen(holders={"s0", "s1", "s2"})
         rows = [self.row(f"s{i}", self.primary) for i in range(3)]
         result = self.census(rows, [_relation(f"s{i}") for i in range(3)])
         self.assertEqual((result["counted"], result["limit"], result["over_limit"]), (3, 2, True))
         self.assertEqual(len(result["holders"]), 3)
 
     def test_supervision_by_repository_separates_repositories(self):
+        self.claude_seen(holders={"s1", "s2", "s3"})
         rows = [self.row("s1", self.primary), self.row("s2", self.linked),
                 self.row("s3", self.other)]
         board = steward.supervision_by_repository(
@@ -176,6 +182,7 @@ class RepoSupervisionTest(_RepoFixture, unittest.TestCase):
         self.assertEqual(indexed, board)
 
     def test_enrich_keeps_one_board_census_for_the_models_view(self):
+        self.claude_seen(holders={"s1", "s3"})
         rows = [self.row("s1", self.primary), self.row("s3", self.other)]
         relations = [_relation("s1"), _relation("s3")]
         with mock.patch.object(steward, "_last_supervision", None), \
@@ -194,6 +201,7 @@ class RepoSupervisionTest(_RepoFixture, unittest.TestCase):
             self.assertEqual(steward.last_supervision(), {})
 
     def test_board_resolves_each_holder_once_and_reobserves_the_next_pass(self):
+        self.claude_seen(holders={"s1", "s2", "s3"})
         rows = [self.row("s1", self.primary), self.row("s2", self.linked),
                 self.row("s3", self.other)]
         relations = [_relation(s) for s in ("s1", "s2", "s3", "s1")]
@@ -213,6 +221,95 @@ class RepoSupervisionTest(_RepoFixture, unittest.TestCase):
             self.assertEqual(roles.call_count, 2)
         self.assertEqual(first[self.key]["counted"], 2)
         self.assertEqual(second[self.key]["counted"], 3)
+
+
+def _entry(sid, source, ts, *, harness="claude", name=None):
+    entry = {"harness": harness, "session_id": sid, "name": name or sid, "kind": source,
+             "source": source, "ts": ts}
+    return dict(entry, start_ts=ts) if source == "start" else entry
+
+
+class LaunchedOrWatchedElsewhereTest(_RepoFixture, unittest.TestCase):
+    """A steward's own start/watch shows its exact session in a plain folder (no
+    repository); another known repository stays communication. Same-repository
+    placement and the count stay as they were."""
+
+    def setUp(self):
+        super().setUp()
+        self.plain = Path(self.temp.name).resolve() / "plain"
+        self.plain.mkdir()
+        self.assertIsNone(steward._repository_key(str(self.plain)))  # not inside any checkout
+        for name, value in (("read_relations", []), ("_registry_sessions", []),
+                            ("_native_role_sessions", [])):
+            patcher = mock.patch.object(steward, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def enrich(self, rows, entries):
+        markers = {("claude", holder): {"harness": "claude", "session_id": holder,
+                                        "targets": {e["session_id"] or e["name"]: e for e in targets}}
+                   for holder, targets in entries.items()}
+        steward.enrich(rows, markers=markers, record_supervision=False)
+        return markers
+
+    def shown(self, row):
+        return ([t["session_id"] for t in row.steward_targets or ()],
+                [p["session_id"] for p in row.steward_parents or ()])
+
+    def test_a_session_started_in_a_plain_folder_shows_under_its_steward(self):
+        boss, child = self.row("boss", self.primary), self.row("child", self.plain, "codex")
+        markers = self.enrich([boss, child], {"boss": [_entry("child", "start", "1", harness="codex")]})
+        self.assertTrue(boss.steward)
+        self.assertEqual((self.shown(boss), self.shown(child)), ((["child"], []), ([], ["boss"])))
+        self.assertEqual([t["session_id"] for t in steward.role_targets(
+            "claude", "boss", markers=markers, sessions=[boss, child], _relations=[])], ["child"])
+
+    def test_a_session_watched_in_another_repository_is_communication(self):
+        # A target in another known repository stays communication, never a
+        # role: only a folder with no repository fills an empty target.
+        boss, child = self.row("boss", self.primary), self.row("child", self.other)
+        self.enrich([boss, child], {"boss": [_entry("child", "watch", "1")]})
+        self.assertFalse(boss.steward)
+        self.assertEqual((self.shown(boss), self.shown(child)), (([], []), ([], [])))
+
+    def test_same_repository_steward_and_target_keep_their_places(self):
+        # `near` started `t` and `s` in its repository; a newer watch of `t` from another
+        # repository does not take `t`, and `s` watching a plain folder stays a target.
+        near, far = self.row("near", self.primary), self.row("far", self.other)
+        t, s, f = self.row("t", self.linked), self.row("s", self.primary), self.row("f", self.plain)
+        self.enrich([near, far, t, s, f], {
+            "near": [_entry("t", "start", "1"), _entry("s", "start", "1")],
+            "far": [_entry("t", "watch", "9")], "s": [_entry("f", "watch", "9")]})
+        self.assertEqual(self.shown(near), (["t", "s"], []))
+        self.assertEqual((self.shown(t), self.shown(s)), (([], ["near"]), ([], ["near"])))
+        self.assertFalse(far.steward or s.steward)
+        self.assertEqual(self.shown(f), ([], []))
+
+    def test_a_session_elsewhere_the_steward_never_started_or_watched_is_no_relation(self):
+        # A name-only entry never joins across repositories, and an explicit claim is no start/watch.
+        boss = self.row("boss", self.primary)
+        named = SimpleNamespace(harness="claude", session_id="u1", cwd=str(self.other),
+                                runtime_name="worker")
+        claimed, idle = self.row("u2", self.plain), self.row("u3", self.other)
+        self.enrich([boss, named, claimed, idle], {"boss": [
+            _entry(None, "start", "1", name="worker"), _entry("u2", "explicit", "1")]})
+        self.assertFalse(boss.steward)
+        self.assertEqual([self.shown(r) for r in (boss, named, claimed, idle)], [([], [])] * 4)
+
+    def test_the_count_reads_same_repository_targets_only(self):
+        # The relations the two scenes above now show elsewhere neither add a holder nor
+        # turn a grant into a role: the same census as before the display change.
+        boss, other_boss = self.row("boss", self.primary), self.row("boss2", self.primary)
+        rows = [boss, other_boss, self.row("w", self.other), self.row("p", self.plain)]
+        watch, start = _entry("w", "watch", "1"), _entry("p", "start", "1")
+        markers = self.enrich(rows, {"boss": [watch], "boss2": [start]})
+        markers[("claude", "boss2")]["repository"] = self.key  # a non-git target is admitted here
+        self.claude_seen(holders={"boss2"})  # the census counts holders seen open
+        result = self.census(rows, [_relation("boss", targets=[watch]),
+                                    _relation("boss2", targets=[start])], markers=markers)
+        self.assertEqual([(h["session_id"], h["basis"]) for h in result["holders"]],
+                         [("boss2", "grant")])
+        self.assertEqual(result["counted"], 1)
 
 
 class SessionLivenessTest(_RepoFixture, unittest.TestCase):
@@ -269,11 +366,11 @@ class SessionLivenessClaudeTest(_RepoFixture, unittest.TestCase):
         self.claude_transcript("s1")
         self.assertEqual(self.state(), "ended")
 
-    def test_k5_complete_census_without_existence_evidence_is_unknown_and_counts(self):
+    def test_k5_complete_census_without_existence_evidence_is_unknown_and_not_counted(self):
         self.claude_history("someone-else")
         self.assertEqual(self.state(), "unknown")
         result = self.census([self.row("s1", self.primary)], [_relation("s1")])
-        self.assertEqual((result["holders"][0]["liveness"], result["counted"]), ("unknown", 1))
+        self.assertEqual((result["holders"][0]["liveness"], result["counted"]), ("unknown", 0))
 
     def test_k6_incomplete_or_failed_census_is_unknown_even_with_history(self):
         self.claude_history("s1")
@@ -377,6 +474,12 @@ class _ProcessFixture(_RepoFixture):
         path.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid}}) + "\n")
         return path
 
+    def compressed_rollout(self, sid, day="28"):
+        path = self.codex_home / "sessions" / "2026" / "10" / day / f"rollout-2026-10-{day}T00-00-00-{sid}.jsonl.zst"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"zstd-bytes-the-test-never-reads")
+        return path
+
     def codex_holding(self, sid):
         path = self.rollout(sid)
         proc, _ = self.spawn("codex", "import time; f = open(%r); print('ready', flush=True); "
@@ -449,8 +552,8 @@ class SessionLivenessCodexTest(_ProcessFixture, unittest.TestCase):
         result = self.census(rows, relations)
         by_sid = {h["session_id"]: (h["liveness"], h["counted"]) for h in result["holders"]}
         self.assertEqual(by_sid, {CODEX_X: ("ended", False), CODEX_Y: ("live", True),
-                                  "no-rollout-sid": ("unknown", True)})
-        self.assertEqual(result["counted"], 2)
+                                  "no-rollout-sid": ("unknown", False)})
+        self.assertEqual(result["counted"], 1)
 
     def reap_now(self, proc):
         proc.kill()
@@ -461,6 +564,24 @@ class SessionLivenessCodexTest(_ProcessFixture, unittest.TestCase):
         self.rollout(CODEX_X, day="27")
         self.assertEqual(self.state("codex", CODEX_X), "ended")
         self.rollout(CODEX_X, day="28")
+        self.assertEqual(self.state("codex", CODEX_X), "unknown")
+
+    def test_c10_compressed_only_rollout_nobody_holds_is_ended(self):
+        # Codex compresses idle rollouts to .jsonl.zst: presence must see the
+        # compressed file, or every compressed (resumable) thread reads unknown
+        # forever and its stale marker keeps the check duty.
+        self.compressed_rollout(CODEX_X)
+        self.assertEqual(self.state("codex", CODEX_X), "ended")
+
+    def test_c11_plain_and_compressed_same_stem_is_one_rollout(self):
+        # The moment mid-compression, both forms of one rollout stand: one rollout.
+        self.rollout(CODEX_X)
+        self.compressed_rollout(CODEX_X)
+        self.assertEqual(self.state("codex", CODEX_X), "ended")
+
+    def test_c12_two_different_compressed_rollouts_is_unknown(self):
+        self.compressed_rollout(CODEX_X, day="27")
+        self.compressed_rollout(CODEX_X, day="28")
         self.assertEqual(self.state("codex", CODEX_X), "unknown")
 
     def test_c5_unreadable_fd_table_or_process_list_is_unknown(self):
@@ -521,6 +642,7 @@ class SessionLivenessOpenCodeTest(_ProcessFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.now_ms = int(time.time() * 1000)
+        self.old_ms = procscan.boot_time() * 1000 + 1  # this boot, before every process here
 
     def test_o1_argv_session_or_tui_selection_is_live(self):
         self.opencode_proc(_HOLD, "-s", OPENCODE_X)
@@ -530,7 +652,7 @@ class SessionLivenessOpenCodeTest(_ProcessFixture, unittest.TestCase):
         self.assertEqual(self.state("opencode", OPENCODE_Y), "live")
 
     def test_o2_older_than_every_running_opencode_is_ended(self):
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")  # nothing runs at all
         self.opencode_proc(_HOLD, "-s", OPENCODE_Y)
         rows, relations = self.holders("opencode", OPENCODE_X, OPENCODE_Y)
@@ -554,11 +676,15 @@ class SessionLivenessOpenCodeTest(_ProcessFixture, unittest.TestCase):
 
     def test_o5_tui_that_has_not_chosen_a_session_is_unknown(self):
         self.opencode_proc(_HOLD)
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         self.assertEqual(self.state("opencode", OPENCODE_X), "unknown")
+        self.put(OPENCODE_Y, self.old_ms - 2)  # last written before this boot: ended
+        self.assertEqual(self.state("opencode", OPENCODE_Y), "ended")
+        self.opencode_proc(_HOLD, "-s", OPENCODE_Y)
+        self.assertEqual(self.state("opencode", OPENCODE_Y), "live")
 
     def test_o6_a_client_the_walk_cannot_classify_is_unknown(self):
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         _server, port = self.opencode_proc(_SERVE, "serve")
         self.opencode_proc(_CLIENT, "-s", OPENCODE_Y, port)
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")  # only opencode clients
@@ -568,12 +694,12 @@ class SessionLivenessOpenCodeTest(_ProcessFixture, unittest.TestCase):
         self.assertEqual(self.state("opencode", OPENCODE_Y), "live")
 
     def test_o6b_a_runtime_without_a_visible_listener_is_unknown(self):
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         self.opencode_proc(_HOLD, "serve")
         self.assertEqual(self.state("opencode", OPENCODE_X), "unknown")
 
     def test_o7_run_continue_and_fork_are_unresolved_but_run_session_is_live(self):
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         self.opencode_proc(_HOLD, "run", "-s", OPENCODE_Y)
         self.assertEqual(self.state("opencode", OPENCODE_Y), "live")
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")
@@ -584,20 +710,20 @@ class SessionLivenessOpenCodeTest(_ProcessFixture, unittest.TestCase):
 
     def test_o8_missing_from_the_database_or_hidden_processes_is_unknown(self):
         self.assertEqual(self.state("opencode", OPENCODE_X), "unknown")
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         with mock.patch.object(procscan, "initial_pid_namespace", return_value=False):
             self.assertEqual(self.state("opencode", OPENCODE_X), "unknown")
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")
 
     def test_o9_legacy_session_table_is_enough(self):
         self.opencode_proc(_HOLD, "-s", OPENCODE_Y)
-        self.put(OPENCODE_X, 1_000, table="session")
+        self.put(OPENCODE_X, self.old_ms, table="session")
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")
         self.put("ses_recentzzzzzzzzzzzzzzz", self.now_ms + 60_000, table="session")
         self.assertEqual(self.state("opencode", "ses_recentzzzzzzzzzzzzzzz"), "unknown")
 
     def test_utility_commands_neither_show_a_session_nor_block_the_proof(self):
-        self.put(OPENCODE_X, 1_000)
+        self.put(OPENCODE_X, self.old_ms)
         self.opencode_proc(_HOLD, "models")
         self.assertEqual(self.state("opencode", OPENCODE_X), "ended")
 
@@ -657,6 +783,7 @@ class OpenCodeV2AttributionTest(_RepoFixture, unittest.TestCase):
         target = {"harness": "opencode", "session_id": "ses_v2only", "name": "worker",
                   "kind": "watch", "source": "watch"}
         rows = [self.row("boss", self.primary)]
+        self.claude_seen(holders={"boss"})
         result = self.census(rows, [_relation("boss", targets=(target,))])
         holder, = result["holders"]
         self.assertEqual((holder["session_id"], holder["basis"], holder["counted"]),
@@ -709,10 +836,11 @@ class SameGenerationChainTest(_RepoFixture, unittest.TestCase):
             read_steward_markers=lambda _roots: {("claude", "a"): marker},
             steward_evidence_targets=lambda value: list(value["targets"].values()))
         with mock.patch.object(handover, "_peer_message", return_value=peer), \
-             mock.patch.object(handover, "_all_snapshots", return_value=[{"seat": {"key": "seat"}}]), \
-             mock.patch.object(handover, "_transition_rows", return_value=[("seat", row)]):
+             mock.patch.object(handover, "_snapshot_seat_keys", return_value={"seat"}), \
+             mock.patch.object(handover, "_seat_keys_transition_rows", return_value=[("seat", row)]):
             relations = handover.resolved_steward_relations()
         self.assertEqual(len(relations), 2)
+        self.claude_seen(holders={"a", "b"})
         rows = [self.row(sid, self.primary) for sid in ("a", "b")]
         for ordered in (relations, list(reversed(relations))):
             census = self.census(rows, ordered)
@@ -727,6 +855,7 @@ class SameGenerationChainTest(_RepoFixture, unittest.TestCase):
 
     def test_t4_a_holder_that_is_mid_chain_in_one_generation_and_an_end_in_another_counts_once(self):
         relations = _chain("G1", "a", "b") + [_relation("a", generation="G2")]
+        self.claude_seen(holders={"a", "b"})
         result = self.census([self.row(s, self.primary) for s in ("a", "b")], relations)
         self.assertEqual(sorted(h["session_id"] for h in result["holders"]), ["a", "b"])
         self.assertEqual(result["counted"], 2)

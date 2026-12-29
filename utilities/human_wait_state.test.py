@@ -866,6 +866,43 @@ class HumanWaitStateTests(unittest.TestCase):
         self.assertEqual(value["items"], [])
         self.assertGreater(value["observed_at"], 0)
 
+    def test_a_lineage_generation_change_mid_read_is_reobserved_once_in_place(self):
+        # Another session's ledger lands during the observation: the pass fails with
+        # lineage-observation-changed and, unretried, publishes no questions at all.
+        # One re-observation in place sees them; a second change (or any other
+        # failure) keeps the old publish-nothing outcome.
+        import human_gate_observation
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from fleet.collectors import dispatch
+        seen = {"items": [{"id": "S2:rt-1:frame-review:1", "source": "S2", "question": "q",
+                           "since": time.time(),
+                           "owner": {"harness": "claude", "session_id": "sid-a"}}],
+                "complete": True, "health": []}
+        calls = []
+        def flaky(**kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("lineage-observation-changed")
+            return seen
+        with mock.patch.object(dispatch, "human_gate_registry_paths", return_value=[]), \
+             mock.patch.object(human_gate_observation, "read_answer_waits", side_effect=flaky):
+            self.assertTrue(state._refresh_cache())
+        self.assertEqual(len(calls), 2)
+        value = state._read_cache()
+        self.assertEqual([item["id"] for item in value["items"]], ["S2:rt-1:frame-review:1"])
+        calls.clear()
+        with mock.patch.object(dispatch, "human_gate_registry_paths", return_value=[]), \
+             mock.patch.object(human_gate_observation, "read_answer_waits",
+                               side_effect=OSError("lineage-observation-changed")) as always:
+            self.assertFalse(state._refresh_cache())
+        self.assertEqual(always.call_count, 2)
+        self.assertEqual(state._read_cache()["items"], [])
+        with mock.patch.object(dispatch, "human_gate_registry_paths", return_value=[]), \
+             mock.patch.object(human_gate_observation, "read_answer_waits",
+                               side_effect=OSError("boom")) as once:
+            self.assertFalse(state._refresh_cache())
+        self.assertEqual(once.call_count, 1)
+
     def test_an_applied_gate_or_native_answer_stays_out_of_the_counts_until_the_next_collection(self):
         # Review 1633, follow-up 1: a human gate or an OpenCode/Codex request answered from the
         # panel or Fleet left the counts while `submitted` and came back once `applied`, until the
@@ -1072,6 +1109,35 @@ class _OpenCodeHTTPConsumer:
         self.thread.join(timeout=5)
         if self.thread.is_alive():
             raise AssertionError("owned HTTP consumer did not stop")
+
+
+class ListenerLiteralTest(unittest.TestCase):
+    """R3 review: the listener address is the literal a request is pinned to."""
+
+    def listen(self, host):
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(sock.close)
+        try:
+            sock.bind((host, 0))
+        except OSError as exc:
+            self.skipTest(f"cannot bind {host}: {exc}")
+        sock.listen(1)
+        return sock.getsockname()[1]
+
+    def test_another_loopback_address_is_not_read_as_127_0_0_1(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("reads /proc")
+        self.listen("127.0.0.2")
+        self.assertIsNone(state._proc_listening_sockets(os.getpid()))
+
+    def test_127_0_0_1_listener_keeps_its_literal(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("reads /proc")
+        port = self.listen("127.0.0.1")
+        listener = state._proc_listening_sockets(os.getpid())
+        self.assertIsNotNone(listener)
+        self.assertEqual(listener[:2], (port, "127.0.0.1"))
 
 
 class SelectedQuestionActionsTest(unittest.TestCase):
@@ -2288,7 +2354,7 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
         self.route["route_id"] = route_id_from_hash(self.route["route_hash"])
         self.route_file.write_text(json.dumps(self.route), encoding="utf-8")
 
-    def _metadata(self, attempt="att-workflow-owner"):
+    def _metadata(self, attempt="att-workflow-owner", parent_harness="codex"):
         from dispatch_contract import supervisor_lease_path
         lease = supervisor_lease_path(self.jobs, attempt)
         return ",".join((
@@ -2298,16 +2364,16 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
             "harness=codex", "attempt_id=" + attempt,
             "supervisor_lease=flock-v1", "supervisor_lease_nonce=" + "d" * 64,
             "supervisor_lease_file=" + str(lease), "parent_sid=parent-session",
-            "parent_harness=codex", "route_id=" + self.route["route_id"],
+            "parent_harness=" + parent_harness, "route_id=" + self.route["route_id"],
             "route_hash=" + self.route["route_hash"], "route_file=" + str(self.route_file),
             "owner_route_id=" + self.route["route_id"],
             "owner_route_hash=" + self.route["route_hash"],
             "owner_route_file=" + str(self.route_file),
         ))
 
-    def _write_owner(self, status, *, attempt="att-workflow-owner", suffix=""):
+    def _write_owner(self, status, *, attempt="att-workflow-owner", suffix="", parent_harness="codex"):
         row = (f"{time.time():.6f}\t{status}\t/repo\t/wt\towner\t"
-               + self._metadata(attempt) + suffix + "\n")
+               + self._metadata(attempt, parent_harness) + suffix + "\n")
         self.jobs.write_text(row, encoding="utf-8")
 
     def _observe(self):
@@ -2646,6 +2712,201 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
                     and (row.get("evidence") or {}).get("selected_request_id")]
         self.assertEqual(len(releases), 1)
         self.assertEqual(self._observe()["total"], 0)
+
+    def _frame_gate_command(self, harness):
+        import frame_interview as FI
+
+        self.route["nodes"] = [
+            {"id": "frame", "kind": "worker", "depends_on": [],
+             "continuation": {"kind": "human-gate", "gate": "frame-review"}},
+            {"id": "execute", "kind": "worker", "depends_on": ["frame"]},
+        ]
+        self.route["human_gate_bindings"] = [{"gate": "frame-review", "node": "execute"}]
+        self._seal_route()
+        carrier = (",parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test"
+                   if harness == "codex" else ",parent_completion_delivery=opencode-turn")
+        self._write_owner("open", parent_harness=harness, suffix=carrier)
+        artifact = self.artifacts / "interview.json"
+        artifact.write_text(json.dumps({
+            "schema": FI.SCHEMA, "route_id": self.route["route_id"], "round": 1,
+            "summary": str(self.artifacts / "summary.json"),
+            "understanding": "Keep the next step small.",
+            "brief": dict.fromkeys(FI.BRIEF_FIELDS, "Sample plan"),
+            "questions": [{
+                "id": "scope", "topic": "scope", "question": "Which sample should we use?", "kind": "choice",
+                "options": [{"label": "One", "means": "Use one sample."},
+                            {"label": "Two", "means": "Use two samples."}],
+                "recommended": 0, "why": "The person chooses the scope.",
+            }],
+        }), encoding="utf-8")
+        return [
+            sys.executable, str(Path(__file__).with_name("workflow-supervisor.py")), "gate",
+            "--route", str(self.route_file), "--gate", "frame-review",
+            "--block", "--jobs", str(self.jobs), "--artifact", str(artifact),
+        ]
+
+    def _raise_frame_gate(self, command):
+        completed = subprocess.run(command, text=True, capture_output=True, timeout=20)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_opencode_frame_gate_publishes_then_leaves_the_cold_panel_board(self):
+        import frame_interview as FI
+        import questions
+        import session_shell
+        import workflow_state
+
+        raise_command = self._frame_gate_command("opencode")
+        early = observation.read_answer_waits(jobs_paths=(self.jobs,))
+        self.assertIsNone(state.cached_view(request=False))
+        for _ in range(2):
+            self._raise_frame_gate(raise_command)
+        (row,) = session_shell.session_questions("opencode", "parent-session")
+        self.assertTrue(row["answerable"], row)
+        item_id = row["id"]
+        self.assertTrue(item_id.startswith("S2:" + self.route["route_id"] + ":frame-review:"))
+        self.assertEqual([item["id"] for item in questions.load_board(wait=0)["items"]], [item_id])
+        self.assertEqual([item["id"] for item in state.cached_fleet_view(request=False)["items"]], [item_id])
+        self.assertTrue(state.publish_cache(early))
+        self.assertEqual([item["id"] for item in session_shell.session_questions("opencode", "parent-session")],
+                         [item_id])
+        before_answer = observation.read_answer_waits(jobs_paths=(self.jobs,))
+        self.assertEqual([item["id"] for item in before_answer["items"]], [item_id])
+
+        with mock.patch.object(state, "_frame_answer_notice"):
+            response = session_shell._block_answer(
+                {"harness": "opencode", "sid": "parent-session"},
+                {"question_id": item_id, "revision": row["revision"],
+                 "answers": {FI.UNDERSTANDING_SLOT: ["I understand the restatement"], "scope": ["One"]}})
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["state"], "applied")
+        ledger = workflow_state.WorkflowLedger(self.route["route_id"], self.route["route_hash"], jobs=self.jobs)
+        self.assertEqual(workflow_state.human_gate_resolution(ledger.journal(), "frame-review")["status"], "proceed")
+        self.assertEqual(questions.load_board(wait=0)["items"], [])
+        self.assertEqual(state.cached_fleet_view(request=False)["items"], [])
+        self.assertEqual(session_shell.session_questions("opencode", "parent-session"), [])
+        self.assertTrue(state.publish_cache(before_answer))
+        self.assertEqual(questions.load_board(wait=0)["items"], [])
+
+    def _ask_ordinary_in_another_window(self):
+        import session_tidy
+        sid = "ordinary-asker"
+        seat = session_tidy.session_seat(session_tidy.Seat("pane", "ordinary-seat", pane="fixture:p1"),
+                                         "claude", sid)
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_DEPTH": "", "AGENT_SESSION_ROLE": ""}):
+            return state.register_message("claude", sid, seat, "Color?", sequence=0, cwd=self.root,
+                                          choices=("Pond", "Ridge"))
+
+    def _assert_ordinary_panel_answer_submitted(self, signal, previously_shown=None):
+        import dispatch_pending_delivery
+        import peer_obligations
+        import session_shell
+        sid, item_id = signal["session_id"], signal["id"]
+        self.assertEqual([item["source"] for item in session_shell.session_questions("codex", "parent-session")],
+                         ["S2"])
+        rows = session_shell.session_questions("claude", sid)
+        self.assertEqual([row["id"] for row in rows], [item_id])
+        self.assertIn(item_id, [item["id"] for item in state.cached_fleet_view(request=False)["items"]])
+        (row,) = rows
+        if previously_shown is not None:
+            self.assertEqual(row["revision"], previously_shown["revision"])
+            row = previously_shown
+        with mock.patch.object(peer_obligations, "ensure_normal_runner", return_value=False), \
+             mock.patch.object(peer_obligations, "request_dispatch_reconciliation", return_value=False):
+            result = session_shell._block_answer({"harness": "claude", "sid": sid}, {
+                "question_id": item_id, "revision": row["revision"], "answers": {"message-response": ["Pond"]}})
+        self.assertEqual((result.get("ok"), result.get("state")), (True, "submitted"), result)
+        (path,) = dispatch_pending_delivery.record_directory(self.jobs.parent, sid).glob("delivery-*.json")
+        delivery = dispatch_pending_delivery.read(self.jobs.parent, sid, path.stem)
+        self.assertEqual(delivery["state"], "pending")
+        binding = delivery["receipt"]["answer_binding"]
+        self.assertEqual((binding["request_id"], binding["session_id"]), (item_id, sid))
+        self.assertEqual(state.message_answer_body(binding, current=True), "Pond")
+
+    def test_frame_gate_preserves_ordinary_question_over_a_late_collection(self):
+        import questions
+        import session_shell
+
+        raise_command = self._frame_gate_command("codex")
+        self._observe()
+        signal = self._ask_ordinary_in_another_window()
+        (shown,) = session_shell.session_questions("claude", signal["session_id"])
+        with (state.state_root() / ".projection.lock").open("a") as producer:
+            fcntl.flock(producer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with state._cache_write_lock():
+                value = state._read_cache_file()
+                value["observed_at"] = time.time() - 210
+                value["route_panels"] = {"codex\0parent-session": [{"title": "expired route view"}]}
+                self.assertTrue(state._write_cache_value(value))
+            self.assertIsNone(state.cached_view(request=False))
+            late = questions.load_board(wait=0, wanted=signal["id"])
+            self.assertEqual([item["id"] for item in late["items"]], [signal["id"]])
+            self._raise_frame_gate(raise_command)
+            view = state.cached_view(request=False)
+            self.assertFalse(view["complete"])
+            self.assertEqual(view["route_panels"], {})
+            self._assert_ordinary_panel_answer_submitted(signal, previously_shown=shown)
+
+    def test_frame_gate_and_ordinary_question_survive_the_first_empty_publication(self):
+        raise_command = self._frame_gate_command("codex")
+        early = observation.read_answer_waits(jobs_paths=(self.jobs,))
+        self.assertEqual(early["items"], [])
+        signal = self._ask_ordinary_in_another_window()
+        self.assertIsNone(state.cached_view(request=False))
+        self._raise_frame_gate(raise_command)
+        self.assertTrue(state.publish_cache(early))
+        self._assert_ordinary_panel_answer_submitted(signal)
+
+    def _assert_message_is_folded_after_gate(self, command, signal, liveness, fold, owner_state):
+        import contextlib
+        import io
+        import session_shell
+
+        spec = importlib.util.spec_from_file_location("frame_gate_test_supervisor", command[1])
+        supervisor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(supervisor)
+        with mock.patch.object(observation, "_session_liveness_probe", return_value=liveness), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(supervisor.main(command[2:]), 0)
+
+        sid, item_id = signal["session_id"], signal["id"]
+        self.assertEqual(session_shell.session_questions("claude", sid), [])
+        self.assertEqual(state.cached_count("claude", sid)[1], 0)
+        self.assertEqual([row["source"] for row in session_shell.session_questions("codex", "parent-session")],
+                         ["S2"])
+        (fleet_row,) = [row for row in state.cached_fleet_view(request=False)["items"] if row["id"] == item_id]
+        self.assertEqual((fleet_row["stale"], fleet_row["fold"], fleet_row["owner_state"], fleet_row["since"]),
+                         ("older", fold, owner_state, signal["since"]))
+        code, output, error = self._questions_cli("list", "--json")
+        self.assertEqual(code, 0, error)
+        listed = json.loads(output)
+        (row,) = [row for row in listed["items"] if row["id"] == item_id]
+        self.assertEqual(listed["counts"]["total"], 1)  # the other window's gate
+        self.assertEqual((row["state"], row["owner_state"]), (fold, owner_state))
+        self.assertFalse(row.get("answerable"))
+
+    def test_frame_gate_does_not_revive_a_message_past_the_72_hour_boundary(self):
+        command = self._frame_gate_command("codex")
+        now = time.time()
+        with mock.patch.object(time, "time", return_value=now - state.OLDER_AFTER - 90):
+            signal = self._ask_ordinary_in_another_window()
+        before = observation.read_answer_waits(jobs_paths=(self.jobs,), now=now - 210,
+                                               owner_liveness=lambda _h, _s: "live")
+        self.assertEqual([row["id"] for row in before["items"] if not row["stale"]], [signal["id"]])
+        self.assertTrue(state.publish_cache(before))
+        self._assert_message_is_folded_after_gate(command, signal, lambda _h, _s: "live", "older", "live")
+
+    def test_frame_gate_does_not_revive_a_message_whose_holder_ended_without_a_successor(self):
+        command = self._frame_gate_command("codex")
+        self._observe()
+        signal = self._ask_ordinary_in_another_window()
+        with state._cache_write_lock():
+            value = state._read_cache_file()
+            self.assertEqual([(item["owner_state"], item["stale"]) for item in value["items"]], [("live", False)])
+            value["observed_at"] = time.time() - 210
+            self.assertTrue(state._write_cache_value(value))
+        self._assert_message_is_folded_after_gate(
+            command, signal, lambda _h, sid: "ended" if sid == signal["session_id"] else "live",
+            "ownerless", "none")
 
     def test_questions_cli_sends_s3_correction_through_owner_input(self):
         import dispatch_owner_input
@@ -3361,6 +3622,337 @@ class OpenCodeV2EndpointIdentityTest(unittest.TestCase):
 
 
 
+class OpenCodeServiceEndpointTest(unittest.TestCase):
+    """Shared `opencode serve --service` fallback: parent and child sessions."""
+
+    def setUp(self):
+        self.parent_sid = "ses_parent001"
+        self.child_sid = "ses_child0001"
+        self.frontend_pid = 4242
+        self.server_pid = 5252
+        self.url = "http://127.0.0.1:4096"
+        self.password = "fixture-password-value"
+        self.proc_starts = {self.frontend_pid: "420", self.server_pid: "520"}
+        self.proc_uids = {self.frontend_pid: os.getuid(), self.server_pid: os.getuid()}
+        self.argv = {self.frontend_pid: ["opencode"],
+                     self.server_pid: ["opencode", "serve", "--service"]}
+        self.listeners = {self.server_pid: (4096, "127.0.0.1", ("7001",))}
+        self.connected_addrs = {(self.frontend_pid, "127.0.0.1", 4096)}
+        self.selection = {self.frontend_pid: (self.parent_sid, "opencode-tui-selection")}
+        self.selection_true_calls = None
+        self.selection_calls = 0
+        self.generation_value = ("fixture-generation", 1)
+        self.generation_now = self.generation_value
+        self.session_detail_id = {}
+        self.form = None
+        self.parents = {self.child_sid: self.parent_sid}
+        self.record = {"id": "svc-fixture-1", "version": "2.0.32", "url": self.url,
+                       "pid": self.server_pid, "password": self.password}
+        self.http_calls = []
+        self.http_endpoints = []
+        self.real_http = state._opencode_http
+        self.real_connected = getattr(state, "_proc_connected_to_server", None)
+        project_root = str(Path(__file__).resolve().parents[1])
+        if project_root not in sys.path:
+            sys.path.insert(0, project_root)
+        from tools.fleet.collectors import opencode as collector
+        proc_path = Path("/proc")
+        real_iterdir = Path.iterdir
+
+        def fake_iterdir(path):
+            if path == proc_path:
+                return iter([Path(f"/proc/{self.frontend_pid}"),
+                             Path(f"/proc/{self.server_pid}")])
+            return real_iterdir(path)
+
+        patches = [
+            mock.patch.object(Path, "iterdir", fake_iterdir),
+            mock.patch.object(state, "_proc_uid", side_effect=self._proc_uid),
+            mock.patch.object(state, "_proc_start_ticks", side_effect=self._proc_start),
+            mock.patch.object(state, "_proc_argv", side_effect=self._proc_argv),
+            mock.patch.object(state, "_proc_listening_sockets", side_effect=self._listener),
+            mock.patch.object(state, "_proc_connected_to_server", side_effect=self._connected, create=True),
+            mock.patch.object(state, "_service_record", side_effect=self._record),
+            mock.patch.object(state, "_opencode_http", side_effect=self._http),
+            mock.patch.object(collector, "session_of_process", side_effect=self._selection),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _proc_uid(self, pid):
+        return self.proc_uids.get(int(pid))
+
+    def _proc_start(self, pid):
+        return self.proc_starts.get(int(pid))
+
+    def _proc_argv(self, pid):
+        return list(self.argv.get(int(pid), []))
+
+    def _listener(self, pid):
+        return self.listeners.get(int(pid))
+
+    def _connected(self, pid, server_pid, host, port):
+        return (int(server_pid) == self.server_pid
+                and (int(pid), host, port) in self.connected_addrs)
+
+    def _record(self):
+        if self.record is None:
+            return None, None, None
+        return self.record, self.generation_value, lambda: self.generation_now
+
+    def _selection(self, pid):
+        self.selection_calls += 1
+        if (self.selection_true_calls is not None
+                and self.selection_calls > self.selection_true_calls):
+            return "ses_switched", "opencode-tui-selection"
+        return self.selection.get(int(pid), (None, ""))
+
+    def _http(self, endpoint, method, path, payload=None):
+        self.http_calls.append((method, path))
+        self.http_endpoints.append((method, path, dict(endpoint)))
+        if method == "GET" and path == "/api/info":
+            return {"status": 200, "body": {
+                "version": "2.0.32", "pid": self.server_pid, "urls": [self.url],
+                "paths": {"tmp": "/tmp/opencode-fixture"}}}
+        if method == "GET" and path == f"/api/session/{self.child_sid}/form":
+            if self.form is not None:
+                return {"status": 200, "body": {"data": [self.form]}}
+            return {"status": 404, "reason": "fixture-not-found"}
+        if method == "GET" and path == f"/api/session/{self.child_sid}/form/frm_1":
+            if self.form is not None:
+                return {"status": 200, "body": {"data": self.form}}
+            return {"status": 404, "reason": "fixture-not-found"}
+        if method == "GET" and path.startswith("/api/session/"):
+            sid = path[len("/api/session/"):]
+            if sid in self.parents or sid == self.parent_sid:
+                return {"status": 200, "body": {"data": {
+                    "id": self.session_detail_id.get(sid, sid),
+                    "parentID": self.parents.get(sid)}}}
+        return {"status": 404, "reason": "fixture-not-found"}
+
+    def test_service_parent_session_gets_endpoint(self):
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertTrue(endpoint["service"])
+        self.assertEqual(endpoint["frontend_pid"], self.frontend_pid)
+        self.assertEqual(endpoint["server_pid"], self.server_pid)
+        self.assertEqual(endpoint["url"], self.url)
+        info_probes = [ep for _m, p, ep in self.http_endpoints if p == "/api/info"]
+        self.assertTrue(info_probes)
+        for probe in info_probes:
+            self.assertEqual(probe.get("server_pid"), self.server_pid)
+            self.assertEqual(probe.get("service_file_generation"),
+                             ["fixture-generation", "1"])
+
+    def test_service_child_session_follows_parent_id(self):
+        endpoint = state._opencode_endpoint(self.child_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertEqual(endpoint["frontend_pid"], self.frontend_pid)
+        self.assertIn(("GET", f"/api/session/{self.child_sid}"), self.http_calls)
+
+    def test_service_candidate_rejects_wrong_pid_no_connection_no_password_foreign_uid(self):
+        with self.subTest("record pid is not the serving pid"):
+            self.record = {**self.record, "pid": 9999}
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.record = {"id": "svc-fixture-1", "version": "2.0.32", "url": self.url,
+                       "pid": self.server_pid, "password": self.password}
+        with self.subTest("TUI has no established connection to the service port"):
+            self.connected_addrs = set()
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+            self.assertIsNone(state._opencode_endpoint(self.child_sid))
+        self.connected_addrs = {(self.frontend_pid, "127.0.0.1", 4096)}
+        with self.subTest("service record carries no password"):
+            self.record = {k: v for k, v in self.record.items() if k != "password"}
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.record = {"id": "svc-fixture-1", "version": "2.0.32", "url": self.url,
+                       "pid": self.server_pid, "password": self.password}
+        with self.subTest("server pid runs under a foreign uid"):
+            self.proc_uids[self.server_pid] = os.getuid() + 999
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.proc_uids[self.server_pid] = os.getuid()
+        with self.subTest("server argv is not serve --service"):
+            self.argv[self.server_pid] = ["opencode", "serve"]
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+
+    def test_password_stays_out_of_endpoint_and_ride_only_on_the_wire_header(self):
+        import base64
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertNotIn("password", endpoint)
+        self.assertNotIn(self.password, json.dumps(endpoint))
+        self.assertNotIn(self.password, endpoint["generation"])
+        # A different service id is a different server instance (generation moves).
+        self.record = {**self.record, "id": "svc-fixture-2"}
+        replaced = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(replaced)
+        self.assertNotEqual(replaced["generation"], endpoint["generation"])
+        # The wire call reads the password fresh and keeps it out of the URL.
+        captured = {}
+
+        class FakeResponse:
+            status = 200
+
+            def read(self, _limit):
+                return b"{}"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class FakeOpener:
+            def __init__(self):
+                self.opens = 0
+
+            def open(self, request, timeout=None):
+                self.opens += 1
+                captured["url"] = request.full_url
+                captured["auth"] = request.get_header("Authorization")
+                return FakeResponse()
+
+        with mock.patch.object(state.urllib.request, "build_opener",
+                               return_value=FakeOpener()):
+            result = self.real_http(endpoint, "GET", f"/api/session/{self.parent_sid}")
+        self.assertEqual(result["status"], 200)
+        expected = "Basic " + base64.b64encode(
+            ("opencode:" + self.password).encode()).decode("ascii")
+        self.assertEqual(captured["auth"], expected)
+        self.assertNotIn(self.password, captured["url"])
+        # Once the fresh record no longer is this endpoint's server, the
+        # request is not sent at all (and no header rides on anything).
+        self.record = {**self.record, "url": "http://127.0.0.1:4097"}
+        second_opener = FakeOpener()
+        with mock.patch.object(state.urllib.request, "build_opener",
+                               return_value=second_opener):
+            refused = self.real_http(endpoint, "POST", f"/api/session/{self.parent_sid}/form/frm_1/reply",
+                                     {"answer": {}})
+        self.assertEqual(second_opener.opens, 0)
+        self.assertEqual(refused, {"status": 0, "reason": "opencode-server-replaced"})
+
+
+    def test_service_url_mismatch_is_rejected_before_any_info_call(self):
+        self.record = {**self.record, "url": "http://127.0.0.1:4097"}
+        self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.assertNotIn(("GET", "/api/info"), self.http_calls)
+        self.record = {**self.record, "url": "http://[::1]:4096"}
+        self.http_calls.clear()
+        self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.assertNotIn(("GET", "/api/info"), self.http_calls)
+
+    def test_service_requires_connection_to_the_listener_host_itself(self):
+        self.connected_addrs = {(self.frontend_pid, "::1", 4096)}
+        self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+
+    def test_service_selection_flip_before_finalize_is_rejected(self):
+        self.selection_true_calls = 2
+        self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+
+    def test_service_file_generation_race_is_rejected(self):
+        self.generation_now = ("fixture-generation", 2)
+        self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+
+    def test_service_parent_response_id_must_match_the_request(self):
+        self.session_detail_id = {self.child_sid: "ses_other999"}
+        self.assertIsNone(state._opencode_endpoint(self.child_sid))
+
+    def test_service_password_rotation_moves_the_generation(self):
+        first = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(first)
+        self.record = {**self.record, "password": "rotated-password-value"}
+        self.generation_value = ("fixture-generation", 2)
+        self.generation_now = self.generation_value
+        second = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(second)
+        self.assertNotEqual(second["generation"], first["generation"])
+        self.assertNotIn("rotated-password-value", json.dumps(second))
+
+    def test_service_child_flow_reads_until_just_before_post(self):
+        self.form = {
+            "id": "frm_1", "sessionID": self.child_sid, "title": "Question title",
+            "metadata": {"messageID": "msg_1"},
+            "fields": [{"type": "multiselect", "key": "choice", "title": "Pick a color",
+                        "description": "Choose the color for the task", "required": True,
+                        "options": [{"value": "red", "label": "Red"},
+                                    {"value": "blue", "label": "Blue"}],
+                        "minItems": 1, "maxItems": 1, "custom": False}],
+            "state": {"status": "pending"}}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp, "HOME": tmp,
+                                             "FLEET_INTERACTION_STATE_DIR": str(Path(tmp) / "interactions")}), \
+                mock.patch.object(state, "_request_producer"):
+            now = time.time()
+            item_id = f"S1:opencode:{self.child_sid}:{int(now * 1000)}"
+            item = {"id": item_id, "source": "S1", "kind": "decision",
+                    "question": None, "choices": [], "route_id": None,
+                    "attempt_id": None, "gate_id": None, "since": now,
+                    "stale": False,
+                    "owner": {"harness": "opencode", "session_id": self.child_sid},
+                    "attribution": "exact"}
+            self.assertTrue(state.publish_cache({"items": [item], "complete": True,
+                                                 "observed_at": time.time(), "health": []}))
+            selected = state.read_selected_request(
+                {"id": item_id, "harness": "opencode", "session_id": self.child_sid})
+        self.assertTrue(selected["support"]["supported"], selected)
+        self.assertNotIn(self.password, json.dumps(selected.get("native_ref")))
+        self.assertFalse([call for call in self.http_calls if call[0] == "POST"])
+
+
+    def test_service_localhost_url_is_pinned_to_the_listener_literal(self):
+        self.record = {**self.record, "url": "http://localhost:4096"}
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertEqual(endpoint["url"], "http://127.0.0.1:4096")
+        info_probes = [ep for _m, p, ep in self.http_endpoints if p == "/api/info"]
+        self.assertTrue(info_probes)
+        for probe in info_probes:
+            self.assertEqual(probe.get("url"), "http://127.0.0.1:4096")
+
+    def test_service_credential_failure_never_sends_the_post(self):
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.generation_value = ("fixture-generation", 2)
+        self.generation_now = self.generation_value
+        opens = []
+
+        class CountingOpener:
+            def open(self, request, timeout=None):
+                opens.append(request.full_url)
+                raise AssertionError("request must not be sent")
+
+        with mock.patch.object(state.urllib.request, "build_opener",
+                               return_value=CountingOpener()):
+            refused = self.real_http(
+                endpoint, "POST", f"/api/session/{self.parent_sid}/form/frm_1/reply",
+                {"answer": {"choice": ["red"]}})
+        self.assertEqual(opens, [])
+        self.assertEqual(refused, {"status": 0, "reason": "opencode-server-replaced"})
+
+    def test_connected_to_server_requires_the_servers_own_socket(self):
+        import socket as socket_module
+        listener = socket_module.socket(socket_module.AF_INET, socket_module.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        client = socket_module.create_connection(("127.0.0.1", port))
+        accepted, _addr = listener.accept()
+        try:
+            mine = os.getpid()
+            self.assertTrue(self.real_connected(mine, mine, "127.0.0.1", port))
+            self.assertFalse(self.real_connected(mine, mine, "127.0.0.1", port + 1))
+            other = subprocess.Popen(["sleep", "30"])
+            try:
+                self.assertFalse(self.real_connected(mine, other.pid, "127.0.0.1", port))
+            finally:
+                other.terminate()
+                other.wait(timeout=10)
+        finally:
+            client.close()
+            accepted.close()
+            listener.close()
+
+
 class WorkflowOwnerPersonContextTest(unittest.TestCase):
     """RV-OWNS-TRI: an unreadable lineage is unknown (None), never "another parent"."""
 
@@ -3453,7 +4045,8 @@ class SessionRouteDisplayCacheTests(unittest.TestCase):
                 "route_sessions": {key: now for key in ("claude\0sid-a", "claude\0sid-b", "opencode\0sid-o")}}))
 
         wait = session_line.answer_wait_word()
-        with mock.patch.object(state, "_request_producer"):
+        # The registration's own publication (12-08) is left out: an observation that lists none.
+        with mock.patch.object(state, "_request_producer"), mock.patch.object(state, "_publish_registered"):
             publish(False)
             self.assertEqual(state.cached_statusline("claude", "sid-a")[0], (-1, 0))
             self.assertNotIn(wait, statusline("sid-a"))
@@ -3506,7 +4099,8 @@ class SessionRouteDisplayCacheTests(unittest.TestCase):
             state._write(path, value)
             os.utime(path, (then, then))
 
-        with mock.patch.object(state, "_request_producer"):
+        # The registration's own publication (12-08) is left out: an observation that lists none.
+        with mock.patch.object(state, "_request_producer"), mock.patch.object(state, "_publish_registered"):
             publish()
             # Bytes of this session's id in another harness's or another session's source count nothing.
             state.register_message("codex", "sid-a", tidy.Seat("project", "seat-c"), "질문?",
@@ -3563,6 +4157,18 @@ class SessionRouteDisplayCacheTests(unittest.TestCase):
         notice.assert_called_once_with("opencode", "ses_a")
         with mock.patch.dict(sys.modules, {"session_tidy": None}):
             self.assertEqual(state.statusline_tidy_notice("opencode", "ses_a"), "")
+
+    def test_statusline_tidy_stage_stands_when_no_result_waits(self):
+        # 12-14: the status line carries the in-progress tidy stage in the same
+        # place; a finished result line still wins over the stage.
+        import session_tidy
+        stage = "압축 확인됨 — 이어서해 전송 대기"
+        with mock.patch.object(session_tidy, "waiting_notice_display", return_value=("", [])), \
+                mock.patch.object(session_tidy, "stage_notice_display", return_value=(stage, [])):
+            self.assertEqual(state.statusline_tidy_notice("opencode", "ses_a"), stage)
+        with mock.patch.object(session_tidy, "waiting_notice_display", return_value=("정리 결과 문구", [])), \
+                mock.patch.object(session_tidy, "stage_notice_display", return_value=(stage, [])):
+            self.assertEqual(state.statusline_tidy_notice("opencode", "ses_a"), "정리 결과 문구")
 
     def test_returned_route_display_reuses_the_idle_single_flight_without_repeated_wakes(self):
         # #1369's idle wake and the route consumer share one real flock/demand.
@@ -3908,10 +4514,12 @@ class MessageCompletionTests(unittest.TestCase):
                 self.assertEqual(self.source(later[0])["lifecycle"], "open")
                 shared = state._read_cache_file()
                 fleet = json.loads(state._fleet_cache_path().read_text())
+                # The answered A stays out; the question registered meanwhile was published at
+                # once and stays (12-08): this pass read S4 before it.
                 for view in (shared, fleet):
-                    self.assertEqual([row["id"] for row in view["items"]], [b["id"]])
-                    self.assertEqual(view["total"], 1)
-                self.assertNotIn(harness + "\0session-a", shared["by_session"])
+                    self.assertEqual([row["id"] for row in view["items"]], [b["id"], later[0]["id"]])
+                    self.assertEqual(view["total"], 2)
+                self.assertEqual(shared["by_session"][harness + "\0session-a"], [later[0]["id"]])
                 # The next collection (registration requests one) shows B beside the other question.
                 with mock.patch.object(observation, "read_answer_waits", side_effect=lambda **kw: collect()), \
                      mock.patch.object(state, "_route_demands", return_value={}), \
@@ -4640,16 +5248,19 @@ class MessageCompletionTests(unittest.TestCase):
             self.f.consume(signal, wire)
         self.assertEqual(self.source(signal)["lifecycle"], "answered")
 
-    def test_another_session_on_the_seat_leaves_the_old_question_unresolved(self):
+    def test_the_conversation_a_clear_left_passes_its_question_to_the_new_one(self):
+        # 12-23: the question goes on with the seat (question_handover_1223).
         import session_tidy as tidy
         signal, envelope = self.f.ask(incarnation={"pid": os.getpid(), "proc_start": state._proc_start_ticks(os.getpid())})
         seat = self.f.seat()
         tidy._append_ledger_entry(seat, {"event": "succession", "source": "tidy-clear", "harness": "claude",
             "sid": "successor", "from": {"harness": "claude", "sid": signal["session_id"]}, "ts": time.time()})
-        self.assertFalse(state.read_selected_request(envelope)["support"]["supported"])
+        self.assertTrue(state.read_selected_request(envelope)["support"]["supported"])
         self.f.submit(envelope)
-        self.assertIsNone(self.f.record(signal))
-        self.assertEqual(self.source(signal)["lifecycle"], "open")
+        _calls, _ref, row = self.f.courier(signal, to=("claude", "successor"))
+        self.assertEqual(row["to"]["session_id"], "successor")
+        self.f.consume(signal, row["text"], sid="successor")
+        self.assertEqual(self.source(signal)["lifecycle"], "answered")
 
 
 class WakeSourceTests(unittest.TestCase):

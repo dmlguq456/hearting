@@ -435,6 +435,33 @@ class CodexDispatchTerminalTest(unittest.TestCase):
                 self.assertEqual(result["source"], "exact-claude-result")
                 self.assertEqual(result["verdict"], verdict)
 
+    def test_a_result_that_left_out_only_the_word_artifact_is_read(self):
+        # 2026-12: four finished runs of a small model ended on the bare report path, their verdict and
+        # their blocker, and were thrown away as malformed. The path is read as the report it names.
+        report = self.root / "report.md"
+        report.write_text("done\n", encoding="utf-8")
+        for lead in ("", "The report is written.\n\n"):
+            for verdict, blocker in (("PASS", "none"), ("FAIL", "one test fails"), ("BLOCKED", "no device")):
+                with self.subTest(lead=lead, verdict=verdict):
+                    ending = f"verdict: {verdict}\nblocker: {blocker}"
+                    bare = self.inspect(self.write_log(sandbox=False, final_text=f"{lead}{report}\n{ending}"))
+                    named = self.inspect(self.write_log(sandbox=False, final_text=f"{lead}artifact: {report}\n{ending}"))
+                    self.assertEqual((bare["state"], bare["verdict"], bare["artifact_state"]), ("valid", verdict, "readable"))
+                    self.assertEqual({k: v for k, v in bare.items() if k != "log_file"},
+                                     {k: v for k, v in named.items() if k != "log_file"})
+        # The report is still looked for, the way the named form's is.
+        missing = self.inspect(self.write_log(final_text=f"{self.root}/missing.md\nverdict: PASS\nblocker: none"))
+        self.assertEqual(missing["reason"], "artifact-missing")
+        # Only an absolute path alone on its line stands for the report line, right above the verdict.
+        for line in ("report.md", "-", f"see {report}", f"{report} (done)", f"{report}\n"):
+            with self.subTest(line=line):
+                self.assertEqual(self.inspect(self.write_log(final_text=f"{line}\nverdict: PASS\nblocker: none"))["reason"],
+                                 "malformed-handoff")
+        # A later block wins over an earlier one, whichever form each has.
+        both = self.inspect(self.write_log(sandbox=False, final_text=(
+            f"artifact: -\nverdict: PASS\nblocker: none\n\n{report}\nverdict: FAIL\nblocker: one test fails")))
+        self.assertEqual((both["state"], both["verdict"]), ("valid", "FAIL"))
+
     def test_claude_runtime_error_cannot_promote_valid_looking_pass(self):
         path = self.base / "claude-runtime-error.jsonl"
         path.write_text(json.dumps({
@@ -1008,41 +1035,102 @@ class CodexDispatchTerminalTest(unittest.TestCase):
 
 class PrimaryWorktreeOnceTest(unittest.TestCase):
     """HOOK-LATENCY: an OpenCode turn's status inspected 16 attempts and ran
-    `git worktree list` for each; 8 of 9 named one NAS repository (0.65 s each)."""
+    `git worktree list` for each; 8 of 9 named one NAS repository (0.65 s each).
+    A plain checkout needs no listing at all; other layouts ask it once."""
 
-    def test_one_listing_per_repository_and_a_failure_is_asked_again(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            main = Path(tmp) / "main"
-            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-            def git(*args):
-                subprocess.run(["git", *args], check=True, env=env, capture_output=True)
-            git("init", "-q", str(main))
-            git("-C", str(main), "-c", "user.name=t", "-c", "user.email=t@e",
-                "commit", "-q", "--allow-empty", "-m", "base")
-            linked = [Path(tmp) / f"wt-{index}" for index in range(2)]
-            for index, path in enumerate(linked):
-                git("-C", str(main), "worktree", "add", "-q", "-b", f"b{index}", str(path))
-            listings = []
-            real_run = subprocess.run
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        self.listings = []
+        self.cache = terminal._PRIMARY_WORKTREES
+        patcher = mock.patch.dict(self.cache, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-            def counted(command, *args, **kwargs):
-                if command[-3:] == ["worktree", "list", "--porcelain"]:
-                    listings.append(command[2])
-                return real_run(command, *args, **kwargs)
+    def git(self, *args):
+        return subprocess.run(["git", *args], check=True, env=self.env,
+                              capture_output=True, text=True).stdout
 
-            cache = getattr(terminal, "_PRIMARY_WORKTREES", {})
-            with mock.patch.dict(cache, clear=True), \
-                    mock.patch.object(terminal.subprocess, "run", side_effect=counted):
-                answers = [terminal._primary_worktree(path.resolve())
-                           for path in (*linked, linked[0], main)]
-                self.assertEqual(answers, [main.resolve()] * 4)
-                self.assertEqual(len(listings), 1, listings)
-                cache.clear()
-                with mock.patch.object(terminal.subprocess, "run",
-                                       side_effect=OSError("git unavailable")):
-                    self.assertIsNone(terminal._primary_worktree(linked[1].resolve()))
-                self.assertEqual(cache, {})
-                self.assertEqual(terminal._primary_worktree(linked[1].resolve()), main.resolve())
+    def commit(self, repository):
+        self.git("-C", str(repository), "-c", "user.name=t", "-c", "user.email=t@e",
+                 "commit", "-q", "--allow-empty", "-m", "base")
+
+    def linked(self, repository, name, count=2):
+        paths = [self.base / f"{name}-{index}" for index in range(count)]
+        for index, path in enumerate(paths):
+            self.git("-C", str(repository), "worktree", "add", "-q", "-b", f"{name}{index}",
+                     str(path))
+        return paths
+
+    def listed_primary(self, where):
+        first = self.git("-C", str(where), "worktree", "list", "--porcelain").splitlines()[0]
+        return Path(first[len("worktree "):]).resolve()
+
+    def answers(self, *wheres):
+        """Each answer equals the listing's first entry; return how often it was listed."""
+        expected = [self.listed_primary(where) for where in wheres]
+        real_run = subprocess.run
+        self.listings.clear()
+        self.cache.clear()
+
+        def counted(command, *args, **kwargs):
+            if command[-3:] == ["worktree", "list", "--porcelain"]:
+                self.listings.append(command[2])
+            return real_run(command, *args, **kwargs)
+
+        with mock.patch.object(terminal.subprocess, "run", side_effect=counted):
+            self.assertEqual([terminal._primary_worktree(where) for where in wheres], expected)
+        return len(self.listings)
+
+    def test_a_plain_checkout_is_named_without_a_listing(self):
+        main = self.base / "main"
+        self.git("init", "-q", str(main))
+        self.commit(main)
+        linked = self.linked(main, "plain")
+        self.assertEqual(self.answers(*linked, linked[0], main), 0)
+
+    def test_other_layouts_list_once_per_repository(self):
+        separate = self.base / "separate"
+        self.git("init", "-q", "--separate-git-dir", str(self.base / "store"), str(separate))
+        self.commit(separate)
+        self.assertEqual(self.answers(*self.linked(separate, "separate"), separate), 1)
+
+        seed = self.base / "seed"
+        self.git("init", "-q", str(seed))
+        self.commit(seed)
+        bare = self.base / "bare.git"
+        self.git("clone", "-q", "--bare", str(seed), str(bare))
+        self.assertEqual(self.answers(*self.linked(bare, "bare")), 1)
+
+        configured = self.base / "configured"
+        self.git("init", "-q", str(configured))
+        self.commit(configured)
+        linked = self.linked(configured, "configured")
+        self.git("-C", str(configured), "config", "core.worktree", str(configured))
+        self.assertEqual(self.answers(*linked, configured), 1)
+
+    def test_an_unreadable_config_lists_and_a_failure_is_asked_again(self):
+        main = self.base / "main"
+        self.git("init", "-q", str(main))
+        self.commit(main)
+        linked = self.linked(main, "plain")
+        real_read = Path.read_text
+
+        def unreadable(path, *args, **kwargs):
+            if path.name == "config":
+                raise PermissionError("private fixture")
+            return real_read(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", unreadable):
+            self.assertEqual(self.answers(*linked), 1)
+        self.cache.clear()
+        with mock.patch.object(terminal.subprocess, "run",
+                               side_effect=OSError("git unavailable")):
+            self.assertIsNone(terminal._primary_worktree(linked[1]))
+        self.assertEqual(self.cache, {})
+        self.assertEqual(terminal._primary_worktree(linked[1]), main)
 
 
 class OpencodeTerminalRecognitionTest(unittest.TestCase):
@@ -1079,6 +1167,19 @@ class OpencodeTerminalRecognitionTest(unittest.TestCase):
         self.assertNotIn("error\trunt", record)
         self.assertIn("valid", record)
         self.assertIn("PASS", record)
+
+    def test_opencode_runtime_terminal_maps_to_dead_runtime_error(self):
+        # A provider error that cut the turn before any envelope is a runtime
+        # death, not a malformed handoff (parity with Claude's 503 path).
+        from route_authority import decide_continuation
+        terminal = {"state": "invalid", "source": "exact-opencode-result",
+                    "failure_class": "runtime", "failure_note": "dead-runtime-error",
+                    "reason": "opencode-result-runtime-error",
+                    "provider_failure_kind": "provider.internal"}
+        decision = decide_continuation(action="terminal-evidence", metadata={},
+                                       facts={"terminal": terminal})
+        self.assertEqual((decision.next_action, decision.detail),
+                         ("typed-close", "dead-runtime-error"))
 
     def test_broken_stream_fixture_has_no_terminal_event(self):
         parsed = inspect_terminal_log(str(FIXTURES / "broken-stream.jsonl"))

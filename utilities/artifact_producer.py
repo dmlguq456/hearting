@@ -24,8 +24,9 @@ Layout (D-2, closed):
     .runtime/artifact-producer/v1/campaigns/<camp>.json     history lines waiting for the recorder; what is kept of a deleted campaign
 
 A cycle's place, mark and existence are changed by `cycle-move`, `cycle-mark` and `delete` (§45 D-126);
-a folder moved, renamed or removed by hand is found by the next listing, `begin` or campaign close
-(`reconcile_root`).  None of them asks for approval or a confirmation.
+a folder moved, renamed or removed by hand is found by the next `begin` that uses the place, the next
+first close in that campaign, or a campaign close (`reconcile_root`; the first two judge only their own places first).
+None of them asks for approval or a confirmation.
 
 Two cutover states.  While `cutover.json` is absent (`inactive`) the legacy
 top-level buckets remain writable (compatibility window) and `begin` reports
@@ -94,6 +95,7 @@ import artifact_index  # noqa: E402
 import artifact_lifecycle  # noqa: E402
 import artifact_locator  # noqa: E402
 import artifact_manifest  # noqa: E402
+import artifact_manifest_copies  # noqa: E402
 import artifact_directory_bundle  # noqa: E402
 import artifact_campaign  # noqa: E402
 import route_identity  # noqa: E402
@@ -137,7 +139,7 @@ from artifact_producer_store import (  # noqa: F401
     _earlier_documents, _ensure_dir, _excluded_by_roots, _fallback_blocks, _folder_cycle_id,
     _fsync_dir, _HASH_CHUNK_BYTES, _HISTORICAL_OBSERVATIONS, _HISTORICAL_PROJECTIONS,
     _is_payload_directory, _is_runtime_owned_entry, _is_runtime_owned_top_level, _json_bytes, _KEY_RE, _LayoutScan,
-    _legacy_content_names, _published_cycle_state, _QUIET_HISTORY, _read_json,
+    _legacy_content_names, _published_cycle_state, _QUIET_HISTORY, _read_json, _read_many,
     _record_content_digest, _record_cycle_manifest_path, _reference_path, _rfc3339,
     _rfc3339_precise, _rfc3339_to_epoch, _SEALED_CYCLE_STATES, _stream_file_facts,
     _valid_cycle_state, _walk_cycle_files, _walk_files, _write_atomic, _write_campaign,
@@ -148,7 +150,8 @@ from artifact_producer_store import (  # noqa: F401
     campaign_runtime_record, CANONICAL_ROOTS, CAPABILITY_BUCKETS, classify_campaign_key,
     classify_root, CLOSED_BINDABLE_STATES, COMPAT_OVERRIDE_FIELDS, COMPAT_OVERRIDE_NAME,
     compat_override_path, CONTRACT, cutover_path, cycle_dir, cycle_disposition,
-    cycle_record_closed, cycle_record_path, default_bucket, ENTRANCE_NAMES, ENTRY_CAPABILITIES,
+    cycle_record_closed, cycle_record_path, cycle_records_before_lock, default_bucket, ENTRANCE_NAMES,
+    ENTRY_CAPABILITIES,
     find_campaign_by_key, INACTIVE_FALLBACK_ENV, inactive_fallback_level, INTENSITIES,    INTERNAL_CAPABILITIES, is_active, is_root_document, journal_path, legacy_fallback_state, LEGACY_TOP_LEVEL,
     LEGACY_WRITE_HINT, list_cycle_records, MEDIA_TYPES, OK, PRIMARY_CANDIDATES, producer_dir,
     PRODUCER_REL, ProducerError, PROVISIONAL_SEAL_WARNING, read_campaign,
@@ -205,6 +208,7 @@ from artifact_producer_manifest import (  # noqa: F401
     _is_cycle_root_support, _is_record_locator, _is_support_locator, _media_type,
     _observe_marker_directory, _output_paths, _output_placements, _outside_inclusion_rule,
     _payload_inner, _payload_root, _placed_locator, _publish_bundle_descriptors,
+    _read_outside_raw_data, _with_raw_data_record,
     _resolve_shared_pin, _scan_directory_bundles, _shared_pin_reference_path,
     _shared_pin_revision_path, _STATUS_RANK, _status_rank, _TEMPORARY_FILE_SUFFIXES,
     _unmanifestable_reason, _with_audience, artifact_audience, build_manifest,
@@ -224,16 +228,17 @@ from artifact_producer_refresh import (  # noqa: F401
     _cycle_ids_with_records, _drop_unpublished_snapshot, _evaluate_provisional_completion,
     _fingerprint, _historical_handoff_completion_context, _history_published,
     _keep_prescan_digests, _leaf_terminal_additions, _manifest_bundle_directories,
-    _manifest_terminal_source_digest, _Prescan, _prescan_cycle, _prescan_holds,
+    _manifest_terminal_source_digest, _observe_retired, _Prescan, _prescan_cycle, _prescan_holds,
     _prescan_misses, _prescan_open_cycle, _provisional_completion_context,
     _provisional_completion_holds, _provisional_completion_projection, _pruned_directory,
     _publish_refresh, _read_refresh_state, _recheck_candidate, _reclassified_artifact_ids,
     _refresh_cursor_path, _refresh_cycle_locked, _refresh_cycle_observed,
     _refresh_journal_resume, _refresh_lock, _refresh_state_dir, _refresh_state_path,
-    _refreshed_document, _RefreshScan, _remember_scan, _reread_misses, _scan_cycle_facts,
+    _refreshed_document, _RefreshScan, _remember_scan, _reread_misses, _RetiredTree, _scan_cycle_facts,
     _StaleScan, _UNLIMITED, _walk_sorted, _write_refresh_state, REFRESH_ABSENCE_CHECK_FLOOR,
     REFRESH_ADMISSION_WAIT_SECONDS, refresh_cycle, REFRESH_DIR, REFRESH_MAX_HASH_BYTES,
     REFRESH_MAX_SECONDS, REFRESH_MAX_WALK_ENTRIES, refresh_sweep, RefreshBudget,
+    PACK_MAX_SECONDS, pack_superseded_copies,
 )
 from artifact_producer_spec import (  # noqa: F401
     _check_published_provenance, _check_requested_base, _check_shared_base, _commit_shared,
@@ -243,6 +248,7 @@ from artifact_producer_spec import (  # noqa: F401
     _spec_seed_components, _validate_shared_journal, _verified_shared_spec,
     _verify_completed_spec_publication, _verify_exact_spec_publication,
     _verify_spec_publication, component_set, SPEC_BASE_RECEIPT,
+    _carry_history, _spec_authoring_seed, _spec_internal, SPEC_SEED_SCOPE,
 )
 from artifact_producer_finalize import (  # noqa: F401
     _authorize_active_cleanup, _finalize_deleted_locked, _is_recoverable_locator_defect,
@@ -265,7 +271,7 @@ from artifact_producer_cycle_ops import (  # noqa: F401
     _adopt_location_locked, _drop_group_membership, _edit_campaign_members,
     _find_campaign_by_key_any_state, _hand_changes, _hand_changes_hold,
     _look_again_before_gone, _manifest_fingerprint, _mark_primary, _next_document,
-    _parent_chain_has, _PreManifest, _preread_manifests, _publish_document_locked,
+    _parent_chain_has, _places_hold, _PreManifest, _preread_manifests, _publish_document_locked,
     _reconcile_locked_run, _remove_folder, _reparent_children_locked,
     _resolve_campaign_argument, _retarget_index_paths, _retire_rows, _revive_cycle_locked,
     _scan_layout, _swap_index_path_locked, _tombstone_cycle_locked, cycle_mark, cycle_move,
@@ -399,14 +405,8 @@ def _scan_cycle_artifacts(artifacts: Path) -> Optional[List[Tuple[str, bool]]]:
     return found
 
 
-def _session_cycle_ids(root: Path, campaign: Mapping[str, Any], route_chain_identity,
-                       begin_cycle: Mapping[str, str]) -> set:
-    """Cycles of the routes this session composed for the campaign, read from its route-chain ledger.
-
-    A ledger line names a route, never a cycle. A cycle record names its begin route, so a line
-    maps to a cycle directly when that route began one, and through its verified lineage when it is
-    a continuation of a route that did. The cycle's own audit copy of rebound routes is not read.
-    """
+def _session_route_ids(root: Path, campaign: Mapping[str, Any], route_chain_identity) -> set:
+    """Routes this session composed for the campaign, read from its route-chain ledger."""
     try:
         harness, session_id = route_chain_identity[:2]
         tools_dir = Path(__file__).resolve().parents[1] / "tools"
@@ -416,20 +416,34 @@ def _session_cycle_ids(root: Path, campaign: Mapping[str, Any], route_chain_iden
         if route_chain.WRITER_SUPPORT.get(harness) != "env":
             return set()
         resolved = Path(root).resolve()
-        composed = {line["route_id"]
-                    for line in route_chain.read_tail(harness, session_id, max_bytes=1024 * 1024)
-                    if line.get("event") in route_chain.COMPOSING_EVENTS
-                    and line.get("campaign_key") == campaign.get("key")
-                    and Path(str(line.get("artifact_root") or "")).resolve() == resolved}
+        return {line["route_id"]
+                for line in route_chain.read_tail(harness, session_id, max_bytes=1024 * 1024)
+                if line.get("event") in route_chain.COMPOSING_EVENTS
+                and line.get("campaign_key") == campaign.get("key")
+                and Path(str(line.get("artifact_root") or "")).resolve() == resolved}
     except Exception:
         return set()
+
+
+def _route_lineage(root: Path, route_id: str) -> List[Dict[str, Any]]:
+    """The verified lineage of a stored route, nearest first: [route, parent, ..., begin route]."""
+    route = load_route(root, route_lineage.canonical_route_path(root, route_id))
+    return route_lineage.verified_route_lineage(route, artifact_root=root)
+
+
+def _session_cycle_ids(composed: set, begin_cycle: Mapping[str, str], lineage) -> set:
+    """Cycles of the routes this session composed (``lineage(route_id)`` is None when unreadable).
+
+    A ledger line names a route, never a cycle. A cycle record names its begin route, so a line
+    maps to a cycle directly when that route began one, and through its verified lineage when it is
+    a continuation of a route that did. The cycle's own audit copy of rebound routes is not read.
+    """
     cycles = set()
     for route_id in composed:
         found = begin_cycle.get(route_id)
         if found is None:
             try:
-                route = load_route(root, route_lineage.canonical_route_path(root, route_id))
-                for ancestor in route_lineage.verified_route_lineage(route, artifact_root=root):
+                for ancestor in lineage(route_id) or ():
                     found = found or begin_cycle.get(ancestor["route_id"])
             except Exception:
                 continue
@@ -438,38 +452,73 @@ def _session_cycle_ids(root: Path, campaign: Mapping[str, Any], route_chain_iden
     return cycles
 
 
+def _newest_session_cycle(cycles: Sequence[Any], unique: Sequence[Any], composed: set,
+                          record, lineage) -> Optional[str]:
+    """The newest of the cycles `_session_cycle_ids` names, reading records newest first.
+
+    The newest cycle begun by a composed route is that route's own cycle, and no newer cycle was
+    begun by a composed route. A newer one could only be reached through a composed route's
+    lineage; when no such lineage names the begin route of a newer cycle, the answer is found.
+    Otherwise, and when the campaign lists a cycle twice, every record is read and mapped whole.
+    """
+    if len(unique) == len(cycles):
+        newer = set()  # begin routes of the cycles newer than the one being read
+        for cycle_id in reversed(cycles):
+            route_id = (record(cycle_id) or {}).get("route_id")
+            if route_id and route_id in composed:
+                if not newer or not any(isinstance(ancestor, Mapping) and ancestor.get("route_id") in newer
+                                        for other in composed - {route_id}
+                                        for ancestor in lineage(other) or ()):
+                    return cycle_id
+                break
+            if route_id:
+                newer.add(route_id)
+    begin_cycle = {}
+    for cycle_id in unique:
+        rec = record(cycle_id)
+        if rec and rec.get("route_id"):
+            begin_cycle[rec["route_id"]] = cycle_id
+    session_cycles = _session_cycle_ids(composed, begin_cycle, lineage)
+    return next((cycle_id for cycle_id in reversed(cycles) if cycle_id in session_cycles), None)
+
+
 def same_flow_source_cycle(root: Path, campaign_id: str, *, capability: str,
-                           route_chain_identity=None, before: Optional[str] = None) -> Optional[str]:
+                           route_chain_identity=None) -> Optional[str]:
     """The most recent cycle of the same flow, or None; never another flow's cycle.
 
-    Order: the composing session's own route cycle in this campaign, then the
-    latest cycle whose route capability is ``capability``. ``before`` keeps only
-    cycles that started earlier than that cycle.
+    Order: the composing session's own route cycle in this campaign within the
+    same capability, then the latest cycle whose route capability is
+    ``capability``. A session cycle of another capability is never chosen: a
+    session composing unrelated work in one campaign does not chain its flows.
+    Records are read newest first and only until the answer is known.
     """
     campaign = read_campaign(root, campaign_id)
     cycles = (campaign or {}).get("cycles")
     if (not campaign or campaign.get("degraded") is True or campaign.get("key") == UNASSIGNED_KEY
             or not isinstance(cycles, list) or not cycles):
         return None
-    if before is not None:
-        if before not in cycles:
-            return None
-        cycles = cycles[:cycles.index(before)]
+    unique = list(dict.fromkeys(cycles))
     # Only the campaign's own cycles can answer, so only their records are read (not every
     # record of the root); `read_cycle_record` recovers a removed record as the listing does.
-    records = {}
-    for cycle_id in dict.fromkeys(cycles):
-        row = read_cycle_record(root, cycle_id) if isinstance(cycle_id, str) else None
-        if row is not None and row.get("campaign_id") == campaign_id:
-            records[cycle_id] = row
-    begin_cycle = {rec["route_id"]: cycle_id for cycle_id, rec in records.items() if rec.get("route_id")}
-    session_cycles = (_session_cycle_ids(root, campaign, route_chain_identity, begin_cycle)
-                      if route_chain_identity else set())
-    for cycle_id in reversed(cycles):
-        if cycle_id in session_cycles:
-            return cycle_id
-    for cycle_id in reversed(cycles):
-        rec = records.get(cycle_id)
+    records: Dict[Any, Optional[Mapping[str, Any]]] = {}
+    lineages: Dict[Any, Optional[List[Dict[str, Any]]]] = {}
+
+    def record(cycle_id):
+        if cycle_id not in records:
+            row = read_cycle_record(root, cycle_id) if isinstance(cycle_id, str) else None
+            records[cycle_id] = row if row is not None and row.get("campaign_id") == campaign_id else None
+        return records[cycle_id]
+
+    def lineage(route_id):
+        if route_id not in lineages:
+            try:
+                lineages[route_id] = _route_lineage(root, route_id)
+            except Exception:
+                lineages[route_id] = None
+        return lineages[route_id]
+
+    def capability_of(cycle_id):
+        rec = record(cycle_id)
         route_capability = rec.get("route_capability") if rec else None
         if not route_capability and rec and rec.get("route_file"):
             try:
@@ -478,7 +527,29 @@ def same_flow_source_cycle(root: Path, campaign_id: str, *, capability: str,
                     route_capability = (_read_json(route_file) or {}).get("capability")
             except Exception:
                 pass
-        if route_capability == capability:
+        return route_capability
+
+    composed = _session_route_ids(root, campaign, route_chain_identity) if route_chain_identity else set()
+    session_cycle = _newest_session_cycle(cycles, unique, composed, record, lineage) if composed else None
+    if session_cycle is not None and capability_of(session_cycle) == capability:
+        return session_cycle
+    if session_cycle is not None:
+        # The session's newest cycle belongs to another capability. An older one of
+        # this capability may still be the session's own, so map the session's
+        # cycles whole (the records above are cached) before the capability rule.
+        begin_cycle = {}
+        for cycle_id in unique:
+            rec = record(cycle_id)
+            if rec and rec.get("route_id"):
+                begin_cycle[rec["route_id"]] = cycle_id
+        session_cycles = _session_cycle_ids(composed, begin_cycle, lineage)
+        session_cycle = next((cycle_id for cycle_id in reversed(cycles)
+                              if cycle_id in session_cycles
+                              and capability_of(cycle_id) == capability), None)
+        if session_cycle is not None:
+            return session_cycle
+    for cycle_id in reversed(cycles):
+        if capability_of(cycle_id) == capability:
             return cycle_id
     return None
 
@@ -543,29 +614,12 @@ def input_source_finder(root: Path, *, parent_cycle_id: Optional[str] = None,
     return find
 
 
-def _composing_anchor(route_id, root=None):
-    """The depth-0 session whose route-chain ledger says it composed ``route_id``, else None.
+def _parent_output_dir(root: Path, record: Mapping[str, Any], route: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Absolute artifacts/ of the sealed source cycle: the parent, else the route's sealed input_sources.
 
-    A route file is written once, so its mtime bounds the ledgers that can hold the compose line.
+    With neither there is no source and nothing is guessed: a recent cycle of the campaign or of
+    the composing session may be unrelated work, so the variable stays unset.
     """
-    try:
-        created = None
-        try:
-            created = (Path(root) / ".runtime" / "routes" / f"{route_id}.json").stat().st_mtime if root else None
-        except OSError:
-            pass
-        tools_dir = Path(__file__).resolve().parents[1] / "tools"
-        if str(tools_dir) not in sys.path:
-            sys.path.insert(0, str(tools_dir))
-        from fleet import route_chain
-        return route_chain.composing_anchor(route_id, not_before=created)
-    except Exception:
-        return None
-
-
-def _parent_output_dir(root: Path, record: Mapping[str, Any], route: Optional[Mapping[str, Any]],
-                       route_chain_identity=None) -> Optional[str]:
-    """Absolute artifacts/ of the source cycle: parent, else sealed input_sources, else the campaign's previous cycle."""
     try:
         cycle_id = record.get("parent_cycle_id")
         for node in (route or {}).get("nodes") or []:
@@ -574,17 +628,13 @@ def _parent_output_dir(root: Path, record: Mapping[str, Any], route: Optional[Ma
             sources = node.get("input_sources") if isinstance(node, Mapping) else None
             for source in (sources.values() if isinstance(sources, Mapping) else ()):
                 cycle_id = cycle_id or (source.get("cycle_id") if isinstance(source, Mapping) else None)
-        cycle_id = cycle_id or same_flow_source_cycle(
-            root, record["campaign_id"], capability=(route or {}).get("capability") or record.get("route_capability"),
-            route_chain_identity=route_chain_identity, before=record["cycle_id"])
         directory = _cycle_artifacts_dir(root, cycle_id) if cycle_id and cycle_id != record["cycle_id"] else None
         return str(directory) if directory else None
     except Exception:  # SD-163: every lookup failure is "not found"
         return None
 
 
-def _env_for(root: Path, record: Mapping[str, Any], route: Optional[Mapping[str, Any]] = None,
-             route_chain_identity=None) -> Dict[str, str]:
+def _env_for(root: Path, record: Mapping[str, Any], route: Optional[Mapping[str, Any]] = None) -> Dict[str, str]:
     directory = cycle_dir(root, record["campaign_id"], record["cycle_id"], record)
     env = {
         "AGENT_ARTIFACT_ROOT": str(root),
@@ -612,9 +662,7 @@ def _env_for(root: Path, record: Mapping[str, Any], route: Optional[Mapping[str,
     group_id = artifact_workflow_groups.group_for_cycle(root, record["campaign_id"], record["cycle_id"])
     if group_id:
         env["AGENT_ARTIFACT_WORKFLOW_GROUP_ID"] = group_id
-    if route_chain_identity is None and route:
-        route_chain_identity = _composing_anchor(route.get("route_id"), root)
-    parent_output = _parent_output_dir(root, record, route, route_chain_identity)
+    parent_output = _parent_output_dir(root, record, route)
     if parent_output:
         env["AGENT_ARTIFACT_PARENT_OUTPUT_DIR"] = parent_output
     return env
@@ -636,22 +684,23 @@ def _begin_waiting_for_admission(root: Path, **kwargs: Any) -> Dict[str, Any]:
     again later.
     """
     deadline = time.monotonic() + OWNER_LAUNCH_ADMISSION_WAIT_SECONDS
-    # A node begin never looks for hand changes, and neither does the launch binding: it only
-    # resumes the cycle the same start's preparation began (and looked for) seconds before.
-    # Nor does a frame leg joining the cycle of its live sibling leg (`sibling_looked`), whenever
-    # this route's later start launches it: the sibling's preparation looked the root over and
-    # handed the waiting history lines over before beginning this cycle. A hand change or a line
-    # since then is found by the next begin, listing or campaign close (reconcile is best effort).
+    # A node begin never judges the places, and neither does the launch binding (`resume_only`) or a
+    # frame leg joining the cycle of its live sibling leg (`sibling_looked`): each only resumes what
+    # an earlier preparation of the route judged. A hand change since then is found by the next begin
+    # that uses the place, or a close in that campaign (reconcile is best effort).
     sibling_looked = bool(kwargs.pop("sibling_looked", False))
-    looked = kwargs.get("node_id") is not None or bool(kwargs.get("resume_only")) or sibling_looked
+    judged = kwargs.get("node_id") is not None or bool(kwargs.get("resume_only")) or sibling_looked
+    looked = False
     while True:
-        if not looked:
+        if not judged:
             # §45 D-126 before the cycle begins. A look that finished is not repeated while
             # asking again only waits for the lock; one that could not finish (skipped, e.g.
             # its own lock wait ran out) is taken again before the next try.
-            looked = reconcile_root(root).get("status") in _RECONCILE_FINISHED
+            status = _look_for_hand_changes(root, **kwargs)
+            looked = looked or status is not None
+            judged = status is None or status in _RECONCILE_FINISHED
         try:
-            return begin(root, _reconcile=False, _deliver_history=not sibling_looked, **kwargs)
+            return begin(root, _reconcile=False, _deliver_history=looked, **kwargs)
         except artifact_admission.AdmissionBusy:
             if time.monotonic() >= deadline:
                 raise ProducerError(
@@ -707,8 +756,7 @@ def prepare_route_artifact_env(route_file: Path, *, start: bool, jobs: Path,
     Start owns idempotent preparation. Readiness checks only read an existing
     cycle. No inherited cycle or 'latest' directory participates in selection.
     `sibling_looked`: a live sibling leg of the same route prepared this cycle (in this start
-    or an earlier one), so this preparation does not walk the root for hand changes or waiting
-    history lines again; the next begin, listing or campaign close does.
+    or an earlier one), so this preparation does not judge the places it uses again.
     """
     raw = _read_json(route_file)
     if not isinstance(raw, dict) or not raw.get("artifact_root"):
@@ -1110,21 +1158,25 @@ def _list_campaign_summaries(root: Path, *, active_only: bool,
     """
     root = Path(root)
     rows: List[Dict[str, Any]] = []
-    for entry in artifact_locator.iter_campaign_dirs(root):
+
+    def read(entry: Path):
         try:
             record, _ = artifact_campaign.read_json(root, entry / "campaign.json")
         except artifact_campaign.CampaignError:
-            continue
+            return None
         if not isinstance(record.get("campaign_id"), str):
-            continue
+            return None
         try:
             folded = artifact_campaign.campaign_state(root, entry / "campaign.json", record)
-            state = folded.state
-            projection_pending = folded.projection_pending
-            state_error = None
+            return entry, record, folded.state, folded.projection_pending, None
         except artifact_campaign.CampaignError as exc:
-            state, state_error = "invalid", exc.code
-            projection_pending = False
+            return entry, record, "invalid", False, exc.code
+
+    # Each campaign is read from its own files; several wait for the file server at once.
+    for found in _read_many(read, list(artifact_locator.iter_campaign_dirs(root))):
+        if found is None:
+            continue
+        entry, record, state, projection_pending, state_error = found
         if active_only and state != "active":
             continue
         cycles = record.get("cycles")
@@ -1184,7 +1236,60 @@ def _root_identity_for_begin(root):
     return identity, inode
 
 
-def _begin_cycle_record(
+class _PrepareBeginIndex(Exception):
+    """Carry the selected campaign out of the admission lock for its scan."""
+
+    def __init__(self, campaign, index, reopen_event):
+        self.campaign = campaign
+        self.index = index
+        self.reopen_event = reopen_event
+
+
+def open_empty_root(root: Path, allocator: Optional[artifact_identity.IdAllocator] = None, *, now: Optional[float] = None,
+                    activation_kind: str = "bootstrap-empty-root", opened_by_route_id: Optional[str] = None) -> Dict[str, Any]:
+    """The first writing into an artifact root with nothing in it opens it: a cycle's (`begin`), or a discussion's record
+    (`discuss.py`).  A delegated task's `begin` opens a root with old records the same way (`_open_root_with_records`)."""
+    alloc = allocator or artifact_identity.IdAllocator()
+    return activate(root, repository_id=alloc.allocate("repository"), artifact_root_id=alloc.allocate("artifact_root"),
+                    activation_kind=activation_kind, adopt_existing_identity=True,
+                    opened_by_route_id=opened_by_route_id, now=now)
+
+
+def _open_root_with_records(root: Path, route_id: str, fallback: Mapping[str, Any],
+                            allocator: artifact_identity.IdAllocator, now: Optional[float]) -> None:
+    """D-73: open a never-opened root that holds old records, where they are.  Nothing is moved or changed; an
+    identity the root already has (a small `direct` task's journal issues one) is the one it opens with.
+
+    Three roots stay closed, with the refusal every such root had before: the project's other report folder
+    is already open, the fallback is set to `deny`, or `campaigns/`/`shared/` hold records the folder's
+    identity does not account for -- it has none, or a `campaign.json` names another."""
+    detail = "activation required before cycle issuance"
+    if root.name in ARTIFACT_ROOT_NAMES:
+        selected = select_artifact_root(root.parent)
+        # realpath: opening a `.claude_reports` root adds the `.agent_reports` link to itself.
+        if os.path.realpath(selected) != str(root) and is_activated_root(selected):
+            active_path = os.path.realpath(selected).replace("\n", "\\n").replace("\r", "\\r")
+            raise ProducerError("cutover-inactive", detail + f" (active artifact root: {active_path})")
+    if fallback["level"] == "deny":
+        raise ProducerError("cutover-inactive", detail)
+    held = sorted({"campaigns", "shared"}.intersection(
+        classify_root(root, collect_legacy_top_level=True)["legacy_top_level"]))
+    if held:
+        # Read after the look: another first task opening the root writes its identity before any campaign.
+        identity = artifact_lifecycle.read_root_identity(root)
+        if identity is None or any(
+                (_read_json(path) or {}).get("artifact_root_id", identity.artifact_root_id) != identity.artifact_root_id
+                for path in root.glob("campaigns/*/campaign.json")):
+            names = " and ".join(f"{name}/" for name in held)
+            raise ProducerError(
+                "cutover-inactive",
+                f"{detail}: {names} already holds records but {root} does not have the identity they were made under "
+                "(a copy without its .runtime/?), so it is not opened automatically; the person who owns this project "
+                f"restores .runtime/ from the original folder, or moves {names} out, then starts again")
+    open_empty_root(root, allocator, now=now, activation_kind="bootstrap-legacy-root", opened_by_route_id=route_id)
+
+
+def _begin_cycle_record_once(
     root: Path,
     *,
     route_file: Path,
@@ -1207,6 +1312,7 @@ def _begin_cycle_record(
     resume_only: bool = False,
     journal_target: bool = False,
     fresh_cycle: Optional[str] = None,
+    _prepared_begin_index=None,
 ) -> Dict[str, Any]:
     """`fresh_cycle`: the attempt id of a unit route's next turn. It begins a new cycle, a child of the
     route's sealed one, instead of binding the sealed cycle again (§45 D-123): each turn has its own
@@ -1246,18 +1352,20 @@ def _begin_cycle_record(
     alloc = allocator or artifact_identity.IdAllocator()
     klass = classify_root(root)
     if klass["state"] == "malformed":
+        # An opener writes its records under the admission lock; one read half-written without it is not damage.
+        lock_fd = artifact_admission._acquire_lock(root, artifact_admission.LOCK_TIMEOUT_DEFAULT, now=now)
+        try:
+            klass = classify_root(root)
+        finally:
+            artifact_admission._release_lock(root, lock_fd)
+    if klass["state"] == "malformed":
         raise ProducerError("cutover-record-malformed", klass["reason"])
     if klass["state"] == "inactive-empty":
         if resume_only:
             raise ProducerError("producer-binding-required", "route-cycle-absent")
         # D-73: bootstrap-first identity. MUST stay above the admission lock at
         # :547 -- activate() acquires the same lock and would self-deadlock.
-        activate(root,
-                 repository_id=alloc.allocate("repository"),
-                 artifact_root_id=alloc.allocate("artifact_root"),
-                 activation_kind="bootstrap-empty-root",
-                 adopt_existing_identity=True,
-                 now=now)
+        open_empty_root(root, alloc, now=now)
     elif klass["state"] == "inactive-with-legacy":
         if not journal_requested:
             fallback = legacy_fallback_state(root, now=now, classification=klass)
@@ -1265,26 +1373,24 @@ def _begin_cycle_record(
                 raise ProducerError("cutover-inactive-fallback-denied",
                                     fallback["override"]["reason"] or "override-absent")
             if require_cycle:
-                detail = "activation required before cycle issuance"
-                if root.name in ARTIFACT_ROOT_NAMES:
-                    selected = select_artifact_root(root.parent)
-                    if selected != root and is_activated_root(selected):
-                        active_path = os.path.realpath(selected).replace("\n", "\\n").replace("\r", "\\r")
-                        detail += f" (active artifact root: {active_path})"
-                raise ProducerError("cutover-inactive", detail)
-            alias_binding = None
-            if root.name == '.claude_reports':
-                try:
-                    existing, inode = _root_identity_for_begin(root)
-                    if existing is not None and inode is not None:
-                        alias_binding = existing, inode
-                except (OSError, artifact_lifecycle.LifecycleError):
-                    pass  # legacy work keeps its existing compatibility path
-            return {
-                "status": "legacy-compat", "layout": "legacy", "route_id": route["route_id"],
-                "reason": "cutover-inactive", "env": {"AGENT_ARTIFACT_ROOT": str(root)},
-                "legacy_fallback": fallback, _ROOT_ALIAS_BINDING: alias_binding,
-            }
+                if resume_only:
+                    raise ProducerError("producer-binding-required", "route-cycle-absent")
+                # Like the empty root above, this stays outside the admission lock: activate() takes it.
+                _open_root_with_records(root, route["route_id"], fallback, alloc, now)
+            else:
+                alias_binding = None
+                if root.name == '.claude_reports':
+                    try:
+                        existing, inode = _root_identity_for_begin(root)
+                        if existing is not None and inode is not None:
+                            alias_binding = existing, inode
+                    except (OSError, artifact_lifecycle.LifecycleError):
+                        pass  # legacy work keeps its existing compatibility path
+                return {
+                    "status": "legacy-compat", "layout": "legacy", "route_id": route["route_id"],
+                    "reason": "cutover-inactive", "env": {"AGENT_ARTIFACT_ROOT": str(root)},
+                    "legacy_fallback": fallback, _ROOT_ALIAS_BINDING: alias_binding,
+                }
         # A journal neither writes legacy buckets nor activates their cycle
         # cutover. The already admitted route owns this new record kind.
     # active, or just bootstrapped: fall through to the existing cycle path.
@@ -1520,11 +1626,17 @@ def _begin_cycle_record(
                    if campaign_reopen_event_id else {}),
                 **_campaign_degradation(bound_campaign),
             }
-        # The precheck refuses a duplicate copy before the first write; its
-        # scan of this campaign is handed to this begin's own index update below.
+        # Prepare outside the global lock. On re-entry all route, campaign and
+        # group decisions above are made again. A changed campaign is
+        # prepared again outside the lock; an unrelated index publication is
+        # handled by update_indexes' existing locked rescan fallback.
         prepared_index = None
         if campaign is not None:
-            prepared_index = artifact_locator.prepare_index_update(root, [campaign["campaign_id"]], hand_over=True)
+            if (_prepared_begin_index is None
+                    or _prepared_begin_index[0] != campaign):
+                raise _PrepareBeginIndex(campaign, artifact_locator._published_index(root),
+                                         campaign_reopen_event_id)
+            prepared_index = _prepared_begin_index[2]
         head = artifact_admission.load_index_head(root)
         index = artifact_admission.load_index(root) if head is None else None
         if campaign is None and campaign_key is None:
@@ -1661,6 +1773,44 @@ def _begin_cycle_record(
         artifact_admission._release_lock(root, lock_fd)
 
 
+def _begin_cycle_record(root: Path, **kwargs: Any) -> Dict[str, Any]:
+    """Repeat admission decisions if another writer published during the scan."""
+    prepared = None
+    reopen_event = None
+    root = Path(root).resolve()
+    while True:
+        try:
+            result = _begin_cycle_record_once(root, _prepared_begin_index=prepared, **kwargs)
+            if (reopen_event and result.get("campaign_id") == reopen_event[0]
+                    and not result.get("campaign_reopened")):
+                result.update(campaign_reopened=True, campaign_reopen_event_id=reopen_event[1])
+            return result
+        except _PrepareBeginIndex as needed:
+            if needed.reopen_event:
+                reopen_event = (needed.campaign["campaign_id"], needed.reopen_event)
+            try:
+                # Asked again because another start joined this campaign during the scan: that scan
+                # is kept and only what changed since is read (a full scan when it cannot be shown).
+                same = prepared is not None and prepared[0]["campaign_id"] == needed.campaign["campaign_id"]
+                update = artifact_locator.prepare_index_update(
+                    root, [needed.campaign["campaign_id"]], hand_over=True,
+                    prior=prepared[2].scans if same else None)
+            except (OSError, artifact_locator.LocatorError):
+                # A concurrent writer may have been between its record and
+                # publication while the unlocked scan was reading. Wait for
+                # it to finish before deciding whether this is a real error.
+                fd = artifact_admission._acquire_lock(root, artifact_admission.LOCK_TIMEOUT_DEFAULT)
+                try:
+                    changed = artifact_locator._published_index(root) != needed.index
+                finally:
+                    artifact_admission._release_lock(root, fd)
+                if changed:
+                    prepared = None
+                    continue
+                raise
+            prepared = (needed.campaign, needed.index, update)
+
+
 def _observe_after_begin(root: Path, result: Mapping[str, Any]) -> None:
     """§45 D-124: an owner `begin` has the cycles it builds on looked at (detached, once per interval).
 
@@ -1687,9 +1837,54 @@ def _observe_after_begin(root: Path, result: Mapping[str, Any]) -> None:
         pass
 
 
-def begin(root: Path, *, _reconcile: bool = True, _deliver_history: bool = True, **kwargs: Any) -> Dict[str, Any]:
+def _start_places_hold(root: Path, *, route_file: Path, campaign_id: Optional[str] = None,
+                       campaign_key: Optional[str] = None, parent_cycle_id: Optional[str] = None,
+                       **_other: Any) -> bool:
+    """§45 D-126: do the places this begin uses hold?
+
+    They are the cycle it resumes, the cycles it reads (the parent, the route's sealed input sources,
+    the request's first cycle) and the campaigns those and the new cycle sit in (`_places_hold`).
+    Read with no lock held; the decisions themselves are made again under the lock as before.  False,
+    also when this cannot be told, is for `reconcile_root` to look over the whole root first."""
+    try:
+        root = Path(root).resolve()
+        if not is_active(root):
+            return True  # nothing for a look to do
+        route = load_route(root, resolve_route_argument(root, Path(route_file)))
+        campaign_key = route.get("campaign_key", campaign_key)
+        parent_cycle_id = route.get("parent_cycle_id", parent_cycle_id)
+        resumed = route_cycle_for(root, route)
+        import artifact_request
+        grouping = artifact_request.binding_for_route(root, route)
+        wanted = [parent_cycle_id, grouping["cycle_id"] if grouping else None]
+        for node in route.get("nodes") or []:
+            sources = node.get("input_sources") or {}
+            wanted += [source.get("cycle_id") for source in sources.values()]
+        records = [resumed] + [read_cycle_record(root, item) for item in dict.fromkeys(wanted) if item]
+        campaigns = {campaign_id} if campaign_id else set()
+        key = campaign_key
+        if not (campaign_id or key or parent_cycle_id or resumed):
+            key = UNASSIGNED_KEY
+        if key and not campaign_id:
+            campaigns.update(row["campaign_id"] for row in _campaigns_by_key(root, key))
+        return _places_hold(root, campaigns, [record for record in records if record is not None])
+    except Exception:  # noqa: BLE001 -- what cannot be judged is looked over, never a refusal of its own
+        return False
+
+
+def _look_for_hand_changes(root: Path, **kwargs: Any) -> Optional[str]:
+    """§45 D-126: when a place this begin uses is not as recorded (moved, renamed, removed or copied
+    by hand, or the locator map is gone), look over the whole root before the cycle is begun.  The
+    look's status, or None when the places hold and nothing else was read."""
+    if _start_places_hold(root, **kwargs):
+        return None
+    return str(reconcile_root(root).get("status"))
+
+
+def begin(root: Path, *, _reconcile: bool = True, _deliver_history: bool = False, **kwargs: Any) -> Dict[str, Any]:
+    """`_deliver_history`: the caller looked over the root for this begin (`_look_for_hand_changes`)."""
     if _reconcile and kwargs.get("node_id") is None:
-        reconcile_root(root)  # §45 D-126: what was moved or removed by hand is found before a cycle is begun
+        _deliver_history = _look_for_hand_changes(root, **kwargs) is not None
     result = _begin_cycle_record(root, **kwargs)
     alias_binding = result.pop(_ROOT_ALIAS_BINDING, None)
     # This optional write uses the originally admitted path. Resolving again
@@ -1708,8 +1903,8 @@ def begin(root: Path, *, _reconcile: bool = True, _deliver_history: bool = True,
     if kwargs.get("node_id") is None and result.get("layout") == "cycle":
         _observe_after_begin(Path(root).resolve(), result)
         if not kwargs.get("resume_only") and _deliver_history:
-            # The same start's preparation handed waiting lines over seconds before (skipping the
-            # records its look had just seen with none); a line still waiting goes with the next trigger.
+            # The look just read every record, so only the waiting ones are opened again.  A begin
+            # that did not look leaves waiting lines to the next trigger (every checkpoint).
             deliver_pending_history(root)
     if result.get("title_updated"):
         # The existing publisher rereads the current open manifest under the

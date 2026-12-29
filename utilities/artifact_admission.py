@@ -33,13 +33,14 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import artifact_identity
 import atomic_publish
 import artifact_index
 import artifact_locator
 import artifact_manifest
+import artifact_manifest_copies
 import artifact_directory_bundle
 import dispatch_lock_order
 from artifact_identity import ADMISSION_REL, IdAllocator, RootIdentity
@@ -1691,30 +1692,16 @@ def _producer_cycle_ids(root: Path) -> frozenset:
                      if name.endswith(".json") and _CYCLE_ID_FILE_RE.match(name[:-5]))
 
 
-def _preserved_documents(root: Path, cycle_id: Any) -> List[Mapping[str, Any]]:
-    """The cycle's earlier published documents (§45 D-124), read-only."""
+def _preserved_documents(root: Path, cycle_id: Any, without: Any = None) -> Iterable[Mapping[str, Any]]:
+    """The cycle's earlier published documents (§45 D-124) but the revision `without`, in file-name order so
+    that a rebuild folds them the same way each time; read-only, and one in memory at a time."""
     if not isinstance(cycle_id, str) or not artifact_identity.is_well_formed(cycle_id, "cycle"):
         return []
-    try:
-        directory = Path(root) / _MANIFEST_SNAPSHOT_REL / cycle_id
-        names = sorted(os.listdir(str(directory)))
-    except OSError:
-        return []
-    documents = []
-    for name in names:
-        path = directory / name
-        if not name.endswith(".json") or path.is_symlink() or not path.is_file():
-            continue
-        try:
-            document = json.loads(path.read_bytes().decode("utf-8"))
-        except (OSError, ValueError, UnicodeError):
-            continue
-        if isinstance(document, dict) and document.get("manifest_revision_id") == name[:-5]:
-            documents.append(document)
-    return documents
+    return artifact_manifest_copies.Copies(
+        Path(root) / _MANIFEST_SNAPSHOT_REL / cycle_id, without=[without], by_name=True)
 
 
-def _retired_documents(root: Path) -> Dict[str, List[Mapping[str, Any]]]:
+def _retired_documents(root: Path) -> Dict[str, Iterable[Mapping[str, Any]]]:
     """The preserved documents of every cycle the root deleted (§45 D-126), by cycle ID.
 
     A deleted cycle has no current row, but its IDs stay owned: a rebuilt index folds these
@@ -1724,7 +1711,7 @@ def _retired_documents(root: Path) -> Dict[str, List[Mapping[str, Any]]]:
         names = sorted(os.listdir(str(directory)))
     except OSError:
         return {}
-    found: Dict[str, List[Mapping[str, Any]]] = {}
+    found: Dict[str, Iterable[Mapping[str, Any]]] = {}
     for name in names:
         if not name.endswith(".json"):
             continue
@@ -1751,7 +1738,7 @@ def _compute_rebuilt_index(
     known_by_cycle, known_by_path = _known_idempotency_keys(root)
     fallback_keys: List[str] = []
     items = []
-    preserved: Dict[str, List[Mapping[str, Any]]] = {}
+    preserved: Dict[str, Iterable[Mapping[str, Any]]] = {}
     if campaigns_dir.exists():
         for campaign_dir in sorted(campaigns_dir.iterdir(), key=lambda path: path.name):
             if campaign_dir.name.startswith(".") or campaign_dir.is_symlink() or not campaign_dir.is_dir():
@@ -1761,10 +1748,9 @@ def _compute_rebuilt_index(
                 if not manifest_path.is_file():
                     continue
                 document = json.loads(manifest_path.read_bytes().decode("utf-8"))
-                earlier = [old for old in _preserved_documents(
-                               root, (document.get("cycle") or {}).get("cycle_id")
-                               if isinstance(document.get("cycle"), dict) else None)
-                           if old.get("manifest_revision_id") != document.get("manifest_revision_id")]
+                earlier = _preserved_documents(
+                    root, (document.get("cycle") or {}).get("cycle_id")
+                    if isinstance(document.get("cycle"), dict) else None, document.get("manifest_revision_id"))
                 report = artifact_manifest.validate(document)
                 if not report.ok and earlier:
                     # A document the runtime refreshed after the close names

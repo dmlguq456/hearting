@@ -20,10 +20,12 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import time
 from typing import Callable, Mapping
+from dispatch_registry_cache import registry_file_lines
 from dispatch_attempt_policy import (
-    decide_attempt, SUCCESS_NOTES, committed_outcome, terminal_conflict_identity,
-    terminal_conflicts, terminal_conflict_pending,
+    decide_attempt, OPEN_STATES, REVIEW_BLOCKING_NOTE, SUCCESS_NOTES, committed_outcome,
+    terminal_conflict_identity, terminal_conflicts, terminal_conflict_pending,
 )
 from route_authority import RELAUNCH_STABLE_KEYS as _RELAUNCH_STABLE_KEYS
 
@@ -31,7 +33,7 @@ from dispatch_contract_base import (
     _cancellation_quiescence_receipt_record, _delivery_intent_values,
     _has_persisted_process_identity, _MODULE_ROOT, _updated_attempt_metadata,
     ATTEMPT_DESCENDANT_PROOF, GROUP_REAP_PROOF, attempt_row_never_started, DispatchContractError, end_with_test,
-    foreground_review_eligible, governance_environment, parse_registry_metadata,
+    foreground_review_eligible, governance_environment, line_may_hold, parse_registry_metadata,
     row_has_attempt, SealedForegroundOutcome,
 )
 
@@ -124,6 +126,38 @@ def _resolve_attempt_cleanup(jobs: Path, attempt_id: str, *, apply: bool = False
             "proof_source": proof.source, "receipt_digest": digest if changed else ""}
 
 
+def reap_watcher_state(metadata: Mapping[str, str]) -> str:
+    """A detached attempt's recorded post-exit watcher before its drain receipt: "" when the row
+    records none or holds the receipt, else "live", "unverifiable" or "lost" (gone or a zombie)."""
+    return "" if _detached_group_drain_receipt(metadata) else _reap_watcher_process(metadata)
+
+
+def _reap_watcher_process(metadata: Mapping[str, str]) -> str:
+    """The recorded post-exit watcher itself, receipt or not; "" when the row records none."""
+    if not (metadata.get("registered_worker") == "1" and metadata.get("launch_lifecycle") == "detached"
+            and metadata.get("reap_watch") == "post-exit"
+            and str(metadata.get("reap_watch_pid", "")).isdecimal() and int(metadata["reap_watch_pid"]) > 0):
+        return ""
+    visibility, _start, state = process_observation(int(metadata["reap_watch_pid"]))
+    return ("unverifiable" if visibility == "inaccessible"
+            else "live" if visibility == "present" and state != "Z" else "lost")
+
+
+def unwatched_end_proven(metadata: Mapping[str, str]) -> bool:
+    """Whether the attempt's process is proven gone and nobody is left to close its row.
+
+    A detached attempt is closed by its post-exit watcher and a foreground one by its
+    wrapper; while either may still do it, the row is theirs. A reboot ended both, whatever
+    process holds the watcher's recorded PID now.
+    """
+    proof = attempt_process_quiescence(dict(metadata))
+    if proof.state != "quiescent":
+        return False
+    return proof.reason == "host-reboot" or (
+        metadata.get("launch_lifecycle") == "detached"
+        and _reap_watcher_process(metadata) in {"", "lost"})
+
+
 def resolve_residue_drain(jobs: Path, attempt_id: str, *, apply: bool = False) -> dict[str, object]:
     """Repeat the existing drain observation after residue or a lost reap watcher."""
     try:
@@ -159,13 +193,8 @@ def _resolve_residue_drain(jobs: Path, attempt_id: str, *, apply: bool = False) 
         return {**result, "reason": "residue-open-row-required"}
     validate_attempt_metadata(metadata)
     residue = _tagged_residue_receipt(metadata)
-    lost_watcher = (metadata.get("registered_worker") == "1"
-                    and metadata.get("pid_scope") == "namespace-local"
-                    and metadata.get("launch_lifecycle") == "detached"
-                    and metadata.get("reap_watch") == "post-exit"
-                    and str(metadata.get("reap_watch_pid", "")).isdecimal()
-                    and int(metadata["reap_watch_pid"]) > 0
-                    and not _detached_group_drain_receipt(metadata))
+    watcher = reap_watcher_state(metadata) if metadata.get("pid_scope") == "namespace-local" else ""
+    lost_watcher = bool(watcher)
     if not residue and not lost_watcher:
         return {**result, "reason": "residue-receipt-absent"}
     if not residue:
@@ -192,10 +221,9 @@ def _resolve_residue_drain(jobs: Path, attempt_id: str, *, apply: bool = False) 
         if visibility == "present" and observed_start == start and process_state != "Z":
             return {**result, "state": "live", "reason": "governed-leader-live"}
     if lost_watcher and not residue:
-        watcher_visibility, _watcher_start, watcher_state = process_observation(int(metadata["reap_watch_pid"]))
-        if watcher_visibility == "inaccessible":
+        if watcher == "unverifiable":
             return {**result, "state": "unverifiable", "reason": "reap-watcher-unverifiable"}
-        if watcher_visibility == "present" and watcher_state != "Z":
+        if watcher == "live":
             return {**result, "state": "live", "reason": "reap-watcher-live"}
     group = process_group_observation(int(pgid))
     descendants = attempt_tagged_descendants(metadata)
@@ -253,9 +281,10 @@ def _retry_parent_matches(source, candidate, jobs, lines) -> bool:
 
     The parent follows the replacement lineage (``parent_attempt_succeeded``)
     on one route; across a verified continuation route each parent owner is
-    bound to its own route. Launch admission prepares these lineage and route
-    observations outside the registry lock, then pins their exact dependency
-    rows at commit.
+    bound to its own route, whether its row holds a launch binding or it runs
+    the route's own ``one-shot`` node. Launch admission prepares these lineage
+    and route observations outside the registry lock, then pins their exact
+    dependency rows at commit.
     """
     previous, current = source.get("parent_attempt_id"), candidate.get("parent_attempt_id")
     if previous == current:
@@ -269,7 +298,7 @@ def _retry_parent_matches(source, candidate, jobs, lines) -> bool:
     if not all(routes[0]) or not all(routes[1]) or not source.get("route_node"):
         return False
     from dispatch_replacement import _rows
-    from owner_route_binding import OwnerRouteBindingError, resolve_owner_route_lifecycle
+    from owner_route_binding import OwnerRouteBindingError, current_owner_route
     from route_authority import parent_attempt_succeeded
     rows = _rows(lines)
     try:
@@ -278,7 +307,7 @@ def _retry_parent_matches(source, candidate, jobs, lines) -> bool:
             if (owner.get("worker_type") != "owner" or owner.get("dispatch_depth") != "1"
                     or owner.get("registered_worker") != "1"):
                 return False
-            binding, _ = resolve_owner_route_lifecycle(
+            binding, _ = current_owner_route(
                 jobs, owner_attempt_id=parent, registry_rows=list(rows.values()))
             if binding is None or (binding.route_id, binding.route_hash) != route:
                 return False
@@ -512,7 +541,7 @@ def _close_attempt_row(
     lock_path = Path(f"{jobs}.lock")
     with lock_path.open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         for index, line in enumerate(lines):
             fields = line.split("\t")
             if len(fields) != 6 or fields[1] not in {"open", "running"}:
@@ -763,6 +792,44 @@ def reconcile_attempt_terminal(
     return outcome
 
 
+def _review_pass_used(lines: list[str], index: int, metadata: Mapping[str, str]) -> bool:
+    """Whether work already moved on from the PASS this review attempt published.
+
+    Its receipt was sealed for a parent session, its route or its parent has ended, or a stage
+    that depends on the review started after it. A gate read then is not read again, so the
+    reviewer's later FAIL stays a conflict that holds the gate and tells the parent.
+    """
+    if metadata.get("delivery_intent"):
+        return True
+    route_file = Path(metadata.get("route_file", ""))
+    marker = Path(metadata.get("completion_marker_history", ""))
+    try:
+        nodes = json.loads(route_file.read_text(encoding="utf-8"))["nodes"]
+        dependents = {str(node["id"]) for node in nodes
+                      if metadata.get("route_node") in (node.get("depends_on") or ())}
+        published = marker.stat().st_mtime_ns
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True  # unknown use: keep the held conflict
+    if route_file.with_name(route_file.stem + ".outcome.json").exists():
+        return True
+    for node_id in dependents:  # a stage its owner finished inline has a marker and no row
+        try:
+            if (marker.parent / f"{node_id}.json").stat().st_mtime_ns > published:
+                return True
+        except OSError:
+            continue
+    for position, line in enumerate(lines):
+        fields = line.split("\t")
+        if len(fields) != 6:
+            continue
+        row = parse_registry_metadata(fields[5])
+        if (row.get("attempt_id") == metadata.get("parent_attempt_id", "-") and fields[1] not in OPEN_STATES
+                or position > index and row.get("route_id") == metadata.get("route_id")
+                and row.get("route_node") in dependents):
+            return True
+    return False
+
+
 def _commit_attempt_terminal(
     jobs: Path,
     attempt_id: str,
@@ -816,23 +883,36 @@ def _commit_attempt_terminal(
             if (prior_outcome == next_outcome
                     and (not prior_class or not next_class or prior_class == next_class)):
                 return "already-terminal"
-            # A classifier is an evidence producer, not an authority that can
-            # rewrite another committed result (and its immutable receipt).
-            values = {
-                "terminal_conflict": "1",
-                "prior_terminal_note": metadata.get("note", ""),
-                "prior_classifier_source": metadata.get("classifier_source", ""),
-                "prior_failure_class": prior_class,
-                "conflicting_classifier_source": str(incoming.get("classifier_source", "")),
-                "conflicting_failure_class": next_class,
-                "conflicting_terminal_note": note,
-            }
-            conflicts = terminal_conflicts(metadata)
-            conflicts.setdefault(terminal_conflict_identity({**metadata, **values}), {
-                "note": note, "failure_class": next_class,
-                "classifier_source": str(incoming.get("classifier_source", "")),
-            })
-            values["terminal_conflicts_b64"] = base64.b64encode(json.dumps(conflicts, sort_keys=True).encode()).decode()
+            if (note == REVIEW_BLOCKING_NOTE and metadata.get("worker_type") == "review"
+                    and metadata.get("note") == "completed-marker"
+                    and not metadata.get("review_gate_closure") and not terminal_conflicts(metadata)
+                    and not _review_pass_used(lines, index, metadata)):
+                # The same reviewer's last word, not a second observer's: its FAIL is the result.
+                # The PASS it published first stays in `prior_*` and in its numbered marker.
+                values = {
+                    **{key: value for key, value in incoming.items() if value not in (None, "")},
+                    "note": note, "failure_class": next_class or "fail",
+                    "prior_terminal_note": metadata["note"], "prior_failure_class": prior_class,
+                    "prior_classifier_source": metadata.get("classifier_source", ""),
+                }
+            else:
+                # A classifier is an evidence producer, not an authority that can
+                # rewrite another committed result (and its immutable receipt).
+                values = {
+                    "terminal_conflict": "1",
+                    "prior_terminal_note": metadata.get("note", ""),
+                    "prior_classifier_source": metadata.get("classifier_source", ""),
+                    "prior_failure_class": prior_class,
+                    "conflicting_classifier_source": str(incoming.get("classifier_source", "")),
+                    "conflicting_failure_class": next_class,
+                    "conflicting_terminal_note": note,
+                }
+                conflicts = terminal_conflicts(metadata)
+                conflicts.setdefault(terminal_conflict_identity({**metadata, **values}), {
+                    "note": note, "failure_class": next_class,
+                    "classifier_source": str(incoming.get("classifier_source", "")),
+                })
+                values["terminal_conflicts_b64"] = base64.b64encode(json.dumps(conflicts, sort_keys=True).encode()).decode()
             fields[5] = _updated_attempt_metadata(fields[5], values, terminal=True)
             lines[index] = "\t".join(fields)
             _atomic_registry_replace(jobs, lines)
@@ -971,7 +1051,7 @@ def launch_reap_watch(
         # locked seal API.  Detached launches retain their historical None
         # fence and therefore need no registry read here.
         try:
-            lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = registry_file_lines(jobs)
         except OSError:
             lines = []
         matches = _foreground_row(lines, attempt_id)
@@ -995,6 +1075,9 @@ def launch_reap_watch(
                 "--pid", str(pid),
                 "--pid-start", pid_start,
                 "--pgid", str(pgid),
+                # 12-22: a worker opened to answer by a time (a discussion's temporary member) ends then.
+                *(("--run-until", watcher_env["AGENT_DISPATCH_RUN_UNTIL"])
+                  if re.fullmatch(r"\d{1,12}", watcher_env.get("AGENT_DISPATCH_RUN_UNTIL") or "") else ()),
             ],
             cwd="/",
             env=watcher_env,
@@ -1276,8 +1359,10 @@ def annotate_attempt_row(jobs: Path, attempt_id: str, values: dict[str, str]) ->
     ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6:
                 continue
@@ -1299,19 +1384,35 @@ def annotate_attempt_row_if(
     predicate: Callable[[list[str]], bool],
     *,
     statuses: frozenset[str] = frozenset({"open", "running"}),
+    lock_tries: int = 0,
 ) -> bool:
     """Compare-and-set mutable metadata on one exact attempt row.
 
     Only open rows are eligible by default. A caller that repairs missing
     post-exit evidence has to name a terminal status explicitly, because the row
     it needs to annotate is precisely the one an ordinary annotate would skip.
+    ``lock_tries`` is only for a value the row can do without (the worker
+    governor's last act): the lock is tried that many times 0.1 s apart and
+    nothing is written without it. Its row already exists, so the launch-time
+    writability check, which waits for the same lock, is not repeated, and
+    neither are that check's mode and permission refusals.
     """
 
     if not attempt_id:
         raise DispatchContractError("attempt-id-required")
-    ensure_global_registry_writable(jobs)
+    if not lock_tries:
+        ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        for left in range(lock_tries, 0, -1):
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if left == 1:
+                    return False
+                time.sleep(0.1)
+        else:  # no tries asked: wait like every other writer
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
         for index, line in enumerate(lines):
             fields = line.split("\t")

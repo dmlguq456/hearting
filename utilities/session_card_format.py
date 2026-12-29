@@ -49,7 +49,8 @@ def writing_guide(*, role: str = "", capability: str = "", cwd: str = "") -> str
     order = " > ".join(key.replace("_", " ") for key in rules["selection_order"])
     return (f"Core first, then only one module selected by {order}; "
             "if unknown, core only. No question or classification call. "
-            f"{hint}Modules ({modules}). Preserve dated quotes and PRD verbatim after the module. "
+            f"{hint}Modules ({modules}). Preserve the PRD location verbatim after the module; do not copy the user's words, "
+            "which are shown verbatim under the goal whenever the card is handed on. "
             "Keep unique restrictions and unresolved obligations; replace completed chronology "
             "with result/history references. Read the exact history source when a field refers to it. "
             + _catalog_guide(cwd))
@@ -84,6 +85,98 @@ def complete_lines(text: str, limit: int) -> str:
         out.append(line)
         used += size
     return "".join(out).rstrip("\r\n")
+
+
+def split_card_sections(text: str) -> list[tuple[str, str, str]]:
+    """`(key, title, raw)` chunks in order, raw keeping its heading line and
+    following lines joined by `\\n` (no stripping): the merge primitive for
+    edit mode, where untouched sections must survive byte-for-byte."""
+    rules = policy()
+    entries = rules["core"] + rules["preserved"] + rules["legacy"] + rules["modules"]
+    labels = {name.casefold(): f["id"] for f in entries
+              for name in [f["label"], f["id"], *f.get("aliases", [])]}
+    names = sorted(labels, key=len, reverse=True)
+    pattern = re.compile(r"^\s*(?:#{1,6}\s*)?(?:\*\*)?(?:\d+[.)]\s*)?(" +
+                         "|".join(re.escape(n) for n in names) +
+                         r")(?:\*\*)?(?:\s*[:：]\s*(.*)|\s*)$", re.I)
+    result: list[tuple[str, str, str]] = []
+    key, title, lines = "preamble", "", []
+    fence = ""
+    for line in text.splitlines():
+        marker = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if marker:
+            if not fence:
+                fence = marker[1]
+            elif marker[1][0] == fence[0] and len(marker[1]) >= len(fence):
+                fence = ""
+            lines.append(line)
+            continue
+        if fence:
+            lines.append(line)
+            continue
+        match = pattern.match(line)
+        heading = re.match(r"^#{1,2}\s+(.+)$", line)
+        if match or heading:
+            if lines or title:
+                result.append((key, title, "\n".join(lines)))
+            if match:
+                title = match[1]
+                key = labels[title.casefold()]
+            else:
+                key, title = "extra", heading[1]
+            lines = [line]
+        else:
+            lines.append(line)
+    if lines or title:
+        result.append((key, title, "\n".join(lines)))
+    return result
+
+
+def merge_card_sections(previous: str, partial: str) -> str:
+    """Edit mode: `partial`'s sections replace the matching sections of
+    `previous`; every other section keeps its previous bytes. Sections the
+    partial invents are inserted at their Card Format order position."""
+    rules = policy()
+    order = [f["id"] for f in rules["core"] + rules["preserved"] + rules["legacy"]
+             + rules["modules"]]
+    rank = {key: index for index, key in enumerate(order)}
+
+    def match_key(chunk):
+        key, title = chunk[0], chunk[1]
+        return (key, title if key == "extra" else "")
+
+    def has_body(chunk):
+        return any(line.strip() for line in chunk[2].splitlines()[1:]) or chunk[0] == "preamble" \
+            and bool(chunk[2].strip())
+
+    result = list(split_card_sections(previous))
+    index = {match_key(chunk): at for at, chunk in enumerate(result)}
+    for chunk in split_card_sections(partial):
+        if not has_body(chunk):
+            continue
+        found = index.get(match_key(chunk))
+        if found is not None:
+            result[found] = chunk
+            continue
+        at = len(result)
+        for i, existing in enumerate(result):
+            if rank.get(existing[0], len(order)) > rank.get(chunk[0], len(order)):
+                at = i
+                break
+        result.insert(at, chunk)
+        index = {match_key(c): i for i, c in enumerate(result)}
+    return "\n".join(raw for _key, _title, raw in result)
+
+
+def edit_field(text: str, field_id: str, edit) -> str:
+    """`text` with the lines of the first `field_id` section (heading first) rewritten by
+    `edit(lines)`. Every other section keeps its bytes; a card without the field is unchanged."""
+    chunks = split_card_sections(text)
+    for at, (key, title, raw) in enumerate(chunks):
+        if key == field_id:
+            chunks[at] = (key, title, "\n".join(edit(raw.split("\n"))))
+            return "\n".join(chunk[2] for chunk in chunks)
+    return text
 
 
 def _sections(text: str) -> list[tuple[str, str, str]]:

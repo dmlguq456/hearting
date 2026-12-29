@@ -316,7 +316,7 @@ class LifecycleRunnerProcessTest(unittest.TestCase):
                 os.close(control_read)
                 peer_steward.native_agent = self.endpoint.wrap(peer_steward.native_agent)
                 if reconcile_barrier is not None:
-                    entered, release, snapshot_rows = reconcile_barrier
+                    entered, release, snapshot_rows, answered, answer_read = reconcile_barrier
                     original_reconcile = peer_steward._reconcile_external_obligations
 
                     def gated_reconcile(*args, **kwargs):
@@ -336,6 +336,19 @@ class LifecycleRunnerProcessTest(unittest.TestCase):
                         return result
 
                     peer_steward._reconcile_external_obligations = gated_reconcile
+                    original_publish = shared_readiness.publish_watch_transition
+
+                    def held_publish(*args, **kwargs):
+                        # The woken observer settles and deletes this response, so the
+                        # wake that follows waits until the test has read it.
+                        changed = original_publish(*args, **kwargs)
+                        if args[4].get("state") == "ready" and not answered.is_set():
+                            answered.set()
+                            if not answer_read.wait(20):
+                                raise TimeoutError("runner response barrier was not released")
+                        return changed
+
+                    shared_readiness.publish_watch_transition = held_publish
                 code = peer_steward.cmd_obligation_runner(SimpleNamespace(
                     lock_fd=self.runner_lock_fd, state_root=self.state_root,
                     service_current=None))
@@ -481,8 +494,12 @@ class LifecycleRunnerProcessTest(unittest.TestCase):
         entered = context.Event()
         release = context.Event()
         snapshot_rows = context.Queue()
+        answered = context.Event()
+        answer_read = context.Event()
         self.addCleanup(release.set)
-        self._start_runner(reconcile_barrier=(entered, release, snapshot_rows))
+        self.addCleanup(answer_read.set)
+        self._start_runner(reconcile_barrier=(
+            entered, release, snapshot_rows, answered, answer_read))
         self.assertTrue(entered.wait(10),
                         "normal runner did not reach the controlled readiness boundary")
         snapshot_row = snapshot_rows.get(timeout=2)
@@ -531,9 +548,11 @@ class LifecycleRunnerProcessTest(unittest.TestCase):
             response.update(result=current, raw=raw)
             return True
 
-        self._wait_until(ready_response_exists,
-                         "normal runner did not publish the current token's ready response",
-                         timeout=10)
+        self.assertTrue(answered.wait(10) and ready_response_exists(),
+                        "normal runner did not publish the current token's ready response")
+        self.assertTrue(shared_readiness.consumer_is_current(
+            {"consumer": observed["request"]["consumer"]}))
+        answer_read.set()
         try:
             self._wait_until(lambda: paths.receipt.exists(),
                              "current response was published but the same detached observer was not woken",
@@ -588,8 +607,6 @@ class LifecycleRunnerProcessTest(unittest.TestCase):
         self.assertTrue(shared_readiness._generation_current(
             response["raw"].get("generation")))
         self.assertEqual(current_watcher, observed["request"]["consumer"])
-        self.assertTrue(shared_readiness.consumer_is_current(
-            {"consumer": observed["request"]["consumer"]}))
         self.assertEqual(original_native_wait["state"], "result")
         self.assertEqual(self._herdr_calls(), [], "a watch recovery must never reach Herdr")
 

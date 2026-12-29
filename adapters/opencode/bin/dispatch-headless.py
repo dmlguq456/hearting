@@ -360,10 +360,10 @@ def _fit_to_catalog(args: argparse.Namespace, selected: dict[str, str]) -> dict[
     completed = model != original_model
     if completed:
         selected = {**selected, "model": model}
-        # A launch-time path that exempted the original (route-sealed `top`,
-        # frame pin) keeps its exemption; every other path is checked again
-        # against the full id.
+        # Completing a provider-less id preserves the model a route pins.
+        # An automatic selection or capacity override is checked against the full id.
         if not (args.model_profile == TOP_PROFILE
+                or (selected["source"] == "pin" and args.registered_worker)
                 or (selected.get("pin_status") == "applied"
                     and route_authority.pin_target(args.worker_type) == "frame")):
             _require_headless_model(model, selected["source"])
@@ -880,7 +880,6 @@ def initialize_supervised_owner_input(args: argparse.Namespace, jobs: Path) -> N
 def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -> str:
     prompt_path, log_path = Path(frame_repository.native_path(prompt_path)), Path(frame_repository.native_path(log_path))
     settings = args.resolved_model_settings
-    standalone = settings.get("context_window_execution_mode") == "standalone"
     if _supervised_owner(args):
         lease = (supervisor_lease_path(args.jobs_path, args.attempt_id) if args.attempt_id
                  else dispatch_state_root(args.jobs_path) / "supervisor-state" / "preview-only.lease")
@@ -895,8 +894,6 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         if route:
             cmd += ["--route-file", route[0], "--route-id", route[1], "--route-hash", route[2]]
         cmd += ["--opencode-agent", args.agent]
-        if standalone:
-            cmd.append("--opencode-standalone")
         if args.resolved_model_settings["source"] != "inherit":
             cmd += ["--model", args.resolved_model_settings["model"],
                     "--variant", args.resolved_model_settings["variant"]]
@@ -909,18 +906,21 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         model=(settings["model"] if settings["source"] != "inherit" else None),
         variant=(settings["variant"] if settings["source"] != "inherit" else None),
         title=title,
-        standalone=standalone,
         session=(getattr(args, "session_plan", None).session_id
                  if getattr(args, "session_plan", None) is not None
                  and args.session_plan.kind == "resumed" else None),
     )
-    prompt_arg = f'"$(cat -- {shlex.quote(os.path.abspath(prompt_path))})"'
+    # The prompt rides stdin, not an argv slot: `opencode run` with no message
+    # reads stdin as the message, and a single argv string dies at the kernel's
+    # 128 KiB per-string limit — a long task text failed to launch at all
+    # (measured failing band ~103-153 KB).
     # V2 dropped `--dir`: the worker's Location is its process cwd, and a worker left
     # in the caller's directory edits there and sees the worktree as an outside path.
     enter = (f"cd -- {shlex.quote(frame_repository.native_worktree(args.worktree))} && "
              if args.worktree and "--dir" not in cmd else "")
     log = shlex.quote(os.path.abspath(log_path))
-    run = enter + " ".join(shlex.quote(x) for x in cmd) + f" {prompt_arg} >> {log} 2>&1"
+    run = (enter + " ".join(shlex.quote(x) for x in cmd)
+           + f" < {shlex.quote(os.path.abspath(prompt_path))} >> {log} 2>&1")
     if not opencode_runtime.is_v2():
         return run
     # V2 ends its stream at the final text with no stop event; close the run with the
@@ -1108,7 +1108,7 @@ def main(argv: list[str]) -> int:
         args.artifact_root = resolve_artifact_root(args.worktree)
         args.runtime_dir = WRAPPER_COMMON.prepare_runtime_root(
             args.artifact_root, repository_kind=args.repository_kind, source_root=args.worktree)
-        args.raw_data_dir = WRAPPER_COMMON.prepare_raw_data_root(
+        args.raw_data_dir, args.raw_data_source = WRAPPER_COMMON.prepare_raw_data_root_with_source(
             args.artifact_root, args.runtime_dir, source_root=args.worktree)
         args.report_bundle_root = resolve_report_bundle_root(args.route_file, args.route_node)
         args.opencode_config_content = scoped_external_directory_config(
@@ -1371,14 +1371,27 @@ def main(argv: list[str]) -> int:
                     )
                 args.opencode_config_base_content = permission_base
         except opencode_context.OpenCodeContextError as exc:
-            annotate_attempt_row(jobs, args.attempt_id, {"launch_outcome": "never-launched"})
+            # The row's note names which: a runtime that gave no answer in time is not a model without a limit.
+            reason = ("opencode-runtime-inspection-failed"
+                      if isinstance(exc, opencode_context.OpenCodeInspectionUnavailable)
+                      else "opencode-context-limit-unavailable")
+            # Keep the failure's own words and the preparation step that was
+            # running (version/before/after, stamped by the preparation flow
+            # itself) on the row, not only in this stdout receipt: without
+            # them the next investigation cannot tell a stall from an exit
+            # or a missing model. One line, bounded: the row is a
+            # comma-joined, tab-delimited registry line.
+            annotation = {
+                "launch_outcome": "never-launched",
+                "detail": " ".join(str(exc).split())[:512],
+            }
+            stage = getattr(exc, "stage", None)
+            if stage:
+                annotation["inspection_stage"] = stage
+            annotate_attempt_row(jobs, args.attempt_id, annotation)
             cancel_governor_reservation(governor, governor_root, reservation_token)
-            close_job_row(
-                jobs, args.slug, args.worktree,
-                "opencode-context-limit-unavailable", "", args.attempt_id,
-            )
-            return fail("opencode-context-limit-unavailable", 69,
-                        detail=str(exc), attempt_id=args.attempt_id, child_spawned="0")
+            close_job_row(jobs, args.slug, args.worktree, reason, "", args.attempt_id)
+            return fail(reason, 69, detail=str(exc), attempt_id=args.attempt_id, child_spawned="0")
         if (context_capture.get("variant_fit_from") is not None
                 and context_capture.get("variant") != args.resolved_model_settings.get("variant")):
             # The launch snapshot saw a different variant set than the resolver

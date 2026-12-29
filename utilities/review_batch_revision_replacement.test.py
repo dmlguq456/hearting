@@ -10,11 +10,17 @@ class RevisionBatchCLI(RevisionBatchFixture):
     def test_death_partial_replacement_then_revision_and_cap_replay(self):
         self._case_test_death_partial_replacement_then_revision_and_cap_replay()
 
+    def test_review_group_continues_once_then_stops_at_the_verdictless_bound(self):
+        self._case_test_review_group_continues_once_then_stops_at_the_verdictless_bound()
+
     def test_r2_unknown_deferred_and_verdictless_bound_are_atomic(self):
         self._case_test_r2_unknown_deferred_and_verdictless_bound_are_atomic()
 
     def test_terminal_no_start_reuses_group_start_for_the_exact_gap(self):
         self._case_test_terminal_no_start_reuses_group_start_for_the_exact_gap()
+
+    def test_a_real_group_gap_puts_its_start_before_the_inspection(self):
+        self._case_test_a_real_group_gap_puts_its_start_before_the_inspection()
 
 if __name__ == "__main__":
     unittest.main()

@@ -840,13 +840,21 @@ def route_scope_note(interview: dict, question_id, label) -> str:
         return ""
     proposal = (field.get("by_option") or {}).get(label)
     legs = proposal.get("legs") if isinstance(proposal, dict) else None
-    if not isinstance(legs, list) or len(legs) < 2:
+    if not isinstance(legs, list):
+        return ""
+    later = [item for item in (proposal.get("later") or []) if isinstance(item, str)]
+    if len(legs) < 2 and not later:
         return ""
     try:
         import work_intent
         translate = work_intent.ui_translator()
-        return translate("frame.route_scope_report" if proposal.get("execution_scope") == "report"
-                         else "frame.route_scope_complete", legs=len(legs))
+        notes = []
+        if len(legs) >= 2:
+            notes.append(translate("frame.route_scope_report" if proposal.get("execution_scope") == "report"
+                                   else "frame.route_scope_complete", legs=len(legs)))
+        if later:
+            notes.append(translate("frame.route_later", items="; ".join(later)))
+        return " ".join(notes)
     except Exception:  # noqa: BLE001 -- the catalog is optional here; the card stands without the line
         return ""
 
@@ -1099,6 +1107,9 @@ def _route_lines(interview: dict, answers: dict, scope: dict) -> list[str]:
     fields = _answer_fields(interview, answers)
     lines += _proposal_conflicts(proposal.get("summary"), fields)
     lines.append(f"Execution scope: {proposal.get('execution_scope', 'complete')}")
+    outside = [item for item in (proposal.get("later") or []) if isinstance(item, str)]
+    if outside:
+        lines.append("Outside this plan (no leg starts these): " + "; ".join(_inline(item) for item in outside))
     for index, leg in enumerate(proposal.get("legs") or []):
         graph = ",".join(leg.get("graph") or []) or "whole recipe"
         size = f" (size {leg['size']})" if leg.get("size") else ""

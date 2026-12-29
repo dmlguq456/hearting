@@ -77,9 +77,7 @@ class ViewerByteTrace(unittest.TestCase):
                         if event.get("type") == "key" and event.get("key") == "q":
                             continue
                         frame = draw(vm, state, case["cols"], 45, beat=1)
-                        tabs = tuple(hit.action[1] for hit in frame.hits
-                                      if hit.action[:1] == ("tab",))
-                        state, effects = reduce(state, {**event, "tabs": tabs, "order": order}, frame)
+                        state, effects = reduce(state, {**event, "order": order}, frame)
                         projection = _nav_projection(state)
                         expected = expected_by_state.get(projection)
                         context = f"step={event_step} chunk={chunk_index} event={event!r}"

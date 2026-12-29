@@ -548,7 +548,7 @@ def _load_outcome_uncached(path):
 
 
 _ROUTE_HEADERS = {}
-_ROUTE_HEADER_LIMIT = 2048
+_ROUTE_HEADER_LIMIT = 16384
 
 
 def _route_header(route_file):

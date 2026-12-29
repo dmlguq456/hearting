@@ -4,6 +4,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import importlib.util
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,37 @@ from fleet.collectors import codex
 
 # Resolved once: a fixture may narrow PATH while a test runs.
 NODE = shutil.which('node') or 'node'
+
+
+HELP = '  ← for agents · ? for shortcuts'
+
+
+def wrapped(text, width, rows):
+    """``text`` as Codex 0.177.4 wraps a status line: at a blank or after a hyphen, the last row cut with `…`."""
+    lines, row = [], ''
+    for piece in re.findall(r'[^\s-]*-|[^\s-]+\s*|\s+', text):
+        if row and len((row + piece).rstrip()) > width:
+            lines.append(row.rstrip())
+            row = piece.lstrip()
+        else:
+            row += piece
+    lines.append(row.rstrip())
+    return lines if len(lines) <= rows else [*lines[:rows - 1], lines[rows - 1] + '…']
+
+
+def codex_screen(status, width, *, draft='', more=(), notice=False, busy=False, ruled=False):
+    """One whole Codex 0.177.4 screen: a draft takes the help away, and what notices leave free the status line fills.
+
+    ``busy``: under a running turn a draft shows the key that queues it. ``ruled``: a terminal that names no
+    background color gets a line around the composer, not an empty row."""
+    edge = '─' * width if ruled else ''
+    narrow = width < 64
+    last = '  tab to queue message' * busy if draft else '  ← for agents' if narrow else HELP
+    if notice:
+        last += ('⚠ 2 · f2' if narrow and last else '⚠ 2 warnings · f2 to view').rjust(width - 1 - len(last))
+    rows = wrapped(status, width - 2, 3 if last else 4) if status else []
+    return ['• transcript', edge, '› ' + (draft or 'Ask Codex to do anything'), *('  ' + row for row in more), edge,
+            *('  ' + row for row in rows), *([last] if last or len(rows) < 4 else [])]
 
 
 class ResumedSelectionTests(unittest.TestCase):
@@ -139,7 +171,8 @@ class ResumedSelectionTests(unittest.TestCase):
         self.select_resumed()
         first = self.observe(self.fx.binding, 'native-selection')
         repaint = dict(ok=True, native_frame={**first['native_frame'], 'revision': 10})
-        for native, expected in ((None, False), (self.old, False), (self.resumed, True)):
+        # No native proof observed after a repaint is unknown (None), not a proved change.
+        for native, expected in ((None, None), (self.old, False), (self.resumed, True)):
             self.fx.selected = native
             with self.subTest(native=native), \
                     mock.patch.object(shell, 'control', side_effect=[first, repaint]):
@@ -169,6 +202,83 @@ class ResumedSelectionTests(unittest.TestCase):
             self.assertFalse(shell.answer_attachment_current(self.fx.binding))
         self.fx.selected = self.old  # Independent, current native proof conflicts.
         self.assertFalse(shell.answer_attachment_current(self.fx.binding))
+
+    def test_an_unselected_seat_answers_for_the_thread_its_native_shows(self):
+        # A new Codex before its first message: the host published its seat as '-' (12-13),
+        # and the first input asks this seat's native for the thread it is on.
+        seat = {**self.fx.binding, 'sid': '-'}
+        self.assertTrue(shell.publish_binding(seat))
+        pid, birth = seat['native_pid'], seat['native_start']
+        self.assertIs(shell._codex_current_root(pid, birth, self.resumed), True)
+        self.assertIs(shell._codex_current_root(pid, birth, self.old), False)
+        self.frame_sid = self.old  # the footer shows another thread: proved, not guessed
+        self.assertIs(shell._codex_current_root(pid, birth, self.resumed), False)
+        # A footer with no thread-id: the native's own proof decides, as with no seat at all.
+        plain = dict(ok=True, native_frame=dict(revision=9, epoch=12, lines=['›', 'custom status', '? for shortcuts']))
+        for native, expected in ((self.resumed, True), (None, None), (self.old, False)):
+            self.fx.selected = native
+            with self.subTest(native=native), mock.patch.object(shell, 'control', return_value=plain):
+                self.assertIs(shell._codex_current_root(pid, birth, self.resumed), expected)
+        # A frame the host could not judge (12-14 review): it names no root, so it refuses
+        # nothing for a seat that claims none; the native's own proof decides.
+        invalid = dict(ok=True, native_frame=dict(revision=9, epoch=12, lines=[], invalid=True))
+        for native, expected in ((self.resumed, True), (None, None), (self.old, False)):
+            self.fx.selected = native
+            with self.subTest(frame='invalid', native=native), mock.patch.object(shell, 'control', return_value=invalid):
+                self.assertIs(shell._codex_current_root(pid, birth, self.resumed), expected)
+
+    def test_an_unjudged_frame_at_the_first_start_hook_does_not_keep_the_seat_unselected(self):
+        # A shared daemon's first start hook of a new Codex is checked against the seat it has
+        # then ('-'). Before 12-14 an invalid frame refused that start, so the seat stayed '-'
+        # until a later start or selection; now the native's own proof of the thread admits it.
+        import session_tidy
+        daemon = (os.getpid(), 0, 0, 0, 0, shell.process(os.getpid())['start'])
+        invalid = dict(ok=True, native_frame=dict(revision=9, epoch=12, lines=[], invalid=True))
+
+        def owner():
+            with mock.patch.object(pane_ownership, '_caller_runtime', return_value=(daemon, True)), \
+                 mock.patch.object(codex, 'process_for_thread',
+                                   side_effect=lambda sid, **_kw: self.member if sid == self.resumed else None), \
+                 mock.patch.object(session_tidy, 'is_worker', return_value=False), \
+                 mock.patch.object(shell, 'control', return_value=invalid):
+                return shell._lifecycle_owner('codex', self.resumed, {})
+
+        self.assertTrue(shell.publish_binding({**self.fx.binding, 'sid': '-'}))
+        for native, admitted in ((self.resumed, True), (None, False), (self.old, False)):
+            self.fx.selected = native
+            with self.subTest(seat='-', native=native):
+                found = owner()
+                self.assertEqual(found is not None, admitted)
+                if found:
+                    self.assertEqual(found[0]['pid'], self.fx.binding['native_pid'])
+        # A selected seat keeps the footer's protection: the same frame still refuses.
+        self.assertTrue(shell.publish_binding(self.fx.binding))
+        self.fx.selected = self.resumed
+        self.assertIsNone(owner())
+
+    def test_a_narrow_window_answers_as_a_wide_one(self):
+        # The frames are the host's own, from screens as a narrow Codex window draws them.
+        pid, birth = self.fx.binding['native_pid'], self.fx.binding['native_start']
+        line = f'{self.resumed} · {self.resumed} · sample-branch-with-a-long-name-0101 · Context 3% used · sample-model high'
+        menu = ['  Where should the new conversation run?', '  1. Use current Git worktree', '› 2. Create new Git worktree',
+                '                               a separate checkout', '                               elsewhere', '  enter select · esc back']
+        screens = {'wrapped': codex_screen(line, 56), 'wrapped under a draft': codex_screen(line, 56, draft='not sent'),
+                   'unread': codex_screen(line, 56, draft='not sent', more=['second row']),
+                   'no status line': codex_screen('', 56), 'menu': ['', *menu]}
+        frames = dict(zip(screens, FooterReaderParityTests.host_frames(self, list(screens.values()))))
+        resumed, old = self.resumed, self.old
+        for name, native, sid, expected in (
+                ('wrapped', None, resumed, True), ('wrapped', None, old, False), ('wrapped', old, old, False),
+                ('wrapped under a draft', None, resumed, True), ('wrapped under a draft', None, old, False),
+                # Not read: the native's own proof stands, and with none nothing is confirmed.
+                ('unread', resumed, resumed, True), ('unread', old, resumed, False), ('unread', None, resumed, None),
+                ('no status line', resumed, resumed, True), ('no status line', None, resumed, None),
+                # A standing menu refuses whatever the native proves.
+                ('menu', resumed, resumed, False), ('menu', None, resumed, False)):
+            self.fx.selected = native
+            with self.subTest(screen=name, native=native, sid=sid), \
+                    mock.patch.object(shell, 'control', return_value=dict(ok=True, native_frame=frames[name])):
+                self.assertIs(shell._codex_current_root(pid, birth, sid), expected)
 
     def test_existing_unique_native_proof_does_not_require_the_new_optional_surface(self):
         self.fx.selected = self.old
@@ -200,9 +310,10 @@ function context(extra=[]){
  a.equal(seen.ok,true);a.equal(seen.native_frame.revision,9);
  a.deepEqual(Array.from(seen.native_frame.lines),['›',A+' · Context 10% used','? for shortcuts']);
  a.equal(JSON.stringify(seen).includes('PRIVATE HUMAN DRAFT'),false);
- for(const body of ['PRIVATE_CONTINUATION_SENTINEL','Where should the new conversation run?']){
+ // Only a standing menu refuses; a draft's own row is a screen not read. Neither row is returned.
+ for(const [body,refused] of [['PRIVATE_CONTINUATION_SENTINEL',undefined],['Where should the new conversation run?',true]]){
   const hidden=await context([body]).request({op:'native-selection',sid:B});
-  a.equal(hidden.native_frame.invalid,true);a.equal(hidden.native_frame.lines.length,0);
+  a.equal(hidden.native_frame.invalid,refused);a.equal(hidden.native_frame.lines.length,0);
   a.equal(JSON.stringify(hidden).includes(body),false);
  }
  a.equal((await c.request({op:'native-selection',sid:A})).ok,false);
@@ -263,13 +374,13 @@ const fs=require('node:fs'),vm=require('node:vm'),a=require('node:assert/strict'
 const source=fs.readFileSync(process.argv[1],'utf8');
 const begin=source.indexOf('async function lifecycle(req)');
 const body=source.slice(begin,source.indexOf('async function request(req)',begin));
-const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+source.slice(source.indexOf('async function refreshReadiness()'),source.indexOf('function observeReport(data)'));
+const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(source.match(/^const CURSOR_KEY=.*;$/m)||[''])[0]+'\n'+(source.match(/^const MOUSE_KEY=.*/m)||[''])[0]+'\n'+source.slice(source.indexOf('async function refreshReadiness()'),source.indexOf('function observeReport(data)'));
 const row={pid:10,start:'s'},noop=()=>{};
 const c={performance,processRow:()=>row,rootNative:{pid:10,start:'s'},descends:()=>true,sameTerminal:()=>true,token:'t',harness:'claude',sequence:0,
  nativeFooter:null,paintedCommon:[],nativeContext:undefined,sid:'',nativeSelected:{},displayValues:{},panelModel:{},panelSections:undefined,panelLines:[],
  projectionKey:'',footer:'',footerSegments:[],routeDetail:false,routeScroll:0,selection:0,native:null,state:'unknown',nativeTurn:'',turnMark:0,
- seenTurn:null,turnRecord:'',formSeen:false,eventMark:0,clock:0,empty:false,submitted:-1,lastEnter:-1,typed:0,KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},block:{leave:noop,update:noop},publishNativeDisplay:noop,
- queueDisplay:noop,currentDelivery:null,releaseHeld:noop,setImmediate:noop,projection:noop,heldStop:noop,resetLatency:noop,
+ seenTurn:null,turnRecord:'',formSeen:false,eventMark:0,clock:0,empty:false,submitted:-1,lastEnter:-1,stoppedAt:0,typed:0,edited:0,retireKeys:new Set(),moused:0,composer:require(require('node:path').join(process.argv[1],'../composer-keys.cjs'))(),composerCaret:()=>({}),typedRevision:-1,LONE_ESC_MS:100,KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},block:{leave:noop,update:noop},publishNativeDisplay:noop,
+ queueDisplay:noop,scheduled:0,schedule:()=>{c.scheduled++;},currentDelivery:null,releaseHeld:noop,setImmediate:noop,projection:noop,heldStop:noop,resetLatency:noop,
  epoch:0,nativeEpoch:0,unselected:null,routePopup:null,routePage:0,upgradeNote:'',keyTail:'',paste:false,relay:false,screenRevision:0,screenSnapshot:()=>'',queueProjection:noop,
  source:op=>Promise.resolve(op==='readiness'?{ok:true,ready:true}:{})};
 vm.createContext(c);vm.runInContext(body+input,c);
@@ -283,8 +394,10 @@ const observed=()=>{
 const start=(sid,how,harness='claude',event='start')=>{c.harness=harness;return c.lifecycle({token:'t',harness,pid:10,start:'s',sid,seq:++seq,event,...(how?{source:how}:{})});};
 (async()=>{
  a.equal((await start('A','startup')).ok,true);observed();
+ // A start or selection schedules the frame that reads the screen (the context row) at once.
+ a.equal(c.scheduled,1,'a start schedules a frame');
  c.routePopup={sid:'A'};
- a.equal((await start('B','clear')).ok,true);
+ a.equal((await start('B','clear')).ok,true);a.equal(c.scheduled,2,'a select schedules a frame');
  a.equal(c.routePopup,null,"another session's popup rows are not kept");
  a.deepEqual(plain(c.nativeSelected),{model:'Opus 5.5',effort:'xhigh'});
  a.deepEqual(plain(c.displayValues),{model:'Opus 5.5',effort:'xhigh'},'its context starts empty');
@@ -308,6 +421,42 @@ const start=(sid,how,harness='claude',event='start')=>{c.harness=harness;return 
                                 text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_preselect_pane_reads_its_composer_like_a_selected_seat(self):
+        # A pane with no SID yet (selection pending) is read through the same
+        # readiness path: an empty composer reads empty, a draft does not, and
+        # no reading at all stays on the safe not-empty side.
+        script = r"""
+const fs=require('node:fs'),vm=require('node:vm'),a=require('node:assert/strict');
+const source=fs.readFileSync(process.argv[1],'utf8');
+const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(source.match(/^const CURSOR_KEY=.*;$/m)||[''])[0]+'\n'+(source.match(/^const MOUSE_KEY=.*/m)||[''])[0]+'\n'+source.slice(source.indexOf('async function refreshReadiness()'),source.indexOf('function observeReport(data)'));
+let reply={ok:true,ready:true},calls=0;
+const c={performance,harness:'opencode',sid:'',state:'idle',sequence:0,selection:0,epoch:0,screenRevision:0,
+ nativeEpoch:0,submitted:-1,lastEnter:-1,stoppedAt:0,typed:0,edited:0,retireKeys:new Set(),moused:0,keyRevision:0,keyAt:0,keyTail:'',paste:false,relay:false,
+ composer:require(require('node:path').join(process.argv[1],'../composer-keys.cjs'))(),composerCaret:()=>({}),typedRevision:-1,LONE_ESC_MS:100,
+ currentDelivery:null,empty:false,lastHold:'',KEY_QUIET_MS:2000,HOLD_OF:{},screenSnapshot:()=>'',
+ queueDisplay:()=>{},queueProjection:()=>{},source:op=>{calls++;return Promise.resolve(op==='readiness'?reply:{});}};
+vm.createContext(c);vm.runInContext(input,c);
+(async()=>{
+ a.equal(c.sid,'');
+ await c.refreshReadiness();
+ a.equal(calls,1,'a preselect pane asks for a readiness reading');
+ a.equal(c.empty,true,'an empty preselect composer reads empty');
+ reply={ok:true,ready:false,reason:'draft'};
+ await c.refreshReadiness();
+ a.equal(c.empty,false,'a drafted preselect composer does not read empty');
+ reply={ok:false,reason:'unavailable'};
+ a.equal(await c.refreshReadiness(),'unavailable');
+ a.equal(c.empty,false,'no reading keeps the safe not-empty side');
+ c.observeInput(Buffer.from('x'));
+ await c.refreshReadiness();
+ a.equal(c.empty,false,'keys typed before any select are not settled empty');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        result = subprocess.run(['node', '-e', script, str(ROOT / 'utilities/session-shell/host.cjs')],
+                                text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class ShownStateOrderTests(unittest.TestCase):
     def test_event_orders_draw_the_natives_own_state(self):
         # Review RV-PR1560 R1-R3, R5: host.cjs's own shownState/noteTurn/readTurnRecord/
@@ -318,7 +467,7 @@ const fs=require('node:fs'),a=require('node:assert/strict');
 const src=fs.readFileSync(process.argv[1],'utf8');
 const block=src.slice(src.indexOf("let nativeTurn = ''"),src.indexOf('let nativeEpoch = 0'));
 function world(h){
-  return new Function('uid',`
+  return new Function('uid','processRows',`
   let harness=${JSON.stringify(h)},state='unknown',sid='s1',relay=false,ended=false,selection=0,screenRevision=0;
   function queueDisplay(){}function schedule(){}function screenSnapshot(){return 'snap'+screenRevision;}
   let reply=null;async function source(op,x){return reply(op,x);}
@@ -332,7 +481,8 @@ function world(h){
     eventMark=++clock;if(state==='blocked'&&was!=='blocked')formSeen=false;}
   const record=fields=>{current={pid:1,procStart:'7',sessionId:'s1',...fields};readTurnRecord();};
   return {hook,record,reading:turn=>noteTurn(turn,++clock),shown:()=>shownState(),observeForm,setReply:f=>{reply=f;},
-    bump:()=>{screenRevision++;},get state(){return state;}};`)(process.getuid());
+    bump:()=>{screenRevision++;},get state(){return state;}};`)(process.getuid(),
+    require(require('node:path').join(require('node:path').dirname(process.argv[1]),'process-row.cjs')));
 }
 const tick=()=>new Promise(r=>setTimeout(r,5));
 (async()=>{
@@ -498,6 +648,114 @@ console.log(JSON.stringify(screens.map(lines=>{
         self.assertEqual(len(screens), 2 * 4 * (7 ** 2 + 7 ** 3 + 7 ** 4))
         self.assertGreater(accepted, len(screens) // 4)
         self.assertEqual(mismatched, [])
+
+
+class WrappedFooterTests(unittest.TestCase):
+    """A status line wider than its window: both readers judge the one line its rows were wrapped from."""
+    T = '0a1b2c3d-1111-7222-8333-444455556666'
+    OTHER = '0a1b2c3d-1111-7222-8333-777788889999'
+    TAIL = 'sample-branch-with-a-long-name-0101 · Context 3% used · sample-model high · weekly 40% left'
+    WIDTHS = range(36, 221)
+
+    def judge(self, screens):
+        """Each screen's one answer, the same from the direct reader and through the host's frame."""
+        screens = [list(lines) for lines in screens]
+        answers = []
+        for lines, frame in zip(screens, FooterReaderParityTests.host_frames(self, screens)):
+            direct = pane_ownership._codex_current_footer(lines)
+            through = ('invalid', '') if frame.get('invalid') else pane_ownership._codex_current_footer(frame['lines'])
+            self.assertEqual(through, direct, lines)
+            self.assertIsNone(re.search('sample|제목|not sent|warning|transcript|weekly', ' '.join(frame['lines'])), lines)
+            answers.append(direct)
+        self.assertEqual(len(answers), len(screens))
+        return answers
+
+    def test_every_width_reads_the_thread_the_footer_shows(self):
+        lines = {'unnamed': f'{self.T} · {self.T} · {self.TAIL}', 'named': f'{self.T} · 꾸며 낸 제목 하나 - 둘 · {self.TAIL}',
+                 'alone': self.T}
+        cases = [(name, width, state, ruled) for name in lines for width in self.WIDTHS for ruled in (False, True)
+                 for state in ({}, {'notice': True}, {'draft': 'not sent'}, {'draft': 'not sent', 'notice': True},
+                               {'draft': 'not sent', 'busy': True}, {'draft': 'not sent', 'busy': True, 'notice': True})]
+        screens = [codex_screen(lines[name], width, ruled=ruled, **state) for name, width, state, ruled in cases]
+        folded = 0
+        for case, screen, answer in zip(cases, screens, self.judge(screens)):
+            name, _width, state, _ruled = case
+            # Under a draft the one-row rule stays: Context, or the thread's id again, has to show.
+            shown = 'draft' not in state or name == 'unnamed' or 'Context 3% used' in ' '.join(map(str.strip, screen))
+            self.assertEqual(answer, ('current', self.T) if shown else ('none', ''), (case, screen))
+            folded += len(screen) > 6
+        self.assertGreater(folded, len(cases) // 3)
+
+    def test_the_former_order_reads_its_trailing_id_over_several_rows(self):
+        line = f'sample title · {self.TAIL} · {self.T}'
+        cut = 0
+        for width, answer in zip(self.WIDTHS, self.judge(codex_screen(line, width) for width in self.WIDTHS)):
+            whole = '…' not in ''.join(wrapped(line, width - 2, 3))
+            cut += not whole
+            with self.subTest(width=width):
+                self.assertEqual(answer, ('current', self.T) if whole else ('none', ''))
+        self.assertGreater(cut, 0)
+
+    def test_another_id_or_a_cut_one_names_no_thread(self):
+        both = f'{self.T} · {self.TAIL} · {self.OTHER}'
+        middle = f'sample title · {self.T} · {self.TAIL}'
+        cut = f'{self.T[:20]}… · {self.TAIL}'
+        headless = f'{self.T[9:]} · {self.TAIL}'
+        for line in (both, middle, cut, headless):
+            for state in ({}, {'draft': 'not sent'}, {'draft': 'not sent', 'notice': True},
+                          {'draft': 'not sent', 'busy': True}):
+                widths = [w for w in self.WIDTHS if '…' not in wrapped(line, w - 2, 3)[-1][-1:]]
+                with self.subTest(line=line, state=state):
+                    self.assertGreater(len(widths), 80)
+                    self.assertEqual(set(self.judge(codex_screen(line, w, **state) for w in widths)), {('none', '')})
+
+    def test_a_row_that_is_no_part_of_the_line_is_not_joined(self):
+        status = [f'  {self.T} · {self.T} ·', '  sample-branch · Context 3% used']
+        conflict = [f'  {self.T} · sample-branch ·', '  Context 3% used ·', f'  {self.OTHER}']
+        prompt = ['› Ask Codex to do anything', '']
+        for name, lines in {
+                'a hint this reader does not know': [*prompt, *status, '  another hint'],
+                'that hint under a line that ends in another id': [*prompt, *conflict, '  another hint'],
+                'that hint under a cut line': [*prompt, *status, '  sample-model…', '  another hint'],
+                'four rows above the help': [*prompt, *status, '  sample-model ·', '  weekly 40% left', HELP],
+                'right under the composer row': [prompt[0], *status, HELP],
+                'rows apart': [*prompt, status[0], '', status[1], HELP]}.items():
+            with self.subTest(name):
+                self.assertEqual(self.judge([lines]), [('none', '')])
+
+    def test_an_id_written_in_a_draft_or_the_transcript_is_no_identity(self):
+        line = f'{self.T} · {self.T} · {self.TAIL}'
+        written = [f'  {self.OTHER} · {self.OTHER} · sample', '  Context 3% used']
+        for ruled in (False, True):
+            for width in (44, 80, 200):
+                for more in (written, ['', *written], ['', *written, '', 'last']):
+                    for status in (line, ''):
+                        for notice in (False, True):
+                            screen = codex_screen(status, width, draft='look at', more=more, notice=notice, ruled=ruled)
+                            with self.subTest(screen=screen):
+                                if status or ruled or notice:
+                                    self.assertEqual(self.judge([screen]), [('none', '')])
+        # On the composer's own row, or in the transcript, it changes nothing about what the footer shows.
+        for screen in (codex_screen(line, 56, draft=self.OTHER), [*written, *codex_screen(line, 56)]):
+            self.assertEqual(self.judge([screen]), [('current', self.T)])
+        self.assertEqual(self.judge([[*written, HELP]]), [('none', '')])
+
+    def test_a_location_menu_refuses_wherever_its_cursor_stands(self):
+        first, second = 'Use current Git worktree', 'Create new Git worktree'
+        for asked in ('new', 'forked'):
+            for detail in ([], ['this repository in another', 'directory']):
+                for at in (1, 2):
+                    option = lambda n, text: f"{'›' if n == at else ' '} {n}. {text}"  # noqa: E731
+                    under = [' ' * 31 + row for row in detail]
+                    screen = [f'  Where should the {asked} conversation run?', '', option(1, first), *under,
+                              option(2, second), *under, '', '  enter select · esc back']
+                    with self.subTest(screen=screen):
+                        self.assertEqual(self.judge([screen]), [('invalid', '')])
+
+    def test_a_window_without_a_status_line_names_no_thread_and_refuses_nothing(self):
+        screens = [codex_screen('', 80, ruled=ruled, **state) for ruled in (False, True)
+                   for state in ({}, {'notice': True}, {'draft': 'not sent'}, {'draft': 'not sent', 'notice': True})]
+        self.assertEqual(set(self.judge(screens)), {('none', '')})
 
 
 if __name__ == '__main__':

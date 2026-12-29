@@ -44,6 +44,26 @@ def tree_digest(root):
 
 
 class PureTest(unittest.TestCase):
+    def test_shared_route_listing_and_strict_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(cd._list_routes(root, strict=True), {})
+            (root / ".runtime/routes").mkdir(parents=True)
+            with mock.patch.object(cd.os, "scandir", side_effect=PermissionError("denied")):
+                self.assertEqual(cd._list_routes(root), {})
+                with self.assertRaises(PermissionError):
+                    cd._list_routes(root, strict=True)
+            entry = mock.Mock(name="entry")
+            entry.name = "rt-" + "a" * 16 + ".json"
+            entry.stat.side_effect = FileNotFoundError("vanished during listing")
+            scan = mock.MagicMock()
+            scan.__iter__.return_value = iter([entry])
+            with mock.patch.object(cd.os, "scandir", return_value=scan):
+                with self.assertRaises(FileNotFoundError):
+                    cd._list_routes(root, strict=True)
+            with mock.patch.object(cd, "_list_routes", side_effect=AssertionError("duplicate scan")):
+                self.assertEqual(cd.catch_up(root, listing={}, git=cd._GitPass(budget=0)), [])
+
     def test_a_slug_names_one_pr_and_a_date_is_not_a_pr(self):
         for slug, expected in [("rv-1726-unit", 1726), ("fix-pr1555-x", 1555), ("review-1655-claude-1115", 1655),
                                ("campaign-doc-writer-1120", None), ("x-1117", None), ("a-1234-b-5678", None),

@@ -74,6 +74,15 @@ for(const [what,top] of [['no blanks around the text',tail+'demo-session──']
   ['two pieces of text',tail+' demo ── session ──'],['too short a rule','─ demo ─'],['only text','  demo-session  ']]){
   assert.equal(d.claudeStatusRows(named(top),'exact',record).size,0,'not a named border: '+what);
 }
+// A name as wide as the box leaves one rule glyph at its end (a live 139-column window, 2026-12-24): still the box, also
+// under a two-row draft. The same row over anything but the prompt, or a short one, is no border.
+const cells=s=>[...s].reduce((n,c)=>n+(/[가-힣]/.test(c)?2:1),0),long=' [demo] 이름이 아주 긴 창 이름 … ─';
+assert.ok(cells(long)>=rule.length-7&&long.length<rule.length-7,'the row is wide by its cells, not by its letters');
+for(const [what,top,n] of [['filled by the name',long,1],['two-row draft',long,2],['a few glyphs before it','─── a-demo-session-name-that-is-long… ──',1]]){
+  const at=[rule,'conversation',top,'❯ typed',...(n>1?['  more']:[]),rule,'  📁 project · ⎇ main · context 42%','  ⏵⏵ auto mode on'];
+  assert.deepEqual([...d.claudeStatusRows(at,'exact',record,cells)],[4+n],'filled upper border: '+what);
+}
+assert.equal(d.claudeStatusRows([rule,'❯ typed',rule,'● reply',long,'  📁 project · ⎇ main · context 42%'],'exact',record,cells).size,0,'a filled-looking line in the conversation is no box');
 // The named line is only an upper border when the prompt row sits directly under it.
 const quotedNamed=[rule,'❯ typed',rule,'● reply',tail+' demo-session ──','  📁 project · ⎇ main · context 42%','  ⏵⏵ auto mode on'];
 assert.equal(d.claudeStatusRows(quotedNamed,'exact',record).size,0,'a named-looking line in the conversation is no box');
@@ -230,8 +239,9 @@ for(const [width,height,side] of [[37,21,true],[80,14,false]])for(const state of
  // Spec 2026-11-11: an unreported effort is left out, never painted as `?`.
  assert(text.includes('fixture')&&!text.includes('fixture · ?'),state+' model row');
  if(question){assert(text.includes('│ ╭─ 1 QUESTIONS ─')&&text.includes('│ │ ◑ answer below · Choose the')&&!text.includes('Current project'),state+' question summary under its label');}
- // Spec E9 rule 45: beside the native area the count leads its upper-case word.
- if(state!=='start')assert(text.includes(side?'1 ROUTE':'route 1')&&text.includes('Current task'),state+' route row missing');
+ // Spec E9 rule 45: beside the native area the count leads its upper-case word (12-02, the work tab's boxes: the zone's own,
+ // `1 DISPATCH` for a route that names no zone, where it was `1 ROUTE`).
+ if(state!=='start')assert(text.includes(side?'1 DISPATCH':'route 1')&&text.includes('Current task'),state+' route row missing');
  else assert(!/route/i.test(text),state+' a known-empty route list draws no box');
 }
 '''
@@ -245,7 +255,7 @@ for(const [width,height,side] of [[37,21,true],[80,14,false]])for(const state of
 const assert=require('node:assert/strict'),v=require(process.argv[1]);
 assert.equal(v.nativePanelHit,undefined);assert.equal(v.nativeSidebarColumns,undefined);
 const text=harness=>v.render({width:40,height:21,side:true,harness,model:{labels:{layout:'Layout',width:'Width',threshold:'Threshold'}},
-  settings:{value:{...v.defaults},index:0},questions:()=>[]}).rows.flat().map(p=>p.text).join('');
+  settings:{page:'placement',value:{...v.defaults},index:0},questions:()=>[]}).rows.flat().map(p=>p.text).join('');
 const opencode=text('opencode');assert(opencode.includes('Width')&&!opencode.includes('Threshold'));
 assert(!/fixed 42/.test(opencode));assert.equal(opencode,text('claude'));assert.equal(opencode,text('codex'));
 """

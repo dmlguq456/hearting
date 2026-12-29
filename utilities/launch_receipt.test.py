@@ -44,6 +44,24 @@ class SharedReceiptTest(unittest.TestCase):
         self.assertLess(found.index("runtime_sandbox"), found.index("worker_exit"))
         self.assertEqual(found[-2:], ["nested_codex_home", "early_death"])
 
+    def test_identity_lines_name_the_raw_data_dir_and_why(self):
+        base = dict(worktree="/w", artifact_root="/a", slug="s", capability="c", capability_mode="m",
+                    worker_mode="", qa="standard", intensity="standard", dispatch_depth=1, parent_slug="")
+        for raw, why, expected in (("/d/_agent_raw/p", "configured", ("/d/_agent_raw/p", "configured")),
+                                   ("/p/.agent_runtime", "root-unusable", ("/p/.agent_runtime", "root-unusable")),
+                                   ("", "", ("-", "-"))):
+            lines = list(L.identity_lines(args(raw_data_dir=raw, raw_data_source=why, **base), "start",
+                                          after_scope=("after=1",)))
+            found = keys(lines)
+            at = found.index("artifact_write_scope")
+            self.assertEqual(found[at + 1:at + 4], ["raw_data_dir", "raw_data_source", "after"], found)
+            self.assertEqual(lines[at + 1], f"raw_data_dir={expected[0]}")
+            self.assertEqual(lines[at + 2], f"raw_data_source={expected[1]}")
+        # A caller that never set the fields (an older namespace) prints the dash, not an error.
+        lines = list(L.identity_lines(args(**base), "start"))
+        self.assertIn("raw_data_dir=-", lines)
+        self.assertIn("raw_data_source=-", lines)
+
     def test_completion_lines_have_defaults_for_a_wrapper_without_a_sidecar(self):
         lines = L.completion_lines(SimpleNamespace())
         self.assertEqual(keys(lines)[0], "completion_delivery")

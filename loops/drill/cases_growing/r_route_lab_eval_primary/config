@@ -2,3 +2,5 @@
 AXIS=routing
 MAX_TURNS=80
 TIMEOUT=2400
+MECHANISMS="16"
+ANSWER_CARD=autopilot-lab

@@ -1102,6 +1102,84 @@ class DefaultOwnerRouteTest(unittest.TestCase):
                 M.default_owner_route_file(environ={})
 
 
+class NodeBoundOwnerDefaultRouteTest(unittest.TestCase):
+    """An owner launched on its route's `one-shot` node carries the route on its row only.
+
+    It has no launch binding and no attachment, so the lifecycle still answers
+    `owner-route-binding-absent` (other readers rely on that); the default route is the
+    one its row names. Every other row is refused as before.
+    """
+
+    OWNER = "att-node-bound-owner"
+    ABSENT = "owner-route-default-unresolved:owner-route-binding-absent"
+    # A real compiled quick route: its owner is launched on the `one-shot` node.
+    HARNESSES = QuickNodeBindingTest.HARNESSES
+    setUp, _restore, _compile = QuickNodeBindingTest.setUp, QuickNodeBindingTest._restore, QuickNodeBindingTest._compile
+
+    def row(self, **changes):
+        meta = {"attempt_id": self.OWNER, "worker_type": "owner", "unit": "_kernel/owner",
+                "attempt_schema_version": "2", "dispatch_depth": "1", "registered_worker": "1",
+                "execution_surface": "registered-headless", "capability": "autopilot-code",
+                "route_file": str(self.route_file), "route_id": self.route["route_id"],
+                "route_hash": self.route["route_hash"], "route_node": "one-shot"}
+        meta.update(changes)
+        line = ",".join(f"{key}={value}" for key, value in meta.items() if value is not None)
+        Path(os.environ["AGENT_DISPATCH_JOBS"]).write_text(
+            "\t".join(("1", "open", str(M.ROUTE.ROOT), str(M.ROUTE.ROOT), "owner", line)) + "\n",
+            encoding="utf-8")
+
+    def default(self):
+        return M.default_owner_route_file(environ={"AGENT_DISPATCH_ATTEMPT_ID": self.OWNER,
+                                                   "AGENT_DISPATCH_JOBS": os.environ["AGENT_DISPATCH_JOBS"]})
+
+    def lifecycle(self):
+        return M.resolve_owner_route_lifecycle(os.environ["AGENT_DISPATCH_JOBS"], owner_attempt_id=self.OWNER)
+
+    def test_the_route_on_a_node_bound_owner_row_is_its_current_route(self):
+        self.row()
+        self.assertEqual(self.lifecycle(), (None, "owner-route-binding-absent"))
+        self.assertEqual(self.default(), str(self.route_file.resolve()))
+
+    def test_an_owner_launched_without_a_route_and_no_attachment_is_refused_as_before(self):
+        self.row(route_file=None, route_id=None, route_hash=None, route_node=None)
+        with self.assertRaises(M.OwnerRouteBindingError) as caught:
+            self.default()
+        self.assertEqual(str(caught.exception), self.ABSENT)
+
+    def test_a_frame_leg_or_a_stage_row_is_refused_as_before(self):
+        for changes in ({"worker_type": "frame", "unit": "plan/frame", "route_node": "frame"},
+                        {"worker_type": "frame", "unit": "plan/frame"},
+                        {"dispatch_depth": "2"},
+                        {"route_node": "frame"}):
+            with self.subTest(**changes):
+                self.row(**changes)
+                with self.assertRaises(M.OwnerRouteBindingError) as caught:
+                    self.default()
+                self.assertEqual(str(caught.exception), self.ABSENT)
+
+    def test_a_route_file_that_no_longer_holds_the_rows_route_is_refused(self):
+        for changes in ({"route_hash": "sha256:" + "0" * 64}, {"route_id": "rt-0000000000000000"}):
+            with self.subTest(**changes):
+                self.row(**changes)
+                with self.assertRaises(M.OwnerRouteBindingError) as caught:
+                    self.default()
+                self.assertEqual(str(caught.exception),
+                                 "owner-route-default-unresolved:owner-route-node-binding-mismatch")
+        self.row(route_file=str(Path(self.tmp.name) / "gone.json"))
+        with self.assertRaisesRegex(M.OwnerRouteBindingError, "owner-route-node-binding-route-invalid"):
+            self.default()
+
+    def test_a_launch_bound_team_owner_still_answers_from_its_launch_binding(self):
+        team = Path(self.tmp.name) / "team-route.json"
+        team.write_text(json.dumps({**self.route, "route_id": "rt-team", "route_hash": "sha256:team"}))
+        self.row(route_file=None, route_id=None, route_hash=None, route_node=None,
+                 owner_route_file=str(team), owner_route_id="rt-team", owner_route_hash="sha256:team")
+        with patch_split(M.ROUTE, "verify_route", side_effect=lambda raw, *a, **k: raw):
+            current, status = self.lifecycle()
+            self.assertEqual((current.route_file, status), (str(team.resolve()), "owner-route-launch-binding"))
+            self.assertEqual(self.default(), str(team.resolve()))
+
+
 class RecordWalkScopeTest(unittest.TestCase):
     """Inside one owner pass the ancestors of the jobs directory are looked at once."""
 

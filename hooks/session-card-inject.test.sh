@@ -509,7 +509,8 @@ else:
         "conditions": [{"display_name": name, "group": "소리 분리 개선"}]}), now=1_790_000_000.0)
 PY
 }
-lab_block() { sed -n '/^results table/,$p'; }
+# Codex's one prompt hook also carries the memory line of a typed input (D-109); Claude's is another hook.
+lab_block() { sed -n '/^results table/,$p' | grep -v '^If this message sets or corrects how to work '; }
 
 P=$(proj lab-names)
 lab_catalog "$P" "잔향 줄임"

@@ -1554,6 +1554,23 @@ class ObligationStoreTest(unittest.TestCase):
         self.assertEqual(first["intent"], again["intent"])
         self.assertNotIn("text", first["intent"])
 
+    def test_only_a_new_duty_wakes_the_runner_and_only_once_it_can_be_read(self):
+        import shared_readiness
+        seen = []
+
+        def wake(root):
+            with (self.store.root / "message-new.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the producer holds no lock over its wake
+            seen.append((root, [duty["id"] for duty in obligations.ObligationStore(
+                self.store.state_root).list(fast_active_only=True)]))
+
+        with mock.patch.object(shared_readiness, "wake_runner", side_effect=wake):
+            for _ in range(2):
+                self.store.create("message-new", "message", {"session_id": "sid-1"}, {"ref": "a" * 32})
+            with self.assertRaisesRegex(obligations.ObligationError, "intent-conflict"):
+                self.store.create("message-new", "message", {"session_id": "sid-2"}, {"ref": "a" * 32})
+        self.assertEqual(seen, [(self.store.root, ["message-new"])])
+
     def test_immutable_identity_conflict_is_refused(self):
         self.store.create("retire-1", "retire", {"pane": "w1:p1"}, {"target": "worker"})
         with self.assertRaisesRegex(obligations.ObligationError, "intent-conflict"):
@@ -1813,7 +1830,7 @@ class ObligationStoreTest(unittest.TestCase):
                             path.write_text(json.dumps(raw))
                         # A real unavailable global graph is irrelevant to a historical exact receipt.
                         ledger = session_tidy.state_root() / "sessions" / (suffix + ".jsonl")
-                        ledger.parent.mkdir(parents=True, exist_ok=True); ledger.write_text("{")
+                        ledger.parent.mkdir(parents=True, exist_ok=True); ledger.write_text("{bad}\n")
                         with mock.patch.object(pending, "ack_received", side_effect=OSError("ACK write unavailable")):
                             self.assertEqual(peer.receive_peer_message(wire, recipient), 0)
                         received = peer._read_pending(ref)
@@ -1990,6 +2007,68 @@ class ObligationStoreTest(unittest.TestCase):
         self.assertEqual(peer._transfer_path(ref).read_bytes(), seal)
         self.assertEqual(peer._read_pending(ref)["state"], "pending")
         self.assertTrue(all(pending.read(self.root, sid, r["delivery_id"])["state"] == "acked" for r in records))
+
+    def test_a_notice_whose_turn_died_unread_holds_back_no_other_and_moves_with_the_session(self):
+        """The shell typed a notice in and the turn died before the model replied. It is not typed there again, the
+        session's next notice still goes, and a session that took over is given the unread one too."""
+        import dispatch_pending_delivery as pending
+        import session_tidy as tidy
+        from types import SimpleNamespace
+        peer = peer_steward.peer_message
+        os.environ["AGENT_PEER_LEDGER_ROOT"] = str(self.root)
+        home = self.root / "claude-home"
+        self.enterContext(mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}))
+        # A real runner would settle the notice beside the test, on the transcript it has at that moment.
+        self.enterContext(mock.patch.object(obligations, "ensure_normal_runner", return_value=False))
+        (home / "projects" / "p").mkdir(parents=True)
+        for moved in (False, True):
+            with self.subTest(moved=moved):
+                ref, recipient, records, duties = self.notice_transfer("claude", suffix=f"-dead-{moved}")
+                sid, did = recipient["session_id"], records[0]["delivery_id"]
+                holder = f"after-{sid}" if moved else sid
+                transcript = home / "projects" / "p" / f"{sid}.jsonl"
+                transcript.touch()
+                pending.mark_sent_ambiguous(self.root, sid, did, claim_owner=records[0]["claim_owner"])
+                self.store.update(duties[0]["id"], observation={"transfer_ref": ref})
+                text = peer._read_pending(ref)["text"]
+                self.assertEqual(peer.receive_peer_message(text, recipient), 0)
+                self.assertEqual(pending.read(self.root, sid, did)["state"], "sent-ambiguous")
+                said = lambda kind, content, **more: json.dumps({  # noqa: E731
+                    "type": kind, "sessionId": sid, "message": {"content": content}, **more}) + "\n"
+                transcript.write_text(said("user", text) + said("assistant", "limit", isApiErrorMessage=True))
+                path = pending.record_path(self.root, sid, did)
+                raw = json.loads(path.read_text()); raw["claim_deadline_ns"] = time.monotonic_ns() - 1
+                path.write_text(json.dumps(raw))
+                later = _legacy_notice("claude", sid, key=f"later:{sid}", subject="done", text="next", jobs=self.jobs)
+                if moved:
+                    tidy._append_ledger_entry(tidy.Seat("pane", "dead-turn"),
+                        dict(event="succession", source="tidy-clear", harness="claude", sid=holder,
+                             **{"from": {"harness": "claude", "sid": sid}}, ts=1))
+                sent = []
+                def courier(args, *, expected_recipient, on_prepared, producer_binding):
+                    self.assertEqual(expected_recipient, ("claude", holder))
+                    sent.extend(row["delivery_id"] for row in producer_binding["records"])
+                    _wire, new_ref = peer.prepare_peer_message(Path(args.body_file).read_text(),
+                        {"harness": "runtime", "session_id": None, "name": "Hearting runtime"},
+                        {"harness": "claude", "session_id": holder}, defer=True, refs=args.ref,
+                        producer_binding=producer_binding)
+                    on_prepared(new_ref)
+                    return 0
+                agents = {"result": {"agents": [{"agent": "claude", "pane_id": "w1:pDead",
+                          "agent_session": {"value": holder}}]}}
+                mine = lambda: [duty for duty in self.store.list(kinds={"session-notice"})  # noqa: E731
+                                if duty["intent"]["identity"]["storage_sid"] == sid]
+                with mock.patch.object(peer_steward.subprocess, "run", return_value=SimpleNamespace(
+                        returncode=0, stdout=json.dumps(agents))), \
+                     mock.patch.object(peer_steward, "_resolve_target", return_value=("claude", holder)), \
+                     mock.patch.object(peer_steward, "cmd_prompt", side_effect=courier):
+                    peer_steward._resume_session_notice_obligations(mine(), self.store)
+                    self.assertEqual(sorted(sent), sorted([later["delivery_id"], *([did] if moved else [])]))
+                    if not moved:
+                        with transcript.open("a") as handle:
+                            handle.write(said("assistant", "read"))
+                        peer_steward._resume_session_notice_obligations(mine(), self.store)
+                        self.assertEqual((pending.read(self.root, sid, did)["state"], len(sent)), ("acked", 1))
 
     def test_prepared_retarget_holds_group_for_changed_owner_fence_identity_or_live_lease(self):
         import dispatch_pending_delivery as pending
@@ -2540,9 +2619,9 @@ class ObligationStoreTest(unittest.TestCase):
                     store, store.list(kinds={"session-notice"}), notice_selection=selection,
                     runner_incarnation="runner-gone-backlog")
                 # One pass found the three never-tried gone recipients and still
-                # reached the live group (one census per group, no send to them).
+                # reached the live group (one census for the pass, no send to them).
                 self.assertEqual(sent, [("claude", "sid-z-live")])
-                self.assertEqual(census.call_count, 4)
+                self.assertEqual(census.call_count, 1)
                 self.assertEqual(selection["last_group"], ("claude", "sid-z-live"))
                 for duty in store.list(kinds={"session-notice"}):
                     if duty["intent"]["identity"]["storage_sid"] in gone:
@@ -2559,27 +2638,180 @@ class ObligationStoreTest(unittest.TestCase):
                 if duty["intent"]["identity"]["storage_sid"] in gone:
                     self.assertEqual(duty["state"], "pending")
 
-    def test_answer_for_a_confirmed_ended_recipient_settles_and_unknown_never_does(self):
-        """#1529's "answer with no receiver" stays open unless the native end is confirmed.
+    # 12-11: a receipt-waiting or set-aside notice group took every pass, so a steward's panel
+    # notice (progress class) after it was never picked. Scene of the cause unit's repro.
+    STEWARD = "sid-steward-a"
 
-        An answer notice completes (answer preserved in the record) only when the
-        recipient's native end is confirmed and its lineage has no successor; any
-        unknown end, or a successor, keeps the duty pending as ``recipient-unavailable``.
-        The same pass still goes on to the live group behind the settled one.
-        """
+    @contextlib.contextmanager
+    def _blocked_scene(self, case, *, steward="claude", blocked=1, prompted=False, plain=0):
+        """Live terminal groups whose handed-over transfers wait on a receipt, then the steward's notices."""
+        import dispatch_pending_delivery as pending
+        import peer_address
+        import session_notice
+        case_root = self.root / case
+        case_root.mkdir()
+        jobs = case_root / "jobs.log"
+        jobs.touch()
+        env = {"HOME": str(case_root / "home"), "XDG_STATE_HOME": str(case_root / "state"),
+               "XDG_DATA_HOME": str(case_root / "data"), "XDG_CONFIG_HOME": str(case_root / "config"),
+               "XDG_CACHE_HOME": str(case_root / "cache"),
+               "HARNESS_STATE_ROOT": str(case_root / "harness"),
+               "AGENT_PEER_LEDGER_ROOT": str(case_root / "peer-ledger"),
+               "AGENT_DISPATCH_JOBS": str(jobs)}
+        scene = {"sent": [], "records": [], "refs": {}, "jobs": jobs, "selection": {}}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, env))
+            stack.enter_context(mock.patch.object(obligations, "ensure_normal_runner", return_value=True))
+            store = scene["store"] = obligations.ObligationStore(case_root)
+            for index in range(blocked):
+                sid = "sid-t%02d-live" % index
+                session_notice.notify("claude", sid, key="notice:report:" + sid, subject="done",
+                                      text="finished", required_action="report-to-user", jobs=jobs)
+                duty = next(duty for duty in store.list(kinds={"run-notice", "session-notice"})
+                            if duty["intent"]["identity"]["recipient_session_id"] == sid)
+                ref = "%032x" % (index + 1)
+                store.update(duty["id"], observation={"transfer_ref": ref})
+                scene["refs"][ref] = {"ref": ref, "state": "queued", "handed_over_at": time.time() - 60,
+                                      "to": {"harness": "claude", "session_id": sid}}
+            stamp = 1_765_400_000_000_000_000   # fixed: the notices' ids derive from it
+            scene["n3"] = session_notice.notify(
+                steward, self.STEWARD, key=session_notice.panel_key(steward, self.STEWARD, stamp, 0),
+                subject="steward", text="took X; next: run steward check",
+                required_action="run-steward-check", jobs=jobs)
+            scene["n4"] = session_notice.notify(
+                steward, self.STEWARD, key=session_notice.panel_key(steward, self.STEWARD, stamp + 10, 0),
+                subject="steward", text="let go of X; you supervise none",
+                required_action="read-notice", jobs=jobs)
+            for index in range(plain):
+                session_notice.notify(steward, self.STEWARD, key="notice:plain:%d" % index,
+                                      subject="progress", text="step %d" % index, jobs=jobs)
+
+            def courier(_args, *, expected_recipient, on_prepared, producer_binding=None, **_kw):
+                scene["sent"].append(expected_recipient)
+                scene["records"].append([row["delivery_id"] for row in producer_binding["records"]])
+                on_prepared("%032x" % (0xa000 + len(scene["sent"])))
+                return 0
+
+            for patch in (
+                    mock.patch.object(peer_address, "presence", return_value="present"),
+                    mock.patch.object(peer_steward, "_current_shell_binding",
+                                      return_value=(None, "attachment-unavailable")),
+                    mock.patch.object(peer_steward.peer_message, "_read_pending",
+                                      side_effect=lambda ref, **_kw: dict(scene["refs"][ref])
+                                      if ref in scene["refs"] else None),
+                    mock.patch.object(peer_steward, "_prompted_since", return_value=prompted),
+                    mock.patch.object(peer_steward, "_codex_turn_in_progress", return_value=False),
+                    mock.patch.object(peer_steward, "_schedule_message_obligation"),
+                    mock.patch.object(peer_steward, "cmd_prompt", side_effect=courier)):
+                stack.enter_context(patch)
+
+            def top_pass():
+                # The runner's top-of-loop pass: every active notice duty at once.
+                before = len(scene["sent"])
+                peer_steward._reconcile_obligations(
+                    store, store.list(kinds={"run-notice", "session-notice"}, fast_active_only=True),
+                    notice_selection=scene["selection"], runner_incarnation="runner-" + case)
+                return scene["sent"][before:]
+
+            scene["pass"] = top_pass
+            scene["record"] = lambda notice: pending.read(case_root, self.STEWARD, notice["delivery_id"])
+            yield scene
+
+    def test_a_notice_behind_a_group_waiting_on_its_receipt_goes_on_the_first_pass(self):
+        """A live group that sends nothing (its transfer waits on a receipt) does not end the pass.
+
+        Every harness meets the same order: a Claude or Codex steward gets its panel notice on
+        the runner's first full pass; an OpenCode steward's notice is its own native carrier's,
+        so the runner never holds it either. The waiting group is never sent again."""
+        for steward in ("claude", "codex", "opencode"):
+            with self.subTest(steward=steward), self._blocked_scene("first-" + steward, steward=steward) as scene:
+                first = scene["pass"]()
+                later = scene["pass"]() + scene["pass"]()
+                store = scene["store"]
+                waiting = [duty for duty in store.list(kinds={"run-notice", "session-notice"})
+                           if duty["intent"]["identity"]["recipient_session_id"] == "sid-t00-live"]
+                self.assertEqual([duty["state"] for duty in waiting], ["pending"])
+                self.assertEqual(waiting[0]["observation"]["transfer_ref"], "%032x" % 1)
+                if steward == "opencode":
+                    self.assertEqual(first + later, [])
+                    reasons = {(duty.get("observation") or {}).get("reason")
+                               for duty in store.list(kinds={"run-notice"})
+                               if duty["intent"]["identity"]["recipient_session_id"] == self.STEWARD}
+                    self.assertEqual(reasons, {"native-opencode-carrier-owns-notice"})
+                    continue
+                self.assertEqual(first, [(steward, self.STEWARD)])
+                self.assertEqual(later, [], "nothing is sent twice, and the waiting group is not resent")
+                n3, n4 = scene["record"](scene["n3"]), scene["record"](scene["n4"])
+                self.assertEqual((n3["state"], n3.get("expiry_reason")), ("rejected", "notice-obligation-resolved"))
+                self.assertEqual(n4["state"], "sent-ambiguous")
+
+    def test_a_set_aside_transfer_ends_its_duty_and_is_not_sent_again(self):
+        """#2297's set-aside transfer is neither resent nor lost, and its duty ends.
+
+        Once the session took a prompt after the hand-over, the waiting duty completes as
+        ``handed-over`` (its reason and moment kept, its notice record untouched); it is no
+        candidate on any later pass and the steward's notice goes on the first one."""
+        with self._blocked_scene("set-aside", prompted=True) as scene:
+            store = scene["store"]
+            waiting = next(duty for duty in store.list(kinds={"run-notice", "session-notice"})
+                           if duty["intent"]["identity"]["recipient_session_id"] == "sid-t00-live")
+            import dispatch_pending_delivery as pending
+            record_before = pending.read(scene["jobs"].parent, "sid-t00-live", waiting["intent"]["delivery_id"])
+            sent = [scene["pass"]() for _pass in range(3)]
+            self.assertEqual(sent, [[("claude", self.STEWARD)], [], []])
+            ended = store.get(waiting["id"])
+            self.assertEqual((ended["state"], ended["delivery"]), ("complete", "handed-over"))
+            self.assertEqual(ended["observation"]["reason"], "transfer-awaiting-receipt")
+            self.assertEqual(ended["observation"]["transfer_ref"], "%032x" % 1)
+            self.assertIn("transfer_handed_over_at", ended["observation"])
+            self.assertNotIn(waiting["id"], {duty["id"] for duty in store.list(
+                kinds={"run-notice", "session-notice"}, fast_active_only=True)})
+            self.assertEqual(pending.read(scene["jobs"].parent, "sid-t00-live",
+                                          waiting["intent"]["delivery_id"]), record_before)
+
+    def test_many_blocked_terminal_groups_never_starve_a_progress_notice(self):
+        """More blocked terminal groups than one pass tries still never hold the steward's notice.
+
+        A group that sent nothing gives up its priority until its notices change, so the next
+        pass reaches the groups that may send; the blocked ones keep their turn and stay open."""
+        blocked = 11   # more than one pass tries (NOTICE_SWEEP_LIMIT, checked below)
+        with self._blocked_scene("many-blocked", blocked=blocked) as scene:
+            sent = [scene["pass"]() for _pass in range(4)]
+            self.assertEqual([batch for batch in sent if batch], [[("claude", self.STEWARD)]])
+            self.assertTrue(sent[0] == [] and sent[1] == [("claude", self.STEWARD)], sent)
+            held = scene["selection"]["held_groups"]
+            self.assertTrue({("claude", "sid-t%02d-live" % index) for index in range(blocked)} <= set(held))
+            states = {duty["state"] for duty in scene["store"].list(kinds={"run-notice", "session-notice"})
+                      if duty["intent"]["identity"]["recipient_session_id"] != self.STEWARD}
+            self.assertEqual(states, {"pending"})
+        self.assertGreater(blocked, peer_steward.NOTICE_SWEEP_LIMIT)
+
+    def test_a_blocked_group_ahead_keeps_the_order_inside_the_next_group(self):
+        """Going past a blocked group sends the next group's notices in the same order as without it."""
+        orders = {}
+        for blocked in (0, 1):
+            with self._blocked_scene("order-%d" % blocked, blocked=blocked, plain=3) as scene:
+                self.assertEqual(scene["pass"](), [("claude", self.STEWARD)])
+                orders[blocked] = scene["records"]
+        self.assertEqual(len(orders[0][0]), 4)   # three plain notices and the current panel notice
+        self.assertEqual(orders[1], orders[0])
+
+    def test_absent_answer_recipient_does_not_starve_live_notice_and_only_settles_past_grace(self):
+        """The absent group yields to the live group during and after the delivery window."""
         import peer_address
         import peer_steward_native
         import session_notice
         import dispatch_seat_handover as handover
         import human_wait_state as waits
 
-        cases = (("ended", "self", "complete", "recipient-session-ended-answer-preserved"),
-                 ("unknown", "self", "pending", "recipient-unavailable"),
-                 ("ended", "successor", "pending", "recipient-unavailable"),
-                 ("ended", "unresolved", "pending", "recipient-unavailable"))
-        for lifetime, disposition, state, reason in cases:
-            with self.subTest(lifetime=lifetime, disposition=disposition):
-                case_root = self.root / f"answer-gone-{lifetime}-{disposition}"
+        cases = ((29, "ended", "self", "pending", "recipient-unavailable"),
+                 (31, "ended", "self", "complete", "recipient-session-ended-answer-preserved"),
+                 (31, "unknown", "self", "pending", "recipient-unavailable"),
+                 (31, "ended", "successor", "pending", "recipient-unavailable"),
+                 (31, "ended", "unresolved", "pending", "recipient-lineage-unavailable"))
+        for age, lifetime, disposition, state, reason in cases:
+            with self.subTest(age=age, lifetime=lifetime, disposition=disposition):
+                case_root = self.root / f"answer-gone-{age}-{lifetime}-{disposition}"
                 case_root.mkdir()
                 jobs = case_root / "jobs.log"
                 jobs.touch()
@@ -2642,6 +2874,9 @@ class ObligationStoreTest(unittest.TestCase):
                     answer_id = next(
                         d["id"] for d in store.list(kinds={"run-notice"})
                         if d["intent"]["identity"]["storage_recipient"] == "sid-a-gone")
+                    answer = store.get(answer_id)
+                    answer["accepted_at"] -= age * 86400
+                    store._write_record(store._record_path(answer_id), answer)
                     with mock.patch.object(
                             peer_address, "presence",
                             side_effect=lambda _h, sid, **_k: (
@@ -2649,10 +2884,11 @@ class ObligationStoreTest(unittest.TestCase):
                          mock.patch.object(peer_steward_native, "native_lifetime",
                                            return_value=lifetime), \
                          mock.patch.object(
-                             handover, "_chain_end",
-                             side_effect=lambda _g, _h, sid: (
-                                 (sid, "self") if sid == "sid-z-live"
-                                 else ("sid-next", disposition))), \
+                             handover, "seat_way",
+                             side_effect=lambda sid, harness, **_k: (
+                                 ((harness, sid),) if sid == "sid-z-live" else
+                                 {"self": ((harness, sid),), "unresolved": None,
+                                  "successor": ((harness, sid), (harness, "sid-next"))}[disposition])), \
                          mock.patch.object(peer_steward, "_resolve_target",
                                            return_value=("claude", "sid-z-live", "current")), \
                          mock.patch.object(peer_steward.peer_message, "_read_pending",
@@ -2668,6 +2904,8 @@ class ObligationStoreTest(unittest.TestCase):
                     self.assertEqual(answer["observation"]["reason"], reason)
                     if state == "complete":
                         self.assertEqual(answer["observation"]["answer_binding"], binding)
+                        self.assertEqual(answer["delivery"], "not-required")
+                        self.assertNotIn(answer_id, {duty["id"] for duty in store.list()})
                     # The group behind the gone one is reached in the same pass.
                     self.assertEqual(sent, [("claude", "sid-z-live")])
 
@@ -2787,8 +3025,9 @@ class ObligationStoreTest(unittest.TestCase):
                                      {"harness": "claude", "session_id": "sid-z-live"})
                     self.assertEqual(selection["state_root"], str(case_root.resolve()))
                     self.assertEqual(selection["runner_incarnation"], "runner-" + case)
-                    # A recipient found unavailable sent nothing: the same pass
-                    # goes on to the next live group, so the third pass is z's.
+                    # A group that sent nothing does not end the pass: z goes on the
+                    # first pass; a found-away recipient is parked, so the third pass
+                    # (a parked turn, then the live groups) ends at z.
                     swept = case in {"pane-unavailable", "invalid-pane"}
                     self.assertEqual(selection["last_group"],
                                      ("claude", "sid-z-live") if swept
@@ -2806,9 +3045,10 @@ class ObligationStoreTest(unittest.TestCase):
                     self.assertEqual(front_observation.get("transfer_ref"),
                                      transfer_ref if transfer_state else None)
                     if case in {"queued", "unverified", "pending"}:
-                        self.assertEqual(transfer_reads, [transfer_ref, transfer_ref])
+                        # Read once on each pass and never sent (12-11: tried, not skipped).
+                        self.assertEqual(transfer_reads, [transfer_ref] * 3)
                     if case == "pending":
-                        self.assertEqual(schedule.call_count, 2)
+                        self.assertEqual(schedule.call_count, 3)
                     else:
                         schedule.assert_not_called()
 
@@ -4180,7 +4420,7 @@ class CanonicalNoticeJoinTest(unittest.TestCase):
                     seal = peer._transfer_path(ref).read_bytes()
                     self.edge("claude", sid, sid + "-next")
                     bad = session_tidy.state_root() / "sessions" / (sid + "-unknown.jsonl")
-                    bad.parent.mkdir(parents=True, exist_ok=True); bad.write_text("{")
+                    bad.parent.mkdir(parents=True, exist_ok=True); bad.write_text("{bad}\n")
                     for record in records:
                         path = pending.record_path(self.root, sid, record["delivery_id"])
                         raw = json.loads(path.read_text()); raw.update(claim_owner="new-owner", claim_deadline_ns=1)

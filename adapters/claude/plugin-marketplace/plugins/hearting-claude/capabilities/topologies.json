@@ -97,7 +97,10 @@
     "docs": {
       "capability": "autopilot-draft"
     },
-    "admin": null,
+    "admin": {
+      "capability": "autopilot-draft",
+      "mode": "doc"
+    },
     "other": null
   },
   "field_harness_weights": {
@@ -118,6 +121,14 @@
       "research": {"claude": 0.9, "codex": 1.0, "opencode": 1.0},
       "lab": {"claude": 1.0, "codex": 1.0, "opencode": 0.9},
       "plan": {"claude": 0.9, "codex": 0.8, "opencode": 1.0}
+    }
+  },
+  "kind_harness_lean": {
+    "rule": "a kind of work one harness is clearly better at leans there; every other kind stays neutral",
+    "weight": 0.85,
+    "kinds": {
+      "debug": {"lean": "codex", "units": ["qa/ml-debug", "qa/root-cause"]},
+      "supervise": {"lean": "claude", "owner_of": "team"}
     }
   },
   "recipes": [
@@ -317,8 +328,6 @@
       "capability": "autopilot-code",
       "field": "code",
       "modes": [
-        "audit",
-        "debug",
         "dev"
       ],
       "topology_class": "staged",
@@ -893,7 +902,8 @@
         "worker_kind": "capability-owner",
         "write_scope": [
           "designs/**",
-          "spec/design/**"
+          "spec/design/**",
+          "render-output"
         ],
         "owner_dispatch_depth": 1,
         "max_dispatch_depth": 1,
@@ -1129,7 +1139,8 @@
             ],
             "write_scope": [
               "designs/05_handoff/**",
-              "spec/design/05_handoff/**"
+              "spec/design/05_handoff/**",
+              "render-output"
             ],
             "resource_class": "normal",
             "completion_gate": "design-handoff",
@@ -2155,12 +2166,10 @@
               "smoke-attestation"
             ],
             "outputs": [
-              "run.json",
-              "raw-results/**"
+              "run.json"
             ],
             "write_scope": [
               "run.json",
-              "raw-results/**",
               "logs/**"
             ],
             "resource_class": "gpu",
@@ -2182,7 +2191,6 @@
             ],
             "role": "deep maker",
             "inputs": [
-              "raw-results/**",
               "run.json"
             ],
             "outputs": [
@@ -2217,7 +2225,7 @@
             ],
             "role": "deep maker",
             "inputs": [
-              "raw-results/**",
+              "run.json",
               "summary-stats.json"
             ],
             "outputs": [
@@ -2763,7 +2771,8 @@
         "topology": "one-shot-owner",
         "worker_kind": "capability-owner",
         "write_scope": [
-          "research/<topic>/**"
+          "research/<topic>/**",
+          "render-output"
         ],
         "owner_dispatch_depth": 1,
         "max_dispatch_depth": 1,
@@ -2855,7 +2864,8 @@
               "research-artifact"
             ],
             "write_scope": [
-              "report/**"
+              "report/**",
+              "render-output"
             ],
             "resource_class": "normal",
             "completion_gate": "research-report",
@@ -5251,7 +5261,7 @@
             "depends_on": [],
             "role": "deep reviewer",
             "inputs": [
-              "raw-results/**",
+              "run.json",
               "summary-stats.json"
             ],
             "outputs": [
@@ -5450,8 +5460,7 @@
             ],
             "write_scope": [
               "run.json",
-              "logs/**",
-              "raw-results/**"
+              "logs/**"
             ],
             "resource_class": "long-running",
             "completion_gate": "resource-exit",

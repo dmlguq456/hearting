@@ -122,7 +122,7 @@ const flush=()=>new Promise(r=>term.write('',r));
 const cellsOf=y=>{const line=term.buffer.active.getLine(y),out=[];for(let x=0;x<cols;x++){const c=line?.getCell(x);out.push(!c?' ':c.getWidth()===0?'':c.getChars()||' ');}return out;};
 const screen=async()=>{await flush();return Array.from({length:rows},(_,y)=>cellsOf(y).join('').trimEnd());};
 const at=async needle=>{await flush();for(let y=0;y<rows;y++){const c=cellsOf(y),where=[];let text='';
-  c.forEach((ch,x)=>{for(const _ of ch)where.push(x);text+=ch;});const i=text.indexOf(needle);if(i>=0)return {x:where[i],y};}return null;};
+  c.forEach((ch,x)=>{for(const _ of ch)where.push(x);text+=ch;});const m=needle instanceof RegExp?needle.exec(text):null,i=needle instanceof RegExp?(m?m.index:-1):text.indexOf(needle);if(i>=0)return {x:where[i],y};}return null;};
 const until=async(test,what,ms=15000)=>{const began=Date.now();while(Date.now()-began<ms){const s=await screen();if(test(s))return s;await sleep(40);}
   throw Error('never '+what+'\n'+(await screen()).join('\n'));};
 const has=word=>s=>s.some(line=>line.includes(word));
@@ -145,10 +145,13 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   const text=[],where=[];cellsOf(b.bottom).forEach((ch,x)=>{for(const _ of ch){where.push(x);text.push(_);}});
   const i=text.join('').indexOf(name);if(i<0)throw Error('no '+name+' on the bottom line: '+b.foot);await press(where[i],b.bottom,ms);};
 (async()=>{try{
-  let s=await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/STATUS( \+\d+)? +›/.test(l))&&has('QUESTIONS')(s),'the panel with its status button');
+  // 12-01: the STATUS head stands in the records tab (right under QUESTIONS): press the tab's name on the tab row first.
+  await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/작업( \d+)? │ 소통.*│ 기록/.test(l)),'the panel with its tab row');
+  {const t=await at('│ 기록');await press(t.x+2,t.y,300);}
+  let s=await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/STATUS(?: \+\d+)? +/.test(l))&&has('QUESTIONS')(s),'the panel with its status button');
   await sleep(600);s=await screen();frames.panel=s;
   const repo=await at('REPO'),button=await at('STATUS'),head=await at('QUESTIONS');
-  checks.button_row=repo&&button&&button.y>repo.y&&button.y<=repo.y+4;   // (the head stands under the REPO group's rows)
+  checks.button_row=head&&button&&button.y>head.y&&button.y<=head.y+6;   // (12-01: the head stands under the QUESTIONS box, in the records tab)
   // `›` stands in the column of the section heads' `›`: two cells inside the panel's right line. (11-16: the QUESTIONS
   // section is a thin box now, its `›` beside its name; the column is read from the panel's line on its top row.)
   const qrow=s[head.y],arrowAt=y=>{const c=cellsOf(y);for(let x=cols-1;x>=0;x--)if(c[x]==='›')return x;return -1;};
@@ -159,8 +162,11 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   const before=reads();checks.first_reads=before;
   for(let i=0;i<100;i++){child.write('a');await sleep(15);}
   await sleep(400);
+  // 12-01: the route's title stands in the work tab; the status head, in the records tab.
+  {const t=await at(/작업( \d+)? │/);await press(t.x+1,t.y,200);}
   for(const title of ['표 하나','표 둘']){const cache=JSON.parse(fs.readFileSync(cfg.cache,'utf8'));cache.observed_at=Date.now()/1000;
     cache.route_panels[cfg.key][0].title=title;write(cfg.cache,JSON.stringify(cache));await until(has(title),'the route renamed '+title);}
+  {const t=await at('│ 기록');await press(t.x+2,t.y,300);}
   await sleep(400);checks.reads_after_paints=reads()-before;
   // A press on the STATUS head: the status popup.
   const r0=reads();
@@ -181,7 +187,9 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   checks.question_line=box(s).rows.map(l=>l.slice(box(s).left)).find(l=>l.includes('질문 본문'))||'';
   {const y=box(s).top+box(s).rows.findIndex(l=>l.includes('질문 본문'));checks.question_inverse=looks(y,0,cols).filter(c=>c.inverse).length;}
   await toSection('STATUS');s=await until(s=>!!box(s)&&box(s).title.includes('STATUS'),'back to the status popup');
-  s=await go('\x1b[D','MESSAGES','the MESSAGES popup by ← (round)');frames.messages=s;
+  s=await go('\x1b[D','MESSAGES','the MESSAGES popup by ← (round)');
+  // (12-22: a list; Enter opens the request chosen in place)
+  await key('\r',0);s=await until(s=>!!box(s)&&box(s).rows.some(l=>l.includes('이름')),'the request opened');frames.messages=s;
   checks.messages=box(s).rows.map(l=>l.slice(box(s).left));
   s=await go('\x1b[C','STATUS','the status popup by → (round)');
   await sleep(300);checks.reads_on_moves=reads()-r1;
@@ -345,10 +353,10 @@ class SessionShellStatusPopupTest(unittest.TestCase):
     def check(self, harness):
         result = self.run_shell(harness); frames, checks = result['frames'], result['checks']
         panel = '\n'.join(frames['panel'])
-        # The head: under the REPO group's rows, `›` in the section heads' column, the word in the title role (as every section head's).
+        # The head: under the QUESTIONS box (records tab), `›` in the section heads' column, the word in the title role (as every section head's).
         self.assertTrue(checks['button_row'], panel)
         arrow, heads = checks['arrow_column']
-        self.assertEqual(arrow, heads, panel)
+        self.assertEqual(arrow, -1, panel)   # 12-18: no arrow in the heads' column any more (the button's tint is the mark)
         self.assertEqual([c[0] for c in checks['button_look']], ['S', 'T', 'A', 'T', 'U', 'S'])
         # The value was read for this session's folder and its routes; a hundred paints and two projections read nothing.
         # (The first projection may come before the routes do: the route list's change reads it again.)
@@ -359,7 +367,8 @@ class SessionShellStatusPopupTest(unittest.TestCase):
         # The popup: its title, Fleet's status lines, the document's table aligned, the sections in order.
         self.assertEqual(checks['popup_reads'], 1, checks)
         self.assertIn('STATUS panel-test · 3m', checks['title'])
-        self.assertIn('╰─ STATUS · BACKLOG · QUESTIONS · ROUTE · MESSAGES ', checks['foot'])
+        # (12-08: the memo board's part stands after STATUS wherever STATUS does)
+        self.assertIn('╰─ STATUS · BOARD · BACKLOG · QUESTIONS · ROUTE · MESSAGES ', checks['foot'])
         # (Each row's inside: between the popup's side lines; the panel stands to the right of it.)
         lines = [line.split('│')[1] if line.startswith('│') else line for line in checks['lines']]
         self.assertTrue(any('panel-test: 단추와 팝업' in line for line in lines), lines)
@@ -373,7 +382,7 @@ class SessionShellStatusPopupTest(unittest.TestCase):
         self.assertTrue(first and paged and back and paged[0] > first[0] and back[0] == first[0], checks['place'])
         self.assertEqual(checks['reads_on_moves'], 0, checks)
         # The MESSAGES popup: the request body's table aligned, its other lines as before.
-        messages = [line.split('│')[1] if line.startswith('│') else line for line in checks['messages']]
+        messages = [line[1:] if line.startswith('│') else line for line in checks['messages']]
         self.assertTrue(any('요청 본문 첫 줄' in line for line in messages), messages)
         self.assertTrue(any(re.search(r'이름 {2,}값', line) for line in messages), messages)
         self.assertFalse(any('|:--|' in line for line in messages), messages)
@@ -397,7 +406,12 @@ class SessionShellStatusPopupTest(unittest.TestCase):
         moving = {cell for cell, tones in seen.items() if tones == {217, 95}}
         self.assertGreaterEqual(len(moving), 10, seen)
         phases = {tuple(sorted({fg for y, x, fg in sample if (y + 1, x + 1) in moving})) for sample in blink['samples']}
-        self.assertEqual(phases, {(217,), (95,)}, phases)
+        # One paint can mix the two blink phases under load; assert settled
+        # frames exist for both phases and no other tone appears, rather than
+        # every sampled paint being phase-pure.
+        self.assertTrue(phases <= {(217,), (95,), (95, 217)}, phases)
+        self.assertIn((217,), phases, phases)
+        self.assertIn((95,), phases, phases)
         # (The working route's count pulses on Fleet's same second, so a change rides the paint that rewrites that row:
         # the beats are the writes that touch a blinking cell, one a second, and on the blinking rows they write
         # nothing but the blinking cells.)

@@ -456,11 +456,19 @@ def render_record(title, head, lines):
 # ---------------------------------------------------------------------------
 
 
-def _list_routes(root):
+def _list_routes(root, strict=False):
     """route id -> [route file mtime_ns, close result mtime_ns or None], by exact file names."""
     found = {}
     try:
-        with os.scandir(Path(root) / ".runtime" / "routes") as entries:
+        entries = os.scandir(Path(root) / ".runtime" / "routes")
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        if strict:
+            raise
+        return {}
+    try:
+        with entries:
             for entry in entries:
                 match = _OUTCOME_FILE.match(entry.name)
                 if match:
@@ -470,6 +478,8 @@ def _list_routes(root):
                 if match:
                     found.setdefault(match.group(1), [0, None])[0] = entry.stat().st_mtime_ns
     except OSError:
+        if strict:
+            raise
         return {}
     return found
 
@@ -1469,7 +1479,7 @@ def _former_campaigns(root, rid, record, mark):
     return found
 
 
-def catch_up(root, cycle_id=None, *, now=None, git=None):
+def catch_up(root, cycle_id=None, *, now=None, git=None, listing=None):
     """Bring the documents of the campaigns that moved since the last pass up to date.
 
     A campaign moved when one of its cycle records was written or one of its routes closed after the
@@ -1481,7 +1491,7 @@ def catch_up(root, cycle_id=None, *, now=None, git=None):
         return []
     started = time.time_ns() if now is None else int(now * 10 ** 9)  # `now` is the pass's clock
     now = time.time() if now is None else now
-    listing = _list_routes(root)
+    listing = listing if listing is not None else _list_routes(root)
     live = _live_moves(root, listing)
     saved = store._read_json(root / CACHE_REL / "watermark.json") or {}
     mark = saved.get("ns")

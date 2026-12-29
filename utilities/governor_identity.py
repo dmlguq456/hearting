@@ -14,9 +14,12 @@ import json
 import os
 import secrets
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import process_row
 
 
 def _starttime(pid: int) -> str:
@@ -34,11 +37,20 @@ def _ns_inode(name: str) -> int | None:
 
 def capture_local_identity() -> dict[str, Any]:
     """Capture self twice; incomplete coordinates are never a local boundary."""
-    def sample() -> dict[str, Any]:
-        pid = os.getpid()
+    def coordinates(pid: int) -> tuple[str, int, list[str], list[str]]:
+        if sys.platform == "darwin":  # one process table: a process has its one number there
+            found = process_row.row(pid)
+            if found is None:
+                raise ValueError("own process unread")
+            return (found["start"], process_row.MACOS_PID_NAMESPACE_NUMBER, [str(pid)], [str(found["pgid"])])
         status = Path("/proc/self/status").read_text(encoding="utf-8")
         fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
-        nspid, nspgid = fields["NSpid"].split(), fields["NSpgid"].split()
+        return (_starttime(pid), os.stat("/proc/self/ns/pid").st_ino,
+                fields["NSpid"].split(), fields["NSpgid"].split())
+
+    def sample() -> dict[str, Any]:
+        pid = os.getpid()
+        starttime, namespace, nspid, nspgid = coordinates(pid)
         if (not nspid or not nspgid or
                 not all(x.isdecimal() for x in nspid + nspgid) or
                 int(nspid[-1]) != pid or int(nspgid[-1]) != os.getpgrp()):
@@ -48,8 +60,8 @@ def capture_local_identity() -> dict[str, Any]:
         if not boot:
             raise ValueError("missing boot id")
         host = boot_identity()
-        return {"pid": pid, "starttime": _starttime(pid), "boot_id": boot,
-                "pid_namespace": os.stat("/proc/self/ns/pid").st_ino,
+        return {"pid": pid, "starttime": starttime, "boot_id": boot,
+                "pid_namespace": namespace,
                 "NSpid": nspid, "NSpgid": nspgid,
                 **({'boot_host': host['boot_host']} if host.get('boot_id') == boot else {})}
     try:
@@ -62,6 +74,8 @@ def capture_local_identity() -> dict[str, Any]:
 
 
 def _pid1_name() -> str | None:
+    if sys.platform == "darwin":
+        return "launchd"
     try:
         raw = Path("/proc/1/stat").read_text(encoding="utf-8")
         return raw[raw.find("(") + 1 : raw.rfind(")")]
@@ -171,6 +185,8 @@ def retained_witness_is_held(handle: WitnessHandle) -> bool:
         st = os.fstat(handle.fd)
         if (st.st_dev, st.st_ino) != (handle.device, handle.inode):
             return False
+        if sys.platform == "darwin":
+            return process_row.holds_exclusive_lock(handle.fd)
         for line in Path(f"/proc/self/fdinfo/{handle.fd}").read_text().splitlines():
             parts = line.split()
             if (len(parts) >= 7 and parts[0] == "lock:" and
@@ -215,6 +231,39 @@ def close_witness(handle: WitnessHandle) -> None:
         pass
 
 
+def _recorded_elsewhere(binding: dict[str, Any]) -> bool:
+    """Another machine wrote this witness; False whenever either one cannot be named.
+
+    `boot_host` is `machine-id:hostname`. A renamed host is still the same machine.
+    """
+    from resource_run_registry import boot_identity
+    recorded, here = binding.get("identity"), boot_identity()
+    if not isinstance(recorded, dict) or not recorded.get("boot_id") or not here:
+        return False
+    machine = str(recorded.get("boot_host") or "").partition(":")[0]
+    return bool(machine) and machine != here["boot_host"].partition(":")[0] and recorded["boot_id"] != here["boot_id"]
+
+
+def _is_recorded_file(st: os.stat_result, binding: dict[str, Any]) -> bool:
+    """`st_dev` identifies a mount only on the machine that recorded it."""
+    return st.st_ino == binding.get("inode") and (
+        st.st_dev == binding.get("device") or _recorded_elsewhere(binding))
+
+
+def _flock_reaches_other_hosts(device: int) -> bool:
+    """This mount sends flock to its file server. A local or unread mount is a no."""
+    number = f"{os.major(device)}:{os.minor(device)}"
+    try:
+        rows = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    except OSError:
+        return False
+    for mount, _, source in (row.partition(" - ") for row in rows):
+        if mount.split()[2] == number:
+            kind, _, options = source.split(" ", 2)
+            return kind in {"nfs", "nfs4"} and "local_lock=none" in options.split(",")
+    return False
+
+
 def prove_witness_unheld(root: str | Path, binding: dict[str, Any]) -> IdentityObservation:
     """Kernel proof that *no* process holds this lease's claimant description.
 
@@ -226,7 +275,9 @@ def prove_witness_unheld(root: str | Path, binding: dict[str, Any]) -> IdentityO
     by the kernel only when the last descriptor referring to it is closed.
     Taking ``LOCK_EX`` on the exact recorded file therefore proves that the
     claimant and every descendant that inherited its descriptor are gone --
-    in any PID namespace, immune to PID reuse, without reading /proc.
+    in any PID namespace, immune to PID reuse, without reading /proc. A lease
+    another machine recorded is proven the same way, but only where this mount
+    sends its locks to the shared file server.
 
     Returns ``unheld``/``exclusive-lock-acquired`` on proof. Every other
     outcome keeps the lease occupied and names why: a replaced, mismatched,
@@ -254,7 +305,7 @@ def prove_witness_unheld(root: str | Path, binding: dict[str, Any]) -> IdentityO
             after = os.fstat(fd)
             if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
                 return IdentityObservation("unknown", "witness-replaced", binding)
-            if after.st_dev != binding.get("device") or after.st_ino != binding.get("inode"):
+            if not _is_recorded_file(after, binding):
                 return IdentityObservation("unknown", "witness-binding-mismatch", binding)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -297,7 +348,7 @@ def observe_witness(root: str | Path, binding: dict[str, Any]) -> IdentityObserv
             payload = os.read(fd, 1 << 20)
             if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
                 return IdentityObservation("unknown", "witness-replaced", binding)
-            if after.st_dev != binding.get("device") or after.st_ino != binding.get("inode") or _digest(payload) != binding.get("payload_sha256"):
+            if not _is_recorded_file(after, binding) or _digest(payload) != binding.get("payload_sha256"):
                 return IdentityObservation("unknown", "witness-binding-mismatch", binding)
             decoded = json.loads(payload.decode("utf-8"))
             expected = {
@@ -315,6 +366,8 @@ def observe_witness(root: str | Path, binding: dict[str, Any]) -> IdentityObserv
                 if (latest.st_dev, latest.st_ino) != (after.st_dev, after.st_ino):
                     return IdentityObservation("unknown", "witness-replaced", binding)
                 return IdentityObservation("live", "exact-witness-lock-held", binding)
+            if _recorded_elsewhere(binding) and not _flock_reaches_other_hosts(after.st_dev):
+                return IdentityObservation("unknown", "witness-lock-not-shared", binding)
             return IdentityObservation("unknown", "witness-unlocked", binding)
         finally:
             os.close(fd)

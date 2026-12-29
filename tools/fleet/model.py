@@ -251,6 +251,10 @@ class ShellJob(TypedDict, total=False):
     command_display_source: Optional[str]
     command_source: Optional[str]
     command_reason: Optional[str]
+    description: Optional[str]          # Claude Bash ``description``, redacted as the command is
+    cell_id: Optional[str]              # Codex 0.171 ``exec`` cell, and when it answered running
+    cell_yield_at: Optional[float]
+    cell_exit_code: Optional[int]       # its named command's code, separate from the cell's lifecycle
     started_at: Optional[float]
     start_source: Optional[str]
     native_event_at: Optional[float]
@@ -273,6 +277,7 @@ class ShellJob(TypedDict, total=False):
     process_identity: Optional[dict]
     output_path: Optional[str]
     output_size: Optional[int]
+    output_tail: list[str]              # the output file's last lines, read when its size changed
     output_identity: Optional[dict]
     native_output_observed: Optional[bool]
     native_output_cursor: Optional[int]
@@ -597,6 +602,11 @@ class Session:
     # (`session_registry.session_aliases`). DISPLAY JOIN ONLY — never a ledger address,
     # a `report-agent-session` value, or a completion/wake recipient.
     session_aliases: Optional[list] = None
+    # Shell-host upgrade fact for the overview (display only): this window's
+    # host runs an older release than its launch path names.
+    old_shell: bool = False
+    shell_upgrade_reason: Optional[str] = None
+    claimed_tag: Optional[str] = None
     # Reverse of `steward_targets`: the sessions whose steward marker names THIS session.
     # Derived from the same read-only markers, so a target can finally show who watches it.
     steward_parents: Optional[list] = None
@@ -631,9 +641,16 @@ class Session:
     association_ambiguity: Optional[str] = None
     _context_evidence: Optional[ContextEvidence] = field(default=None, repr=False, compare=False)
     _refresh_source: Optional[dict] = field(default=None, repr=False, compare=False)
+    # In-progress tidy stage sentence for this exact window (display only):
+    # set by the collectors pass from session_tidy.stage_notice_display when
+    # no finished tidy result is waiting; "" everywhere else.
+    tidy_stage: str = ""
 
     def to_dict(self):
-        return _public_value(self)
+        payload = _public_value(self)
+        if not self.tidy_stage:
+            payload.pop("tidy_stage", None)
+        return payload
 
 
 @dataclass

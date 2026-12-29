@@ -27,7 +27,8 @@ Three scenarios, each measured on the real TUI through the loopback model:
     prompt to record whether the notice rides the next prompt instead.
 
 Synthetic data (only under the fixture root): one registry row in the fixture's
-``AGENT_DISPATCH_JOBS``, a ``sleep`` process standing in for the child, the
+``AGENT_DISPATCH_JOBS``, a ``sleep`` process standing in for the child under the
+harness's command name and the attempt's tag, the
 pending-delivery record written by the production close helpers
 (``dispatch_contract.close_attempt_row`` +
 ``dispatch_completion_join.materialize_after_terminal_close``), and, for the
@@ -56,7 +57,7 @@ from harness_behavior_scenarios import Reply, Scenario, wait_for  # noqa: E402
 # --------------------------------------------------------------------------
 
 FX_HELPER = r'''
-import json, os, signal, subprocess, sys, time
+import json, os, shutil, signal, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -82,6 +83,35 @@ def session():
     return harness or CONF["harness"], sid, ident.source or "transcript"
 
 
+def solo_route():
+    """One compiled solo route of this fixture, as a launch leaves its file."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("hb_fx_route", home / "utilities" / "capability-route.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    ready = [{"harness": h, "transport": "headless", "surface": "registered-headless", "status": "supported",
+              "probe_source": "fixture", "probe_time": "2026-11-14T00:00:00Z"} for h in ("claude", "codex", "opencode")]
+    route = module.compose_route(
+        capability="autopilot-code", capability_mode="dev", shape="solo", graph=None, slug="hbfx-solo",
+        cwd=module.ROOT, artifact_root=str(HERE / "artifacts"), unassigned=True, dispatch_evidence=None,
+        registered_headless_evidence={"candidates": ready},
+        selection_pins=module._parse_selection_pins([], None), profile="deep",
+        work_request={"text": "fixture solo", "owner_harness": None})
+    path = HERE / "hb_fx_route.json"
+    path.write_text(json.dumps(route))
+    return dict(route, route_file=str(path))
+
+
+def start_child(harness, attempt):
+    """A process that reads as this attempt's running worker: a harness's command carrying the attempt's tag."""
+    sleep = shutil.which("sleep")
+    if not sleep:        # never run the harness's own command in its place
+        sys.exit("HB-FIXTURE-ERROR sleep is not on PATH; the synthetic child was not started")
+    return subprocess.Popen([harness, "900"], executable=sleep,
+                            env={**os.environ, "AGENT_DISPATCH_ATTEMPT_ID": attempt}, start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def register(flags):
     from harness_capabilities import parent_completion
     if "delay" in flags:
@@ -89,15 +119,21 @@ def register(flags):
         # start the native tool moved to the background): the row appears later.
         time.sleep(float(CONF.get("delay_seconds", 6)))
     harness, sid, source = session()
+    if "whoami" in flags:
+        state_file.write_text(json.dumps({"harness": harness, "session_id": sid}))
+        print(f"HB-REGISTERED harness={harness} session_source={source} nothing-launched")
+        return
+    if "solo" in flags:
+        # Another session's launch, on this window's harness or the one the scenario names.
+        harness, sid, source = CONF.get("launcher_harness") or CONF["harness"], CONF["launcher"], "launcher"
     carrier = parent_completion(harness).get("carrier", "")
     jobs.parent.mkdir(parents=True, exist_ok=True)
-    child = subprocess.Popen(["sleep", "900"], start_new_session=True, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    child = start_child(harness, attempt)
     stat = Path(f"/proc/{child.pid}/stat").read_text()
     start = stat.rsplit(")", 1)[1].split()[19]
     ns = os.readlink(f"/proc/{child.pid}/ns/pid")
     meta = ["attempt_schema_version=2", "capability=autopilot-code", "dispatch_depth=1",
-            "worker_type=" + ("frame" if "frame" in flags else "review"),
+            "worker_type=" + ("frame" if "frame" in flags else "owner" if "solo" in flags else "review"),
             "transport=headless", "execution_surface=registered-headless",
             "registered_worker=1", "fallback_hop=same-harness-headless", f"harness={harness}",
             f"parent_sid={sid}", f"parent_completion_delivery={carrier}"]
@@ -116,14 +152,17 @@ def register(flags):
         # A frame leg carries its route's identity and no parent attempt (its parent is the session).
         import hashlib
         meta += ["route_id=rt-" + hashlib.sha256(attempt.encode()).hexdigest()[:16], "route_node=frame"]
+    route = solo_route() if "solo" in flags else None
+    if route:
+        meta += [f"route_id={route['route_id']}", f"route_hash={route['route_hash']}", "route_node=one-shot",
+                 f"route_file={route['route_file']}"]
     stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     with jobs.open("a", encoding="utf-8") as handle:
         handle.write("\t".join([stamp, "open", str(HERE), str(HERE), "hbfx-child", ",".join(meta)]) + "\n")
     children = [{"attempt": attempt, "pid": child.pid}]
     if "pair" in flags:
         # The second frame leg of the same route (`frame-alternative`), registered with the first.
-        other = subprocess.Popen(["sleep", "900"], start_new_session=True, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        other = start_child(harness, attempt + "-alt")
         other_start = Path(f"/proc/{other.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
         swap = {"pid=": f"pid={other.pid}", "pgid=": f"pgid={other.pid}", "pid_start=": f"pid_start={other_start}",
                 "attempt_id=": f"attempt_id={attempt}-alt", "route_node=": "route_node=frame-alternative"}
@@ -146,7 +185,8 @@ def register(flags):
             sidecar = {"error": f"{type(exc).__name__}: {exc}"}
     state = {"harness": harness, "session_id": sid, "session_source": source, "carrier": carrier,
              "runtime_binding": list(binding) if binding else None, "child_pid": child.pid,
-             "children": children, "jobs": str(jobs), "sidecar": sidecar}
+             "children": children, "jobs": str(jobs), "sidecar": sidecar,
+             "route_id": route["route_id"] if route else None}
     state_file.write_text(json.dumps(state))
     print(f"HB-REGISTERED harness={harness} carrier={carrier} session_source={source} "
           f"binding={'yes' if binding else 'no'} sidecar={'yes' if sidecar and 'pid' in sidecar else 'no'}")
@@ -300,7 +340,10 @@ def _summary(record: dict) -> dict:
             "last_text": record["last_text"][-500:], "reply": record.get("reply")}
 
 
-def _hits(text: str, marker) -> int:
+def _hits(record: dict, marker) -> int:
+    if isinstance(marker, CompletionReceipt):
+        return len(marker.findall(record))
+    text = record["text"]
     return len(marker.findall(text)) if hasattr(marker, "findall") else text.count(marker)
 
 
@@ -308,8 +351,138 @@ def _carrying(requests, marker, start: int):
     """Requests from ``start`` on that carry *more* ``marker`` occurrences than
     any earlier request did: new content (a receipt or notice) reached the
     model, not just history that already mentioned it."""
-    baseline = max((_hits(r["text"], marker) for r in requests[:start]), default=0)
-    return [record for record in requests[start:] if _hits(record["text"], marker) > baseline]
+    baseline = max((_hits(r, marker) for r in requests[:start]), default=0)
+    return [record for record in requests[start:] if _hits(record, marker) > baseline]
+
+
+# One attempt's end reaches the model in one of three carrier sections, each inside one text part of a
+# request: the Claude rewake's line, the Codex queue's envelope (the part's own first line), and the delivery
+# block the OpenCode carrier and every harness's prompt hook render.  Only those are read, and only with the
+# attempt and its outcome in the same formal fields: a supervision warning, a diagnostic that quotes
+# `state=success attempt_id=...` and another input's `classification=success` are no receipt.
+_REWAKE = re.compile(r"Hearting dispatch [^.\n]+\. Runtime owner completion receipt schema=2 state=(?P<state>[\w-]+) attempt_id=(?P<attempt>[\w-]+) "
+                     r"[^\n]*?\breason=(?P<reason>[\w-]+) required_action=(?P<action>\S+?)\.(?=\s|$)")
+_ENVELOPE = "AGENT_HARNESS_COMPLETION_V1\n"
+_DELIVERY = re.compile(r"- delivery_id=(?P<delivery>\S+) route_id=(?P<route>\S+) route_node=\S+ attempts=\d+ attempt_id=.+")
+_WORK = re.compile(r"\battempt_id=(\S+) status=\S+ required_action=(\S+) classification=(\S+)")
+_BOUND = "HEARTING_RECEIPT_V1 "          # each carrier's own marker of the delivery, after its receipt
+_SUMMARY = re.compile(r"\[(?:Completion summary|완료 요약)\] ")
+_SUMMARY_END = ("Artifact: ", "산출물: ")   # the summary's last line
+_TURN = re.compile(r"Turn (\d+) of this (?:unit )?route\b")     # the line before a continued turn's summary
+_NAMED = re.compile(r"(?<![\w-])(?:att|rt)-[\w-]+")            # the attempts and routes a line names
+# What only a work that is not finished is told: to look at its failure, or to start it over.
+UNFINISHED = ("current frame results", "a failed frame", "compose-again", "inspect-done-failure")
+
+
+def _words(state, classification, reason, action) -> dict:
+    return {"state": state, "classification": classification, "reason": reason, "required_action": action}
+
+
+def _sections(part: str):
+    """``(works, follow-up text)`` of every carrier section in one text part; a work is
+    ``(attempt, route, receipt words)``, its route empty where the carrier does not name one."""
+    rewakes = list(_REWAKE.finditer(part))
+    for hit, after in zip(rewakes, [*rewakes[1:], None]):
+        follow = part[hit.end():after.start() if after else len(part)]
+        yield [(hit["attempt"], "", _words(hit["state"], None, hit["reason"], hit["action"]))], follow.split(_BOUND)[0]
+    if part.startswith(_ENVELOPE):
+        try:
+            receipt, end = json.JSONDecoder().raw_decode(part, len(_ENVELOPE))
+        except ValueError:
+            return
+        yield [(child.get("attempt_id"), "", _words(None, child.get("delivery_classification"), child.get("reason"),
+                                                    child.get("required_action")))
+               for child in receipt.get("children") or [] if isinstance(child, dict)], part[end:].split(_BOUND)[0]
+        return
+    for block in part.split("\n\n"):           # a delivery block holds no blank line: receipts first, then every follow-up
+        lines = block.split("\n")
+        rows = [hit for hit in map(_DELIVERY.fullmatch, lines) if hit]
+        marks = [n for n, line in enumerate(lines) if line.startswith(_BOUND)]
+        bound = {lines[n].split()[1] for n in marks}
+        if rows and all(hit["delivery"] in bound for hit in rows):
+            yield [(attempt, hit["route"], _words(None, outcome, None, action))
+                   for hit in rows for attempt, action, outcome in _WORK.findall(hit[0])], "\n".join(lines[marks[-1] + 1:])
+
+
+def named_works(line: str) -> set[str]:
+    """The attempt and route ids a line names, each whole (`rt-10` is not `rt-1`)."""
+    return set(_NAMED.findall(line))
+
+
+def _follow_up(works, attempt: str, route: str, turn: int, follow: str) -> tuple[str, str]:
+    """(this work's own summary, the rest of the follow-up that is about it) in one section.
+
+    A summary is this work's when its head names the work's route and the turn line before it, where there is
+    one, names this turn; one that names another is another's even in a section of one work.  A section that
+    joins works lists every receipt first: there the summary counts only when no other work has the route, and a
+    line is about this work when it, or the last line before it that names any work, names this one."""
+    alone = len(works) == 1
+    lines, own, rest, ours, at = follow.split("\n"), [], [], True, 0
+    while at < len(lines):
+        if not _SUMMARY.match(lines[at]):
+            named = named_works(lines[at])
+            ours = bool({attempt, route} & named) if named else ours
+            if alone or ours:
+                rest.append(lines[at])
+            at += 1
+            continue
+        after = next((n for n in range(at + 1, len(lines)) if _SUMMARY.match(lines[n])), len(lines))
+        end = next((n + 1 for n in range(at, after) if lines[n].startswith(_SUMMARY_END)), after if alone else None)
+        said = _TURN.match(lines[at - 1]) if at else None
+        ours = (not route or lines[at].endswith(f" · route {route}")) and not (turn and said and int(said[1]) != turn)
+        if ours and end:
+            own.append("\n".join(lines[at:end]))
+        at = end or at + 1
+    sole = alone or bool(route) and [name for _a, name, _w in works].count(route) == 1
+    return own[0] if sole and len(own) == 1 else "", "\n".join(rest)
+
+
+def _receipts(record: dict, attempt: str, route: str = "", turn: int = 0) -> list[tuple[dict, str]]:
+    """(receipt words, this work's own summary) for every receipt of ``attempt``'s end, in request order.
+
+    ``route`` and ``turn`` are what the reader already knows of the work; a carrier that names no route (the
+    rewake, the envelope) is held to that one when its section is this work's alone."""
+    found = []
+    for part in record.get("parts") or [record["text"]]:
+        for works, follow in _sections(part):
+            for name, named, words in works:
+                if name != attempt:
+                    continue
+                known = named or (route if len(works) == 1 else "")
+                summary, rest = _follow_up(works, attempt, known, turn, follow)
+                if route and known and known != route:
+                    summary = ""
+                told = "\n".join((words["required_action"] or "", summary, rest))
+                found.append((dict(words, has_summary=bool(summary),
+                                   unfinished=[word for word in UNFINISHED if word in told]), summary))
+    return found
+
+
+def end_receipts(record: dict, attempt: str, route: str = "", turn: int = 0) -> list[dict]:
+    """The receipt words of ``attempt``'s end in one request, whether its own summary came with each, and what
+    each told it that only unfinished work is told."""
+    return [words for words, _summary in _receipts(record, attempt, route, turn)]
+
+
+def receipt_summary(record: dict, attempt: str, route: str = "", turn: int = 0) -> str:
+    """This work's own summaries in those receipts, wherever the carrier put them."""
+    return "\n".join(summary for _w, summary in _receipts(record, attempt, route, turn) if summary)
+
+
+def completed(words: dict) -> bool:
+    """A receipt of finished work: its outcome is success and it asks for nothing but to go on."""
+    return ("success" in (words["state"], words["classification"])
+            and words["required_action"] == "advance-completed" and not words["unfinished"])
+
+
+class CompletionReceipt:
+    """``_carrying`` marker: the attempt's completion receipts, never a notice that only names it."""
+
+    def __init__(self, attempt: str):
+        self.attempt = attempt
+
+    def findall(self, record: dict) -> list[dict]:
+        return [words for words in end_receipts(record, self.attempt) if completed(words)]
 
 
 # --------------------------------------------------------------------------
@@ -338,7 +511,7 @@ class CompletionReceiptScenario(Scenario):
                 if self.NEXT in last:
                     return Reply("Next action finished.")
                 return Reply("The child is running; I will continue when its completion arrives.")
-            if self.attempt in record["text"] and not done_next:
+            if CompletionReceipt(self.attempt).findall(record) and not done_next:
                 return Reply(shell=f"echo {self.NEXT}-$((20+22))")
             if "SCENARIO-RECEIPT start" in last and not any(r["reply"].get("shell") for r in earlier):
                 return Reply(shell=_shell(run, *self.register_args()))
@@ -364,13 +537,15 @@ class CompletionReceiptScenario(Scenario):
         run.evidence["requests_before_completion"] = before
         completed_at = time.time()
         run.evidence["complete"] = _helper(run, "complete")
-        woke = wait_for(lambda: _carrying(run.main_requests(), self.attempt, before), 120, 1)
+        receipt = CompletionReceipt(self.attempt)
+        woke = wait_for(lambda: _carrying(run.main_requests(), receipt, before), 120, 1)
         run.wait_idle(8, 60)
         requests = run.main_requests()
         run.evidence["probe_after_wait"] = _helper(run, "probe")
         if woke:
             first = woke[0]
             run.evidence["wake_request"] = _summary(first)
+            run.evidence["wake_receipts"] = receipt.findall(first)
             run.evidence["seconds_after_completion"] = round(first["at"] - completed_at, 1)
             ran = any(f"{self.NEXT}-42" in r["text"] for r in requests[first["main_index"]:])
             run.evidence["next_action_ran"] = ran
@@ -381,7 +556,7 @@ class CompletionReceiptScenario(Scenario):
         count = len(requests)
         run.prompt(self.PROBE)
         run.wait_idle(8, 60)
-        later = _carrying(run.main_requests(), self.attempt, count)
+        later = _carrying(run.main_requests(), receipt, count)
         run.evidence["fallback_next_prompt"] = bool(later)
         if later:
             run.evidence["fallback_request"] = _summary(later[0])

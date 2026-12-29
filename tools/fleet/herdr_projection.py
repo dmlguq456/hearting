@@ -310,22 +310,33 @@ def _tag_metadata_identity(agent):
     return (pane, harness, sid) if isinstance(sid, str) and sid else None
 
 
-def refresh_observed_tag_metadata(agents) -> None:
-    """A delayed detail may update only the same currently observed pane.
+# A pass starts header redraws for this long after its first; the panes left wait for the next
+# full collection, which finds them still mismatched. One redraw is bounded by its own timeouts.
+_REDRAW_BUDGET_S = 0.5
 
-    This reads target identity immediately before each metadata attempt; it
-    never changes session identity/lifecycle or reclassifies Fleet rows.
+
+def refresh_observed_tag_metadata(agents) -> None:
+    """Redraw the headers of ``agents`` (a full collection's panes) that show another number.
+
+    Each write updates only the same currently observed pane: right before it is sent, Herdr is
+    read again (not this pass's census view) and the pane's identity and number are checked. It
+    never changes session identity/lifecycle, never prompts or wakes the pane's session, and
+    sends nothing when every header is right.
     """
     from fleet.collectors.herdr import list_agents
     herdr = shutil.which("herdr")
     if not herdr:
         return
-    for observed, held in _tag_metadata_targets(agents):
+    targets = _tag_metadata_targets(agents)
+    deadline = time.monotonic() + _REDRAW_BUDGET_S
+    for number, (observed, held) in enumerate(targets):
+        if number and time.monotonic() >= deadline:
+            break
         pane, harness, sid = observed
         metadata = _metadata_command(herdr, harness, sid, pane, held=held)
         # Titles and personal formatters may be slow. Confirm the target after
-        # all preparation, immediately before sending the metadata command.
-        current = list_agents()
+        # all preparation, immediately before sending, on a new Herdr read.
+        current = list_agents(fresh=True)
         peers = [row for row in current or [] if row.get("pane_id") == observed[0]]
         if len(peers) == 1 and _tag_metadata_identity(peers[0]) == observed:
             prepared = re.match(r"^\[([0-9a-f]{2})\]",
@@ -340,6 +351,12 @@ def refresh_observed_tag_metadata(agents) -> None:
 # narrowed on every pass to the panes that pass looks at, so it does not grow.
 _HEADERS = {}
 _HEADERS_LOCK = threading.Lock()
+# The header a pane showing a held session (or just leaving one) should have, with what it was
+# computed from: ``{(pane, harness, sid): (inputs, (held, display_agent, title))}``. The same
+# number, sessions, title and answer wait give the same header, so a pass where none of them
+# changed runs no formatter or steward judgment for the pane (a steward mark alone that changes
+# shows with the next change of these). Narrowed like ``_HEADERS``.
+_WANTED = {}
 
 
 def _header_of(held, command):
@@ -370,8 +387,8 @@ def _tag_metadata_targets(agents):
     another title (another source, a person's edit, a reshaped string)."""
     agents = list(agents or ())
     with _HEADERS_LOCK:
-        known = dict(_HEADERS)
-    found, present, settled = [], set(), {}
+        known, computed = dict(_HEADERS), dict(_WANTED)
+    found, present, settled, waits = [], set(), {}, []
     for agent in agents:
         identity = _tag_metadata_identity(agent)
         if identity is None:
@@ -387,7 +404,15 @@ def _tag_metadata_targets(agents):
         stale = not shown or shown.group(1) != tag
         last = known.get(identity)
         if not stale and (held or (last and last[0])) and isinstance(agent.get("title"), str):
-            wanted = _header_of(held, _metadata_command("herdr", harness, sid, pane, held=held))
+            if not waits:
+                waits.append(_wait_view())
+            inputs = (held, tag, session_title(harness, held or sid),
+                      _waiting(harness, sid, held, waits[0]))
+            if computed.get(identity, (None,))[0] == inputs:
+                wanted = computed[identity][1]
+            else:
+                wanted = _header_of(held, _metadata_command("herdr", harness, sid, pane, held=held))
+                computed[identity] = (inputs, wanted)
             if wanted[2] == agent["title"]:
                 settled[identity] = wanted
             else:
@@ -395,22 +420,13 @@ def _tag_metadata_targets(agents):
         if stale:
             found.append((identity, held))
     with _HEADERS_LOCK:
-        for identity in list(_HEADERS):
-            if identity not in present:
-                del _HEADERS[identity]
+        for memory in (_HEADERS, _WANTED):
+            for identity in list(memory):
+                if identity not in present:
+                    del memory[identity]
         _HEADERS.update(settled)
+        _WANTED.update((identity, value) for identity, value in computed.items() if identity in present)
     return found
-
-
-def refresh_tag_metadata(agents) -> None:
-    """Refresh changed numbers on exactly identified panes, even while idle.
-
-    This reuses the regular metadata projection. It reports no runtime session
-    identity or lifecycle, and never prompts or wakes the pane's session.
-    """
-    for (pane, harness, sid), held in _tag_metadata_targets(agents):
-        sent = _report(harness, sid, pane, False, **({"held": held} if held else {}))
-        _remember_header((pane, harness, sid), held, sent)
 
 
 def compose(harness: str, session_id: str, *, tag=None, steward=None, title=None,
@@ -548,7 +564,7 @@ def _in_shared_codex_service() -> bool:
 
 
 def _defer_until_proven(session_id: str, report_session: bool, *,
-                        session_seq=None, session_start_source=None) -> None:
+                        session_seq=None, session_start_source=None, reopened=False) -> None:
     """Report a Codex session its own hook could not prove, once its TUI is proven.
 
     A Codex TUI started without the managed app-server attaches to the user's shared
@@ -557,13 +573,16 @@ def _defer_until_proven(session_id: str, report_session: bool, *,
     TUI also has no provable thread until its first turn starts. Either way the pane
     stayed anonymous, so a detached helper waits for the board's resolver to prove a live
     TUI on this session and reports to the pane herdr gave that TUI.
+
+    ``reopened``: the session shell just reopened this session (`codex resume <id>`). Its
+    start hook waits for the first turn, so `_await_reopened` reports it once meanwhile.
     """
     if not _THREAD_ID.fullmatch(session_id or ""):
         return
     if _codex_status_line_feasibility() == "incapable":
         return
     command = [sys.executable, str(Path(__file__).resolve()), "--harness", "codex",
-               "--session-id", session_id, "--await-codex-tui"]
+               "--session-id", session_id, "--reopened" if reopened else "--await-codex-tui"]
     if not report_session:
         command.append("--no-report-session")
     if session_seq is not None:
@@ -594,7 +613,7 @@ def _herdr_endpoint(socket_path):
             os.environ["HERDR_SOCKET_PATH"] = inherited
 
 
-def _codex_tui_endpoint(session_id: str):
+def _codex_tui_endpoint(session_id: str, **only):
     """The unique pane/socket pair whose live foreground Codex TUI proves ``session_id``."""
     try:
         # The deferred reporter runs this module as a script, without the
@@ -603,7 +622,7 @@ def _codex_tui_endpoint(session_id: str):
         if utilities not in sys.path:
             sys.path.insert(0, utilities)
         from pane_ownership import codex_tui_pane_endpoint
-        return codex_tui_pane_endpoint(session_id)
+        return codex_tui_pane_endpoint(session_id, **only)
     except Exception:
         return None
 
@@ -621,6 +640,52 @@ def _codex_tui_pane(session_id: str, *, transport=None):
     if transport is not None:
         transport.update(socket_path=socket_path)
     return pane
+
+
+def _reopened_seats(session_id: str) -> list:
+    """The unspoken session-shell windows reopened with ``session_id``.
+
+    None once the start hook has reported, and for a window outside the shell: nothing there
+    could tell later that it moved on to another conversation before its first turn.
+    """
+    try:
+        utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+        if utilities not in sys.path:
+            sys.path.insert(0, utilities)
+        import session_shell
+        return [row for row in session_shell.bindings(harness="codex", sid="-")
+                if session_shell.codex_reopened_thread(row) == session_id]
+    except Exception:
+        return []
+
+
+def _await_reopened(session_id: str) -> None:
+    """Report a reopened window once, when Codex confirms it still shows ``session_id``.
+
+    Many windows reopen together after a reboot, each with its own reporter, so this one reads
+    the shell's records first and then only its own window.
+    """
+    deadline, seen = time.monotonic() + _PROOF_WAIT_S, False
+    while time.monotonic() < deadline:
+        seats = _reopened_seats(session_id)
+        if seen and not seats:
+            return  # its first turn ran, or it closed
+        seen = bool(seats)
+        only = {"pids": [row["native_pid"] for row in seats]}
+        endpoint = _codex_tui_endpoint(session_id, **only) if seats else None
+        if endpoint:
+            from fleet.collectors import procscan
+            from fleet.process_identity import native_resume_wire_argv
+            pane, socket_path = endpoint
+            argv = next((procscan._read_argv(pid) for pid in only["pids"]
+                         if procscan.read_environ(pid).get("HERDR_PANE_ID") == pane), None)
+            with _herdr_endpoint(socket_path):
+                _report("codex", session_id, pane, True, reopened=True, display_relations=True,
+                        resume_argv=native_resume_wire_argv(argv, "codex", session_id),
+                        _proof=lambda: (_reopened_seats(session_id) == seats
+                                        and _codex_tui_endpoint(session_id, **only) == endpoint))
+            return
+        time.sleep(2)
 
 
 def _await_tui_and_project(session_id: str, report_session: bool, *,
@@ -926,6 +991,33 @@ def _send_projection(command, observation):
             observation[field] = "spawn-error"
 
 
+def _human_waits():
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+    import human_wait_state
+    return human_wait_state
+
+
+def _wait_view():
+    """The answer-wait view a header's wait mark reads (empty when it cannot be read)."""
+    try:
+        return _human_waits().cached_view() or {"items": [], "by_session": {}}
+    except Exception:
+        return {"items": [], "by_session": {}}
+
+
+def _waiting(harness, session_id, held, waits):
+    """True when a current answer waits on this session, or on the held session its pane shows."""
+    try:
+        ids = set(waits.get("by_session", {}).get((harness, session_id), ()))
+        if held and held != session_id:
+            ids |= set(waits.get("by_session", {}).get((harness, held), ()))
+        return any(item.get("id") in ids and not item.get("stale") for item in waits.get("items", ()))
+    except (AttributeError, TypeError):
+        return False
+
+
 def _metadata_command(herdr, harness, session_id, pane, *, display_relations=False, held=None):
     """``held``: the session a viewer pane shows (its conversation sent to the background); the
     header then names that session — its number and title — and keeps the window's steward mark."""
@@ -939,19 +1031,8 @@ def _metadata_command(herdr, harness, session_id, pane, *, display_relations=Fal
     agent, shown_title = compose(harness, shown_id, title=custom_title or title, steward=steward,
                                  label=label, display_relations=display_relations)
     try:
-        utilities = str(Path(__file__).resolve().parents[2] / "utilities")
-        if utilities not in sys.path:
-            sys.path.insert(0, utilities)
-        import human_wait_state
-        waits = human_wait_state.cached_view()
-        if waits is None:
-            waits = {"items": [], "by_session": {}}
-        waiting_ids = set(waits.get("by_session", {}).get((harness, session_id), ()))
-        if held and held != session_id:
-            waiting_ids |= set(waits.get("by_session", {}).get((harness, held), ()))
-        if any(item.get("id") in waiting_ids and not item.get("stale")
-               for item in waits.get("items", ())):
-            shown_title = human_wait_state.ui_translator()("wait.title") + " " + shown_title
+        if _waiting(harness, session_id, held, _wait_view()):
+            shown_title = _human_waits().ui_translator()("wait.title") + " " + shown_title
     except Exception:
         pass
     # Herdr replaces the whole metadata record, so send both fields together.
@@ -1089,18 +1170,49 @@ def project_panel(binding, values, questions, *, pane_id=None):
     return True
 
 
+def codex_start_word(session_id, source):
+    """The start word Herdr is told for a Codex report proven current; normally ``source`` itself.
+
+    Herdr replaces the number a Codex pane holds only for startup, clear, resume and compact
+    (0.9.5). A window reopened with another number may hold that one from before its first turn,
+    and a report with no word or with ``fork`` would leave it there. A side conversation, which
+    Codex keeps in no file, never takes the pane over.
+    """
+    if source not in (None, "fork"):
+        return source
+    try:
+        utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+        if utilities not in sys.path:
+            sys.path.insert(0, utilities)
+        import session_shell
+        from fleet.collectors.codex import rollout_exists_for_session_id
+        opened = [session_shell.codex_launch_thread(row)
+                  for row in session_shell.bindings(harness="codex", sid=session_id)]
+        if any(opened) and session_id not in opened and rollout_exists_for_session_id(session_id):
+            return "startup"
+    except Exception:
+        pass
+    return source
+
+
 def _report(harness: str, session_id: str, pane: str, report_session: bool,
             observation=None, session_seq=None, session_start_source=None, resume_argv=None,
-            _proof=None, display_relations: bool = False, held=None):
-    """Report one pane; the metadata command it sent, else ``None``."""
+            _proof=None, display_relations: bool = False, held=None, reopened: bool = False):
+    """Report one pane; the metadata command it sent, else ``None``.
+
+    ``reopened`` is a window's report ahead of its start hook. It carries no seq and no start
+    word, so Herdr takes it only while it holds no other number, and every hook report wins
+    over it, whichever of the two arrives last.
+    """
     herdr = shutil.which("herdr")
     if not herdr:
         if observation is not None:
             observation["reason"] = "herdr-unavailable"
         return
     source = "herdr:%s" % harness
-    lifecycle = _session_lifecycle(harness, session_seq, session_start_source, resume_argv,
-                                   session_id=session_id)
+    lifecycle = ({"resume_argv": resume_argv} if reopened else
+                 _session_lifecycle(harness, session_seq, session_start_source, resume_argv,
+                                    session_id=session_id))
     if lifecycle is None:
         report_session = False
     def current():
@@ -1113,6 +1225,8 @@ def _report(harness: str, session_id: str, pane: str, report_session: bool,
             observation["reason"] = "guard-refused-before-report"
         return
     if report_session:
+        if harness == "codex" and not reopened:
+            session_start_source = codex_start_word(session_id, session_start_source)
         session_command = [herdr, "pane", "report-agent-session", pane, "--source", source,
                            "--agent", harness, "--agent-session-id", session_id]
         if session_seq is not None:
@@ -1158,9 +1272,14 @@ def main(argv=None) -> int:
                         help="print the composed metadata instead of reporting it")
     parser.add_argument("--await-codex-tui", action="store_true",
                         help="wait until a live Codex TUI is proven on --session-id, then report")
+    parser.add_argument("--reopened", action="store_true",
+                        help="the session shell reopened this Codex session: report it once ahead of its first turn")
     parser.add_argument("--may-report", action="store_true",
                         help="exit 0 when this process may report the session, else 1")
     args = parser.parse_args(argv)
+    if args.reopened:
+        _await_reopened(args.session_id)
+        return 0
     if args.await_codex_tui:
         _await_tui_and_project(args.session_id, not args.no_report_session,
                                session_seq=args.seq,

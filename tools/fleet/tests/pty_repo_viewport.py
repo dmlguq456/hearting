@@ -484,6 +484,10 @@ class PtyRun:
                 if data:
                     self.transcript.extend(data)
 
+    # The first frame comes after the child has started Python and compiled all of Fleet (it keeps no bytecode): 2 s on an idle machine, more than
+    # the 3 s a step has where other suites share the CPU. A child that ended is still told at once.
+    FIRST_FRAME = 30.0
+
     def wait_for(self, description, predicate, timeout=3.0):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
@@ -628,7 +632,8 @@ class PtyRun:
 
     def run_default(self):
         state = self.wait_for("initial painted session frame",
-                              lambda s: s["hit_valid"] and s["repo_rows"] and s["click_rows"])
+                              lambda s: s["hit_valid"] and s["repo_rows"] and s["click_rows"],
+                              timeout=self.FIRST_FRAME)
         # Let the first basic and detail snapshots publish and be repainted. A
         # hit map invalidated at the refresh boundary must not drive an action.
         self.drain(0.45)
@@ -795,7 +800,8 @@ class PtyRun:
 
     def run_opt_out(self):
         state = self.wait_for("initial painted opt-out frame",
-                              lambda s: s["hit_valid"] and s["repo_rows"] and s["click_rows"])
+                              lambda s: s["hit_valid"] and s["repo_rows"] and s["click_rows"],
+                              timeout=self.FIRST_FRAME)
         self.drain(0.45)
         state = self.state() or state
         cfg = state["mouse_config"]
@@ -879,12 +885,7 @@ class PtyRun:
                            for row in self.read_events()), None)
 
     def read_events(self):
-        path = self.evidence_dir / "events.jsonl"
-        try:
-            return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
-                    if line]
-        except OSError:
-            return []
+        return self.read_jsonl("events.jsonl")
 
     def finish(self):
         status = None
@@ -1128,7 +1129,8 @@ class PtyRun:
 
     def run_explorer(self):
         state = self.wait_for("initial explorer frame",
-                              lambda s: s.get("hit_valid") and s.get("explorer", {}).get("hit_count"))
+                              lambda s: s.get("hit_valid") and s.get("explorer", {}).get("hit_count"),
+                              timeout=self.FIRST_FRAME)
         initial = state["explorer"]["state"]
         self.check("explorer frame has screen bounds and view state",
                    bool(state["explorer"].get("regions")) and bool(initial.get("view")),
@@ -1224,19 +1226,19 @@ class PtyRun:
             tree = explorer["tree_scroll"]
             compute_hits = [hit for hit in explorer["hits"] if hit[3] == ["root", "COMPUTE"]]
             tree_hits = [hit for hit in explorer["hits"] if hit[3][:1] in (["scope"], ["route"])]
-            tabs = [hit for hit in explorer["hits"] if hit[3] == ["tab", "COMPUTE"]]
+            tabs = [hit[3][1] for hit in explorer["hits"] if hit[0] == footer - 1 and hit[1] < 26]
             block_rows = 2 + explorer["compute_host_rows"]
             self.check("whole RESOURCES block is painted and bottom anchored",
                        explorer["frame_size"] == [rows, cols]
-                       and len(compute_hits) == block_rows and compute_hits[0][0] == footer - block_rows
-                       and compute_hits[-1][0] == footer - 1
+                       and len(compute_hits) == block_rows and compute_hits[0][0] == footer - 1 - block_rows
+                       and compute_hits[-1][0] == footer - 2
                        and len(explorer["compute_lines"]) == block_rows
                        and "RESOURCES" in explorer["compute_lines"][0]
                        and all(hit[0] < footer for hit in compute_hits),
                        {"size": [rows, cols], "compute_hits": compute_hits,
                         "compute_lines": explorer["compute_lines"], "footer": footer})
-            self.check("RESOURCES menu remains a separate visible tab",
-                       len(tabs) == 1 and tabs[0][0] < tree[1], tabs)
+            self.check("MODELS, MEMORY and SYSTEM stand under the RESOURCES block",
+                       tabs == ["MODELS", "MEMORY", "SYSTEM"], tabs)
             self.check("painted tree hits stay inside the tree viewport",
                        all(tree[1] <= hit[0] < tree[3] for hit in tree_hits),
                        {"tree": tree, "hits": tree_hits})
@@ -1549,7 +1551,7 @@ class PtyRun:
         records, setup = [], []
         first = self.wait_for("initial explorer frame",
                               lambda s: s.get("hit_valid") and s.get("explorer", {}).get("hit_count"),
-                              timeout=5.0)
+                              timeout=self.FIRST_FRAME)
         self.drain(0.3)
 
         def nav(sample):
@@ -1756,12 +1758,12 @@ class PtyRun:
                    all(summary[target]["clicks"] == clicks for target in summary), summary)
 
     def read_jsonl(self, name):
+        """The rows written whole: the viewer appends while this reads, so what follows the last line end is not a row yet."""
         try:
-            path = self.evidence_dir / name
-            return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
-                    if line.strip()]
-        except (OSError, json.JSONDecodeError):
+            whole = (self.evidence_dir / name).read_bytes().rpartition(b"\n")[0]
+        except OSError:
             return []
+        return [json.loads(line) for line in whole.decode("utf-8").split("\n") if line.strip()]
 
 
 def main():

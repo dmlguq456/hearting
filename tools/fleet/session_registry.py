@@ -32,6 +32,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import threading
 from collections import OrderedDict
@@ -126,8 +127,12 @@ _SID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
 
 def _proc_argv(pid):
     try:
-        with open("/proc/%d/cmdline" % int(pid), "rb") as handle:
-            raw = handle.read(_MAX_BYTES)
+        if sys.platform == "darwin":
+            from .collectors import procscan
+            raw = procscan._raw_cmdline(pid, _MAX_BYTES)
+        else:
+            with open("/proc/%d/cmdline" % int(pid), "rb") as handle:
+                raw = handle.read(_MAX_BYTES)
     except Exception:
         return []
     return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
@@ -194,13 +199,24 @@ _MAX_RECORDS = 512
 def _proc_start(pid):
     """Live ``/proc/<pid>/stat`` field 22 as a string (the PID-reuse guard), else None."""
     try:
-        with open("/proc/%d/stat" % int(pid), "rb") as handle:
-            tail = handle.read(4096).rsplit(b")", 1)[1].split()
+        if sys.platform == "darwin":
+            from .collectors import procscan
+            tail = [field.encode("ascii") for field in procscan._stat_fields(pid)]
+        else:
+            with open("/proc/%d/stat" % int(pid), "rb") as handle:
+                tail = handle.read(4096).rsplit(b")", 1)[1].split()
     except (OSError, ValueError, IndexError):
         return None
     if len(tail) < 20 or tail[0] in (b"Z", b"X"):
         return None
     return tail[19].decode("ascii", "replace")
+
+
+def _same_start(recorded, start):
+    """``process_row.same_start`` (the one start judgment, in utilities/), read through the
+    collector that already carries it; imported on first use, as this module needs only tools/."""
+    from .collectors.procscan import same_start
+    return same_start(recorded, start)
 
 
 def _live_claude_records(home, undecided=None):
@@ -223,7 +239,7 @@ def _live_claude_records(home, undecided=None):
             continue
         pid = int(match.group(1))
         record = read("claude", pid, home=home, raise_unread=True, extra=("jobId",))
-        if (record and str(record.get("procStart") or "") and _proc_start(pid) == str(record["procStart"])
+        if (record and str(record.get("procStart") or "") and _same_start(str(record["procStart"]), _proc_start(pid))
                 and record.get("pid") in (None, pid, str(pid))):
             record["pid"] = pid
             found.append(record)
@@ -254,7 +270,7 @@ def _parked_from_viewer(records, viewer_sid, viewer_pid, viewer_start):
     job = viewer.get("parkedJobId")
     if (viewer.get("kind") == "bg" or not isinstance(job, str) or not job
             or viewer_pid is not None and viewer["pid"] != int(viewer_pid)
-            or viewer_start is not None and str(viewer["procStart"]) != str(viewer_start)):
+            or viewer_start is not None and not _same_start(str(viewer["procStart"]), str(viewer_start))):
         return None
     # No other live process points at the same job, and exactly one background process is it.
     if any(item is not viewer and item.get("parkedJobId") == job for item in records):
@@ -365,7 +381,7 @@ def _record_allows(pid, sid, start, *, home, bg, job):
     record = read("claude", pid, home=home, extra=("jobId",))
     if record is None:
         return True
-    return (_usable_sid(record.get("sessionId")) == sid and str(record.get("procStart") or "") == start
+    return (_usable_sid(record.get("sessionId")) == sid and _same_start(str(record.get("procStart") or ""), start)
             and (record.get("kind") == "bg") == bg
             and record.get("jobId" if bg else "parkedJobId") == job)
 

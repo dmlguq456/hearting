@@ -19,6 +19,7 @@ from typing import NamedTuple
 from hearting_gates import note_same_work_drift
 import route_identity as ROUTE_IDENTITY
 import owner_write_advisory as OWNER_WRITE_ADVISORY
+from dispatch_attempt_policy import withdrawn_review_pass
 from dispatch_contract import (
     DispatchContractError, PARENT_TRANSPORT_BY_DISPATCH_DEPTH, WRAPPER_PARENT_SANDBOXES,
     attempt_process_quiescence, completion_marker_is_current, completion_attempt_readiness,
@@ -263,14 +264,18 @@ def _continuation_source_jobs(source_route):
     # path. Both branches above still apply first.
     return resolve_dispatch_state_root(resolve_agent_home(),None)/"jobs.log"
 
-def _continuation_reused_evidence(route, node):
-    """Read one reusable node from its canonical marker and exact attempt link."""
+def _continuation_reused_evidence(route, node, *, start_recorded=False):
+    """Read one reusable node from its canonical marker and exact attempt link.
+
+    ``start_recorded`` reads the same proof for a smoke whose inputs changed after a run started on
+    it (`start_recorded_smokes`): only the comparison with today's inputs is left out.
+    """
     node_id=str(node["id"])
     jobs=_continuation_source_jobs(route)
     directory=completion_dir(route["route_id"],jobs=jobs)
     marker_path=directory/f"{node_id}.json"
     gate=_marker_identity_row(
-        route,node,node_id,node.get("completion_gate"),jobs=jobs
+        route,node,node_id,node.get("completion_gate"),jobs=jobs,check_source=not start_recorded
     )
     if not gate.get("passed"):
         raise ValueError(
@@ -304,7 +309,8 @@ def _continuation_reused_evidence(route, node):
         raise ValueError(
             f"continuation-source-node-unverified:{node_id}:completion-review-subject-unknown"
         )
-    if not completion_marker_is_current(route,node,marker_path,marker,jobs=jobs):
+    if not (gate_currency(route,node,marker_path,marker,allow_source_transition=True,jobs=jobs).state == "current"
+            if start_recorded else completion_marker_is_current(route,node,marker_path,marker,jobs=jobs)):
         raise ValueError(
             f"continuation-source-node-unverified:{node_id}:attempt-link"
         )
@@ -355,7 +361,7 @@ def _continuation_reused_evidence(route, node):
             f"continuation-source-node-unverified:{node_id}:quiescence-proof"
         )
     evidence=marker.get("evidence") or {}
-    currency = evidence_currency(route, node, marker_path, marker)
+    currency = evidence_currency(route, node, marker_path, marker, check_source=not start_recorded)
     evidence = dict(evidence, sha256=currency.evidence_digest)
     public={
         "node_id":node_id,
@@ -377,7 +383,7 @@ def _continuation_reused_evidence(route, node):
     )
     return public,(str(last_turn_id) if last_turn_id else None)
 
-def _source_evidence_prefix(route, node_ids):
+def _source_evidence_prefix(route, node_ids, *, start_recorded=()):
     by_id={str(node.get("id")):node for node in route.get("nodes",[])}
     rows=[]; turns={}
     for node_id in node_ids:
@@ -385,7 +391,7 @@ def _source_evidence_prefix(route, node_ids):
         if node is None:
             return rows,_sha256_record(rows),turns,f"continuation-source-node-unknown:{node_id}",str(node_id)
         try:
-            row,last_turn_id=_continuation_reused_evidence(route,node)
+            row,last_turn_id=_continuation_reused_evidence(route,node,start_recorded=str(node_id) in start_recorded)
         except ValueError as exc:
             return rows,_sha256_record(rows),turns,str(exc),str(node_id)
         rows.append(row)
@@ -393,39 +399,99 @@ def _source_evidence_prefix(route, node_ids):
             turns[str(node_id)]=last_turn_id
     return rows,_sha256_record(rows),turns,None,None
 
-def _source_evidence_snapshot(route, node_ids):
-    rows,digest,turns,error,_failed_node=_source_evidence_prefix(route,node_ids)
+def _source_evidence_snapshot(route, node_ids, *, start_recorded=()):
+    rows,digest,turns,error,_failed_node=_source_evidence_prefix(route,node_ids,start_recorded=start_recorded)
     if error:
         raise ValueError(error)
     return rows,digest,turns
 
-def _continuation_superseded_boundary(route, node_id, error):
-    """The node whose superseded PASS the continuation reruns instead of reusing.
 
-    A source- or input-bound PASS that is stale or unbound, or whose upstream completed
-    again, is not reusable evidence (`completion_superseded`, the one rule); the prefix is
-    cut at that node and its old marker stays history. A closure marker (an owner ruling
-    over a FAIL), an integrity break and an unreadable marker are not that case.
+def _start_recorded_reuse(route, parent):
+    """The nodes of ``parent`` that runs handed over to ``route`` were started on, and what bars others."""
+    from dispatch_contract_gates import start_recorded_smokes
+    smokes, problem = start_recorded_smokes(route)
+    return {node_id for route_id, node_id in smokes if route_id == parent["route_id"]}, problem
+
+def verified_reused_dependency(route, node, dependency, *, review_route=None):
+    """Resolve a projected dependency to the producer and its current completion.
+
+    ``review_route`` is the route whose review reads it, when ``route`` is one of its ancestors."""
+    from capability_route_markers import _continuation_node_projection
+    from route_lineage import begins_own_cycle
+
+    lineage = verified_route_lineage(route, observe=True)
+    for child, parent in zip(lineage, lineage[1:]):
+        if begins_own_cycle(child):
+            break
+        parent_node = next((item for item in parent["nodes"] if item["id"] == node["id"]), None)
+        if parent_node is None:
+            break
+        reused = child.get("reused_nodes") or []
+        projected = _continuation_node_projection(parent_node, reused)
+        if any(projected.get(key) != node.get(key) for key in (
+                "depends_on", "source_depends_on", "reused_dependencies", "source_contract_hash")):
+            break
+        if dependency not in (parent_node.get("depends_on") or []):
+            node = parent_node
+            continue
+        producer = next((item for item in parent["nodes"] if item["id"] == dependency), None)
+        sealed = next((item for item in reused if item.get("node_id") == dependency), None)
+        if producer is None or sealed is None:
+            break
+        try:
+            current, _ = _continuation_reused_evidence(parent, producer)
+        except ValueError as stale:
+            started_on, cause = _start_recorded_reuse(review_route or route, parent)
+            if dependency not in started_on:
+                if cause:
+                    raise ValueError(f"{stale}: {cause}") from stale
+                raise
+            current, _ = _continuation_reused_evidence(parent, producer, start_recorded=True)
+        if current == sealed:
+            return parent, producer, current
+        break
+    raise ValueError(f"continuation-reused-dependency-unverified:{dependency}")
+
+def _reused_pass_superseded(route, node_id):
+    """True when the node's PASS marker is stale or unbound, or its upstream completed again.
+
+    That is `completion_superseded`, the one rule: such a PASS is history, not reusable
+    evidence. A closure marker (an owner ruling over a FAIL) and an unreadable marker are
+    not that case.
     """
-    prefix=f"continuation-source-node-unverified:{node_id}:"
-    if not error.startswith(prefix):
-        return None
     node=next((row for row in route.get("nodes",[]) if str(row.get("id"))==str(node_id)),None)
     if node is None:
-        return None
+        return False
     try:
         jobs=_continuation_source_jobs(route)
         path=completion_dir(route["route_id"],jobs=jobs)/f"{node_id}.json"
         marker=json.loads(path.read_text(encoding="utf-8"))
         if owner_closure_shape(marker) is not None:
-            return None
+            return False
         currency=gate_currency(route,node,path,marker,observe=True,jobs=jobs)
     except (OSError,ValueError,DispatchContractError):
+        return False
+    return completion_superseded(currency)
+
+def _continuation_superseded_boundary(route, node_id, error):
+    """The node whose superseded PASS the continuation reruns instead of reusing.
+
+    A source- or input-bound PASS that is stale or unbound, or whose upstream completed
+    again, is not reusable evidence (`_reused_pass_superseded`); the prefix is cut at that
+    node and its old marker stays history.
+    """
+    prefix=f"continuation-source-node-unverified:{node_id}:"
+    if not error.startswith(prefix):
         return None
-    return str(node_id) if completion_superseded(currency) else None
+    return str(node_id) if _reused_pass_superseded(route,node_id) else None
 
 def _terminal_owner_for_revised_ancestor(route, jobs):
-    """The ended owner of the continuation being superseded, not a review verdict."""
+    """The ended owner attempts of the continuation being superseded, not a review verdict.
+
+    A continuation may have been recovered by more than one owner attempt. Each one is held
+    to the same ended-and-quiescent proof; any attempt still running or not proven ended
+    refuses the correction, so a live owner's plan is never replaced under it.
+    """
     from owner_route_binding import resolve_owner_route_lifecycle
     matches=[]
     for line in Path(jobs).read_text(encoding="utf-8").splitlines():
@@ -437,30 +503,66 @@ def _terminal_owner_for_revised_ancestor(route, jobs):
                 and meta.get("owner_route_id")==route["route_id"]
                 and meta.get("owner_route_hash")==route["route_hash"]):
             matches.append((fields,meta))
-    if len(matches)!=1:
+    if not matches:
         raise ValueError("ancestor-revision-source-owner-not-exact")
-    fields,meta=matches[0]
-    if (fields[1]!="done" or meta.get("dispatch_depth")!="1"
-            or meta.get("registered_worker")!="1"
-            or meta.get("terminal_event")!="turn.completed"):
-        raise ValueError("ancestor-revision-source-owner-not-terminal")
-    binding,_=resolve_owner_route_lifecycle(jobs,owner_attempt_id=meta["attempt_id"])
-    if (binding is None or (binding.route_id,binding.route_hash)
-            != (route["route_id"],route["route_hash"])):
-        raise ValueError("ancestor-revision-source-owner-binding-mismatch")
-    if attempt_process_quiescence(meta,terminal_receipt=True).state!="quiescent":
-        raise ValueError("ancestor-revision-source-owner-not-quiescent")
-    terminal=inspect_terminal_attempt(
-        meta.get("log_file"),worktree=route["cwd"],
-        artifact_root_metadata=route["artifact_root"],worker_type="owner",
-        artifact_binding=meta,
-    )
-    if (terminal.get("state")!="valid" or terminal.get("verdict") not in {"FAIL","BLOCKED"}
-            or terminal.get("artifact_state")!="readable"
-            or terminal.get("failure_class")!=meta.get("failure_class")
-            or terminal.get("failure_note")!=meta.get("note")):
-        raise ValueError("ancestor-revision-source-owner-terminal-unverified")
-    return meta["attempt_id"]
+    attempts=[]
+    for fields,meta in matches:
+        if (fields[1]!="done" or meta.get("dispatch_depth")!="1"
+                or meta.get("registered_worker")!="1"
+                or meta.get("terminal_event")!="turn.completed"):
+            raise ValueError("ancestor-revision-source-owner-not-terminal")
+        binding,_=resolve_owner_route_lifecycle(jobs,owner_attempt_id=meta["attempt_id"])
+        if (binding is None or (binding.route_id,binding.route_hash)
+                != (route["route_id"],route["route_hash"])):
+            raise ValueError("ancestor-revision-source-owner-binding-mismatch")
+        if attempt_process_quiescence(meta,terminal_receipt=True).state!="quiescent":
+            raise ValueError("ancestor-revision-source-owner-not-quiescent")
+        terminal=inspect_terminal_attempt(
+            meta.get("log_file"),worktree=route["cwd"],
+            artifact_root_metadata=route["artifact_root"],worker_type="owner",
+            artifact_binding=meta,
+        )
+        if (terminal.get("state")!="valid" or terminal.get("verdict") not in {"FAIL","BLOCKED"}
+                or terminal.get("artifact_state")!="readable"
+                or terminal.get("failure_class")!=meta.get("failure_class")
+                or terminal.get("failure_note")!=meta.get("note")):
+            raise ValueError("ancestor-revision-source-owner-terminal-unverified")
+        attempts.append(meta["attempt_id"])
+    return tuple(attempts)
+
+# The one revised-plan shape a continuation can refresh: the plan producers its reused prefix
+# ends in, and the plan reviews it reopens (the review boundary at the front of its nodes).
+_ANCESTOR_REFRESH_SHAPES=(
+    (("plan",),("plan-check",)),
+    (("plan","plan-alternative"),("plan-check","plan-check-alternative")),
+)
+
+def _ancestor_refresh_boundary(source_route):
+    """(producer ids, review ids) of the refreshable shape, or None when the reused prefix
+    does not end in one. A plan review outside that boundary, or one whose reused
+    dependencies are not exactly those producers, is refused."""
+    rows=[row for row in (source_route.get("reused_nodes") or []) if isinstance(row,dict)]
+    ids=[row.get("node_id") for row in rows]
+    shape=next(((producers,reviews) for producers,reviews in _ANCESTOR_REFRESH_SHAPES
+                if tuple(ids[-len(producers):])==producers),None)
+    if shape is None:
+        return None
+    producers,reviews=shape
+    nodes=source_route.get("nodes") or []
+    if [node.get("id") for node in nodes[:len(reviews)]]!=list(reviews):
+        raise ValueError("ancestor-revision-review-boundary-invalid")
+    if any(node.get("unit")=="qa/plan-review" and node.get("kind")=="review-worker"
+           and node.get("id") not in reviews for node in nodes):
+        raise ValueError("ancestor-revision-review-boundary-invalid")
+    producer_rows=rows[-len(producers):]
+    for review in nodes[:len(reviews)]:
+        dependencies=review.get("reused_dependencies") or []
+        if (not set(producers)<=set(review.get("source_depends_on") or [])
+                or [row.get("node_id") for row in dependencies]!=list(producers)
+                or [row.get("marker_digest") for row in dependencies]
+                   !=[row.get("marker_digest") for row in producer_rows]):
+            raise ValueError("ancestor-revision-review-dependency-invalid")
+    return list(producers),list(reviews)
 
 def _verified_ancestor_plan_refresh(source_route, *, expected=None):
     """Derive one revised plan reuse from canonical history; never amend an old route."""
@@ -469,20 +571,8 @@ def _verified_ancestor_plan_refresh(source_route, *, expected=None):
         return None
     old_rows=source_route.get("reused_nodes") or []
     plan_rows=[row for row in old_rows if isinstance(row,dict) and row.get("node_id")=="plan"]
-    if len(plan_rows)!=1 or old_rows[-1].get("node_id")!="plan":
+    if len(plan_rows)!=1 or _ancestor_refresh_boundary(source_route) is None:
         return None
-    if (not source_route.get("nodes")
-            or source_route["nodes"][0].get("id")!="plan-check"):
-        raise ValueError("ancestor-revision-review-boundary-invalid")
-    if any(node.get("unit")=="qa/plan-review" and node.get("kind")=="review-worker"
-           and node.get("id")!="plan-check" for node in source_route["nodes"]):
-        raise ValueError("ancestor-revision-review-boundary-invalid")
-    review=source_route["nodes"][0]
-    dependencies=review.get("reused_dependencies") or []
-    if ("plan" not in (review.get("source_depends_on") or [])
-            or len(dependencies)!=1 or dependencies[0].get("node_id")!="plan"
-            or dependencies[0].get("marker_digest")!=plan_rows[0].get("marker_digest")):
-        raise ValueError("ancestor-revision-review-dependency-invalid")
     try:
         lineage=verified_route_lineage(source_route,artifact_root=source_route["artifact_root"])
     except RouteLineageError as exc:
@@ -493,9 +583,10 @@ def _verified_ancestor_plan_refresh(source_route, *, expected=None):
     plan=next((n for n in ancestor["nodes"] if n.get("id")=="plan"),None)
     if plan is None:
         raise ValueError("ancestor-revision-plan-absent")
+    unchanged_rows=[row for row in old_rows if row.get("node_id")!="plan"]
     other_rows,_digest,_turns=_source_evidence_snapshot(
-        ancestor,[row["node_id"] for row in old_rows[:-1]])
-    if canonical(other_rows)!=canonical(old_rows[:-1]):
+        ancestor,[row["node_id"] for row in unchanged_rows])
+    if canonical(other_rows)!=canonical(unchanged_rows):
         raise ValueError("ancestor-revision-other-reuse-drift")
     current,_turn=_continuation_reused_evidence(ancestor,plan)
     old=plan_rows[0]
@@ -552,8 +643,9 @@ def _verified_ancestor_plan_refresh(source_route, *, expected=None):
             or old.get("verdict")!="PASS" or current.get("verdict")!="PASS"
             or source_route.get("source_evidence_digest")!=_sha256_record(old_rows)):
         raise ValueError("ancestor-revision-history-mismatch")
-    author=_terminal_owner_for_revised_ancestor(source_route,jobs)
-    if revision.get("author_attempt_id")!=author or revision.get("basis")!="owner-correction":
+    authors=_terminal_owner_for_revised_ancestor(source_route,jobs)
+    author=revision.get("author_attempt_id")
+    if author not in authors or revision.get("basis")!="owner-correction":
         raise ValueError("ancestor-revision-author-unverified")
     proof={
         "version":1,"source_route_id":source_route["route_id"],
@@ -568,11 +660,14 @@ def _verified_ancestor_plan_refresh(source_route, *, expected=None):
         raise ValueError("ancestor-revision-refresh-drift")
     return proof
 
-def verified_ancestor_plan_refresh(route):
-    """Reprove a successor's sealed refresh against live marker and terminal history."""
+def _ancestor_refresh_source(route, *, reprove=True):
+    """(sealed proof, the continuation whose plan was refreshed), reproved, or (None, None).
+
+    `reprove=False` only locates the source through the hash-verified lineage; the full proof
+    (owner ended and quiescent, marker history) is for a caller that acts on it."""
     proof=route.get("ancestor_plan_refresh")
     if proof is None:
-        return None
+        return None,None
     try:
         lineage=verified_route_lineage(route,artifact_root=route["artifact_root"])
     except RouteLineageError as exc:
@@ -580,9 +675,24 @@ def verified_ancestor_plan_refresh(route):
     source=next((row for row in lineage[1:] if row["route_id"]==proof.get("source_route_id")),None)
     if source is None:
         raise ValueError("ancestor-revision-source-route-mismatch")
-    if _verified_ancestor_plan_refresh(source,expected=proof) is None:
+    if reprove and _verified_ancestor_plan_refresh(source,expected=proof) is None:
         raise ValueError("ancestor-revision-refresh-absent")
-    return proof
+    return proof,source
+
+def verified_ancestor_plan_refresh(route):
+    """Reprove a successor's sealed refresh against live marker and terminal history."""
+    return _ancestor_refresh_source(route)[0]
+
+def ancestor_refresh_review_ids(route):
+    """The plan reviews a refreshed continuation reopens on the corrected plan, by the one boundary
+    helper on the hash-verified source route (empty when the route carries no refresh). This only
+    names the boundary: whoever sets an input or admits a review on it proves the refresh with
+    `verified_ancestor_plan_refresh` first, so the owner and history checks run once per action."""
+    _proof,source=_ancestor_refresh_source(route,reprove=False)
+    if source is None:
+        return []
+    boundary=_ancestor_refresh_boundary(source)
+    return list(boundary[1]) if boundary is not None else []
 
 def source_evidence_digest(route, reused_node_ids=None):
     """Canonical digest of an exact reusable marker/attempt prefix."""
@@ -669,6 +779,10 @@ def partial_group_continuation(
         node=nodes.get(node_id)
         if node is None:
             raise ValueError(f"partial-continuation-peer-unknown:{node_id}")
+        if _reused_pass_superseded(source_route,node_id):
+            # A peer PASS a revision superseded covered the old input: it is not a peer to
+            # reuse, and the gap is not the only leg left to run.
+            raise ValueError(f"partial-continuation-peer-superseded:{node_id}")
         evidence,_last_turn=_continuation_reused_evidence(source_route,node)
         if evidence["terminal_attempt_id"] != member.get("attempt_id"):
             raise ValueError(f"partial-continuation-peer-attempt-mismatch:{node_id}")
@@ -1195,7 +1309,7 @@ def _pass_registry_lines(jobs: Path):
 
 
 def _marker_identity_row(route, node, node_id, gate, *, jobs=None, exact_terminal=False,
-                         registry_lines=None):
+                         registry_lines=None, check_source=True):
     """One completion marker's on-disk truth, in the shared gate vocabulary."""
     path = completion_dir(route["route_id"],jobs=jobs)/f"{node_id}.json"
     try:
@@ -1218,7 +1332,7 @@ def _marker_identity_row(route, node, node_id, gate, *, jobs=None, exact_termina
     # (M7/`test_ac5_owner_merge_arbitration_transaction`: a join can pass here
     # before its attempt-link file exists) -- read only `evidence_currency`,
     # never the fuller `gate_currency` that also proves the link.
-    currency = evidence_currency(route, node, path, marker, jobs=jobs)
+    currency = evidence_currency(route, node, path, marker, jobs=jobs, check_source=check_source)
     if currency.state == "superseded":
         return {"passed": False, "reason": currency.reason}
     if currency.state == "revised-unrecorded":
@@ -1264,6 +1378,10 @@ def _marker_identity_row(route, node, node_id, gate, *, jobs=None, exact_termina
             lines = registry_lines
         if completion_conflict_attempt(marker, lines):
             return {"passed": False, "reason": "terminal-evidence-conflict"}
+        attempt = str(marker.get("attempt_id") or "")
+        if attempt and any(meta.get("attempt_id") == attempt and withdrawn_review_pass(meta) for meta in (
+                parse_registry_metadata(line.split("\t")[-1]) for line in lines if attempt in line)):
+            return {"passed": False, "reason": "marker-attempt-not-terminal"}
     if exact_terminal:
         if jobs is None or not completion_marker_is_current(route, node, path, marker, jobs=jobs):
             return {"passed": False, "reason": "completion-marker-not-current"}

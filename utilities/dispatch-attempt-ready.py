@@ -87,6 +87,12 @@ def classify_selection(jobs: Path, rows, *, settle: bool = False,
         children.append(current)
     state = ("terminal" if any(c["readiness"] in {"terminal-failure", "contract-error"} for c in children)
              else "pending" if any(c["readiness"] != "ready" for c in children) else "ready")
+    # A group leg its passed peers' start continues carries that start, as the owner notice does.
+    starts = JOIN._group_gap_starts({"children": [c for c in children if c["readiness"] == "terminal-failure"]},
+                                    str(jobs)) if state == "terminal" else {}
+    for child in children:
+        if child.get("attempt_id") in starts:
+            child["next_command"] = starts[child["attempt_id"]]
     return {"schema_version": 1, "state": state, "children": children,
             "recovery_diagnostics": joined.get("recovery_diagnostics", [])}
 

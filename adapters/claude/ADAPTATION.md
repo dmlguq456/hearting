@@ -4,9 +4,8 @@
 
 `deep maker`, `deep reviewer`, `deep editor`, and `deep orchestrator` map to
 `opus`/xhigh (the shipped deep tier equals the user's runtime mapping, 2026-09-09;
-`fable` is main-session-only — reachable from registered dispatch only through a
-route that sealed the `top` exception profile for its dispatch-depth-1 owner (or, at `strong`+, for a depth-2 stage worker or review/verification leg the person named) — and
-the capacity cascade is `opus -> sonnet`, which `top` never enters). Retained `orchestrator` is the balanced mechanical role and maps to
+the capacity cascade is `opus -> sonnet`). Registered dispatch can use `fable`
+through a sealed `top` profile or a pin when the person names the model or asks for `:top`. Retained `orchestrator` is the balanced mechanical role and maps to
 `sonnet`/medium; it is not an alias for the standard+ dispatch-depth-1 conductor. Fast
 portable roles map to `sonnet`/medium. (Both follow `CFG_TIER_LIGHT_EFFORT`; the
 `balanced` profile's `sonnet`/high is the separate route-bound axis.) The adapter mapper normalizes case,
@@ -105,6 +104,10 @@ claude mcp add design --scope user -- node ~/.claude/tools/design-mcp/server.js
 cd ~/.claude/tools/design-mcp && npm run smoke
 ```
 
+The install and every update prepare the packages and the browser it needs
+(`tools/design-mcp/README.md`); never run `npm install` in this path, which is a
+sealed release.
+
 Portable capability specs refer to this as the runtime design harness. The
 Claude adapter owns the concrete MCP command, `~/.claude/tools/design-mcp`
 runtime path, and any Claude-specific preview/screenshot/console wiring.
@@ -113,12 +116,12 @@ runtime path, and any Claude-specific preview/screenshot/console wiring.
 
 Claude `UserPromptSubmit` first runs the portable `mem-recall-inject.sh` bridge.
 It emits `hookSpecificOutput.additionalContext` only for bounded active
-current-project/global capsule headline-and-ID candidates (maximum three and
+current-project/global capsule headline-and-ID candidates (maximum two and
 600 UTF-8 bytes), never record bodies. The bridge is fail-open but publishes
 a same-turn recall-opportunity receipt on a successful probe, including a valid
-zero-hit probe. Main-session material mutation requires that receipt; the
-explicit `recall-gate` path recovers a missing or failed hook. Registered
-workers stay silent. Candidate relevance and full-record adoption remain model
+zero-hit probe. No material change waits on that receipt; when the hook is
+missing or failed, `recall` searches and `recall-gate` can record the decision.
+Registered workers stay silent. Candidate relevance and full-record adoption remain model
 judgments.
 
 There is no automatic distiller (D-78). Claude's built-in file memory is
@@ -129,7 +132,8 @@ keeps only the Fleet and herdr state hooks, and an install removes the managed
 SessionEnd and `mem sync` hooks stay). Memory exchanges in the background after
 writes and stale reads (`tools/memory/README.md`). `SessionStart` runs
 `mem.py inject --hook`, which also reads the hook JSON on stdin: `source` of
-`compact` or `clear` empties that session's candidate display history. Hook
+`clear` empties that session's candidate display history (a compaction keeps
+it), and the summary's own lines are then counted as shown. Hook
 registration lives in `adapters/claude/settings.json`, with concrete hook
 scripts under `adapters/claude/hooks/`. `MEM_DISTILL=1` is now only an actor
 label in `mem.py` and a Fleet/peer classification; no hook tests it.
@@ -149,7 +153,9 @@ main/orchestrator chooses per job and the wrapper only reflects that choice:
   supervisor when the probe reports support (an explicit `poll`, `unsupported` or `indeterminate` probe keeps
   the one-shot launch without refusal); non-owner and dispatch-depth-2 one-shot workers keep
   `--no-session-persistence`. Owner corrections (`capability-route.py correct`) are accepted from
-  registration and delivered as the next turn of the same `--resume` session; one sent after the
+  registration; one sent while a turn runs joins the result of its current tool call through the same
+  `PostToolUse` hook (`hooks/peer-message-record.py post-tool`, skipped for a subagent's `agent_id`), any
+  other goes with the next turn of the same `--resume` session. One sent after the
   owner ended BLOCKED continues the route through a replacement owner (shared `dispatch_replacement`). `--completion-delivery auto` probes both CLI flags;
   forced supervised mode fails before registration, and the checked legacy path
   is reported as `poll-fallback`. Before each supervised turn the bridge writes
@@ -303,7 +309,7 @@ paths now point at adapter-owned realization files instead of the common root:
 |---|---|---|---|
 | Skills | `claude_setting/skills -> ../adapters/claude/skills` | Adapter-owned concrete Claude Skill files preserve old behavior while portable specs grow under `capabilities/` | Continue splitting semantics into `capabilities/<name>.md`; keep Claude frontmatter and runtime wording here |
 | Hooks | `claude_setting/hooks -> ../adapters/claude/hooks` | Adapter-owned concrete hook projection files preserve current Claude behavior; `core/HOOKS.md` names the invariant layer | Continue splitting Claude payload handling from portable invariant checks as non-Claude adapters implement equivalents |
-| Utilities | `claude_setting/utilities -> ../adapters/claude/utilities -> ../../utilities` (whole-layer symlink) | Split complete (2026-07-22): zero Claude-only utility files remain; the last delta (`agent-worklog-state.sh` local paths) moved to runtime `settings.json` env (`AGENT_NOTES_ROOT`/`CAIRN_APP`/`CAIRN_WT`; legacy `WORKLOG_BOARD_*` read fallback) | None — a future Claude-only utility delta requires deliberately reintroducing the per-file layer plus an exemptions row |
+| Utilities | `claude_setting/utilities -> ../adapters/claude/utilities -> ../../utilities` (whole-layer symlink) | No Claude-only utility files; `agent-worklog-state.sh` local paths come from runtime `settings.json` env (`AGENT_NOTES_ROOT`/`CAIRN_APP`/`CAIRN_WT`; legacy `WORKLOG_BOARD_*` read fallback) | None — a future Claude-only utility delta requires deliberately reintroducing the per-file layer plus an exemptions row |
 | Tools | `claude_setting/tools -> ../adapters/claude/tools` | Adapter-owned concrete tool files preserve current Claude helper behavior while tool semantics are split | Isolate Claude session adapters under adapter or tool plugin |
 | Loops | `claude_setting/loops -> ../adapters/claude/loops` | Adapter-owned concrete loop files preserve current Claude drill/oncall/study behavior | Split runtime-coupled loop invocation if non-Claude adapters need native loop runners |
 | Scaffolds | `claude_setting/scaffolds -> ../adapters/claude/scaffolds` | Adapter-owned concrete scaffold files preserve current Claude design/template behavior | Move Claude-only scaffold assumptions into adapter-native files when found; keep portable scaffold intent in common docs |
@@ -322,9 +328,8 @@ mechanics live as concrete adapter projection files under
 preserves previous Claude behavior; future edits should move invariant meaning
 to `capabilities/` first, then adjust the Claude Skill wording here.
 
-Claude has no separate mode projection: the `agent-modes` surface was retired
-on 2026-07-22, and dispatch reads unit bodies from the portable catalog
-`roles/units/` directly. `roles/MODES.md` classifies which units are portable,
+Claude has no separate mode projection: dispatch reads unit bodies from the
+portable catalog `roles/units/` directly. `roles/MODES.md` classifies which units are portable,
 tool-contract-bound, or adapter-coupled.
 
 `fleet-interaction-state.py` is the Claude-native payload wrapper for the
@@ -342,7 +347,8 @@ Registered: each question of the call (text, choices, a label ending `(권장)`/
 the recommendation, secrecy) becomes this session's Hearting question, or is the same question
 already open, whatever else the session waits on; the new ones are written at once and the
 native call is refused with one short line (the ids in the call's order, "end your turn"). A
-`multiSelect` or `preview` question is written as a text question listing its options. Pass:
+`multiSelect` question keeps its choices as one where several may be chosen (`multi`, 12-11); a
+`preview` question is written as a text question listing its options. Pass:
 registration failed before any write (a question it cannot carry, no seat, a failed write, the
 5 s budget inside the hook's 10 s) and no same question was read for any of them; the whole
 native call runs with the decision marker above (a marker that cannot be written does not hold
@@ -357,10 +363,10 @@ exits non-zero (https://learn.chatgpt.com/docs/hooks#posttooluse) and carries th
 same wait clear and index-lock hint there, so the adaptation boundary keeps the
 event name itself as an explicit exception.
 
-Utility scripts are a whole-layer collapse (2026-07-22): `claude_setting/utilities`
+Utility scripts are one whole-layer link: `claude_setting/utilities`
 points at `adapters/claude/utilities`, which is itself ONE symlink to the shared
 `utilities/` layer. Every shared utility — including a newly added file — resolves
-for Claude with zero per-file mirror work, and per-file Claude deltas are retired.
+for Claude with zero per-file mirror work; there are no per-file Claude deltas.
 Runtime-local worklog discovery paths live in runtime `settings.json` env
 (`AGENT_NOTES_ROOT`, `CAIRN_APP`, `CAIRN_WT`; legacy `WORKLOG_BOARD_*` read fallback), not in script copies.
 
@@ -441,10 +447,8 @@ Concrete model names belong here and in Claude-native files only.
 ## Role Profile Frontmatter Mapping
 
 Behavior personas live in the portable unit catalog `roles/units/` and carry
-portable role names only — they have no Claude `model:` frontmatter. The former
-per-team agent files (plan-team, dev-team, qa-team, and the other five) were
-removed in the unit-catalog migration, and the hand-written `memory-scout` helper was
-retired on 2026-11-28: `adapters/claude/agents/` holds only the generated depth names
+portable role names only — they have no Claude `model:` frontmatter. The
+hand-written `memory-scout` helper was retired on 2026-11-28: `adapters/claude/agents/` holds only the generated depth names
 (`light`, `balanced`, `deep`, `general-purpose`). A call naming `memory-scout` starts a
 light `general/explore` unit route only under the next section's conditions (a person's
 session, nothing defines that name, no other hook or rule decides the call, a hook on every tool
@@ -473,7 +477,10 @@ is registered once; no deny/ask rule names `Agent`/`Task`, because those apply w
 process that runs the hook (read from `/proc`) was started without `--settings`, `--agents`, `--add-dir`,
 `--plugin-dir`, `--setting-sources` or a tool rule. Skill or subagent frontmatter hooks and server-managed
 settings are not visible to the hook; the hook reads what it can, and a host without `/proc` keeps every
-call native. One script holds the policy and the redirect because how two hooks on one matcher combine a
+call native. A call naming a `model` is taken the same way when a searched grade of the selected model
+config runs that model (deep, balanced-deep, balanced, light, then mini as light; `top` never searched; the
+name's own grade when it already runs it) and stays native otherwise, the model policy below still refusing
+a main-session-only model first. One script holds the policy and the redirect because how two hooks on one matcher combine a
 deny with an `updatedInput` was not verified. A call queued behind a full worker slot (`Queued as …`) starts from the runtime's capacity resume after the
 session's turn ended; `dispatch-owner-rewake.py` arms on the attempts that exist at that turn's end, so an
 idle session gets the answer with its next turn (measured: the queued worker ran about two minutes after the
@@ -625,15 +632,17 @@ repeated `--add-dir` on both the direct CLI and session-supervisor builders.
 That is current tool visibility, graded `tool-permission`; it is not an OS
 filesystem boundary. Current network enforcement is `none`, so `any` network
 requests are recorded `granted-unenforced` and `os-sandbox` requests are typed
-refusals. The adapter does not auto-select `bypassPermissions`, disable a
-sandbox, or edit user settings to satisfy access. Claude `sandbox.*` wiring,
+refusals. Depth-1 Claude owners and units use the network available in their
+launch environment under the existing tool permissions. The adapter does not
+auto-select `bypassPermissions`, disable a sandbox, or edit user settings to
+satisfy access. Claude `sandbox.*` wiring,
 dependency fail-closed policy, and owner-to-worker propagation remain
 unimplemented follow-up work.
 
 ## Runtime compaction tidy
 
 - **Runtime surface:** the existing PreCompact/PostCompact hooks observe native compaction.
-- **Adapter realization:** the shared hook records the exact native session's compaction boundary only; it adds no card instructions, card or memory request, clear, or automatic continuation. Registered worker stage-ledger handling remains separate.
+- **Adapter realization:** the shared hook records the exact native session's compaction boundary only; it adds no card instructions, card or memory request, clear, or automatic continuation. PreCompact adds at most one line asking for the summary in the declared non-English language, when there is one. Registered worker stage-ledger handling remains separate.
 - **Fallback:** missing native identity leaves observation unverified without blocking native compaction. Manual `정리만` / `--no-clear` saves the card and queues memory work while retaining the conversation. It does not shrink context or prevent native automatic compaction.
 
 ## Idle tidy
@@ -644,7 +653,7 @@ unimplemented follow-up work.
 
 ## Parent authority and peer transport
 
-Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable handover keeps the existing registered-parent fallback. Claude PTY and first-input delivery reserve a pending claim, repeat the native pane and draft checks, then mark it unverified immediately before `herdr prompt`. Hook context follows the same boundary immediately before output flush. A write already marked unverified is not sent again.
+Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable one grants them to nobody until it can be read (`handover-unreadable`). Claude PTY and first-input delivery reserve a pending claim, repeat the native pane and draft checks, then mark it unverified immediately before `herdr prompt`. Hook context follows the same boundary immediately before output flush. A write already marked unverified is not sent again.
 
 ## Resume and model fallback
 

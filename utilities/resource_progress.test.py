@@ -387,7 +387,7 @@ class ResourceProgressProductionTest(unittest.TestCase):
                 "production": {
                     "schema": "project-c.gpu-production/v1", "host": "gpu",
                     "capacity": capacity, "gpu_index": gpu,
-                    "directory": "/home/example/Project_Zoo/Project-C_artifacts"
+                    "directory": "/home/example/projects/Project-C_artifacts"
                                  "/gpu_canonical_20261006/recovery-a1/%s/runs/%s"
                                  % (capacity.lower(), run),
                     "config_sha256": "9" * 64, "state": "training-updates",
@@ -1713,8 +1713,18 @@ class ExperimentObservationTest(unittest.TestCase):
             now=300, started_at=0, progress={"completed": 3, "total": 1000, "unit": "item"},
             previous_progress={"completed": 2, "total": 1000, "unit": "item"},
             previous_progress_at=60)
-        self.assertTrue(early["early_eta_attention"])
-        self.assertEqual(early["attention"][0]["kind"], "eta-over-six-hours")
+        # One increase seen: the step is unlearned, so the look-to-look fallback
+        # rate must not raise eta-over-six-hours (its estimate swings with the
+        # poll/step alignment); the estimate itself still displays.
+        self.assertFalse(early["early_eta_attention"])
+        self.assertEqual(early["attention"], [])
+        self.assertIsNotNone(early["predicted_total_seconds"])
+        learned = progress.evaluate_observation(
+            now=300, started_at=0, progress={"completed": 3, "total": 1000, "unit": "item"},
+            previous_progress={"completed": 2, "total": 1000, "unit": "item"},
+            previous_progress_at=60, step_seconds=240)
+        self.assertTrue(learned["early_eta_attention"])
+        self.assertEqual(learned["attention"][0]["kind"], "eta-over-six-hours")
         exact = progress.evaluate_observation(now=21600, started_at=0)
         over = progress.evaluate_observation(now=21601, started_at=0)
         self.assertFalse(exact["attention"])
@@ -1734,6 +1744,98 @@ class ExperimentObservationTest(unittest.TestCase):
             previous_progress={"completed": 2, "total": 1000, "unit": "item"},
             previous_progress_at=60)
         self.assertIsNone(reset["rate_per_second"])
+
+    def test_unlearned_step_poll_alignment_never_raises_six_hours(self):
+        # The 11-30 review's reproductions: a 26s step read every 50s (and a 35s
+        # step every 60s) sees a delta of 1 or 2 between looks, so the fallback
+        # estimate doubles or halves on alignment alone. Before the step is
+        # learned (two increases) neither reading may raise eta-over-six-hours.
+        for step, poll, total in ((26, 50, 800), (35, 60, 600)):
+            for delta in (1, 2):
+                seen = progress.evaluate_observation(
+                    now=poll, started_at=0,
+                    progress={"completed": delta, "total": total, "unit": "epoch"},
+                    previous_progress={"completed": 0, "total": total, "unit": "epoch"},
+                    previous_progress_at=0)
+                self.assertNotIn("eta-over-six-hours",
+                                 [row["kind"] for row in seen["attention"]], (step, poll, delta))
+                self.assertFalse(seen["early_eta_attention"], (step, poll, delta))
+            # Once learned, the same run's true total is honestly under six hours.
+            learned = progress.evaluate_observation(
+                now=poll, started_at=0, step_seconds=step,
+                progress={"completed": 2, "total": total, "unit": "epoch"})
+            self.assertEqual(learned["attention"], [], (step, poll))
+            self.assertLess(learned["predicted_total_seconds"], 21600, (step, poll))
+        # A genuinely over-six-hours run still raises once its step is learned.
+        over = progress.evaluate_observation(
+            now=52, started_at=0, step_seconds=26,
+            progress={"completed": 3, "total": 1000, "unit": "epoch"})
+        self.assertEqual([row["kind"] for row in over["attention"]], ["eta-over-six-hours"])
+        self.assertTrue(over["early_eta_attention"])
+
+    def test_a_skipped_metric_round_keeps_the_last_progress_and_its_read_time(self):
+        # A full look that does not read the metric files this time (here: the
+        # status changed inside the minute, so the claim-only cache is bypassed)
+        # keeps showing the last read progress and when it was read, without
+        # feeding it to the tracker as a new sample or raising ETA attention.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            artifact = base / "artifacts"
+            artifact.mkdir()
+            state = base / "state.json"
+            run = {"run_id": "carry-run", "started_at": 0, "artifact_root": str(artifact)}
+            with mock.patch.object(progress, "_observation_state_path", return_value=state):
+                def look(now, completed, status):
+                    kwargs = {"row_key": "run", "started_at": 0, "status": status,
+                              "notify_events": False}
+                    if completed is not None:
+                        kwargs["progress"] = {"completed": completed, "total": 1000,
+                                              "unit": "epoch", "updated_at": now}
+                    return progress.observe_experiment(run, base / "registry.json", now, **kwargs)
+                look(1000, 5, "running")
+                look(1060, 6, "running")
+                third = look(1120, 7, "running")
+                self.assertEqual(third["observation"]["reached"], 7)
+                skipped = look(1140, None, "working")
+            observation = skipped["observation"]
+            self.assertEqual(observation["reached"], 7)
+            self.assertEqual(observation["total"], 1000)
+            self.assertEqual(observation["source_updated_at"], 1120)
+            # The six-hour attention already standing at the last real read is
+            # kept verbatim on the carried round, not dropped or re-raised.
+            self.assertEqual([row["kind"] for row in observation["attention"]
+                              if row["kind"].startswith("eta-")], ["eta-over-six-hours"])
+            saved = progress._read_observation_state(state)
+            self.assertEqual(saved["progress_sample"]["completed"], 7)
+            self.assertEqual(saved["progress_tracker"]["last_sample_at"], 1120)
+
+    def test_a_carried_round_keeps_a_standing_eta_attention(self):
+        # A real read raised eta-over-plan; the carried round after it keeps
+        # that item in the observation and the public record (no flicker), and
+        # the next real read still shows it.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            artifact = base / "artifacts"
+            artifact.mkdir()
+            state = base / "state.json"
+            run = {"run_id": "eta-carry-run", "started_at": 0, "artifact_root": str(artifact)}
+            with mock.patch.object(progress, "_observation_state_path", return_value=state):
+                def look(now, completed, status):
+                    kwargs = {"row_key": "run", "started_at": 0, "status": status,
+                              "notify_events": False, "planned_seconds": 3600}
+                    if completed is not None:
+                        kwargs["progress"] = {"completed": completed, "total": 1000,
+                                              "unit": "epoch", "updated_at": now}
+                    return progress.observe_experiment(run, base / "registry.json", now, **kwargs)
+                look(1000, 5, "running")
+                real = look(1060, 6, "running")
+                self.assertIn("eta-over-plan", [item["kind"] for item in real["observation"]["attention"]])
+                carried = look(1080, None, "working")
+                self.assertIn("eta-over-plan", [item["kind"] for item in carried["observation"]["attention"]])
+                public = progress.read_public_run_record(artifact, "eta-carry-run")
+                self.assertIn("eta-over-plan", [item["kind"] for item in public["last_checkpoint"]["rule_fired"]])
+                again = look(1120, 7, "working")
+                self.assertIn("eta-over-plan", [item["kind"] for item in again["observation"]["attention"]])
 
     def test_nan_rules_final_summary_and_atomic_public_record(self):
         samples = [{"epoch": 1, "split": "valid", "metrics": {"loss": float("nan")}},
@@ -2067,7 +2169,7 @@ class ExperimentObservationTest(unittest.TestCase):
             cwd = Path(tmp)
             (cwd / "cfg.json").write_text(json.dumps({"output_dir": "out/run-1"}))
             bare = {"command": ["python", "train.py"], "cwd": str(cwd)}
-            self.assertIn("--config", progress.declaration_note(bare))
+            self.assertIn("--output-dir", progress.declaration_note(bare))
             for declared in ({**bare, "command": ["python", "train.py", "--config", "./cfg.json"]},
                              {**bare, "output_dir": "/somewhere"},
                              {**bare, "observation": {"source_bindings": [{"path": "/c.json"}]}}):
@@ -2261,7 +2363,7 @@ class ExperimentObservationTest(unittest.TestCase):
             # Launch time: the place is empty. One note, no claim, the place shown; the notice says so too.
             note = progress.declaration_note(run)
             self.assertIn(default, note)
-            self.assertIn("--config", note)
+            self.assertIn("--output-dir", note)
             self.assertNotIn("실리지 않습니다", note)
             self.assertEqual(note.count("\n"), 0)
             observation, text = notice("empty")
@@ -2850,7 +2952,8 @@ class ExperimentObservationTest(unittest.TestCase):
             return record["output_dir_state"], record["output_dir_reason"], record["output_dir"]
 
         remote = {"cwd": "/host-ns/project", "run_root": "/host-ns/runs"}
-        (project / "other").mkdir()
+        for folder in (project / "other", base / "nas" / "runs", base / "scratch"):
+            folder.mkdir()
         (project / "configs" / "both.json").write_text(
             json.dumps({"output_dir": "out", "save_dir": "other"}))
         conflict = ["python", "train.py", "--config", "configs/both.json"]
@@ -2871,6 +2974,16 @@ class ExperimentObservationTest(unittest.TestCase):
             # the namespace source is not mounted where this observer runs
             "source-not-mounted": ({**remote, "path_namespace": unmounted,
                                     "command": config("mapped.json", "/host-ns/project/out")},
+                                   ("unknown", "remote-unmapped", None)),
+            # ... nor there, but the shared run root opens here at the path the host wrote: so does the folder
+            "shared-at-its-own-path": ({"cwd": str(project), "run_root": str(base / "nas" / "runs"),
+                                        "path_namespace": {str(base / "nas"): str(base / "not-mounted-here")},
+                                        "command": config("own.json", str(output))},
+                                       ("present", None, str(output))),
+            # ... which vouches for nothing outside that shared storage
+            "own-path-host-only": ({"cwd": str(project), "run_root": str(base / "nas" / "runs"),
+                                    "path_namespace": {str(base / "nas"): str(base / "not-mounted-here")},
+                                    "command": config("scratch.json", str(base / "scratch"))},
                                    ("unknown", "remote-unmapped", None)),
             # config evidence names a folder that does not exist yet
             "config-missing": ({"cwd": str(project),
@@ -2896,6 +3009,52 @@ class ExperimentObservationTest(unittest.TestCase):
         self.assertEqual(observe("train-unmapped", node="full-run", route=str(route),
                                  output_dir_unmapped=True)[:2],
                          ("unknown", "remote-unmapped"))
+
+    def test_another_training_beside_this_one_never_lends_or_stops_its_curves(self):
+        base, started = Path(self.tmp.name).resolve() / "beside", time.time() - 120
+        log = base / "log"
+
+        def write(name, loss, epoch):
+            path = log / name / "logs" / "epochs.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a") as output:
+                output.write(json.dumps({"epoch": epoch, "split": "valid", "losses": {"L_se": loss}}) + "\n")
+
+        def look(run_id, folder, minutes):
+            with mock.patch.object(progress, "_observation_state_path", return_value=base / (run_id + ".state")):
+                progress.observe_experiment({"run_id": run_id, "started_at": started, "output_dir": str(folder),
+                    "artifact_root": str(base / "artifacts")}, base / "registry.json", started + 120 + 60 * minutes,
+                    root=str(folder), row_key="run", started_at=started, alive=True, notify_events=False)
+            record = progress.read_public_run_record(base / "artifacts", run_id)
+            state = json.loads((base / (run_id + ".state")).read_text())
+            return (record["output_dir"], [item["path"] for item in record["metrics"]],
+                    [sample["epoch"] for sample in state["samples"]])
+        # The other training is writing, this one has written nothing yet.
+        write("log_other", -15.0, 40)
+        own, own_file = log / "log_mine", str(log / "log_mine" / "logs" / "epochs.jsonl")
+        self.assertEqual(look("parent", log, 0), (str(log), [], []))
+        self.assertEqual(look("mine", own, 0), (None, [], []))
+        for epoch in (1, 2, 3):
+            write("log_mine", -float(epoch), epoch)
+            write("log_other", -15.0, 40 + epoch)
+            # The shared folder names no curves of its own, and none below it are guessed.
+            self.assertEqual(look("parent", log, 61 * epoch), (str(log), [], []))
+            self.assertEqual(look("mine", own, 61 * epoch), (str(own), [own_file], list(range(1, epoch + 1))))
+
+    def test_a_remote_path_is_the_same_here_only_on_the_mount_that_holds_the_run_root(self):
+        base = Path(self.tmp.name).resolve() / "mounts"
+        shared, own = base / "nas", base / "home"
+        for folder in (shared / "runs", own):
+            folder.mkdir(parents=True)
+        with mock.patch.object(progress.os.path, "ismount", side_effect=lambda path: Path(path) in (shared, Path("/"))):
+            self.assertTrue(progress.on_shared_mount(shared / "project" / "not-yet", shared / "runs"))
+            self.assertTrue(progress.on_shared_mount(shared / "runs" / "one", shared / "runs"))
+            for path in (own / "out", shared / ".." / "home" / "out", "out"):
+                self.assertFalse(progress.on_shared_mount(path, shared / "runs"), path)
+            self.assertFalse(progress.on_shared_mount(shared / "project", base / "nas" / "absent"))
+        # A run root on this machine's own root disk vouches for nothing beside it.
+        with mock.patch.object(progress.os.path, "ismount", side_effect=lambda path: Path(path) == Path("/")):
+            self.assertFalse(progress.on_shared_mount(own / "out", shared / "runs"))
 
     def test_compacted_record_feeds_resource_wait_note_and_runner_observation(self):
         import dispatch_resource_wait
@@ -3372,6 +3531,27 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
                 run["rules"].append({"metric": "loss", "op": "gt", "threshold": 1})
                 self.look(run, 1339)
                 self.assertEqual(self.told()[told:], [1339.0], self.registered)
+
+    def test_a_carried_round_after_a_combined_first_notice_tells_nothing_new(self):
+        # The declared rule and eta-over-plan stand together by the 379 read;
+        # a carried round (status changed, nothing read) and the next real
+        # read after it must not send the same attention again under a
+        # changed digest.
+        self.RISES = (60, 360)
+        self.losses(1.0)
+        run = {**self.run_spec(), "planned_seconds": 2900}
+        for now in range(19, 320, 60):
+            self.look(run, now)
+        self.losses(1.0, 3.0)
+        self.look(run, 379)
+        told_at_combined = self.told()
+        self.assertIn(379.0, told_at_combined, self.registered)
+        self.now = 399.0
+        progress.observe_experiment(run, self.root / "registry.json", 399,
+                                    root=str(self.output), row_key="run", started_at=0,
+                                    status="working")
+        self.look(run, 439)
+        self.assertEqual(self.told(), told_at_combined, self.registered)
 
     def test_the_six_hour_attention_told_before_v4_85_is_not_told_again(self):
         # v4.84.7 told the rule at 19 and the rule with the six-hour ETA at 439, and kept no

@@ -25,8 +25,8 @@ if SELF_REAL=$(canonical_existing_path "$0" 2>/dev/null); then :; else typed_roo
 resolve_source_root() {
   if [ -n "${AGENT_HOME:-}" ]; then if accepted=$(is_harness_source_root "$AGENT_HOME" 2>/dev/null); then printf '%s\n' "$accepted"; return 0; fi; fi
   record=${XDG_CONFIG_HOME:-${HOME:-}/.config}/opencode/.harness/activation.json
-  if [ -f "$record" ] && command -v python3 >/dev/null 2>&1; then
-    if activation_candidate=$(python3 - "$record" opencode 2>/dev/null <<'PY'
+  if [ -f "$record" ] && command -v "${HEARTING_PYTHON:-python3}" >/dev/null 2>&1; then
+    if activation_candidate=$("${HEARTING_PYTHON:-python3}" - "$record" opencode 2>/dev/null <<'PY'
 import json, os, sys
 with open(sys.argv[1], encoding="utf-8") as h: data=json.load(h)
 if data.get("runtime") != sys.argv[2]: raise SystemExit(1)
@@ -74,10 +74,10 @@ opencode_config_content_has_opencode_skills() {
   if printf '%s' "$content" | rg -q 'opencode-skills'; then
     return 0
   fi
-  if ! command -v python3 >/dev/null 2>&1; then
+  if ! command -v "${HEARTING_PYTHON:-python3}" >/dev/null 2>&1; then
     return 1
   fi
-  if printf '%s' "$content" | python3 -c 'import json, sys
+  if printf '%s' "$content" | "${HEARTING_PYTHON:-python3}" -c 'import json, sys
 def _has_opencode_skills(value):
     if isinstance(value, str):
         return "opencode-skills" in value
@@ -104,7 +104,7 @@ usage: preflight.sh read <file> [session-id]
        preflight.sh stages [--capability <name>] [--json]
        preflight.sh capability <name> [cwd] [session-id]
        preflight.sh skill <name> [cwd] [session-id]
-       preflight.sh memory [cwd]
+       preflight.sh memory [cwd] [session-id]
        preflight.sh candidates <prompt> <cwd> <session-id> [turn-id]
        preflight.sh recall <query> [cwd] [session-id]
        preflight.sh recall-gate <cwd> (--decision recall|skip --reason <reason> [--query <query>] | --outcome applied|miss --gate-id <id>) [options]
@@ -206,7 +206,7 @@ doctor() {
     printf 'runtime_cli=unavailable\n'
   fi
 
-  doctor_check generated-projections python3 "$ROOT/tools/generate.py" --check || rc=1
+  doctor_check generated-projections "${HEARTING_PYTHON:-python3}" "$ROOT/tools/generate.py" --check || rc=1
   doctor_check adaptation-boundary doctor_boundary || rc=1
 
   if [ "$rc" -eq 0 ]; then
@@ -239,7 +239,7 @@ opencode_runtime_projection_check() {
     printf 'check=failed\nreason=opencode-native-commands-missing\nopencode_home=%s\nexpected=%s|%s\n' "$opencode_home" "$opencode_home/commands/autopilot-code.md" "$opencode_home/command/autopilot-code.md"
     return 69
   fi
-  if ! python3 - "$SELF_REAL" "$harness" "$opencode_home" <<'PY'
+  if ! "${HEARTING_PYTHON:-python3}" - "$SELF_REAL" "$harness" "$opencode_home" <<'PY'
 import os, pathlib, re, sys
 # The checking code ships beside this script; this home's root below is only data for it.
 sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parents[3] / "tools/install"))
@@ -315,16 +315,6 @@ case "$cmd" in
   doctor)
     doctor
     ;;
-  material-route|worktree-path)
-    # Retired with the write gates. `check` used to report route participation;
-    # answering exit 0 now would claim a check that never ran, so it fails and
-    # names the real command. The other subcommands stay harmless no-ops.
-    if [ "$cmd" = material-route ] && [ "${2:-}" = check ]; then
-      echo "opencode preflight: material-route check is retired and checks nothing; inspect a route with 'capability-route.py verify --route <file> --cwd <dir>' or 'capability-route.py status --artifact-root <root>'" >&2
-      exit 64
-    fi
-    echo "opencode preflight: $cmd is retired; nothing to do" >&2
-    ;;
   read)
     [ "$#" -ge 2 ] || { echo "opencode preflight: read requires a file path" >&2; exit 64; }
     file=$2
@@ -377,7 +367,7 @@ EOF
     ;;
   memory)
     cwd=${2:-$PWD}
-    (cd "$cwd" && AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/tools/memory/mem.py" inject)
+    (cd "$cwd" && AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/tools/memory/mem.py" inject --session-id "${3:-}")
     ;;
   candidates)
     [ "$#" -ge 4 ] || { echo "opencode preflight: candidates requires prompt, cwd, and session-id" >&2; exit 64; }
@@ -401,7 +391,7 @@ EOF
     cwd=$2
     shift 2
     (cd "$cwd" && AGENT_HOME="$AGENT_ROOT" MEM_RECALL_RUNTIME=opencode \
-      python3 "$ROOT/tools/memory/mem.py" recall-gate "$@")
+      "${HEARTING_PYTHON:-python3}" "$ROOT/tools/memory/mem.py" recall-gate "$@")
     ;;
   briefing)
     cwd=${2:-$PWD}
@@ -509,11 +499,11 @@ EOF
     ;;
   nested-headless)
     shift
-    python3 "$ROOT/utilities/nested-dispatch-eligibility.py" "$@"
+    "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/nested-dispatch-eligibility.py" "$@"
     ;;
   dispatch-readiness)
     shift
-    python3 "$ROOT/utilities/dispatch-readiness.py" "$@"
+    "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-readiness.py" "$@"
     ;;
   liveness)
     shift
@@ -526,7 +516,7 @@ EOF
     if [ "$#" -gt 0 ] && [ "${1#--}" = "$1" ]; then jobs=$1; shift; fi
     current_jobs=$(mktemp)
     trap 'rm -f "$current_jobs"' EXIT
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/dispatch-registry.py" liveness --jobs "$jobs" "$@" > "$current_jobs" || exit $?
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-registry.py" liveness --jobs "$jobs" "$@" > "$current_jobs" || exit $?
     AGENT_HOME="$AGENT_ROOT" "$ROOT/adapters/opencode/bin/dispatch-liveness.py" "$current_jobs"
     ;;
   harvest)
@@ -535,7 +525,7 @@ EOF
     ;;
   worktree-cleanup)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/worktree-cleanup.py" "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/worktree-cleanup.py" "$@"
     ;;
   dispatch)
     shift
@@ -543,23 +533,23 @@ EOF
     ;;
   dispatch-chain)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/stage-dispatch-fallback.py" "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/stage-dispatch-fallback.py" "$@"
     ;;
   dispatch-session-chain)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/stage-session-chain.py" "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/stage-session-chain.py" "$@"
     ;;
   stage-heartbeat)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/dispatch-progress.py" heartbeat "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-progress.py" heartbeat "$@"
     ;;
   dispatch-current)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/dispatch-registry.py" current "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-registry.py" current "$@"
     ;;
   dispatch-reconcile)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/dispatch-registry.py" reconcile "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-registry.py" reconcile "$@"
     ;;
   qa-policy)
     [ "$#" -ge 2 ] || { echo "opencode preflight: qa-policy requires a QA level" >&2; exit 64; }
@@ -851,15 +841,15 @@ EOF
       subcommand=compile
       shift
     fi
-    exec env AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/capability-route.py" "$subcommand" "$@"
+    exec env AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/capability-route.py" "$subcommand" "$@"
     ;;
   worker-route)
     shift
-    exec python3 "$ROOT/utilities/worker-route-guard.py" validate "$@"
+    exec "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/worker-route-guard.py" validate "$@"
     ;;
   dispatch-node)
     shift
-    exec python3 "$ROOT/utilities/dispatch-node.py" --adapter opencode "$@"
+    exec "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-node.py" --adapter opencode "$@"
     ;;
   capability-info)
     [ "$#" -eq 2 ] || { echo "opencode preflight: capability-info requires one capability" >&2; exit 64; }

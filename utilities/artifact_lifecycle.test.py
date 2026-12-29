@@ -507,6 +507,35 @@ class ArtifactLifecycleCompletionTest(LifecycleTestBase):
         with self.assertRaisesRegex(L.LifecycleError, "completion-terminal-marker-unverified"):
             L._marker_digest(route_module, route, recorded=True, recorded_gates={"owner": proof})
 
+    def test_marker_unverified_detail_keeps_gate_reason(self):
+        from types import SimpleNamespace
+        route = {"route_id": "rt-live-owner", "route_hash": "hash",
+                 "nodes": [{"id": "one-shot", "terminal": True, "kind": "capability-owner",
+                            "unit": "_kernel/owner", "dispatch_depth": 1,
+                            "terminal_gate": "code-report"}]}
+        live_module = SimpleNamespace(
+            terminal_gate_observation=lambda _route: {
+                "one-shot": {"passed": False, "reason": "owner-not-quiescent"}})
+        with self.assertRaises(L.LifecycleError) as caught:
+            L._marker_digest(live_module, route)
+        self.assertEqual(caught.exception.code, "completion-terminal-marker-unverified")
+        self.assertEqual(caught.exception.detail, "one-shot: owner-not-quiescent")
+        bare_module = SimpleNamespace(
+            terminal_gate_observation=lambda _route: {"one-shot": {"passed": False}})
+        with self.assertRaises(L.LifecycleError) as caught:
+            L._marker_digest(bare_module, route)
+        self.assertEqual(caught.exception.detail, "one-shot")
+        directory = self.root / "completion"
+        directory.mkdir()
+        recorded_module = SimpleNamespace(
+            completion_dir=lambda _route_id: directory,
+            owner_executed_terminal=lambda node: False)
+        with self.assertRaises(L.LifecycleError) as caught:
+            L._marker_digest(recorded_module, route, recorded=True, recorded_gates={
+                "one-shot": {"passed": False, "reason": "owner-not-quiescent"}})
+        self.assertEqual(caught.exception.code, "completion-terminal-marker-unverified")
+        self.assertEqual(caught.exception.detail, "one-shot: owner-not-quiescent")
+
     def test_baseline_fixture_is_complete(self):
         fx = self._fixture()
         decision = self._evaluate(fx)

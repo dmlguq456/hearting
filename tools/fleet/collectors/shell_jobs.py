@@ -6,6 +6,7 @@ keeps those lifecycle facts separate from targeted process and output evidence.
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import math
 import os
@@ -16,11 +17,22 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
-from ..model import CURRENT_SHELL_EVIDENCE_MAX_AGE_S, display_shell_jobs
+from ..model import CURRENT_SHELL_EVIDENCE_MAX_AGE_S, DONE_AFTERGLOW_MIN, display_shell_jobs
+from ..route_visibility import _SECRET as _SECRET_LINE
 
 
 MAX_COMMAND = 120
+# The input cut for one summary: several times the shown 120 characters, so
+# redaction (which can stretch a value to ``[redacted]``) keeps headroom, and
+# every regex pass is bounded by it however a shape costs (12-08, #2218).
+MAX_SUMMARY_INPUT = 2048
 MAX_READ_PER_TICK = 64 * 1024
+# Cold catch-up (12-10): when a reader starts far behind EOF, one tick reads
+# chunk after chunk until the entry-size snapshot is covered or the monotonic
+# budget expires (checked after each chunk, so at least one chunk advances).
+# Steady-state increments stay a single MAX_READ_PER_TICK read.
+CATCHUP_CHUNK_BYTES = 4 * 1024 * 1024
+CATCHUP_BUDGET_S = 0.5
 MAX_PARTIAL_JSON_LINE = 1024 * 1024
 MAX_RETAINED_TASKS = 1024
 MAX_PENDING_CALLS = 512
@@ -33,13 +45,35 @@ _CREDENTIAL_NAME = (r"(?:[A-Za-z_][A-Za-z0-9_-]*?)?"
                     r"(?:password|passwd|token|secret|api[_-]?key|authorization)"
                     r"[A-Za-z0-9_-]*")
 _CREDENTIAL_VALUE = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;|&]+)"""
-_SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(?<![\w-])" + _CREDENTIAL_NAME + r"\s*[:=]\s*" + _CREDENTIAL_VALUE)
+_SECRET_ASSIGNMENT = re.compile(   # a quoted key too: JSON's ``"password": "…"``
+    r"(?i)(?<![\w-])[\"']?" + _CREDENTIAL_NAME + r"[\"']?\s*[:=]\s*" + _CREDENTIAL_VALUE)
 _SECRET_OPTION = re.compile(
     r"(?i)(?<![\w-])--?(?:password|passwd|token|secret|api[-_]?key|authorization)"
     r"(?:\s*=\s*" + _CREDENTIAL_VALUE + r"|\s+(?!-{1,2})" + _CREDENTIAL_VALUE
     + r"|(?=$|[\s,;|&]))")
-_AUTH_HEADER = re.compile(r"(?i)(?<![\w-])authorization\s*:\s*[^'\x22\x60\r\n;|&]+")
+_AUTH_HEADER = re.compile(r"(?i)(?<![\w-])authorization\s*[:=]\s*[^'\x22\x60\r\n;|&]+")
+# Secrets that carry no key name (12-08, review of #2211): provider keys, a bearer token, URL credentials.
+_SECRET_TOKEN = re.compile(
+    r"(?i)\b(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|akia[0-9a-z]{16}\b"
+    r"|xox[abprs]-[a-z0-9_-]{10,}|glpat-[a-z0-9_-]{10,}"
+    r"|bearer\s+[a-z0-9._~+/=-]{8,})|(?<=://)(?:[^/\s:@]+)?:[^/\s@]+(?=@)")
+# `-p` is a common option (ssh -p 22, mkdir -p, git log -p) and `-u` names a user
+# elsewhere, so a value after one is hidden only where the command that takes it
+# starts the string or a segment after ``;``/``&&``/``||``/``|`` (a leading path
+# or sudo/env-style wrapper is allowed; 12-08, review of #2211). An env-style
+# assignment stays inside one segment — its name never holds ``=`` or ``;|&``
+# and its value stops at ``;|&`` — so the anchor cannot sweep past a separator
+# nor re-split a token at every ``=`` (12-08 follow-up on #2218: both swept
+# linearly per segment start and made a long command quadratic).
+_SEGMENTED_COMMAND = (r"(?i)(?:^|(?<=[;&|]))\s*(?:[^\s;|&]+/)?"
+                      r"(?:(?:sudo|env|nohup|nice|command|setsid|stdbuf)\s+"
+                      r"|\s*[^\s=;|&]+=[^\s;|&]*\s+)*")
+_PASSWORD_OPTION_COMMAND = re.compile(
+    _SEGMENTED_COMMAND + r"(?:(?:mysql|mysqldump|mariadb-dump|mariadb|sshpass)\b|docker\s+login\b)")
+_CURL_USER_COMMAND = re.compile(_SEGMENTED_COMMAND + r"curl\b")
+_SHORT_PASSWORD_OPTION = re.compile(r"(?<![\w-])(-p)\s*(?!-)" + _CREDENTIAL_VALUE)
+_CURL_USER_OPTION = re.compile(
+    r"(?i)(?<![\w-])(-u|--user)(\s+|=)((?:(?:[^\s;|&'\"]+|\"[^\"]*\"|'[^']*'))+)")
 
 
 @dataclass(frozen=True)
@@ -75,17 +109,46 @@ def parse_time(value):
         return None
 
 
+def _curl_user_replacement(match):
+    """``-u name:value`` keeps its name and quoting; only the value is hidden."""
+    token = match.group(3)
+    quote = token[:1] if token[:1] in "'\"" and token[-1:] == token[:1] else ""
+    inner = token[1:-1] if quote else token
+    name, colon, value = inner.partition(":")
+    if not colon or not value or value.startswith("//"):   # a bare flag, an empty value, or a URL, not credentials
+        return match.group(0)
+    return match.group(1) + match.group(2) + quote + name + ":[redacted]" + quote
+
+
+@functools.lru_cache(maxsize=4096)
+def _summarize_command(text):
+    """Clean, redact and bound one command string.
+
+    The cache holds the work: the panel's ticks re-normalize the same retained
+    job texts every pass (12-08, review of #2211).
+    """
+    value = "".join(ch if ch >= " " and ch not in "\x7f\x1b" else " " for ch in text)
+    value = re.sub(r"\s+", " ", value).strip()
+    value = _AUTH_HEADER.sub("[redacted]", value)
+    value = _SECRET_OPTION.sub("[redacted]", value)
+    value = _SECRET_ASSIGNMENT.sub("[redacted]", value)
+    value = _SECRET_TOKEN.sub("[redacted]", value)
+    if _PASSWORD_OPTION_COMMAND.search(value):
+        value = _SHORT_PASSWORD_OPTION.sub(r"\g<1>[redacted]", value)
+    if _CURL_USER_COMMAND.search(value):
+        value = _CURL_USER_OPTION.sub(_curl_user_replacement, value)
+    return value[:MAX_COMMAND] + ("…" if len(value) > MAX_COMMAND else "") if value else None
+
+
 def command_summary(value):
     if isinstance(value, dict):
         value = value.get("cmd", value.get("command"))
     if not isinstance(value, str):
         return None
-    value = "".join(ch if ch >= " " and ch not in "\x7f\x1b" else " " for ch in value)
-    value = re.sub(r"\s+", " ", value).strip()
-    value = _AUTH_HEADER.sub("[redacted]", value)
-    value = _SECRET_OPTION.sub("[redacted]", value)
-    value = _SECRET_ASSIGNMENT.sub("[redacted]", value)
-    return value[:MAX_COMMAND] + ("…" if len(value) > MAX_COMMAND else "") if value else None
+    # Cut before redacting: the cut sits far beyond the 120 characters the panel shows (a redaction stretches a
+    # value to `[redacted]`, never past this headroom), so a secret after the cut can never reach the screen —
+    # and it bounds the regex passes below whatever a shape costs (12-08, #2218); the cache keys the cut text.
+    return _summarize_command(value[:MAX_SUMMARY_INPUT])
 
 
 def _codex_shell_command_display(value):
@@ -163,84 +226,181 @@ def jsonl_delta(path, cache_key, *, max_bytes=MAX_READ_PER_TICK):
     Cold readers start at byte zero and advance over later ticks. Rotation or
     truncation starts a new generation; no tail-only read silently loses an open
     task. The caller owns its reduced records and must reset them on ``reset``.
+
+    ``max_bytes`` caps one steady-state increment. When this reader is far
+    behind the entry-size snapshot, catch-up reads ``CATCHUP_CHUNK_BYTES``
+    chunks until the snapshot is covered or ``CATCHUP_BUDGET_S`` (monotonic,
+    checked after each chunk) expires; the entry snapshot stops at the size
+    seen on entry, so growth during the read lands in the next tick. All
+    chunks read from one pinned fd (entry ``fstat`` stamp/size fixed), so a
+    rename mid-loop cannot splice two generations into one stream; the next
+    tick sees the stamp change and resets. An in-place rewrite (same inode,
+    e.g. copytruncate) during the loop is usually caught after the loop by
+    comparing the head 256 bytes against the entry snapshot: on mismatch
+    the whole tick is discarded (``lines=[]``, ``reset=True``, cursor
+    rewound) and the next tick re-reads the new generation from byte zero;
+    append-only growth never changes the head, so this cannot false-trigger
+    on appends alone. Lines are delivered in file order and, apart from
+    the narrow window below, exactly once: a failed chunk, boundary, or
+    head-recheck read keeps the cursor at the last good end with the stored
+    boundary refreshed to that end (from bytes already read), so the next
+    tick does not mistake the failure for a generation change, and
+    already-processed lines are returned with that read's ``unavailable``
+    state. The remaining window: a same-inode rewrite that overlaps a
+    chunk/boundary/head-recheck read failure, or lands between the head
+    recheck and the boundary re-read, can splice the two generations into
+    one tick (to be delivered or discarded with it) or store the new
+    generation's boundary under the old generation's cursor, so exactly-once
+    delivery is not guaranteed for a rewrite concurrent with those reads;
+    a replacement whose first 256 bytes match the old generation likewise
+    passes the head comparison.
     """
     identity = (str(cache_key), os.path.abspath(path))
     try:
-        st = os.stat(path)
-        stamp = (st.st_dev, st.st_ino)
-        size = st.st_size
+        fd = os.open(path, os.O_RDONLY)
     except OSError as exc:
         return {"lines": [], "state": "unavailable", "reason": type(exc).__name__,
                 "reset": False, "covered": False, "source": identity,
                 "generation": None}
-    state = _STREAMS.get(identity)
-    reset = not isinstance(state, dict) or state.get("stamp") != stamp or size < state.get("offset", 0)
-    if isinstance(state, dict) and not reset and state.get("offset", 0) > 0:
+    try:
         try:
-            with open(path, "rb") as stream:
-                boundary_start = max(0, state["offset"] - 256)
-                stream.seek(boundary_start)
-                boundary = stream.read(state["offset"] - boundary_start)
-            reset = boundary != state.get("boundary", b"")
+            st = os.fstat(fd)
         except OSError as exc:
             return {"lines": [], "state": "unavailable", "reason": type(exc).__name__,
                     "reset": False, "covered": False, "source": identity,
-                    "generation": state.get("generation")}
-    if reset:
-        revision = state.get("revision", 0) + 1 if isinstance(state, dict) else 0
-        state = {"stamp": stamp, "offset": 0, "carry": b"", "read_error": None,
-                 "revision": revision, "boundary": b""}
-    start = state["offset"]
-    end = min(size, start + max(1, int(max_bytes)))
-    try:
-        with open(path, "rb") as stream:
-            stream.seek(start)
-            data = stream.read(end - start)
-        if len(data) != end - start:
-            raise OSError("short-read")
-    except OSError as exc:
-        state["read_error"] = type(exc).__name__
-        _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
-        return {"lines": [], "state": "unavailable", "reason": state["read_error"],
-                "reset": reset, "covered": False, "source": identity,
-                "generation": stamp}
-    state["read_error"] = None
-    state["offset"] = end
-    raw = state["carry"] + data
-    pieces = raw.split(b"\n")
-    state["carry"] = pieces.pop() if pieces else raw
-    lines = []
-    for item in pieces:
-        if not item:
-            continue
+                    "generation": None}
+        stamp = (st.st_dev, st.st_ino)
+        size = st.st_size
+        state = _STREAMS.get(identity)
+        reset = not isinstance(state, dict) or state.get("stamp") != stamp or size < state.get("offset", 0)
+        if isinstance(state, dict) and not reset and state.get("offset", 0) > 0:
+            try:
+                boundary_start = max(0, state["offset"] - 256)
+                boundary = os.pread(fd, state["offset"] - boundary_start, boundary_start)
+            except OSError as exc:
+                return {"lines": [], "state": "unavailable", "reason": type(exc).__name__,
+                        "reset": False, "covered": False, "source": identity,
+                        "generation": state.get("generation")}
+            reset = boundary != state.get("boundary", b"")
+        if reset:
+            revision = state.get("revision", 0) + 1 if isinstance(state, dict) else 0
+            state = {"stamp": stamp, "offset": 0, "carry": b"", "read_error": None,
+                     "revision": revision, "boundary": b""}
+        start = state["offset"]
         try:
-            row = json.loads(item.decode("utf-8", "replace"))
-        except (ValueError, TypeError):
-            state["gap"] = state.get("gap") or "malformed-json-line"
-            continue
-        if isinstance(row, dict):
-            lines.append(row)
-    if len(state["carry"]) > MAX_PARTIAL_JSON_LINE:
-        state["carry"] = b""
-        state["gap"] = state.get("gap") or "partial-json-line-exceeds-limit"
-    try:
-        with open(path, "rb") as stream:
+            entry_head = os.pread(fd, min(256, size), 0) if size > 0 else b""
+        except OSError as exc:
+            state["read_error"] = type(exc).__name__
+            _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+            return {"lines": [], "state": "unavailable", "reason": state["read_error"],
+                    "reset": reset, "covered": False, "source": identity,
+                    "generation": (stamp[0], stamp[1], state["revision"])}
+        # Last <=256 bytes ending at the cursor, carried across chunks so a
+        # failed chunk/boundary read can refresh the stored boundary from
+        # bytes already read instead of leaving it stale.
+        stream_tail = state.get("boundary", b"") if start > 0 else b""
+        budget = max(1, int(max_bytes))
+        catchup = size - start > budget
+        chunk_bytes = CATCHUP_CHUNK_BYTES if catchup else budget
+        deadline = time.monotonic() + CATCHUP_BUDGET_S if catchup else None
+        offset = start
+        lines = []
+        state["read_error"] = None
+        while offset < size:
+            chunk_end = min(size, offset + max(1, int(chunk_bytes)))
+            expected = chunk_end - offset
+            try:
+                data = b""
+                while len(data) < expected:
+                    part = os.pread(fd, expected - len(data), offset + len(data))
+                    if not part:
+                        break
+                    data += part
+                if len(data) != expected:
+                    raise OSError("short-read")
+            except OSError as exc:
+                state["read_error"] = type(exc).__name__
+                state["boundary"] = stream_tail
+                _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+                return {"lines": lines, "state": "unavailable", "reason": state["read_error"],
+                        "reset": reset, "covered": False, "source": identity,
+                        "generation": (stamp[0], stamp[1], state["revision"])}
+            raw = state["carry"] + data
+            pieces = raw.split(b"\n")
+            state["carry"] = pieces.pop() if pieces else raw
+            for item in pieces:
+                if not item:
+                    continue
+                try:
+                    row = json.loads(item.decode("utf-8", "replace"))
+                except (ValueError, TypeError):
+                    state["gap"] = state.get("gap") or "malformed-json-line"
+                    continue
+                if isinstance(row, dict):
+                    lines.append(row)
+            if len(state["carry"]) > MAX_PARTIAL_JSON_LINE:
+                state["carry"] = b""
+                state["gap"] = state.get("gap") or "partial-json-line-exceeds-limit"
+            offset = chunk_end
+            state["offset"] = offset
+            stream_tail = (stream_tail + data)[-256:]
+            if not catchup or offset >= size:
+                break
+            if time.monotonic() >= deadline:
+                break
+        if entry_head:
+            head_error = None
+            try:
+                current_head = os.pread(fd, len(entry_head), 0)
+            except OSError as exc:
+                current_head = None
+                head_error = type(exc).__name__
+            if head_error is not None:
+                # A transient failure of the head re-read alone is not a
+                # generation change: keep this tick's lines and the cursor
+                # at the last good end, with the boundary refreshed from
+                # the bytes already read (as on a chunk/boundary failure),
+                # so the next tick neither resets nor re-delivers.
+                state["read_error"] = head_error
+                state["boundary"] = stream_tail
+                _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+                return {"lines": lines, "state": "unavailable", "reason": head_error,
+                        "reset": reset, "covered": False, "source": identity,
+                        "generation": (stamp[0], stamp[1], state["revision"])}
+            if current_head != entry_head:
+                # Same-inode rewrite mid-loop spliced two generations into
+                # this tick's stream. Discard the tick whole and rewind;
+                # the next tick re-reads the current generation from zero.
+                state["offset"] = 0
+                state["carry"] = b""
+                state["boundary"] = b""
+                state["revision"] = state.get("revision", 0) + 1
+                state.pop("gap", None)
+                _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+                return {"lines": [], "state": "partial",
+                        "reason": "source-rewritten-during-read",
+                        "reset": True, "covered": False, "offset": 0, "size": size,
+                        "source": identity,
+                        "generation": (stamp[0], stamp[1], state["revision"])}
+        end = offset
+        try:
             boundary_start = max(0, end - 256)
-            stream.seek(boundary_start)
-            state["boundary"] = stream.read(end - boundary_start)
-    except OSError as exc:
-        state["read_error"] = type(exc).__name__
+            state["boundary"] = os.pread(fd, end - boundary_start, boundary_start) if end > boundary_start else b""
+        except OSError as exc:
+            state["read_error"] = type(exc).__name__
+            state["boundary"] = stream_tail
+            _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
+            return {"lines": lines, "state": "unavailable", "reason": state["read_error"],
+                    "reset": reset, "covered": False, "source": identity,
+                    "generation": (stamp[0], stamp[1], state["revision"])}
         _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
-        return {"lines": lines, "state": "unavailable", "reason": state["read_error"],
-                "reset": reset, "covered": False, "source": identity,
+        return {"lines": lines, "state": "partial" if state.get("gap") else "observed",
+                "reason": state.get("gap"),
+                "reset": reset, "covered": end >= size and not state["carry"],
+                "offset": end, "size": size, "source": identity,
                 "generation": (stamp[0], stamp[1], state["revision"])}
-    _bounded(_STREAMS, identity, state, _JSONL_LIMIT)
-    return {"lines": lines, "state": "partial" if state.get("gap") else "observed",
-            "reason": state.get("gap"),
-            "reset": reset, "covered": end >= size and not state["carry"],
-            "offset": end, "size": size, "source": identity,
-            "generation": (stamp[0], stamp[1], state["revision"])}
-
+    finally:
+        os.close(fd)
 
 def source_status(path, cache_key):
     """Describe exact source coverage without interpreting a miss as no jobs."""
@@ -406,6 +566,96 @@ def _store_task(state, key, item):
         state["overflow"] = True
 
 
+# -- transcript-observed reservations (12-14): `systemd-run` timer creations seen
+# by the incremental readers below, tied to the session whose transcript carried
+# them — but only once that call's success names the unit. No new reads and no
+# new index on disk: byproducts of rows already scanned for the SHELL box.
+_UNIT_OWNERS = OrderedDict()
+_MAX_UNIT_OWNERS = 512
+_CONTROL_SYMBOLS = ("&&", "||", ";", "|", "\n", "\r", "$(", "`")
+
+
+def _reset_transcript_reservations():
+    _UNIT_OWNERS.clear()
+
+
+def _systemd_run_timer_unit(command):
+    """The timer unit one plain ``systemd-run`` command creates, or None.
+
+    Strict on purpose (12-14 R4): exactly one ``systemd-run``, no shell control
+    symbols or conditionals anywhere in the command, and an explicit
+    ``--unit``/``-u`` name. Anything richer stays unattributed; an unnamed
+    transient (``run-…``) is unpredictable and likewise never tied back. The
+    exact result line at finalize time is the other half of the proof."""
+    if not isinstance(command, str):
+        return None
+    try:
+        argv = shlex.split(command[:4096])
+    except ValueError:
+        return None
+    text = command[:4096]
+    if (len(argv) >= 3 and os.path.basename(argv[0]) in {"sh", "bash", "zsh"}
+            and argv[1] in {"-c", "-lc"}):
+        text = argv[2][:4096]
+        try:
+            argv = shlex.split(text)
+        except ValueError:
+            return None
+    if text.count("systemd-run") != 1:
+        return None
+    if any(s in text for s in _CONTROL_SYMBOLS) or re.search(r"\b(if|then)\b", text):
+        return None
+    while argv and "=" in argv[0] and "/" not in argv[0]:
+        argv.pop(0)                               # leading VAR=value assignments
+    if not argv or os.path.basename(argv[0]) != "systemd-run":
+        return None
+    unit = None
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok.startswith("--unit="):
+            unit = tok[len("--unit="):]
+        elif tok in ("--unit", "-u") and i + 1 < len(argv):
+            unit = argv[i + 1]
+            i += 1
+        i += 1
+    if not unit:
+        return None
+    unit = unit.strip().strip("'\"")
+    if not re.fullmatch(r"[A-Za-z0-9_.@:-]+", unit):
+        return None
+    if unit.endswith(".timer"):
+        return unit
+    if unit.endswith(".service"):
+        return unit[:-len(".service")] + ".timer"
+    return unit + ".timer"
+
+
+def _result_names_unit(text, unit):
+    """True when one output line is exactly ``Running timer as unit: <unit>`` —
+    a substring, or a longer unit's line containing this unit's name, is not it."""
+    target = f"Running timer as unit: {unit}"
+    return any(line.strip() == target for line in (text or "").splitlines())
+
+
+def _add_unit_owner(unit, harness, session_id):
+    """Tie a timer unit to a session — only ever called once the creating
+    command's success is confirmed (see the readers' finalize steps)."""
+    if not unit or not isinstance(session_id, str) or not session_id:
+        return
+    _UNIT_OWNERS.setdefault(unit, set()).add((harness, session_id))
+    _UNIT_OWNERS.move_to_end(unit)
+    while len(_UNIT_OWNERS) > _MAX_UNIT_OWNERS:
+        _UNIT_OWNERS.popitem(last=False)
+
+
+def transcript_unit_owners():
+    """``unit -> {(harness, sid)}`` for timer creations confirmed successful in
+    transcripts read so far. In-memory only: after a restart it refills as the
+    incremental readers rescan, and until then those timers read unattributed."""
+    return {u: set(o) for u, o in _UNIT_OWNERS.items()}
+
+
 def _claude_result_text(content):
     if isinstance(content, str):
         return content
@@ -437,26 +687,35 @@ _CLAUDE_TASK_NOTIFICATION = re.compile(
 _CLAUDE_NATIVE_ID = re.compile(r"^[A-Za-z0-9_-]{4,}$")
 
 
-def _claude_task_notification(row):
-    """Parse only Claude's native, provenance-marked terminal task envelope."""
-    if not isinstance(row, dict) or row.get("type") != "user":
-        return None
-    origin = row.get("origin")
+def _claude_task_notifications(row):
+    """Parse only Claude's native, provenance-marked terminal task envelopes: the system user turn (one
+    block), or the queued ``attachment`` that carries the same blocks (12-08: a third of real ends)."""
+    if not isinstance(row, dict):
+        return []
+    attachment = row.get("attachment") if isinstance(row.get("attachment"), dict) else {}
+    origin = row.get("origin") if row.get("type") == "user" else attachment.get("origin")
+    # (an older release's turn marks its origin's kind alone; a `queue-operation` row has no origin and is not read)
     if (not isinstance(origin, dict) or origin.get("kind") != "task-notification"
-            or origin.get("producer") != "session-task"
-            or row.get("promptSource") != "system"
-            or row.get("turnOrigin") != "task_notification"):
-        return None
-    message = row.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, str):
-        return None
-    blocks = _CLAUDE_TASK_NOTIFICATION.findall(content)
-    if len(blocks) != 1:
-        return None
+            or origin.get("producer", "session-task") != "session-task"):
+        return []
+    if (row.get("type") == "user" and row.get("promptSource") == "system"
+            and row.get("turnOrigin", "task_notification") == "task_notification"):
+        message = row.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        blocks = _CLAUDE_TASK_NOTIFICATION.findall(content) if isinstance(content, str) else []
+        blocks = blocks if len(blocks) == 1 else []
+    elif row.get("type") == "attachment" and attachment.get("type") == "queued_command" and "producer" in origin:
+        content = attachment.get("prompt")
+        blocks = _CLAUDE_TASK_NOTIFICATION.findall(content) if isinstance(content, str) else []
+    else:
+        return []
+    return [found for found in (_claude_notification_block(block, row) for block in blocks) if found]
+
+
+def _claude_notification_block(block, row):
     fields = {}
     for name in ("task-id", "tool-use-id", "output-file", "status", "summary"):
-        matches = re.findall(r"<%s>(.*?)</%s>" % (name, name), blocks[0], re.DOTALL)
+        matches = re.findall(r"<%s>(.*?)</%s>" % (name, name), block, re.DOTALL)
         if len(matches) > 1 or (name in {"task-id", "tool-use-id", "status"}
                                 and len(matches) != 1):
             return None
@@ -467,7 +726,7 @@ def _claude_task_notification(row):
         return None
     statuses = {"completed": "completed", "complete": "completed",
                 "failed": "failed", "error": "failed",
-                "stopped": "stopped", "cancelled": "stopped", "canceled": "stopped"}
+                "stopped": "stopped", "cancelled": "stopped", "canceled": "stopped", "killed": "stopped"}
     native_status = statuses.get((status or "").lower())
     if native_status is None:
         return None
@@ -507,8 +766,9 @@ def _apply_claude_notification(state, notification, *, path, session_id,
         return
     output_path = notification.get("output_path")
     prior_path = prior.get("output_path")
-    if output_path and prior_path and output_path != prior_path:
-        return
+    if ((output_path and prior_path and output_path != prior_path)
+            or prior.get("native_status_source") == "claude-task-notification"):
+        return   # (the same end comes as a turn and as an attachment, at times twice: the first one counts)
     stamp = notification.get("completed_at")
     prior_stamp = valid_epoch(prior.get("completed_at"))
     if stamp is not None and prior_stamp is not None and stamp < prior_stamp:
@@ -604,6 +864,7 @@ def _claude_native_start(state, row, *, path, session_id, attempt_id, generation
         "background_source": item.get("background_source") or source,
         "background_reason": None,
         "command": item.get("command") or (call or {}).get("command"),
+        "description": item.get("description") or (call or {}).get("description"),
         "command_source": item.get("command_source") or (
             "Bash.input.command" if (call or {}).get("command") else None),
         "started_at": item.get("started_at"),
@@ -819,13 +1080,27 @@ def read_claude_jobs(path, *, session_id, attempt_id=None, now=None):
                     if isinstance(call_id, str) and call_id:
                         _remember_call(state, call_id, {
                             "command": command_summary(inputs.get("command")),
+                            "description": command_summary(inputs.get("description")),
                             "started_at": stamp,
                             "run_in_background": inputs.get("run_in_background") is True,
                         })
+                    # A named systemd-run timer is only a claim until its result
+                    # confirms success (finalized in the tool_result branch).
+                    pending_unit = _systemd_run_timer_unit(inputs.get("command"))
+                    if pending_unit and isinstance(call_id, str) and call_id:
+                        pending_units = state.setdefault("systemd_calls", {})
+                        pending_units[call_id] = pending_unit
+                        while len(pending_units) > 64:
+                            pending_units.pop(next(iter(pending_units)))
                 elif row_type == "user" and part.get("type") == "tool_result":
                     if metadata_conflict:
                         continue
                     call_id = part.get("tool_use_id")
+                    pending_unit = (state.get("systemd_calls", {}).pop(call_id, None)
+                                    if isinstance(call_id, str) else None)
+                    if pending_unit and part.get("is_error") is not True and _result_names_unit(
+                            _claude_result_text(part.get("content")), pending_unit):
+                        _add_unit_owner(pending_unit, "claude", session_id)
                     call = state["calls"].pop(call_id, None)
                     if not isinstance(call, dict):
                         continue
@@ -886,6 +1161,7 @@ def read_claude_jobs(path, *, session_id, attempt_id=None, now=None):
                         "native_run_id": (prior or {}).get("native_run_id"),
                         "native_task_type": (prior or {}).get("native_task_type"),
                         "command": (prior or {}).get("command") or call.get("command"),
+                        "description": (prior or {}).get("description") or call.get("description"),
                         "command_source": ((prior or {}).get("command_source")
                                            or ("Bash.input.command" if call.get("command") else None)),
                         "started_at": started_at, "start_source": start_source,
@@ -913,8 +1189,7 @@ def read_claude_jobs(path, *, session_id, attempt_id=None, now=None):
                                     current_execution_source="claude.tool_result.acknowledgement",
                                     current_execution_reason="background-acknowledgement-is-not-execution-proof")
                     _store_task(state, task_id, item)
-        notification = _claude_task_notification(row)
-        if (notification is not None and row.get("sessionId") == session_id):
+        for notification in (_claude_task_notifications(row) if row.get("sessionId") == session_id else ()):
             _apply_claude_notification(
                 state, notification, path=path, session_id=session_id,
                 attempt_id=attempt_id, generation=delta.get("generation"))
@@ -969,6 +1244,278 @@ def _codex_output_objects(value):
     return [value] if isinstance(value, dict) else []
 
 
+# Codex 0.171 runs commands inside ``exec`` cells. Codex itself writes the status line
+# before ``Wall time``/``Output:``; command output never stands on that first line.
+_CODEX_CELL_STATUS = re.compile(r"^Script (?:running with cell ID (\S{1,32})|(completed|failed))\s*$")
+_CODEX_CELL_TURN_END = "codex.task_complete.command-session-exited"
+_CODEX_CELL_HOST_END = "codex.exec.cell-generation-replaced"
+_CODEX_CELL_GENERATION = re.compile(r"(?:g([1-9][0-9]*):)?[1-9][0-9]*")
+_CODEX_SINGLE_POLL = re.compile(
+    r"\s*const\s+(?P<result>[A-Za-z_]\w*)\s*=\s*await\s+"
+    r"tools\.write_stdin\s*\(\s*\{(?P<args>.*)\}\s*\)\s*;\s*"
+    r"text\s*\(\s*(?:(?P=result)\.output|JSON\.stringify\(\s*(?P=result)\s*\))\s*\)\s*;?\s*",
+    re.ASCII | re.DOTALL,
+)
+_CODEX_JSON_STRING = r'"(?:[^"\\\x00-\x1f]|\\.)*"'
+_CODEX_LITERAL_ARG = re.compile(
+    rf'\s*(?P<key>[A-Za-z_]\w*|{_CODEX_JSON_STRING})\s*:\s*'
+    rf'(?P<value>{_CODEX_JSON_STRING}|-?(?:0|[1-9][0-9]*)|true|false|null)\s*(?:,|$)',
+    re.ASCII,
+)
+
+
+def _codex_single_poll_handle(script):
+    """Recognize one awaited poll with literal arguments and a synchronous print."""
+    if not isinstance(script, str) or len(script) > 8192:
+        return None
+    match = _CODEX_SINGLE_POLL.fullmatch(script)
+    if not match:
+        return None
+    literals = match["args"].strip()
+    args = {}
+    offset = 0
+    try:
+        while offset < len(literals):
+            arg = _CODEX_LITERAL_ARG.match(literals, offset)
+            if arg is None:
+                return None
+            key = arg["key"]
+            args[json.loads(key) if key.startswith('"') else key] = json.loads(arg["value"])
+            offset = arg.end()
+    except ValueError:
+        return None
+    if type(args.get("session_id")) is int and args.get("chars", "") == "":
+        return str(args["session_id"])
+    return None
+
+
+@dataclass
+class _CodexCommandSession:
+    """One handle between its appearance in native world state and its removal."""
+
+    absent_at: float
+    running_at: float
+    exited_at: float | None = None
+    completion: tuple[str, str, float, int] | None = None
+    ambiguous: bool = False
+
+    def record_completion(self, item_id, turn_id, started, completed, code):
+        if started < self.absent_at:
+            return   # a late event for an older allocation of the same handle
+        if (started == self.absent_at or started > self.running_at
+                or (self.completion and self.completion[0] != item_id)):
+            self.ambiguous = True
+        elif self.completion is None:
+            self.completion = (item_id, turn_id, completed, code)
+
+
+def _codex_command_sessions(state, payload, stamp):
+    """Apply the native world-state delta. A removed handle loses its identity."""
+    world = payload.get("state")
+    update = world.get("command_sessions") if isinstance(world, dict) else None
+    sessions = state.setdefault("codex_command_sessions", {})
+    if payload.get("full") is True:
+        sessions.clear()
+        state.pop("codex_sessions_at", None)
+        state.pop("codex_sessions_incomplete", None)
+    if isinstance(world, dict) and "command_sessions" in world and update is None:
+        sessions.clear()
+        state.pop("codex_sessions_at", None)
+    if not isinstance(update, dict) or stamp is None:
+        return
+    flags = state.setdefault("codex_sessions_incomplete", {})
+    flags.update({key: update[key] for key in ("omitted", "polling_unavailable") if key in update})
+    if any(flags.values()):
+        sessions.clear()
+        state.pop("codex_sessions_at", None)
+        return
+    prior_at = state.get("codex_sessions_at")
+    if prior_at is not None and stamp <= prior_at:
+        return
+    changes = update.get("sessions")
+    if "sessions" in update and changes is None:
+        sessions.clear()
+    if isinstance(changes, dict):
+        for handle, change in changes.items():
+            if not isinstance(change, dict):
+                sessions.pop(handle, None)
+            elif "session_id" in change:
+                # A complete entry denotes an addition or a new snapshot. A delta
+                # of the same live entry only carries the fields that changed.
+                was_present = handle in sessions
+                sessions[handle] = None
+                if (not was_present and prior_at is not None and prior_at < stamp
+                        and str(change["session_id"]) == handle and change.get("status") == "Running"):
+                    sessions[handle] = _CodexCommandSession(prior_at, stamp)
+            elif (session := sessions.get(handle)) is not None:
+                if change.get("status") == "Exited":
+                    session.exited_at = stamp
+                elif change.get("status") == "Running" and session.exited_at is not None:
+                    sessions[handle] = None
+    state["codex_sessions_at"] = stamp
+
+
+def _codex_observe_cell_host(state, call, cell, job_key, row, stamp):
+    """Infer a replacement only from a new tag at an ordered, uncontested boundary."""
+    if state.get("codex_cell_host_uncertain"):
+        return
+    match = _CODEX_CELL_GENERATION.fullmatch(cell)
+    started_at = call.get("started_at")
+    binding = state["handles"].get("cell:" + cell, job_key)
+    if not match or stamp is None or started_at is None or stamp < started_at or binding != job_key:
+        state["codex_cell_host_uncertain"] = True
+        return
+    generation = match[1] or "1"  # Codex emits bare IDs for generation 1.
+    current = state.get("codex_cell_host")
+    seen = state.setdefault("codex_cell_generations", set())
+    if current and generation != current[0]:
+        if (generation in seen or started_at <= current[1]
+                or any(pending["name"] == "exec" for pending in state["calls"].values())):
+            # A tag can be reused, and asynchronously delivered yields can straddle a reset.
+            state["codex_cell_host_uncertain"] = True
+            return
+        for key, prior in list(state["jobs"].items()):
+            if prior.get("_cell_host_generation") != current[0] or _terminal_job(prior):
+                continue
+            job = dict(prior, native_status="stopped", native_status_source=_CODEX_CELL_HOST_END,
+                       completed_at=stamp)
+            _set_current_event(job, row=row, source=_CODEX_CELL_HOST_END, terminal=True)
+            _store_task(state, key, job)
+    state["codex_cell_host"] = (generation, max(stamp, current[1]) if current else stamp)
+    seen.add(generation)
+    return generation
+
+
+def _codex_cell_status(output):
+    if isinstance(output, list):
+        output = next((part.get("text") for part in output if isinstance(part, dict)
+                       and isinstance(part.get("text"), str)), None)
+    match = _CODEX_CELL_STATUS.match(output.split("\n", 1)[0]) if isinstance(output, str) else None
+    return match.groups() if match else (None, None)
+
+
+def _codex_cell_result(state, call, payload, row, stamp, common):
+    """Apply the cell's own status, which can supersede an inferred end."""
+    cell, ended = _codex_cell_status(payload.get("output"))
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    is_exec = call.get("name") == "exec"
+    if is_exec:
+        job_key = "cell:%s:%s" % (cell, call.get("call_id")) if cell else None
+        generation = (_codex_observe_cell_host(state, call, cell, job_key, row, stamp)
+                      if cell and row.get("type") == "response_item"
+                      and state.get("codex_cli_version") == "0.171.0" else None)
+    else:
+        requested = args.get("cell_id")
+        if not isinstance(requested, str):
+            return
+        cell = cell or (requested if ended else None)
+        if cell != requested:
+            return
+        # A reused cell ID cannot identify a wait that had no target when issued.
+        job_key = call.get("job_key")
+    prior = state["jobs"].get(job_key, {}) if job_key else {}
+    inferred = prior.get("native_status_source") in {_CODEX_CELL_TURN_END, _CODEX_CELL_HOST_END}
+    if not job_key or (_terminal_job(prior) and not inferred):
+        return
+    job = dict(prior, **common)
+    if inferred:
+        job.pop("exit_code", None)
+    if is_exec:
+        job["_cell_host_generation"] = generation
+        if "poll_session" in call:
+            job["_cell_poll"] = call["poll_session"]
+    else:
+        job.pop("_cell_poll", None)
+    job.update({
+        "native_id": job_key, "cell_id": cell, "native_record_kind": "codex.exec-cell",
+        "native_call_id": prior.get("native_call_id") or call.get("call_id"),
+        "started_at": prior.get("started_at") or call.get("started_at"),
+        "start_source": "codex.exec.custom_tool_call.timestamp",
+        "cell_yield_at": prior.get("cell_yield_at") or stamp,
+        "native_event_at": stamp, "observed_at": stamp,
+        "native_status": ended or "running",
+        "native_status_source": "codex.%s.cell-status-line" % call.get("name"),
+        "completed_at": stamp if ended else None,
+        "background_state": "confirmed", "background_source": "codex.exec.cell-running-response",
+        "background_reason": None, "process_state": "unknown", "process_reason": "codex-cell-is-not-a-pid",
+        "output_coverage": "unavailable", "output_reason": "codex-cell-has-no-output-file"})
+    if ended and isinstance(job.get("cell_exit_code"), int):
+        job["exit_code"] = job["cell_exit_code"]
+    if job.get("current_generation_valid") is not False:
+        job["current_generation_valid"] = True
+    _set_current_event(job, row=row if _row_time(row) is not None else payload,
+                       source=job["native_status_source"], terminal=bool(ended))
+    _store_task(state, job_key, job)
+    if is_exec:
+        handle = "cell:" + cell
+        previous = state["handles"].get(handle, job_key)
+        state["handles"][handle] = None if state.get("codex_cell_host_uncertain") and previous != job_key else job_key
+
+
+def _codex_cell_command(state, event, *, native_event):
+    """Name the one cell whose yield this completed command spanned (the record carries no cell id)."""
+    item = event.get("item")
+    argv = item.get("command") if isinstance(item, dict) else None
+    started = valid_epoch(event.get("started_at_ms"), milliseconds=True)
+    completed = valid_epoch(event.get("completed_at_ms"), milliseconds=True)
+    if (started is None or completed is None or not isinstance(argv, list) or not argv
+            or not all(isinstance(part, str) for part in argv)
+            or item.get("source") not in (None, "unified_exec_startup")):
+        return
+    code = item.get("exit_code")
+    item_id = item.get("id")
+    turn_id = event.get("turn_id")
+    if (native_event and item.get("source") == "unified_exec_startup"
+            and isinstance(item_id, str) and item_id and type(code) is int and started < completed
+            and isinstance(turn_id, str) and turn_id
+            and item.get("status") in ("completed", "failed")):
+        session = state.get("codex_command_sessions", {}).get(str(item.get("process_id")))
+        if session is not None:
+            session.record_completion(item_id, turn_id, started, completed, code)
+    cells = [(key, job) for key, job in state["jobs"].items()
+             if job.get("native_record_kind") == "codex.exec-cell"
+             and job.get("native_status_source") != _CODEX_CELL_TURN_END
+             and valid_epoch(job.get("cell_yield_at")) is not None
+             and started <= job["cell_yield_at"] + 0.5 <= completed + 1
+             and (valid_epoch(job.get("completed_at")) is None or completed <= job["completed_at"] + 1)]
+    if len(cells) != 1:
+        return
+    key, job = cells[0][0], dict(cells[0][1])
+    script = argv[2] if len(argv) == 3 and argv[1] in ("-c", "-lc") else shlex.join(argv)
+    job.update(command=command_summary(script), command_source="codex.CommandExecution.command",
+               command_display=_codex_shell_command_display(shlex.join(argv)), command_reason=None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        # A shell exit stays separate from the cell's execution state.
+        job.update({"exit_code" if valid_epoch(job.get("completed_at")) is not None else "cell_exit_code": code,
+                    "exit_code_source": "codex.CommandExecution.exit_code"})
+    _store_task(state, key, job)
+
+
+def _codex_complete_turn_cells(state, row, turn_id):
+    """Settle a single poll once its own command allocation exits and the turn ends."""
+    stamp = _row_time(row)
+    if stamp is None or state.get("codex_cell_host_uncertain"):
+        return
+    for key, prior in list(state["jobs"].items()):
+        poll = prior.get("_cell_poll")
+        if poll is None or poll[0] != turn_id or _terminal_job(prior):
+            continue
+        session = poll[1]
+        if session.ambiguous or session.completion is None or session.exited_at is None:
+            continue
+        _, command_turn, completed, code = session.completion
+        last_cell_status_at = valid_epoch(prior.get("native_event_at"))
+        if (command_turn != turn_id or last_cell_status_at is None
+                or not last_cell_status_at <= completed <= session.exited_at <= stamp):
+            continue
+        job = dict(prior, native_status="completed", native_status_source=_CODEX_CELL_TURN_END,
+                   completed_at=stamp, exit_code=code, cell_exit_code=code,
+                   exit_code_source="codex.CommandExecution.exit_code")
+        job.pop("_cell_poll")
+        _set_current_event(job, row=row, source=_CODEX_CELL_TURN_END, terminal=True)
+        _store_task(state, key, job)
+
+
 def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
     """Project native command_execution events and structured direct Codex results."""
     source_key = ("codex", os.path.abspath(path), session_id, attempt_id)
@@ -993,6 +1540,10 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
         state["coverage_reasons"].clear()
         state["jobs"].clear()
         state["handles"].clear()
+        for key in ("codex_turn_id", "codex_cli_version", "codex_cell_host", "codex_cell_generations",
+                    "codex_cell_host_uncertain",
+                    "codex_command_sessions", "codex_sessions_at", "codex_sessions_incomplete"):
+            state.pop(key, None)
     for row in delta.get("lines", ()):
         event = _codex_payload(row)
         event_type = event.get("type") if isinstance(event, dict) else None
@@ -1070,6 +1621,16 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
             job.setdefault("current_execution_reason",
                            "app-server-command-record-does-not-confirm-background-execution")
             _store_task(state, job_key, job)
+            if completed and exit_code == 0:
+                unit = _systemd_run_timer_unit(item.get("command"))
+                output = item.get("aggregated_output")
+                if unit and isinstance(output, str) and _result_names_unit(output, unit):
+                    _add_unit_owner(unit, "codex", session_id)
+            continue
+        if (event_type == "item_completed" and isinstance(item, dict)
+                and item.get("type") == "CommandExecution"):
+            if event.get("thread_id") in (None, session_id):
+                _codex_cell_command(state, event, native_event=row.get("type") == "event_msg")
             continue
         payload = _codex_payload(row)
         if not isinstance(payload, dict):
@@ -1079,21 +1640,44 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
         if isinstance(declared_sid, str) and declared_sid != session_id:
             continue
         kind = payload.get("type")
+        if row.get("type") == "session_meta" and payload.get("id") == session_id:
+            state["codex_cli_version"] = payload.get("cli_version")
+        if row.get("type") == "world_state":
+            _codex_command_sessions(state, payload, _row_time(row))
+            continue
+        if row.get("type") == "event_msg" and kind in {"task_started", "task_complete", "turn_aborted"}:
+            turn_id = payload.get("turn_id")
+            if kind == "task_started":
+                state["codex_turn_id"] = turn_id if isinstance(turn_id, str) and turn_id else None
+            elif turn_id and turn_id == state.get("codex_turn_id"):
+                if kind == "task_complete":
+                    _codex_complete_turn_cells(state, row, turn_id)
+                state.pop("codex_turn_id", None)
+            continue
         call_id = payload.get("call_id") or payload.get("id")
         name = payload.get("name")
         stamp = _row_time(row) or _row_time(payload)
         if kind in {"custom_tool_call", "function_call"} and isinstance(call_id, str):
             args = _json_object(payload.get("input", payload.get("arguments")))
             if name in {"exec_command", "command_execution", "shell", "write_stdin",
-                        "functions.exec", "functions.write_stdin"}:
+                        "functions.exec", "functions.write_stdin", "exec", "wait"}:
                 handle = args.get("session_id") if isinstance(args, dict) else None
                 target = state["handles"].get(str(handle)) if handle is not None else None
-                _remember_call(state, call_id, {
+                call = {
                     "call_id": call_id, "name": name, "args": args,
                     "started_at": stamp,
                     "handle": str(handle) if handle is not None else None,
                     "job_key": target,
-                })
+                }
+                if name == "wait" and isinstance(args, dict) and isinstance(args.get("cell_id"), str):
+                    call["job_key"] = state["handles"].get("cell:" + args["cell_id"])
+                if name == "exec" and kind == "custom_tool_call" and state.get("codex_turn_id"):
+                    poll_handle = _codex_single_poll_handle(payload.get("input"))
+                    session = state.get("codex_command_sessions", {}).get(poll_handle)
+                    if (session is not None and session.exited_at is None
+                            and stamp is not None and session.running_at <= stamp):
+                        call["poll_session"] = (state["codex_turn_id"], session)
+                _remember_call(state, call_id, call)
                 if name in {"functions.exec", "functions.write_stdin"}:
                     _mark_partial(state, "outer-functions-exec-output-untrusted" if
                                   name == "functions.exec" else
@@ -1111,6 +1695,14 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
                 _mark_partial(state, "outer-functions-exec-output-untrusted" if
                               call.get("name") == "functions.exec" else
                               "outer-functions-write-stdin-output-untrusted")
+                continue
+            if call.get("name") in {"exec", "wait"}:
+                _codex_cell_result(state, call, payload, row, stamp, {
+                    "harness": "codex", "session_id": session_id, "attempt_id": attempt_id,
+                    "source_generation": str(delta.get("generation")),
+                    "source_locator": os.path.abspath(path),
+                    "observation_state": delta.get("state"),
+                    "observation_reason": delta.get("reason")})
                 continue
             if call.get("name") not in {"exec_command", "write_stdin"}:
                 _mark_partial(state, "codex-command-result-provenance-unavailable")
@@ -1239,6 +1831,8 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
     collection_at = time.time() if collection_at is None else collection_at
     for item in list(state.get("retired_jobs", ())) + list(state["jobs"].values()):
         current = dict(item)
+        current.pop("_cell_poll", None)
+        current.pop("_cell_host_generation", None)
         current["observed_at"] = collection_at
         if state.get("overflow"):
             current["observation_state"] = "partial"
@@ -1265,6 +1859,7 @@ def normalize_job(job, *, now=None):
     result = dict(job)
     result["command"] = command_summary(result.get("command"))
     result["command_display"] = command_summary(result.get("command_display"))
+    result["description"] = command_summary(result.get("description"))
     record_kind = result.get("native_record_kind")
     result["native_record_kind"] = (record_kind if isinstance(record_kind, str)
                                     and record_kind else None)
@@ -1429,11 +2024,14 @@ def normalize_job(job, *, now=None):
                 quiet_since = max(started or observed, observed)
             else:
                 quiet_since = previous[2] if previous and continuous else observed
+            # The end of the file is read again only when its size changed (one read of 4 KiB at most).
+            tail = (previous[6] if previous and len(previous) > 6 and previous[0][:3] == sequence[:3]
+                    else _output_tail(output_path, st.st_size))
             _bounded(_OUTPUTS, output_id,
-                     (sequence, last_output, quiet_since, observed, valid_output_time, mtime),
+                     (sequence, last_output, quiet_since, observed, valid_output_time, mtime, tail),
                      _JSONL_LIMIT * 8)
             result.update(output_coverage="continuous-file" if continuous else "sampled",
-                          output_state="observed", output_size=st.st_size,
+                          output_state="observed", output_size=st.st_size, output_tail=list(tail),
                           output_identity={"device": st.st_dev, "inode": st.st_ino},
                           last_output_at=last_output,
                           last_output_observed_at=observed,
@@ -1472,6 +2070,42 @@ def normalize_job(job, *, now=None):
     result.setdefault("process_reason", "native-handle-is-not-a-pid")
     result["elapsed_s"] = result.get("elapsed_s")
     return result
+
+
+_TERMINAL_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
+OUTPUT_TAIL_BYTES, OUTPUT_TAIL_LINES = 4096, 3
+
+
+def _output_tail(path, size):
+    """The output's last lines (after ``\\n`` or ``\\r``), cleaned and redacted as a command is."""
+    try:   # (a path that turned into a FIFO after its stat neither blocks the open nor is read)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return ()
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ()
+        os.lseek(fd, max(0, size - OUTPUT_TAIL_BYTES), os.SEEK_SET)
+        data = os.read(fd, OUTPUT_TAIL_BYTES)
+    except OSError:
+        return ()
+    finally:
+        os.close(fd)
+    lines = re.split(r"[\r\n]", _TERMINAL_ESCAPE.sub("", data.decode("utf-8", "replace")))
+    if size > OUTPUT_TAIL_BYTES:
+        del lines[0]                             # a cut first line is not a line
+    tail = []
+    for line in reversed(lines):   # the last non-empty lines first: only they are cleaned (12-08, review of #2211)
+        if not line or not line.strip():
+            continue
+        cleaned = command_summary(line)
+        if not cleaned:
+            continue
+        tail.append("[redacted]" if _SECRET_LINE.search(cleaned) else cleaned)
+        if len(tail) == OUTPUT_TAIL_LINES:
+            break
+    tail.reverse()
+    return tuple(tail)
 
 
 def _observe_proc_value(pid, kind):
@@ -1544,7 +2178,20 @@ def _fd_is_writer(pid, output_path):
 
 
 def correlate_output_writers(job, candidates, *, namespace=None, root_pid=None):
-    """Bind a job only to a writable FD on an exact, identity-checked descendant."""
+    """Bind a job only to a writable FD on an exact, identity-checked descendant.
+
+    The candidate itself is preferred, but a verified ancestor in its chain
+    (root excluded) that holds the writable FD also counts: a wrapping shell
+    (``zsh -c 'cmd > out'``) keeps the session's output file on its own stdout
+    while the inner command's stdout is redirected elsewhere, so the leaf
+    candidate never holds it. Every ancestor tested here passed the same
+    start-time and namespace checks as the candidate above. Matches are
+    folded before counting: one (pid, start) reached through several
+    candidates is a single writer, and any leaf holding the file itself
+    outranks ancestor matches (also across candidates, so a pipeline stage
+    that never holds the file cannot re-count the wrapper above the stage
+    that does); ancestor matches count only when no leaf holds it.
+    """
     path = job.get("output_path") if isinstance(job, dict) else None
     if not isinstance(path, str) or not path:
         return {"process_state": "unknown", "process_reason": "no-exact-output-writer-locator"}
@@ -1556,8 +2203,15 @@ def correlate_output_writers(job, candidates, *, namespace=None, root_pid=None):
         namespace = namespace.value
     if not isinstance(namespace, str) or not namespace:
         return {"process_state": "unknown", "process_reason": "parent-pid-namespace-unavailable"}
-    matched = []
+    leaf_writers = {}
+    ancestor_writers = {}
     observation_gaps = []
+
+    def writer_identity(candidate, chain_pid, chain_start, namespace_value):
+        return {"pid": chain_pid, "start": chain_start,
+                "namespace": namespace_value,
+                "observer_context": _observer_context().value,
+                "ancestry": candidate.get("ancestry")}
     for candidate in candidates or ():
         if not isinstance(candidate, dict) or candidate.get("ownership_verified") is not True:
             continue
@@ -1597,11 +2251,46 @@ def correlate_output_writers(job, candidates, *, namespace=None, root_pid=None):
                 value.value != namespace for value in ancestry_namespaces):
             observation_gaps.append("candidate-namespace-mismatch")
             continue
-        if _fd_is_writer(pid, path):
-            matched.append({"pid": pid, "start": str(start),
-                            "namespace": current_namespace.value,
-                            "observer_context": _observer_context().value,
-                            "ancestry": candidate.get("ancestry")})
+        # Chain deepest-first: the candidate, then its verified ancestors
+        # (excluding the session root at ancestry[0]). A wrapping shell can
+        # be the only process holding the output file writable.
+        chain = [(pid, str(start))]
+        for item in reversed(ancestry[1:-1]):
+            anc_pid = item.get("pid") if isinstance(item, dict) else None
+            anc_start = item.get("start") if isinstance(item, dict) else None
+            if not anc_pid or not anc_start:
+                observation_gaps.append("ancestry-start-unavailable")
+                continue
+            anc_observation = _observe_proc_value(anc_pid, "start")
+            if anc_observation.state != "observed":
+                observation_gaps.append("ancestry-start-" + anc_observation.state + ":" +
+                                        str(anc_observation.reason))
+                continue
+            if anc_observation.value != str(anc_start):
+                observation_gaps.append("ancestry-generation-mismatch")
+                continue
+            chain.append((anc_pid, anc_observation.value))
+        # Fold matches per tier instead of per candidate: the same
+        # (pid, start) reached through several candidates is one writer,
+        # and a leaf holding the file itself (chain[0], deepest first)
+        # outranks ancestor matches found through any candidate.
+        leaf_pid, leaf_start = chain[0]
+        if _fd_is_writer(leaf_pid, path):
+            leaf_writers.setdefault(
+                (leaf_pid, leaf_start),
+                writer_identity(candidate, leaf_pid, leaf_start,
+                                current_namespace.value))
+            continue
+        for chain_pid, chain_start in chain[1:]:
+            if _fd_is_writer(chain_pid, path):
+                ancestor_writers.setdefault(
+                    (chain_pid, chain_start),
+                    writer_identity(candidate, chain_pid, chain_start,
+                                    current_namespace.value))
+                break
+    # Ancestor matches count only when no leaf holds the file; distinct
+    # leaves that each hold it still count separately, below.
+    matched = list(leaf_writers.values()) or list(ancestor_writers.values())
     if len(matched) == 1:
         identity = matched[0]
         _bounded(_VERIFIED_PROCESSES, _job_key(job), identity, _JSONL_LIMIT * 8)
@@ -1737,3 +2426,51 @@ def shell_job_strip_label(job):
         parts.append("output sampled" if job.get("output_coverage") == "sampled"
                      else "output observed")
     return " · ".join(parts)
+
+
+PANEL_SHELL_ROWS = 12
+_FAILED = {"failed", "error", "stopped", "cancelled", "canceled", "timed_out", "timeout"}
+# 12-09: the kind of a SHELL box row, from the job's own fields (the panel words it): a Claude Bash confirmed in the
+# background, else plain Bash; Codex's native call that began the job; OpenCode's `!` shell, its foreground shell
+# tool, or its background tool.
+_PANEL_KINDS = {("codex", "codex.exec_command"): "exec_command", ("codex", "codex.write_stdin"): "write_stdin",
+                ("codex", "codex.exec-cell"): "exec", ("codex", "codex.command_execution"): "shell",
+                ("opencode", "session-message-shell"): "shell", ("opencode", "assistant-shell-tool-part"): "background",
+                ("opencode", "assistant-shell-tool-part-foreground"): "shell"}
+
+
+def panel_shell_kind(job):
+    """The row's kind token (``background``, ``bash``, ``exec_command``, ``write_stdin``, ``exec``, ``shell``), or None where the
+    job's fields do not tell it."""
+    if job.get("harness") == "claude":
+        return "background" if job.get("background_state") == "confirmed" else "bash"
+    return _PANEL_KINDS.get((job.get("harness"), job.get("native_record_kind")))
+
+
+def panel_shell_rows(jobs, *, now=None):
+    """The rows of the shell panel's SHELL box: what runs first (newest first), then the unknown, then
+    what ended within Fleet's 15 minutes, newest first. Values only; the panel words and draws them."""
+    def printable(value):
+        return "".join(c if c.isprintable() else " " for c in value)[:320] if isinstance(value, str) and value else None
+
+    now, rows = time.time() if now is None else now, []
+    for job in display_shell_jobs([job for job in jobs or () if isinstance(job, dict)], now=now):
+        state = ("done" if job.get("lifecycle_state") == "completed" else
+                 "running" if job.get("current_generation_valid") is not False
+                 and "running" in (job.get("current_execution_state"), job.get("lifecycle_state")) else "unknown")
+        seen = [valid_epoch(job.get(name)) for name in ("started_at", "native_event_at", "current_execution_at", "last_output_at")]
+        if state == "unknown" and now - max(filter(None, seen), default=0) > DONE_AFTERGLOW_MIN * 60:
+            continue   # an unknown one leaves Fleet's 15 minutes after its last evidence
+        code, elapsed = job.get("exit_code"), job.get("elapsed_s")
+        whole = lambda x: x if isinstance(x, int) and not isinstance(x, bool) else None
+        rows.append({"state": state, "exit": whole(code), "failed": str(job.get("native_status") or "").lower() in _FAILED,
+                     "description": printable(job.get("description")),
+                     "command": printable(job.get("command_display") or job.get("command")),
+                     "kind": panel_shell_kind(job),
+                     "cell": printable(job.get("cell_id")), "output": printable(job.get("output_path")),
+                     "started_at": valid_epoch(job.get("started_at")), "completed_at": valid_epoch(job.get("completed_at")),
+                     "elapsed_s": whole(elapsed) if state == "done" else None,
+                     "tail": [line for line in map(printable, job.get("output_tail") or ()) if line][-OUTPUT_TAIL_LINES:]})
+    rank = {"running": 0, "unknown": 1, "done": 2}
+    rows.sort(key=lambda row: (rank[row["state"]], -(row["completed_at"] or row["started_at"] or 0)))
+    return rows[:PANEL_SHELL_ROWS]

@@ -189,14 +189,15 @@ def _route_edges(root: Path) -> Mapping[Tuple[str, Any], List[Dict[str, Any]]]:
 
 
 def _lineage_children(root: Path, route_id: str, route_hash_value: str) -> List[Dict[str, Any]]:
-    """Every continuation whose sealed edge names ``route_id``/``route_hash_value`` as its source.
+    """Every continuation whose sealed edge names ``route_id``/``route_hash_value`` as its source and that goes
+    on in its cycle (a correction works in its own, `route_lineage.begins_own_cycle`).
 
     A listing-bound disposable index survives CLI processes. Only the selected
     sealed child files are parsed on a hit; missing/stale/corrupt indexes scan
     the original records and repair themselves."""
     return [copy.deepcopy(child)
             for child in _indexed_route_children(root, route_id, route_hash_value)
-            if not _closed_unexecuted_continuation(root, child)]
+            if not route_lineage.begins_own_cycle(child) and not _closed_unexecuted_continuation(root, child)]
 
 
 def _indexed_route_children(root: Path, route_id: str, route_hash_value: str):
@@ -227,8 +228,8 @@ def _unexecuted_continuation(root: Path, route: Mapping[str, Any]) -> bool:
     """No attempt of this continuation ever started, and nothing continues it.
 
     Audit bindings and unconsumed registrations are history, not execution.
-    Read the exact route registry and markers afresh; missing or unreadable
-    evidence stays unknown. Started or unresolved launches stay attached.
+    Read the exact route registry, markers and registry archive afresh; missing
+    or unreadable evidence stays unknown. Started or unresolved launches stay attached.
     """
     if _indexed_route_children(root, route["route_id"], route["route_hash"]):
         return False
@@ -253,19 +254,32 @@ def _unexecuted_continuation(root: Path, route: Mapping[str, Any]) -> bool:
                 break
         else:
             return False
-        for line in lines:
-            if not line.strip():
-                continue
-            fields = line.split("\t")
-            if len(fields) != 6:
-                return False
-            meta = dispatch_contract.parse_registry_metadata(fields[5])
-            if route["route_id"] in {meta.get("route_id"), meta.get("route"), meta.get("owner_route_id")}:
-                from route_authority import continuation_attempt_state
-                if continuation_attempt_state(meta) != "unstarted":
-                    return False
+        from route_authority import continuation_attempt_state
+
+        def ran(rows):
+            """A row of this route started or is unresolved, or a row cannot be read."""
+            for line in rows:
+                if not line.strip():
+                    continue
+                fields = line.split("\t")
+                if len(fields) != 6:
+                    return True
+                meta = dispatch_contract.parse_registry_metadata(fields[5])
+                if (route["route_id"] in {meta.get("route_id"), meta.get("route"), meta.get("owner_route_id")}
+                        and continuation_attempt_state(meta) != "unstarted"):
+                    return True
+            return False
+
+        if ran(lines):
+            return False
         markers = module.completion_dir(route["route_id"], jobs=jobs)
         if markers.exists() and any(markers.iterdir()):
+            return False
+        # A settled row moves to the dispatch archive (it is written there before it leaves the
+        # registry, so this order misses none); it still proves that this route's work ran.
+        from dispatch_registry_archive import archived_rows
+        unreadable = []
+        if ran(archived_rows(jobs, route["route_id"], unreadable=unreadable)) or unreadable:
             return False
         return True
     except (OSError, ValueError, TypeError, KeyError):
@@ -348,7 +362,7 @@ def route_cycle_for(root: Path, route: Mapping[str, Any]) -> Optional[Dict[str, 
     begins a child cycle instead).
     """
     try:
-        lineage = route_lineage.verified_route_lineage(dict(route), artifact_root=root)
+        lineage = route_lineage.cycle_lineage(dict(route), artifact_root=root)
     except route_lineage.RouteLineageError as exc:
         raise ProducerError(exc.code, exc.detail) from exc
     nearness = {r.get("route_id"): index for index, r in enumerate(lineage)}  # [route, parent, ..., begin route]
@@ -392,7 +406,7 @@ def cycle_route_admission(root: Path, record: Mapping[str, Any], route: Mapping[
     read a manifest back; it changes nothing here.
     """
     try:
-        lineage = route_lineage.verified_route_lineage(dict(route), artifact_root=root)
+        lineage = route_lineage.cycle_lineage(dict(route), artifact_root=root)
     except route_lineage.RouteLineageError as exc:
         reason = "route-lineage-unverified"
         return Admission(False, reason, str(exc), [], _d120_next_action(reason))

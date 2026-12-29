@@ -97,9 +97,9 @@ class LeasesTest(unittest.TestCase):
         return G.acquire(self.state, OBS, **kwargs)
 
     def test_selection_and_explicit_conflict_gives_owner_task_time_and_free_gpu(self):
-        lease = self.acquire(owner={"label": "SR_ModelA [cd]"}, task="train", run_id="one")
+        lease = self.acquire(owner={"label": "ProjectA [cd]"}, task="train", run_id="one")
         self.assertEqual(lease["gpus"], ["0"])
-        with self.assertRaisesRegex(G.GPUUnavailable, r"SR_ModelA \[cd\].*train.*free GPUs: gpu1"):
+        with self.assertRaisesRegex(G.GPUUnavailable, r"ProjectA \[cd\].*train.*free GPUs: gpu1"):
             self.acquire(requested="0")
         second = self.acquire()
         self.assertEqual(second["gpus"], ["1"])
@@ -320,6 +320,60 @@ class LeasesTest(unittest.TestCase):
         self.assertEqual(wrapper_env["CLAUDE_CODE_SESSION_ID"], "")
         self.assertEqual(wrapper_env["HEARTING_RESOURCE_RUN_ID"], "")
         self.assertEqual(wrapper_env["FIXTURE_QUOTING"], options["tmux_environment"]["FIXTURE_QUOTING"])
+
+    def test_a_session_leaves_the_shared_server_only_when_that_one_lives_outside_the_launcher(self):
+        fakebin, asked = self.root / "ask-bin", self.root / "asked"
+        fakebin.mkdir()
+        fake = fakebin / "tmux"
+        fake.write_text(f"#!/bin/sh\necho \"$*\" >> {asked}\n. {self.root}/answer\n", encoding="utf-8")
+        fake.chmod(0o755)
+        env = {"PATH": str(fakebin) + os.pathsep + os.environ.get("PATH", "")}
+        shared = G.tmux_server_name(self.state)
+        real_link, real_text = os.readlink, Path.read_text
+
+        def choose(namespace, answer, uid_map, shown=str(os.getpid())):
+            (self.root / "answer").write_text(answer, encoding="utf-8")
+            asked.unlink(missing_ok=True)
+
+            def link(path, *args, **kwargs):
+                if str(path) == "/proc/self":
+                    return shown
+                if str(path) != "/proc/self/ns/user":
+                    return real_link(path, *args, **kwargs)
+                if namespace is None:
+                    raise FileNotFoundError(path)
+                return namespace
+
+            def text(path, *args, **kwargs):
+                if str(path) != "/proc/4242/uid_map":
+                    return real_text(path, *args, **kwargs)
+                if uid_map is None:
+                    raise FileNotFoundError(path)
+                return uid_map
+            with mock.patch.dict(os.environ, env), mock.patch.object(G.os, "readlink", link), \
+                 mock.patch.object(Path, "read_text", text):
+                return G._tmux_launch_server(self.state, env)
+
+        initial, own, alive = "user:[4026531837]", "user:[4026533507]", "echo 4242"
+        outside, inside = "0 4294967295 4294967295\n", "1000 1000 1\n"
+        # One user namespace (or none, macOS): today's name, and no tmux client is asked anything.
+        for namespace in (initial, None):
+            self.assertEqual(choose(namespace, alive, outside), shared)
+            self.assertFalse(asked.exists())
+        # The /proc of an enclosing pid namespace shows the server, but one started here would end with this one.
+        self.assertEqual(choose(own, alive, outside, shown=str(os.getpid() + 1)), shared)
+        self.assertFalse(asked.exists())
+        for name, answer, uid_map in (("inside", alive, inside), ("not running", "exit 1", outside),
+                                      ("not visible from here", alive, None), ("no answer", "echo", outside),
+                                      ("malformed map", alive, "x\n")):
+            with self.subTest(name):
+                self.assertEqual(choose(own, answer, uid_map), shared)
+                self.assertEqual(asked.read_text().split(), ["-L", shared, "display-message", "-p", "#{pid}"])
+        taken = choose(own, alive, outside)
+        self.assertRegex(taken, r"^hearting-[0-9a-f]{20}$")       # what `runs` and `stop` accept
+        self.assertNotEqual(taken, shared)
+        self.assertEqual(choose(own, alive, outside), taken)
+        self.assertNotEqual(choose("user:[4026533999]", alive, outside), taken)
 
     def test_tmux_21_and_30a_fakes_run_both_launch_paths_without_legacy_options(self):
         fakebin = self.root / "old-tmux-bin"
@@ -930,6 +984,7 @@ class PathNamespaceSerializationTest(unittest.TestCase):
             def popen(command, **_kwargs):
                 captured["runner_path"] = command[1]
             with mock.patch.object(G, "_ns_namespace_creation"), \
+                 mock.patch.object(G, "_tmux_launch_server", return_value="fixture-server"), \
                  mock.patch.object(G.subprocess, "call", return_value=1), \
                  mock.patch.object(G.subprocess, "Popen", side_effect=popen):
                 G.launch_compute_namespaced(options, G.serialized_payload_source())
@@ -1172,6 +1227,7 @@ class PathNamespaceSerializationTest(unittest.TestCase):
             with mock.patch.object(G, "acquire", return_value=lease), \
                  mock.patch.object(G, "release") as release, \
                  mock.patch.object(G, "_ns_namespace_creation"), \
+                 mock.patch.object(G, "_tmux_launch_server", return_value="fixture-server"), \
                  mock.patch.object(G.subprocess, "call", return_value=1), \
                  mock.patch.object(G.subprocess, "Popen") as popen_mock, \
                  mock.patch.object(G, "locked", return_value=context), \
@@ -1185,6 +1241,7 @@ class PathNamespaceSerializationTest(unittest.TestCase):
             bound.__enter__.return_value = {"leases": {"token": {**lease, "pid": 88}}}
             with mock.patch.object(G, "acquire", return_value=lease), \
                  mock.patch.object(G, "_ns_namespace_creation"), \
+                 mock.patch.object(G, "_tmux_launch_server", return_value="fixture-server"), \
                  mock.patch.object(G.subprocess, "call", return_value=1), \
                  mock.patch.object(G.subprocess, "Popen"), \
                  mock.patch.object(G, "locked", return_value=bound), \

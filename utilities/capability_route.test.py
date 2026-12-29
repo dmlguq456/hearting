@@ -42,8 +42,8 @@ CLI_REPLAY=unique_attempt_id("att-cli-replay")
 import dispatch_runtime_support as RUNTIME_SUPPORT
 from split_module_fixture import patch_split, set_split
 # What a quick owner starts at when nothing says the work is easy or hard: `balanced`, except the
-# owners whose own artifact is the judgment (a verdict, a root cause). Written out here, not read from the compiler.
-JUDGMENT_FIRST_QUICK_OWNERS={("autopilot-code","debug"),("autopilot-code","audit"),("audit","default"),
+# owners whose own artifact is the judgment (a verdict). Written out here, not read from the compiler.
+JUDGMENT_FIRST_QUICK_OWNERS={("audit","default"),
  *(("autopilot-research",m) for m in ("academic","market","technology")),
  *(("autopilot-spec",m) for m in ("api","app","cli","library","research","update"))}
 def quick_owner_default(capability,mode):
@@ -269,6 +269,14 @@ class TestRoute(unittest.TestCase):
  def test_quick_missing_eligibility_fails_closed(self):
   with self.assertRaisesRegex(ValueError,"quick-headless-unavailable"):
    R.compile_route(**self.args(predicates=[],transport=None,inline_reason=None,requested_intensity="quick"))
+ def test_quick_no_supported_candidate_names_each_harness_cause(self):
+  # A refusal that says only `quick-headless-unavailable` sends the agent
+  # hunting; each harness's own cause rides beside the kept reason word.
+  evidence={"candidates":[
+   {"harness":"opencode","transport":"headless","surface":"registered-headless","status":"unsupported","probe_source":"fixture-probe","probe_time":"2026-07-20T00:00:00Z","reason":"opencode-guard-projection-invalid"},
+   {"harness":"claude","transport":"headless","surface":"registered-headless","status":"unsupported","probe_source":"fixture-probe","probe_time":"2026-07-20T00:00:00Z","reason":"command-unavailable"}]}
+  with self.assertRaisesRegex(ValueError,"quick-headless-unavailable: claude: command-unavailable · opencode: opencode-guard-projection-invalid"):
+   R.compile_route(**self.args(predicates=[],transport=None,inline_reason=None,requested_intensity="quick",registered_headless_evidence=evidence))
  def test_h6_explicit_direct_predicate_gap_refusal_names_missing(self):
   # H6: `--intensity direct` whose 7 predicates do not all hold used to be
   # silently promoted to quick and died as an opaque
@@ -406,7 +414,7 @@ class TestRoute(unittest.TestCase):
        ]
       self.assertEqual(stable(route["nodes"]),stable(expected))
       R.verify_route(route,R.ROOT); compiled+=1
-  self.assertEqual(compiled,174)  # 29 capability/mode pairs x 6 intensities
+  self.assertEqual(compiled,162)  # 27 capability/mode pairs x 6 intensities (29 before code's debug and audit folded into dev)
  def test_verify_rejects_rehashed_executable_owner_profile_drift(self):
   quick=R.compile_route(**self.args(
    requested_intensity="quick",predicates=[],transport=None,inline_reason=None,
@@ -1214,6 +1222,15 @@ class TestRoute(unittest.TestCase):
  def test_unknown_nested_tuple_fails_closed(self):
   with self.assertRaisesRegex(ValueError,"no supported direct headless tuple"):
    self.compile_v3(self.dispatch(self.nested(status="unknown",failure="unprobed-tuple")))
+ def test_no_supported_tuple_names_each_child_harness_cause(self):
+  # As on the quick path, a refusal that says only
+  # `no supported direct headless tuple` sends the agent hunting; each
+  # child harness's own cause rides beside the kept reason words.
+  evidence=self.dispatch(
+   self.nested(parent="codex",child="codex",status="unsupported",failure="codex-command-unavailable"),
+   self.nested(parent="codex",child="claude",status="unknown",failure="unprobed-tuple"))
+  with self.assertRaisesRegex(ValueError,"no supported direct headless tuple: claude: unprobed-tuple · codex: codex-command-unavailable"):
+   self.compile_v3(evidence)
  def test_native_subagent_prohibition_never_authorizes_inline_execution(self):
   evidence={
    "tuples":[self.nested(
@@ -1561,6 +1578,23 @@ class TestRoute(unittest.TestCase):
   with dispatch_defaults_config(v4_config):
    route=self._standard()
   self.assertEqual(route["confirmation_mode"],"post-frame-only")
+ def test_seal_small_work_confirmation_is_card_unless_the_person_wrote_notice(self):
+  for block,sealed in (("  mode: hybrid\n","card"),("  mode: hybrid\n  small_work: notice\n","notice")):
+   v4_config=(
+    "schema_version: 4\n"
+    "harnesses:\n  enabled: [claude, codex]\n"
+    "profiles:\n"
+    + "".join(
+      f"  {profile}:\n    primary: [claude, codex]\n    relief: []\n"
+      "    last_resort: []\n    promote_relief_below: 0\n"
+      for profile in ("deep","balanced-deep","light","mini")
+    )
+    + "allocation:\n  strategy: capacity-aware\n  window: 30\n"
+    "confirmation:\n" + block + "capabilities:\n"
+   )
+   with dispatch_defaults_config(v4_config):
+    route=self._standard()
+   self.assertEqual(route["small_work_confirmation"],sealed)
  def test_seal_confirmation_mode_defaults_for_v1_config_without_block(self):
   with dispatch_defaults_config(DD_CONFIG_A):
    route=self._standard()
@@ -1812,10 +1846,12 @@ class TestRoute(unittest.TestCase):
    path=artifact_root/"demo-route.json"; path.write_text(json.dumps(route),encoding="utf-8")
    evidence=Path(tmp)/"evidence.txt"; evidence.write_text("terminal evidence",encoding="utf-8")
    R.write_completion_marker(route,node,node["id"],evidence)
-   outcome,created=R.close_route(route,path,commit="6"*40)
+   outcome,created=R.close_route(route,path,commit="6"*40,summary="Verified result",
+                                record_parent_acceptance=True)
    self.assertTrue(created)
    self.assertEqual(outcome["schema_version"],3)
    self.assertTrue(outcome["terminal_gate_proven"])
+   self.assertNotIn("reason",outcome)
    self.assertTrue(outcome["terminal_gates"][node["id"]]["passed"])
    self.assertEqual(outcome["terminal_gates"][node["id"]]["reason"],"completion-marker-verified")
  def test_historical_false_close_consumes_exact_later_marker_and_retains_raw_bytes(self):
@@ -1872,6 +1908,22 @@ class TestRoute(unittest.TestCase):
    kept,created=R.close_route(cancelled,path,jobs=jobs)
    self.assertFalse(created); self.assertFalse(kept["terminal_gate_proven"])
    self.assertEqual(R.outcome_path(path).read_bytes(),raw)
+   self.assertEqual(list(path.parent.glob("*.historical-false-*")),[])
+
+ def test_plain_replay_of_a_cancelled_false_close_is_settled_without_conflict(self):
+  # Scene C pin: a settled parent close leaves a cancelled-disposition false
+  # outcome. A plain close_route naming no identity replays it settled (the
+  # promote gate early-returns cancelled dispositions) instead of raising
+  # route-close-outcome-conflict; foreign-identity refusal stays as tested below.
+  with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{"AGENT_DISPATCH_JOBS":str(Path(tmp)/"jobs.log")}):
+   route,node,path,jobs,evidence,raw=self._false_closed_route(tmp)
+   R.write_completion_marker(route,node,node["id"],evidence,jobs=jobs)
+   cancelled=json.loads(raw); cancelled["disposition"]="cancelled"; cancelled["reason"]="cancelled-by-parent"
+   R.outcome_path(path).write_text(json.dumps(cancelled,indent=2)+"\n",encoding="utf-8")
+   kept,created=R.close_route(route,path,jobs=jobs)
+   self.assertFalse(created)
+   self.assertEqual(kept,cancelled)
+   self.assertFalse(kept["terminal_gate_proven"])
    self.assertEqual(list(path.parent.glob("*.historical-false-*")),[])
 
  def test_actual_cancelled_workflow_keeps_historical_false_and_does_not_repair_cache(self):
@@ -5526,11 +5578,10 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
  _complete_prefix=TestContinuation._complete_prefix
  _write_attempt_row=TestContinuation._write_attempt_row
  _is_fixture_registry=staticmethod(TestContinuation._is_fixture_registry)
- def _terminal_owner(self, route, cycle_dir):
-  attempt="att-fixture-owner"
-  report=Path(cycle_dir)/"artifacts"/"plans"/"owner-blocked.md"
+ def _terminal_owner(self, route, cycle_dir, *, attempt="att-fixture-owner", status="done"):
+  report=Path(cycle_dir)/"artifacts"/"plans"/f"owner-blocked-{attempt}.md"
   report.write_text("# Blocked\n",encoding="utf-8")
-  log=Path(self._tmp_home.name)/"owner.jsonl"
+  log=Path(self._tmp_home.name)/("owner.jsonl" if attempt=="att-fixture-owner" else f"{attempt}.jsonl")
   log.write_text("\n".join(json.dumps(row) for row in (
    {"type":"turn.started"},
    {"type":"item.completed","item":{"type":"agent_message",
@@ -5548,10 +5599,11 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
    "log_file":str(log),
   }
   with self._jobs.open("a",encoding="utf-8") as handle:
-   handle.write("\t".join(["2026-09-28T00:00:00Z","done",str(R.ROOT),
+   handle.write("\t".join(["2026-09-28T00:00:00Z",status,str(R.ROOT),
       str(R.ROOT),"fixture-owner",",".join(f"{key}={value}" for key,value in metadata.items())])+"\n")
   return attempt
- def _revised_fixture(self, root, *, revision_author=None):
+ def _revised_fixture(self, root, *, revision_author=None, intensity="standard",
+                      extra_owners=(), revision_author_index=None):
   import artifact_producer as AP
   previous_root=os.environ.get("AGENT_ARTIFACT_ROOT")
   os.environ["AGENT_ARTIFACT_ROOT"]=str(root)
@@ -5562,7 +5614,7 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
         "drift_verdict":"within-spec","workflow_mode":"tracked",
         "artifact_guard":{"satisfied":True,"source":"conductor-prechecked"}}
   source=R.compile_route(
-   "autopilot-code","dev","standard",R.ROOT,root,predicates=[],
+   "autopilot-code","dev",intensity,R.ROOT,root,predicates=[],
    signals=["shared-contract"],transport="headless",tracking="tracked",
    tracked_gate_evidence=gate,dispatch_evidence=self._dispatch(),
    campaign_key="revised-ancestor-fixture",
@@ -5585,7 +5637,10 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
   self.assertIsNone(prior.get("first_runnable_blocker"),prior.get("first_runnable_blocker"))
   R.publish_continuation_route(prior,source,R.canonical_route_path(root,prior["route_id"]))
   AP.bind_cycle_route(root,begun["cycle_id"],prior)
-  owner=self._terminal_owner(prior,begun["cycle_dir"])
+  owners=[self._terminal_owner(prior,begun["cycle_dir"])]
+  for name,status in extra_owners:
+   owners.append(self._terminal_owner(prior,begun["cycle_dir"],attempt=name,status=status))
+  owner=owners[revision_author_index or 0]
   evidence.write_text("revised plan after owner correction\n",encoding="utf-8")
   R.publish_revision_locked(source,"plan",evidence,basis="owner-correction",
      reason="correct the plan",author_attempt_id=revision_author or owner,jobs=self._jobs)
@@ -5743,6 +5798,177 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
    forged["route_id"]="rt-"+forged["route_hash"].split(":",1)[1][:16]
    with self.assertRaisesRegex(ValueError,"ancestor-revision-refresh-drift"):
     R.review_lineage_routes(forged,"plan-check")
+
+ def test_a_passed_on_refresh_proof_is_taken_only_when_it_is_the_routes_own_sealed_refresh(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   source,prior,_begun,evidence=self._revised_fixture(Path(tmp)/".agent_reports")
+   successor=R.build_continuation_route(prior,resume_from_node="plan-check",
+      requested_boundary="plan-check",reason="fresh review",artifact_root=source["artifact_root"])
+   proof=successor["ancestor_plan_refresh"]
+   ids=[source["route_id"],prior["route_id"],successor["route_id"]]
+   self.assertEqual(sorted(row["route_id"] for row in R.review_lineage_routes(successor,"plan-check",proved_refresh=proof)),sorted(ids))
+   # Another route's proof does not lend `prior` a refresh it does not carry: the full proof runs.
+   with self.assertRaisesRegex(ValueError,"reuse-evidence"):
+    R.review_lineage_routes(prior,"plan-check",proved_refresh=proof)
+   # A proof that differs from the sealed one is ignored, not trusted: the sealed proof is reproved.
+   other={**proof,"current_marker_digest":"sha256:"+"0"*64}
+   self.assertEqual(sorted(row["route_id"] for row in R.review_lineage_routes(successor,"plan-check",proved_refresh=other)),sorted(ids))
+
+ def test_a_review_budget_spent_before_the_ancestor_plan_was_corrected_is_observed_at_the_successor(self):
+  import review_input
+  dn_spec=importlib.util.spec_from_file_location("revised_ancestor_dispatch_node_cap",P.with_name("dispatch-node.py"))
+  DN=importlib.util.module_from_spec(dn_spec); dn_spec.loader.exec_module(DN)
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)/".agent_reports"
+   source,prior,_begun,_evidence=self._revised_fixture(root)
+   cap=DN.REVIEW_ROUND_CAP.max_review_rounds(source["effective_intensity"])
+   with patch_split(review_input,"_route_module",return_value=R):
+    successor=R.build_continuation_route(prior,resume_from_node="plan-check",
+       requested_boundary="plan-check",reason="review revised plan",artifact_root=root)
+    node=successor["nodes"][0]
+    with self._jobs.open("a",encoding="utf-8") as handle:
+     for route_id in (source["route_id"],):
+      for round_no in range(1,cap+1):
+       handle.write(
+        f"2026-09-01T00:00:{round_no:02d}Z\tdone\t{R.ROOT}\t{R.ROOT}\t"
+        f"spent-plan-check-{route_id[-4:]}-{round_no}\t"
+        "attempt_schema_version=2,dispatch_depth=2,registered_worker=1,worker_type=review,"
+        f"route_id={route_id},route_node=plan-check,note=completed-review-blocking,"
+        f"attempt_id=att-spent-{route_id[-4:]}-{round_no}\n")
+    # Observed, not changed (plan section 9): the corrected ancestor plan does not renew the review
+    # budget by itself. The plan's owner-correction revision answers no spent FAIL row, so the lineage
+    # still counts the earlier rounds and admission refuses with the existing "exhausted" state; the
+    # reviewed input is the corrected plan all the same.
+    admission=DN.admit_round(successor,node,self._jobs,record_auto_revisions=False)
+    budget=admission.budget
+    self.assertEqual((budget.state,budget.verdict_rounds,budget.cap),("exhausted",cap,cap))
+    self.assertEqual((budget.round_kind,budget.next_round),("correction",cap+1))
+    self.assertEqual(admission.reviewed_input["sha256"],successor["ancestor_plan_refresh"]["current_evidence"]["sha256"])
+
+ def _assert_every_plan_review_reads_the_revised_plan(self, root, source, prior, evidence, review_ids):
+  """One shape check shared by the strong and several-owner cases: the successor reopens
+  every plan review on the same new plan, through the one boundary helper."""
+  import review_input
+  dn_spec=importlib.util.spec_from_file_location("revised_ancestor_dispatch_node_many",P.with_name("dispatch-node.py"))
+  DN=importlib.util.module_from_spec(dn_spec); dn_spec.loader.exec_module(DN)
+  with patch_split(review_input,"_route_module",return_value=R):
+   successor=R.build_continuation_route(
+    prior,resume_from_node="plan-check",requested_boundary="plan-check",
+    reason="review revised plan",artifact_root=root,
+   )
+   self.assertIn("ancestor_plan_refresh",successor,
+                 [row["node_id"] for row in prior["reused_nodes"]])
+   self.assertIsNone(successor["first_runnable_blocker"])
+   proof=successor["ancestor_plan_refresh"]
+   self.assertEqual(proof["current_evidence"]["sha256"],R.evidence_digest(evidence))
+   self.assertEqual(proof["node_id"],"plan")
+   self.assertEqual(successor["ancestor_revision_digest"],R._sha256_record(proof))
+   self.assertEqual([n["id"] for n in successor["nodes"]][:len(review_ids)],review_ids)
+   for node_id in review_ids:
+    node=next(n for n in successor["nodes"] if n["id"]==node_id)
+    self.assertEqual([route["route_id"] for route in R.review_lineage_routes(successor,node_id)],
+                     [successor["route_id"],prior["route_id"],source["route_id"]],node_id)
+    dependencies={row["node_id"]:row["marker_digest"] for row in node["reused_dependencies"]}
+    self.assertEqual(dependencies["plan"],proof["current_marker_digest"],node_id)
+    resolved=review_input.resolve_input(successor,node,self._jobs)
+    self.assertEqual(resolved["sha256"],proof["current_evidence"]["sha256"],node_id)
+    admission=DN.admit_round(successor,node,self._jobs,record_auto_revisions=False)
+    self.assertEqual(admission.budget.state,"admit",node_id)
+    self.assertEqual(admission.reviewed_input["sha256"],proof["current_evidence"]["sha256"],node_id)
+  for node_id in review_ids:
+   before={row["node_id"]:row["marker_digest"]
+           for row in next(n for n in prior["nodes"] if n["id"]==node_id)["reused_dependencies"]}
+   after={row["node_id"]:row["marker_digest"]
+          for row in next(n for n in successor["nodes"] if n["id"]==node_id)["reused_dependencies"]}
+   self.assertEqual(set(before),set(after),node_id)
+   for dependency in before:
+    if dependency=="plan":
+     self.assertNotEqual(before[dependency],after[dependency],node_id)
+    else:
+     self.assertEqual(before[dependency],after[dependency],
+                      f"{node_id}: the uncorrected {dependency} stays the row the review read")
+  return successor,proof
+
+ def test_a_strong_shape_with_two_plans_and_two_reviews_reopens_both_on_the_corrected_plan(self):
+  # 12월 17일 모양: strong은 plan·plan-alternative를 재사용하고 plan-check·plan-check-alternative를 다시 연다.
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)/".agent_reports"
+   source,prior,_begun,evidence=self._revised_fixture(root,intensity="strong")
+   self.assertEqual([row["node_id"] for row in prior["reused_nodes"]][-2:],["plan","plan-alternative"])
+   self._assert_every_plan_review_reads_the_revised_plan(
+    root,source,prior,evidence,["plan-check","plan-check-alternative"])
+
+ def _several_ended_owners(self, intensity, reviews, author_index):
+  # One fixture registry per test: a shared one would repeat the fixed owner attempt ids.
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)/".agent_reports"
+   source,prior,_begun,evidence=self._revised_fixture(
+    root,intensity=intensity,extra_owners=(("att-fixture-owner-2","done"),),
+    revision_author_index=author_index)
+   _successor,proof=self._assert_every_plan_review_reads_the_revised_plan(
+    root,source,prior,evidence,reviews)
+   self.assertEqual(proof["revision_author_attempt_id"],
+                    ("att-fixture-owner","att-fixture-owner-2")[author_index])
+
+ def test_several_ended_owners_let_the_first_one_correct_a_strong_plan(self):
+  self._several_ended_owners("strong",["plan-check","plan-check-alternative"],0)
+
+ def test_several_ended_owners_let_the_recovering_one_correct_a_strong_plan(self):
+  self._several_ended_owners("strong",["plan-check","plan-check-alternative"],1)
+
+ def test_several_ended_owners_let_either_one_correct_a_standard_plan(self):
+  self._several_ended_owners("standard",["plan-check"],1)
+
+ def test_an_owner_attempt_that_is_still_running_refuses_the_correction(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   source,prior,_begun,_evidence=self._revised_fixture(
+    Path(tmp)/".agent_reports",intensity="strong",
+    extra_owners=(("att-fixture-owner-2","running"),))
+   with self.assertRaisesRegex(ValueError,"ancestor-revision-source-owner-not-terminal"):
+    R.build_continuation_route(prior,resume_from_node="plan-check",
+      requested_boundary="plan-check",reason="owner two lives",artifact_root=source["artifact_root"])
+
+ def test_an_author_that_is_no_owner_of_the_continuation_still_refuses_the_correction(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   source,prior,_begun,_evidence=self._revised_fixture(
+    Path(tmp)/".agent_reports",intensity="strong",revision_author="att-other",
+    extra_owners=(("att-fixture-owner-2","done"),))
+   with self.assertRaisesRegex(ValueError,"ancestor-revision-author-unverified"):
+    R.build_continuation_route(prior,resume_from_node="plan-check",
+      requested_boundary="plan-check",reason="wrong author",artifact_root=source["artifact_root"])
+
+ def test_a_standard_correction_with_one_owner_keeps_the_sealed_proof_shape(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)/".agent_reports"
+   source,prior,_begun,evidence=self._revised_fixture(root)
+   successor=R.build_continuation_route(prior,resume_from_node="plan-check",
+     requested_boundary="plan-check",reason="review revised plan",artifact_root=root)
+   proof=successor["ancestor_plan_refresh"]
+   self.assertEqual(set(proof),{
+    "version","source_route_id","ancestor_route_id","ancestor_route_hash","node_id",
+    "old_marker_digest","current_marker_digest","current_evidence","terminal_attempt_id",
+    "revision_author_attempt_id"})
+   self.assertEqual((proof["version"],proof["node_id"]),(1,"plan"))
+   self.assertEqual((proof["source_route_id"],proof["ancestor_route_id"],proof["ancestor_route_hash"]),
+     (prior["route_id"],source["route_id"],source["route_hash"]))
+   self.assertEqual(proof["revision_author_attempt_id"],"att-fixture-owner")
+   self.assertEqual(successor["ancestor_revision_digest"],R._sha256_record(proof))
+   self.assertEqual(R.verified_ancestor_plan_refresh(successor),proof)
+
+ def test_revising_a_node_a_continuation_only_reuses_points_at_its_original_route(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)/".agent_reports"
+   source,prior,_begun,evidence=self._revised_fixture(root)
+   with self.assertRaises(ValueError) as caught:
+    R.publish_revision_locked(prior,"plan",evidence,basis="owner-correction",
+      reason="again",author_attempt_id="att-fixture-owner",jobs=self._jobs)
+   message=str(caught.exception)
+   self.assertTrue(message.startswith("unknown route node: plan"),message)
+   self.assertIn(source["route_id"],message)
+   with self.assertRaises(ValueError) as unknown:
+    R.publish_revision_locked(prior,"no-such-node",evidence,basis="owner-correction",
+      reason="again",author_attempt_id="att-fixture-owner",jobs=self._jobs)
+   self.assertEqual(str(unknown.exception),"unknown route node: no-such-node")
 
 
 
@@ -6887,7 +7113,7 @@ class ReviewIndependenceTest(InlineStageCompletionRecipeTest):
      meta=R._find_attempt_row_metadata(self.jobs,"att-self")
      axes=R._marker_attempt_axes(node,"att-self",meta)
      implicit=R.resolve_review_identity(node,axes,meta)
-     marker,_=R.complete_node(route,node,"impl-review",self._evidence(),
+     marker,_=R.complete_node(route,node,"impl-review",self._evidence(body="## Verdict: PASS\n\nfindings\n"),
       jobs=str(self.jobs),attempt_id="att-self",
       review_claim={"kind":"registered-worker","attempt_id":"att-self"})
      self.assertEqual({k:marker[k] for k in implicit},implicit)
@@ -6969,7 +7195,7 @@ class ReviewIndependenceTest(InlineStageCompletionRecipeTest):
   route=self._route(self.base/"artifacts"); node=self._review_node(route)
   self._registered_row("att-selfclose",route,"impl-review","review")
   marker,row=R.complete_node(
-   route,node,"impl-review",self._evidence(),
+   route,node,"impl-review",self._evidence(body="## Verdict: PASS\n\nfindings\n"),
    jobs=str(self.jobs),attempt_id="att-selfclose")
   self.assertEqual(marker["reviewer_kind"],"registered-worker")
   self.assertEqual(marker["review_independence"],"independent")
@@ -7286,7 +7512,8 @@ class ReviewIndependenceTest(InlineStageCompletionRecipeTest):
 class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
  """Isolated real publication/currentness/readiness; no live runtime writes."""
 
- def historical_fixture(self,harness="codex",legacy=False,ship=False,provenance_blocked=False,append_hash=False,evidence_changes=None,historical_home=None,report_prefix=""):
+ def historical_fixture(self,harness="codex",legacy=False,ship=False,provenance_blocked=False,evidence_changes=None,historical_home=None,report_prefix=""):
+  self.review_attempt_id=unique_attempt_id("att-review-self")
   repo=self.base/"repo"; repo.mkdir()
   subprocess.run(["git","init","-q",str(repo)],check=True)
   subprocess.run(["git","-C",str(repo),"-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
@@ -7397,7 +7624,7 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
    "route_id":route["route_id"],"completion_gate":node["completion_gate"],
    "request_digest":self.prepared["request_digest"] if ship else "fixed"}
   if provenance_blocked:
-   content.update(stage=node["completion_gate"],guard_session_id="att-review-self",blocker="none",
+   content.update(stage=node["completion_gate"],guard_session_id=self.review_attempt_id,blocker="none",
     cycle_id=self.producer["env"]["AGENT_ARTIFACT_CYCLE_ID"],route_cycle_id=self.producer["env"]["AGENT_ARTIFACT_CYCLE_ID"],
     round=4,verdict_sequence=3,verdict_ceiling=3,review_artifact="reviews/release/original.md",
     request_path=self.prepared["request"],request_prepared_at=self.prepared["prepared_at"],
@@ -7406,7 +7633,7 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   content.update(evidence_changes or {})
   evidence.write_text(json.dumps(content))
   log=self.base/f"review.{harness}.jsonl"
-  meta=dict(axes,attempt_id="att-review-self",worker_type="review",harness=harness,
+  meta=dict(axes,attempt_id=self.review_attempt_id,worker_type="review",harness=harness,
    route_id=route["route_id"],route_hash=route["route_hash"],route_node=node["id"],route_file=str(path),
    parent_attempt_id="att-owner",artifact_root=str(artifact),log_file=str(log))
   from review_source_subject import is_implementation_review, seal_attempt
@@ -7476,10 +7703,6 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   if provenance_blocked:
    import hashlib
    command=shlex.join(["sha256sum",str(report),str(evidence)])
-   if append_hash and not historical_home:
-    command=(f"F={shlex.quote(str(report))}; $AGENT_HOME/adapters/codex/bin/preflight.sh write $F {meta['attempt_id']}; cat >> $F <<EOF\n"
-             "public receipt text\nEOF\n"+shlex.join(["sha256sum","$F",str(evidence)]))
-    command=shlex.join(["/bin/zsh","-lc",command])
    hash_stdout="\n".join(hashlib.sha256(p.read_bytes()).hexdigest()+"  "+str(p) for p in (report,evidence))+"\n"
    if historical_home:
     hashed=subprocess.run(["sha256sum",str(report),str(evidence)],text=True,capture_output=True,check=True)
@@ -7493,7 +7716,7 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   self.repo,self.artifact,self.output,self.meta=repo,artifact,output,meta
   self.report=report
   self.preserved={p:p.read_bytes() for p in (directory/f"{node['id']}.{origin['sequence']}.json",
-   directory/f"{node['id']}.att-review-self.attempt.json",evidence,self.jobs)}
+   directory/f"{node['id']}.{self.review_attempt_id}.attempt.json",evidence,self.jobs)}
   if provenance_blocked:
    self.preserved.update({report:report.read_bytes(),log:log.read_bytes(),Path(self.prepared["request"]):Path(self.prepared["request"]).read_bytes()})
   return route,node,evidence
@@ -7502,10 +7725,10 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   with mock.patch.dict(os.environ,{"AGENT_DISPATCH_ATTEMPT_ID":actor}):
    if entrance=="writer":
     return R.write_completion_marker(self.route,self.node,self.node["id"],self.evidence,
-     attempt_id="att-review-self",attempt_metadata=R._find_attempt_row_metadata(self.jobs,"att-review-self"),
+     attempt_id=self.review_attempt_id,attempt_metadata=R._find_attempt_row_metadata(self.jobs,self.review_attempt_id),
      review_claim=self.claim,jobs=self.jobs)
    return R.complete_node(self.route,self.node,self.node["id"],self.evidence,
-    jobs=self.jobs,attempt_id="att-review-self",review_claim=self.claim)[0]
+    jobs=self.jobs,attempt_id=self.review_attempt_id,review_claim=self.claim)[0]
 
  def test_both_replay_entrances_current_observer_and_harness_semantics(self):
   for harness in ("claude","codex","opencode"):
@@ -7538,7 +7761,7 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   self.historical_fixture(legacy=True)
   events=[json.loads(line) for line in self.log.read_text().splitlines()]
   item=events[0]["item"]
-  item["aggregated_output"]=json.dumps(self.origin)+"\n"+json.dumps({"attempt_id":"att-review-self","status":"already-closed"})
+  item["aggregated_output"]=json.dumps(self.origin)+"\n"+json.dumps({"attempt_id":self.review_attempt_id,"status":"already-closed"})
   self.log.write_text("\n".join(json.dumps(e) for e in events)+"\n")
   self.assertEqual(self.replay(),self.origin)
 
@@ -7601,12 +7824,12 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   import concurrent.futures
   self.historical_fixture()
   def replay(index):
-   meta=R._find_attempt_row_metadata(self.jobs,"att-review-self")
+   meta=R._find_attempt_row_metadata(self.jobs,self.review_attempt_id)
    if index%2:
     return R.write_completion_marker(self.route,self.node,self.node["id"],self.evidence,
-     attempt_id="att-review-self",attempt_metadata=meta,jobs=self.jobs,review_claim=self.claim)
+     attempt_id=self.review_attempt_id,attempt_metadata=meta,jobs=self.jobs,review_claim=self.claim)
    return R.complete_node(self.route,self.node,self.node["id"],self.evidence,
-    attempt_id="att-review-self",jobs=self.jobs,review_claim=self.claim)[0]
+    attempt_id=self.review_attempt_id,jobs=self.jobs,review_claim=self.claim)[0]
   with mock.patch.dict(os.environ,{"AGENT_DISPATCH_ATTEMPT_ID":"att-owner"}), \
        concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
    markers=list(pool.map(replay,range(8)))
@@ -7655,7 +7878,7 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
      self.setUp();self.historical_fixture()
      if disposed:self.replay()
      row=self.jobs.read_text().splitlines()[0]
-     if not duplicate:row=row.replace("att-review-self","att-later-review")
+     if not duplicate:row=row.replace(self.review_attempt_id,"att-later-review")
      with self.jobs.open("a") as f:f.write(row+"\n")
      before=(self.directory/f"{self.node['id']}.json").read_bytes()
      with self.assertRaises(ValueError):self.replay()
@@ -8239,7 +8462,7 @@ class ComposeRouteTest(TestRoute):
   R.verify_route(route,R.ROOT)
 
  def test_strong_research_extension_runs_after_the_appended_owner_close(self):
-  # SR_ModelA_SD: claim-verify was no longer terminal once owner-close followed its group.
+  # claim-verify is no longer terminal once owner-close follows its group.
   for intensity in ("strong","thorough"):
    with self.subTest(intensity=intensity):
     route=self.compose(capability="autopilot-research",capability_mode="market",intensity=intensity,
@@ -8262,6 +8485,44 @@ class ComposeRouteTest(TestRoute):
   deps={node["id"]:node.get("depends_on") for node in route["nodes"]}
   self.assertEqual(deps["execute"],["plan"])
   R.verify_route(route,R.ROOT)
+
+ def test_report_scope_links_a_stage_no_recipe_orders_where_the_caller_put_it(self):
+  # A borrowed, added or unordered optional stage had no edge at all: it ran first and ended the route.
+  measure=[{"id":"measure","unit":"qa/test","after":"test"}]
+  cases=(
+   ("borrowed run",dict(graph="execute,impl-review,autopilot-lab:host-run,test,report"),
+    ["execute","impl-review","autopilot-lab-host-run","test","report"]),
+   ("borrowed stages of one kind",dict(graph="execute,autopilot-lab:smoke,autopilot-lab:host-run,test,report"),
+    ["execute","autopilot-lab-smoke","autopilot-lab-host-run","test","report"]),
+   ("the kind's own optional run",dict(capability="autopilot-lab",capability_mode="setup",graph="scaffold,smoke,host-run,run-verify"),
+    ["scaffold","smoke","host-run","run-verify"]),
+   ("added stage",dict(graph="execute,test,report",extra_stages=measure),["execute","test","plan-measure","report"]),
+  )
+  for label,arguments,chain in cases:
+   with self.subTest(label):
+    report,complete=(self.compose(execution_scope=scope,**arguments) for scope in ("report","complete"))
+    edges={node["id"]:node["depends_on"] for node in report["nodes"]}
+    self.assertEqual(edges,dict(zip(chain,[[],*([name] for name in chain[:-1])])))
+    self.assertEqual(edges,{node["id"]:node["depends_on"] for node in complete["nodes"]})
+    self.assertEqual(report["workflow_contract"]["terminal_nodes"],[chain[-1]])
+    R.verify_route(report,R.ROOT)
+
+ def test_report_scope_keeps_the_recipes_parallel_reviews_around_a_borrowed_stage(self):
+  registry=R.TOPO.load_registry()
+  base=R.TOPO.resolve_recipe(registry,"autopilot-draft","doc")
+  def edges(*graph):
+   recipe=R.compose_subgraph_recipe(registry,base,[(name,None) for name in graph],preserve_base_dependencies=True)
+   return {node["id"]:node["depends_on"] for node in recipe["standard_plus"]["nodes"]}
+  self.assertEqual(edges("draft-production","quality-review","fact-verify","finalize"),
+                   {"draft-production":[],"quality-review":["draft-production"],"fact-verify":["draft-production"],
+                    "finalize":["quality-review","fact-verify"]})
+  self.assertEqual(edges("draft-production","autopilot-research:retrieval","quality-review","fact-verify","finalize"),
+                   {"draft-production":[],"autopilot-research-retrieval":["draft-production"],
+                    "quality-review":["autopilot-research-retrieval"],"fact-verify":["autopilot-research-retrieval"],
+                    "finalize":["quality-review","fact-verify"]})
+  self.assertEqual(edges("draft-production","quality-review","fact-verify","autopilot-research:retrieval","finalize"),
+                   {"draft-production":[],"quality-review":["draft-production"],"fact-verify":["draft-production"],
+                    "autopilot-research-retrieval":["quality-review","fact-verify"],"finalize":["autopilot-research-retrieval"]})
 
  def test_auto_owner_close_notice_is_once_before_start_and_explain(self):
   import work_start
@@ -8379,19 +8640,16 @@ class ComposeRouteTest(TestRoute):
   lines="\n".join(R.compose_decision_lines(default))
   self.assertIn("intensity=standard (source=shape-default, 지정 안 됨)",lines)
   self.assertIn("capability=autopilot-code (source=field-default)",lines)
-  self.assertEqual(lines.count("--intensity strong 검토"),1)
   R.verify_route(default,R.ROOT)
   strong=self.compose(intensity="strong")
   explicit="\n".join(R.compose_decision_lines(strong))
   self.assertIn("intensity=strong (source=explicit)",explicit)
-  self.assertNotIn("강도 안내",explicit)
   self.assertEqual([n["model_profile"] for n in default["nodes"]],
                    [n["model_profile"] for n in strong["nodes"]])
   legacy=json.loads(json.dumps(default))
   legacy["selection"]["selection_basis"]=[r for r in legacy["selection"]["selection_basis"]
                                           if not r["axis"].startswith("compose-")]
   self.assertIn("source=sealed-route","\n".join(R.compose_decision_lines(legacy)))
-  self.assertNotIn("강도 안내","\n".join(R.compose_decision_lines(legacy)))
   legacy_display="\n".join(R.compose_decision_lines(legacy))
   self.assertIn("capability=autopilot-code (source=sealed-route)",legacy_display)
   self.assertNotIn("source=compose-default",legacy_display)
@@ -8416,7 +8674,6 @@ class ComposeRouteTest(TestRoute):
   framed=self.compose(capability=None,capability_mode=None,shape="framed",graph=None,intensity="strong")
   frame_display="\n".join(R.compose_decision_lines(framed))
   self.assertIn("frame 요청=strong (source=explicit)",frame_display)
-  self.assertNotIn("강도 안내",frame_display)
   self.assertIn("capability=frame 결정 대기",frame_display)
  def test_compose_start_and_resume_print_decisions_before_launch_once_in_all_harnesses(self):
   import work_start
@@ -8450,8 +8707,31 @@ class ComposeRouteTest(TestRoute):
      expected_keys=set(receipt)|{"confirmation","pre_execution_answers"}
      if command=="compose": expected_keys.add("worktree")
      self.assertEqual(set(actual),expected_keys)
-     self.assertEqual(err.getvalue().count("강도 안내"),1)
      self.assertEqual(err.getvalue().count("규모:"),1)
+ def test_compose_start_empty_prompt_refuses_before_preparing_worktree(self):
+  import work_start
+  with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{"AGENT_HOME":str(R.ROOT),"AGENT_DISPATCH_ATTEMPT_ID":""}):
+   root=Path(tmp); prompt=root/"task.md"; prompt.write_text("")
+   argv=[str(P),"compose","--start","--prompt-file",str(prompt),"--slug","empty-prompt",
+         "--cwd",str(R.ROOT),"--artifact-root",str(root/"artifacts"),"--unassigned",
+         "--jobs",str(root/"jobs.log")]
+   def fake_compose(*args,**kwargs):
+    if kwargs.get("selection_only"):
+     return {"capability":"autopilot-code","shape":"framed","cwd":str(R.ROOT),
+             "artifact_root":str(root/"artifacts"),"slug":"empty-prompt","nodes":[]}
+    # The real full compile seals the request through work_start.validate_request.
+    work_start.validate_request(kwargs["work_request"])
+    raise AssertionError("the empty request must refuse during sealing")
+   # Display-only fixture: the preparation boundary is observed, never run on the checkout under test.
+   with mock.patch.object(sys,"argv",argv),mock.patch.object(R,"compose_route",side_effect=fake_compose), \
+        mock.patch.object(R,"prepare_isolated_worktree",
+                          return_value={"state":"created","path":str(root/"wt"),"branch":"empty-prompt",
+                                        "base":"HEAD","cwd":str(root/"wt")}) as prepare, \
+        patch_split(R,"_record_route_chain"),mock.patch.object(R,"_route_autoclose"), \
+        contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+    with self.assertRaisesRegex(ValueError,"^work-request-empty$"):
+     R.main()
+   prepare.assert_not_called()
  def test_verified_resume_graph_keeps_payload_inline_and_verifies_after_exit(self):
   for shape in ("direct", "solo"):
    route=self.compose(capability="autopilot-lab",capability_mode="setup",shape=shape,
@@ -8648,6 +8928,41 @@ class ComposeRouteTest(TestRoute):
    self.assertEqual([n["id"] for n in receipt["nodes"]],["execute","test","report"])
    self.assertTrue(all(n["model_profile"]=="light" for n in receipt["nodes"]))
    self.assertLess(len(json.dumps(receipt)),len(json.dumps(route))//3)
+
+ def test_post_start_notice_replaces_card_and_leaves_result_on_failure(self):
+  import work_intent, work_start
+  with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{"AGENT_HOME":str(R.ROOT),"AGENT_DISPATCH_ATTEMPT_ID":""}):
+   root=Path(tmp)
+   prompt=root/"task.md"
+   prompt.write_text("One task",encoding="utf-8")
+   route=self.compose(artifact_root=tmp,work_request={"text":"One task","owner_harness":"codex"})
+   receipt={"state":"waiting","owner_started":True,"route_id":route["route_id"],"launches":[]}
+   argv=[str(P),"compose","--shape","solo","--capability","autopilot-code","--slug","notice",
+         "--cwd",str(R.ROOT),"--artifact-root",tmp,"--start","--prompt-file",str(prompt),"--jobs",str(root/"jobs.log")]
+   for notice in (("ONE START NOTICE",{"close_command":"exact close"}), OSError("notice could not be written")):
+    out,err=io.StringIO(),io.StringIO()
+    with mock.patch.object(sys,"argv",argv), mock.patch.object(R,"compose_route",return_value=route), \
+         mock.patch.object(R,"prepare_isolated_worktree",return_value={"state":"reused","cwd":str(R.ROOT)}), \
+         patch_split(R,"_record_route_chain"), mock.patch.object(R,"_route_autoclose"), \
+         mock.patch.object(work_start,"start_work",return_value=receipt) as start, \
+         mock.patch.object(work_intent,"unconfirmed_start_notice") as observe, \
+         contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+     def after_start(*args,**kwargs):
+      start.assert_called_once()
+      if isinstance(notice,Exception):
+       raise notice
+      return notice
+     observe.side_effect=after_start
+     self.assertEqual(R.main(),0)
+    printed=json.loads(out.getvalue())
+    self.assertEqual({key:printed[key] for key in receipt},receipt)
+    if isinstance(notice,Exception):
+     self.assertEqual(err.getvalue().count("[경로]"),1)
+     self.assertNotIn("close_command",printed)
+    else:
+     self.assertNotIn("[경로]",err.getvalue())
+     self.assertEqual(err.getvalue().count(notice[0]),1)
+     self.assertEqual(printed["close_command"],"exact close")
  def test_campaign_selection_is_optional_validated_and_sealed(self):
   old=self.compose()
   self.assertNotIn("campaign_key",old); self.assertNotIn("parent_cycle_id",old)
@@ -10709,7 +11024,7 @@ class RouteChainWriterTest(ComposeRouteTest):
    self.skipTest(str(exc))
  def test_compose_records_codex_ledger_in_claude_started_daemon_env(self):
   # A Codex thread served by the shared daemon that a Claude tool shell started: its tool
-  # commands carry the thread id AND the starter's Claude session id (the SR_ModelA incident).
+  # commands carry the thread id AND the starter's Claude session id (both identities are needed).
   env=self._tool_shell_env("claude","codex","01000012-0000-7000-8000-00000000001a")
   with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
     os.environ,{**env,"AGENT_DISPATCH_ATTEMPT_ID":"","AGENT_HOME":str(R.ROOT)}):

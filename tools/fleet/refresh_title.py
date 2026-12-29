@@ -45,7 +45,8 @@ from fleet.token_budget import opencode_context_tokens  # noqa: E402
 _UTILITIES = Path(__file__).resolve().parents[2] / "utilities"
 if str(_UTILITIES) not in sys.path:
     sys.path.insert(0, str(_UTILITIES))
-from dispatch_contract import dispatch_state_roots  # noqa: E402
+# dispatch_contract (about 45 modules) is imported where it is used: the session
+# card hook loads this module on every prompt only for `_human_language_text`.
 import opencode_runtime  # noqa: E402
 try:  # ends a detached child with the test that started it; no-op outside tests
     from detached_lifetime import bind as end_with_test  # noqa: E402
@@ -214,9 +215,13 @@ def _human_language_text(text):
             or "(peer-from:" in text or _display_form_text(text)
             or text.lstrip().startswith(("[notice]",
                                         "Hearting notice about work you started",
+                                        "Hearting notice.",
                                         "Hearting human gate awaiting your decision",
                                         "Hearting supervision needs attention.",
                                         "Hearting runtime delivery", "<system-reminder>",
+                                        # The same headings in Korean (`tools/i18n/messages.json` notice.header.*).
+                                        "Hearting 알림.", "Hearting 사람 확인 대기",
+                                        "Hearting 감독에 확인이 필요합니다.", "Hearting 런타임 전달",
                                         "<hook-output>", "<hook_response>"))
             or re.match(r"^\s*/[A-Za-z][A-Za-z0-9_-]*(?:\s|$)", text)):
         return ""
@@ -586,12 +591,17 @@ def read_origin(transcript, harness="claude", latest=False):
 
 
 def read_prompt_anchor(prompt_path):
-    """Extract only the outer Assignment payload from one exact prompt path."""
+    """Extract only the outer Assignment payload from one exact prompt path.
+
+    The scan bound is the transcript path's MAX_SCAN, not the 64 KiB head
+    window: a long task text pushes the envelope's ending past 64 KiB, and
+    the strict single-Assignment/single-ending check then read the anchor as
+    empty even though the envelope is well-formed."""
     if not prompt_path:
         return ""
     try:
         with open(prompt_path, "rb") as handle:
-            raw = handle.read(ANCHOR_SCAN_CAP).decode("utf-8", "replace")
+            raw = handle.read(MAX_SCAN).decode("utf-8", "replace")
     except OSError:
         return ""
     return _assignment_text(raw)
@@ -603,9 +613,14 @@ def _assignment_text(raw):
     if len(matches) != 1:
         return ""
     start = matches[0].end()
-    wait_prefix = (
+    wait_prefixes = (
         "End an intermediate child-registration or resource-wait turn only with the "
-        "standalone line `runtime_wait: registered-children`, without a three-line handoff. ")
+        "standalone line `runtime_wait: registered-children`, without a three-line handoff. "
+        "That line must be your entire message — no receipt, summary, or other text before "
+        "or after it. Never write a completion receipt; the runtime supplies it. ",
+        "End an intermediate child-registration or resource-wait turn only with the "
+        "standalone line `runtime_wait: registered-children`, without a three-line handoff. ",
+    )
     endings = list(re.finditer(
         r"(?m)^[ \t]*(?:End with the kernel's exact three-line handoff|"
         r"End an intermediate child-registration or resource-wait turn[^\n]*|"
@@ -614,8 +629,10 @@ def _assignment_text(raw):
         return ""
     payload = raw[start:endings[0].start()].strip()
     ending = endings[0].group().strip()
-    if ending.startswith(wait_prefix):
-        ending = ending[len(wait_prefix):]
+    for wait_prefix in wait_prefixes:
+        if ending.startswith(wait_prefix):
+            ending = ending[len(wait_prefix):]
+            break
     if not ending.startswith("End with the kernel"):
         if ending != (
                 "For the terminal final response, end with the kernel's exact three-line "
@@ -1506,9 +1523,10 @@ def provider_command(adapter, prompt, model=None, home=None, *, stdin_prompt=Fal
                 "--output-last-message", str(out), "-m", model,
                 "-c", "model_reasoning_effort=" + json.dumps(budget),
                 "-c", "model_instructions_file=" + json.dumps(str(instructions))]
-        for feature in ("shell_tool", "unified_exec", "multi_agent", "apps", "plugins"):
+        for feature in ("shell_tool", "unified_exec", "multi_agent", "apps", "plugins",
+                        "view_image"):
             argv += ["-c", "features.%s=false" % feature]
-        argv += ["-c", 'web_search="disabled"', "-c", "tools.view_image=false",
+        argv += ["-c", 'web_search="disabled"',
                  "-c", "features.hooks=false", "-c", "project_doc_max_bytes=0"]
         return _ProviderCommand(argv + ["-"], prompt, out, cwd=workdir,
                                 env={"CODEX_HOME": str(runtime)})
@@ -1568,6 +1586,7 @@ def _provider_order_cache(profile, home, jobs):
     evidence = _opencode_model_evidence(profile, home)
     key = "\0".join((str(profile), str(home), str(jobs),
                      os.environ.get("DISPATCH_DEFAULTS_CONFIG", ""),
+                     os.environ.get("HEARTING_USER_DISPATCH_DEFAULTS", ""),
                      os.environ.get("HARNESS_CAPACITY_SCORES", ""),
                      json.dumps(evidence, sort_keys=True, separators=(",", ":"))))
     return Path(base) / "agent-fleet" / "provider-order" / (
@@ -1639,6 +1658,7 @@ def selected_providers(profile="mini", pin_env="FLEET_TITLE_PROVIDER"):
         )
         policy = defaults.query_profile_policy(config, profile)
         allocation = defaults.query_allocation(config)
+        from dispatch_contract import dispatch_state_roots
         jobs = (Path(os.environ["AGENT_DISPATCH_JOBS"])
                 if os.environ.get("AGENT_DISPATCH_JOBS")
                 else dispatch_state_roots(home)[0] / "jobs.log")
@@ -2006,16 +2026,69 @@ def _resolve_command(prompt, model=None):
     return commands[0] if commands else ([], None, None)
 
 
-def run_provider_cascade(commands, *, timeout, env, cwd=None):
+def _cascade_name(command):
+    adapter = getattr(command, "adapter", None)
+    if adapter:
+        return str(adapter)
+    try:
+        return Path(command[0][0]).name or "provider"
+    except (IndexError, TypeError, AttributeError):
+        return "provider"
+
+
+def _clean_line(text):
+    """One printable line: non-printables dropped, whitespace collapsed."""
+    return " ".join("".join(ch for ch in str(text or "") if ch.isprintable()).split())
+
+
+def _exit_failure(name, result, sent=None, *, include_stdout=True):
+    """One brief failure entry naming the provider's first meaningful error line.
+
+    Lines that merely echo the sent prompt are dropped first (a provider may
+    repeat the prompt on stderr before its real error). stderr then wins: its
+    first line starting with `error`, else its first line mentioning one, else
+    its first line that is not a warning. Only when stderr is empty does
+    stdout's first meaningful line speak (some providers report login/limit
+    failures there) — except `runtime_json` streams, whose stdout lines are
+    model output, never quoted. Exit 0 never reaches here, so an empty
+    answer's stdout is never quoted either.
+    """
+    echoed = {_clean_line(raw) for raw in (sent or "").splitlines()} - {""}
+
+    def rows_of(stream):
+        return [row for row in (_clean_line(raw) for raw in (stream or "").splitlines())
+                if row and row not in echoed]
+
+    stderr = rows_of(getattr(result, "stderr", None))
+    line = (next((row for row in stderr if row.lower().startswith("error")), None)
+            or next((row for row in stderr if "error" in row.lower()), None)
+            or next((row for row in stderr if not row.lower().startswith("warning")), None))
+    if line is None and not stderr and include_stdout:
+        stdout = rows_of(getattr(result, "stdout", None))
+        line = stdout[0] if stdout else None
+    return "%s exit %s%s" % (name, result.returncode,
+                             " (%s)" % line[:120] if line else "")
+
+
+def run_provider_cascade(commands, *, timeout, env, cwd=None, failures=None):
     """Run command triples in order; return (text, index of the answering command).
 
     `timeout` remains one total bound. Divide the remaining wall-clock budget across
     remaining candidates so a stuck leader cannot consume the fallback's entire turn.
     Every failure degrades to ``("", None)``; the caller owns slots and governor tokens.
+    When `failures` (a list) is given, each failed attempt appends one brief entry
+    (`codex exit 1 (…)` / `claude timeout`) carrying no prompt text, so a caller can
+    record why nobody answered. The return shape never changes.
     """
     deadline = time.monotonic() + max(0.0, float(timeout))
+
+    def note(entry):
+        if failures is not None:
+            failures.append(entry)
+
     for index, command in enumerate(commands):
         argv, stdin_text, out_file = command
+        name = _cascade_name(command)
         child_env = dict(os.environ if env is None else env)
         for key, value in getattr(command, "env", {}).items():
             if value is None:
@@ -2068,6 +2141,10 @@ def run_provider_cascade(commands, *, timeout, env, cwd=None):
                     opencode_runtime.record_model_outcome(
                         getattr(command, "model", None), error=runtime_error,
                         account_observation=account)
+                    detail = _clean_line(runtime_error.get("message")
+                                         or runtime_error.get("code")
+                                         or runtime_error.get("type") or "")
+                    note("%s %s" % (name, detail[:120]) if detail else "%s error" % name)
                     continue
                 text = "\n".join(texts).strip()
                 if result.returncode == 0 and text:
@@ -2075,8 +2152,11 @@ def run_provider_cascade(commands, *, timeout, env, cwd=None):
                         getattr(command, "model", None), success=True,
                         account_observation=account)
                     return text, index
+                note(_exit_failure(name, result, stdin_text, include_stdout=False)
+                     if result.returncode != 0 else "%s empty-output" % name)
                 continue
             if result.returncode != 0:
+                note(_exit_failure(name, result, stdin_text))
                 continue
             if out_file is None:
                 text = result.stdout or ""
@@ -2091,9 +2171,14 @@ def run_provider_cascade(commands, *, timeout, env, cwd=None):
                         getattr(command, "model", None), success=True,
                         account_observation=account)
                 return text, index
-        except Exception:
+            note("%s empty-output" % name)
+        except subprocess.TimeoutExpired:
+            note("%s timeout" % name)
+            continue
+        except Exception as exc:
             # Provider failures are isolated. The next selected runtime gets the
             # remaining bounded budget; a pinned/custom one simply exhausts the list.
+            note("%s %s" % (name, type(exc).__name__))
             continue
         finally:
             if out_file is not None:
@@ -2349,8 +2434,14 @@ def _maybe_spawn_unadmitted(harness, sid, transcript=None, now=None, debounce=DE
     env = dict(os.environ)
     env["AGENT_SESSION_ROLE"] = "worker"
     env["FLEET_TITLE_REFRESH"] = "1"
+    # The helper is Hearting's own follow-up, not the attempt's descendant:
+    # carrying the attempt tag made closure read a live helper as unfinished
+    # work. The attempt name travels under its own env name for the worker
+    # HOME read admission in main(); an inherited tag is dropped either way.
+    env.pop("AGENT_DISPATCH_ATTEMPT_ID", None)
+    env.pop("FLEET_TITLE_ATTEMPT_ID", None)
     if attempt_admission:
-        env["AGENT_DISPATCH_ATTEMPT_ID"] = attempt_admission
+        env["FLEET_TITLE_ATTEMPT_ID"] = attempt_admission
     if worker_home:
         env["HEARTING_WORKER_HOME"] = worker_home
     bounded_anchor = _bounded_data_text(anchor_text, ANCHOR_TEXT_CAP)
@@ -2585,7 +2676,11 @@ def main(argv=None):
     worker_home = os.environ.get("HEARTING_WORKER_HOME")
     if (not _HOME_ADMISSION_ACTIVE
             and _transcript_is_under_worker_home(args.transcript, worker_home)):
-        attempt_id = os.environ.get("AGENT_DISPATCH_ATTEMPT_ID", "")
+        # A spawned helper carries the attempt name under FLEET_TITLE_ATTEMPT_ID
+        # (see _maybe_spawn_unadmitted); a direct invocation inside the worker
+        # still carries the attempt tag itself.
+        attempt_id = (os.environ.get("FLEET_TITLE_ATTEMPT_ID", "")
+                      or os.environ.get("AGENT_DISPATCH_ATTEMPT_ID", ""))
         jobs = os.environ.get("AGENT_DISPATCH_JOBS", "")
         if (not re.fullmatch(r"att-[A-Za-z0-9._-]{1,240}", attempt_id)
                 or not jobs):

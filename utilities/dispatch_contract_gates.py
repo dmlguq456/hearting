@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timezone
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -24,7 +25,11 @@ from typing import Mapping, NamedTuple
 from hearting_gates import note_same_work_drift
 from session_identity import session_label
 from route_identity import registered_node_identity
-from dispatch_attempt_policy import committed_outcome, verdict_pass, terminal_conflict_pending
+from dispatch_registry_cache import registry_file_lines
+from dispatch_attempt_policy import (
+    DEFERRED_COMPLETION_NOTE, committed_outcome, finished_verdict, readable_result, verdict_pass,
+    terminal_conflict_pending,
+)
 from route_authority import depth1_supported_harnesses
 from route_form import one_shot_review_route, one_shot_test_node
 from stage_session_contract import load_manifest
@@ -32,7 +37,7 @@ from stage_session_contract import load_manifest
 from dispatch_contract_base import (
     _route_module, agent_home_equivalent, attempt_row_never_started, ATTEMPT_SCHEMA_VERSION,
     AttemptReadiness, DispatchContractError, owner_closure_shape, parse_registry_metadata,
-    route_state_next_action, row_is_subsession,
+    review_input_producer_id, route_state_next_action, row_is_subsession,
 )
 
 from dispatch_contract_roots import (
@@ -500,6 +505,41 @@ def evidence_digest(evidence):
     return digest.hexdigest()
 
 
+def _review_input_revision_action(route_file, dep_node, marker, marker_path):
+    """The `revise` line for a review whose input changed after its PASS.
+
+    The revision targets the producer node whose evidence changed (the
+    review marker's provenance names it), with that producer's current
+    evidence path; revising it tombstones the downstream review marker so
+    the next start reruns the review on the new input. The author attempt
+    is the producer evidence-change history's recording attempt when one
+    was recorded as an attempt id; otherwise the shared guidance keeps its
+    placeholder. None when no producer is known.
+    """
+    producer = review_input_producer_id(dep_node, marker)
+    if producer is None:
+        return None
+    producer_path = marker_path.parent / f"{producer}.json"
+    evidence = None
+    try:
+        producer_marker = json.loads(producer_path.read_text(encoding="utf-8"))
+        record = producer_marker.get("evidence") if isinstance(producer_marker, dict) else None
+        if isinstance(record, dict) and isinstance(record.get("path"), str):
+            evidence = record["path"]
+    except (OSError, ValueError):
+        pass
+    author = None
+    for row in reversed(evidence_change_history(producer_path, producer)):
+        observed_by = row.get("observed_by")
+        if isinstance(observed_by, str) and re.fullmatch(r"att-[A-Za-z0-9._:-]+", observed_by):
+            author = observed_by
+            break
+    return route_state_next_action(
+        "review-input-content-changed", producer,
+        str(route_file) if route_file else None, producer,
+        evidence=evidence, producer=producer, author_attempt_id=author)
+
+
 def completion_marker_gate(
     route_file: str | None,
     route_node: str | None,
@@ -612,12 +652,16 @@ def completion_marker_gate(
                 raise DispatchContractError(
                     "completion-marker-integrity-broken",
                     f"{dep}:{currency.state}:{currency.reason}",
+                    next_action=(_review_input_revision_action(route_file, dep_node, marker, marker_path)
+                                if currency.reason == "review-input-content-changed" else None),
                 )
             missing.append(dep)
             if currency.state == "resource-stage-not-current":
-                resource_actions[dep] = resource_stage_next_action(currency, dep)
+                action = resource_stage_next_action(currency, dep)
+                step = _resource_human_step(route, dep, route_file, jobs)
+                resource_actions[dep] = action + (f"; {step}" if step else "")
             else:
-                _resource_predecessor_action(route, dep, resource_actions)
+                _resource_predecessor_action(route, dep, resource_actions, route_file, jobs)
             continue
         markers[dep] = marker
         proceeding.append((dep_node, marker_path, marker))
@@ -663,7 +707,8 @@ def completion_marker_gate(
             else "predecessor-process-unverifiable"
         )
         detail = ",".join(
-            f"{dep}:{item.attempt_id or '-'}:{item.reason}" for dep, item in blocked
+            f"{dep}:{item.attempt_id or '-'}:{item.reason}"
+            + (f":{item.blocker}" if getattr(item, "blocker", "") else "") for dep, item in blocked
         )
         raise DispatchContractError(reason, detail)
     _sibling_attempt_gate(
@@ -781,23 +826,30 @@ def _sibling_attempt_gate(
 
     if registry_lines is None:
         try:
-            lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = registry_file_lines(jobs)
         except OSError:
             return
     else:
         lines = registry_lines
+    # An id is written literally into its row, so only rows carrying the text are parsed: a
+    # registry holds tens of thousands of rows of other routes, and a launch asks several times.
+    route_id = route.get("route_id")
+    if isinstance(route_id, str) and route_id:
+        route_lines = [line for line in lines if route_id in line]
+    else:
+        route_lines = lines
     sibling: tuple[list[str], dict[str, str]] | None = None
     # Parallel slices of one chain run side by side; only another chain's
     # (or a non-slice) attempt of this node can be a leaked prior execution.
     own_chain = ""
     if attempt_id:
-        for line in lines:
+        for line in (line for line in lines if attempt_id in line):
             fields = line.split("\t")
             if len(fields) == 6:
                 own = parse_registry_metadata(fields[5])
                 if own.get("attempt_id") == attempt_id and own.get("subsession_mode") == "parallel":
                     own_chain = own.get("session_chain_id", "")
-    for line in lines:
+    for line in route_lines:
         fields = line.split("\t")
         if len(fields) != 6:
             continue
@@ -963,42 +1015,24 @@ REVIEW_SELF_PROVENANCE_BLOCKER = (
 def _review_report_hash_receipt(command, report, evidence):
     """Recognize a public hash read, without executing or retaining shell text.
 
-    Support a literal sha256sum argv and the historical report-append command:
-    literal F assignment, installed write preflight, one heredoc append, then
-    sha256sum. No general shell expansion, arbitrary stdout or script execution
-    can stand in for a registered byte receipt.
+    One literal sha256sum argv naming the report and the evidence (optionally
+    wrapped in a shell -lc/-c); nothing else can stand in for a registered byte
+    receipt. The historical heredoc append form (write preflight, cat >> $F,
+    sha256sum) is no longer recognized: its writer retired with the write
+    gates, and no surviving record reaches this check in that form.
     """
     tokens = shlex.split(command)
     if len(tokens) == 3 and tokens[1] in {"-lc", "-c"}:
         if Path(tokens[0]).name not in {"sh", "bash", "zsh"}:
             return False
         command = tokens[2]
-    lines = command.splitlines()
-    variable = None
-    if len(lines) > 1:
-        # The actual append receipt uses an unquoted EOF body; inspect only
-        # its command structure. Never evaluate the body or copy its preimage.
-        lexer = shlex.shlex(lines[0], posix=True, punctuation_chars=";<>")
-        lexer.whitespace_split = True
-        first = list(lexer)
-        if (len(first) != 12 or not first[0].startswith("F=")
-                or first[1] != ";" or not first[2].endswith("/adapters/codex/bin/preflight.sh")
-                or first[3:5] != ["write", "$F"] or first[6:] != [";", "cat", ">>", "$F", "<<", "EOF"]):
-            return False
-        variable = first[0][2:]
-        if (not variable or any(c in variable for c in "$`\n")
-                or Path(variable).resolve() != report.resolve()):
-            return False
-        # Only a single heredoc followed by one hash command is supported.
-        if lines[-2] != "EOF" or "EOF" in lines[1:-2]:
-            return False
-        command = lines[-1]
+    if "\n" in command:
+        return False
     argv = shlex.split(command)
     if len(argv) != 3 or argv[0] != "sha256sum":
         return False
-    args = [variable if arg == "$F" and variable else arg for arg in argv[1:]]
-    return (all(Path(arg).is_absolute() and not any(c in arg for c in "$`\n") for arg in args)
-            and [Path(arg).resolve() for arg in args] == [report.resolve(), evidence.resolve()])
+    return (all(Path(arg).is_absolute() and not any(c in arg for c in "$`\n") for arg in argv[1:])
+            and [Path(arg).resolve() for arg in argv[1:]] == [report.resolve(), evidence.resolve()])
 
 
 def review_self_blocked_basis(route, node, prior, metadata, terminal, *, jobs):
@@ -1494,14 +1528,20 @@ RESOURCE_STAGE_UNSETTLED = "resource-stage-unsettled"
 RESOURCE_STAGE_UNOBSERVABLE = "resource-stage-unobservable"
 
 
-def _resource_predecessor_action(route, dep: str, actions: dict, route_file=None, jobs=None) -> None:
-    """A resource predecessor with no current marker is continued, never waited on."""
+def _resource_human_step(route, dep: str, route_file=None, jobs=None) -> str:
+    """The human-run step for one predecessor node, or "" without a route file."""
     node = next((row for row in route.get("nodes", []) if row.get("id") == dep), None)
     try:
         import worker_bootstrap as wb
-        step = wb.human_run_step(route, route_file, node, jobs) if route_file else ""
+        return wb.human_run_step(route, route_file, node, jobs) if route_file else ""
     except Exception:  # advisory text only: the refusal itself is unchanged
-        step = ""
+        return ""
+
+
+def _resource_predecessor_action(route, dep: str, actions: dict, route_file=None, jobs=None) -> None:
+    """A resource predecessor with no current marker is continued, never waited on."""
+    node = next((row for row in route.get("nodes", []) if row.get("id") == dep), None)
+    step = _resource_human_step(route, dep, route_file, jobs)
     if node is not None and node.get("kind") == "resource-runner":
         actions[dep] = resource_stage_next_action(
             GateCurrency("resource-stage-not-current", RESOURCE_STAGE_UNSETTLED), dep) + (f"; {step}" if step else "")
@@ -1550,7 +1590,331 @@ def _completion_instant(marker: Mapping[str, object]):
     return instant if instant.tzinfo is not None and instant.utcoffset() is not None else None
 
 
-def _upstream_completed_later(route, node, marker, marker_path):
+def _inheritor_finished(node_id, routes, jobs):
+    """Did a route that inherited the run finish this stage itself, whatever its verdict?
+
+    Any completion file or settled PASS or FAIL answers yes, so a marker that merely cannot be
+    read now is never taken for "not run again". A blocked or dead attempt reached no result.
+    """
+    module = _route_module()
+    for root in dispatch_state_roots(module.resolve_agent_home(), jobs):
+        for route_id in routes:
+            try:
+                names = os.listdir(root / "completion" / route_id)
+            except FileNotFoundError:
+                continue
+            if any(name.startswith(f"{node_id}.") and name.endswith(".json") for name in names):
+                return True
+    from dispatch_registry_archive import moved_rows
+    lines = Path(jobs).read_text(encoding="utf-8", errors="replace").splitlines()
+    return any(committed_outcome(fields[1], meta) in {"succeeded", DEFERRED_COMPLETION_NOTE}
+               or finished_verdict(fields[1], meta) and readable_result(meta) != "BLOCKED"
+               for fields, meta in module.review_round_records(
+                   [*moved_rows(jobs, lines, routes), *lines], routes, node_id, jobs=jobs))
+
+
+def _launch_record_problem(row):
+    """What happened to the records this run's launch was bound to, or "" while they hold those bytes."""
+    launch = row["launch_request"]
+    for name in ("smoke_attestation", "config_manifest"):
+        path, bound = launch.get(name), launch.get(name + "_sha256")
+        if not path and not bound:
+            continue
+        try:
+            now = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except FileNotFoundError:
+            now = "missing"
+        except OSError as error:
+            now = "unreadable (" + type(error).__name__ + ")"
+        if now != bound:
+            return f"start-bound {name} {path} is not the file this run started with (start {bound}, now {now})"
+    return ""
+
+
+def _launch_record_standing(route, resource, producer, row, jobs, inheritors):
+    """Does this finished run's own start already answer for a smoke nobody ran again?
+
+    ``""`` yes; other text names the start-bound record that no longer does; ``None`` leaves the
+    ordinary comparison. The launch checked that record, so only the independent review of the same
+    run may lean on it: a live, failed or stopped run, another consumer, or a smoke an inheriting
+    route finished itself is compared as before. Callers still prove the exact exit and quiescence.
+    """
+    launch = row.get("launch_request") or {}
+    consumers = [item for item in route["nodes"] if resource["id"] in (item.get("depends_on") or [])]
+    if (producer.get("completion_gate") != "hash-bound-smoke"
+            or not consumers or any(item.get("kind") != "review-worker" for item in consumers)
+            or not launch.get("smoke_attestation") or not launch.get("smoke_attestation_sha256")
+            or row.get("cancel_requested") or row.get("parent_close_requested")
+            or row.get("status") in {"launching", "failed"} or row.get("exit_code", 0) not in (None, 0)):
+        return None
+    from dispatch_resource_wait import supervisor
+    if (supervisor().runner().read_sentinel(row.get("sentinel")) != 0
+            or _inheritor_finished(producer["id"], inheritors, jobs)):
+        return None
+    return _launch_record_problem(row)
+
+
+def inherited_resource_refusal_detail(route, resource, row, jobs, holder):
+    """The changed or missing start-bound record behind a refusal, as ``: <text>``; else ``""``."""
+    if not holder.get("inherited") or not holder.get("observed", True):
+        return ""
+    try:
+        producers = [item for item in route["nodes"] if item["id"] in (resource.get("depends_on") or [])]
+        reused = {item["node_id"] for item in resource.get("reused_dependencies") or []}
+        if reused:
+            producers += [item for item in _launching_route(holder)["nodes"] if item["id"] in reused]
+        for producer in producers:
+            problem = _launch_record_standing(route, resource, producer, row, jobs, _inheritors(holder))
+            if problem:
+                return ": " + problem
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return ""
+
+
+def _inheritors(holder):
+    return {hop["route_id"] for hop in holder["chain"]}
+
+
+def _launching_route(holder):
+    return json.loads(Path(holder["origin"]["route_file"]).read_text(encoding="utf-8"))
+
+
+def handed_over_runs(route, jobs, node_ids=None):
+    """``(generation, resource node, row)`` for each run that owner handoffs brought to ``route``.
+
+    A handoff can come before or after the run was settled, so the run is looked for where its
+    stage last stood: held by ``route`` itself, else in the ledger of the generation ``route``
+    reuses it from. A run ``route`` started itself was not handed over. Unreadable records raise.
+    """
+    from dispatch_resource_wait import held_watches, resource_binding_matches, supervisor
+    from route_lineage import verified_route_lineage
+    if not str(route.get("reason") or "").startswith("owner-pin-handoff:"):
+        return []
+    sup, found, seen, handed = supervisor(), [], set(), True
+    for generation in verified_route_lineage(route, observe=True):
+        if not handed:
+            break
+        handed = str(generation.get("reason") or "").startswith("owner-pin-handoff:")
+        for resource in generation["nodes"]:
+            if (resource.get("kind") != "resource-runner" or resource["id"] in seen
+                    or node_ids is not None and resource["id"] not in node_ids):
+                continue
+            seen.add(resource["id"])
+            if generation is route:
+                rows = [row for _, row in held_watches(route, jobs, resource["id"])]
+            else:
+                rows = []
+                for armed in sup.read_resource_watches(sup.ledger_for(generation, jobs), resource["id"]):
+                    row = json.loads(Path(armed["resource_registry"]).read_text(encoding="utf-8"))[
+                        "runs"][armed["predecessor_id"]]
+                    if not resource_binding_matches(armed, row):
+                        raise ValueError("resource-binding-mismatch:" + str(row.get("run_id")))
+                    rows.append(row)
+            found += [(generation, resource, row) for row in rows]
+    return found
+
+
+def start_recorded_smokes(route):
+    """The smokes that runs handed over to ``route`` still stand on, as ``(route id, node id)``.
+
+    A successor may reuse such a smoke, directly or through the settled run. Once its inputs
+    change the reused completion reads as stale, and the run's review proves it from here. The
+    second value names a start-bound record that no longer allows that.
+    """
+    from capability_route_continuation import _continuation_source_jobs
+    from dispatch_resource_wait import resource_holder
+    from route_lineage import verified_route_lineage
+    standing, problem = {}, ""
+    try:
+        jobs = str(Path(_continuation_source_jobs(route)).resolve())
+        runs = handed_over_runs(route, jobs)
+        lineage = verified_route_lineage(route, observe=True) if runs else []
+        for generation, resource, row in runs:
+            origin = resource_holder(row)["origin"]["route_id"]
+            start = next(index for index, item in enumerate(lineage) if item["route_id"] == origin)
+            launched = next(item for item in lineage[start]["nodes"] if item["id"] == resource["id"])
+            for dep in [*(launched.get("depends_on") or []),
+                        *(item["node_id"] for item in launched.get("reused_dependencies") or [])]:
+                source, producer = next((item, node) for item in lineage[start:]
+                                        for node in item["nodes"] if node["id"] == dep)
+                answer = _launch_record_standing(
+                    generation, resource, producer, row, jobs, {item["route_id"] for item in lineage[:start]})
+                key = (source["route_id"], dep)
+                standing[key] = answer == "" and standing.get(key, True)
+                problem = problem or answer or ""
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        return set(), problem
+    return {key for key, stands in standing.items() if stands}, problem
+
+
+def launch_input_changes(row):
+    """Inputs of this run's start-bound smoke whose bytes differ now: path, both digests, a start-time copy.
+
+    A copy is named only when its bytes are the start's: another input of the same record, the
+    same name one folder below, or a renamed sibling of the same kind. None found says so with None.
+    """
+    from dispatch_resource_wait import supervisor
+    problem = _launch_record_problem(row)
+    if problem:
+        raise ValueError(problem)
+    smoke = supervisor()._load_module("resource_smoke_attestation", "tools/smoke-attestation.py")
+
+    def digest(path):
+        try:
+            return smoke.digest(path) if path.exists() else "missing"
+        except OSError as error:
+            return "unreadable (" + type(error).__name__ + ")"
+
+    inputs = json.loads(Path(row["launch_request"]["smoke_attestation"]).read_bytes())["inputs"]
+    changes = []
+    for item in inputs:
+        path, bound = Path(item["path"]), item["sha256"]
+        now = digest(path)
+        if now == bound:
+            continue
+        name, stem, suffix = (glob.escape(part) for part in (path.name, path.stem, path.suffix))
+        candidates = [Path(other["path"]) for other in inputs if other["sha256"] == bound and other is not item]
+        candidates += sorted(path.parent.glob(f"*/{name}"))
+        candidates += [copy for copy in sorted(path.parent.glob(f"{stem}[._-]*{suffix}"))
+                       if now == "missing" or copy.is_dir() == path.is_dir()]
+        changes.append((str(path), bound, now, next(
+            (str(copy) for copy in candidates if copy != path and digest(copy) == bound), None)))
+    return changes
+
+
+def _reused_smoke_superseded(resource, holder, jobs):
+    """Have the inputs of the smoke this run was started on changed since it passed?"""
+    reused = {item["node_id"] for item in resource.get("reused_dependencies") or []}
+    try:
+        origin = _launching_route(holder)
+        directory = _route_module().completion_dir(origin["route_id"], jobs=jobs)
+        return any(completion_superseded(gate_currency(origin, node, directory / f"{node['id']}.json", jobs=jobs))
+                   for node in origin["nodes"] if node["id"] in reused)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def inherited_resource_prerequisites_current(route, resource, row, jobs, holder):
+    """Check reopened prerequisites before recognizing an inherited result."""
+    if not holder.get("observed", True):
+        return False
+    if not holder.get("inherited"):
+        return True
+    if all(hop.get("resume_from_node") == resource["id"] for hop in holder["chain"]):
+        # An altered start-bound record matters only once the reused smoke's inputs changed and lean on it.
+        return not (inherited_resource_refusal_detail(route, resource, row, jobs, holder)
+                    and _reused_smoke_superseded(resource, holder, jobs))
+    from capability_route_continuation import verified_reused_dependency
+    from dispatch_resource_wait import supervisor
+
+    module = _route_module()
+    try:
+        dependencies = [(route, next(item for item in route["nodes"] if item["id"] == dep), None)
+                        for dep in resource.get("depends_on") or []]
+        dependencies += [verified_reused_dependency(route, resource, dep["node_id"])
+                         for dep in resource.get("reused_dependencies") or []]
+        if not dependencies:
+            return False
+        for producer_route, producer, reused in dependencies:
+            standing = None if reused else _launch_record_standing(
+                route, resource, producer, row, jobs, _inheritors(holder))
+            if standing:
+                return False
+            if standing == "":
+                continue
+            path = (Path(reused["marker_path"]) if reused else module.completion_dir(
+                producer_route["route_id"], jobs=jobs) / f"{producer['id']}.json")
+            marker = json.loads(path.read_bytes())
+            if (gate_currency(producer_route, producer, path, marker, observe=True, jobs=jobs).state != "current"
+                    or completion_attempt_readiness(producer_route, producer, marker, Path(jobs)).state != "ready"):
+                return False
+            if producer.get("completion_gate") == "hash-bound-smoke" and (
+                    not isinstance(marker.get("source_subject"), dict)
+                    or not supervisor().runner().current_smoke_matches_launch(row, marker["evidence"])):
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        return False
+
+
+def _settled_run_uses_smoke(route, resource, resource_marker, marker_path, smoke, smoke_marker, jobs):
+    """Prove the settled run used the bytes of this current smoke completion."""
+    if (resource.get("kind") != "resource-runner"
+            or (resource.get("continuation") or {}).get("kind") != "supervised"
+            or smoke.get("completion_gate") != "hash-bound-smoke"
+            or smoke.get("id") not in resource.get("depends_on", [])
+            or resource_marker.get("state") == "superseded-by-upstream-revision"
+            or not resource_marker.get("resource_execution_identity")):
+        return False
+    try:
+        smoke_path = marker_path.parent / f"{smoke['id']}.json"
+        if gate_currency(route, smoke, smoke_path, smoke_marker, observe=True, jobs=jobs).state != "current":
+            return False
+        digest = smoke_marker["evidence"]["sha256"]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return False
+        import workflow_state as WS
+        import resource_resume
+        ledger = WS.WorkflowLedger(route["route_id"], route.get("route_hash", ""),
+                                   jobs=Path(jobs) if jobs else None)
+        state = ledger.read_only_state()
+        stage = state.get("nodes", {}).get(resource["id"], {})
+        evidence = stage.get("evidence") or {}
+        if (state.get("journal_unreadable") or stage.get("state") != "STAGE_SUCCEEDED"
+                or _resource_stage_marker_current(route, resource, resource_marker, marker_path, jobs) is not None):
+            return False
+        armed = json.loads((ledger.root / "armed" / f"{resource['id']}.json").read_text(encoding="utf-8"))
+        registry = json.loads(Path(armed["resource_registry"]).read_text(encoding="utf-8"))["runs"]
+        operations = evidence.get("resource_operations")
+        if operations is not None:
+            if not isinstance(operations, list) or not operations:
+                return False
+            rows = [(registry[op["run_id"]], op["resource_sha256"], op.get("exit_code"))
+                    for op in operations]
+        else:
+            row = registry[armed["predecessor_id"]]
+            if not isinstance(row, dict) or not all(isinstance(item, dict) for item in registry.values()):
+                return False
+            node_dir = hashlib.sha256(str(resource["id"]).encode()).hexdigest()[:24]
+            for name in ("resource-history", "resource-runs"):
+                directory = ledger.root / "armed" / name / node_dir
+                try:
+                    paths = list(directory.iterdir())
+                except FileNotFoundError:
+                    continue
+                for watch_path in paths:
+                    if watch_path.suffix != ".json":
+                        continue
+                    if watch_path.is_symlink():
+                        return False
+                    watch = json.loads(watch_path.read_text(encoding="utf-8"))
+                    prior = registry.get(watch["predecessor_id"])
+                    if (watch.get("resource_registry") != armed["resource_registry"]
+                            or watch.get("node") != resource["id"]
+                            or watch.get("route_id") != route["route_id"]
+                            or watch.get("route_hash") != route.get("route_hash")
+                            or watch.get("predecessor_kind") != "resource"
+                            or not isinstance(prior, dict)
+                            or prior.get("run_id") != watch["predecessor_id"]
+                            or prior.get("route") != row.get("route")
+                            or prior.get("node") != row.get("node")):
+                        return False
+            # Prior attempts may have failed; only their launch input matters.
+            if any((item.get("launch_request") or {}).get("smoke_attestation_sha256") != digest
+                   for item in registry.values()
+                   if item.get("route") == row.get("route") and item.get("node") == row.get("node")):
+                return False
+            rows = [(row, evidence.get("resource_sha256"), evidence.get("exit_code"))]
+        return all(row.get("status") == "succeeded" and row.get("exit_code") == 0 and exit_code == 0
+                   and resource_resume.row_digest(row) == row_digest
+                   and (row.get("launch_request") or {}).get("smoke_attestation_sha256") == digest
+                   for row, row_digest, exit_code in rows)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
+        return False
+
+
+def _upstream_completed_later(route, node, marker, marker_path, jobs=None):
     """The upstream node that completed again after this marker was written, or None.
 
     A node's completion is the result of the nodes it depends on (directly or through others).
@@ -1563,42 +1927,63 @@ def _upstream_completed_later(route, node, marker, marker_path):
     A result bound to a source or input subject is judged by that subject (`marker_currency`),
     not by when its upstream last ran.
     """
-    if isinstance(marker.get("source_subject"), dict):
-        return None
-    mine = _completion_instant(marker)
-    if mine is None:
+    if isinstance(marker.get("source_subject"), dict) or (mine := _completion_instant(marker)) is None:
         return None
     by_id = {str(row.get("id")): row for row in route.get("nodes", []) if isinstance(row, dict)}
-    pending = [str(dep) for dep in node.get("depends_on", [])]
+    markers = {}
+
+    def read_marker(node_id):
+        if node_id not in markers:
+            try:
+                markers[node_id] = json.loads((marker_path.parent / f"{node_id}.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                markers[node_id] = None
+        return markers[node_id]
+
+    def completed_again(value, node_id, since):
+        return (isinstance(value, dict) and value.get("node_id") == node_id
+                and type(value.get("sequence")) is int and value["sequence"] >= 2
+                and value.get("state") != "superseded-by-upstream-revision" and value.get("stage_authority") != "revision"
+                and (instant := _completion_instant(value)) is not None and instant > since)
+
+    def dependencies(current, current_marker):
+        deps = [str(dep) for dep in current.get("depends_on", [])]
+        instant = _completion_instant(current_marker) if isinstance(current_marker, dict) else None
+        if current.get("kind") != "resource-runner" or instant is None:
+            return deps
+        resource_path = marker_path.parent / f"{current['id']}.json"
+        for dep in [item for item in deps if by_id.get(item, {}).get("completion_gate") == "hash-bound-smoke"]:
+            smoke = by_id.get(dep, {})
+            later = read_marker(dep)
+            if (completed_again(later, dep, instant)
+                    and (_settled_run_uses_smoke(route, current, current_marker, resource_path, smoke, later, jobs)
+                         if current.get("id") == node.get("id") else gate_currency(
+                             route, current, resource_path, current_marker, observe=True, jobs=jobs).state == "current")):
+                deps.remove(dep)
+        return deps
+
+    pending = dependencies(node, marker)
     seen = set()
     while pending:
         upstream = pending.pop()
         if upstream in seen or upstream not in by_id:
             continue
         seen.add(upstream)
-        pending.extend(str(dep) for dep in by_id[upstream].get("depends_on", []))
-        try:
-            later = json.loads((marker_path.parent / f"{upstream}.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if (not isinstance(later, dict) or later.get("node_id") != upstream
-                or type(later.get("sequence")) is not int or later["sequence"] < 2
-                or later.get("state") == "superseded-by-upstream-revision"
-                or later.get("stage_authority") == "revision"):
-            continue
-        completed = _completion_instant(later)
-        if completed is not None and completed > mine:
+        upstream_node = by_id[upstream]
+        later = read_marker(upstream)
+        pending.extend(dependencies(upstream_node, later))
+        if completed_again(later, upstream, mine):
             return upstream, later.get("sequence")
     return None
 
 
-def _older_than_upstream(route, node, marker, marker_path):
+def _older_than_upstream(route, node, marker, marker_path, jobs=None):
     """``superseded`` when an upstream node completed again after this marker, else None.
 
     An older result of a node whose upstream has completed again is not current in any gate
     mode: the node is reopened, not read as done.
     """
-    newer = _upstream_completed_later(route, node, marker, marker_path)
+    newer = _upstream_completed_later(route, node, marker, marker_path, jobs)
     if newer is None:
         return None
     action = route_state_next_action(
@@ -1652,28 +2037,29 @@ def reopened_output_path(route, node, jobs, output_dir) -> str | None:
                 evidence = json.loads(path.read_text(encoding="utf-8")).get("evidence") or {}
                 recorded.add(Path(str(evidence.get("path") or "")).resolve(strict=False))
         blocking_reports = set()
-        if route.get("capability") == "autopilot-code" and jobs:
-            from review_source_subject import is_implementation_review
-            if is_implementation_review(route, node):
-                # A blocking judgment records its report on the settled
-                # attempt. It has no successful completion marker.
-                generations = {item["route_id"]: item["route_hash"] for item in lineage}
-                try:
-                    lines = Path(jobs).read_text(encoding="utf-8", errors="replace").splitlines()
-                except OSError:
-                    lines = []
-                for fields, meta in module.review_round_records(lines, generations, node_id, jobs=jobs):
-                    encoded = meta.get("review_artifact_b64")
-                    if (encoded and meta.get("review_artifact_sha256")
-                            and generations.get(meta.get("route_id")) == meta.get("route_hash")
-                            and committed_outcome(fields[1], meta) == "review-blocked"):
-                        try:
-                            report = Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode())
-                        except ValueError:
-                            continue
-                        if report.is_absolute() and report.parent == held.parent:
-                            blocking_reports.add(report)
-                recorded.update(blocking_reports)
+        if jobs and node.get("kind") == "review-worker" and held.suffix.lower() == ".md":
+            # A blocked Markdown review has no completion marker. Preserve its ledger beside
+            # the next round. Consumers of structured verdicts (e.g. smoke attestations)
+            # still read the declared path. Superseded completion markers above are separate.
+            generations = {item["route_id"]: item["route_hash"] for item in lineage}
+            try:
+                lines = Path(jobs).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            from dispatch_registry_archive import moved_rows
+            lines = [*moved_rows(jobs, lines, generations), *lines]
+            for fields, meta in module.review_round_records(lines, generations, node_id, jobs=jobs):
+                encoded = meta.get("review_artifact_b64")
+                if (encoded and meta.get("review_artifact_sha256")
+                        and generations.get(meta.get("route_id")) == meta.get("route_hash")
+                        and committed_outcome(fields[1], meta) == "review-blocked"):
+                    try:
+                        report = Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode())
+                    except ValueError:
+                        continue
+                    if report.is_absolute() and report.parent == held.parent:
+                        blocking_reports.add(report)
+            recorded.update(blocking_reports)
         if held.resolve(strict=False) not in recorded:
             return None
         sequence = max(module._next_marker_sequence(own, node_id), highest + 1)
@@ -1760,6 +2146,9 @@ def _resource_stage_marker_current(route, node, marker, marker_path, jobs):
                         or evidence.get("owner_terminal_settlement") is True)
                 or marker.get("evidence", {}).get("path") != output):
             return GateCurrency("resource-stage-not-current", "completion-marker-missing")
+        if not inherited_resource_prerequisites_current(
+                route, node, row, jobs_path or owner_wait.get("jobs"), responsibility):
+            return GateCurrency("resource-stage-not-current", "resource-owner-prerequisites-unverified")
         return None
     except FileNotFoundError:
         return (GateCurrency("resource-stage-not-current", "completion-marker-missing")
@@ -1997,7 +2386,7 @@ def evidence_currency(
                 return GateCurrency(state, reason,
                                     route_state_next_action(reason, str(node.get("id")), None, node)
                                     if state == "superseded" else None)
-        older = _older_than_upstream(route, node, marker, marker_path)
+        older = _older_than_upstream(route, node, marker, marker_path, jobs)
         if older is not None:
             return older
     evidence_record = marker.get("evidence")
@@ -2113,7 +2502,7 @@ def gate_currency(
                     route_state_next_action(reason, str(node.get("id")), None, node)
                     if state == "superseded" else None,
                     provenance.evidence_digest)
-        older = _older_than_upstream(route, node, marker, marker_path)
+        older = _older_than_upstream(route, node, marker, marker_path, jobs)
         if older is not None:
             return older._replace(evidence_digest=provenance.evidence_digest)
     if provenance.state in {"current", "revised-unrecorded"}:
@@ -2492,4 +2881,4 @@ def completion_attempt_readiness(
         return AttemptReadiness("ready", process.reason, attempt_id)
     if process.state == "live":
         return AttemptReadiness("draining", process.reason, attempt_id)
-    return AttemptReadiness("unverifiable", process.reason, attempt_id)
+    return AttemptReadiness("unverifiable", process.reason, attempt_id, getattr(process, "blocker", ""))

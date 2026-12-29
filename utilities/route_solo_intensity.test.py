@@ -394,10 +394,16 @@ class SoloIntensity(Base):
                     # the owner changed nothing: no round is spent
                     same = self.decide(route, node, rows[:1], "d1")
                     self.assertEqual((same.allowed, same.reason), (False, "review-subject-unchanged"))
-                    # every round of the cap used and the owner fixed again: no more, whatever the digest
-                    spent = self.decide(route, node, rows, f"d{cap + 1}")
+                    # every unconditional correction used and the blocking reports carry no review-ledger,
+                    # so no progress can be shown: corrected content gets the one last check ...
+                    last = self.decide(route, node, rows, f"d{cap + 1}")
+                    self.assertEqual((last.allowed, last.state, last.budget.cause_check, last.budget.convergence),
+                                     (True, "admit", True, "unproven"))
+                    # ... and when that check blocks too, no more, whatever the digest
+                    rows.append(CELL.row(CELL.BLOCKING, f"d{cap + 1}", f"att-{cap + 1}"))
+                    spent = self.decide(route, node, rows, f"d{cap + 2}")
                     self.assertEqual((spent.allowed, spent.state, spent.budget.verdict_rounds),
-                                     (False, "exhausted", cap))
+                                     (False, "exhausted", cap + 1))
                     if cap == 3:   # thorough: the third round is still open after two blocking ones
                         third = self.decide(route, node, rows[:2], "d3")
                         self.assertEqual((third.allowed, third.budget.verdict_rounds), (True, 2))
@@ -408,7 +414,23 @@ class SoloIntensity(Base):
         passed = ("done", {"attempt_id": "att-p", "note": CELL.PASSING, "failure_class": "pass", "worker_type": "review",
                            "review_subject_digest": "d1"})
         again = self.decide(route, anchor, [passed], "d2")
-        self.assertEqual((again.allowed, again.budget.round_kind, again.budget.verdict_rounds), (True, "correction", 1))
+        # the change since the PASS and what it affects, not a fresh audit of unchanged material
+        self.assertEqual((again.allowed, again.budget.round_kind, again.budget.verdict_rounds), (True, "delta-check", 1))
+
+    def test_a_review_again_on_content_a_pass_judged_has_no_prior_list_to_close(self):
+        # A resumed owner restarted a team review on the bytes one PASS already judged: no 🔴 list is open.
+        team = self.compose(shape="staged", intensity="strong", graph="execute,impl-review,test,report", slug="s2-same")
+        node = next(n for n in team["nodes"] if n["id"] == "impl-review")
+        passed = CELL.row(CELL.PASSING, "d1", "att-p", failure_class="pass")
+        blocked = CELL.row("dead-worker-blocked", "d1", "att-b", failure_class="blocked")
+        dispatch_node = _load("dispatch_node_for_solo_intensity", "dispatch-node.py")
+        for history in ([passed], [passed, blocked]):
+            again = self.decide(team, node, history, "d1")
+            self.assertEqual((again.allowed, again.budget.round_kind), (True, "first"))
+            block = dispatch_node.round_protocol_block(
+                again.budget, [(["", s, "", "", m["attempt_id"]], m) for s, m in history], "review", node["id"])
+            self.assertIn("independent first review", block)
+            self.assertNotIn("prior 🔴", block)
 
     def test_the_owner_cannot_close_any_leg_of_its_own_work(self):
         for intensity in ("strong", "thorough"):
@@ -491,7 +513,11 @@ class SoloIntensityTexts(Base):
                 for phrase in ("runtime_wait: registered-children", "every blocking finding of every blocking report",
                                "start the closure checks with the same command", "return your final handoff",
                                "cannot review or test your own work", "do not run `complete --inline`",
-                               f"Each review and the test get {CAP[intensity]} rounds in all", "end with `verdict: FAIL`"):
+                               f"The test gets {CAP[intensity]} rounds in all",
+                               "Each review keeps admitting closure checks of your corrected work while its checks "
+                               "show the blocking findings being closed", "before its one last check",
+                               "no further check is admitted (or the test's last round still fails)",
+                               "end with `verdict: FAIL`"):
                     self.assertIn(phrase, text)
                 self.assertEqual(W.owner_inline_marker_prompt(args), "")
                 self.assertNotIn("conductor", text)
@@ -499,7 +525,8 @@ class SoloIntensityTexts(Base):
     def test_the_standard_cell_and_the_team_hear_what_they_always_heard(self):
         text = W.owner_route_steps_prompt(self.owner_args(self.compose(shape="solo", intensity="standard", slug="s2-txt-std")), {})
         self.assertIn("one independent review (impl-review, qa/code-review) of it", text)
-        self.assertIn("The review gets 2 rounds in all: if the closure check blocks too", text)
+        self.assertIn("The review keeps admitting closure checks of your corrected work while its checks show "
+                      "the blocking findings being closed; when a returned notice says it stalled", text)
         team = self.compose(shape="staged", intensity="strong", slug="s2-txt-team")
         self.assertNotIn("independent review", W.owner_route_steps_prompt(self.owner_args(team), {}))
 

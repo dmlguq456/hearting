@@ -11,6 +11,7 @@ usage() {
 usage: mem-recall-inject.sh [--prompt TEXT --cwd DIR]
                             [--session-id ID] [--turn-id ID]
                             [--runtime NAME] [--format text|hook-json]
+                            [--subagent]
 
 Without arguments, reads a UserPromptSubmit hook payload from stdin and emits
 hookSpecificOutput.additionalContext only when capsule candidates exist.
@@ -46,7 +47,7 @@ FORMAT=hook-json
 if [ "$#" -eq 0 ]; then
   fields=()
   while IFS= read -r -d '' field; do fields+=("$field"); done < <(
-    HOOK_DIR="$HOOK_DIR" AGENT_HOME="$AGENT_HOME" python3 -c '
+    HOOK_DIR="$HOOK_DIR" AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" -c '
 import json, os, sys
 try:
     value = json.load(sys.stdin)
@@ -116,6 +117,7 @@ else
       --cwd) [ "$#" -ge 2 ] || exit 64; CWD=$2; shift 2 ;;
       --session-id) [ "$#" -ge 2 ] || exit 64; SID=$2; shift 2 ;;
       --turn-id) [ "$#" -ge 2 ] || exit 64; TURN=$2; shift 2 ;;
+      --subagent) SUBAGENT=1; shift ;;  # OpenCode passes it for a child session: nobody typed its prompt
       --runtime) [ "$#" -ge 2 ] || exit 64; RUNTIME=$2; shift 2 ;;
       --format)
         [ "$#" -ge 2 ] || exit 64
@@ -130,28 +132,41 @@ fi
 [ "$EVENT" = UserPromptSubmit ] || exit 0
 [ -n "$PROMPT" ] && [ -n "$CWD" ] && [ -f "$MEM_PY" ] || exit 0
 
-# Runtime-completion prompts (verified runtime-from trailer) carry no new
-# user intent: skip candidates. Same judgment as peer-message receiver_guidance.
-case "$PROMPT" in
-  *"(runtime-from:"*)
-    if AGENT_HOME="$AGENT_HOME" RT="$RUNTIME" SID="${SID:-}" PROMPT="$PROMPT" python3 -c '
-import importlib.util, os, sys
-try:
-    spec = importlib.util.spec_from_file_location("peer", os.path.join(os.environ["AGENT_HOME"], "utilities", "peer-message.py"))
-    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-    origin = mod.parse_peer_trailer(os.environ["PROMPT"], {"harness": os.environ["RT"], "session_id": os.environ["SID"]}, include_ref=True)
-    sys.exit(0 if isinstance(origin, dict) and origin.get("source") == "runtime-completion" else 1)
-except Exception:
-    sys.exit(1)
-' 2>/dev/null; then
-      exit 0
-    fi
-    ;;
+# What to search (memory-system D-55, D-55a, utilities/prompt_recall_query.py): a prompt
+# that answers this session's own registered question searches with that question
+# and the answer, sealed by Hearting or typed by the person; a runtime notice that is
+# no answer, and an answer to a secret question, search nothing; any other prompt is
+# searched without its wrapping, and one that a seal proves another session sent is
+# offered open work only (--sent). The helper only reads; when it fails or cannot tell,
+# nothing is searched, since the prompt may be the answer to a secret question, and
+# mem.py, given no query, notes one candidate-probe-error event. A first line ``typed``
+# says the person typed this input, or wrote words of their own in the panel answer it
+# carries; only then does mem.py add its line on recording a standing correction
+# (--typed, D-109).
+HELPER=$AGENT_HOME/utilities/prompt_recall_query.py
+[ -f "$HELPER" ] || HELPER=$HOOK_DIR/../utilities/prompt_recall_query.py  # the one this hook came with
+DECISION=$(printf '%s' "$PROMPT" | AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" \
+  "$HELPER" --harness "$RUNTIME" --session-id "${SID:-}" 2>/dev/null) \
+  || DECISION=undecided
+NL='
+'
+SENT=
+TYPED=
+case "$DECISION" in "typed$NL"*) TYPED=1; DECISION=${DECISION#"typed$NL"} ;; esac
+case "$DECISION" in
+  skip) exit 0 ;;
+  "search$NL"*) QUERY=${DECISION#"search$NL"} ;;
+  "sent$NL"*) QUERY=${DECISION#"sent$NL"}; SENT=1 ;;
+  prompt) QUERY=$PROMPT ;;
+  *) QUERY= ;;
 esac
 
-args=(candidates "$PROMPT" --runtime "$RUNTIME" --session-id "${SID:-memory-prompt-hook}")
+args=(candidates --runtime "$RUNTIME" --session-id "${SID:-memory-prompt-hook}")
 [ -z "$TURN" ] || args+=(--turn-id "$TURN")
 [ "$FORMAT" = hook-json ] && args+=(--hook)
+[ -z "$SENT" ] || args+=(--sent)
+[ -z "$TYPED" ] || [ -n "${SUBAGENT:-}" ] || args+=(--typed)  # a child session's prompt is its parent agent's text
+[ -z "$QUERY" ] || args+=(-- "$QUERY")  # a prompt may start with a dash
 
-(cd "$CWD" 2>/dev/null && python3 "$MEM_PY" "${args[@]}") 2>/dev/null || true
+(cd "$CWD" 2>/dev/null && "${HEARTING_PYTHON:-python3}" "$MEM_PY" "${args[@]}") 2>/dev/null || true
 exit 0

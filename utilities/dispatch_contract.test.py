@@ -13,7 +13,9 @@ ROOT=P.parent.parent
 sys.path.insert(0,str(P.parent))
 sys.path.insert(0,str(ROOT/"tools"))
 from fixture_processes import reap, unique_attempt_id  # noqa: E402
+from fixtures.host_scan import scan_only  # noqa: E402
 import dispatch_contract as D
+import dispatch_contract_process as PROC
 from replica_batch_contract import build_manifest
 from split_module_fixture import patch_split
 
@@ -476,6 +478,19 @@ class FrameLaunchGateTest(unittest.TestCase):
 
 
 class DispatchContractTest(unittest.TestCase):
+ def test_repository_diagnosis_shares_a_deadline_between_both_git_calls(self):
+  result=types.SimpleNamespace(returncode=0,stdout="/repo\n",stderr="")
+  bare=types.SimpleNamespace(returncode=0,stdout="false\n",stderr="")
+  with mock.patch.object(D.time,"monotonic",side_effect=[10.0,10.22]), \
+       mock.patch.object(D.subprocess,"run",side_effect=[result,subprocess.TimeoutExpired("git",0.14)]) as run:
+   self.assertEqual(D.diagnose_repository_start("/repo",deadline=10.36)["state"],"error")
+   self.assertEqual(run.call_count,2)
+   self.assertAlmostEqual(run.call_args_list[0].kwargs["timeout"],0.36)
+   self.assertAlmostEqual(run.call_args_list[1].kwargs["timeout"],0.14)
+  with mock.patch.object(D.subprocess,"run",side_effect=[result,bare]) as run:
+   self.assertEqual(D.diagnose_repository_start("/repo")["state"],"git")
+   self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list],[60,60])
+
  def test_repository_diagnosis_keeps_git_non_git_and_broken_git_distinct(self):
   with tempfile.TemporaryDirectory() as td:
    root=Path(td);repo=root/"repo";repo.mkdir()
@@ -693,7 +708,7 @@ class DispatchContractTest(unittest.TestCase):
    dispatch_depth=1, worker_type="owner", intensity="standard",
    sandbox="workspace-write"))
   for changed in (
-   {"dispatch_depth":2}, {"worker_type":"stage"},
+   {"dispatch_depth":2}, {"worker_type":"support"}, {"worker_type":"review"},
    {"sandbox":"danger-full-access"},
   ):
    values={"dispatch_depth":1, "worker_type":"owner", "intensity":"standard",
@@ -706,20 +721,19 @@ class DispatchContractTest(unittest.TestCase):
     dispatch_depth=1, worker_type="owner", intensity=intensity,
     sandbox="workspace-write"), intensity)
 
- def test_codex_owner_network_posture_is_exactly_the_declared_set(self):
-  # PG-51 / RV-PR1474 P2-1: on for a depth-1 owner (any capability, intensity or
-  # entry scope; those are not inputs), off for depth-2 and other workers, a
-  # read-only sandbox and the observation-only Git fence. No other path widens it.
+ def test_codex_worker_network_posture_is_exactly_the_declared_set(self):
   import itertools
   granted=set()
   for depth, worker, sandbox, gpu, fence in itertools.product(
    (0,1,2), ("owner","stage","review","support","frame"),
    ("read-only","workspace-write","danger-full-access"), (False,True), (False,True)):
-   if D.codex_owner_network_posture(dispatch_depth=depth, worker_type=worker,
+   if D.codex_worker_network_posture(dispatch_depth=depth, worker_type=worker,
      sandbox=sandbox, gpu_resource_owner=gpu, observation_only=fence):
     granted.add((depth, worker, sandbox, gpu, fence))
   self.assertEqual(granted, {
    (1,"owner","workspace-write",False,False), (1,"owner","workspace-write",True,False),
+   (1,"support","workspace-write",False,False), (1,"support","workspace-write",True,False),
+   (1,"review","workspace-write",False,False), (1,"review","workspace-write",True,False),
    (1,"owner","danger-full-access",True,False)})
 
  def test_recovery_metadata_round_trips_through_annotate_and_close(self):
@@ -1822,8 +1836,10 @@ class DispatchContractTest(unittest.TestCase):
    with self.subTest(lookalike=name):
     metadata={**base,**change}
     if name=="no-note": metadata.pop("note")
-    self.assertNotEqual(
-     D.attempt_process_quiescence(metadata,terminal_receipt=True).state,"quiescent")
+    # The recorded pid is made up: a real process holding it would read as pid reuse.
+    with patch_split(D,"_proc_observation",return_value=("missing","","")):
+     self.assertNotEqual(
+      D.attempt_process_quiescence(metadata,terminal_receipt=True).state,"quiescent")
 
  def test_foreground_reap_note_cannot_override_a_live_recorded_process(self):
   metadata={
@@ -2332,6 +2348,8 @@ class DispatchContractTest(unittest.TestCase):
      self.assertEqual((meta["pid"],meta["pid_start"]),
                       (str(proc.pid),identity["pid_start"]))
      self.assertEqual(meta["owner_identity_lineage"],"99999999:100")
+     # The first leader's row named no user namespace, so its descendants may live in another one.
+     self.assertEqual(meta["launch_user_ns"],"")
      self.assertEqual(meta["launch_claimed"],"1")
      self.assertEqual(meta["summary_owner"],"dispatch-v1")
      self.assertEqual(D.attempt_identity_lineage(meta),
@@ -2388,7 +2406,8 @@ class DispatchContractTest(unittest.TestCase):
  def test_concurrent_respawn_claims_publish_one_new_identity(self):
   with tempfile.TemporaryDirectory() as td:
    jobs=Path(td)/"jobs.log";attempt="att-owner-respawn-race"
-   jobs.write_text(self._respawn_owner_row(jobs,attempt)+"\n")
+   here=os.readlink("/proc/self/ns/user")
+   jobs.write_text(self._respawn_owner_row(jobs,attempt)+f",launch_user_ns={here}\n")
    children=[];results=[];errors=[]
    def spawn(gate_fd):
     child=subprocess.Popen(
@@ -2417,6 +2436,7 @@ class DispatchContractTest(unittest.TestCase):
     self.assertEqual(len(errors),1)
     meta=D.parse_registry_metadata(jobs.read_text().splitlines()[0].split("\t",5)[5])
     self.assertEqual(meta["owner_identity_lineage"],"99999999:100")
+    self.assertEqual(meta["launch_user_ns"],here)   # both leaders ran in this one
    finally:
     for child in children:
      if child.poll() is None:child.kill()
@@ -2491,6 +2511,7 @@ class DispatchContractTest(unittest.TestCase):
     meta=D.parse_registry_metadata(jobs.read_text().splitlines()[1].split("\t")[5])
     self.assertEqual(D._recorded_launch_cgroup(meta),("/x/session-1.scope","cgroup:[9]"))
     self.assertEqual(meta["launch_cgroup_ns"],"cgroup:[9]")
+    self.assertEqual(meta["launch_user_ns"],os.readlink("/proc/self/ns/user"))
    finally:
     for proc in (child,parent):
      if proc is not None and proc.poll() is None:proc.kill()
@@ -3791,6 +3812,19 @@ class DispatchContractTest(unittest.TestCase):
    D.completion_marker_gate(str(path),"execute","start",Path(td),jobs,
                             registry_lines=lines,attempt_id=attempt)
 
+ # A launch asks this gate several times and the registry holds other routes' rows by the ten
+ # thousand: only rows carrying the route's id are parsed.
+ def test_sibling_gate_parses_only_the_routes_own_rows(self):
+  import dispatch_contract_gates as gates
+  lines=["2026-08-07T00:00:00Z\tdone\t/repo\t/wt\texecute\t"
+         f"route_id=rt-other-{n},route_node=execute,attempt_id=att-other-{n}" for n in range(500)]
+  lines.append("2026-08-07T00:00:00Z\topen\t/repo\t/wt\texecute\t"
+               "route_id=rt-sibling-gate,route_node=plan,attempt_id=att-own-plan")
+  with mock.patch.object(gates,"parse_registry_metadata",wraps=gates.parse_registry_metadata) as parse:
+   gates._sibling_attempt_gate({"route_id":"rt-sibling-gate"},"execute",Path("/unused"),
+                               registry_lines=lines,attempt_id="att-own-new")
+  self.assertEqual(parse.call_count,1)
+
  # A-P2. A sibling attempt whose row was closed by a false death verdict, but
  # whose tagged descendant is still running, stops the launch before any spawn.
  def test_live_sibling_attempt_blocks_the_node_before_any_spawn(self):
@@ -3975,6 +4009,35 @@ class DispatchContractTest(unittest.TestCase):
    self.assertEqual(caught.exception.reason,"completion-marker-missing")
    self.assertIn("continue resource stage host-run",caught.exception.next_action)
    self.assertNotIn("wait for node",caught.exception.next_action)
+
+ def test_not_current_predecessor_gets_the_same_human_step_as_missing(self):
+  # A predecessor marker that stands but is not current (either the generic
+  # not-current fallthrough or resource-stage-not-current) names the same
+  # human-run step as the no-marker case, instead of a bare wait.
+  with tempfile.TemporaryDirectory() as td:
+   base=Path(td)
+   route={"dispatch_contract_version":3,"route_id":"rt-resource-gate0003",
+          "route_hash":"sha256:"+"9"*64,"registry_digest":"sha256:"+"a"*64,
+          "nodes":[{"id":"host-run","depends_on":[],"kind":"resource-runner",
+                    "completion_gate":"resource-exit","continuation":{"kind":"supervised"}},
+                   {"id":"impl-review","depends_on":["host-run"],"kind":"review-worker",
+                    "completion_gate":"code-impl-review","dispatch_depth":2}]}
+   path=base/"route.json"; path.write_text(json.dumps(route),encoding="utf-8")
+   marker_dir=base/".dispatch"/"completion"/route["route_id"]
+   marker_dir.mkdir(parents=True,exist_ok=True)
+   (marker_dir/"host-run.json").write_text(json.dumps({"attempt_id":None,"registered_worker":False}),
+                                           encoding="utf-8")
+   jobs=base/"jobs.log"; jobs.write_text("",encoding="utf-8")
+   for currency in (D.GateCurrency("evidence-changed","fixture"),
+                    D.GateCurrency("resource-stage-not-current",D.RESOURCE_STAGE_UNSETTLED)):
+    with patch_split(D,"completion_marker_is_current",return_value=False), \
+         patch_split(D,"gate_currency",return_value=currency), \
+         patch_split(D,"_sibling_attempt_gate"):
+     with self.assertRaises(D.DispatchContractError) as caught:
+      D.completion_marker_gate(str(path),"impl-review","start",base,jobs,
+                               registry_lines=[],attempt_id="att-review-new")
+    self.assertIn("has no start command yet",caught.exception.next_action)
+    self.assertNotIn("wait for node",caught.exception.next_action)
 
  def _gate_ledger(self,base,route):
   import workflow_state as WS
@@ -5524,22 +5587,373 @@ class DrainReceiptDeniedEnvironTest(unittest.TestCase):
                     "attempt-descendant-unverifiable")
 
 
-class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
- """A same-UID process whose environment cannot be read is outside the attempt when it runs in a
- systemd service unit disjoint from the cgroup recorded at launch; anything else stays unverifiable."""
+# A root that forks `levels` descendants one below the other, each `gap` seconds after its
+# parent. Flag `h`: the deepest makes itself non-dumpable (its environment then reads EACCES).
+# Flag `z`: the root first leaves one exited child unreaped (a zombie, reported as `z <pid>`).
+DENIED_CHAIN = (
+ "import ctypes, os, sys, time\n"
+ "levels, gap, flags = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3]\n"
+ "if 'z' in flags:\n"
+ "    zombie = os.fork()\n"
+ "    if not zombie:\n"
+ "        os._exit(0)\n"
+ "    os.write(1, b'z %d\\n' % zombie)\n"
+ "level = child = 0\n"
+ "while level < levels:\n"
+ "    time.sleep(gap)\n"
+ "    child = os.fork()\n"
+ "    if child:\n"
+ "        break\n"
+ "    level += 1\n"
+ "if 'h' in flags and level == levels and ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:\n"
+ "    os._exit(3)\n"
+ "os.write(1, b'%d %d\\n' % (level, os.getpid()))\n"
+ "os.read(0, 1)\n"
+ "if child:\n"
+ "    os.waitpid(child, 0)\n"
+ "os._exit(0)\n"
+)
 
- LAUNCH="/user.slice/user-1000.slice/session-7.scope"
- NS="cgroup:[4026531835]"
- DBUS="/user.slice/user-1000.slice/user@1000.service/dbus.service"
+
+@contextlib.contextmanager
+def denied_chain(test, levels, *, env, hide=False, zombie=False, extra=()):
+    """Yield `{level: (pid, start)}` (and `"z"`) of a running chain whose root has exactly `env` as its dispatch values."""
+    base = {key: value for key, value in os.environ.items() if not key.startswith("AGENT_")}
+    flags = ("h" if hide else "") + ("z" if zombie else "") or "-"
+    root = subprocess.Popen([sys.executable, "-c", DENIED_CHAIN, str(levels), "0.05", flags, *extra],
+                            env={**base, **env}, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    expected = [*range(levels + 1), *(["z"] if zombie else [])]
+    found = {}
+    try:
+        pending = b""
+        deadline = time.monotonic() + 10
+        while len(found) < len(expected) and time.monotonic() < deadline:
+            if not select.select([root.stdout], [], [], 0.5)[0]:
+                continue
+            chunk = os.read(root.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                key, pid = line.decode().split()
+                found[key if key == "z" else int(key)] = (int(pid), D.process_start_ticks(int(pid)))
+        test.assertEqual(sorted(found, key=str), sorted(expected, key=str), "the process chain did not start")
+        yield found
+    finally:
+        root.stdin.close()
+        try:
+            root.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            for pid, _start in found.values():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, 9)
+            root.wait(timeout=5)
+        root.stdout.close()
+
+
+class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
+ """A same-UID process whose environment cannot be read is outside an attempt when its nearest
+ readable ancestor, reached over denied same-UID parents only, carries another attempt's tag,
+ names this attempt nowhere and was born after the attempt: another task's sandbox. A process
+ on that walk that is a zombie, is exiting or could have adopted it, and anything else, keeps
+ today's unverifiable answer."""
+
+ def setUp(self):
+  proc=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"],start_new_session=True)
+  self.plain=dict(D.process_launch_identity(proc.pid),pgid=str(proc.pid),
+                  attempt_id=unique_attempt_id("att-younger-ancestor"),launch_lifecycle="detached")
+  proc.terminate();proc.wait(timeout=5)
+  self.other=unique_attempt_id("att-other-task")
+  self.own=set()     # this test's processes
+  scan_only(self,self.own)
+  time.sleep(0.05)   # every chain below is born at a later clock tick than this attempt
+
+ @contextlib.contextmanager
+ def chain(self,levels=1,env=None,**kwargs):
+  with denied_chain(self,levels,env={D.ATTEMPT_DESCENDANT_ENV:self.other} if env is None else env,
+                    **kwargs) as found:
+   self.own.update(pid for pid,_start in found.values())
+   yield found
+
+ def denied(self,*pids):
+  real=Path.read_bytes
+  targets={f"/proc/{pid}/environ" for pid in pids}
+  def read_bytes(path):
+   if str(path) in targets:
+    raise PermissionError(errno.EACCES,"denied")
+   return real(path)
+  return mock.patch.object(Path,"read_bytes",read_bytes)
+
+ def stat_fields(self,change):
+  """The ancestor walk's stat reads, `change(fields, pid, nth read of that pid)` applied."""
+  real=PROC._stat_fields
+  reads={}
+  def fields(path):
+   pid=int(path.name);reads[pid]=reads.get(pid,0)+1
+   return change(list(real(path)),pid,reads[pid])
+  return mock.patch.object(PROC,"_stat_fields",fields)
+
+ @staticmethod
+ def edit(pid,index,value,when=lambda _nth:True):
+  """A `stat_fields` change: field `index` of `pid`'s reads for which `when(nth)` holds becomes `value(old)`."""
+  def change(fields,read_pid,nth):
+   if read_pid==pid and when(nth):
+    fields[index]=value(fields[index])
+   return fields
+  return change
+
+ @contextlib.contextmanager
+ def alias(self,source,target):
+  """`/proc/<source>` and its files read as `/proc/<target>`'s."""
+  prefix=f"/proc/{source}"
+  def moved(path):
+   text=str(path)
+   return Path(f"/proc/{target}"+text[len(prefix):]) if text==prefix or text.startswith(prefix+"/") else path
+  read_text,read_bytes,stat_=Path.read_text,Path.read_bytes,Path.stat
+  with mock.patch.object(Path,"read_text",lambda path,*a,**k:read_text(moved(path),*a,**k)), \
+       mock.patch.object(Path,"read_bytes",lambda path:read_bytes(moved(path))), \
+       mock.patch.object(Path,"stat",lambda path,*a,**k:stat_(moved(path),*a,**k)):
+   yield
+
+ def probes(self,metadata,preserved=frozenset(),**kwargs):
+  """Single-shot and batch answers for the same row."""
+  single=D.attempt_tagged_descendants(metadata,preserved=preserved,**kwargs)
+  with D.process_table_scan_scope():
+   batch=D.attempt_tagged_descendants(metadata,preserved=preserved,**kwargs)
+  self.assertEqual((single.state,single.reason,single.blocker),(batch.state,batch.reason,batch.blocker))
+  return single
+
+ def unverifiable(self,metadata,pid,preserved=frozenset(),**kwargs):
+  probe=self.probes(metadata,preserved,**kwargs)
+  self.assertEqual((probe.state,probe.reason,probe.blocker),
+                   ("unverifiable",f"procfs-environ:{pid}:same-uid-unobservable",f"blocker_pid={pid}"))
+
+ def test_an_unreadable_process_under_a_younger_ancestor_of_another_attempt_is_outside_the_attempt(self):
+  with self.chain() as chain,self.denied(chain[1][0]):
+   self.assertGreater(int(chain[0][1]),int(self.plain["pid_start"]))
+   self.assertEqual(self.probes(self.plain).state,"empty")
+   self.assertEqual(D.attempt_process_quiescence(self.plain,terminal_receipt=True).state,"quiescent")
+
+ def test_two_unreadable_levels_under_a_younger_tagged_ancestor_are_outside_the_attempt(self):
+  # A network sandbox's outer stage and its fork child, both denied.
+  with self.chain(2) as chain,self.denied(chain[1][0],chain[2][0]):
+   probe=self.probes(self.plain)
+   self.assertEqual((probe.state,probe.blocker),("empty",""))
+
+ def test_an_unreadable_orphan_under_an_older_tagged_subreaper_stays_unverifiable(self):
+  # An ancestor no younger than the attempt may be its launch path (a governor that adopted its orphan).
+  with self.chain() as chain,self.denied(chain[1][0]):
+   for born in (chain[0][1],str(int(chain[0][1])+1)):
+    self.unverifiable(dict(self.plain,pid_start=born),chain[1][0])
+
+ def test_an_ancestor_that_may_have_adopted_the_process_keeps_it_unverifiable(self):
+  # A Hearting subreaper or a PID-namespace init may hold an orphan whose environment it never gave.
+  with self.chain(extra=("/opt/hearting/utilities/model-worker-governor.py",)) as chain,self.denied(chain[1][0]):
+   self.unverifiable(self.plain,chain[1][0])
+  with self.chain() as chain,self.denied(chain[1][0]):
+   real=Path.read_text
+   target=f"/proc/{chain[0][0]}/status"
+   def read_text(path,*args,**kwargs):
+    text=real(path,*args,**kwargs)
+    if str(path)==target:
+     return "".join(f"NSpid:\t{chain[0][0]}\t1\n" if line.startswith("NSpid:") else line+"\n"
+                    for line in text.splitlines())
+    return text
+   with mock.patch.object(Path,"read_text",read_text):
+    self.unverifiable(self.plain,chain[1][0])
+
+ def test_an_ancestor_that_names_this_attempt_keeps_the_process_unverifiable(self):
+  own=self.plain["attempt_id"]
+  with self.chain(env={D.ATTEMPT_DESCENDANT_ENV:own}) as chain,self.denied(chain[1][0]):
+   self.assertEqual(self.probes(self.plain).state,"populated")   # the ancestor is this attempt's member
+   self.unverifiable(self.plain,chain[1][0],preserved=frozenset({chain[0]}))
+  with self.chain(env={D.ATTEMPT_DESCENDANT_ENV:self.other,"AGENT_DISPATCH_PARENT_ATTEMPT_ID":own}) as chain, \
+       self.denied(chain[1][0]):
+   self.unverifiable(self.plain,chain[1][0])   # a worker this attempt launched
+
+ def test_an_untagged_or_unstable_ancestor_chain_keeps_todays_answer(self):
+  for env in ({},{D.ATTEMPT_DESCENDANT_ENV:""}):
+   with self.subTest(env=env),self.chain(env=env) as chain,self.denied(chain[1][0]):
+    self.unverifiable(self.plain,chain[1][0])
+  with self.chain() as chain,self.denied(chain[1][0]):
+   root,child=chain[0][0],chain[1][0]
+   edit,later=self.edit,lambda start:str(int(start)+1)
+   first,second=(lambda nth:nth%2==1),(lambda nth:nth%2==0)   # each walk reads the child, then rereads it
+   def fail(fields,read_pid,_nth):
+    if read_pid==root:
+     raise OSError(errno.EIO,"io")
+    return fields
+   variants={
+    "parent-younger-than-child":edit(root,19,lambda _start:later(chain[1][1])),
+    "parent-is-init":edit(child,1,lambda _ppid:"1"),
+    "parent-exiting":edit(root,6,lambda flags:str(int(flags)|0x4)),
+    "parent-zombie":edit(root,0,lambda _state:"Z"),
+    "child-start-changed-before-the-walk":edit(child,19,later,when=first),
+    "child-start-changed-while-reread":edit(child,19,later,when=second),
+    "parent-start-changed-while-reread":edit(root,19,later,when=second),
+    "child-ppid-changed-while-reread":edit(child,1,later,when=second),
+    "read-failed-while-walking":fail,
+   }
+   for name,change in variants.items():
+    with self.subTest(name),self.stat_fields(change):
+     self.unverifiable(self.plain,child)
+   real=Path.stat
+   def other_uid(path,*args,**kwargs):
+    result=real(path,*args,**kwargs)
+    if str(path)==f"/proc/{root}":
+     values=list(result[:10]);values[4]=result.st_uid+1
+     return os.stat_result(values)
+    return result
+   with self.subTest("parent-under-another-uid"),mock.patch.object(Path,"stat",other_uid):
+    self.unverifiable(self.plain,child)
+
+ def test_a_real_non_dumpable_child_of_a_younger_other_attempt_process_is_outside(self):
+  with self.chain(hide=True) as chain:
+   parent,child=chain[0],chain[1]
+   try:
+    Path(f"/proc/{child[0]}/environ").read_bytes()
+   except PermissionError:
+    pass
+   else:
+    self.skipTest("this observer reads a non-dumpable process's environment")
+   self.assertGreater(int(parent[1]),int(self.plain["pid_start"]))
+   self.assertEqual(self.probes(self.plain).state,"empty")
+   # The same structure seen by an attempt born after that parent and no later than the child.
+   probe=self.probes(dict(self.plain,pid_start=str(int(parent[1])+1)))
+   self.assertEqual((probe.state,probe.reason),
+                    ("unverifiable",f"procfs-environ:{child[0]}:same-uid-unobservable"))
+
+ def test_a_parent_numbered_one_ends_the_walk(self):
+  # Here /proc/1 reads as the younger tagged ancestor itself: only `ppid > 1` stops the walk.
+  with self.chain() as chain,self.denied(chain[1][0]):
+   root,child=chain[0][0],chain[1][0]
+   with self.alias(1,root),self.stat_fields(self.edit(child,1,lambda _ppid:"1")):
+    self.unverifiable(self.plain,child)
+
+ def test_the_walk_takes_at_most_sixteen_parents(self):
+  for levels,state in ((16,"empty"),(17,"unverifiable")):
+   with self.subTest(levels=levels),self.chain(levels) as chain, \
+        self.denied(*(chain[level][0] for level in range(1,levels+1))):
+    if state=="empty":
+     self.assertEqual(self.probes(self.plain).state,"empty")
+    else:   # only the deepest needs a seventeenth parent
+     self.unverifiable(self.plain,chain[levels][0])
+
+ def test_the_rule_needs_the_namespace_that_recorded_the_attempt(self):
+  # A host-like observer of extinct namespaces may still judge older births, never this rule.
+  with self.chain() as chain,self.denied(chain[1][0]), \
+       patch_split(D,"attempt_scan_namespace_authority",return_value=False), \
+       patch_split(D,"_current_observer_is_host_like",return_value=True), \
+       patch_split(D,"namespace_gone",return_value="extinct"):
+   self.unverifiable(self.plain,chain[1][0],host_complete=True)
+
+ def test_a_zombie_parent_ends_the_walk(self):
+  # The parent the child's stat named can exit before its own reads: a zombie's environment reads
+  # EACCES like a denied parent's, and walking past it would reach a parent it never forked from.
+  with self.chain(zombie=True) as chain,self.denied(chain[1][0]):
+   zombie,child=chain["z"][0],chain[1][0]
+   self.assertEqual(PROC._stat_fields(Path(f"/proc/{zombie}"))[0],"Z")
+   with self.assertRaises(PermissionError):
+    Path(f"/proc/{zombie}/environ").read_bytes()
+   with self.stat_fields(self.edit(child,1,lambda _ppid:str(zombie))):
+    self.unverifiable(self.plain,child)
+
+ def test_an_orphan_under_a_real_observation_subreaper_stays_unverifiable(self):
+  # `worktree-cleanup.py _observe` is a subreaper: an orphan it adopted never inherited its tag.
+  orphan=("import ctypes, os, sys, time\n"
+          "if os.fork():\n"
+          "    os._exit(0)\n"
+          "assert ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) == 0\n"
+          "time.sleep(0.2)\n"
+          "open(sys.argv[1] + '.part', 'w').write('%d %d' % (os.getpid(), os.getppid()))\n"
+          "os.rename(sys.argv[1] + '.part', sys.argv[1])\n"
+          "for _ in range(400):\n"
+          "    if os.path.exists(sys.argv[2]):\n"
+          "        break\n"
+          "    time.sleep(0.05)\n")
+  hold=("import os, subprocess, sys, time\n"
+        "ready, release, tag, orphan = sys.argv[1:5]\n"
+        "subprocess.run([sys.executable, orphan, ready, release],\n"
+        "               env={**os.environ, 'AGENT_DISPATCH_ATTEMPT_ID': tag})\n"
+        "for _ in range(400):\n"
+        "    if os.path.exists(release):\n"
+        "        break\n"
+        "    time.sleep(0.05)\n")
+  with tempfile.TemporaryDirectory() as tmp:
+   tmp=Path(tmp);ready,release=tmp/"ready",tmp/"release"
+   (tmp/"orphan.py").write_text(orphan);(tmp/"hold.py").write_text(hold)
+   base={key:value for key,value in os.environ.items() if not key.startswith("AGENT_")}
+   argv=[sys.executable,str(tmp/"hold.py"),str(ready),str(release),self.plain["attempt_id"],str(tmp/"orphan.py")]
+   observer=subprocess.Popen([sys.executable,str(ROOT/"utilities"/"worktree-cleanup.py"),"_observe","20",
+                              json.dumps(argv)],env={**base,D.ATTEMPT_DESCENDANT_ENV:self.other},
+                             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+   orphan_identity=None
+   try:
+    deadline=time.monotonic()+10
+    while not ready.exists() and time.monotonic()<deadline:
+     time.sleep(0.05)
+    pid,ppid=map(int,ready.read_text().split())
+    orphan_identity=(pid,D.process_start_ticks(pid))
+    self.own.add(pid)
+    self.assertEqual(ppid,observer.pid)   # adopted, still carrying this attempt's tag
+    try:
+     Path(f"/proc/{pid}/environ").read_bytes()
+    except PermissionError:
+     pass
+    else:
+     self.skipTest("this observer reads a non-dumpable process's environment")
+    self.unverifiable(self.plain,pid)
+   finally:
+    release.touch()
+    try:
+     observer.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+     observer.kill();observer.wait(timeout=5)
+    # The orphan sees the release file within 0.05 s; end it here before its directory goes.
+    deadline=time.monotonic()+5
+    while orphan_identity and D.process_start_ticks(orphan_identity[0])==orphan_identity[1]:
+     if time.monotonic()>deadline:
+      with contextlib.suppress(ProcessLookupError):
+       os.kill(orphan_identity[0],9)
+      break
+     time.sleep(0.05)
+
+ def test_the_adopter_names_cover_every_subreaper_in_the_repository(self):
+  # A new subreaper fails here until `_SUBREAPER_SCRIPTS` names it or this says why no name can.
+  unnamed={"first-journey.py":"runs its subreaper as `python3 -c` under `clean_env`, which has no attempt tag"}
+  listed=subprocess.run(["git","-C",str(ROOT),"ls-files","-z"],capture_output=True)
+  if listed.returncode:
+   self.skipTest("not a git checkout")
+  import re
+  site=re.compile(r"prctl\(\s*[\w.:]*?(?:\b36\b|PR_SET_CHILD_SUBREAPER\b)|(?<!def )\b_?become_subreaper\(")
+  found={}
+  for name in filter(None,listed.stdout.decode().split("\0")):
+   path=Path(name)
+   if (path.suffix==".md" or path.parts[0]=="docs" or "tests" in path.parts or ".test." in path.name
+       or path.name.startswith("test_") or path.name.endswith("_test.py")):
+    continue
+   try:
+    text=(ROOT/path).read_text(encoding="utf-8")
+   except (OSError,UnicodeDecodeError):
+    continue
+   if site.search(text):
+    found.setdefault(path.name,[]).append(name)
+  self.assertEqual(set(found)-set(unnamed),set(PROC._SUBREAPER_SCRIPTS),found)
+  self.assertLessEqual(set(unnamed),set(found),found)
+
+
+class DeniedLateProcess(unittest.TestCase):
+ """An ended attempt beside one same-UID process born after it whose environment cannot be read."""
 
  def setUp(self):
   proc=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"],start_new_session=True)
   self.plain=dict(D.process_launch_identity(proc.pid),pgid=str(proc.pid),
                   attempt_id=unique_attempt_id("att-launch-cgroup"),launch_lifecycle="detached")
   proc.terminate();proc.wait(timeout=5)
-  self.recorded=dict(self.plain,**D.launch_cgroup_values(self.LAUNCH,self.NS))
   self.late=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"])
   self.addCleanup(self.late.wait,5);self.addCleanup(self.late.terminate)
+  self.own={self.late.pid}
+  scan_only(self,self.own)
 
  def denied(self):
   real=Path.read_bytes
@@ -5550,17 +5964,17 @@ class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
    return real(path)
   return mock.patch.object(Path,"read_bytes",read_bytes)
 
- def cgroup(self,path):
+ def shown(self,name,content):
+  """What `/proc/<late>/<name>` reads as: a text, or an error to raise."""
   real=Path.read_text
-  target=f"/proc/{self.late.pid}/cgroup"
+  target=f"/proc/{self.late.pid}/{name}"
   def read_text(p,*args,**kwargs):
    if str(p)==target:
-    return f"0::{path}\n"
+    if isinstance(content,Exception):
+     raise content
+    return content
    return real(p,*args,**kwargs)
   return mock.patch.object(Path,"read_text",read_text)
-
- def same_ns(self,namespace=None):
-  return patch_split(D,"process_cgroup_namespace_identity",return_value=namespace or self.NS)
 
  def probes(self,metadata):
   """Single-shot and batch answers for the same row."""
@@ -5574,6 +5988,25 @@ class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
   probe=self.probes(metadata)
   self.assertEqual((probe.state,probe.reason),
                    ("unverifiable",f"procfs-environ:{self.late.pid}:same-uid-unobservable"))
+
+
+class LaunchCgroupDeniedEnvironTest(DeniedLateProcess):
+ """A same-UID process whose environment cannot be read is outside the attempt when it runs in a
+ systemd service unit disjoint from the cgroup recorded at launch; anything else stays unverifiable."""
+
+ LAUNCH="/user.slice/user-1000.slice/session-7.scope"
+ NS="cgroup:[4026531835]"
+ DBUS="/user.slice/user-1000.slice/user@1000.service/dbus.service"
+
+ def setUp(self):
+  super().setUp()
+  self.recorded=dict(self.plain,**D.launch_cgroup_values(self.LAUNCH,self.NS))
+
+ def cgroup(self,path):
+  return self.shown("cgroup",f"0::{path}\n")
+
+ def same_ns(self,namespace=None):
+  return patch_split(D,"process_cgroup_namespace_identity",return_value=namespace or self.NS)
 
  def test_a_denied_process_inside_the_launch_cgroup_stays_unverifiable(self):
   for path in (self.LAUNCH,self.LAUNCH+"/sub"):
@@ -5615,6 +6048,7 @@ class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
  def test_a_readable_tag_still_wins_over_a_service_cgroup(self):
   with ready_tagged_process(self,self.recorded["attempt_id"]) as tagged, \
        self.denied(),self.cgroup(self.DBUS),self.same_ns():
+   self.own.add(tagged.pid)
    verdict=D.attempt_process_quiescence(self.recorded,terminal_receipt=True)
    self.assertEqual((verdict.state,verdict.reason,verdict.pid),("live","attempt-descendant-live",tagged.pid))
 
@@ -5636,6 +6070,53 @@ class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
   self.assertGreater(len(reads),1)
   self.assertEqual((probe.state,probe.reason),
                    ("unverifiable",f"procfs-environ:{self.late.pid}:same-uid-unobservable"))
+
+
+class LaunchUserNamespaceDeniedEnvironTest(DeniedLateProcess):
+ """A same-UID process whose environment cannot be read is outside the attempt when it lives outside
+ the user namespace the attempt was launched in, and only if this observer is in that same one. `quiescence_lineage_fact.test.py` U1-U3 runs it under a real bwrap."""
+
+ HERE="user:[4026533507]"
+ OUTSIDE="         0 4294967295 4294967295\n"   # the initial namespace, read from one that maps one id
+
+ def setUp(self):
+  super().setUp()
+  self.recorded=dict(self.plain,launch_user_ns=self.HERE)
+
+ def uid_map(self,text):
+  return self.shown("uid_map",text)
+
+ def observer_in(self,namespace):
+  return patch_split(D,"process_user_namespace_identity",return_value=namespace)
+
+ def test_a_process_outside_the_namespace_of_launch_and_observer_is_not_a_descendant(self):
+  for text in (self.OUTSIDE,"0 1000 1\n1 4294967295 65536\n"):
+   with self.subTest(uid_map=text),self.denied(),self.uid_map(text),self.observer_in(self.HERE):
+    self.assertEqual(self.probes(self.recorded).state,"empty")
+    self.assertEqual(D.attempt_process_quiescence(self.recorded,terminal_receipt=True).state,"quiescent")
+
+ def test_a_launch_recorded_elsewhere_or_nowhere_keeps_todays_answer(self):
+  with self.denied(),self.uid_map(self.OUTSIDE):
+   with self.observer_in(self.HERE):
+    self.unverifiable(self.plain)
+    self.unverifiable(dict(self.recorded,launch_user_ns=""))
+    self.unverifiable(dict(self.recorded,launch_user_ns="user:[4026531837]"))
+   with self.observer_in(""):   # an observer that cannot name its own namespace
+    self.unverifiable(dict(self.recorded,launch_user_ns=""))
+    self.unverifiable(self.recorded)
+
+ def test_a_process_that_may_be_inside_stays_unverifiable(self):
+  for text in ("1000 1000 1\n","0 1000 1\n","","malformed\n",PermissionError(errno.EACCES,"denied"),
+               FileNotFoundError(errno.ENOENT,"gone")):
+   with self.subTest(uid_map=text),self.denied(),self.uid_map(text),self.observer_in(self.HERE):
+    self.unverifiable(self.recorded)
+
+ def test_a_readable_tag_still_wins(self):
+  with ready_tagged_process(self,self.recorded["attempt_id"]) as tagged, \
+       self.denied(),self.uid_map(self.OUTSIDE),self.observer_in(self.HERE):
+   self.own.add(tagged.pid)
+   verdict=D.attempt_process_quiescence(self.recorded,terminal_receipt=True)
+   self.assertEqual((verdict.state,verdict.reason,verdict.pid),("live","attempt-descendant-live",tagged.pid))
 
 
 class CancellationReceiptWedgeTest(unittest.TestCase):
@@ -7775,8 +8256,8 @@ class ReviewSelfDispositionObserverTest(unittest.TestCase):
   fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
   f=fixture.HistoricalReviewSelfDispositionTest();f.setUp();self.addCleanup(f.doCleanups)
   f.historical_fixture(legacy=True);marker=f.replay()
-  meta=fixture.R._find_attempt_row_metadata(f.jobs,"att-review-self")
-  proof=D._marker_bound_prepare_marker_proof(meta,"att-review-self")
+  meta=fixture.R._find_attempt_row_metadata(f.jobs,f.review_attempt_id)
+  proof=D._marker_bound_prepare_marker_proof(meta,f.review_attempt_id)
   self.assertIsNotNone(proof)
   self.assertEqual(proof.marker,marker)
   self.assertIn(str(f.directory/f"{f.node['id']}.1.json"),dict(proof.immutable_file_digests))
@@ -7785,7 +8266,7 @@ class ReviewSelfDispositionObserverTest(unittest.TestCase):
   self.assertEqual(proof.marker["review_independence"],"independent")
   origin=f.directory/f"{f.node['id']}.1.json"
   origin.write_bytes(origin.read_bytes()+b" ")
-  self.assertIsNone(D._marker_bound_prepare_marker_proof(meta,"att-review-self"))
+  self.assertIsNone(D._marker_bound_prepare_marker_proof(meta,f.review_attempt_id))
 
 
 class GitOptionalLocksEnvironmentTest(unittest.TestCase):

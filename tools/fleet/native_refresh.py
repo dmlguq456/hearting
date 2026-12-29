@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 from . import native_display, session_registry
 from .collectors import claude, codex, opencode
-from .collectors.procscan import read_proc_start
+from .collectors.procscan import read_proc_start, same_start
 
 
 _LIMIT = 512
@@ -117,6 +117,9 @@ def _feed(binding, identity):
         result = {key: fields[key] for key in ("model", "effort")
                   if key in fields and (fields[key] is None or isinstance(fields[key], str)
                                         and len(fields[key]) <= 128)}
+        reason = fields.get("upgrade_reason")
+        if isinstance(reason, str) and 0 < len(reason) <= 48 and all(c in "abcdefghijklmnopqrstuvwxyz-" for c in reason):
+            result["upgrade_reason"] = reason
         percent = fields.get("context_percent")
         if "context_percent" in fields and (percent is None or native_display.percentage(percent) is not None):
             result["context_percent"] = percent
@@ -230,7 +233,7 @@ class NativeDisplayReader:
         if read_proc_start(int(pid)) != start:
             return dict.fromkeys(_CELLS)
         current = session_registry.read(harness, int(pid), raise_unread=True)
-        if (current and str(current.get("procStart")) == start
+        if (current and same_start(str(current.get("procStart")), start)
                 and current.get("sessionId") and current["sessionId"] != sid):
             return dict.fromkeys(_CELLS)
         observed = False
@@ -244,7 +247,7 @@ class NativeDisplayReader:
         if harness == "claude":
             callback = native_display.claude_callback(tap, sid, int(pid), start, raise_unread=True)
             if callback is not None:
-                claude._apply_statusline(row, callback)
+                claude._apply_statusline(row, callback, (_get(row, "_refresh_source") or {}).get("path"), tap)
                 observed = True
         elif harness == "codex" and native_path and codex._sid(native_path) == sid:
             model, effort = codex._rollout_model_effort(native_path, raise_unread=True)

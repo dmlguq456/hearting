@@ -5,6 +5,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 from pathlib import Path
 import json
 import importlib.util
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -68,6 +69,55 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         self.revision(self.new, self.previous, self.previous, sequence=2)
         self.assert_complete(self.previous)
 
+    def broken(self, raw):
+        self.revision(self.new, self.previous, self.previous, sequence=2)
+        source = self.base / 'revisions' / self.new / 'topic/prd.md'
+        source.write_bytes(raw)
+        return source
+
+    def test_size_drift_names_the_file_both_sizes_and_the_copy_that_restores_it(self):
+        recorded = self.previous['topic/prd.md']
+        source = self.broken(recorded + b'edited in place\n')
+        copy = self.base / 'current/topic/prd.md'
+        copy.parent.mkdir(parents=True); copy.write_bytes(recorded)
+        source.chmod(0o444)
+        with self.assertRaises(P.ProducerError) as caught:
+            self.read()
+        line = str(caught.exception)
+        self.assertNotIn('\n', line)
+        for expected in ('physical source size/type mismatch', f'{source} is {len(recorded) + 16} B',
+                         f'recorded {len(recorded)} B {storage._digest(recorded)}', f'the recorded bytes are in {copy}'):
+            self.assertIn(expected, line)
+        # The line's own command is the whole recovery.
+        subprocess.run(line.split('then: ', 1)[1], shell=True, check=True)
+        self.assert_complete(self.previous)
+
+    def test_hash_drift_finds_the_copy_another_revision_holds(self):
+        recorded = self.previous['topic/prd.md']
+        self.broken(recorded.upper())
+        with self.assertRaises(P.ProducerError) as caught:
+            self.read()
+        self.assertIn('physical source bytes mismatch', str(caught.exception))
+        self.assertIn(f'is {len(recorded)} B {storage._digest(recorded.upper())}', str(caught.exception))
+        self.assertIn(f"the recorded bytes are in {self.base / 'revisions' / self.old / 'topic/prd.md'}",
+                      str(caught.exception))
+
+    def test_drift_without_a_surviving_copy_says_so_and_offers_no_command(self):
+        source = self.broken(b'short')
+        (self.base / 'revisions' / self.old / 'topic/prd.md').write_bytes(b'also changed')
+        with self.assertRaises(P.ProducerError) as caught:
+            self.read()
+        self.assertIn(f'{source} is 5 B', str(caught.exception))
+        self.assertIn('no copy with the recorded bytes', str(caught.exception))
+        self.assertNotIn('chmod', str(caught.exception))
+
+    def test_missing_and_undeclared_files_are_named(self):
+        self.revision(self.new, {**self.previous, 'extra': b'undeclared'}, self.previous, sequence=2)
+        (self.base / 'revisions' / self.new / 'topic/prd.md').unlink()
+        with self.assertRaises(P.ProducerError) as caught:
+            self.read()
+        self.assertIn("missing ['topic/prd.md'], undeclared ['extra']", str(caught.exception))
+
     def test_tampered_physical_source_never_returns_an_empty_success(self):
         logical = dict(self.previous)
         self.revision(self.new, {}, logical, sequence=2,
@@ -86,7 +136,10 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         source.unlink(); source.symlink_to(outside)
         self.revision(self.new, {}, self.previous, sequence=2,
             stored_in={name: self.old for name in self.previous})
-        with self.assertRaises(P.ProducerError):self.read()
+        with self.assertRaises(P.ProducerError) as caught:self.read()
+        # A copy-over command would write through the link, so none is offered.
+        self.assertIn(str(source), str(caught.exception))
+        self.assertNotIn('chmod', str(caught.exception))
 
     def test_extra_physical_bytes_not_in_the_inventory_are_rejected(self):
         self.revision(self.new, {**self.previous, 'extra': b'undeclared'}, self.previous, sequence=2)
@@ -188,25 +241,79 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         self.assertEqual(artifact_cutover.prd_candidates(self.root),
             [str(self.base / 'revisions' / self.old / 'topic/prd.md')])
 
+    def large_revision(self):
+        logical = {'prd.md': b'# Root\n', 'topic/prd.md': self.previous['topic/prd.md'],
+                   'zeta/prd.md': b'# Zeta\n', '_internal/prd.md': b'# Not governing\n',
+                   'topic/sub/prd.md': b'# Too deep\n', 'topic/notes.md': b'notes\n',
+                   'assets/blob.bin': b'x' * (4 * 1024 * 1024)}
+        physical = {name: raw for name, raw in logical.items() if name != 'topic/prd.md'}
+        return self.revision(self.new, physical, logical, sequence=2, stored_in={'topic/prd.md': self.old})
+
+    def digested(self, call):
+        """(result, bytes hashed): every payload byte a reader verifies passes the digest."""
+        from unittest import mock
+        with mock.patch.object(storage, '_digest', wraps=storage._digest) as digest:
+            result = call()
+        return result, sum(len(args[0]) for args, _ in digest.call_args_list)
+
+    def test_prd_candidates_answer_as_a_full_read_did_without_reading_the_other_files(self):
+        import artifact_cutover
+        directory = self.large_revision()
+        files, _ = storage.read_files(self.root, self.ref, self.new)
+        # The list and order the full read used to filter out of the whole revision.
+        expected = [str(files[name].path) for name in sorted(files, key=lambda name: (name.count('/'), name))
+                    if name == 'prd.md' or (name.count('/') == 1 and name.endswith('/prd.md')
+                                            and not name.startswith('_internal/'))]
+        result, read = self.digested(lambda: artifact_cutover.prd_candidates(self.root))
+        self.assertEqual(result, expected)
+        self.assertEqual(result, [str(directory / 'prd.md'),
+                                  str(self.base / 'revisions' / self.old / 'topic/prd.md'),
+                                  str(directory / 'zeta/prd.md')])
+        self.assertLess(read, 64 * 1024)
+        # A damaged unrelated payload is left to the readers that return it; a returned PRD is still verified.
+        (directory / 'assets/blob.bin').write_bytes(b'damaged')
+        self.assertEqual(artifact_cutover.prd_candidates(self.root), expected)
+        with self.assertRaises(storage.StorageError):
+            storage.read_revision(self.root, self.ref, self.new)
+        (directory / 'zeta/prd.md').write_bytes(b'# Zeta?\n')
+        with self.assertRaises(storage.StorageError):
+            artifact_cutover.prd_candidates(self.root)
+
+    def test_a_compose_looks_at_the_shared_spec_once_and_reads_only_its_prds(self):
+        from unittest import mock
+        import capability_route_compose as compose
+        directory = self.large_revision()
+        with mock.patch.object(storage._Snapshot, 'roster', autospec=True,
+                               side_effect=storage._Snapshot.roster) as looks:
+            result, read = self.digested(lambda: compose.compose_spec_read(self.root.parent, self.root, 'auto'))
+        self.assertIn(str(directory / 'zeta/prd.md'), result['source'])
+        self.assertEqual(looks.call_count, 1)
+        self.assertLess(read, 64 * 1024)
+
     def transaction(self):
         spec = importlib.util.spec_from_file_location('d_transaction', Path(__file__).with_name('spec-transaction.py'))
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
         return module
 
-    def test_component_seed_materializes_logical_history_and_exact_preimage(self):
-        expected = self.indirect()
+    @staticmethod
+    def editable(files):
+        return {name: data for name, data in files.items() if '_internal' not in name.split('/')}
+
+    def test_component_seed_materializes_logical_files_without_history(self):
+        expected = self.editable(self.indirect())
         spec = self.root.parent / 'authoring'; spec.mkdir()
         reference = json.loads((self.base / 'reference.json').read_text())
         self.transaction().seed_component_spec(spec, self.root, reference, None, ('topic',))
         actual = {name: (spec / name).read_bytes() for name in expected if (spec / name).is_file()}
         self.assertEqual(actual, expected)
+        self.assertFalse((spec / 'topic/_internal').exists())
 
     def test_counter_sees_logical_history_slots_without_a_physical_directory(self):
         self.indirect()
         self.assertEqual(self.transaction().versions_max(self.base / 'revisions' / self.new / 'topic'), 20)
 
-    def test_whole_tree_seed_reconstructs_all_logical_files(self):
-        expected = self.indirect()
+    def test_whole_tree_seed_reconstructs_all_editable_logical_files(self):
+        expected = self.editable(self.indirect())
         target = self.root.parent / 'authoring'; target.mkdir()
         self.transaction().seed_cycle_spec(target, self.root)
         self.assertEqual({name: (target / name).read_bytes() for name in expected if (target / name).is_file()}, expected)
@@ -392,15 +499,15 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         self.assertIsNone(artifact_reader.read_spec_file(root, 'pipeline_state.yaml'))
 
     def test_seed_does_not_reread_obsolete_prd_bytes_when_latest_has_exact_history(self):
-        expected = dict(self.previous)
-        self.revision(self.new, expected, expected, sequence=2)
+        self.revision(self.new, self.previous, self.previous, sequence=2)
+        expected = self.editable(self.previous)
         (self.base / 'revisions' / self.old / 'topic/prd.md').write_bytes(b'obsolete bytes changed')
         target = self.root.parent / 'authoring'; target.mkdir()
         reference = json.loads((self.base / 'reference.json').read_text())
         try:
             self.transaction().seed_component_spec(target, self.root, reference, None, ('topic',))
         except P.ProducerError as error:
-            self.fail('history carry must read only missing history, not obsolete current PRDs: ' + str(error))
+            self.fail('a seed reads its base revision, not obsolete current PRDs: ' + str(error))
         self.assertEqual({name: (target / name).read_bytes() for name in expected}, expected)
 
     def test_counter_counts_recorded_slots_without_reading_irrelevant_payload_bytes(self):

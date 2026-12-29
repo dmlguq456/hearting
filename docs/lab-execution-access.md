@@ -118,6 +118,22 @@ effective-grant paths. A child request that exceeds the parent's actual file or
 network scope is refused before any model starts. No separate approval step or
 global permission setting is needed.
 
+### Progress prompts from a supervised resource
+
+A local supervised payload can send progress with
+`hearting run peer-steward prompt <harness:session-id> --body-file <file>`.
+When the caller descends from the exact registered live payload and addresses
+its launch supervisor, Hearting retains the prompt as a run notice with its
+original text and line breaks, up to 16 KiB of UTF-8 text. The supervisor
+receives it while its window is live. After that window ends, delivery follows
+the confirmed successor when the attempt and session handover agree. The notice
+stays under the original supervisor's address. Commands from the same run
+with identical text can represent either a retry or a separate event. When
+there is already a matching notice, the command reports this submission as
+unverified, shows the existing reference and state, and queues no additional
+notice. Native receipt confirms the original delivery. This can leave
+independently issued identical text undelivered.
+
 ## Enforcement levels and current limits
 
 ### Execution sandbox for GPU compute parts
@@ -148,6 +164,12 @@ query to be hidden. Reading `/dev` did not fix it, and a device write profile
 ended in a bwrap panic. In full access on the same installation, the
 `nvidia-smi -L` query succeeded. This does not guarantee that training works or
 that any other external sandbox supports the devices.
+
+If `nvidia-smi` exits with code 9 through the verification runner and the
+Linux control device is absent, the receipt shows
+`verification_reason=gpu-device-not-visible` and preserves the exit code.
+Run the approved host check in the session that launched the unit and include
+the output in its brief.
 
 This selection has **no** filesystem or network OS enforcement. In this scope,
 only requests with `enforcement_required=any` are accepted, as a logical
@@ -203,6 +225,15 @@ declaration table, `access`). The Codex sandbox reads everywhere and writes only
 to writable roots; Claude uses `--add-dir` and an Edit deny rule for each root;
 OpenCode uses read-only `external_directory`. The actual guarantee level is
 recorded in the grant's `read_enforcement`.
+
+A recorded read root is an approved name. When its folder is moved and the old name is left
+as a link, the work goes on: the owner still starts its children and its parent can still
+correct it, and the sandbox receives the folder's present real path. The link is followed
+only when it leads to a folder and lies outside the recorded write scope of this route's
+attempts, the worktree, the artifact root, the dispatch state and the temporary folders
+(`/tmp`, `$TMPDIR`), which a sandboxed worker always writes. Otherwise the start or
+correction is refused, and the refusal names the old path, where it leads now and why. A
+moved writable root is always refused. No record is rewritten.
 
 If a network such as SSH is needed, state the existing `network.required=true` and
 a `reason`, and follow the existing owner network policy. `network.hosts` does not

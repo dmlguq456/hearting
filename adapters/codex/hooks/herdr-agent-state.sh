@@ -82,6 +82,11 @@ params = {
 params["agent_session_path"] = transcript
 start_source = payload.get("source") if event == "SessionStart" else None
 if isinstance(start_source, str) and start_source in {"startup", "resume", "clear", "compact", "fork"}:
+    try:
+        from fleet.herdr_projection import codex_start_word
+        start_source = codex_start_word(session_id, start_source)
+    except Exception:
+        pass
     params["session_start_source"] = start_source
     try:
         from fleet.process_identity import current_launch_context, native_resume_wire_argv

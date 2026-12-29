@@ -37,13 +37,21 @@ const doer=(h,m,e,pct,now)=>({harness:P(h),model_text:P(m),effort:P(e),ctx:P(pct
 const route=(o={})=>({id:'a',zone:'dispatch',title:'갈래를 route에 기록',kind:'working',state:'working',elapsed:'1h 52m',shape:'staged',stages:six(2),
   kind_word:'code',kind_field:'code',intensity:'standard',role:'owner',paint:{glyph:P('⠸'),...doer('claude','Opus 5.5','xhigh','41%','검토 지적 둘을 고치는 중')},workers_live:[],...o});
 const mk=(word,field,intensity,o={})=>route({id:word,kind_word:word,kind_field:field,intensity,...o});
-const render=(routes,width,height,{side=true,model={},configuration={},background='',styles=STYLES}={})=>view.render({width,height,side,fill:side,harness:'claude',frame:0,background,
+const render=(routes,width,height,{side=true,model={},configuration={},background='',styles=STYLES,tab='work'}={})=>view.render({width,height,side,fill:side,harness:'claude',frame:0,background,tab,
  model:{repo:[P('hearting/')],repo_side:[P('hearting')],git_side:[P('main ✓')],tag:'[c7]',messages:[],styles,routes,route_count:routes.length,route_total:routes.length,...model},
  state:'working',configuration,questions:()=>[]});
 const text=r=>r.map(p=>p.text).join('');
 const plain=v=>v.rows.map(text);
-const box=rows=>{const a=rows.findIndex(s=>/╭─ (\d+ )?ROUTE|╭─ route \d+/.test(s)),z=rows.findIndex((s,i)=>i>a&&/^│ ╰/.test(s));
-  return a<0?[]:rows.slice(a+1,z).map(s=>s.replace(/^│ │ ?/,'').replace(/ ?│ │$/,'').replace(/\s+$/,'')).filter(s=>!/^─ (direct|dispatch|request) ─+$/.test(s));};
+// (12-02, the work tab's boxes: each zone is a box of its own, `╭─ 2 DISPATCH ──›─╮` where its rule stood, `ROUTE` only at the tightest step; `box` is the routes' rows from the
+// first box's top to the last contiguous box's bottom, the boxes' own top and bottom lines left out.)
+const ZONE=/╭─ (\d+ )?(ROUTE|DIRECT|DISPATCH)|╭─ route \d+/;
+const box=rows=>{const a=rows.findIndex(s=>ZONE.test(s)),out=[];
+  if(a<0)return [];
+  for(let i=a;i<rows.length;i++){const s=rows[i];
+    if(/^│ ╭/.test(s))continue;
+    if(/^│ ╰/.test(s)){if(ZONE.test(rows[i+1]||''))continue;break;}
+    out.push(s);}
+  return out.map(s=>s.replace(/^│ │ ?/,'').replace(/ ?│ │$/,'').replace(/\s+$/,'')).filter(s=>!/^─ (direct|dispatch|request) ─+$/.test(s));};
 const tm=(s,time,w=44)=>s+' '.repeat(Math.max(1,w-8-cells(s)-cells(time)))+time;
 const find=(v,re)=>v.rows.flat().find(p=>re.test(p.text));
 '''
@@ -110,9 +118,13 @@ for(const [field,dark] of Object.entries(LIGHT)){
 // A terminal that tells its background to be light does the same without the setting.
 assert.equal(find(render([mk('code','code','standard')],44,40,{background:'light'}),/^code$/).foreground,26);
 // The three zone names too (orange, violet, aqua): contrast 4.5 or more on white.
-const z=render([mk('code','code','standard',{zone:'direct'}),mk('code','code','standard',{id:'b'}),],44,60,{configuration:{theme:'light'},
- model:{requests:[{id:'q1',kind:'request-out',way:'→',who:'[c2]',title:'t',status:'open'}]}});
-for(const [name,dark] of [['direct',130],['dispatch',55],['request',29]])assert.equal(find(z,new RegExp('^'+name+'$')).foreground,dark,name);
+// (12-02, the work tab's boxes: the zone's name is on its box's top line, `2 DIRECT` / `3 DISPATCH`; the request zone is the requests tab's `N REQUESTS` box, whose name is dim; the zone's aqua stands on a request's arrow.)
+const asked={configuration:{theme:'light'},model:{requests:[{id:'q1',kind:'request-out',way:'→',who:'[c2]',title:'t',status:'open'}]}};
+const z=render([mk('code','code','standard',{zone:'direct'}),mk('code','code','standard',{id:'b'}),],44,60,asked);
+for(const [name,dark] of [['DIRECT',130],['DISPATCH',55]])assert.equal(find(z,new RegExp('^'+name+'$')).foreground,dark,name);
+assert(!find(z,/^REQUESTS$/)&&!plain(z).some(s=>/\[c2\]/.test(s)),'the work tab shows no request');
+const rq=render([],44,60,{...asked,tab:'requests'});
+assert.equal(find(rq,/^→$/).foreground,29,'request');   // (no `request` name is drawn now: the aqua is the sent request's arrow)
 // The dark face keeps the numbers.
 assert.equal(find(render([mk('code','code','standard')],44,40),/^code$/).foreground,69);
 """)

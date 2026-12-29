@@ -11,7 +11,7 @@ Split out of `dispatch_contract.py`, which re-exports every name defined here.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -77,14 +77,12 @@ CANONICAL_PARENT_TRANSPORTS = WRAPPER_TRANSPORTS
 # so its sealed parent transport is always `headless`; only the user-facing
 # dispatch-depth-0 session is `interactive`. Every surface that probes, seals,
 # compiles, or launches a checked nested tuple resolves the expectation from
-# here instead of reading the probing caller's own runtime (2026-08-04
-# Cairn incident: a standard route sealed with the depth-0 caller's
-# `interactive` transport made every same/cross-harness candidate unresolvable
-# at launch and demoted the whole cycle to the inline hop).
+# here instead of reading the probing caller's own runtime. Sealing the wrong
+# transport can make all same/cross-harness candidates unresolvable at launch.
 PARENT_TRANSPORT_BY_DISPATCH_DEPTH = {0: "interactive", 1: "headless"}
 # Canonical parent-sandbox labels each adapter wrapper actually exports as
 # AGENT_DISPATCH_CURRENT_SANDBOX; the first label is what `auto` resolves to
-# (2026-07-31 v2-audit incident: a route sealed with parent_sandbox=none).
+# (a mismatched sandbox label can prevent a valid launch).
 # utilities/dispatch_contract.test.py pins this table against the literals the
 # wrappers export, because a stale copy would now reject correctly probed
 # evidence at compile time, not merely at probe time.
@@ -114,6 +112,8 @@ ATTEMPT_MUTABLE_METADATA = {
     "parent_close_requested", "parent_close_route_id", "parent_close_route_hash",
     "parent_close_stop_resources", "parent_close_settled",
     "resolved_model",
+    # Digest of the input file as the launcher last wrote it: a kept copy that still matches is whole.
+    "input_sha256",
     # The launch snapshot may move the effective variant after the claim; the
     # original request and the observer ride along with it.
     "variant", "variant_fit_from", "catalog_fit_observer",
@@ -122,6 +122,7 @@ ATTEMPT_MUTABLE_METADATA = {
     "launch_claimed",
     "launch_cgroup_b64",
     "launch_cgroup_ns",
+    "launch_user_ns",
     "pid",
     "pid_start",
     "pid_scope",
@@ -198,6 +199,7 @@ ATTEMPT_MUTABLE_METADATA = {
     "cancellation_receipt_digest",
     "quiescence_pgid_proof",
     "quiescence_descendant_proof",
+    "lineage_empty",  # the subreaper governor's last act, closed rows too (`_lineage_empty_fact`)
     # Launch-root diagnostics, written once on the fence-failure path. They must be
     # MUTABLE, not terminal evidence: `_immutable_attempt_identity` folds every key
     # outside this set into the row's identity, so recording them as evidence would
@@ -206,12 +208,21 @@ ATTEMPT_MUTABLE_METADATA = {
     "launch_mismatch_fields",
     "launch_mismatch_expected",
     "launch_mismatch_observed",
+    # Inspection-failure diagnostics, written once on the never-launched
+    # path beside `launch_outcome`: the failure's message and the
+    # preparation step (version/before/after) it died in. Mutable for the
+    # same reason as the launch-mismatch keys above.
+    "detail",
+    "inspection_stage",
     # A continued turn's session (`resumed` | `fresh:<reason>`): a launch whose earlier session file is gone by
     # the time it is carried into the new home starts fresh after its claim (`carry_session`).
     "session",
 }
 ATTEMPT_TERMINAL_EVIDENCE_KEYS = {
     "api_status",
+    # No longer written; rows closed by earlier releases carry it. Listed so such a
+    # close is not read as identity drift (`launched_attempt_identity`).
+    "blocked_kind",
     # Where an invalid artifact path was looked for (codex_dispatch_terminal.artifact_hint).
     "artifact_base_root_b64",
     "artifact_candidates_b64",
@@ -323,30 +334,26 @@ _FOREGROUND_FIXED_FAILURES = FOREGROUND_FAILURES - {"none"}
 _MODULE_ROOT = Path(__file__).resolve().parents[1]
 
 
-def codex_owner_network_posture(
+def codex_worker_network_posture(
     *, dispatch_depth: int, worker_type: str, sandbox: str,
     gpu_resource_owner: bool = False, observation_only: bool = False,
 ) -> bool:
     """The one rule for a Codex launch's general (non-loopback) network grant.
 
-    On: a dispatch-depth-1 owner in the `workspace-write` sandbox (or a GPU
-    resource owner in `danger-full-access`), whatever its capability (audit
-    included), intensity or entry scope, the posture a Claude or OpenCode
-    depth-1 owner process has (PG-51). A `report` scope is kept by the owner
-    instruction on all three harnesses.
-    Off: every dispatch-depth-2 (or other non-owner) worker, a `read-only`
-    sandbox, and the observation-only fence while the worktree is mid-merge,
-    rebase or cherry-pick or its Git state is unknown.
-    Nothing else widens it: a task publication scope adds no network of its own.
-    Approved-test localhost is decided by
+    Dispatch-depth-1 owners, support workers and reviewers in
+    `workspace-write` receive general network access across capabilities,
+    intensities and entry scopes. A depth-1 GPU resource owner also receives
+    it in `danger-full-access`. Depth-2, read-only and observation-only
+    launches are outside the grant. The observation fence covers active
+    merge, rebase and cherry-pick operations as well as unknown Git state.
+    Approved-test localhost is decided separately by
     `verification_runtime.local_network_projection`.
     """
     return (
         dispatch_depth == 1
-        and worker_type == "owner"
-        and (sandbox == "workspace-write"
-             or (gpu_resource_owner and sandbox == "danger-full-access"))
         and not observation_only
+        and ((sandbox == "workspace-write" and worker_type in {"owner", "support", "review"})
+             or (sandbox == "danger-full-access" and worker_type == "owner" and gpu_resource_owner))
     )
 
 
@@ -357,10 +364,10 @@ def codex_standard_owner_network_enabled(
     """The route's stable network capacity, before the Git-state fence.
 
     Kept under this name for its existing callers; ``intensity`` no longer
-    narrows it (`codex_owner_network_posture`).
+    narrows it (`codex_worker_network_posture`).
     """
     del intensity
-    return codex_owner_network_posture(
+    return worker_type == "owner" and codex_worker_network_posture(
         dispatch_depth=dispatch_depth, worker_type=worker_type, sandbox=sandbox,
         gpu_resource_owner=gpu_resource_owner,
     )
@@ -494,10 +501,15 @@ def agent_home_equivalent(a: str | Path, b: str | Path) -> bool:
 
     Stored/compared state paths must keep pointer form (no `.resolve()`); use
     this helper only at comparison sites, never to normalize a path before
-    writing or persisting it.
+    writing or persisting it. A path the source host recorded in a dispatch
+    root restored from it equals the same place in that root.
     """
 
-    return Path(a).resolve(strict=False) == Path(b).resolve(strict=False)
+    left, right = Path(a).resolve(strict=False), Path(b).resolve(strict=False)
+    if left == right:
+        return True
+    from dispatch_contract_roots import names_restored_path
+    return names_restored_path(left, right) or names_restored_path(right, left)
 
 
 def resolve_model_governor_root(
@@ -760,6 +772,8 @@ class ProcessQuiescence:
     reason: str
     pid: int | None = None
     identity: AuthoritativeProcessIdentity | None = None
+    # `blocker_pid=<pid>[+N]` of an unexcluded unreadable process: display only, never this attempt's pid.
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -809,6 +823,7 @@ class ProcessGroupObservation:
     state: str
     members: tuple[tuple[int, str, str], ...] = ()
     reason: str = ""
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -843,6 +858,7 @@ class AttemptReadiness:
     state: str
     reason: str
     attempt_id: str = ""
+    blocker: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -853,6 +869,7 @@ class ObservedAttemptLiveness:
     reason: str
     process_state: str
     process_reason: str
+    blocker: str = field(default="", compare=False)
 
 
 class ParentExtinctionEvidence(NamedTuple):
@@ -1122,18 +1139,25 @@ def canonical_repository_identity(path: str | Path) -> str:
     return str(common.resolve(strict=False))
 
 
-def diagnose_repository_start(path: str | Path) -> dict[str, str]:
+def diagnose_repository_start(path: str | Path, *, deadline: float | None = None) -> dict[str, str]:
     """Distinguish a normal non-Git folder from a broken/unavailable Git probe."""
     candidate = Path(path).expanduser().resolve(strict=False)
     env = os.environ.copy()
     env["LC_ALL"] = "C"
     env.pop("LANGUAGE", None)
+    def timeout():
+        if deadline is None:
+            return 60
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("git rev-parse", 0)
+        return remaining
     try:
         result = subprocess.run(["git", "-C", str(candidate), "rev-parse", "--show-toplevel"],
-                                text=True, capture_output=True, timeout=60, env=env)
+                                text=True, capture_output=True, timeout=timeout(), env=env)
         if result.returncode == 0:
             bare = subprocess.run(["git", "-C", str(candidate), "rev-parse", "--is-bare-repository"],
-                                  text=True, capture_output=True, timeout=60, env=env)
+                                  text=True, capture_output=True, timeout=timeout(), env=env)
             if bare.returncode or bare.stdout.strip() == "true":
                 return {"state": "error", "detail": (bare.stderr or "bare Git repository").strip()}
             return {"state": "git", "root": result.stdout.strip()}
@@ -1417,34 +1441,111 @@ def bounded_candidate_outcomes(values: object, omitted: object = 0) -> tuple[lis
     return rows, count
 
 
+def review_input_producer_id(node, marker) -> str | None:
+    """Producer node whose evidence a document review consumed.
+
+    The review marker's source-subject provenance names it (`route_node`); a
+    plan review without that provenance still consumed the `plan` node's
+    evidence when it depends on `plan`. Anything else has no known producer.
+    """
+    if isinstance(marker, Mapping):
+        subject = marker.get("source_subject")
+        if isinstance(subject, Mapping):
+            provenance = subject.get("provenance")
+            if isinstance(provenance, Mapping):
+                producer = provenance.get("input_producer")
+                if isinstance(producer, Mapping):
+                    route_node = producer.get("route_node")
+                    if isinstance(route_node, str) and re.fullmatch(
+                            r"[A-Za-z0-9][A-Za-z0-9._-]*", route_node):
+                        return route_node
+    depends_on = node.get("depends_on") if isinstance(node, Mapping) else None
+    if isinstance(depends_on, (list, tuple)) and "plan" in depends_on:
+        return "plan"
+    return None
+
+
+def _route_file_plan_producer(route_file: str | None, dep_id: str) -> str | None:
+    """`plan` when the route file's node `dep_id` depends on it, else None."""
+    if not route_file or not dep_id:
+        return None
+    try:
+        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(route, dict):
+        return None
+    for row in route.get("nodes", []):
+        if isinstance(row, dict) and row.get("id") == dep_id:
+            return "plan" if "plan" in (row.get("depends_on") or ()) else None
+    return None
+
+
+def _revise_author_arg(author_attempt_id: str | None) -> str:
+    """The `--author-attempt-id` value: the known attempt, else a placeholder.
+
+    `revise` refuses without this flag, so the guidance always carries it;
+    the value is filled only from an explicitly passed attempt or the calling
+    attempt's own environment, never guessed from a session label.
+    """
+    for value in (author_attempt_id, os.environ.get(ATTEMPT_DESCENDANT_ENV)):
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", value):
+            return shlex.quote(value)
+    return "<attempt that made the change>"
+
+
 def route_state_next_action(reason: str, detail: str, route_file: str | None,
-                             node, *, evidence: str | None = None) -> str:
+                             node, *, evidence: str | None = None,
+                             producer: str | None = None,
+                             author_attempt_id: str | None = None) -> str:
     """The supported next action a route-state refusal carries (13.59.3 rule 6).
 
     ``node`` may be a node dict or a bare node id string; only its id is used.
     ``detail`` is the raiser's detail string (often the dependency node id for
     `completion-marker-missing`/`completion-evidence-revised-unrecorded`).
     ``evidence``, when the caller holds the marker, fills the evidence path.
+    ``producer`` names the upstream node a changed review input belongs to
+    when the caller derived it from the review marker; `revise` targets that
+    producer, whose revision tombstones the downstream review marker.
     """
     node_id = node.get("id") if isinstance(node, Mapping) else node
     target = detail or node_id or "<node>"
     route_arg = f"--route {route_file}" if route_file else "--route <route-file>"
     evidence_arg = shlex.quote(evidence) if evidence else "<evidence-path>"
-    if reason == "completion-evidence-revised-unrecorded":
+    author_arg = _revise_author_arg(author_attempt_id)
+
+    def _revise_line(revise_target: str) -> str:
         return (
-            f"capability-route.py revise {route_arg} --node {target} "
+            f"capability-route.py revise {route_arg} --node {revise_target} "
             f"--evidence {evidence_arg} "
             "--basis <review-findings|user-direction|owner-correction> "
             "[--answers <downstream review/test verdict attempt ids>] "
             "[--direction <gate-release-id|memo-path>] [--reason <text>] "
-            "--author-attempt-id <attempt that made the change>"
+            f"--author-attempt-id {author_arg}"
         )
+
+    if reason == "completion-evidence-revised-unrecorded":
+        return _revise_line(target)
+    if reason == "review-input-content-changed":
+        # The review's input changed after its PASS: revising the producer
+        # node (not the review node) reopens the review on the new evidence.
+        # Without a confirmed producer no such revision exists — naming the
+        # review node itself always refuses — so fall through to "-".
+        if producer:
+            return _revise_line(producer)
+    if reason == "completion-marker-integrity-broken" and detail.endswith(
+            ":review-input-content-changed"):
+        dep_id = detail.split(":", 1)[0]
+        confirmed = producer or _route_file_plan_producer(route_file, dep_id)
+        if confirmed:
+            return _revise_line(confirmed)
     if reason == "completion-marker-missing":
         return (
             f"wait for node {target} to publish a completion marker, or if its "
             f"gate evidence already changed run: capability-route.py revise {route_arg} "
             f"--node {target} --evidence {evidence_arg} "
-            "--basis review-findings|user-direction|owner-correction"
+            "--basis review-findings|user-direction|owner-correction "
+            f"--author-attempt-id {author_arg}"
         )
     if reason == "completion-evidence-superseded":
         return (
@@ -1550,6 +1651,15 @@ def row_has_attempt(pipe: str, attempt_id: str) -> bool:
         return False
     metadata = parse_registry_metadata(pipe)
     return metadata.get("attempt_id") == attempt_id
+
+
+def line_may_hold(line: str, value: object) -> bool:
+    """Whether a registry line can carry ``value``, so a scan looking for it need not parse the others.
+
+    A column or a metadata value is a literal part of its line. A value that is not a string rules
+    nothing out (``None`` also matches a row without the key), and every line holds the empty string.
+    """
+    return not isinstance(value, str) or value in line
 
 
 def _cancellation_quiescence_receipt_record(
@@ -1807,6 +1917,7 @@ _NO_START_PROCESS_IDENTITY_KEYS = (
     "pgid_host",
     "launch_cgroup_b64",
     "launch_cgroup_ns",
+    "launch_user_ns",
     "group_reap_proof",
     "group_reap_pgid",
     "attempt_descendant_proof",

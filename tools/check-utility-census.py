@@ -5,8 +5,7 @@ The projected/deferred decision for a new non-test utility is made by the agent
 adding the file; enforcement lives in tools/check-adaptation-boundary.sh. That
 guard, however, is not part of every session's habitual battery, so a forgotten
 census row historically surfaced only on CI after push
-(2026-07-23 dispatch_parent_context_conformance.test.py incident — and the same
-class before it). This checker runs the SAME census membership rule in the
+(the same omission can recur). This checker runs the SAME census membership rule in the
 standard ``generate.py --check`` battery, so the acting agent is asked to record
 its judgment BEFORE push. Nothing is duplicated here: the projected lists are
 parsed from the boundary script and the deferred lists are read from

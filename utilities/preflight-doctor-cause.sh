@@ -4,7 +4,7 @@
 set -eu
 [ "$#" -eq 1 ] || exit 64
 name=$1
-exec python3 -c '
+exec "${HEARTING_PYTHON:-python3}" -c '
 import re, sys
 
 name = sys.argv[1]

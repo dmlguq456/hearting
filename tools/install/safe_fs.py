@@ -36,6 +36,11 @@ try:  # The installer also has import-only coverage on Windows.
 except ImportError:  # pragma: no cover - exercised on Windows only.
     pwd = None
 
+try:  # POSIX open-file limit; Windows has no RLIMIT_NOFILE.
+    import resource
+except ImportError:  # pragma: no cover - exercised on Windows only.
+    resource = None
+
 
 STATE_PAYLOAD_LIMIT = 8 * 1024 * 1024
 
@@ -475,6 +480,50 @@ class TargetLock:
             self._handle = None
 
 
+# Descriptors left free beside a held lock set for the work done under it
+# (snapshot copies, directory walks, subprocess pipes).
+_DESCRIPTOR_HEADROOM = 64
+
+
+def _open_descriptor_count() -> int | None:
+    for directory in ("/dev/fd", "/proc/self/fd"):
+        try:
+            return len(os.listdir(directory))
+        except OSError:
+            continue
+    return None
+
+
+def _reserve_descriptors(count: int) -> None:
+    """Raise this process's soft open-file limit so ``count`` more descriptors fit.
+
+    Every held lock keeps one descriptor open, and a runtime activation holds
+    one per owned path for all selected runtimes at once (about 250 for a full
+    install).  macOS starts processes, launchd jobs included, at a soft limit
+    of 256 under an unlimited hard limit, so the set ran out there.  The raise
+    stays within the hard limit; a refused raise leaves the limit unchanged.
+    """
+
+    if resource is None or count <= 0:
+        return
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return
+    if soft == resource.RLIM_INFINITY:
+        return
+    in_use = _open_descriptor_count()
+    wanted = (soft if in_use is None else in_use) + count + _DESCRIPTOR_HEADROOM
+    if hard != resource.RLIM_INFINITY:
+        wanted = min(wanted, hard)
+    if wanted <= soft:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    except (OSError, ValueError):
+        pass
+
+
 class TargetLocks:
     """Acquire a deterministic, duplicate-free set of target locks."""
 
@@ -488,6 +537,7 @@ class TargetLocks:
         self._stack: ExitStack | None = None
 
     def __enter__(self) -> "TargetLocks":
+        _reserve_descriptors(len(self.targets))
         stack = ExitStack()
         try:
             for target in self.targets:

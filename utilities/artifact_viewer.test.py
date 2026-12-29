@@ -3,6 +3,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import hashlib
+import json
 import contextlib
 import io
 import http.client
@@ -213,6 +214,82 @@ class ViewerTests(unittest.TestCase):
         shared.assert_called()
         self.assertEqual(shared.call_args.args[2], V.HIDDEN)
 
+    def test_completion_view_accepts_only_the_bound_verified_revision(self):
+        import artifact_producer_store
+        import artifact_lifecycle
+        import artifact_manifest
+        import artifact_manifest_copies
+        import deliverables
+        cycle, revision = 'cyc_' + 'a' * 32, 'mrev_' + 'b' * 32
+        path = '/__hearting_completion__/' + cycle + '/' + revision
+        document = {'manifest_revision_id': revision, 'cycle': {'cycle_id': cycle, 'state': 'completed'},
+                    'artifact_revisions': [{'artifact_id': 'art_' + '1' * 32, 'artifact_revision_id': 'arev_' + '2' * 32}]}
+        snapshot = artifact_lifecycle.manifest_snapshot_path(self.root, cycle, revision)
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        snapshot.write_text(json.dumps(document))
+        record = {'cycle_id': cycle, 'completion': {'revision_id': revision,
+                  'manifest_digest': artifact_manifest.manifest_digest(document)}}
+        with mock.patch.object(artifact_producer_store, 'read_cycle_record', return_value=record):
+            status, _, body = self.request(path)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['artifact_revisions'][0]['artifact_revision_id'], 'arev_' + '2' * 32)
+            self.assertEqual(self.request(path, 'HEAD')[2], b'')
+            self.assertEqual(self.request(path.replace(revision, 'mrev_' + 'c' * 32))[0], 404)
+            snapshot.write_text('{}')
+            self.assertEqual(self.request(path)[0], 404)
+            snapshot.write_text(json.dumps(document))
+            self.assertTrue(artifact_manifest_copies.pack(snapshot))
+            status, _, packed_body = self.request(path)
+            self.assertEqual((status, packed_body), (200, body))
+            artifact_manifest_copies.packed_path(snapshot).write_bytes(b'bad gzip')
+            self.assertEqual(self.request(path)[0], 404)
+            self.assertEqual(self.request('/.runtime/secret')[0], 404)
+
+    def test_completion_evidence_page_and_cli_never_link_unverified_snapshot(self):
+        import artifact_entrance
+        import artifact_lifecycle
+        import artifact_manifest
+        import artifact_producer_store
+        import deliverables
+        from types import SimpleNamespace
+        cycle, revision = 'cyc_' + 'a' * 32, 'mrev_' + 'b' * 32
+        document = {'manifest_revision_id': revision, 'cycle': {'cycle_id': cycle, 'state': 'completed'}}
+        snapshot = artifact_lifecycle.manifest_snapshot_path(self.root, cycle, revision)
+        snapshot.parent.mkdir(parents=True, exist_ok=True); snapshot.write_text(json.dumps(document))
+        record = {'cycle_id': cycle, 'completion': {'revision_id': revision,
+                  'manifest_digest': artifact_manifest.manifest_digest(document)}}
+        link = '__hearting_completion__/' + cycle + '/' + revision
+        work = {'completion_link': link, 'completion_revision_id': revision,
+                'completion_file': str(snapshot.relative_to(self.root)), 'path': str(self.root),
+                'version': {'kind': 'unknown'}, 'continuity': 'initial'}
+        row = {'id': 'art_' + '1' * 32, 'name': 'Example', 'title': 'Example', 'state': 'current',
+               'location_class': 'artifact-root', 'kind': 'design', 'version_short': None, 'works': [work],
+               'path': str(self.root), 'unit': 'folder', 'version': {'kind': 'unknown'}, 'note': None}
+        data = {'deliverables': {'deliverables': [row]}}
+        def t(key, **values):
+            return key + (' ' + ' '.join(str(v) for v in values.values()) if values else '')
+        page = artifact_entrance.render_deliverables_html(data, t)
+        self.assertNotIn('.runtime/artifact-producer', page)
+        self.assertIn('deliverables.completion_viewer_hint', page)
+        self.assertIn(revision, page)
+        (self.root / 'deliverables.html').write_text(page)
+        output = io.StringIO()
+        with (mock.patch.object(artifact_producer_store, 'read_cycle_record', return_value=record),
+              mock.patch.object(deliverables, '_match_results', return_value=[({}, row)]),
+              mock.patch.object(deliverables, '_evidence_state', side_effect=lambda root, item: item),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(self.request('/deliverables.html')[0], 200)
+            self.assertEqual(self.request('/' + link)[0], 200)
+            self.assertEqual(deliverables._show_command(self.root, SimpleNamespace(query=['Example'], json=False), t), 0)
+            self.assertIn('deliverables.completion_verified', output.getvalue())
+            self.assertNotIn(str(snapshot), output.getvalue())
+            snapshot.write_text('{"replacement": true}')
+            output.seek(0); output.truncate(0)
+            self.assertEqual(self.request('/' + link)[0], 404)
+            self.assertEqual(deliverables._show_command(self.root, SimpleNamespace(query=['Example'], json=False), t), 0)
+            self.assertIn('deliverables.completion_unavailable', output.getvalue())
+            self.assertNotIn('.runtime/artifact-producer', (self.root / 'deliverables.html').read_text())
+
     def test_viewer_imports_no_producer_modules(self):
         code = ('import sys; sys.path.insert(0, sys.argv[1]); import artifact_viewer; '
                 'bad = [m for m in ("artifact_entrance", "artifact_meta", "artifact_producer_store", '
@@ -249,7 +326,7 @@ class ProbeTests(unittest.TestCase):
     def test_default_port_is_preserved_without_opening_a_listener(self):
         resolved = mock.Mock(returncode=0, stdout='/tmp/private-viewer-root', stderr='')
         server = mock.Mock(server_address=('127.0.0.1', V.PORT))
-        server.t.side_effect = lambda key, **kw: kw['url']
+        server.t.side_effect = lambda key, **kw: kw.get('url', key)
         server.serve_forever.side_effect = KeyboardInterrupt
         selected = []
         def viewer(root, port=V.PORT):
@@ -258,11 +335,19 @@ class ProbeTests(unittest.TestCase):
         output = io.StringIO()
         with mock.patch.object(V.subprocess, 'run', return_value=resolved), \
                 mock.patch.object(V, 'ViewerServer', side_effect=viewer), \
+                mock.patch.object(V, 'own_computer', return_value=False), \
                 contextlib.redirect_stdout(output):
             self.assertEqual(V.main([]), 0)
         self.assertEqual(selected, [('/tmp/private-viewer-root', 8765)])
-        self.assertIn('http://127.0.0.1:8765/', output.getvalue())
+        self.assertEqual(output.getvalue().splitlines(), ['http://127.0.0.1:8765/', 'show.link.server_note'])
         server.server_close.assert_called_once()
+
+    def test_the_address_is_the_persons_link_only_on_their_own_computer(self):
+        say = lambda key, **kw: key + ' ' + kw.get('url', '')
+        server_lines = ['show.link.server u', 'show.link.server_note ']
+        for platform, lines in (('darwin', ['show.link.own u']), ('win32', ['show.link.own u']), ('linux', server_lines)):
+            with self.subTest(platform), mock.patch.object(V.sys, 'platform', platform):
+                self.assertEqual(V.address_lines('u', say).split('\n'), lines)
 
     def test_invalid_ports_and_help_do_not_resolve_a_root_or_open_a_listener(self):
         with mock.patch.object(V.subprocess, 'run') as resolve, mock.patch.object(V, 'ViewerServer') as listen:
@@ -306,25 +391,33 @@ class ViewerCLITests(unittest.TestCase):
         # The CLI chooses a private ephemeral port; never probe the host's 8765.
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp); root = base/'root'; root.mkdir(); other = base/'other'; other.mkdir()
-            env = dict(os.environ, AGENT_ARTIFACT_ROOT=str(root), HOME=tmp, PYTHONDONTWRITEBYTECODE='1')
-            script = str(Path(__file__).resolve().parent/'artifact_viewer.py')
-            process = subprocess.Popen([sys.executable, '-B', script, '--port', '0'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            env = dict(os.environ, AGENT_ARTIFACT_ROOT=str(root), HOME=tmp, PYTHONDONTWRITEBYTECODE='1', FLEET_NOW_LANG='en')
+            # The server's wording, whatever computer runs this test.
+            script = ('import sys; sys.path.insert(0, sys.argv.pop(1)); import artifact_viewer; sys.platform = "linux"; '
+                      'sys.exit(artifact_viewer.main(sys.argv[1:]))')
+            run = [sys.executable, '-B', '-c', script, str(Path(__file__).resolve().parent)]
+            process = subprocess.Popen(run + ['--port', '0'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
             try:
                 ready, _, _ = select.select([process.stdout], [], [], 10)
                 self.assertTrue(ready, 'viewer did not report readiness')
-                match = re.search(r'http://127\.0\.0\.1:(\d+)/', process.stdout.readline())
-                self.assertIsNotNone(match, 'viewer must print its actual loopback URL')
+                match = re.search(r'server screen only \(not on the laptop\): http://127\.0\.0\.1:(\d+)/',
+                                  process.stdout.readline())
+                self.assertIsNotNone(match, 'viewer must print its actual loopback URL, named as server-screen only')
+                self.assertIn('To hand them a page, file, or folder, run `hearting show <page|file|folder>`.',
+                              process.stdout.readline())
                 port = match.group(1)
                 self.assertGreater(int(port), 0)
-                duplicate = subprocess.run([sys.executable, '-B', script, '--port', port], capture_output=True, text=True, env=env, timeout=10)
+                duplicate = subprocess.run(run + ['--port', port], capture_output=True, text=True, env=env, timeout=10)
                 self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
-                self.assertIn('127.0.0.1:' + port, duplicate.stdout)
+                first, last = duplicate.stdout.splitlines()
+                self.assertIn('server screen only (not on the laptop): http://127.0.0.1:' + port, first)
+                self.assertTrue(last.startswith('Do not give that address to the person as a link'), last)
                 other_env = dict(env, AGENT_ARTIFACT_ROOT=str(other))
-                collision = subprocess.run([sys.executable, '-B', script, '--port', port], capture_output=True, text=True, env=other_env, timeout=10)
+                collision = subprocess.run(run + ['--port', port], capture_output=True, text=True, env=other_env, timeout=10)
                 self.assertEqual(collision.returncode, 2); self.assertIn(port, collision.stderr)
                 self.assertIn('--port 0', collision.stderr)
                 self.assertIsNone(process.poll(), 'a collision must leave the original viewer running')
-                invalid = subprocess.run([sys.executable, '-B', script, '--host'], capture_output=True, text=True, env=env, timeout=10)
+                invalid = subprocess.run(run + ['--host'], capture_output=True, text=True, env=env, timeout=10)
                 self.assertEqual(invalid.returncode, 2)
             finally:
                 process.send_signal(signal.SIGINT)

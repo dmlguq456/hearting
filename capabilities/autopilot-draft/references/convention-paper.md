@@ -31,13 +31,11 @@ Reject a paste-ready mutation when any of these signals appears:
 - It inserts experimental values verbatim into an opening or framing paragraph.
 - It adds a separate `\paragraph{...}` without a bridge to the surrounding text.
 
-Provenance (the 2026-05-19 camera-ready incident and the user's verbatim constraint) is held by the memory refs in the `mem profile 02_paper_writing_style` header (`[[feedback-paper-body-rewrite-pattern]]`); the rule above is the distilled operational form.
-
 ## Paste-ready cheatsheet contract
 
 Apply this contract when paper-mode output is a set of cards the user pastes directly into LaTeX, such as `subtype: camera-ready-paste-ready`, rather than continuous prose.
 
-Separate what the user must read from agent-only tracking metadata. The preview must make the next paste location easy to find. This contract responds to the user's original feedback: _“preview 에서 그냥 쭉 줄글로 깨진다 — 형식 자체 문제다.”_
+Separate what the user must read from agent-only tracking metadata. The preview must make the next paste location easy to find.
 
 ### 1. Keep frontmatter minimal
 
@@ -55,7 +53,7 @@ Long frontmatter renders as an unreadable block and delays access to the first a
 
 Use exactly:
 
-- One H1 title, for example `# TF-Enhancer Camera-Ready Cheatsheet v3 — Appendix + Conclusion`.
+- One H1 title, for example `# Example Paper Camera-Ready Cheatsheet v3 — Appendix + Conclusion`.
 - A two- to four-sentence overview stating scope, number of entries, and paste flow. Do not include tracking statistics.
 - One legend blockquote, localized to the artifact language, equivalent to: `> **Legend**: 🔴 mandatory · 🟡 high · 🟢 optional · ⏳ not applied / 📌 applied · audit link inline`.
 
@@ -140,7 +138,7 @@ Keep changelog details, reviewer-to-mutation mappings, dependency tables, wordin
 
 ### 10. Optimize for readability
 
-The positive principle behind the preceding constraints is the user's original instruction: _“뭐가 됐든 사용자 가독성을 고려해야 한다.”_
+The positive principle behind the preceding constraints is reader accessibility.
 
 - Break overview, rationale, and instruction prose at semantic boundaries. Split paragraphs longer than four or five sentences.
 - Split a long location into `Location` and `Paste together` lines.

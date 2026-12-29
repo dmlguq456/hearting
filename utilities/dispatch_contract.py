@@ -68,6 +68,7 @@ from hearting_gates import note_same_work_drift
 from session_identity import session_label
 from route_identity import registered_node_identity
 from governor_identity import close_witness, create_witness
+from process_row import descriptor_path, holds_exclusive_lock
 from dispatch_attempt_policy import (decide_attempt, SUBSESSION_NOTE, SUCCESS_NOTES, committed_outcome,
                                      deferred_completion, verdict_pass, success_note,
                                      DEFERRED_COMPLETION_NOTE, DEFERRED_COMPLETION_SOURCE,
@@ -102,7 +103,7 @@ from dispatch_contract_base import (  # noqa: F401
     AUTOMATIC_RECEIPTLESS_CLASSIFIER, bounded_candidate_outcomes,
     CANCELLATION_QUIESCENCE_MAX_WAIT_SECONDS, CANCELLATION_QUIESCENCE_POLL_SECONDS,
     candidate_count, candidate_detail, CANDIDATE_PAYLOAD_BYTES, CANONICAL_PARENT_TRANSPORTS,
-    canonical_repository_identity, codex_owner_network_posture, codex_standard_owner_network_enabled,
+    canonical_repository_identity, codex_standard_owner_network_enabled, codex_worker_network_posture,
     diagnose_repository_start, diagnostic_line, diagnostic_token, diff_attribution_lines,
     DispatchContractError, ELIGIBILITY, end_with_test, EXECUTION_SURFACES, FALLBACK_HOPS,
     FOREGROUND_FAILURES, FOREGROUND_OUTCOME_KEYS, FOREGROUND_OUTCOME_SOURCE,
@@ -120,7 +121,8 @@ from dispatch_contract_base import (  # noqa: F401
     REVIEW_GOVERNED_LEASE_KIND, REVIEW_GOVERNED_LEASE_NONCE_RE,
     REVIEW_OUTPUT_BINDING_SCHEMA_VERSION, REVIEW_POST_CLAIM_METADATA_KEYS,
     ReviewAdmissionCleanup, ReviewHolderDisposition, ROUTE_IDENTITY_METADATA_KEYS,
-    route_state_next_action, ROUTE_STATE_REFUSAL_REASONS, row_has_attempt, row_is_subsession,
+    review_input_producer_id, route_state_next_action, ROUTE_STATE_REFUSAL_REASONS,
+    line_may_hold, row_has_attempt, row_is_subsession,
     sealed_launch_home, SealedForegroundOutcome, SESSION_CHAIN_ID_RE,
     SOURCE_LINEAGE_ROW_FIELD_KEYS, source_lineage_row_fields, STANDARD_PLUS_INTENSITIES,
     SUBSESSION_ID_RE, SUPERVISOR_LEASE_KIND, SUPERVISOR_LEASE_NONCE_RE,
@@ -136,6 +138,7 @@ from dispatch_contract_roots import (  # noqa: F401
     launch_mismatch_annotation, LAUNCH_MISMATCH_VALUE_MAX,
     MIGRATION_ALIAS_DIGEST_PATTERN,
     MIGRATION_ALIAS_RECORD_VERSION, MIGRATION_JOURNAL_FILENAME, read_migration_journal,
+    names_restored_path, recovered_sources, RECOVERED_FILENAME, same_registry,
     resolve_completed_alias, resolve_dangling_registry, resolve_dispatch_state_root,
     resolve_global_registry, stable_state_root, state_root, validate_dispatch_log_dir,
     validate_nested_eligibility,
@@ -152,7 +155,8 @@ from dispatch_contract_process import (  # noqa: F401
     _declared_supervisor_lease_metadata, _denied_process_cgroup,
     _denied_process_outside_attempt, _detached_group_drain_receipt, _foreground_reap_receipt,
     _forked_across_uid_boundary, _in_user_manager_scope, _namespace_extinct_quiescence,
-    _open_supervisor_lease, _parent_leader_pids, _PID_NAMESPACE_LINK,
+    _open_supervisor_lease, _outside_launch_user_namespace, _outside_observer_user_namespace,
+    _parent_leader_pids, _PID_NAMESPACE_LINK,
     _portable_cleanup_receipt, _portable_teardown_receipt_digest, _post_exit_receipt_reason,
     _proc_observation, _process_group_from_scan, _PROCESS_TABLE_SCAN,
     _procfs_root_namespace_member, _recorded_launch_cgroup, _recorded_pid_namespace_state,
@@ -172,8 +176,10 @@ from dispatch_contract_process import (  # noqa: F401
     process_cgroup_namespace_identity, process_group_members, process_group_observation,
     process_identity_disposition, process_identity_is_live, process_launch_cgroup,
     process_launch_identity, process_namespace_identity, process_namespace_pids,
-    process_observation, process_start_ticks, process_state, process_table_scan_scope,
-    process_unified_cgroup, ProcessTableScan, prove_attempt_quiescence,
+    orphan_unobservable, process_environ,
+    process_observation, process_start_ticks, process_state, process_table_scan_outside,
+    process_table_scan_scope,
+    process_unified_cgroup, process_user_namespace_identity, ProcessTableScan, prove_attempt_quiescence,
     quiescence_record_scope,
     recorded_pid_namespace_state, remove_supervisor_lease, residue_live_pids,
     resolve_parent_extinction, runtime_ancestry_binding, scan_process_table,
@@ -186,6 +192,7 @@ from dispatch_contract_review import (  # noqa: F401
     review_holder_disposition, review_lease_record_digest, review_output_binding_digest,
     review_output_write_authorized, validate_review_output_binding,
 )
+from dispatch_registry_cache import registry_file_lines
 from dispatch_contract_governor import (  # noqa: F401
     _governor_json, _GOVERNOR_WITNESS_HANDLES, _governor_witness_key, _return_governor_witness,
     _validate_replica_reservation, cancel_governor_reservation, governor_refusal_fields,
@@ -253,9 +260,9 @@ from dispatch_contract_rows import (  # noqa: F401
     attempt_row_withdrawn_before_launch, close_attempt_row, close_attempt_row_if,
     close_refused_chain_rows, existing_attempt_launch_state, finishes_route, is_runtime_owner_launch,
     launch_orphan_watch, launch_reap_watch, probe_owner_supervision,
-    reconcile_attempt_terminal, reconcile_local_registry, RefusedChainClose,
+    reap_watcher_state, reconcile_attempt_terminal, reconcile_local_registry, RefusedChainClose,
     resolve_attempt_cleanup, resolve_residue_drain, resolve_terminal_conflict,
-    SupervisionProbe, terminal_attempt_never_started, workflow_completion_receipt, caller_attempt_receipt, unit_continue_receipt,
+    SupervisionProbe, terminal_attempt_never_started, unwatched_end_proven, workflow_completion_receipt, caller_attempt_receipt, unit_continue_receipt,
 )
 
 # Moved classes report the module they were defined in before the split, so
@@ -298,7 +305,10 @@ def _terminal_claim_lock_owned(lock_fd: object, jobs: str | Path | None = None) 
         if not stat.S_ISREG(info.st_mode):
             return False
         try:
-            target = os.path.realpath(os.readlink(f"/proc/self/fd/{lock_fd}"))
+            opened = descriptor_path(lock_fd)
+            if opened is None:
+                return False
+            target = os.path.realpath(opened)
             if jobs is not None:
                 expected_path = str(Path(jobs).resolve()) + ".lock"
                 if target != expected_path:
@@ -306,9 +316,12 @@ def _terminal_claim_lock_owned(lock_fd: object, jobs: str | Path | None = None) 
             elif not target.endswith("jobs.log.lock"):
                 return False
             expected = os.stat(target)
-            held = Path(f"/proc/self/fdinfo/{lock_fd}").read_text()
-            owns_write_lock = any("FLOCK" in line.split() and "WRITE" in line.split()
-                                  for line in held.splitlines() if line.startswith("lock:"))
+            if sys.platform == "darwin":
+                owns_write_lock = holds_exclusive_lock(lock_fd)
+            else:
+                held = Path(f"/proc/self/fdinfo/{lock_fd}").read_text()
+                owns_write_lock = any("FLOCK" in line.split() and "WRITE" in line.split()
+                                      for line in held.splitlines() if line.startswith("lock:"))
             return owns_write_lock and (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino)
         except (OSError, ValueError):
             return False
@@ -354,7 +367,9 @@ def ensure_terminal_claim_absent(jobs: str | Path, route_id: str,
     # fence belongs to its registered owner. Resolve that identity under the
     # caller's jobs lock instead of probing a child-named fence that cannot exist.
     identities = {owner_attempt_id}
-    for line in Path(jobs).read_text(encoding="utf-8").splitlines():
+    for line in registry_file_lines(jobs, errors="strict"):
+        if not line_may_hold(line, owner_attempt_id):
+            continue
         fields = line.split("\t")
         if len(fields) != 6:
             continue
@@ -447,9 +462,10 @@ def _commit_launch_preparation(jobs, fresh, prepared, *, parent_binding, preclai
     index, current_fields, current_meta = _launch_row(
         fresh, metadata["attempt_id"], reason=f"attempt-{phase}-row-not-unique")
     _launch_local_fences(jobs, current_meta, routes)
+    parsed = _RegistryParse()  # the two readings share almost every row
     if (_launch_row_value(current_fields) != _launch_row_value(fields)
-            or not _dependencies_kept(jobs, _launch_dependencies(lines, fields, (preclaim,), reads),
-                                      _launch_dependencies(fresh, fields, (preclaim,), reads))):
+            or not _dependencies_kept(jobs, _launch_dependencies(lines, fields, (preclaim,), reads, parsed),
+                                      _launch_dependencies(fresh, fields, (preclaim,), reads, parsed))):
         raise DispatchContractError(f"attempt-{phase}-identity-changed", metadata["attempt_id"])
     if parent_binding is not None:
         # A parent can exit while we wait for jobs.lock even when its row is
@@ -581,6 +597,8 @@ def spawn_claimed_attempt(
                 if previous not in lineage:
                     lineage.append(previous)
                 identity["owner_identity_lineage"] = "+".join(lineage)
+                if initial[3].get("launch_user_ns") != identity.get("launch_user_ns"):
+                    identity["launch_user_ns"] = ""  # no one namespace holds both leaders' descendants
             prepared = _prepare_attempt_launch(
                 jobs, attempt_id, parent_binding=parent_binding, respawn_of=respawn_of,
                 preclaim=preclaim, expected_fields=initial[2])
@@ -781,13 +799,13 @@ def claim_attempt_row(
         raise DispatchContractError("attempt-row-identity-mismatch", attempt_id)
     ensure_global_registry_writable(jobs)
     with _launch_serialization_lock(jobs, attempt_id), _launch_completion_reads() as reads:
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         parsed = _RegistryParse()
         from dispatch_replacement import replacement_row
         row, replacement = replacement_row(jobs, lines, row)
         fields = row.split("\t")
         metadata = parse_registry_metadata(fields[5])
-        existing = [list(entry[0]) for entry in parsed.rows(lines)
+        existing = [list(entry[0]) for entry in parsed.naming(lines, attempt_id)
                     if entry is not None and entry[1].get("attempt_id") == attempt_id]
         from review_input import validate_launch
         if mutation_precheck is not None:
@@ -848,14 +866,15 @@ def _commit_attempt_row(
     lock_path = Path(f"{jobs}.lock")
     with lock_path.open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
-        rows = parsed.rows(lines)
+        lines = registry_file_lines(jobs)
+        # Every look below names what it wants, so only rows carrying that text are parsed.
+        own_rows = parsed.naming(lines, attempt_id)
         # Arbitrary external callbacks have already run. Pin their input and
         # the prepared lineage, then run only fresh local census/fence checks.
         _launch_local_fences(jobs, row_metadata, cancellation_routes, registration=True)
         # A terminal writer or a legacy launcher may win during preparation.
         # Preserve idempotent False for that exact work, including close races.
-        for entry in rows:
+        for entry in own_rows:
             if entry is not None and entry[1].get("attempt_id") == attempt_id:
                 fields, metadata = entry
                 if (_immutable_attempt_identity(fields) == _immutable_attempt_identity(row_fields)
@@ -874,14 +893,14 @@ def _commit_attempt_row(
         # consumes markers. Recheck the same conflict policy at actual claim,
         # including an observation arriving after the coordinator's preview.
         if launch and row_metadata.get("session_chain_id"):
-            for entry in rows:
+            for entry in parsed.naming(lines, row_metadata["session_chain_id"]):
                 if entry is None:
                     continue
                 prior = entry[1]
                 if (prior.get("session_chain_id") == row_metadata["session_chain_id"]
                         and terminal_conflict_pending(prior)):
                     raise DispatchContractError("terminal-evidence-conflict", prior.get("attempt_id", ""))
-        for index, entry in enumerate(rows):
+        for index, entry in enumerate(own_rows):
             if entry is not None and entry[1].get("attempt_id") == attempt_id:
                 fields, metadata = list(entry[0]), entry[1]
                 validate_attempt_metadata(metadata)
@@ -910,7 +929,7 @@ def _commit_attempt_row(
                 _atomic_registry_replace(jobs, lines)
                 return True
         if exclusive_metadata:
-            for entry in rows:
+            for entry in parsed.naming(lines, *exclusive_metadata.values()):
                 if entry is None:
                     continue
                 metadata = entry[1]
@@ -921,7 +940,7 @@ def _commit_attempt_row(
             replacement_attempts = set()
             interrupted_unit_turns = set()
             taken_over = set()
-            for entry in rows:
+            for entry in parsed.naming(lines, *exclusive_live_metadata.values()):
                 if entry is None:
                     continue
                 fields, metadata = entry

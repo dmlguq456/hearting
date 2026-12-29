@@ -1,0 +1,1 @@
+../../../../../tools/memory/tests/test_worker_example_open_labels.py

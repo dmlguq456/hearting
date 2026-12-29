@@ -97,7 +97,7 @@ jobs:
             echo "Baseline: \`$BASE_TAG\`; reason: \`$REASON\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Checks already validated this exact commit. Build and test the published
+      # Checks already validated this exact commit or tree. Build and test the published
       # package below; do not repeat its source/install suites here.
       - name: Build deterministic release assets
         if: steps.plan.outputs.release == 'true'

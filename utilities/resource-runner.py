@@ -31,7 +31,7 @@ TERMINAL_STATUSES = {"succeeded", "failed"}
 # The payload runs under a tiny shell sentinel wrapper so its exit status survives
 # every observer. A detached run whose launcher, supervisor, and session are all gone
 # must still be able to prove *how* it ended; without this, "the process is not there"
-# is indistinguishable from "the process finished successfully" (2026-08-04 KWS_Net_tf).
+# is indistinguishable from "the process finished successfully".
 SENTINEL_SCRIPT = (
     '"$@"; ec=$?; '
     'printf %s "$ec" > "$AGENT_RESOURCE_SENTINEL.partial" 2>/dev/null && '
@@ -47,6 +47,22 @@ def fail(message):
     error = SystemExit(65)
     error.resource_message = message
     raise error
+
+
+def print_next_attempt(registry, run_id, route_file, node):
+    """Beside a refused start whose id already ended failed: the id the changed command starts under."""
+    try:
+        runs = json.loads(Path(registry).read_text(encoding="utf-8"))["runs"]
+        held = [key for key, row in runs.items()
+                if row.get("node") == node and row.get("route") == str(route_file)]
+        base = RETRY.fullmatch(run_id)
+        attempt = run_id in held and route_authority.next_resource_attempt(
+            runs, held, base["base"] if base else run_id)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return  # advice only: the refusal stands without it
+    if attempt:
+        print(f"resource-runner: run {run_id} ended failed and keeps its command and log; start the changed "
+              f"command as the next attempt, `--run-id {attempt}` with its own `--log`", file=sys.stderr)
 
 
 def fail_compute(reason, *, differences=(), next_action="start the resource through the existing route",
@@ -68,11 +84,16 @@ def compute_output_refusal(reason):
     return "resource-compute-output-mismatch"
 
 
-def gpu_payload_environment(environment, lease):
-    """Use the lease's exact session for GPU payloads; leave CPU paths untouched."""
-    if not lease:
-        return environment
-    return gpu_leases.launcher_session_environment(environment, owner=lease.get("owner"))
+def gpu_payload_environment(environment, lease, jobs=None):
+    """Give the payload lineage one launcher session alias.
+
+    A lease names its exact owner. Without one (a CPU payload, or one that picks its
+    own GPUs), a registered attempt still hands its route parent to the payload, its
+    GPU children, and any ssh client it starts, never its own headless session.
+    """
+    if lease:
+        return gpu_leases.launcher_session_environment(environment, owner=lease.get("owner"))
+    return gpu_leases.registered_session_environment(environment, jobs=jobs)
 
 
 def locked_update(path, fn):
@@ -138,7 +159,8 @@ def settle(registry, run_id, run, *, data=None):
         if row is None: raise ValueError("unknown run id")
         if row.get("status") in TERMINAL_STATUSES:
             return row, False
-        if row != run:
+        # A folder recorded since `run` was read (`observation --output-dir`) settles all the same.
+        if {**row, "output_dir": None} != {**run, "output_dir": None}:
             raise ValueError('resource-reservation-changed')
         row.update({"status":status,"exit_code":exit_code,"ended_at":time.time(),
                     "workflow_state":state,"failure_class":failure,
@@ -151,6 +173,30 @@ def settle(registry, run_id, run, *, data=None):
                 row.update(boot_id=boot['previous_boot_id'], boot_host=boot['boot_host'])
         return row, True
     return apply(data) if data is not None else locked_update(registry,apply)
+
+
+def record_output_dir(registry, run_id, folder):
+    """Record a running run's output folder once; the next look at the run reads it.
+
+    A relative folder is the run's own, from its `cwd` as at the start, never from where this is typed.
+    Only a running row takes it: a launch still compares its reserved row byte for byte, and an
+    ended one is closed evidence no observer reads again."""
+    named = Path(folder).expanduser()
+    def record(data):
+        row = data["runs"][run_id]
+        if not named.is_absolute() and not row.get("cwd"):
+            fail(f"run {run_id} records no working directory; give the whole path")
+        folder = str((Path(row.get("cwd") or "/") / named).resolve())
+        if not Path(folder).is_dir():
+            fail(f"output folder is not a folder here: {folder}")
+        recorded = row.get("output_dir")
+        if recorded and recorded != folder:
+            fail(f"run {run_id} already names another output folder, left unchanged: {recorded}")
+        if not recorded and row.get("status") != "running":
+            fail(f"run {run_id} is {row.get('status')}, not running; its record is left unchanged")
+        row["output_dir"] = folder
+        return {"run_id": run_id, "output_dir": folder, "recorded": not recorded}
+    return locked_update(registry, record)
 
 
 class LaunchDeferred(Exception):
@@ -679,6 +725,8 @@ def controller_argv(registry, row):
     for name in ("smoke_attestation", "config_manifest"):
         if request[name]:
             argv += ["--" + name.replace("_", "-"), request[name]]
+    if row.get("output_dir"):
+        argv += ["--output-dir", row["output_dir"]]
     if row.get("share"):
         argv += ["--share"]
     return argv + ["--", *row["command"]]
@@ -925,6 +973,10 @@ def start_verified(registry, args, route, route_file, placeholder, *,
                 settle(registry, previous['run_id'], previous, data=data)
         from route_authority import require_resource_predecessors
         if intent_only:
+            # An inherited execution already has its reservation on the
+            # origin route. Apply its execution fence before queuing another
+            # launch on the successor, even with different evidence paths.
+            require_resource_predecessors(inherited_history, placeholder, observations=captured_compute)
             sup.require_resource_intent_predecessors([*matches, *history], placeholder)
         elif captured_compute:
             require_resource_predecessors([*matches, *history], placeholder,
@@ -959,9 +1011,16 @@ def start_verified(registry, args, route, route_file, placeholder, *,
         if ledger and sup.resource_continuation_cancelled(route, ledger):
             raise ValueError("resource-parent-close-requested")
         history_pairs = sup.resource_predecessors(ledger, args.node) if ledger else []
+        inherited_history = []
         if ledger:
             known_history = {sup.resource_watch_key(armed_row) for armed_row, _ in history_pairs}
             for armed_row, row in held_history(route, jobs, args.node):
+                inherited_history.append(row)
+                # A successful preserved payload can exit while its new owner
+                # is still rechecking inputs. Keep that execution reserved for
+                # verification even when the usual live-run check has cleared.
+                if row.get("status") == "succeeded" or read_sentinel(row.get("sentinel")) == 0:
+                    raise ValueError("resource-route-body-conflict")
                 if sup.resource_watch_key(armed_row) in known_history:
                     continue
                 known_history.add(sup.resource_watch_key(armed_row))
@@ -1065,7 +1124,7 @@ def start_verified(registry, args, route, route_file, placeholder, *,
         environment.update(gpu_env)
         environment.update(HEARTING_RESOURCE_RUN_ID=args.run_id, HEARTING_RESOURCE_REGISTRY=str(registry.resolve()))
         environment.update(AGENT_RESOURCE_SENTINEL=str(sentinel), AGENT_RESOURCE_LAUNCH_FD=str(wait_read))
-        environment = gpu_payload_environment(environment, gpu_lease)
+        environment = gpu_payload_environment(environment, gpu_lease, jobs=jobs)
         try:
             with open(log, "ab", buffering=0) as output:
                 proc = end_with_test(subprocess.Popen(launch_argv, cwd=placeholder["cwd"], env=environment,
@@ -1187,9 +1246,9 @@ def sealed_compute_command(command):
             index += 1
             if index >= separator:
                 return None
-        elif part.startswith("--name="):
+        elif part.startswith(("--name=", "--output-dir=")):
             pass
-        elif part == "--name":
+        elif part in {"--name", "--output-dir"}:
             index += 1
             if index >= separator:
                 return None
@@ -1216,6 +1275,30 @@ def _write_scope_root(base, pattern):
             break
         parts.append(part)
     return (Path(base).joinpath(*parts) if parts else None)
+
+
+def _written_during(root, started, ended):
+    """Whether a file at or below `root` is dated within the run; one that cannot be read may be.
+
+    A linked folder is looked into as well, each folder once, so links that loop end."""
+    seen = set()
+
+    def unreadable(error):
+        raise error
+    try:
+        if not root.is_dir():
+            return root.exists() and started <= root.stat().st_mtime <= ended
+        for folder, below, names in os.walk(root, onerror=unreadable, followlinks=True):
+            info = os.stat(folder)
+            if (info.st_dev, info.st_ino) in seen:
+                below.clear()
+                continue
+            seen.add((info.st_dev, info.st_ino))
+            if any(started <= (Path(folder) / name).stat().st_mtime <= ended for name in names):
+                return True
+        return False
+    except OSError:
+        return True
 
 
 def _instant(value):
@@ -1355,10 +1438,10 @@ def route_direct_compute_candidate(COMPUTE, config, compute_run_id, route, route
     # run of an earlier stage (a smoke run of the same route), not this node's.
     # Unreadable times are only recorded.
     try:
-        started = _instant(json.loads((run_dir / "launch-receipt.json").read_text(
-            encoding="utf-8")).get("started_at"))
+        receipt = json.loads((run_dir / "launch-receipt.json").read_text(encoding="utf-8"))
+        started, ended = _instant(receipt.get("started_at")), _instant(receipt.get("ended_at"))
     except (OSError, ValueError, AttributeError):
-        started = None
+        started = ended = None
     ready = {dependency: _first_completed_at(completion_root, dependency)
              for dependency in node.get("depends_on") or []}
     ready = {dependency: moment for dependency, moment in ready.items() if moment is not None}
@@ -1371,12 +1454,24 @@ def route_direct_compute_candidate(COMPUTE, config, compute_run_id, route, route
                          "so it is an earlier stage's run; give the run started for this node"))
     tokens = _command_path_tokens(meta.get("command"))
 
+    def scope_roots(candidate):
+        return [root.resolve(strict=False) for root in
+                (_write_scope_root(output_dir, item) for item in candidate.get("write_scope") or [])
+                if root is not None]
+
     def writes_into(candidate):
-        roots = [root.resolve(strict=False) for root in
-                 (_write_scope_root(output_dir, item) for item in candidate.get("write_scope") or [])
-                 if root is not None]
-        return any(token == root or token.is_relative_to(root) for token in tokens for root in roots)
-    others = [item["id"] for item in nodes if item is not node and writes_into(item)]
+        return any(token == root or token.is_relative_to(root)
+                   for token in tokens for root in scope_roots(candidate))
+
+    def only_read(candidate):
+        # An evaluation names the training's checkpoint and writes outside the cycle. A stage this node
+        # builds on, finished before the run started and with nothing in it from the run, was only read.
+        finished = _first_completed_at(completion_root, candidate["id"])
+        return (candidate["id"] in ancestors and None not in (started, finished) and finished <= started
+                and not any(_written_during(root, started, ended or float("inf")) for root in scope_roots(candidate)))
+    from review_source_subject import _ancestor_ids
+    ancestors = _ancestor_ids(route, node)
+    others = [item["id"] for item in nodes if item is not node and writes_into(item) and not only_read(item)]
     if others and not writes_into(node):
         fail_compute("resource-compute-binding-conflict", differences=[
             {"field": "compute-run.command", "expected": f"a run of {node['id']}",
@@ -2310,6 +2405,35 @@ def read_smoke_attestation(launch_inputs):
     return data
 
 
+def current_smoke_matches_launch(row, evidence):
+    """Verify the current attestation and compare it to the launch-bound proof."""
+    from dispatch_resource_wait import supervisor
+
+    launch = row.get("launch_request") or {}
+    current = read_smoke_attestation({
+        "smoke_attestation": evidence["path"],
+        "smoke_attestation_sha256": evidence["sha256"],
+    })
+    if current is None or not launch.get("smoke_attestation_sha256"):
+        return False
+    smoke = supervisor()._load_module("resource_smoke_attestation", "tools/smoke-attestation.py")
+    smoke.verify(current)
+    manifest = launch.get("config_manifest")
+    manifest_digest = launch.get("config_manifest_sha256")
+    if (manifest or manifest_digest) and (
+            not manifest or hashlib.sha256(Path(manifest).read_bytes()).hexdigest() != manifest_digest):
+        return False
+    if evidence["sha256"] == launch["smoke_attestation_sha256"]:
+        return True
+    original = read_smoke_attestation(launch)
+    if original is None:
+        return False
+    smoke.verify(original)
+    unsigned = {"executed_at", "attestation_hash"}
+    return ({key: value for key, value in original.items() if key not in unsigned}
+            == {key: value for key, value in current.items() if key not in unsigned})
+
+
 def verify_smoke_execution_environment(attestation, command, cwd, *, environ, operation):
     """Bind smoke inputs to the environment the payload will actually receive."""
     if attestation is None:
@@ -2360,6 +2484,26 @@ def settle_queued_validation_failure(controller, error):
             publish_verified_run(controller.registry, expected["run_id"], expected, failed)
         sup._evaluate(route, ledger, armed, [])
         return failed
+
+
+def check_sealed_manifest_attestation(manifest, attestation):
+    """The sealed manifest against the smoke attestation, in the runner's own order.
+
+    Raises ValueError carrying the refusal text `main` prints through `fail`
+    (exit 65); the start guidance catches it to tell a match from a mismatch
+    without leaving its own process. `attestation` is the parsed smoke document,
+    or None when there is none to compare (the manifest then stands alone).
+    """
+    if attestation is not None and attestation.get("config_sha256") != manifest.get("snapshot_sha256"):
+        raise ValueError("config provenance does not match smoke attestation")
+    if attestation is not None and attestation.get("config_source_sha256") != manifest.get("source_sha256"):
+        raise ValueError("config source provenance does not match smoke attestation")
+    try:
+        attested_source = Path(attestation.get("config_source_path", "")).resolve(strict=False) if attestation else None
+    except (OSError, ValueError):
+        attested_source = None
+    if attestation is not None and attested_source != Path(manifest["source_path"]).resolve(strict=False):
+        raise ValueError("config source path does not match smoke attestation")
 
 
 def main(argv=None, *, controller=None):
@@ -2551,12 +2695,15 @@ def _main(argv=None, *, controller=None):
         a.add_argument("--parent-attempt-id",help="registered headless attempt that owns this resource child")
         a.add_argument("--jobs", help="canonical dispatch registry for the existing continuation")
         a.add_argument("--share", action="store_true", help="Allow intentional GPU sharing")
+        if command_name == "start":
+            a.add_argument("--output-dir", help="folder that will directly hold this run's tensorboard/, logs/epochs.jsonl or progress.json; there or not yet")
         a.add_argument("command",nargs=argparse.REMAINDER)
     for name in ("status","stop","tail","reap"):
         x=s.add_parser(name); x.add_argument("--run-id",required=True)
     observation_cmd=s.add_parser("observation", help="read a run's stable public observation record")
     observation_cmd.add_argument("--run-id",required=True)
     observation_cmd.add_argument("--json",action="store_true",required=True)
+    observation_cmd.add_argument("--output-dir",help="record this folder once on a running run that names none")
     s.add_parser("list")
     index_cmd=s.add_parser("index"); index_cmd.add_argument("--registry",required=True)
     args=p.parse_args(raw_argv)
@@ -2605,14 +2752,17 @@ def _main(argv=None, *, controller=None):
         if args.cmd == "observe":
             start_observer(registry, args, route, route_file, command)
             return
+        import resource_progress
+        output_dir = None if args.output_dir == resource_progress.OUTPUT_FOLDER_PLACE else args.output_dir
+        output_dir = output_dir or node.get("output_dir")
+        output_dir = str((cwd / Path(output_dir).expanduser()).resolve(strict=False)) if output_dir else None
         # One note, never a refusal, when the run declares no progress file or output folder
         # its notices could read (BC-AMI-CHILD-FAIL-NO-WAKE-1111 observation 3).
-        import resource_progress
         note = resource_progress.declaration_note({
             "command": list(command), "cwd": str(cwd), "route": str(route_file), "node": args.node,
             "log": str(Path(args.log).resolve()),
             "observation": node.get("observation") if isinstance(node.get("observation"), dict) else None,
-            "output_dir": node.get("output_dir")})
+            "output_dir": output_dir})
         if note:
             print(note, file=sys.stderr)
         resume = RESOURCE_RESUME.route_selected(route) and node.get("resource_policy") == "verified-resume"
@@ -2650,16 +2800,10 @@ def _main(argv=None, *, controller=None):
                 if not (m and m["base"] == manifest_run_id):
                     fail("run id does not match sealed manifest")
             attestation = json.loads(Path(args.smoke_attestation).read_text()) if args.smoke_attestation else None
-            if attestation is not None and attestation.get("config_sha256") != manifest.get("snapshot_sha256"):
-                fail("config provenance does not match smoke attestation")
-            if attestation is not None and attestation.get("config_source_sha256") != manifest.get("source_sha256"):
-                fail("config source provenance does not match smoke attestation")
             try:
-                attested_source = Path(attestation.get("config_source_path", "")).resolve(strict=False) if attestation else None
-            except (OSError, ValueError):
-                attested_source = None
-            if attestation is not None and attested_source != Path(manifest["source_path"]).resolve(strict=False):
-                fail("config source path does not match smoke attestation")
+                check_sealed_manifest_attestation(manifest, attestation)
+            except ValueError as exc:
+                fail(str(exc))
             provenance = {"config_ref": manifest["config_ref"], "config_sha256": manifest["snapshot_sha256"],
                           "source_commit": manifest["source_commit"], "source_dirty": manifest["source_dirty"],
                           "source_git_state": manifest.get("source_git_state", "unknown-no-git"),
@@ -2687,6 +2831,8 @@ def _main(argv=None, *, controller=None):
                      "workflow_state":"READY","started_at":time.time()}
         if args.share:
             placeholder["share"] = True
+        if output_dir:
+            placeholder["output_dir"] = output_dir
         try:
             attestation = read_smoke_attestation(launch_inputs or {})
             payload_environ, payload_prefix = RESOURCE_ENV.smoke_payload_environment(
@@ -2722,8 +2868,13 @@ def _main(argv=None, *, controller=None):
         if controller is not None and (not owner_wait or owner_wait.get("launch_scope") != "codex-owner-controller"):
             fail("resource-controller-scope-invalid")
         if resume or owner_wait:
-            start_verified(registry, args, route, route_file, placeholder, controller=controller,
-                           launch_inputs=launch_inputs)
+            try:
+                start_verified(registry, args, route, route_file, placeholder, controller=controller,
+                               launch_inputs=launch_inputs)
+            except ValueError as error:
+                if str(error) == "resource-route-body-conflict":
+                    print_next_attempt(registry, args.run_id, route_file, args.node)
+                raise
             return
         def reserve(data):
             if args.run_id in data["runs"]: raise ValueError("run id already exists")
@@ -2753,7 +2904,7 @@ def _main(argv=None, *, controller=None):
         environment={**os.environ,**progress_environment(placeholder),"AGENT_RESOURCE_SENTINEL":str(sentinel),
                      "HEARTING_RESOURCE_RUN_ID": args.run_id, "HEARTING_RESOURCE_REGISTRY": str(registry.resolve()),
                      "HEARTING_GPU_LEASE_RELEASE": "", **gpu_env, "AGENT_RESOURCE_LAUNCH_FD": str(wait_read)}
-        environment = gpu_payload_environment(environment, gpu_lease)
+        environment = gpu_payload_environment(environment, gpu_lease, jobs=args.jobs)
         out=open(log,"ab",buffering=0)
         try:
             proc=end_with_test(subprocess.Popen(launch_argv,cwd=cwd,env=environment,pass_fds=(wait_read,),stdout=out,stderr=subprocess.STDOUT,start_new_session=True))
@@ -2789,6 +2940,8 @@ def _main(argv=None, *, controller=None):
                 run.update(gpu_lease=gpu_lease, gpus=",".join(gpu_lease["gpus"]))
             if args.share:
                 run["share"] = True
+            if output_dir:
+                run["output_dir"] = output_dir
             locked_update(registry,add)
             os.write(release, b"start\n")
         except Exception:
@@ -2813,6 +2966,9 @@ def _main(argv=None, *, controller=None):
         print(json.dumps(rows,sort_keys=True)); return
     run=data["runs"].get(args.run_id)
     if not run: fail("unknown run id")
+    if args.cmd=="observation" and args.output_dir:
+        print(json.dumps(record_output_dir(registry,args.run_id,args.output_dir),ensure_ascii=False,sort_keys=True))
+        return
     if args.cmd=="observation":
         root=run.get("artifact_root") or os.environ.get("AGENT_ARTIFACT_ROOT")
         if root:

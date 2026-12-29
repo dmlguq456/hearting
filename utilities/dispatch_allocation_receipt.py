@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dispatch_allocation import effective_harness_weights, inert_allocation_keys  # noqa: E402
+from dispatch_allocation import effective_harness_weights, inert_allocation_keys, reason_codes  # noqa: E402
 from dispatch_contract import resolve_agent_home as _resolve_agent_home  # noqa: E402
 from dispatch_contract import resolve_dispatch_state_root as _resolve_dispatch_state_root  # noqa: E402
 
@@ -75,6 +75,9 @@ def _policy_fields(allocation) -> dict:
     fields["harness_weights"] = dict(weights) if isinstance(weights, dict) else None
     field_weights = allocation.get("field_weights")
     fields["field_weights"] = dict(field_weights) if isinstance(field_weights, dict) else None
+    kind_lean = allocation.get("kind_lean")
+    if isinstance(kind_lean, dict):  # only a route of a kind: other rows keep their keys
+        fields["kind_lean"] = dict(kind_lean)
     fields["inert_keys"] = inert_allocation_keys(allocation)
     return fields
 
@@ -153,8 +156,13 @@ def record_allocation_receipt(
     field=None,
     agent_home=None,
     jobs=None,
+    reason=None,
 ):
     """Append one receipt row; returns ``{"path", "event_id"}`` or ``None``.
+
+    `reason` is the choosing path's own reason (`dispatch_allocation.REASON_CODES`):
+    its codes sit beside `child_harness` and its facts beside them; a path that
+    names none leaves both null.
 
     Every failure is swallowed on purpose (same contract as the degradation
     ledger): the receipt is evidence about a launch, never a gate on it.
@@ -177,6 +185,9 @@ def record_allocation_receipt(
             "slug": slug,
             "unit": unit,
             "child_harness": child_harness,
+            "reason": reason_codes(reason) or None,
+            "reason_facts": (reason.get("facts") or None) if isinstance(reason, dict) and reason_codes(reason)
+            else None,
             "fallback_hop": fallback_hop,
             "preferred": preferred,
             "rank": list(rank) if rank else None,
@@ -282,7 +293,8 @@ def format_row(row: dict) -> str:
     line = (
         f"{ts} {row.get('route_id') or '-'} {row.get('route_node') or '-'} "
         f"unit={row.get('unit') or '-'} d={row.get('dispatch_depth')} "
-        f"child={row.get('child_harness')} hop={row.get('fallback_hop') or '-'} "
+        f"child={row.get('child_harness')} why={'+'.join(row.get('reason') or []) or 'none'} "
+        f"hop={row.get('fallback_hop') or '-'} "
         f"strategy={row.get('strategy') or '-'} preferred={row.get('preferred') or '-'} "
         f"honored={'-' if honored is None else int(honored)} "
         f"rank={'>'.join(row.get('rank') or []) or '-'} "
@@ -291,6 +303,9 @@ def format_row(row: dict) -> str:
         f"attempt={row.get('attempt_id') or '-'} event={row.get('event_id')} "
         f"{_field_segment(row)}"
     )
+    lean = row.get("kind_lean")
+    if isinstance(lean, dict) and lean.get("kind"):
+        line += f" kind={lean['kind']} lean=" + "|".join(f"{c}:{lean[c]}" for c in ("owner", "worker") if c in lean)
     raw = _fmt_map(row.get("capacity_raw_headroom") or {})
     if raw != "-":
         line += f" raw={raw}"
@@ -301,6 +316,7 @@ def summarize(rows: list[dict]) -> dict:
     by_harness: dict[str, int] = {}
     by_unit: dict[str, dict[str, int]] = {}
     by_strategy: dict[str, int] = {}
+    by_reason: dict[str, dict[str, int]] = {}
     honored = {"yes": 0, "no": 0, "n/a": 0}
     inert_rows = 0
     for row in rows:
@@ -310,6 +326,8 @@ def summarize(rows: list[dict]) -> dict:
         by_unit.setdefault(unit, {})[harness] = by_unit.setdefault(unit, {}).get(harness, 0) + 1
         strategy = row.get("strategy") or "-"
         by_strategy[strategy] = by_strategy.get(strategy, 0) + 1
+        why = "+".join(row.get("reason") or []) or "none"
+        by_reason.setdefault(why, {})[harness] = by_reason.setdefault(why, {}).get(harness, 0) + 1
         value = row.get("preferred_honored")
         honored["n/a" if value is None else ("yes" if value else "no")] += 1
         if row.get("inert_keys"):
@@ -319,6 +337,7 @@ def summarize(rows: list[dict]) -> dict:
         "by_harness": by_harness,
         "by_unit": by_unit,
         "by_strategy": by_strategy,
+        "by_reason": by_reason,
         "preferred_honored": honored,
         "rows_with_inert_keys": inert_rows,
     }
@@ -351,6 +370,8 @@ def main(argv=None) -> int:
     print(f"rows_with_inert_keys={summary['rows_with_inert_keys']}")
     for unit, cells in sorted(summary["by_unit"].items()):
         print(f"unit.{unit}=" + ",".join(f"{k}:{v}" for k, v in sorted(cells.items())))
+    for why, cells in sorted(summary["by_reason"].items()):
+        print(f"reason.{why}=" + ",".join(f"{k}:{v}" for k, v in sorted(cells.items())))
     return 0
 
 

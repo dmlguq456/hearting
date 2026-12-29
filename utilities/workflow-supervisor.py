@@ -9,9 +9,8 @@ declared next stage may start yet.
 Advance requires four independent proofs about the predecessor — exact process
 identity, a terminal result, a sentinel or typed terminal handoff, and the declared
 output artifacts — and it is claimed exactly once through the filesystem. Anything
-missing is a refusal, not an assumption: the 2026-08-04 KWS_Net_tf run finished
-training and nothing owned what came next, so "the process is gone" must never be
-read as "the stage succeeded".
+missing is a refusal, not an assumption: a process disappearing must never be
+read as proof that the stage succeeded.
 
   workflow-supervisor.py arm     --route R --node N --predecessor-kind resource|registered ...
   workflow-supervisor.py poll    --route R
@@ -38,6 +37,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -459,7 +459,11 @@ def resource_watch_expired(ledger, armed, row):
 
 def recover_resource_watches(route, jobs):
     ledger = ledger_for(route, jobs)
+    # Normal owner start still has earlier work to resume when an inherited
+    # resource sits behind the continuation boundary.
     return [result for armed in read_resource_watches(ledger)
+            if (armed.get("route_id") == route["route_id"]
+                or route.get("resume_from_node") == armed.get("node"))
             if (result := reattach_resource_watch(route, ledger, armed)) is not None]
 
 
@@ -504,7 +508,7 @@ def resume_recovered_resource_owner(route, ledger):
                 submitted = INPUT.submit(armed["jobs"], owner,
                     f"The recovered resource watch proved {node} completed successfully for run {row['run_id']}. "
                     "Continue the same sealed route from its resource completion marker and pending successors. "
-                    "Preserve this run; do not launch its payload again.", request_id=request)
+                    "Preserve this run; do not launch its payload again.", request_id=request, runtime_notice=True)
                 if submitted.get("retained"):
                     # No parent SID injection or second resume scheduler here.
                     # The existing carrier claims this notice and owns continuation.
@@ -826,17 +830,17 @@ def _registry_rows(jobs_path):
         raw = Path(jobs_path).read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise SupervisorError(f"jobs registry unreadable: {exc}") from exc
-    rows = []
-    for line in raw.splitlines():
-        fields = line.split("\t")
-        if len(fields) != 6:
-            continue
-        metadata = dict(
-            part.split("=", 1) for part in fields[5].split(",") if "=" in part
-        )
-        rows.append({"time": fields[0], "status": fields[1], "repo": fields[2],
-                     "worktree": fields[3], "slug": fields[4], "meta": metadata})
-    return rows
+    return [row for row in map(_registry_row, raw.splitlines()) if row is not None]
+
+
+def _registry_row(line):
+    """One registry line as a row, or None."""
+    fields = line.split("\t")
+    if len(fields) != 6:
+        return None
+    metadata = dict(part.split("=", 1) for part in fields[5].split(",") if "=" in part)
+    return {"time": fields[0], "status": fields[1], "repo": fields[2],
+            "worktree": fields[3], "slug": fields[4], "meta": metadata}
 
 
 def registered_evidence(armed):
@@ -1191,9 +1195,11 @@ def _start_successor(armed, successor, key):
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
         handle = open(log_path, "ab", buffering=0)
         stdout = handle
+    from parent_next_directive import RUNTIME_READER_ENV
     try:
         environment = {
             **os.environ,
+            RUNTIME_READER_ENV: "1",
             "AGENT_WORKFLOW_ROUTE_ID": armed["route_id"],
             "AGENT_WORKFLOW_NODE": successor,
             "AGENT_WORKFLOW_CLAIM": key,
@@ -2111,6 +2117,7 @@ def reconcile_resource_artifacts(route, ledger, owner_attempt_id, jobs, *, termi
     """
     import dispatch_resource_wait as OWNER_RESOURCE
     import resource_failure_resolution
+    from dispatch_contract_gates import inherited_resource_prerequisites_current, inherited_resource_refusal_detail
     compute_observations = compute_observations or {}
     resource_failure_resolution.reconcile(route, ledger,
         terminal_gates if terminal_gates is not None else
@@ -2138,11 +2145,15 @@ def reconcile_resource_artifacts(route, ledger, owner_attempt_id, jobs, *, termi
             except (OSError, ValueError, KeyError, TypeError) as error:
                 raise WS.WorkflowStateError(f"resource-operation-unsettled:{node}:{armed.get('predecessor_id')}") from error
             owner = row.get("owner_wait") or {}
-            if OWNER_RESOURCE.current_responsibility(
+            holder = OWNER_RESOURCE.current_responsibility(
                     row, route=route, owner_attempt_id=owner_attempt_id,
                     session_id=owner.get("session_id"), jobs=str(jobs),
-                    historical=True) is None:
+                    historical=True)
+            if holder is None:
                 raise WS.WorkflowStateError(f"resource-operation-owner-unsettled:{node}:{row.get('run_id')}")
+            if not inherited_resource_prerequisites_current(route, WS.route_node(route, node), row, jobs, holder):
+                raise WS.WorkflowStateError(f"resource-owner-prerequisites-unverified:{node}"
+                    + inherited_resource_refusal_detail(route, WS.route_node(route, node), row, jobs, holder))
             execution = row.get("execution") if isinstance(row, dict) else None
             if isinstance(execution, dict) and execution.get("kind") == "compute-hosts":
                 if (not isinstance(captured, dict) or captured.get("armed") != armed
@@ -2241,6 +2252,8 @@ def reconcile_resource_artifacts(route, ledger, owner_attempt_id, jobs, *, termi
                     or armed.get("route_hash") != origin.get("route_hash")
                     or armed.get("route_file") != origin.get("route_file")
                     or not OWNER_RESOURCE.resource_binding_matches(armed, row)
+                    or not inherited_resource_prerequisites_current(
+                        route, WS.route_node(route, node), row, jobs, responsibility)
                     or not current_artifacts.get("checked") or current_artifacts.get("missing")):
                 continue
         except (OSError, ValueError, KeyError, TypeError):
@@ -2423,6 +2436,7 @@ def _admit_owner_resource_aggregate(route, ledger, successor, jobs, owner_attemp
     """Check every current operation before the node's one existing successor claim."""
     import dispatch_owner_input as INPUT
     import route_authority as AUTHORITY
+    from dispatch_contract_gates import inherited_resource_prerequisites_current, inherited_resource_refusal_detail
     expected = {resource_watch_key(row): row for row in initial_watches}
     preobserved = {}
     for armed in initial_watches:
@@ -2545,6 +2559,13 @@ def _admit_owner_resource_aggregate(route, ledger, successor, jobs, owner_attemp
                     or any(_checked_resource_row(w, observed) != resource
                            for w, resource, observed, _output, _artifacts in rows)):
                 raise SupervisorError("resource-evidence-changed")
+            resource_node = WS.route_node(route, node)
+            from dispatch_resource_wait import resource_holder
+            for _, row, *_ in rows:
+                if not inherited_resource_prerequisites_current(
+                        route, resource_node, row, jobs, resource_holder(row)):
+                    raise SupervisorError("resource-owner-prerequisites-unverified:" + node
+                        + inherited_resource_refusal_detail(route, resource_node, row, jobs, resource_holder(row)))
             if stage.get("state") == "STAGE_SUCCEEDED":
                 prior = stage.get("evidence") or {}
                 if prior.get("resource_operations_sha256") != aggregate_sha:
@@ -2575,8 +2596,22 @@ def admit_owner_successor_start(route, successor, jobs, owner_attempt_id, owner_
         raise SupervisorError("resource-successor-route-node-missing")
     import dispatch_owner_input as INPUT
     import dispatch_resource_wait as OWNER_RESOURCE
+    from dispatch_contract_gates import inherited_resource_prerequisites_current, inherited_resource_refusal_detail
     ledger = ledger_for(route, str(jobs))
     resource_nodes = set(route_node.get("depends_on") or [])
+    for predecessor in resource_nodes:
+        if (WS.route_node(route, predecessor) or {}).get("kind") != "resource-runner":
+            continue
+        try:
+            for armed, row in OWNER_RESOURCE.held_watches(route, str(Path(jobs).resolve()), predecessor):
+                if successor not in (armed.get("successors") or []):
+                    continue
+                holder = OWNER_RESOURCE.resource_holder(row)
+                if not _owner_input_is_current(route, armed, row, owner_attempt_id, owner_session_id):
+                    raise SupervisorError("resource-owner-input-unavailable")
+                inherit_resource_watch(route, ledger, armed, holder)
+        except OWNER_RESOURCE.HolderUnobserved as error:
+            raise SupervisorError(str(error)) from error
     initial_resources = [row for row in read_resource_watches(ledger)
         if row.get("node") in resource_nodes and successor in (row.get("successors") or [])]
     by_node = {}
@@ -2702,6 +2737,11 @@ def admit_owner_successor_start(route, successor, jobs, owner_attempt_id, owner_
                     if not _owner_input_matches_locked(
                             route, armed, row, owner_attempt_id, owner_session_id, value, INPUT):
                         raise SupervisorError("resource-owner-input-unavailable")
+                    if not inherited_resource_prerequisites_current(
+                            route, WS.route_node(route, predecessor), row, jobs, responsibility):
+                        raise SupervisorError("resource-owner-prerequisites-unverified:" + predecessor
+                            + inherited_resource_refusal_detail(
+                                route, WS.route_node(route, predecessor), row, jobs, responsibility))
                     if stage.get("state") == "STAGE_SUCCEEDED":
                         if not is_compute:
                             current = resource_evidence(armed)
@@ -3106,6 +3146,31 @@ def cmd_watch(args):
     return 0
 
 
+def _sync_frame_gate_question(ledger, gate, jobs):
+    """Publish or retire the observer's exact frame gate while the transition lock is held."""
+    if gate != "frame-review":
+        return
+    try:
+        import human_gate_observation as observation
+        import human_wait_state as waits
+
+        resolution = WS.human_gate_resolution(ledger.journal(), gate)
+        item_id = observation.gate_wait_id(ledger.route_id, gate, resolution["raised_at"])
+        if not item_id:
+            return
+        if resolution["status"] == "blocked":
+            liveness = observation._session_liveness_probe()
+            result = observation.read_answer_waits(jobs_paths=(jobs or default_jobs_path(),), only_id=item_id,
+                                                   owner_liveness=liveness)
+            waits.publish_registered_waits([
+                row for row in result["items"] if row["id"] == item_id and row["route_hash"] == ledger.route_hash],
+                owner_liveness=liveness)
+        else:
+            waits._settle_published_wait(item_id)
+    except Exception:  # The normal collection can still see the committed transition.
+        pass
+
+
 def cmd_gate(args):
     route = load_route(args.route)
     ledger = ledger_for(route, getattr(args, "jobs", None))
@@ -3154,6 +3219,7 @@ def cmd_gate(args):
                                                            "released_by": released_by,
                                                            "actor_kind": actor_kind},
                                       actor="gate")
+            _sync_frame_gate_question(ledger, args.gate, args.jobs)
             record_gate_release(route, args.route, gate=args.gate, decision="proceed",
                                 released_by=released_by, actor_kind=actor_kind)
             retired = retire_gate_delivery(route, args.gate, args.jobs)
@@ -3183,6 +3249,7 @@ def cmd_gate(args):
                 # exists to remove. Converge on the raise already made, and hand
                 # back the same payload a first raise gets (review round 1, minor 7).
                 current = WS.human_gate_resolution(ledger.journal(), args.gate)
+                _sync_frame_gate_question(ledger, args.gate, args.jobs)
                 payload.update(existing_gate_delivery(route, args.gate, args.jobs))
                 payload.update({"action": "blocked",
                                 "interview": current["interview"],
@@ -3278,6 +3345,7 @@ def cmd_gate(args):
                 if created:
                     _rollback_gate_delivery(record_path)
                 raise
+            _sync_frame_gate_question(ledger, args.gate, jobs_path)
             payload.update({"delivery": str(record_path) if record_path else None, "delivery_created": created,
                             "interview": interview is not None,
                             "questions": len(interview.get("questions") or []) if interview is not None else 0,
@@ -4066,8 +4134,10 @@ def start_owner_continuation(route_path, jobs):
     """Run the shared resume handle once. Tests replace this function."""
     argv = [sys.executable, str(ROOT / "utilities/capability-route.py"), "start",
             "--route", str(Path(route_path).resolve()), "--jobs", str(jobs)]
+    from parent_next_directive import RUNTIME_READER_ENV
     completed = subprocess.run(argv, text=True, capture_output=True, check=False,
-                               timeout=OWNER_CONTINUATION_TIMEOUT_SECONDS)
+                               timeout=OWNER_CONTINUATION_TIMEOUT_SECONDS,
+                               env={**os.environ, RUNTIME_READER_ENV: "1"})
     lines = [line for line in completed.stdout.splitlines() if line.strip()]
     return completed.returncode, (json.loads(lines[-1]) if lines else {})
 
@@ -4243,6 +4313,7 @@ def cmd_release(args):
             receipt = selected_release_receipt(
                 route, args.route, ledger, args.gate, args.decision, binding, resolution)
             if receipt is not None:
+                _sync_frame_gate_question(ledger, args.gate, args.jobs)
                 print(json.dumps(receipt, sort_keys=True))
                 return 0
         if cancelled_mutation(route, ledger):
@@ -4285,6 +4356,7 @@ def cmd_release(args):
                           "answers": answers, **binding_evidence},
                 actor="release",
             )
+            _sync_frame_gate_question(ledger, args.gate, args.jobs)
             successors = WS.route_successors(route, node_id)
             # No armed record exists for a human-gate node (cmd_arm governs only
             # supervised/monitor continuations), so the successor start is always
@@ -4317,6 +4389,7 @@ def cmd_release(args):
                           "answers": answers, **binding_evidence},
                 actor="release",
             )
+            _sync_frame_gate_question(ledger, args.gate, args.jobs)
             if not inline_gate:
                 ledger.set_workflow_state(
                     "FAILED_RETRYABLE",
@@ -4336,6 +4409,7 @@ def cmd_release(args):
                           "abandon_reason": "operator-decision", **binding_evidence},
                 actor="release",
             )
+            _sync_frame_gate_question(ledger, args.gate, args.jobs)
             payload = {"gate": args.gate, "decision": "stop", "node": node_id,
                       "workflow_state": ledger.state()["workflow_state"]}
         else:
@@ -4645,24 +4719,26 @@ def _stage_projection(route, node_states):
     return running, next_stage
 
 
-def _closed_terminal_projection(route, route_file, gates, node_states, claims):
+def _status_outcome(route, route_file):
+    from capability_route_close import outcome_path
+    try:
+        outcome = json.loads(outcome_path(route_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if (isinstance(outcome, dict) and outcome.get("route_id") == route.get("route_id")
+            and outcome.get("route_hash") == route.get("route_hash")):
+        return outcome
+    return {}
+
+
+def _closed_terminal_projection(outcome, gates, node_states):
     """Read-only proof that a closed route's exact terminal gate is current."""
-    if not route_file or not gates:
+    if not gates or outcome.get("terminal_gate_proven") is not True:
         return False
     if any(str(row.get("state", "")).startswith("FAILED")
            or row.get("state") == "RUNNING" for row in node_states.values()):
         return False
-    try:
-        outcome = json.loads(route_module().outcome_path(route_file).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return False
-    return bool(
-        isinstance(outcome, dict)
-        and outcome.get("route_id") == route.get("route_id")
-        and outcome.get("route_hash") == route.get("route_hash")
-        and outcome.get("terminal_gate_proven") is True
-        and route_module().terminal_gate_proven(gates) is True
-    )
+    return route_module().terminal_gate_proven(gates) is True
 
 
 def _status_registry(jobs):
@@ -4698,10 +4774,18 @@ def _status_owner(route, jobs, rows=None):
         meta = row["meta"]
         from dispatch_contract import attempt_process_quiescence
         observed = attempt_process_quiescence(meta, terminal_receipt=row["status"] not in {"open", "running"})
-        return {"attempt_id": meta.get("attempt_id"), "registry_status": row["status"],
-                "liveness": {"live": "live", "quiescent": "ended"}.get(observed.state, "unknown"),
-                "reason": observed.reason, "current_stage": meta.get("route_node"),
-                "last_activity": row.get("time")}
+        owner = {"attempt_id": meta.get("attempt_id"), "registry_status": row["status"],
+                 "liveness": {"live": "live", "quiescent": "ended"}.get(observed.state, "unknown"),
+                 "reason": observed.reason, "current_stage": meta.get("route_node"),
+                 "last_activity": row.get("time")}
+        if row["status"] == "done" and not verdict_pass(meta):
+            from dispatch_completion_join import network_cause_line
+            from dispatch_replacement import network_wait_recorded
+            if cause := network_cause_line(meta):
+                owner["network_cause"] = cause
+                owner["replacement_waits_for_network"] = network_wait_recorded(
+                    jobs or default_jobs_path(), meta.get("attempt_id"))
+        return owner
     except (OSError, ValueError, SupervisorError) as exc:
         return {"attempt_id": None, "liveness": "unknown", "reason": type(exc).__name__}
 
@@ -4744,12 +4828,77 @@ def owner_completion_delivery(route, route_file, jobs_path, rows=None):
         return None
 
 
+def _memory_delivery(route, rows, attempt=None, *, route_file=None, jobs_path=None):
+    """Which saved preferences each attempt's stored prompt carried, why, and their state now (read-only).
+
+    The evidence is the prompt file the launcher keeps next to the attempt's log. It is written before the
+    process starts, so each entry also says whether the attempt launched; a pruned or unreadable prompt or
+    log is that attempt's own result and never stops the others. An explicit attempt whose settled row was
+    moved to the registry archive is read from there, without restoring it. Whether a record still qualifies
+    is judged for that attempt's own labels (from the route status loaded) and worktree.
+
+    The copy is read and judged the way the work basis panel and the resume assembly do
+    (``worker_bootstrap.read_kept_input`` and ``kept_input_evidence``): the same log folder check, digest,
+    strict UTF-8, start evidence and older-copy bounds. ``evidence`` is that judgement's word; an
+    ``unknown-*`` entry lists no record, which means unknown, not zero.
+    """
+    import worker_bootstrap as WB
+    identity = route["route_id"]
+    rows = list(rows or ())
+    if attempt and jobs_path and not any(row["meta"].get("attempt_id") == attempt for row in rows):
+        try:
+            from dispatch_registry_archive import archived_rows
+            rows += [row for row in map(_registry_row, archived_rows(jobs_path, "attempt_id=" + attempt)) if row]
+        except (OSError, ValueError):
+            pass
+    seen, report = set(), []
+    for row in reversed(rows):   # the newest row of an attempt carries its latest facts
+        meta = row["meta"]
+        aid = meta.get("attempt_id")
+        if (not aid or aid in seen or identity not in (meta.get("route_id"), meta.get("owner_route_id"))
+                or (attempt and aid != attempt)):
+            continue
+        seen.add(aid)
+        data, kept, mtime = WB.read_kept_input(jobs_path, meta, slug=row.get("slug"))   # bytes and time of one file
+        judged = WB.kept_input_evidence(data, kept, meta, aid, request=WB._route_request_of(meta))
+        entry = {"attempt_id": aid, "node": meta.get("route_node"), "harness": meta.get("harness"),
+                 "unit": meta.get("unit"), "launched": WB.attempt_launch_evidence(meta),
+                 "evidence": judged["evidence"], "records": [],
+                 "prompt": {"kept": "kept", "missing": "prompt-not-kept"}.get(kept, "prompt-unreadable")}
+        if judged["records"]:
+            try:
+                labels = list(WB._work_style_labels(SimpleNamespace(
+                    worker_type=meta.get("worker_type"), unit=meta.get("unit"),
+                    route_file=str(route_file or meta.get("route_file") or ""), owner_route_binding=None)))
+            except Exception:
+                labels = None
+            states = WB.memory_record_states(
+                judged["records"], datetime.fromtimestamp(mtime).isoformat(timespec="seconds"),
+                labels=labels, worktree=row.get("worktree"),
+                evidence=judged.get("delivered_evidence", judged["evidence"]))
+            entry["records"] = [{k: v for k, v in item.items() if k != "body"} | {"state": states[item["id"]]}
+                                for item in judged["records"]]
+        report.append(entry)
+    report.reverse()
+    return report
+
+
 def cmd_status(args):
     jobs = getattr(args, "jobs", None)
-    try:
-        route_file = route_module().resolve_route_argument(args.route, jobs)
+    given_attempt = getattr(args, "attempt", None)
+    if not args.route and not given_attempt:
+        raise SupervisorError("status needs --route, or --attempt alone to find its route")
+    if getattr(args, "memory", False) or given_attempt:
+        import worker_bootstrap as WB
+        refusal = WB.memory_reader_refusal()
+        if refusal:
+            raise SupervisorError(refusal)
+    try:   # an attempt id resolves through the same registry/archive lookup `--route` already accepts
+        route_file = route_module().resolve_route_argument(args.route or given_attempt, jobs)
     except ValueError as exc:
         raise SupervisorError(str(exc)) from exc
+    if not args.route and not Path(route_file).is_file():
+        raise SupervisorError(f"unknown attempt {given_attempt}: no registry row names a route for it")
     route = load_route(route_file)
     ledger = ledger_for(route, jobs)
     state = ledger.read_only_state()
@@ -4761,7 +4910,8 @@ def cmd_status(args):
     failed = {node: row for node, row in node_states.items()
               if str(row.get("state", "")).startswith("FAILED")}
     running, next_stage = _stage_projection(route, node_states)
-    closed_complete = _closed_terminal_projection(route, route_file, gates, node_states, claims)
+    outcome = _status_outcome(route, route_file)
+    closed_complete = _closed_terminal_projection(outcome, gates, node_states)
     derived = WS.derive_workflow_state(
         node_states, terminal_nodes,
         terminal_gates_passed=bool(gates) and all(row["passed"] for row in gates.values()),
@@ -4772,6 +4922,10 @@ def cmd_status(args):
         running, next_stage = [], []
     registry_path, registry_rows = _status_registry(jobs)
     owner = _status_owner(route, jobs, rows=registry_rows)
+    if registry_path and route.get("capability", "").startswith("autopilot-"):
+        from dispatch_replacement import unchanged_failure_continuation
+        if continuation := unchanged_failure_continuation(registry_path, route=route):
+            owner["unchanged_failure_continuation"] = continuation
     displayed_state = "COMPLETE" if closed_complete else state["workflow_state"]
     if (not closed_complete and not failed and owner.get("liveness") == "live"
             and owner.get("registry_status") in {"open", "running"}
@@ -4788,6 +4942,8 @@ def cmd_status(args):
             declared = {entry["id"] for entry in route.get("nodes") or ()}
             running = [node] if node in declared else (list(declared) if len(declared) == 1 else ["_owner"])
             next_stage = [node for node in next_stage if node not in running]
+    from capability_route_close import parent_acceptance_fields
+    close_fields = parent_acceptance_fields(outcome)
     payload = {
         "route_id": route["route_id"],
         "route_file": str(Path(route_file).resolve()),
@@ -4822,6 +4978,7 @@ def cmd_status(args):
         "claims": claims,
         "resource_children": resource_children(route, ledger),
         **ledger_metadata(jobs, ledger),
+        **close_fields,
     }
     # The registry `owner` was read from (`--jobs`, else the default one), read once for both.
     payload["owner_completion_delivery"] = (
@@ -4843,14 +5000,16 @@ def cmd_status(args):
                                       "harness": meta.get("harness"), "provider_failure_kind": kind})
     if provider_failures:
         payload["provider_failures"] = provider_failures
-    # A stage the person selected at `top` that ran below it: what was selected and what ran.
-    from model_profile import TIER_NOTE_KEY, top_stage_selected, top_stage_tier_notes
+    # A stage selected at `top` that ran below it, and a review leg that turned off its named tier.
+    from model_profile import (ANOTHER_MODEL, TIER_NOTE_KEY, lowered_review_notes, top_stage_selected,
+                               top_stage_tier_notes)
     tier_notes = []
     if any(top_stage_selected(node) for node in route.get("nodes") or ()):
         from dispatch_degradation import route_rows as degradation_rows
         tier_notes = top_stage_tier_notes(
             route, rows=[row["meta"] for row in registry_rows or ()],
             degradations=degradation_rows(route["route_id"], jobs=registry_path))
+    tier_notes += lowered_review_notes(route, rows=[row["meta"] for row in registry_rows or ()])
     if tier_notes:
         payload["tier_notes"] = tier_notes
     try:  # what the owner types for a next step it runs itself, or what that command still lacks
@@ -4860,6 +5019,11 @@ def cmd_status(args):
     except Exception:
         steps = {}
     payload["next_steps"] = {node: line for node, line in steps.items() if line}
+    if getattr(args, "memory", False) or getattr(args, "attempt", None):
+        payload["memory_delivery"] = _memory_delivery(route, registry_rows, given_attempt,
+                                                      route_file=route_file, jobs_path=registry_path)
+        if given_attempt and not payload["memory_delivery"]:
+            raise SupervisorError(f"attempt {given_attempt} is not an attempt of route {route['route_id']}")
     if args.json:
         print(json.dumps(payload, sort_keys=True, indent=2))
     else:
@@ -4867,12 +5031,30 @@ def cmd_status(args):
         label = (payload['capability'] if payload['capability'] == "unit"
                  else f"{payload['capability']}/{payload['capability_mode']} {payload['effective_intensity']}")
         print(f"route      {payload['route_id']} ({label})")
-        print(f"workflow   {payload['workflow_state']} (derived {derived})")
+        workflow_label = close_fields.get("close_label") or f"{payload['workflow_state']} (derived {derived})"
+        print(f"workflow   {workflow_label}")
         print(f"owner      {owner.get('attempt_id') or '-'} {owner.get('liveness')} reason={owner.get('reason')}")
+        if owner.get("network_cause"):
+            print(f"cause      {owner['network_cause']}" + (
+                " Its replacement starts once the server answers again."
+                if owner.get("replacement_waits_for_network") else ""))
+        if continuation := owner.get("unchanged_failure_continuation"):
+            import notice_text
+            if continuation["state"] == "started":
+                line = notice_text.text("completion.unchanged_failure_continued",
+                                        "Continued once after FAIL with no source changes.")
+            else:
+                line = notice_text.text("notice.unchanged_failure_waiting_for_parent",
+                    "The owner ended FAIL without changing source. Its route is waiting for the parent to continue it.")
+            print(f"note       {line}")
         print(f"stage      current={payload['current_stage'] or '-'} "
               f"next={payload['next_stage'] or '-'}")
         for line in payload["next_steps"].values():
             print(f"next step  {line}")
+        if (owner.get("liveness") == "live"
+                and owner.get("registry_status") in {"open", "running"}
+                and owner.get("current_stage") in payload["next_steps"]):
+            print("note       owner is live — the owner closes its own stage")
         print(f"terminal   {terminal_nodes} gates="
               f"{ {k: v['passed'] for k, v in gates.items()} }")
         for child in payload["resource_children"]:
@@ -4884,8 +5066,28 @@ def cmd_status(args):
             if item["state"] in PENDING.OPEN_STATES or item["state"] == "expired":
                 print(f"delivery   {item['attempt_id']} {item['state']} {item['reason']}")
         for item in tier_notes:
-            print(f"tier       {item['node']} {item[TIER_NOTE_KEY]}")
+            print(f"tier       {item['node']} {item[TIER_NOTE_KEY]}"
+                  + (" (off its producer's or paired review's model)" if item.get("reason") == ANOTHER_MODEL else ""))
+        for line in _memory_delivery_lines(payload.get("memory_delivery") or []):
+            print(line)
     return 0
+
+
+def _memory_delivery_lines(entries):
+    """The text form of ``_memory_delivery``. An unknown copy lists no record, which is not "0 records",
+    so it says ``records unknown`` instead of a count."""
+    lines = []
+    for entry in entries:
+        launch = {True: "launch attested", False: "prepared only, never launched",
+                  None: "launch not recorded"}[entry["launched"]]
+        counted = ("records unknown" if entry["evidence"].startswith("unknown")
+                   else f"{len(entry['records'])} record(s)")
+        lines.append(f"memory     {entry['attempt_id']} {entry['node'] or '-'} {entry['harness'] or '-'}: "
+                     f"{counted}, prompt {entry['prompt']}, {launch}, evidence {entry['evidence']}")
+        for item in entry["records"]:
+            lines.append(f"           {item['id']} [{item['form']}] {item['why'] or 'matched: (not recorded)'}"
+                         f" -> {item['state']}")
+    return lines
 
 
 def cmd_complete(args):
@@ -5212,7 +5414,7 @@ def _survey_route_row(route_row, stale_after_seconds, now):
         workflow_state = ledger_state.get("workflow_state", "CREATED")
         running, next_stage = _stage_projection(route, node_states)
         journal_workflow_state = workflow_state
-        closed_complete = _closed_terminal_projection(route, path, gates, node_states, claims)
+        closed_complete = _closed_terminal_projection(_status_outcome(route, path), gates, node_states)
         derived = WS.derive_workflow_state(
             node_states, terminal_nodes,
             terminal_gates_passed=bool(gates) and proven is True,
@@ -5436,9 +5638,12 @@ def build_parser():
                                     "so `frame_interview.py render-intent` can consume them")
 
     status = sub.add_parser("status", help="portable workflow/stage/resource projection")
-    status.add_argument("--route", required=True, help="route ID or route file")
+    status.add_argument("--route", help="route ID or route file (optional with --attempt)")
     status.add_argument("--jobs")
     status.add_argument("--json", action="store_true")
+    status.add_argument("--memory", action="store_true",
+                        help="also list the saved preferences each attempt's prompt carried, why, and their state now")
+    status.add_argument("--attempt", help="one attempt id: lists its memory; alone it finds the attempt's route")
 
     complete = sub.add_parser("complete", help="verify terminal gates, then close the workflow")
     complete.add_argument("--route", required=True)

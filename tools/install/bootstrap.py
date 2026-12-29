@@ -11,6 +11,7 @@ The helpers remain usable independently of installer command wiring.
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import paths
@@ -98,7 +99,7 @@ def _run_mem(mem_store, args, action, detail):
     mem_script = paths.resolve_source("tools/memory/mem.py")
     env = {**os.environ, "MEM_STORE": str(mem_store)}
     result = subprocess.run(
-        ["python3", str(mem_script), *args],
+        [sys.executable, str(mem_script), *args],
         env=env,
         capture_output=True,
         text=True,

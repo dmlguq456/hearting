@@ -6,7 +6,9 @@ from __future__ import annotations
 import contextlib
 from contextlib import contextmanager
 import copy
+from datetime import datetime
 import fcntl
+from functools import cache
 import hashlib
 import importlib.util
 import json
@@ -30,8 +32,10 @@ except ImportError:  # a partial tree without it (e.g. a fixture release): no re
 from dispatch_attempt_policy import (
     PaneObservation,
     RegisteredWorkObservation,
+    RetireWorkBlocker,
     completion_readiness,
     decide_attempt,
+    terminal_conflict_pending,
 )
 
 SCHEMA_VERSION = 1
@@ -51,6 +55,14 @@ _MESSAGE_RECEIVER_PROVENANCE = "validated-peer-ref-receiver-v1"
 _LEGACY_PENDING_RECEIPT_PROVENANCE = "validated-legacy-pending-receipt-v1"
 _OBLIGATION_RETENTION_NS = 14 * 86400 * 1_000_000_000
 _READINESS_RETENTION_NS = 86400 * 1_000_000_000
+# How long a duty nobody is left to take stays open, from its acceptance; then the runner
+# closes it as not delivered. One of these reasons on a closed duty says this rule closed it.
+_UNDELIVERABLE_NS = 30 * 86400 * 1_000_000_000
+UNDELIVERABLE_REASONS = frozenset({
+    "recipient-never-found",           # a message whose address never became a session
+    "recipient-ended-with-successor",  # a message to an ended session that its successor did not take
+    "successor-session-ended",         # a completion whose job's last confirmed holder ended too
+})
 _RETENTION_DUE_NS = 300 * 1_000_000_000
 # Stat-only re-checks a rebuild makes before it calls the record set settled.
 _REBUILD_SETTLE_ROUNDS = 3
@@ -90,6 +102,25 @@ def _message_intent_matches_transfer(record, message):
             and intent.get("producer_binding") == message.get("producer_binding"))
 
 
+def _message_cancelled_for_recipient_end(record, message, recipient):
+    """Match an ended-session cancellation to the same directly addressed session."""
+    if (recipient is None or recipient.get("harness") not in {"claude", "opencode"}
+            or not recipient.get("session_id") or record.get("state") != "cancelled"
+            or record.get("delivery") != "failed" or record["intent"].get("handoff_acceptance")):
+        return False
+    observation = record.get("observation")
+    if not isinstance(observation, dict):
+        return False
+    evidence = observation.get("terminal_evidence")
+    original = record["intent"].get("to") or {}
+    target = message.get("to") or {}
+    return (observation.get("reason") == "recipient-session-ended"
+            and not observation.get("receiver_receipt")
+            and isinstance(evidence, dict) and evidence.get("kind") == "recipient-session-ended"
+            and all(original.get(key) == target.get(key) == evidence.get(key) == recipient.get(key)
+                    for key in ("harness", "session_id")))
+
+
 def _with_current_message_watch_binding(message, binding, action, failure):
     refs = message.get("refs", []) if isinstance(message, dict) else None
     watch_ids = _message_watch_ids(refs)
@@ -114,6 +145,12 @@ def _with_current_message_watch_binding(message, binding, action, failure):
 
 class ObligationError(ValueError):
     pass
+
+
+def undeliverable_due(since) -> bool:
+    """Whether what was made at ``since`` (``time.time()``) may close once nobody is left to take it."""
+    return (type(since) in (int, float)
+            and time.time_ns() - since * 1e9 >= _UNDELIVERABLE_NS)
 
 
 def _code_root() -> Path:
@@ -441,6 +478,13 @@ def service_script(relative_script: str | Path, service_current: str | Path | No
 
 
 def _proc_start_identity(pid: int):
+    if sys.platform == "darwin":
+        import process_row
+        try:
+            found = process_row.observed(int(pid))[1]
+        except (ValueError, TypeError):
+            return None
+        return None if found is None or found["state"] == "Z" else found["start"]
     try:
         raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
         fields = raw[raw.rfind(")") + 2:].split()
@@ -908,16 +952,9 @@ def _write_runner_control(lock_fd: int, payload: bytes) -> None:
 
 
 def peer_state_root() -> Path:
-    # Lazy import keeps the shared store independent of peer-message's CLI load.
-    import importlib.util
-
-    path = Path(__file__).with_name("peer-message.py")
-    spec = importlib.util.spec_from_file_location("_peer_obligations_message", path)
-    if spec is None or spec.loader is None:
-        raise ObligationError("peer-state-root-unavailable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return Path(module.peer_state_root()).resolve()
+    # Lazy import keeps the shared store independent of peer-message's CLI load. The module is
+    # loaded once: a store built per waiting message loaded it again each time (48 ms, 12-24).
+    return Path(_delivery_peer_module().peer_state_root()).resolve()
 
 
 def state_root_identity(path: str | Path) -> tuple[int, int] | None:
@@ -949,6 +986,24 @@ def obligations_root(root: str | Path | None = None) -> Path:
     if directory.exists() and directory.is_symlink():
         raise ObligationError("peer-obligations-root-symlink")
     return directory
+
+
+def closed_as_undeliverable(duty) -> bool:
+    """Whether the runner closed this duty because nobody was left to take what it carries.
+
+    A message's duty then stays open (``cleanup-pending``) until its sender has been told."""
+    observation = (duty or {}).get("observation")
+    reason = observation.get("reason") if isinstance(observation, dict) else None
+    return isinstance(reason, str) and reason in UNDELIVERABLE_REASONS
+
+
+def closed_undeliverable(ref: str, state_root: str | Path) -> dict | None:
+    """The duty of a message closed as undeliverable, else None. One read; a damaged record closed nothing."""
+    try:
+        duty = _read_record(obligations_root(state_root) / (_safe_id("message-" + ref) + ".json"))
+    except (OSError, ValueError):
+        return None
+    return duty if closed_as_undeliverable(duty) else None
 
 
 RUNNER_DUTY_DIRECTORY = "runner-duties"
@@ -1094,14 +1149,7 @@ def _safe_id(value: str) -> str:
 
 
 def _proc_start_for_store(pid: int):
-    try:
-        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
-        fields = raw[raw.rfind(")") + 2:].split()
-        if not fields or fields[0] in {"Z", "X"}:
-            return None
-        return fields[19]
-    except (OSError, ValueError, TypeError, IndexError):
-        return None
+    return _proc_start_identity(pid)
 
 
 def _pending_name_writer_gone(name: str) -> bool:
@@ -1188,6 +1236,16 @@ def _write_atomic(path: Path, value: dict, *, dir_fd: int | None = None) -> None
                 os.unlink(temporary_name, dir_fd=dir_fd)
 
 
+def _registered_delivery_matches(record, delivery_id, attempt, metadata, carrier):
+    digest = metadata.get("delivery_receipt_digest")
+    revision = metadata.get("delivery_row_revision")
+    return (record.get("delivery_id") == delivery_id
+            and record.get("recipient_kind") == carrier
+            and attempt in record.get("attempt_ids", [])
+            and (not digest or record.get("receipt_digest") == digest)
+            and (not revision or (record.get("row_revisions") or {}).get(attempt) == revision))
+
+
 def _registered_terminal_state(root, storage, delivery_id, attempt_id, metadata,
                                carrier):
     """Return the state of an exactly bound terminal delivery source, if present."""
@@ -1201,17 +1259,9 @@ def _registered_terminal_state(root, storage, delivery_id, attempt_id, metadata,
     try:
         exact = pending.read(root, storage, delivery_id)
         if exact is not None:
-            if (exact.get("delivery_id") != delivery_id
-                    or exact.get("recipient_kind") != carrier
-                    or attempt_id not in (exact.get("attempt_ids") or [])
-                    or exact.get("state") not in {"acked", "rejected", "expired"}):
-                return None
-            expected_digest = metadata.get("delivery_receipt_digest")
-            expected_revision = metadata.get("delivery_row_revision")
-            if expected_digest and exact.get("receipt_digest") != expected_digest:
-                return None
-            if (expected_revision and (exact.get("row_revisions") or {}).get(attempt_id)
-                    != expected_revision):
+            if (exact.get("state") not in pending.TERMINAL_STATES
+                    or not _registered_delivery_matches(
+                        exact, delivery_id, attempt_id, metadata, carrier)):
                 return None
             pending.received_ack_identity(exact, storage, delivery_id)
             return exact["state"]
@@ -1219,10 +1269,11 @@ def _registered_terminal_state(root, storage, delivery_id, attempt_id, metadata,
             pending.record_path(root, storage, delivery_id))
         value = json.loads(tombstone.read_text(encoding="utf-8"))
         expected_parent = metadata.get("parent_attempt_id")
-        if (value.get("schema") != pending.PRUNE_TOMBSTONE_SCHEMA
+        if (not isinstance(value, dict) or value.get("schema") != pending.PRUNE_TOMBSTONE_SCHEMA
                 or value.get("delivery_id") != delivery_id
                 or value.get("recipient_digest") != pending.recipient_digest(storage)
-                or attempt_id not in (value.get("attempt_ids") or [])
+                or not isinstance(value.get("attempt_ids"), list)
+                or attempt_id not in value["attempt_ids"]
                 or (expected_parent and value.get("parent_attempt_id") != expected_parent)
                 or value.get("terminal_state") not in {"acked", "rejected", "expired"}):
             return None
@@ -1238,7 +1289,7 @@ def _registered_terminal_source(root, storage, delivery_id, attempt_id, metadata
         root, storage, delivery_id, attempt_id, metadata, carrier) is not None
 
 
-def retain_registered_completion(jobs, attempt_id, session_id, carrier, *, holder=None,
+def retain_registered_completion(jobs, attempt_id, session_id, carrier=None, *, holder=None,
                                  delivery_record=None, receiving_turn=None,
                                  request_context=None):
     """Retain an exact completion and, when supplied, its native receiving turn."""
@@ -1249,6 +1300,7 @@ def retain_registered_completion(jobs, attempt_id, session_id, carrier, *, holde
         row = current_attempt_row(Path(jobs), attempt_id)
     except JoinContractError:
         return
+    carrier = carrier or (row.metadata.get("parent_completion_delivery") if row is not None else None)
     harness = next((h for h in HARNESSES if parent_completion(h)["carrier"] == carrier), None)
     recipient_sid = (effective_parent(row.metadata, Path(jobs)) if row is not None else "")
     if (not harness or row is None or row.status not in {"open", "running", "done"}
@@ -1423,13 +1475,15 @@ def retain_registered_notice(jobs, record):
 
 
 def _delivery_peer_module():
-    spec = importlib.util.spec_from_file_location(
-        "_peer_obligations_session_notice", Path(__file__).with_name("peer-message.py"))
-    module = sys.modules.get(spec.name)
-    if module is None:
+    name, path = "_peer_obligations_session_notice", Path(__file__).with_name("peer-message.py")
+    module = sys.modules.get(name)
+    if getattr(module, "__file__", None) != str(path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ObligationError("peer-state-root-unavailable")
         module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
+        sys.modules[name] = module  # Only once whole: another thread never reads a half-loaded one.
     return module
 
 
@@ -1470,6 +1524,33 @@ def retain_ordinary_notice(jobs, record):
     if Path(record.get("_root", jobs.parent)).resolve(strict=False) != jobs.parent:
         return False
     return session_notice.retain_pending(jobs, record)
+
+
+def _copy_unanswered(message, record, storage) -> bool:
+    """Whether the receiving model has not replied to this received copy yet: its turn is starting, or died on an API
+    error. The receiver's hook proves only that the copy was put in. The record then stays as it is; the next look, by
+    any carrier, closes it once a reply follows. A person's answer, a Codex turn (its own duty follows that), a copy
+    the conversation holds in a form its receipt cannot be read from, and a conversation that cannot be read settle on
+    the receipt, as nothing could tell their next carrier that they are there."""
+    from dispatch_recipient_receipt import conversation_evidence, identity_binding, IDENTITY_KEY
+    recipient = message.get("to") or {}
+    if (recipient.get("harness") not in {"claude", "opencode"} or message.get("body_ref")
+            or {"answer_binding", "resource_run_id"}.intersection(record.get("receipt") or {})):
+        return False
+    try:
+        evidence = conversation_evidence(recipient["harness"], recipient["session_id"], record, storage)
+        binding = (record["delivery_id"], identity_binding(record[IDENTITY_KEY]))
+        if evidence is None or binding in evidence["bindings"]:
+            return False
+        if binding in evidence["unanswered"] or recipient["harness"] != "claude":
+            return binding in evidence["unanswered"]
+        # Claude Code writes the prompt after its hooks, so a copy received a moment ago is not in the transcript yet.
+        from datetime import datetime
+        replied_at = evidence["replied_at"]
+        return not replied_at or datetime.fromisoformat(
+            replied_at.replace("Z", "+00:00")).timestamp() < float(message["received_at"])
+    except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
 
 
 def _ordinary_notice_target(identity, carrier, *, read_context=None):
@@ -1600,6 +1681,8 @@ def acknowledge_ordinary_notice_delivery(message, *, roots=None):
         matched = True
         settled = record
         if record.get("state") in pending_delivery.OPEN_STATES:
+            if _copy_unanswered(message, record, storage):
+                continue
             try:
                 settled = pending_delivery.ack_received(
                     root, storage, delivery_id, expected_identity=identity,
@@ -1683,11 +1766,13 @@ def _registered_delivery_bindings(message, roots=None, *, received_only=False,
                 if isinstance(item, dict)}):
         return
     try:
-        row = (current_attempt_row(jobs, binding["attempt_id"]) if read_context is None else
-               current_attempt_row(jobs, binding["attempt_id"], read_context=read_context))
         storage, delivery_id = binding["storage_recipient"], binding["delivery_id"]
         record = pending.read(root, storage, delivery_id)
-        if (row is None or not record or record.get("delivery_id") != delivery_id
+        if not record:
+            return  # Retired: the whole registry is not opened to say so.
+        row = (current_attempt_row(jobs, binding["attempt_id"]) if read_context is None else
+               current_attempt_row(jobs, binding["attempt_id"], read_context=read_context))
+        if (row is None or record.get("delivery_id") != delivery_id
                 or row.attempt_id not in record.get("attempt_ids", [])
                 or record.get("recipient_kind") != binding.get("carrier")
                 or record.get("recipient_digest") != pending.recipient_digest(storage)
@@ -1734,8 +1819,10 @@ def _registered_delivery_bindings(message, roots=None, *, received_only=False,
         if intent.get("notice_delivery_id") and record.get("receipt_digest") != intent.get("notice_digest"):
             return
         if require_current_recipient:
-            from dispatch_seat_handover import _effective
-            parent, parent_harness = _effective(row.metadata, jobs, read_context=read_context)
+            from dispatch_seat_handover import completion_recipient
+            from dispatch_session_sweep import is_completion_record
+            parent, parent_harness = completion_recipient(
+                row.metadata, jobs, status=row.status if is_completion_record(record) else "", read_context=read_context)
             expected_harness = parent_harness or identity.get("harness", "")
             if (parent != binding["recipient_sid"]
                     or expected_harness != recipient.get("harness")):
@@ -1877,7 +1964,7 @@ def _session_notice_delivery_bindings(message, roots=None, *, received_only=Fals
                 try:
                     import human_wait_state as waits
                     answer = record["receipt"]["answer_binding"]
-                    if any(recipient.get(key) != answer[key] for key in ("harness", "session_id")):
+                    if not waits.answer_reached_holder(answer, recipient):
                         continue
                     # Even a copied notice key/marker is not a human answer.
                     expected = session_notice.consumer_text(record["receipt"])
@@ -1982,9 +2069,9 @@ def _retained_submission_current(message, members):
                 != (recipient.get("harness"), recipient.get("session_id"))
                 or record.get("claim_owner") != owner):
             return False
-        deadline = record.get("claim_deadline_ns")
         if (record.get("state") in {"claimed", "sent-ambiguous"}
-                and type(deadline) is int and deadline <= time.monotonic_ns()):
+                and type(record.get("claim_deadline_ns")) is int
+                and not pending.claim_is_live(record)):
             try:
                 pending.renew_unsubmitted_claim(root, storage, delivery_id,
                     claim_owner=owner, target_session=recipient["session_id"],
@@ -2044,9 +2131,21 @@ def registered_delivery_settled(message, *, roots=None, read_context=None):
     declared = message.get("dispatch_notices")
     if declared is not None and (not isinstance(declared, list) or len(bindings) != len(declared)):
         return False
-    return bool(bindings) and all(record["state"] in {"acked", "rejected", "expired"}
-                                  for _store, _duty, _row, record, _root, _storage, _delivery_id
-                                  in bindings)
+    return bool(bindings) and all(
+        record["state"] in {"acked", "rejected", "expired"} or _question_over(row, record, duty)
+        for _store, duty, row, record, _root, _storage, _delivery_id in bindings)
+
+
+def _question_over(row, record, duty):
+    """Whether this is a human gate of a route that has closed: a message not yet taken with it is not sent any more.
+    (An answer settles the record itself.) A route that cannot be read keeps it."""
+    from dispatch_notice_state import route_obligation_closed
+    from dispatch_session_sweep import is_human_gate_record
+    try:
+        return is_human_gate_record(record) and route_obligation_closed(
+            row.metadata, Path(duty["intent"]["identity"]["jobs"]))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
 
 
 def received_registered_ack(jobs, record, recipient_sid) -> bool:
@@ -2080,11 +2179,11 @@ def received_registered_ack(jobs, record, recipient_sid) -> bool:
 
 
 def acknowledge_registered_delivery(message, *, roots=None):
-    """Settle only a delivery proven by this exact recipient-side peer receipt.
+    """Settle only a delivery proven by this exact recipient-side peer receipt and a model reply after it.
 
     Return true when the receipt is bound to the current delivery, even if the
-    queue write needs a later retry. Callers use that fact to avoid preparing a
-    duplicate transfer while preserving the open delivery for recovery.
+    queue write needs a later retry or no reply follows it yet. Callers use that fact to
+    avoid preparing a duplicate transfer while preserving the open delivery for recovery.
     """
     if message.get("state") != "received":
         return False
@@ -2098,6 +2197,8 @@ def acknowledge_registered_delivery(message, *, roots=None):
         matched = True
         settled = record
         if record["state"] in pending.OPEN_STATES:
+            if _copy_unanswered(message, record, storage):
+                continue
             try:
                 from dispatch_recipient_receipt import IDENTITY_KEY
                 identity = record[IDENTITY_KEY]
@@ -2128,6 +2229,8 @@ def acknowledge_session_notice_delivery(message, *, roots=None):
             message, roots, received_only=True):
         matched = True
         if record.get("state") in pending.OPEN_STATES:
+            if _copy_unanswered(message, record, storage):
+                continue
             try:
                 from dispatch_recipient_receipt import IDENTITY_KEY
                 identity = record[IDENTITY_KEY]
@@ -2151,6 +2254,197 @@ def acknowledge_session_notice_delivery(message, *, roots=None):
             except (OSError, ValueError, RuntimeError):
                 pass
     return matched
+
+
+# A shell window's own hand-over receipts: an older row that predates ``handed_over_at`` was
+# written to that window right after it was made, so its ``created`` stands for the hand-over.
+_SHELL_HANDOVER_RECEIPTS = frozenset(("claude-pty-prompt-submitted", "session-shell-inflight"))
+
+
+def handed_over_at(harness, message, observation):
+    """When this transfer was handed to the recipient's native I/O (``time.time()``), else None.
+
+    The row's own ``handed_over_at``; for an older row, its ``created`` only for a Claude or
+    OpenCode shell receipt; for a transfer that cannot be read, the moment kept on its duty when
+    it was first set aside. Unknown is None: nothing is set aside on a guess."""
+    if message:
+        stamped = message.get("handed_over_at")
+        if type(stamped) in (int, float):
+            return stamped
+        if harness in {"claude", "opencode"} and message.get("receipt") in _SHELL_HANDOVER_RECEIPTS:
+            return message.get("created")
+        return None
+    kept = (observation or {}).get("transfer_handed_over_at")
+    return kept if type(kept) in (int, float) else None
+
+
+# Nothing written in a conversation for this long while its window rests with an empty input box (or its session has
+# ended): what was typed there before is in it, or was dropped.
+ANSWER_SETTLE_S = 60.0
+# A missed answer goes again by itself within this long of being given. An older one may allow what the person no
+# longer means, so they give it again.
+ANSWER_RESEND_S = 3600.0
+
+
+def _handed_session(message, observation) -> dict:
+    """The session this transfer was handed to: a later one of the seat, else the one it names."""
+    return ((message or {}).get("handed_to") or (message or {}).get("to")
+            or ((observation or {}).get("producer_binding") or {}).get("recipient") or {})
+
+
+def _window_rests(harness, sid, lifetime=None) -> bool | None:
+    """Whether this session's window is idle with an empty input box, or the session has ended; None when a live
+    session has no window host to ask."""
+    import session_shell
+    binding, _reason = session_shell.exact_binding(harness, sid)
+    if binding is not None:
+        seen = session_shell.control(binding, "status")
+        return bool(seen.get("ok") and seen.get("state") == "idle" and seen.get("empty"))
+    if lifetime is None:
+        from peer_steward_native import native_lifetime as lifetime
+    return True if lifetime(harness, sid) == "ended" else None
+
+
+def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=True, lifetime=None) -> str:
+    """Settle a person's answer that was typed into a Claude window and whose receipt never came (12-28: the turn it
+    began was cut off at once, and the person and the asking session both waited for good).
+
+    The conversation it was handed to, read from the hand-over on, decides:
+
+    - ``closed``: its receipt is there, so the question closes on it; or it never arrived and is the person's to give
+      again (``session_notice.release_undelivered_answer``), as after a second miss, an hour, or without ``resend``.
+    - ``again``: it never arrived and may go once more, now that the window rests. The caller sends it as any first
+      delivery is sent.
+    - ``waiting``: not told yet: the conversation cannot be read that far, the answer may still be taken, or its
+      window is busy or holds text in its input box (perhaps this answer's). Nothing is sent and nothing ends.
+    - ``""``: not for this look: another harness, a transfer not handed over yet, an answer already settled.
+
+    An answer "never arrived" only once a later turn has gone by without it, or the conversation has been quiet for
+    ``ANSWER_SETTLE_S`` with its window at rest. ``holder`` is the session the question belongs to now: its
+    conversation must not hold the answer either."""
+    import dispatch_pending_delivery as pending
+    import human_wait_state as waits
+    from dispatch_recipient_receipt import (
+        conversation_evidence, identity_binding, settle_native_receipt, utc_stamp)
+    import session_notice
+    root, delivery_id = store.state_root, record["delivery_id"]
+    answer = record["receipt"]["answer_binding"]
+    observation = duty.get("observation") or {}
+    ref = observation.get("transfer_ref")
+    if (not ref or record.get("state") not in pending.OPEN_STATES
+            or record.get("state") == "claimed" and pending.claim_is_live(record)
+            or not waits.answer_on_its_way(answer)):
+        return ""
+    peer = _delivery_peer_module()
+
+    def transfer(one):
+        return peer._read_pending(one, roots=[root], state_root=root)
+
+    message = transfer(ref)
+    to = _handed_session(message, observation)
+    if to.get("harness") != "claude" or (message or {}).get("state") == "received":
+        return ""
+    identity = pending.received_ack_identity(record, storage, delivery_id)
+    given = pending.made_at(record)
+    late = given is None or time.time() - given > ANSWER_RESEND_S
+    handed = [one for one in {ref, *(observation.get("transfer_bindings") or {})}
+              if (transfer(one) or {}).get("state") != "pending"]
+
+    def give_back(lock=contextlib.nullcontext()):
+        try:
+            with lock:
+                if message and message.get("state") == "pending" and (transfer(ref) or {}).get("state") != "pending":
+                    return "waiting"   # it was typed meanwhile
+                ended = pending.reject_missed(root, storage, delivery_id, expected_identity=identity,
+                                              reason=session_notice.NOT_RECEIVED)
+        except (OSError, pending.PendingDeliveryError):
+            return "waiting"
+        if session_notice.release_undelivered_answer(ended) or not waits.answer_on_its_way(answer):
+            store.update(duty["id"], state="complete", delivery="rejected", cleanup="complete",
+                         observation={**observation, "reason": session_notice.NOT_RECEIVED})
+        return "closed"   # a release that failed is tried again by the next pass, from the ended record
+
+    if message and message.get("state") == "pending":
+        # The one resend, turned away by the window at the last moment: an hour ends it before it is typed.
+        if not handed or not late:
+            return ""
+        given_back = give_back(peer.pending_lock(ref))
+        if given_back == "closed" and store.get("message-" + ref):
+            store.update("message-" + ref, state="complete", delivery="not-required", cleanup="complete",
+                         observation={"ref": ref, "reason": session_notice.NOT_RECEIVED})
+        return given_back
+    since = handed_over_at("claude", message, observation)
+    if since is None:
+        return ""
+    expected, found = (delivery_id, identity_binding(identity)), []
+    sessions = [to["session_id"]] + ([holder[1]] if holder and holder[0] == "claude" else [])
+    for sid in dict.fromkeys(sessions):
+        evidence = conversation_evidence("claude", sid, record, storage, since=since)
+        found.append(evidence)
+        if evidence and expected in {*evidence["bindings"], *evidence["unanswered"]}:
+            # A person's answer settles on its receipt alone, as everywhere (`_copy_unanswered`).
+            outcome = settle_native_receipt(root, storage, "claude", sid, record, {**evidence, "bindings": [expected]},
+                                            acked_by=f"native-receipt:claude:{sid}")
+            return "closed" if outcome["settled"] and close_received_answer(
+                store, duty, pending.read(root, storage, delivery_id)) else "waiting"
+    typed = not message or message.get("receipt") in _SHELL_HANDOVER_RECEIPTS
+    if None in found or not typed and resend and not late:
+        return "waiting"   # (what a hook gave as context goes again by itself at that session's next hook boundary)
+    seen, rests = found[0], _window_rests("claude", to["session_id"], lifetime)
+    if not seen["passed_at"] > utc_stamp(since):
+        written = datetime.fromisoformat(seen["last_at"].replace("Z", "+00:00")).timestamp() if seen["last_at"] else 0
+        if time.time() - max(since, written) < ANSWER_SETTLE_S or not rests:
+            return "waiting"
+    if not resend:
+        return give_back()   # the asking session closes the question from a turn of its own
+    if rests is False:
+        return "waiting"   # its text may stand in the input box still, and the person may send it
+    if late or len(handed) > 1:
+        return give_back()
+    return "again" if _window_rests(*(holder or ("claude", to["session_id"])), lifetime) else "waiting"
+
+
+def close_received_answer(store, duty, record) -> bool:
+    """Close the question of an answer its recipient's own conversation showed received
+    (``acked_by=native-receipt:<harness>:<session>``), as the recipient's exact peer receipt does."""
+    source, _, session = str(record.get("acked_by") or "").partition(":")
+    harness, _, sid = session.partition(":")
+    if source != "native-receipt" or not sid:
+        return False
+    import human_wait_state as waits
+    try:
+        waits.complete_message_answer(record["receipt"], {"harness": harness, "session_id": sid})
+    except (OSError, RuntimeError):
+        return False   # the next pass repeats it from the acked record
+    except (ValueError, TypeError):
+        pass   # the question has moved on without this answer: nothing is left to close
+    store.update(duty["id"], state="complete", delivery="acknowledged", cleanup="complete",
+                 expected_phases={(duty.get("observation") or {}).get("phase", "waiting")})
+    return True
+
+
+def answer_duty(store, record):
+    """The duty that carried this answer's delivery (its courier's claim names it), or None."""
+    owner = str(record.get("claim_owner") or "")
+    return store.get(owner.removeprefix("retained-rewake:")) if owner.startswith("retained-rewake:") else None
+
+
+def reopen_set_aside_answer(store, record) -> None:
+    """Give a person's answer that an earlier release set aside unsettled back to its duty: the ordinary pass that
+    follows looks for it (``settle_handed_answer``). One handed to another harness stays ended: that look has no
+    word on it, and the pass would only set it aside again."""
+    import human_wait_state as waits
+    if record.get("state") != "sent-ambiguous" or not waits.answer_on_its_way(record["receipt"]["answer_binding"]):
+        return
+    duty = answer_duty(store, record)
+    if (not duty or duty.get("state") != "complete" or duty.get("delivery") != "handed-over"
+            or undeliverable_due(duty.get("accepted_at"))):
+        return
+    observation = duty.get("observation") or {}
+    message = _delivery_peer_module()._read_pending(observation.get("transfer_ref"), roots=[store.state_root],
+                                                    state_root=store.state_root)
+    if _handed_session(message, observation).get("harness") == "claude":
+        store.update(duty["id"], state="pending", delivery="peer-courier", cleanup="pending")
 
 
 class ObligationStore:
@@ -2556,6 +2850,39 @@ class ObligationStore:
 
     def get(self, duty_id: str) -> dict | None:
         return _read_record(self._record_path(duty_id))
+
+    def message_delivery_terminal(self, message: dict, states=("complete", "cancelled"),
+                                  *, active_recipient=None) -> bool:
+        """Read the exact message duty, which may have settled without a receipt.
+
+        Compatibility bool: an unreadable duty record reads as not terminal.
+        Callers that must tell an unreadable duty from a missing one use
+        message_delivery_terminal_strict instead.
+        """
+        try:
+            return self.message_delivery_terminal_strict(message, states, active_recipient=active_recipient)
+        except (OSError, ValueError):
+            return False
+
+    def message_delivery_terminal_strict(self, message: dict, states=("complete", "cancelled"),
+                                         *, active_recipient=None) -> bool:
+        """Exact-duty terminal check that raises on an unreadable duty record.
+
+        A genuinely missing duty (get returns None) is False (deliverable); only
+        a read failure propagates, so callers can hold the row for a later retry
+        instead of sending on an unknown duty state.
+
+        A native hook can supply its own active recipient to let that same
+        session consume a pending transfer cancelled solely because it ended.
+        """
+        duty_id = "message-" + message["ref"]
+        record = self.get(duty_id)
+        return (record is not None and record.get("id") == duty_id
+                and record.get("state") in states
+                and record["intent"].get("kind") == "message"
+                and _message_intent_matches_transfer(record, message)
+                and not (message.get("state") == "pending"
+                         and _message_cancelled_for_recipient_end(record, message, active_recipient)))
 
     @staticmethod
     def _list_signature(path: Path):
@@ -3251,10 +3578,13 @@ class ObligationStore:
                       "observation": None, "result": None, "delivery": "pending",
                       "cleanup": "pending"}
             self._write_record(path, record)
-            return record
         finally:
             os.close(fd)
             self._invalidate_list_record(duty_id)
+        # The runner rests between passes; new work is what ends that rest.
+        from shared_readiness import wake_runner
+        wake_runner(self.root)
+        return record
 
     def retain_native_receiving_turn(self, duty_id: str, binding: dict, *,
                                      request_context: str | None = None,
@@ -3424,6 +3754,10 @@ class ObligationStore:
                             "native_request_context_conflict"):
                     if key in current_observation:
                         observation[key] = current_observation[key]
+                if "retire_held_told" in current_observation:
+                    # A later wait replaces the observation, not what was already reported.
+                    observation.setdefault("retire_held_told",
+                                           current_observation["retire_held_told"])
                 current_prepared = current_observation.get("continuation_prepared")
                 if isinstance(current_prepared, dict):
                     observation["continuation_prepared"] = current_prepared
@@ -3509,7 +3843,7 @@ class ObligationStore:
 
     def acknowledge_message_receipt(self, duty_id: str, message: dict,
                                     recipient: dict) -> bool:
-        """Attach an exact receiver receipt without reopening a terminal duty."""
+        """Attach an exact receiver receipt, settling an ended session's recovered delivery."""
         if not isinstance(message, dict) or message.get("state") != "received":
             return False
         ref = message.get("ref")
@@ -3569,14 +3903,11 @@ class ObligationStore:
                 watch_ids = _message_watch_ids(message.get("refs", []))
                 if watch_ids is None:
                     return False
-                # A row still addressed to a window's old Claude session that its background
-                # session took over: the receipt's binding names the id the row carries.
-                from_id = binding.get("parked_from")
-                parked_follow = (not watch_ids and isinstance(from_id, dict)
-                                 and from_id.get("harness") == "claude" == recipient.get("harness")
-                                 and from_id.get("session_id") == saved_target.get("session_id")
-                                 == original.get("session_id")
-                                 and original.get("pane_id") is None)
+                # A letter another session took over from the one it names (a background session, or
+                # the seat's next one): the receipt's binding names the id the row carries.
+                from_id, named = binding.get("parked_from"), message.get("bound_to") or saved_target
+                parked_follow = (isinstance(from_id, dict) and original.get("pane_id") is None
+                                 and all(from_id.get(key) == named.get(key) for key in ("harness", "session_id")))
                 # A sealed peer request follows the successor Hearting's lineage confirms;
                 # the receipt's own binding (made by the exact receiver check) names it.
                 followed = (isinstance(message.get("request"), dict)
@@ -3585,9 +3916,7 @@ class ObligationStore:
                                     for item in message.get("refs", []))
                             and all((binding.get("recipient") or {}).get(key) == recipient.get(key)
                                     for key in ("harness", "session_id")))
-                if not watch_ids and followed:
-                    pass
-                elif not watch_ids and parked_follow:
+                if not watch_ids and (followed or parked_follow):
                     pass
                 elif not watch_ids:
                     if original.get("harness") != recipient.get("harness"):
@@ -3620,10 +3949,11 @@ class ObligationStore:
                 if updated_observation.get("receiver_receipt") == received \
                         and record.get("delivery") == "acknowledged":
                     return True
+                recovered = _message_cancelled_for_recipient_end(record, message, recipient)
                 updated_observation["receiver_receipt"] = received
                 record["observation"] = updated_observation
                 record["delivery"] = "acknowledged"
-                if record.get("state") not in {"complete", "cancelled"}:
+                if recovered or record.get("state") not in {"complete", "cancelled"}:
                     if record.get("result") not in {None, "received"}:
                         return False
                     record["state"] = "complete"
@@ -3757,8 +4087,12 @@ class ObligationStore:
                     return record
                 if evidence.get("server") != (identity.get("server") or "default"):
                     return record
-                if evidence.get("kind") not in {"recipient-session-absent", "recipient-session-ended",
-                                                   "first-input-process-dead", "request-withdrawn"}:
+                kind = evidence.get("kind")
+                if kind not in {"recipient-session-absent", "recipient-session-ended",
+                                "first-input-process-dead", "request-withdrawn",
+                                "recipient-never-found", "recipient-ended-with-successor"}:
+                    return record
+                if kind in UNDELIVERABLE_REASONS and not undeliverable_due(record.get("accepted_at")):
                     return record
                 endpoint = identity.get("server") or "default"
                 recipient_binding = evidence.get("recipient_binding")
@@ -3773,7 +4107,7 @@ class ObligationStore:
                                 if isinstance(watch, dict)] != watch_ids):
                         return record
                 else:
-                    effective = (message or {}).get("bound_to") or original
+                    effective = (message or {}).get("handed_to") or (message or {}).get("bound_to") or original
                 if not isinstance(effective, dict):
                     return record
                 if evidence.get("kind") == "recipient-session-absent":
@@ -3783,7 +4117,10 @@ class ObligationStore:
                             or evidence.get("session_id") != effective.get("session_id")
                             or evidence.get("harness") != effective.get("harness")):
                         return record
-                elif evidence.get("kind") == "recipient-session-ended":
+                elif kind == "recipient-never-found":
+                    if effective.get("session_id") is not None:
+                        return record
+                elif kind in {"recipient-session-ended", "recipient-ended-with-successor"}:
                     if (evidence.get("harness") != effective.get("harness")
                             or evidence.get("session_id") != effective.get("session_id")
                             or evidence.get("lifetime") != "ended"):
@@ -3800,7 +4137,7 @@ class ObligationStore:
                         graph = handover.lineage_graph()
                         _successor, disposition = handover._chain_end(
                             graph, effective.get("harness"), effective.get("session_id"))
-                        if disposition != "self":
+                        if disposition != ("self" if kind == "recipient-session-ended" else "successor"):
                             return record
                     except Exception:
                         return record
@@ -3826,13 +4163,19 @@ class ObligationStore:
                     "reason": evidence["kind"],
                     "terminal_evidence": dict(evidence),
                 })
-                record["state"] = "cancelled"
+                # Nobody hands an undeliverable message over from here on, but its sender has still
+                # to be told: its duty ends after that, so that a later pass can take the telling up.
+                owed = kind in UNDELIVERABLE_REASONS
+                record["state"] = "cleanup-pending" if owed else "cancelled"
                 record["delivery"] = "failed"
-                record["cleanup"] = "complete"
+                record["cleanup"] = "pending" if owed else "complete"
                 record["observation"] = updated_observation
                 record["revision"] = int(record.get("revision", 0)) + 1
                 record["updated_at"] = time.time()
                 self._write_record(path, record)
+                if effective.get("harness") == "claude":
+                    from shared_readiness import wake_runner
+                    wake_runner(self.root)
                 return record
             finally:
                 os.close(fd)
@@ -3860,6 +4203,61 @@ class ObligationStore:
             observation = {**observation, **(extra or {}), "phase": new_phase}
             record["observation"] = observation
             record["state"] = state
+            record["revision"] = int(record.get("revision", 0)) + 1
+            record["updated_at"] = time.time()
+            self._write_record(path, record)
+            return record
+        finally:
+            os.close(fd)
+            self._invalidate_list_record(duty_id)
+
+    def forget_transfer(self, duty_id: str, ref: str) -> None:
+        """Drop the sent message ``ref`` from the duty as it stands now, unless it names another by now."""
+        path = self._record_path(duty_id)
+        fd = self._lock(duty_id)
+        try:
+            record = _read_record(path)
+            if record is None or (record.get("observation") or {}).get("transfer_ref") != ref:
+                return
+            del record["observation"]["transfer_ref"]
+            record["revision"] = int(record.get("revision", 0)) + 1
+            record["updated_at"] = time.time()
+            self._write_record(path, record)
+        finally:
+            os.close(fd)
+            self._invalidate_list_record(duty_id)
+
+    def bind_retire_handoff(self, duty_id: str, ref: str) -> dict | None:
+        """Attach an accepted card without changing a retire's identity or phase."""
+        path = self._record_path(duty_id)
+        fd = self._lock(duty_id)
+        try:
+            record = _read_record(path)
+            if (record is None or record["intent"].get("kind") != "retire"
+                    or record.get("state") == "cancelled"):
+                return None
+            if record.get("state") != "complete" and record["intent"].get("handoff_ref") != ref:
+                record["intent"]["handoff_ref"] = ref
+                record["revision"] = int(record.get("revision", 0)) + 1
+                record["updated_at"] = time.time()
+                self._write_record(path, record)
+            return record
+        finally:
+            os.close(fd)
+            self._invalidate_list_record(duty_id)
+
+    def bind_retire_lifetime(self, duty_id: str, foreground: dict) -> dict | None:
+        """Give an unsent retire the process its booking could not read; a known one never changes."""
+        path = self._record_path(duty_id)
+        fd = self._lock(duty_id)
+        try:
+            record = _read_record(path)
+            if (record is None or record["intent"].get("kind") != "retire"
+                    or record.get("state") not in _PENDING_STATES
+                    or (record.get("observation") or {}).get("phase", "waiting") != "waiting"
+                    or record["intent"]["identity"].get("foreground") is not None):
+                return record
+            record["intent"]["identity"]["foreground"] = foreground
             record["revision"] = int(record.get("revision", 0)) + 1
             record["updated_at"] = time.time()
             self._write_record(path, record)
@@ -4118,7 +4516,7 @@ def pane_readiness(
     native_turn: str,
     form_state: str = "unknown",
     draft_state: str = "unknown",
-    bound_work: tuple[RegisteredWorkObservation, ...] = (),
+    bound_work: tuple[RegisteredWorkObservation | RetireWorkBlocker, ...] = (),
     bindings_state: str = "observed",
     provenance: tuple[tuple[str, str], ...] = (),
     purpose: str = "completion",
@@ -4164,20 +4562,199 @@ def execution_attempts_for_processes(processes: Iterable[dict]) -> tuple[str, ..
     return tuple(sorted(attempts))
 
 
+def _retire_deliveries(jobs, rows):
+    """Current results can include batch notices with no delivery ID on the row."""
+    from dispatch_completion_join import (
+        materialize_backstop_due,
+        owner_delivery_admission,
+        unpersistable_recipient_kind,
+    )
+    import dispatch_pending_delivery as pending
+
+    scopes = {}
+    for status, metadata in rows:
+        scopes.setdefault(metadata["parent_sid"], {})[metadata["attempt_id"]] = (status, metadata)
+    unread, unknown = set(), set()
+    for recipient, attempts in scopes.items():
+        named = {}
+        for attempt, (_, metadata) in attempts.items():
+            delivery_id = metadata.get("delivery_id", "")
+            if delivery_id.startswith("delivery-") and _SAFE_ID.fullmatch(delivery_id):
+                named.setdefault(delivery_id, set()).add(attempt)
+            elif metadata.get("delivery_intent") == "1":
+                unknown.add(attempt)
+        directory = pending.record_directory(jobs.parent, recipient)
+        try:
+            ids = {path.stem for path in directory.iterdir()
+                   if path.name.startswith("delivery-") and path.suffix == ".json"}
+        except FileNotFoundError:
+            ids = set()
+        except OSError:
+            unknown.update(attempts)
+            continue
+        for delivery_id in sorted(ids | named.keys()):
+            expected = named.get(delivery_id, set())
+            members = set()
+            try:
+                # Observe the backstop first. If a record is then gone, pruning
+                # wrote its marker before unlinking it. A newly published record
+                # still gets read even when the backstop no longer thinks it is due.
+                due = expected and materialize_backstop_due(jobs.parent, recipient, delivery_id)
+                with contextlib.suppress(FileNotFoundError):
+                    if not stat.S_ISREG((directory / (delivery_id + ".json")).lstat().st_mode):
+                        raise ValueError("delivery-record-not-regular")
+                record = pending.read(jobs.parent, recipient, delivery_id)
+                if record is None:
+                    if due:
+                        for attempt in expected:
+                            status, metadata = attempts[attempt]
+                            if metadata.get("delivery_intent") != "1" or unpersistable_recipient_kind(metadata):
+                                continue
+                            state = owner_delivery_admission(jobs, status, metadata)
+                            if state in {"ready", "pending"}:
+                                unread.add(attempt)
+                            elif state == "unknown":
+                                unknown.add(attempt)
+                    continue
+                members = set(record["attempt_ids"]) & attempts.keys()
+                if not (expected or members):
+                    continue
+                pending.received_ack_identity(record, recipient, delivery_id)
+                for attempt in expected:
+                    _, metadata = attempts[attempt]
+                    if not _registered_delivery_matches(
+                            record, delivery_id, attempt, metadata,
+                            metadata.get("parent_completion_delivery")):
+                        unknown.add(attempt)
+                if record["state"] in pending.OPEN_STATES:
+                    unread.update(members - unknown)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+                unknown.update(expected | members or attempts)
+    return unread, unknown
+
+
+def _retire_bound_work(jobs, view, rows):
+    """Check only live processes, open routes and current unread results."""
+    from capacity_auto_resume import pending_capacity_resume
+    from dispatch_attempt_policy import TERMINAL_STATES
+    from dispatch_contract import observed_attempt_liveness
+    from dispatch_completion_join import route_free_delivery
+    from dispatch_notice_state import bound_route, closed_outcome
+    from dispatch_replacement import effective_attempts
+    from owner_route_binding import CURRENT_ROUTE_STATUSES, resolve_owner_route_lifecycle
+
+    def binding(metadata):
+        if metadata.get("worker_type") == "owner" and (
+                metadata.get("owner_route_file") or not metadata.get("route_file")):
+            current, state = resolve_owner_route_lifecycle(
+                jobs, owner_attempt_id=metadata["attempt_id"])
+            if current is None or state not in CURRENT_ROUTE_STATUSES:
+                raise ValueError("owner-route-unavailable")
+            return current.route_file, current.route_id, current.route_hash
+        prefix = "" if metadata.get("route_file") else "owner_"
+        return tuple(metadata.get(prefix + key, "") for key in ("route_file", "route_id", "route_hash"))
+
+    @cache
+    def open_route(path, route, digest):
+        if not all((path, route, digest)):
+            raise ValueError("registered-route-unavailable")
+        route_path, definition = bound_route(
+            {"route_file": path, "route_id": route, "route_hash": digest}, jobs)
+        outcome = closed_outcome(route_path, definition)
+        if (not outcome or outcome.get("finish_pending")
+                or pending_capacity_resume(jobs, route_path, definition, outcome)):
+            return definition
+        return None
+
+    @cache
+    def latest_attempt(path, route, digest, owner_attempt):
+        candidates = {record.order: record for record in view.route_alias_candidates(route, digest)}
+        for record in view.completion_attempt_records(owner_attempt):
+            candidates[record.order] = record
+        ranked = []
+        for record in candidates.values():
+            candidate = record.completion_metadata()
+            attempt = candidate.get("attempt_id", "")
+            try:
+                if binding(candidate) != (path, route, digest):
+                    continue
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                continue  # An unconfirmed sibling cannot supersede this attempt.
+            timestamp = datetime.fromisoformat(record.fields[0])
+            if not timestamp.tzinfo or _conflicting_retire_rows(view, attempt):
+                raise ValueError("registered-route-order-unavailable")
+            ranked.append((timestamp, record.order, attempt))
+        return max(ranked)[-1] if ranked else None
+
+    unread, unknown = _retire_deliveries(jobs, rows)
+    for status, metadata in rows:
+        attempt = metadata["attempt_id"]
+        route = metadata.get("route_id") or metadata.get("owner_route_id", "")
+        try:
+            process = observed_attempt_liveness(status, metadata).process_state
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            process = "unknown"
+        if process == "live":
+            yield RetireWorkBlocker(attempt, route, "pending", "registered-process-live")
+            continue
+        if attempt in unread:
+            yield RetireWorkBlocker(attempt, route, "pending", "registered-delivery-unread")
+            continue
+        try:
+            route_open = False
+            if status not in TERMINAL_STATES or not route_free_delivery(metadata):
+                path, route, digest = binding(metadata)
+                definition = open_route(path, route, digest)
+                if definition and metadata.get("worker_type") == "owner":
+                    current, _ = effective_attempts(jobs, {attempt})
+                    route_open = attempt in current
+                elif definition:
+                    latest = latest_attempt(path, route, digest, definition.get("owner_attempt_id", ""))
+                    route_open = latest in {None, attempt}
+            route_known = True
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            route_open, route_known = False, False
+        if route_open:
+            yield RetireWorkBlocker(attempt, route, "pending", "registered-route-open")
+        elif process != "quiescent":
+            yield RetireWorkBlocker(attempt, route, "unknown", "registered-process-unknown")
+        elif attempt in unknown:
+            yield RetireWorkBlocker(attempt, route, "unknown", "registered-delivery-unknown")
+        elif not route_known:
+            yield RetireWorkBlocker(attempt, route, "unknown", "registered-route-unknown")
+
+
+def _conflicting_retire_rows(view, attempt):
+    return len({record.fields for record in view.completion_attempt_records(attempt)}) > 1
+
+
+def _retire_answering_row(view, metadata):
+    """The row whose holder answers for this one. A stage answers to its owner and goes where the
+    owner goes, though its own row keeps the session both were launched for. Without one readable
+    owner row of that same session, its own row decides."""
+    attempt = metadata.get("parent_attempt_id") if metadata.get("dispatch_depth") == "2" else ""
+    if not attempt or _conflicting_retire_rows(view, attempt):
+        return metadata
+    _status, owner = view.handover_attempt(attempt) or ("", {})
+    return owner if owner.get("parent_sid") == metadata.get("parent_sid") else metadata
+
+
 def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
                         jobs: str | Path | None = None,
                         execution_attempt_ids: tuple[str, ...] = (),
                         include_parent: bool = True,
+                        retiring: bool = False,
                         read_context=None,
                         registry_append_only: bool = False,
                         authority_out: dict | None = None,
                         selected_rows: list[dict] | tuple[dict, ...] | None = None,
                         expected_handover_keys: list | tuple | None = None,
-                        ) -> tuple[tuple[RegisteredWorkObservation, ...], str]:
+                        ) -> tuple[tuple[RegisteredWorkObservation | RetireWorkBlocker, ...], str]:
     """Read exact executor, registered-parent or handed-over attempt bindings.
 
     Input readiness considers executor bindings only, so it passes
     ``include_parent=False`` and skips observing every parented attempt.
+    Retirement checks current live work for each child held by the seat.
     """
     from dispatch_contract import (
         observed_attempt_liveness,
@@ -4187,7 +4764,7 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
     )
     from dispatch_terminal_commit import owner_completion_state
     from dispatch_seat_handover import owns as seat_owns, effective_parent_harness
-    from dispatch_registry_cache import registry_view
+    from dispatch_registry_cache import registry_read_scope, registry_view
 
     if jobs is None:
         state_root = resolve_dispatch_state_root(resolve_agent_home())
@@ -4211,6 +4788,8 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
             return (), "observed"
         if view.malformed_rows:
             return (), "unknown"
+    elif retiring:
+        return (), "unknown"  # Retirement needs the current registry, including route peers.
     else:
         view = None
         if not isinstance(selected_rows, (list, tuple)):
@@ -4333,7 +4912,8 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
     if authority_out is not None:
         authority_out["rows"] = authority_rows if authority_complete else None
 
-    result: list[RegisteredWorkObservation] = []
+    result: list[RegisteredWorkObservation | RetireWorkBlocker] = []
+    retire_rows = []
     for status, record in (candidates[key] for key in sorted(candidates)):
         if isinstance(record, dict):
             metadata = record["metadata"]
@@ -4343,14 +4923,15 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
         executor = (metadata.get("attempt_id") in execution_attempt_ids
                     and metadata.get("harness") == harness)
         if include_parent:
-            parent_owned = seat_owns(metadata, session_id, jobs_path,
+            answering = _retire_answering_row(view, metadata) if retiring else metadata
+            parent_owned = seat_owns(answering, session_id, jobs_path,
                                      read_context=read_context)
             if parent_owned is None and not executor:
                 # Whose work this is cannot be read now: neither this session's nor
                 # another's, so the observation is unknown, as for an unreadable registry.
                 return (), "unknown"
             parent_harness = effective_parent_harness(
-                metadata, jobs_path, read_context=read_context)
+                answering, jobs_path, read_context=read_context)
         else:
             parent_owned = False
             parent_harness = ""
@@ -4359,16 +4940,27 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
         if not executor and not parent:
             continue
         attempt_id = metadata.get("attempt_id", "")
-        if not attempt_id:
+        if not attempt_id or (retiring and _conflicting_retire_rows(view, attempt_id)):
             return (), "unknown"
+        if retiring and parent and not executor:
+            retire_rows.append((status, metadata))
+            continue
         live = observed_attempt_liveness(status, metadata)
         decision = decide_attempt(
             status, metadata, process_state=live.process_state,
             process_reason=live.process_reason,
             terminal_observed=live.state == "reconcile-needed",
         )
-        if parent:
-            # Parent watch/retire readiness is derived from the exact result
+        cancelled = False
+        if (decision.action == "settle-cancellation" and live.process_state == "quiescent"
+                and metadata.get("parent_close_settled") == "1" and not terminal_conflict_pending(metadata)):
+            from route_parent_close import cancellation_settled
+            try:
+                cancelled = cancellation_settled(metadata, jobs_path) is True
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                pass
+        if parent and not (executor and cancelled):
+            # Parent watch readiness is derived from the exact result
             # delivery below; owner closure is a separate completion controller.
             closure_state = "pending"
         else:
@@ -4381,9 +4973,10 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
             closure_state = ("settled" if closure in {"not-applicable", "complete"}
                              else "unknown" if closure == "unknown" else "pending")
         delivery_state = "unknown"
-        if parent and status == "done":
+        if (parent and status == "done") or cancelled:
             if metadata.get("delivery_intent") != "1":
-                delivery_state = "not-required"
+                if not cancelled or not metadata.get("delivery_persistence_refused"):
+                    delivery_state = "not-required"
             else:
                 delivery_id = metadata.get("delivery_id")
                 expected_digest = metadata.get("delivery_receipt_digest")
@@ -4391,18 +4984,24 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
                 if delivery_id and expected_digest and expected_revision:
                     try:
                         import dispatch_pending_delivery as pending
-                        delivery = pending.read(state_root, metadata.get("parent_sid", ""),
-                                                delivery_id)
-                        if (delivery and delivery.get("delivery_id") == delivery_id
-                                and attempt_id in delivery.get("attempt_ids", [])
-                                and delivery.get("recipient_kind") == metadata.get(
-                                    "parent_completion_delivery")
-                                and delivery.get("receipt_digest") == expected_digest
-                                and (delivery.get("row_revisions") or {}).get(attempt_id)
-                                    == expected_revision):
+                        recipient = metadata.get("parent_sid", "")
+                        carrier = metadata.get("parent_completion_delivery")
+                        delivery = pending.read(state_root, recipient, delivery_id)
+                        if (delivery and _registered_delivery_matches(
+                                delivery, delivery_id, attempt_id, metadata, carrier)
+                                and delivery.get("recipient_digest") == pending.recipient_digest(recipient)):
                             delivery_state = (delivery.get("state") if delivery.get("state") in {
                                 "pending", "claimed", "queued", "unverified", "sent-ambiguous",
                                 "acked", "rejected", "expired"} else "unknown")
+                        elif delivery is None and (decision.action == "advance" or cancelled):
+                            terminal = _registered_terminal_state(
+                                state_root, recipient, delivery_id, attempt_id, metadata, carrier)
+                            if terminal and not cancelled:
+                                from dispatch_notice_state import route_obligation_outcome
+                                outcome = route_obligation_outcome(metadata, jobs_path)
+                                if not outcome or outcome.get("terminal_gate_proven") is not True:
+                                    terminal = None
+                            delivery_state = terminal or "unknown"
                     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                         pass
         result.append(RegisteredWorkObservation(
@@ -4412,8 +5011,15 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
             owner_completion_state=closure_state,
             cleanup_state=("pending" if metadata.get("cleanup_pending") == "1" else "settled"),
             pane_relation="executor" if executor else "parent",
-            delivery_state=delivery_state if parent else "unknown",
+            delivery_state=delivery_state, cancellation_settled=cancelled,
+            route_id=(metadata.get("parent_close_route_id") or metadata.get("owner_route_id")
+                      or metadata.get("route_id", "")),
             provenance=(("jobs", str(jobs_path)), ("registry_status", status),
                         ("registry_state_root", str(state_root))),
         ))
+    if retire_rows:
+        with registry_read_scope(pinned=view):
+            if registry_view(jobs_path) is not view:
+                return (), "unknown"
+            result.extend(_retire_bound_work(jobs_path, view, retire_rows))
     return tuple(result), "observed"

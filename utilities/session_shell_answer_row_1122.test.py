@@ -108,10 +108,11 @@ class AnswerRowWithoutObservationTest(unittest.TestCase):
         self.gap()
         self.assert_answerable_with_choices(self.board(retained))
         # Its session withdraws it (`questions close`) beside a second one: the old request is gone,
-        # the new one is not listed yet.
-        self.f.ask(sid=SID, text="a second question", choices=["x", "y"])
+        # the new one is listed at once (12-08).
+        second, _ = self.f.ask(sid=SID, text="a second question", choices=["x", "y"])
         waits.close_message("claude", SID, self.f.seat("claude", SID).key, shown[0]["id"])
-        self.assertFalse([row for row in self.board(retained) if row.get("answerable") is True])
+        self.assertEqual([row["id"] for row in self.board(retained) if row.get("answerable") is True],
+                         [second["id"]])
         # Or the session's own input answers it (a choice's number typed in the session) and closes it.
         self.assertTrue(waits._refresh_cache())
         again = self.board()
@@ -221,6 +222,12 @@ class AnswerRowWithoutObservationTest(unittest.TestCase):
                                       "harness": "claude", "from": SID, "sid": "fixture-successor",
                                       "ts": time.time()}) + "\n")
         broken.chmod(0o600)
+        # The seat went on and this session ended: the next collection lists the questions as the new one's (12-23).
+        ended = self.f.peer.steward_marker_path("claude", SID)
+        ended.parent.mkdir(parents=True, exist_ok=True)
+        ended.write_text(json.dumps({"harness": "claude", "session_id": SID,
+                                     "session_end": {"reason": "exit", "at": time.time()}}))
+        self.assertTrue(waits._refresh_cache())
         successor = self.project()
         self.assertEqual(successor["questions"], [])
         self.assertEqual(successor["panel"]["requests"], [])

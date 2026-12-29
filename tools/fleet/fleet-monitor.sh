@@ -40,9 +40,14 @@ fi
 # FLEET_PYTHON overrides interpreter discovery. On Windows the `python`/`python3`
 # on PATH are the WindowsApps app-execution aliases (a pymanager stub that can
 # crash with "Internal error 0x00000001"); the launcher points FLEET_PYTHON at a
-# real python.exe to bypass it.
-PY=${FLEET_PYTHON:-$(command -v python3 || command -v python || true)}
-if [ -z "$PY" ]; then echo "fleet: python3 is required." >&2; exit 1; fi
+# real python.exe to bypass it. The full path is kept because a pane opened below
+# can have another PATH.
+PY=${FLEET_PYTHON:-}
+if [ -z "$PY" ]; then
+  . "$HARNESS_ROOT/utilities/select-python.sh"
+  if [ -n "$HEARTING_PYTHON_ERROR" ]; then echo "fleet: $HEARTING_PYTHON_ERROR" >&2; exit 1; fi
+  PY=$(command -v "$HEARTING_PYTHON")
+fi
 if [ ! -f "$FLEET_PY" ]; then echo "fleet: fleet.py was not found ($FLEET_PY)." >&2; exit 1; fi
 
 # Remove --window exactly once before routing because fleet.py does not accept it.

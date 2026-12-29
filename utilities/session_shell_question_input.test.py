@@ -61,7 +61,7 @@ with open(cfg['received'],'wb',buffering=0) as log:
             if not data or data==b'\x04':break
             if log.tell()+len(data)>1048576:raise RuntimeError('input log cap')
             log.write(data)
-            if data==b'x':os.write(1,b'x')
+            if data and not data.strip(b'x'):os.write(1,data)  # a busy machine reads two at once
             if data==b'\x02':os.write(1,b'\x1b[?2004l\x1b[?1004l\x1b[?25l')
             if data==b'\x03':os.write(1,b'\x1b[?2004h\x1b[?1004h\x1b[?25h')
         state=open(cfg['state']).read()
@@ -72,24 +72,34 @@ const fs=require('node:fs'),cfg=JSON.parse(fs.readFileSync(process.env.LOOP_CONF
 if(process.argv.some(a=>a.endsWith('/session-shell/host.cjs'))){
  process.env.HEARTING_SHELL_PYTHON=cfg.backend;
  const cp=require('node:child_process'),path=require('node:path');
- let caretText=null;
+ let caretText=null,unpainted=false,painted='';
  const blockPath=path.join(path.dirname(process.argv.find(a=>a.endsWith('/session-shell/host.cjs'))),'block-input.cjs');
  const create=require(blockPath);
  require.cache[blockPath].exports=(...args)=>{const b=create(...args),detail=b.detail;
-  b.detail=options=>{const rows=detail(options);caretText=null;if(b.typing)for(const row of rows){const at=row.findIndex(p=>p.caret);if(at>=0)caretText=row.slice(0,at+1).map(p=>p.text).join('');}return rows;};return b;};
+  b.detail=options=>{const rows=detail(options),was=caretText;caretText=null;if(b.typing)for(const row of rows){const at=row.findIndex(p=>p.caret);if(at>=0)caretText=row.slice(0,at+1).map(p=>p.text).join('');}if(caretText!==was)unpainted=true;return rows;};return b;};
  const cells=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
  let observations=0;
+ // The popup is laid out some ms before its frame is written, and a resized pane is painted some ms after it
+ // changes: until then the screen is the frame before, and the coming frame has its own observation. While this
+ // runs the host writes nothing, so a caret that is elsewhere is looked at again until tmux has read the whole
+ // frame; one that stays there is recorded.
  function observe(){
+  if(unpainted)return;
+  let found;const until=Date.now()+1000;
+  do{found=look();}while(found&&String(found.actual)!==String(found.expected)&&Date.now()<until);
+  if(found&&observations++<2000)fs.appendFileSync(cfg.frames,JSON.stringify(found)+'\n');
+ }
+ function look(){
   try{
-   const snap=cp.execFileSync('tmux',['-S',cfg.socket,'capture-pane','-p','-t','qi:0.0',';','display-message','-p','-t','qi:0.0','CURSOR=#{cursor_x},#{cursor_y}'],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:2000}).trimEnd().split('\n');
-   const actual=snap.pop().slice(7).split(',').map(Number),candidates=[];
-   if(caretText===null)return;
+   const snap=cp.execFileSync('tmux',['-S',cfg.socket,'capture-pane','-p','-t','qi:0.0',';','display-message','-p','-t','qi:0.0','CURSOR=#{cursor_x},#{cursor_y},#{pane_width}x#{pane_height}'],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:2000}).trimEnd().split('\n');
+   const [x,y,size]=snap.pop().slice(7).split(','),actual=[+x,+y],candidates=[];
+   if(caretText===null||size!==painted)return;
    snap.forEach((line,y)=>{const at=line.indexOf('│ '+caretText);if(at>=0)candidates.push({actual,expected:[cells(line.slice(0,at+2)+caretText),y]});});
-   if(candidates.length&&observations++<2000)fs.appendFileSync(cfg.frames,JSON.stringify(candidates.at(-1))+'\n');
+   return candidates.at(-1);
   }catch{}
  }
  const write=process.stdout.write.bind(process.stdout);let total=0;
- process.stdout.write=function(data,...args){const bytes=Buffer.from(data);total+=bytes.length;if(total>2097152)throw Error('output cap');fs.appendFileSync(cfg.output,bytes);const result=write(data,...args);if(bytes.includes(Buffer.from('\x1b[?2026l')))setTimeout(observe,10);return result;};
+ process.stdout.write=function(data,...args){const bytes=Buffer.from(data);total+=bytes.length;if(total>2097152)throw Error('output cap');fs.appendFileSync(cfg.output,bytes);const result=write(data,...args);if(bytes.includes(Buffer.from('\x1b[?2026l'))){if(!bytes.includes(Buffer.from('\x1b[?2026h\x1b7'))){unpainted=false;painted=process.stdout.columns+'x'+process.stdout.rows;}setTimeout(observe,10);}return result;};
 }
 '''
 
@@ -130,7 +140,7 @@ const words=rows=>rows.map(r=>r.map(p=>p.text).join('')).join('\n');
 const cases={
  visible:async create=>{const x=setup(create);assert(x.rows().some(r=>r.map(p=>p.text).join('')==='› '));},
  letters:async create=>{for(const first of ['r','w','f','p','t','한','!']){const x=setup(create);assert.deepEqual((await x.send(first+'note\r'))?.answers.q,[first+'note']);assert.deepEqual(x.actions,[]);}},
- mixed:async create=>{const x=setup(create);assert.deepEqual((await x.send('2hello\r'))?.answers.q,['v2','hello']);assert(words(x.b.sent()).includes('Second, hello'));},
+ mixed:async create=>{const x=setup(create);assert.deepEqual((await x.send('2hello\r'))?.answers.q,['v2','hello']);assert(words(x.b.sent()).includes('Second, hello (Synthetic…)'),'one question head, once, after its values');},
  down_digits:async create=>{const x=setup(create);assert.deepEqual((await x.send('2\x1b[B123\r'))?.answers.q,['v2','123']);},
  up_retains:async create=>{const x=setup(create);assert.deepEqual((await x.send('note\x1b[A2\r'))?.answers.q,['v2','note']);},
  click:async create=>{const x=setup(create);x.b.write();assert.deepEqual((await x.send('12\r'))?.answers.q,['12']);},
@@ -147,7 +157,9 @@ const cases={
  const marks=s=>s.replace(/^\[\[\{"text":"› "/,'[[{"text":"▶ "').replace(/\{"text":"▸"/g,'{"text":"▶"');
  for(const columns of [96,56,17])for(const budget of [24]){const draw=create=>JSON.stringify(setup(create,{free_text:false}).rows(columns,budget),(k,v)=>k==='choiceIndex'?undefined:v).replace(' · t text','');assert.equal(draw(current),marks(draw(previous.exports)));}
  for(const columns of [96,56,17])for(const budget of [24])for(const keys of ['', '\r']){
-  const draw=create=>{const x=setup(create);x.b.leave();x.b.update([{id:'decision',revision:'one',answerable:true,answer_kind:'decision',questions:[{id:'q',question:'Decision'}]}],'',{});x.b.enter();x.b.input(Buffer.from(keys));return JSON.stringify(x.rows(columns,budget),(k,v)=>k==='choiceIndex'?undefined:v).replace(' · t text','');};assert.equal(draw(current),marks(draw(previous.exports)));
+  const draw=create=>{const x=setup(create);x.b.leave();x.b.update([{id:'decision',revision:'one',answerable:true,answer_kind:'decision',questions:[{id:'q',question:'Decision'}]}],'',{});x.b.enter();x.b.input(Buffer.from(keys));return JSON.stringify(x.rows(columns,budget),(k,v)=>k==='choiceIndex'?undefined:v).replace(' · t text','');};
+  // 12-16: the line under the choices that says why nothing was sent is no longer dim.
+  assert.equal(draw(current),marks(draw(previous.exports)).replace('"text":"answer every field · Tab next","dim":true','"text":"answer every field · Tab next","dim":false'));
  }
  const x=setup(current);assert.deepEqual((await x.send('2\r')).answers.q,['v2']);
  const y=setup(current);y.b.input(Buffer.from('a'.repeat(4096)+'한\x7fZ'));assert.equal((await y.send('\r')).answers.q[0],'a'.repeat(4095)+'Z');
@@ -265,7 +277,7 @@ const body=source.slice(source.indexOf('function wireDisplay() {'),source.indexO
   const ctx={terminal:{onData(){},onWriteParsed(){},onTitleChange(){},buffer:{onBufferChange(){}}},nativeReply(){},
    child:{onData(){},onExit(fn){exit=fn}},process:{on(){},stdin:{on(){}},stdout:{on(){}},exit(n){code=n}},
    userInput(){},switched:true,ended:false,heldStop(){},clearTimeout(){},frameTimer:0,projectionTimer:0,beatTimer:0,
-   watchers:new Map(),releaseWatchers:[],server:{close(){}},source:async()=>{},backend:null,
+   watchers:new Map(),releaseWatchers:[],releaseWatchRetry:undefined,releaseWatchStable:undefined,server:{close(){}},source:async()=>{},backend:null,
    paintedModes:new Map([[1,enabled],[9,enabled]]),emit(s){output+=s},fs:{rmSync(){}},socketPath:'fixture',nextPath:'fixture-next',seedFile:null};
   vm.runInNewContext(body+'\nwireDisplay();',ctx);await exit({exitCode:7});
   const extra=enabled?'\x1b[?1l\x1b[?9l':'';
@@ -321,7 +333,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
     def test_private_tmux_visible_choice_payload_table(self):
         if not shutil.which('tmux'):
             self.skipTest('tmux unavailable')
-        with tempfile.TemporaryDirectory(prefix='qm-') as temp:
+        with tempfile.TemporaryDirectory(prefix='qm-', ignore_cleanup_errors=True) as temp:  # the shell's helpers may still be writing
             root = Path(temp)
             runner = load('qm_isolation', ROOT/'tools/run-tests.py')
             env = runner.build_isolated_env(root, repo_root=ROOT)
@@ -345,7 +357,10 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                      (['click-write', '1가'], [], ['1가']),
                      (['가', '\x7f'], [], None),
                      (['3', '\t', '\t', '\t'], [3], ['v3']),
-                     (['click-3', '가나'], [3], ['v3', '가나'])]
+                     (['click-3', '가나'], [3], ['v3', '가나']),
+                     # 12-02: ↓ down to the answer row and ↑ back then ↓ again mark and send no choice.
+                     (['\x1b[B', '\x1b[B', '가나'], [], ['가나']),
+                     (['가나', '\x1b[A', '\x1b[B', '다'], [], ['가나다'])]
             for layout, cols in [('bottom', 100), ('side', 160)]:
                 case = root/layout
                 case.mkdir()
@@ -384,20 +399,21 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                 birth = Path(f'/proc/{server}/stat').read_text().rsplit(') ', 1)[1].split()[19]
                 def screen():
                     return tm('capture-pane', '-p', '-t', 'qi:0.0').splitlines()
-                def waitfor(predicate):
+                def waitfor(predicate, what=''):
+                    # A key is painted later than the send's delay on a busy machine: read again till the screen says it.
                     until = time.monotonic()+25
                     while time.monotonic() < until:
                         rows = screen()
                         if predicate(rows):
                             return rows
                         time.sleep(.08)
-                    self.fail('missing synthetic screen: '+'\n'.join(screen()))
+                    self.fail(f'missing synthetic screen: {what}\n'+'\n'.join(screen()))
                 def send(data):
                     raw = data.encode()
                     tm('send-keys', '-t', 'qi:0.0', '-H', *[f'{v:02x}' for v in raw])
                     time.sleep(.15)
                 def click(needle):
-                    rows = screen()
+                    rows = waitfor(lambda rows: any(needle in row for row in rows), needle)
                     y = next(y for y, row in enumerate(rows) if needle in row)
                     x = cells(rows[y].split(needle)[0])+1+(2 if needle.startswith('│ ') else 0)
                     send(f'\x1b[<0;{x};{y+1}M\x1b[<0;{x};{y+1}m')
@@ -423,9 +439,8 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                                 click('3  Item 3')
                             else:
                                 send(key)
-                        rows = screen()
-                        actual = [int(m.group(1)) for row in rows if (m := re.search(r'▶ ([123])  Item', row))]
-                        self.assertEqual(actual, mark, (layout, keys, rows))
+                        marked = lambda rows: [int(m.group(1)) for row in rows if (m := re.search(r'▶ ([123])  Item', row))]
+                        waitfor(lambda rows: marked(rows) == mark, (layout, keys, 'marks', mark))
                         before = (case/'answers').read_text().splitlines() if (case/'answers').exists() else []
                         send('\r')
                         if payload is None:
@@ -435,7 +450,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                         after = (case/'answers').read_text().splitlines() if (case/'answers').exists() else []
                         sent = json.loads(after[-1])['answers']['q'] if len(after) > len(before) else None
                         self.assertEqual(sent, payload, (layout, keys))
-                        print('TMUX_RULE='+json.dumps(dict(layout=layout, keys=keys, mark=actual, sent=sent), ensure_ascii=False), flush=True)
+                        print('TMUX_RULE='+json.dumps(dict(layout=layout, keys=keys, mark=mark, sent=sent), ensure_ascii=False), flush=True)
                         send('\x1d')
                     send('\x04')
                 finally:
@@ -448,7 +463,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
 
     def test_private_tmux_caret_and_native_bytes(self):
         if not shutil.which('tmux'):self.skipTest('tmux unavailable')
-        with tempfile.TemporaryDirectory(prefix='qi-') as temp:
+        with tempfile.TemporaryDirectory(prefix='qi-',ignore_cleanup_errors=True) as temp:  # the shell's helpers may still be writing
             root=Path(temp)
             runner=load('qi_isolation',ROOT/'tools/run-tests.py')
             env=runner.build_isolated_env(root,repo_root=ROOT)
@@ -495,28 +510,48 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                             until=time.monotonic()+25
                             while time.monotonic()<until:
                                 s=screen()
-                                if any(word in line for line in s):return s
+                                if any(re.search(word,line) for line in s):return s
                                 time.sleep(.1)
                             self.fail('missing '+word+'\n'+'\n'.join(screen()))
+                        def wait_until(predicate,what,timeout=15):
+                            until=time.monotonic()+timeout
+                            while time.monotonic()<until:
+                                if predicate():return
+                                time.sleep(.05)
+                            self.fail('timeout waiting for '+what)
                         def send(data,delay=.12):
                             if isinstance(data,str):data=data.encode()
                             tm('send-keys','-t','qi:0.0','-H',*[f'{v:02x}' for v in data]);time.sleep(delay)
                         def click_answer_row():
-                            for y, line in enumerate(screen(), 1):
-                                match = re.search(r'│ (› ) *│', line)
+                            # The Tab before this is painted later than the send's delay on a busy machine.
+                            empty = r'│ (› ) *│'
+                            for y, line in enumerate(waitfor(empty), 1):
+                                match = re.search(empty, line)
                                 if match:
                                     x = cells(line[:match.start(1)]) + 1
                                     send(f'\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m')
                                     return
-                            self.fail('missing empty answer row')
 
                         def position(name):
+                            # The host paints asynchronously: give its next frame a
+                            # bounded chance to land before reading cursor+expected,
+                            # instead of trusting the send delay under load.
+                            frames=Path(cfg['frames'])
+                            before=len(frames.read_text().splitlines()) if frames.exists() else 0
+                            until=time.monotonic()+1.5
+                            while time.monotonic()<until:
+                                now=len(frames.read_text().splitlines()) if frames.exists() else 0
+                                if now>before:break
+                                time.sleep(.05)
                             s=screen();actual=list(map(int,tm('display-message','-p','-t','qi:0.0','#{cursor_x},#{cursor_y}').strip().split(',')))
                             observations=[json.loads(line) for line in Path(cfg['frames']).read_text().splitlines()] if Path(cfg['frames']).exists() else []
                             expected=observations[-1]['expected'] if observations else None
                             measured.append(dict(layout=layout,case=name,actual=actual,expected=expected,ok=actual==expected))
                         # Let the initial asynchronous projection settle its bottom-panel height.
-                        waitfor('READY');waitfor('QUESTIONS');time.sleep(2)
+                        # The frames file is written only once a caret exists (typing), so it
+                        # cannot signal the first paint; keep the settle wait for the projection.
+                        # (`QUESTIONS` alone stands before the first projection, `? QUESTIONS` under `Checking`.)
+                        waitfor('READY');waitfor('to answer');time.sleep(2)
                         for state in ('idle','working'):
                             (case/'state').write_text(state);time.sleep(.6)
                             begin=Path(cfg['output']).stat().st_size;clock=time.monotonic()
@@ -531,6 +566,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                         # Native mode transitions still reach the terminal exactly once.
                         for control,flag in [(b'\x02',b'l'),(b'\x03',b'h')]:
                             start_mode=Path(cfg['output']).stat().st_size;send(control,.3)
+                            wait_until(lambda: all(b'\x1b[?'+mode+flag in Path(cfg['output']).read_bytes()[start_mode:] for mode in (b'2004',b'1004',b'25')),f'the modes of {control}')
                             raw_mode=Path(cfg['output']).read_bytes()[start_mode:]
                             for mode in (b'2004',b'1004',b'25'):
                                 self.assertEqual(raw_mode.count(b'\x1b[?'+mode+flag),1,(mode,raw_mode))
@@ -543,13 +579,13 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                             pane_tty=tm('display-message','-p','-t','qi:0.0','#{pane_tty}').strip()
                             with open(pane_tty,'wb',buffering=0) as tty:
                                 tty.write(b'\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?25l')
-                            time.sleep(.15)
-                            self.assertEqual(tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip(),'000')
-                            tm('resize-window','-t','qi:0','-x',str(cols-1),'-y','30');time.sleep(.3)
-                            self.assertEqual(tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip(),'111')
+                            wait_until(lambda: tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip()=='000','the modes lost')
+                            tm('resize-window','-t','qi:0','-x',str(cols-1),'-y','30')
+                            wait_until(lambda: tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip()=='111','mode flags after resize')
                             start=Path(cfg['received']).stat().st_size
-                            tm('set-buffer','-b','qf','PASTE');tm('paste-buffer','-p','-b','qf','-t','qi:0.0');time.sleep(.2)
-                            os.write(client.fd,b'\x1b[O');time.sleep(.2);os.write(client.fd,b'\x1b[I');time.sleep(.2)
+                            tm('set-buffer','-b','qf','PASTE');tm('paste-buffer','-p','-b','qf','-t','qi:0.0')
+                            os.write(client.fd,b'\x1b[O');os.write(client.fd,b'\x1b[I')
+                            wait_until(lambda: b'\x1b[200~PASTE\x1b[201~' in Path(cfg['received']).read_bytes()[start:] and b'\x1b[O' in Path(cfg['received']).read_bytes()[start:] and b'\x1b[I' in Path(cfg['received']).read_bytes()[start:],'paste and focus delivery')
                             delivered=Path(cfg['received']).read_bytes()[start:]
                             self.assertIn(b'\x1b[200~PASTE\x1b[201~',delivered)
                             self.assertIn(b'\x1b[O',delivered);self.assertIn(b'\x1b[I',delivered)
@@ -591,7 +627,8 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                                 send('\x1d');send('\x1b',.1)
                                 tm('resize-window','-t','qi:0','-x',str(cols-1),'-y','30')
                                 tm('resize-window','-t','qi:0','-x',str(cols),'-y','30')
-                        time.sleep(.4);received=Path(cfg['received']).read_bytes()[start:]
+                        wait_until(lambda: Path(cfg['received']).read_bytes()[start:].count(b'\x1b[201~')>=len(payload),'every paste segment delivered')
+                        received=Path(cfg['received']).read_bytes()[start:]
                         # A mouse report coalesced with the paste-end read can be forwarded as raw
                         # paste tail. Count it separately: it is not repeated answer text.
                         mouse=b'\x1b[<64;2;2M';forwarded=received.count(mouse);content=received.replace(mouse,b'')
@@ -613,8 +650,9 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                 server=int(tm('display-message','-p','#{pid}').strip())
                 birth=Path(f'/proc/{server}/stat').read_text().rsplit(') ',1)[1].split()[19]
                 try:
-                    time.sleep(.3);begin=Path(cfg['native_output']).stat().st_size;clock=time.monotonic()
+                    waitfor('READY');begin=Path(cfg['native_output']).stat().st_size;clock=time.monotonic()
                     for _ in range(10):send('x',.1)
+                    wait_until(lambda: Path(cfg['native_output']).stat().st_size-begin>=10,'every plain key echoed')
                     raw=Path(cfg['native_output']).read_bytes()[begin:]
                     plain_result=dict(seconds=round(time.monotonic()-clock,4),bytes=len(raw),escapes=raw.count(b'\x1b'))
                     self.assertEqual(raw,b'x'*10)

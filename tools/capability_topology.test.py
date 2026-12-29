@@ -59,12 +59,13 @@ PRESERVED_FULL_FIELD_DIGESTS = {
         "a4bd104ec88edb946d93712b6342d64892f45635e51dccaa4a2d2d385a746896",
         "a9b802f929cb1efdf839e4bae6f9f7c03bad3466d6193b9ff23d22a4ba9faaa9",
     ),
-    ("autopilot-code", ('audit', 'debug', 'dev')): (
+    # 2026-12-02 code's `debug` and `audit` folded into `dev`: only the key's mode list moves.
+    ("autopilot-code", ('dev',)): (
         "f2860df23ae5f7d983d261d8dbdd8367df32499c428421bdf869f28a466c632e",
         "c04f23733b6f6ad650d53b8997143b735c771631b5eaa8fb8679bb2f38555cbc",
     ),
     ("autopilot-design", ('default', 'media')): (
-        "ada624f2f8ce6303a9be8e064525353a7a3099037494118552b16868af067389",
+        "eb8e6027831b9e5120d7c5cdf2b644e78df0cc0434372ce70cb06cd100f1da31",
         "535ac7afb655d7d8040841733ed2b46bb7cb7d467279b7ed83cf34496659fca5",
     ),
     # Routing piece 11 (writing half): draft-production runs editorial/write (was research/research-survey).
@@ -77,7 +78,7 @@ PRESERVED_FULL_FIELD_DIGESTS = {
         "d06d03e9406c69a6d152d7c828ae6f271f5a3bf6588790d6d7b9d8509b7df964",
     ),
     ("autopilot-lab", ('eval',)): (
-        "57a8d1b68a185d2c68aa2a67fd1a11ea0e928017b7cd30018c9ebb5edc544eb8",
+        "dc28c8be4c16108fece1ad81c0cdbcb9d2a3a922505075be1c7f02e74c85f6e9",
         "0a81c46ba217f0b843cf8f2b2386c8fe1412c0029f59b3c112f13b1f7e19edda",
     ),
     # The base recipe retains the legacy preview gate; scoped new compiles
@@ -87,7 +88,7 @@ PRESERVED_FULL_FIELD_DIGESTS = {
         "e3ccd3e7ac35fe27b3fa77ae5a9744d8dbee11c8ccf223a1c258aaaf905d889d",
     ),
     ("autopilot-research", ('academic', 'market', 'technology')): (
-        "8b9ddb8934f860c3ecd1cc53cbd25435e4516b82b2b2f5a0de5c40f45032a0b2",
+        "b0f70e0248dd5edde33c7522a34ba81dd0845b8d33882111f278f46d5148d11b",
         "200eacddabdd14d82ffc0da1233434eb9d78ed3a64a0f9ee3f925523559543e9",
     ),
     ("autopilot-ship", ('default',)): (
@@ -113,7 +114,7 @@ def full_field_digest(value):
 class TestTopology(unittest.TestCase):
     def setUp(self): self.r = T.load_registry()
     def test_exact_coverage_and_digest(self):
-        result = T.validate_registry(self.r); self.assertEqual((14, 31), (result["capabilities"], result["recipes"])); self.assertEqual(T.registry_digest(self.r), T.registry_digest(json.loads(json.dumps(self.r, sort_keys=True))))
+        result = T.validate_registry(self.r); self.assertEqual((14, 29), (result["capabilities"], result["recipes"])); self.assertEqual(T.registry_digest(self.r), T.registry_digest(json.loads(json.dumps(self.r, sort_keys=True))))
     def test_missing_coverage(self):
         r=copy.deepcopy(self.r); r["recipes"].pop(); self.assertRaises(T.TopologyError, T.validate_registry, r)
     def test_cycle(self):
@@ -187,11 +188,11 @@ class TestTopology(unittest.TestCase):
             self.assertRaisesRegex(T.TopologyError,"read-only",T.validate_registry,r)
     def test_conditional_artifact_sink_coverage(self):
         expected={
-            ("autopilot-code",("audit","debug","dev")):("report","report","final_report.md"),
+            ("autopilot-code",("dev",)):("report","report","final_report.md"),
             ("autopilot-draft",("doc","paper","presentation")):("finalize","finalize","final-artifact"),
             # The setup sink moved off the detached run: a training process exiting is
             # not a workflow completing, so the sink offer anchors on the handoff that
-            # records what happens next (2026-08-04 KWS_Net_tf).
+            # records what happens next.
             ("autopilot-lab",("setup",)):("handoff","full-run","experiment-artifact"),
             ("autopilot-lab",("eval",)):("sync","publish","bundle-publication.json"),
             ("autopilot-refine",("default",)):("transaction","transaction","revised-artifact"),

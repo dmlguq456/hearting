@@ -118,7 +118,7 @@ Read the parent's `summary.md`, `STORY.md`, config, and checkpoint path. Use set
 
 ### `--ref <path>`
 
-Select a reference implementation such as `model/TF_Enhancer`. When omitted, consult `similar_models.md`. A parent checkpoint takes precedence over a reference baseline.
+Select a reference implementation such as `model/ExampleModel`. When omitted, consult `similar_models.md`. A parent checkpoint takes precedence over a reference baseline.
 
 ### `--intensity`
 
@@ -132,7 +132,7 @@ Derive verification rigor from intensity; there is no separate `--qa` axis. Use 
 
 ## Coding Constraints for Scaffold Work
 
-Before dispatching scaffold changes to the `dev/new-lib` unit, load `analysis_project/code/experiment_conventions.md` when available. The acting agent may also consult `mem profile 07_coding_convention` when cross-project preferences would materially help; project conventions take precedence.
+Before dispatching scaffold changes to the `dev/new-lib` unit, load `analysis_project/code/experiment_conventions.md` when available. The acting agent may also rely on the delivered coding-convention preferences when cross-project preferences would materially help; project conventions take precedence.
 
 1. **Minimize changes**: copy and adapt an existing model folder selected by `--ref` or `similar_models.md`; do not introduce a new layer by default.
 2. **Prefer existing layers**: follow the project's preferred-layer list. Require an explicit design decision before adding a new layer.
@@ -179,18 +179,15 @@ by the dispatch-depth-1 owner). Full contract: `capabilities/autopilot-lab.md`
 §Artifact Producer Lifecycle and `producer_lifecycle` in
 `capabilities/topologies.json`.
 
-1. After the route is compiled and bound, and before the first durable
-   artifact: `python3 <agent-home>/utilities/artifact_producer.py begin
-   --artifact-root <root> --route <route file> --capability autopilot-lab
-   --intensity <intensity> --env-file <env>`; export the returned
-   `AGENT_ARTIFACT_*` variables. `legacy-compat` means the cutover is inactive
-   and the legacy `experiments/` layout is still the write target.
+1. The launcher has already opened this route's cycle and carries its exact context
+   (`artifact_output_dir` in the dispatch metadata); run no `begin`. With no cycle
+   bound (cutover inactive), the legacy `experiments/` layout is the write target.
 2. Write every artifact under `$AGENT_ARTIFACT_OUTPUT_DIR/experiments/...` and raw
-   experiment data under `$AGENT_RAW_DATA_DIR`; never
+   experiment data in the two folders your dispatch prompt names as whole paths
+   (below `$AGENT_RAW_DATA_DIR`), given to the runner as its output argument, and
+   write the raw paths in `run.json`; never
    write to a legacy top-level bucket while the cutover is active, never write
    under `shared/`.
-3. Pass the exported `AGENT_ARTIFACT_*` variables to every stage dispatch
-   (the adapters forward them); stage workers call `begin --node <id>` and
-   join the same cycle.
+3. The runtime carries the same producer context through stage dispatch.
 4. The runtime completion controller owns registered route closure and producer finalization. Finish this owner procedure and return its exact handoff; do not manually close or finalize the route.
 5. Shared admission follows the capability's separate admission contract when applicable.

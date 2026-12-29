@@ -10,12 +10,14 @@ measured-unsupported for a session-generation proof, so the claim is made
 without one and the accepted trade is bounded at-least-once re-delivery over
 never-delivered. For every record addressed to this session that is pending
 or lease-expired, one bounded receipt line is injected as
-``additionalContext``. A real UserPromptSubmit acknowledges after rendering;
-SessionStart only observes and reconnects the existing courier, since startup
-context does not itself start inference. The Claude Code `asyncRewake` hook only
-wakes an idle session on exit code 2 and its exit-0 output waits for the next
-user interaction, so this sweep is the path that guarantees a completion is
-seen at the latest on the user's next prompt.
+``additionalContext``. A real UserPromptSubmit holds what it rendered until the
+transcript shows a model reply after it (a turn can die unread of a usage limit), and
+acknowledges at once only where no transcript can be read;
+SessionStart only shows what this conversation does not hold yet and reconnects the
+existing courier, since startup context does not itself start inference. The Claude
+Code `asyncRewake` hook only wakes an idle session on exit code 2 and its exit-0
+output waits for the next user interaction, so this sweep is the path that
+guarantees a completion is seen at the latest on the user's next prompt.
 """
 
 from __future__ import annotations
@@ -31,13 +33,16 @@ _STARTED_NS = time.monotonic_ns()
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utilities"))
 from dispatch_contract import dispatch_state_roots, resolve_agent_home  # noqa: E402
+from dispatch_recipient_receipt import PROMPT_SEND_SOURCE  # noqa: E402
 from dispatch_session_sweep import (  # noqa: E402
     ACTION_BUDGET_SECONDS,
     CLAUDE_CONTEXT_CHARS,
     activate,
     ack_delivered,
+    claude_hook_evidence,
     claude_receipt_observer,
     fit_inline,
+    hold_stop_sends,
     release_claims,
     replaced_session_notices,
     settle_replaced_session_notices,
@@ -110,13 +115,29 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
                         if _event_name(payload) == "UserPromptSubmit" else None)
     from dispatch_notice_state import NoticeReadContext
     notice_context = NoticeReadContext()
-    if _event_name(payload) == "UserPromptSubmit":
+    observed = receipt_observer(None, None, None) if receipt_observer else None
+    # Claude Code runs this hook for every prompt and notification it takes from its queue
+    # at a tool boundary, before the transcript shows any of them. Such a prompt follows the
+    # tool boundary's rule: the asyncRewake sends a completion, and this turn's Stop carries
+    # one it did not deliver. Carrying it here showed the queued wake's completion twice.
+    turn_running = bool((observed or {}).get("turn_running"))
+    # A turn a notification opens takes every notification that waited with it, and each one's
+    # prompt hook runs before the transcript shows the next. A completion the rewake hook has
+    # claimed may be the next one, so it is left to that turn as at a tool boundary (2026-12-23).
+    notified = (_event_name(payload) == "UserPromptSubmit"
+                and str(payload.get("prompt") or "").lstrip().startswith("<task-notification>"))
+    resumed = False
+    if _event_name(payload) == "SessionStart" and (observed := claude_hook_evidence(payload, session_id)):
+        resumed = payload.get("source") == "resume"
+        if resumed:
+            # The process that would have taken a prompt still waiting is gone, and what its hook added with it.
+            observed = {**observed, "passed_at": "~"}
+    if _event_name(payload) == "UserPromptSubmit" or resumed:
         # The previous turn's Stop blocks: ACK what the transcript holds, owe
         # the rest again (Claude Code may have overridden a block at its cap).
         try:
-            settle_stop_sends(session_id, roots, RECIPIENT_KIND,
-                              receipt_observer(None, None, None) if receipt_observer else None,
-                              new_prompt=True, deadline_ns=deadline_ns)
+            settle_stop_sends(session_id, roots, RECIPIENT_KIND, observed,
+                              new_prompt=not turn_running, deadline_ns=deadline_ns)
         except Exception:  # noqa: BLE001 -- they wait for their lease
             pass
     for root in roots:
@@ -134,11 +155,12 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
         try:
             if _event_name(payload) == "SessionStart":
                 records = activate(root, RECIPIENT_KIND, session_id, request_recovery=False,
-                                   notice_context=notice_context)
+                                   notice_context=notice_context, **({"evidence": observed} if observed else {}))
             else:
                 records, _entries = sweep_deliver(
                     root, RECIPIENT_KIND, session_id,
                     notice_context=notice_context, deadline_ns=deadline_ns, received_out=received,
+                    defer_completions=turn_running, defer_woken=notified,
                     **({"receipt_observer": receipt_observer} if receipt_observer else {}))
         except Exception:  # noqa: BLE001 -- fail-open (§13.33.1-(3))
             continue
@@ -162,10 +184,12 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
         # (peer-message-record.py stop) or the next prompt.
         context, batches, rest = fit_inline(batches, CLAUDE_CONTEXT_CHARS)
     prompt = _event_name(payload) == "UserPromptSubmit"
-    if received and prompt and str(payload.get("prompt") or "").lstrip().startswith("<task-notification>"):
+    unread = {delivery_id for delivery_id, _digest in (observed or {}).get("unanswered") or ()}
+    if notified and (woken := [record for record in received if record.get("delivery_id") in unread]):
         # A notification woke this turn and is in its own prompt: received, and owed its
-        # follow-through like a carried record (PG-44). A typed prompt owes nothing for them.
-        _note_turn_received(payload, session_id, [(None, received)])
+        # follow-through like a carried record (PG-44). A typed prompt owes nothing for them,
+        # nor does this turn for one an earlier turn's model answered.
+        _note_turn_received(payload, session_id, [(None, woken)])
     if rest and prompt:
         release_claims(session_id, rest, RECIPIENT_KIND, reason="claude-prompt-context-over-limit")
     # A plain `/clear` leaves the earlier session's completion with no recipient. One notice line per
@@ -213,11 +237,14 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
     )
     sys.stdout.flush()
     if prompt:
-        for root, records in batches:
-            try:
-                ack_delivered(root, session_id, records, acked_by=f"session-sweep:{session_id}")
-            except Exception:  # noqa: BLE001
-                pass
+        if observed is not None:
+            hold_stop_sends(session_id, batches, RECIPIENT_KIND, source=PROMPT_SEND_SOURCE)
+        else:   # nothing could show the reply later, so waiting for it would only show these again
+            for root, records in batches:
+                try:
+                    ack_delivered(root, session_id, records, acked_by=f"session-sweep:{session_id}")
+                except Exception:  # noqa: BLE001
+                    pass
         _note_turn_received(payload, session_id, batches)
         if shown_notices:
             try:

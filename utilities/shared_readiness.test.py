@@ -170,7 +170,9 @@ class SharedReadinessTest(unittest.TestCase):
 
     def test_runner_wake_is_an_event_on_the_existing_state_root(self):
         root = self.root / "peer-steward" / "obligations"
+        before = sorted(os.listdir(root))
         self.assertFalse(READINESS.wake_runner(root))
+        self.assertEqual(sorted(os.listdir(root)), before, "no runner: a producer leaves no pipe behind")
         wake_fd = READINESS.open_runner_wake(root)
         self.addCleanup(os.close, wake_fd)
         self.assertTrue(READINESS.wake_runner(root))

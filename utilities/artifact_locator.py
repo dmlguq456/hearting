@@ -12,7 +12,7 @@ import json
 import os
 import re
 import stat
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import (Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional,
@@ -74,10 +74,24 @@ def _exact_cycle_manifest(root: Path, campaign: Path, cycle: Path) -> Optional[D
 
 
 class NotRegularFile(Exception):
-    """`read_sealed_head` was pointed at something that is not a regular file."""
+    """`read_sealed_head` was pointed at an unsupported file kind or size."""
 
 
-def read_sealed_head(path: Path, names: Sequence[str] = ()) -> Tuple[Optional[str], Optional[Dict[str, Any]], int]:
+class _HeadDigest:
+    def __init__(self, limit: Optional[int]) -> None:
+        self.hasher = hashlib.sha256()
+        self.size = 0
+        self.limit = limit
+
+    def update(self, data: bytes) -> None:
+        self.size += len(data)
+        if self.limit is not None and self.size > self.limit:
+            raise NotRegularFile("manifest exceeds the read limit")
+        self.hasher.update(data)
+
+
+def read_sealed_head(path: Path, names: Sequence[str] = (), *,
+                     limit: Optional[int] = None) -> Tuple[Optional[str], Optional[Dict[str, Any]], int]:
     """`(digest, fields, size)` of a regular file read once (never followed through a link).
 
     `digest` is `sha256:<hex>` of the bytes, or None when the file changed while it was read.  `fields` are the
@@ -86,33 +100,42 @@ def read_sealed_head(path: Path, names: Sequence[str] = ()) -> Tuple[Optional[st
     wanted values are parsed, so no more than the limit and the wanted values are in memory, however large the file
     is.  With no names `fields` is None and the file is only hashed.  The fields are only as trustworthy as the
     bytes: a caller that has not already shown the digest is the recorded one must be ready for a file that is not
-    what it looks like."""
+    what it looks like. For a compressed copy the size, optional limit and digest all refer to the document bytes."""
     import artifact_manifest
+    import artifact_manifest_copies
 
+    path = Path(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode):
+    with os.fdopen(fd, "rb") as stored:
+        before = os.fstat(stored.fileno())
+        packed = artifact_manifest_copies.is_packed(path)
+        if not stat.S_ISREG(before.st_mode) or (not packed and limit is not None and before.st_size > limit):
             raise NotRegularFile(str(path))
-        hasher = hashlib.sha256()
+        digest = _HeadDigest(limit)
         fields = None
-        whole = names and before.st_size <= artifact_manifest.TOP_FIELDS_PARSE_LIMIT
-        if whole:
-            data = stream.read(before.st_size + 1)  # not a buffer the size of the limit for a small file
-            if len(data) > before.st_size or len(data) > artifact_manifest.TOP_FIELDS_PARSE_LIMIT:  # it grew since: the long way
-                whole = False
-                stream.seek(0)
-            else:
-                hasher.update(data)
-                fields = artifact_manifest.top_fields(data, names)
-        if names and not whole:
-            fields = artifact_manifest.scan_top_fields(stream, names, hasher=hasher)
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            hasher.update(chunk)
-        after = os.fstat(stream.fileno())
+        parse_limit = artifact_manifest.TOP_FIELDS_PARSE_LIMIT
+        with artifact_manifest_copies.open_document(path, stored) as stream:
+            whole = names and (packed or before.st_size <= parse_limit)
+            if whole:
+                probe = parse_limit if packed else before.st_size
+                probe = probe if limit is None else min(probe, limit)
+                data = stream.read(probe + 1)
+                if limit is not None and len(data) > limit:
+                    raise NotRegularFile(str(path))
+                if len(data) > probe:
+                    whole = False
+                    stream.seek(0)
+                else:
+                    digest.update(data)
+                    fields = artifact_manifest.top_fields(data, names)
+            if names and not whole:
+                fields = artifact_manifest.scan_top_fields(stream, names, hasher=digest)
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+        after = os.fstat(stored.fileno())
     if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
         return None, None, after.st_size
-    return "sha256:" + hasher.hexdigest(), fields, after.st_size
+    return "sha256:" + digest.hasher.hexdigest(), fields, digest.size
 
 
 def started_on_is_valid(value: Any) -> bool:
@@ -184,10 +207,8 @@ def date_part(timestamp: str) -> str:
 def strip_leading_date(slug: str) -> str:
     """Drop a date a freshly named slug carries, since the locator adds one.
 
-    Measured on KWS_Net 2026-09-10: six campaign locators read
-    ``2026-09-10_2026-09-10-r5-streaming-window-sim``, and one read
-    ``2026-09-09_2026-09-10-r4-...`` where the two dates disagreed, so the
-    name said one day while the sort order said another.
+    Otherwise the name may contain duplicate or conflicting dates, making its
+    displayed date disagree with its sort order.
 
     Only route compilation calls this -- the one place a new slug is named.
     A migration locator legitimately
@@ -279,9 +300,12 @@ def iter_campaign_dirs(root: Path) -> Iterator[Path]:
 
 
 # A folder as the index scan reads it (`_folder_place`), and the places one scan read:
-# each opened folder -> (the same read again, what it returned).
+# each opened folder -> (the same read again, what it returned). A place that was only
+# looked for (`artifact_request.has_execution_folder`) answers with a bool.
 Place = Tuple[Any, ...]
-Places = Dict[Path, Tuple[Callable[[], Place], Place]]
+Places = Dict[Path, Tuple[Callable[[], Any], Any]]
+# id -> its cycle record: `read_cycle_record`, or one scan's memory of what it already read.
+RecordOf = Callable[[str], Optional[Dict[str, Any]]]
 _NOT_CYCLE_DIRS = frozenset({"cycles", "journals", CAMPAIGN_EVENTS_DIR, CAMPAIGN_RECORDS_DIR})
 
 
@@ -317,19 +341,26 @@ def _folder_place(path: Path, wanted: Callable[[str], Any]) -> Place:
                                 and child.is_dir() and not child.is_symlink())))
 
 
-def _seen_place(seen: Optional[Places], path: Path, read: Callable[[], Place]) -> Place:
+def _seen_place(seen: Optional[Places], path: Path, read: Callable[[], Any]) -> Any:
     place = read()
     if seen is not None:
         seen[path] = (read, place)
     return place
 
 
-def iter_cycle_dirs(campaign: Path, *, _seen: Optional[Places] = None) -> Iterator[Tuple[Path, str]]:
+def iter_cycle_dirs(campaign: Path, *, skip_without_executions: bool = False,
+                    _seen: Optional[Places] = None) -> Iterator[Tuple[Path, str]]:
     """Yield new direct children and legacy ``cycles/*`` children.
 
     ``_seen`` (in process only) receives every folder this walk opens -- the
     campaign, ``cycles`` and each request's execution folder -- with the read
-    that judged it, so a begin can read the same places alike again."""
+    that judged it, so a begin can read the same places alike again.
+
+    ``skip_without_executions`` leaves a folder with no execution folder
+    unopened instead of reading its marker and record to learn it holds no
+    member; the paths yielded are the same, only a damaged marker there is not
+    refused. With ``_seen`` that absence is a place too: an execution folder
+    that appears before the begin looks again is seen then."""
 
     campaign = Path(campaign)
     direct = _seen_place(_seen, campaign, partial(_folder_place, campaign, _cycle_dir_name))
@@ -342,6 +373,10 @@ def iter_cycle_dirs(campaign: Path, *, _seen: Optional[Places] = None) -> Iterat
     for row in sorted(rows, key=lambda item: item[0].as_posix()):
         yield row
         import artifact_request
+        if skip_without_executions and not _seen_place(
+                _seen, row[0] / Path(*artifact_request.EXECUTIONS),
+                partial(artifact_request.has_execution_folder, row[0])):
+            continue
         for member in artifact_request.members(campaign.parent.parent, row[0], _seen=_seen):
             yield member, "request-execution"
 
@@ -361,12 +396,13 @@ def read_cycle_record(root: Path, cycle_id: str) -> Optional[Dict[str, Any]]:
 
 
 def _manifest_cycle_id(root: Path, campaign: Path, path: Path,
-                       binding: Optional[Mapping[str, Any]] = None) -> Optional[str]:
+                       binding: Optional[Mapping[str, Any]] = None,
+                       record_of: Optional[RecordOf] = None) -> Optional[str]:
     manifest_path = _exact_cycle_manifest_path(root, campaign, path)
     if manifest_path is None:
         return None
     value: Any = None
-    head = _sealed_cycle_head(root, binding, manifest_path)
+    head = _sealed_cycle_head(root, binding, manifest_path, record_of)
     if head is not None:
         value = head.get("cycle_id")
     else:
@@ -380,7 +416,8 @@ def _manifest_cycle_id(root: Path, campaign: Path, path: Path,
     return value
 
 
-def _sealed_cycle_head(root: Path, binding: Optional[Mapping[str, Any]], manifest_path: Path) -> Optional[Dict[str, Any]]:
+def _sealed_cycle_head(root: Path, binding: Optional[Mapping[str, Any]], manifest_path: Path,
+                       record_of: Optional[RecordOf] = None) -> Optional[Dict[str, Any]]:
     """The manifest's `cycle` value read as a stream, when the bytes are the ones the folder's record sealed
     (their digest is the record's `manifest_digest`), else None and the caller reads the document: a big sealed
     manifest costs a hash here, not a parse.  A manifest small enough to parse whole (`TOP_FIELDS_PARSE_LIMIT`) is
@@ -390,7 +427,7 @@ def _sealed_cycle_head(root: Path, binding: Optional[Mapping[str, Any]], manifes
         import artifact_manifest
         if os.lstat(manifest_path).st_size <= artifact_manifest.TOP_FIELDS_PARSE_LIMIT:
             return None
-        record = read_cycle_record(root, binding["cycle_id"]) if binding else None
+        record = (record_of or partial(read_cycle_record, root))(binding["cycle_id"]) if binding else None
         recorded = record.get("manifest_digest") if record else None
         if not isinstance(recorded, str):
             return None
@@ -478,13 +515,14 @@ def _campaign_from_manifests(path: Path) -> Optional[Dict[str, Any]]:
     return result
 
 
-def _cycle_id_for_open_dir(root: Path, campaign: Mapping[str, Any], path: Path, layout: str) -> Optional[str]:
+def _cycle_id_for_open_dir(campaign: Mapping[str, Any], path: Path, layout: str,
+                           record_of: RecordOf) -> Optional[str]:
     campaign_id = campaign.get("campaign_id")
     cycle_ids = campaign.get("cycles", []) if isinstance(campaign.get("cycles"), list) else []
     for cycle_id in cycle_ids:
         if not isinstance(cycle_id, str):
             continue
-        record = read_cycle_record(root, cycle_id)
+        record = record_of(cycle_id)
         if not record or record.get("campaign_id") != campaign_id:
             continue
         if layout == "readable" and record.get("locator") == path.name:
@@ -522,22 +560,25 @@ def _campaign_view(root: Path, campaign_path: Path) -> Optional[Dict[str, Any]]:
 
 
 def _cycle_entry_id(root: Path, campaign: Mapping[str, Any], campaign_id: str,
-                     cycle_path: Path, layout: str) -> Optional[str]:
+                     cycle_path: Path, layout: str,
+                     record_of: Optional[RecordOf] = None) -> Optional[str]:
     """The verified id for one cycle directory, or ``None`` if unresolved.
 
     Binding and manifest agree on the cycle ID. Campaign membership follows
     the containing folder, including before a hand move is reconciled.
+    ``record_of`` is a scan's memory of the records it read (`scan_campaign`).
     """
 
+    record_of = record_of or partial(read_cycle_record, root)
     binding = read_cycle_binding(cycle_path) if layout in {"readable", "request-execution"} else None
     # An ordinary cross-campaign rename leaves the old campaign in the
     # binding/manifest until the runtime observes it. The containing campaign
     # is the current location; the stable cycle ID still has to agree.
     campaign_path = (cycle_path.parents[3] if layout == "request-execution" else
                      cycle_path.parent.parent if cycle_path.parent.name == "cycles" else cycle_path.parent)
-    cycle_id = _manifest_cycle_id(root, campaign_path, cycle_path, binding)
+    cycle_id = _manifest_cycle_id(root, campaign_path, cycle_path, binding, record_of)
     if binding is not None and binding.get("campaign_id") != campaign_id:
-        record = read_cycle_record(root, binding["cycle_id"]) or {}
+        record = record_of(binding["cycle_id"]) or {}
         manifest = _exact_cycle_manifest(root, campaign_path, cycle_path) or {}
         old_campaign = (manifest.get("campaign") or {}).get("campaign_id")
         if binding["campaign_id"] not in (record.get("campaign_id"), old_campaign):
@@ -546,12 +587,12 @@ def _cycle_entry_id(root: Path, campaign: Mapping[str, Any], campaign_id: str,
         raise LocatorError("locator-cycle-binding-id-mismatch", cycle_path.as_posix())
     if cycle_id is None and binding is not None:
         bound_id = binding["cycle_id"]
-        bound_record = read_cycle_record(root, bound_id)
+        bound_record = record_of(bound_id)
         if bound_record is None:
             raise LocatorError("locator-cycle-binding-unverified", cycle_path.as_posix())
         cycle_id = bound_id
     if cycle_id is None:
-        cycle_id = _cycle_id_for_open_dir(root, campaign, cycle_path, layout)
+        cycle_id = _cycle_id_for_open_dir(campaign, cycle_path, layout, record_of)
     return cycle_id
 
 
@@ -589,8 +630,8 @@ def _add_campaign_row(add: Callable[..., None], campaign: Mapping[str, Any], cam
 
 
 def _add_cycle_row(root: Path, add: Callable[..., None], campaign_path: Path, cycle_id: str,
-                   cycle_path: Path, campaign_title: str) -> None:
-    record = read_cycle_record(root, cycle_id) or {}
+                   cycle_path: Path, campaign_title: str, record_of: Optional[RecordOf] = None) -> None:
+    record = (record_of or partial(read_cycle_record, root))(cycle_id) or {}
     add(
         cycle_id,
         cycle_path,
@@ -609,12 +650,26 @@ def _settle_campaign_start(rows: Rows, campaign_id: str) -> None:
         rows[campaign_id]["started"] = min(cycle_starts)
 
 
+# (inode, size, mtime_ns) of a cycle record file, or None when there is none.
+Stamp = Optional[Tuple[int, int, int]]
+
+
+def _record_stamp(root: Path, cycle_id: str) -> Stamp:
+    try:
+        info = os.lstat(os.path.join(str(root), ".runtime", "artifact-producer", "v1", "cycles", f"{cycle_id}.json"))
+    except (OSError, ValueError):
+        return None
+    return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
 @dataclass
 class _ScanReads:
     """What one `scan_campaign` read (in process only): its campaign view and the
-    folders it opened (`iter_cycle_dirs`' ``_seen``)."""
+    folders it opened (`iter_cycle_dirs`' ``_seen``).  With ``stamps`` set, each
+    record it read is stamped (`_record_stamp`) just before the read."""
     view: Optional[Dict[str, Any]] = None
     places: Places = field(default_factory=dict)
+    stamps: Optional[Dict[str, Stamp]] = None
 
 
 def scan_campaign(root: Path, campaign_path: Path, *,
@@ -646,14 +701,29 @@ def scan_campaign(root: Path, campaign_path: Path, *,
     _add_campaign_row(add, campaign, campaign_path)
     unresolved = []
     assigned_ids = set()
-    for cycle_path, layout in iter_cycle_dirs(campaign_path, _seen=_reads.places if _reads is not None else None):
-        cycle_id = _cycle_entry_id(root, campaign, campaign_id, cycle_path, layout)
+    records: Dict[str, Dict[str, Any]] = {}
+
+    def record_of(cycle_id: str) -> Optional[Dict[str, Any]]:
+        """Each record is opened once a scan: a folder with no identity file is matched against all of them.
+        One that was not there is looked for again, as it always was."""
+        if cycle_id not in records:
+            if _reads is not None and _reads.stamps is not None:
+                _reads.stamps.setdefault(cycle_id, _record_stamp(root, cycle_id))
+            record = read_cycle_record(root, cycle_id)
+            if record is None:
+                return None
+            records[cycle_id] = record
+        return records[cycle_id]
+
+    for cycle_path, layout in iter_cycle_dirs(campaign_path, skip_without_executions=True,
+                                              _seen=_reads.places if _reads is not None else None):
+        cycle_id = _cycle_entry_id(root, campaign, campaign_id, cycle_path, layout, record_of)
         if cycle_id is None:
             if layout == "readable" and (cycle_path / "artifacts").is_dir():
                 unresolved.append(cycle_path)
             continue
         assigned_ids.add(cycle_id)
-        _add_cycle_row(root, add, campaign_path, cycle_id, cycle_path, campaign_title)
+        _add_cycle_row(root, add, campaign_path, cycle_id, cycle_path, campaign_title, record_of)
     # A manual rename changes only the display locator. For an open cycle
     # there is no manifest yet, so bind the sole remaining record to the
     # sole remaining direct cycle directory. Ambiguity stays unresolved;
@@ -663,7 +733,7 @@ def scan_campaign(root: Path, campaign_path: Path, *,
     for cycle_id in cycle_ids:
         if not isinstance(cycle_id, str) or cycle_id in assigned_ids:
             continue
-        record = read_cycle_record(root, cycle_id)
+        record = record_of(cycle_id)
         if (
             record
             and record.get("campaign_id") == campaign_id
@@ -689,25 +759,135 @@ IndexBytes = Tuple[Optional[bytes], Optional[bytes]]   # the published (`INDEX.j
 
 @dataclass(frozen=True)
 class _PlanScans:
-    """A begin's precheck scan of the one campaign it touches, kept in process
-    for the same begin's `update_indexes` (never persisted)."""
+    """A scan of the one campaign a begin or a close touches, kept in process
+    for that caller's `update_indexes` (never persisted)."""
     rel: str               # the campaign folder name
     view: Dict[str, Any]   # the campaign record that scan read
     rows: Rows             # its rows
     places: Places         # every folder that scan opened, with the read that judged it
-    index: IndexBytes      # the published index that precheck read
+    index: IndexBytes      # the published index that scan was read against
+    lines: Rows            # that index's lines for this campaign
+    stamps: Dict[str, Stamp] = field(default_factory=dict)   # a close's: the records it read
 
 
-def _scan_to_hand_over(root: Path, campaign_path: Path, rel: str,
-                       index: IndexBytes) -> Tuple[Optional[Rows], Optional[_PlanScans]]:
-    """`scan_campaign` of the begin's own campaign, with what its update needs to
+def _campaign_lines(published: Rows, rel: str) -> Rows:
+    return {identifier: published[identifier] for identifier in _rel_prefix_rows(published, f"campaigns/{rel}")}
+
+
+def _scan_to_hand_over(root: Path, campaign_path: Path, rel: str, index: IndexBytes, published: Rows,
+                       *, stamp: bool = False) -> Tuple[Optional[Rows], Optional[_PlanScans]]:
+    """`scan_campaign` of the caller's own campaign, with what its update needs to
     reuse it: the folders that scan opened, as it read each of them."""
 
-    reads = _ScanReads()
+    reads = _ScanReads(stamps={} if stamp else None)
     part = scan_campaign(root, campaign_path, _reads=reads)
     if reads.view is None or part is None:
         return part, None
-    return part, _PlanScans(rel, reads.view, part, reads.places, index)
+    return part, _PlanScans(rel, reads.view, part, reads.places, index,
+                            _campaign_lines(published, rel), reads.stamps or {})
+
+
+def scan_before_lock(root: Path, campaign_id: str) -> Optional[_PlanScans]:
+    """A close's scan of its campaign, read with no lock held: `prepare_index_update`
+    takes it as ``prior`` under the lock and reads only what changed since.  None when
+    there is nothing to carry (no trusted index, or the campaign has no line in it)."""
+
+    root = Path(root).resolve()
+    index = _published_index(root)
+    published = _load_published_rows(root, index)
+    row = (published or {}).get(campaign_id)
+    parts = row["path"].split("/") if row else []
+    if len(parts) != 2 or parts[0] != "campaigns":
+        return None
+    return _scan_to_hand_over(root, campaigns_dir(root) / parts[1], parts[1], index, published, stamp=True)[1]
+
+
+def _accept_published(root: Path, prior: _PlanScans, index: IndexBytes, published: Rows,
+                      added: Optional[Path]) -> Optional[_PlanScans]:
+    """``prior`` carried over what other writers did since it was read, or None: scan again.
+
+    Only this campaign's published lines matter; another campaign's are not this scan's.  A
+    changed line, or a stamped record that changed, has its cycle read again from disk, and a
+    changed line must then be what was published.  A folder the campaign gained must be exactly
+    one of those cycles; every other folder reads as before (`_rows_after_own_cycle` checks).
+    ``added`` is the caller's own new cycle folder, left for that check.  Anything else --
+    a line or folder gone, a campaign record change, an unexplained folder -- is None."""
+
+    lines = _campaign_lines(published, prior.rel)
+    if prior.lines.keys() - lines.keys():
+        return None
+    moved = {identifier for identifier, row in lines.items() if prior.lines.get(identifier) != row}
+    stale = {identifier for identifier, stamp in prior.stamps.items() if _record_stamp(root, identifier) != stamp}
+    if not moved and not stale:
+        return replace(prior, index=index, lines=lines)
+
+    campaign_path = campaigns_dir(root) / prior.rel
+    view = _campaign_view(root, campaign_path)
+    if view is None or ({key: value for key, value in view.items() if key != "cycles"}
+                        != {key: value for key, value in prior.view.items() if key != "cycles"}):
+        return None
+    cycles, before = view.get("cycles"), prior.view.get("cycles")
+    if not isinstance(cycles, list) or not isinstance(before, list):
+        return None
+    if added is not None:
+        cycles = cycles[:-1]
+    if cycles[:len(before)] != before:
+        return None
+    appended = set(cycles[len(before):])
+
+    campaign_id = view["campaign_id"]
+    again = (moved | stale) - {campaign_id}
+    if stale - prior.rows.keys():
+        return None   # a record the scan read without giving it a row
+    places = dict(prior.places)
+    listed: Set[str] = set()
+    grown: Set[str] = set()
+    for path, (read, then) in prior.places.items():
+        now = read()
+        if path == campaign_path and then[0] == "dir" and now[0] == "dir":
+            if added is not None:
+                now = ("dir", tuple(entry for entry in now[1] if entry[0] != added.name))
+            if not set(then[1]) <= set(now[1]):
+                return None
+            listed = {name for name, _inode in then[1]}
+            grown = {name for name, _inode in set(now[1]) - set(then[1])}
+            places[path] = (read, now)
+        elif now != then:
+            return None
+
+    rows: Rows = {}
+    add = _row_adder(root, rows, campaign_id)
+    _add_campaign_row(add, view, campaign_path)
+    for identifier, row in prior.rows.items():
+        if identifier != campaign_id and identifier not in again:
+            rows[identifier] = dict(row)
+    direct: Set[str] = set()
+    for identifier in sorted(again):
+        path = root / (lines.get(identifier) or prior.rows[identifier])["path"]
+        layout = ("readable" if path.parent == campaign_path else
+                  "legacy-id" if path.parent == campaign_path / "cycles" else "request-execution")
+        if _cycle_entry_id(root, view, campaign_id, path, layout) != identifier:
+            return None
+        _add_cycle_row(root, add, campaign_path, identifier, path, _campaign_title(view))
+        if layout == "readable":
+            direct.add(path.name)
+    if grown != direct - listed:
+        return None
+    import artifact_request
+    for name in grown:
+        folder = campaign_path / name
+        if artifact_request.has_execution_folder(folder):
+            return None
+        places[folder / Path(*artifact_request.EXECUTIONS)] = (
+            partial(artifact_request.has_execution_folder, folder), False)
+    legacy = places.get(campaign_path / "cycles", (None, ("absent",)))[1]
+    if appended - rows.keys() or (legacy[0] == "dir" and appended & {name for name, _inode in legacy[1]}):
+        return None
+    _settle_campaign_start(rows, campaign_id)
+    if any(rows.get(identifier) != lines[identifier] for identifier in moved):
+        return None
+    return replace(prior, view=dict(view, cycles=cycles), rows=rows, places=places, index=index,
+                   lines=lines, stamps={})
 
 
 def _grew_by_one(then: Place, now: Place, name: str) -> bool:
@@ -718,7 +898,7 @@ def _grew_by_one(then: Place, now: Place, name: str) -> bool:
 
 
 def _rows_after_own_cycle(root: Path, campaign_path: Path, prior: _PlanScans,
-                          added: Optional[Path]) -> Optional[Rows]:
+                          added: Optional[Path], changed: Optional[Path] = None) -> Optional[Rows]:
     """``scan_campaign(root, campaign_path)``, answered from the begin's own
     precheck scan of this campaign plus the one cycle folder it added since,
     or ``None`` when that cannot be shown; the caller then scans as before
@@ -735,7 +915,8 @@ def _rows_after_own_cycle(root: Path, campaign_path: Path, prior: _PlanScans,
     the begin reads none of them after its precheck, so the rows written are
     the ones main writes when that write lands just after the update. Once
     another writer has published such a write, the index bytes differ from
-    the precheck's and `_plan_update` scans again instead.
+    the precheck's in this campaign's lines, and `_accept_published` reads that
+    cycle again (or the campaign is scanned again).
     """
 
     def without_cycles(view: Mapping[str, Any]) -> Dict[str, Any]:
@@ -746,8 +927,11 @@ def _rows_after_own_cycle(root: Path, campaign_path: Path, prior: _PlanScans,
         return None
     if added is not None and campaign_path not in prior.places:
         return None
+    changed_path = Path(changed).resolve() if changed is not None else None
     try:
         for path, (read, then) in prior.places.items():   # the same reads the scan made, again
+            if changed_path is not None and Path(path).resolve() == changed_path:
+                continue  # the caller's own changed cycle folder: its row is re-read below
             now = read()
             if (not _grew_by_one(then, now, added.name) if added is not None and path == campaign_path
                     else now != then):
@@ -758,7 +942,38 @@ def _rows_after_own_cycle(root: Path, campaign_path: Path, prior: _PlanScans,
     if added is None:
         if cycles != prior_cycles:
             return None
-        return {identifier: dict(row) for identifier, row in prior.rows.items()}
+        rows = {identifier: dict(row) for identifier, row in prior.rows.items()}
+        if changed_path is None:
+            return rows
+        # The finalize shape: the caller sealed one existing cycle of this
+        # campaign since the precheck. Re-read only that cycle's row (its
+        # record and manifest now say sealed); every other row stands.
+        campaign_id = campaign["campaign_id"]
+        try:
+            changed_rel = changed_path.relative_to(Path(root).resolve()).as_posix()
+        except ValueError:
+            return None
+        matches = [identifier for identifier, row in rows.items()
+                   if identifier != campaign_id and row.get("path") == changed_rel]
+        if len(matches) != 1:
+            return None
+        changed_id = matches[0]
+        if changed_path.parent == campaign_path:
+            layout = "readable"
+        elif changed_path.parent == campaign_path / "cycles":
+            layout = "legacy-id"
+        else:
+            layout = "request-execution"
+        try:
+            if _cycle_entry_id(root, campaign, campaign_id, changed_path, layout) != changed_id:
+                return None
+            del rows[changed_id]
+            _add_cycle_row(root, _row_adder(root, rows, campaign_id), campaign_path,
+                           changed_id, changed_path, _campaign_title(campaign))
+        except (LocatorError, OSError, ValueError):
+            return None
+        _settle_campaign_start(rows, campaign_id)
+        return rows
     legacy = prior.places.get(campaign_path / "cycles", (None, ("absent",)))[1]   # read again unchanged
     if (added.parent != campaign_path
             or not isinstance(prior_cycles, list) or not isinstance(cycles, list)
@@ -1181,7 +1396,7 @@ def _lenient_rebuild(root: Path, touched: Sequence[str]) -> Tuple[Rows, Dict[str
 
 
 def _plan_update(root: Path, campaign_ids: Iterable[str], *, prior: Optional[_PlanScans] = None,
-                 added: Optional[Path] = None, keep: bool = False,
+                 added: Optional[Path] = None, changed: Optional[Path] = None, keep: bool = False,
                  ) -> Tuple[Rows, Dict[str, str], str, Tuple[str, ...], Tuple[Dict[str, str], ...],
                             Optional[_PlanScans]]:
     root = Path(root).resolve()
@@ -1190,10 +1405,13 @@ def _plan_update(root: Path, campaign_ids: Iterable[str], *, prior: Optional[_Pl
     published = _load_published_rows(root, index)
     if published is None:
         return (*_lenient_rebuild(root, touched), None)   # a lenient plan hands nothing over
-    if prior is not None and prior.index != index:
-        # Another writer published since the precheck (a residue rebuild, a heal): what it
-        # published may already show a write the handed-over scan did not see. Scan again.
-        prior = None
+    if prior is not None and (prior.index != index or prior.stamps):
+        # Another writer published since the scan: what it published may already show a write the
+        # handed-over scan did not see.  This campaign's changed cycles are read again.
+        try:
+            prior = _accept_published(root, prior, index, published, added)
+        except (OSError, ValueError):   # e.g. a folder now a link: the scan below answers or refuses
+            prior = None
 
     touched_set = set(touched)
     on_disk = set(_campaign_entries(root))
@@ -1235,12 +1453,14 @@ def _plan_update(root: Path, campaign_ids: Iterable[str], *, prior: Optional[_Pl
             rescanned.append(rel)
             continue
         try:
-            part = (_rows_after_own_cycle(root, campaign_path, prior, added)
+            part = (_rows_after_own_cycle(root, campaign_path, prior, added, changed)
                     if prior is not None and rel == prior.rel else None)
             if part is None and rel == keep_rel:
-                part, kept = _scan_to_hand_over(root, campaign_path, rel, index)
+                part, kept = _scan_to_hand_over(root, campaign_path, rel, index, published)
             elif part is None:
                 part = scan_campaign(root, campaign_path)
+            elif rel == keep_rel:   # checked here, under this lock: the records need no second look
+                kept = replace(prior, rows={key: dict(row) for key, row in part.items()}, stamps={})
         except LocatorError as exc:
             if touches_target:
                 raise
@@ -1273,22 +1493,26 @@ def _plan_update(root: Path, campaign_ids: Iterable[str], *, prior: Optional[_Pl
     return rows, mapping, status, tuple(rescanned), tuple(skipped), kept
 
 
-def prepare_index_update(root: Path, campaign_ids: Iterable[str], *, hand_over: bool = False) -> IndexUpdate:
+def prepare_index_update(root: Path, campaign_ids: Iterable[str], *, hand_over: bool = False,
+                         prior: Optional[_PlanScans] = None) -> IndexUpdate:
     """Read-only precheck: identical computation to `update_indexes`, no
     write. Callers run this before their own first write so a duplicate-copy
     conflict on the touched campaign is refused before any byte changes.
 
-    With ``hand_over`` (a begin), the result also carries, in process only,
-    its scan of the one touched campaign; the same caller passes it to
-    `update_indexes(prepared=...)` under the same admission lock instead of
-    scanning that campaign twice."""
+    With ``hand_over`` (a begin or a close), the result also carries, in process
+    only, its scan of the one touched campaign. A begin can prepare outside the
+    admission lock, then recheck its selected campaign under the lock and pass
+    the scan to `update_indexes`, which verifies the index and opened folders.
+    A close passes its `scan_before_lock` as ``prior`` under the lock, so only
+    what changed since is read there."""
 
-    _rows, _mapping, status, rescanned, skipped, scans = _plan_update(root, campaign_ids, keep=hand_over)
+    _rows, _mapping, status, rescanned, skipped, scans = _plan_update(
+        root, campaign_ids, prior=prior, keep=hand_over)
     return IndexUpdate(status=status, rescanned=rescanned, skipped=skipped, scans=scans)
 
 
 def update_indexes(root: Path, campaign_ids: Iterable[str], *, prepared: Optional[IndexUpdate] = None,
-                   added: Optional[Path] = None) -> IndexUpdate:
+                   added: Optional[Path] = None, changed: Optional[Path] = None) -> IndexUpdate:
     """Recompute and persist just the touched campaigns' rows.
 
     Requires the caller to already hold the producer-admission flock for
@@ -1296,8 +1520,9 @@ def update_indexes(root: Path, campaign_ids: Iterable[str], *, prepared: Optiona
     other writer, exactly like `rebuild_indexes`.
 
     ``prepared`` is this caller's own `prepare_index_update(hand_over=True)`
-    result, made under the same lock hold; ``added`` is the one cycle folder
-    the caller created since. Together they let the campaign that precheck
+    result; ``added`` is the one cycle folder
+    the caller created since, and ``changed`` the one existing cycle folder
+    it sealed since. Together they let the campaign that precheck
     handed over be answered from it; whenever that cannot be shown equal to
     a fresh scan (`_rows_after_own_cycle`), the campaign is scanned again.
     """
@@ -1311,8 +1536,11 @@ def update_indexes(root: Path, campaign_ids: Iterable[str], *, prepared: Optiona
     dispatch_lock_order.assert_held("producer-admission", "locator-update-indexes")
     if added is not None:
         added = Path(added).parent.resolve() / Path(added).name
+    if changed is not None:
+        changed = Path(changed).parent.resolve() / Path(changed).name
     rows, mapping, status, rescanned, skipped, _scans = _plan_update(
-        root, campaign_ids, prior=prepared.scans if prepared is not None else None, added=added)
+        root, campaign_ids, prior=prepared.scans if prepared is not None else None, added=added,
+        changed=changed)
     json_bytes, md_bytes = render_indexes(mapping, rows)
     wrote = _write_index_pair(root, json_bytes, md_bytes)
     if not wrote:
@@ -1353,12 +1581,14 @@ def _load_index(root: Path) -> Optional[Dict[str, str]]:
     return dict(payload)
 
 
-# Module-memoized `INDEX.json` reads, keyed by the file identity that would
-# change if anyone replaced it: realpath plus (dev, ino, size, mtime_ns). The
-# memo is never trusted on its own -- every hit still goes through
-# `_verify_candidate`'s record check -- so a stale entry can only ever cost a
-# fallback scan, never a wrong answer.
-_HINT_CACHE: Dict[Tuple[Any, ...], Dict[str, str]] = {}
+# Module-memoized `INDEX.json` reads: for each root's realpath, the last one read
+# and the file identity that would change if anyone replaced it, (dev, ino, size,
+# mtime_ns). Only the last, because a resident reader outlives many indexes. The
+# pair is stored in one assignment, so threads never see one index's identity with
+# another's rows. The memo is never trusted on its own -- every hit still goes
+# through `_verify_candidate`'s record check -- so a stale entry can only ever cost
+# a fallback scan, never a wrong answer.
+_HINT_CACHE: Dict[str, Tuple[Optional[Tuple[int, ...]], Dict[str, str]]] = {}
 
 
 def _hint_map(root: Path) -> Dict[str, str]:
@@ -1366,15 +1596,27 @@ def _hint_map(root: Path) -> Dict[str, str]:
     json_path = campaigns_dir(root) / INDEX_JSON
     try:
         st = json_path.stat()
-        key: Tuple[Any, ...] = (str(root), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        identity: Optional[Tuple[int, ...]] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     except OSError:
-        key = (str(root), None)
-    cached = _HINT_CACHE.get(key)
-    if cached is not None:
-        return cached
+        identity = None
+    held = _HINT_CACHE.get(str(root))
+    if held is not None and held[0] == identity:
+        return held[1]
     loaded = _load_index(root) or {}
-    _HINT_CACHE[key] = loaded
+    _HINT_CACHE[str(root)] = (identity, loaded)
     return loaded
+
+
+def indexed_campaign_folders(root: Path) -> Dict[str, str]:
+    """campaign id -> its folder name under `campaigns/`, as `INDEX.json` lists it. A hint like
+    every other row: the caller proves the folder it uses against that folder's own record."""
+
+    folders: Dict[str, str] = {}
+    for identifier, rel in _hint_map(root).items():
+        base, _, name = rel.partition("/")
+        if base == "campaigns" and name and "/" not in name and _CAMPAIGN_ID.fullmatch(identifier):
+            folders[identifier] = name
+    return folders
 
 
 def _campaign_entries(root: Path) -> List[str]:
@@ -1749,7 +1991,8 @@ def resolve_historical(root, identifier, *, max_hops=8):
         if match:
             journal, item = match
             if not chain:
-                original.update(campaign_id=journal["source_campaign"], cycle_id=requested if cycle else None,
+                original.update(campaign_id=(item or {}).get("original_campaign_id", journal["source_campaign"]),
+                    cycle_id=requested if cycle else None,
                     locator=item["source"] if item else str(Path(journal["source_campaign_path"]).parent))
             chain.append({"operation_id": journal["operation_id"], "state": "committed"})
             current = Path(journal["target_root"]).resolve()
@@ -1760,7 +2003,11 @@ def resolve_historical(root, identifier, *, max_hops=8):
             move._safe(current, record_path)
             record = move._json(record_path)
             campaign_path, campaign_record = move._campaign(current, record["campaign_id"])
-            path = move._safe(current, campaign_path.parent / record["locator"])
+            path = campaign_path.parent / record["locator"]
+            if record.get("request_binding"):   # an execution sits inside its request folder
+                import artifact_request
+                path = path / Path(*artifact_request.EXECUTIONS) / requested
+            path = move._safe(current, path)
             binding = read_cycle_binding(path)
             if not binding or binding.get("cycle_id") != requested or binding.get("campaign_id") != record["campaign_id"]:
                 raise LocatorError("historical-binding-invalid", requested)

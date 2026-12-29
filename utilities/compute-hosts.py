@@ -58,6 +58,9 @@ LOCAL = "local"
 OWNER_CLAIMS = ".process-owners.json"
 OWNER_CLAIMS_LOCK = ".process-owners.lock"
 OWNER_CLAIMS_SCHEMA = 1
+OWNER_CLAIMS_MAX = 1024
+# `recorded_by` of a claim a probe wrote for a root a live SSH bridge alone attributed.
+BRIDGE_CLAIM_RECORDER = "probe-ssh-bridge"
 # `stop` kills the tmux session before the run shell can write its own exit
 # code, so the stop itself records the outcome: 128 + SIGTERM(15), the same
 # value an operator previously wrote by hand (PAYLOAD_EXIT=143).
@@ -70,6 +73,7 @@ SSH_BRIDGE_MAX_SOCKET_ROWS = 32768
 SSH_BRIDGE_MAX_FDS = 256
 SSH_BRIDGE_MAX_CONNECTIONS = 256
 SSH_BRIDGE_ENV_BYTES = 1024 * 1024
+SSH_BRIDGE_MAX_PROXY_CHILDREN = 8
 def _declared_session_env():
     """`{harness: (variable, ...)}` as the readable adapters declare it (`session_identity`)."""
     here = str(Path(__file__).resolve().parent)
@@ -234,6 +238,39 @@ def _load_claims(run_root):
     return [dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
 
+def _claim_key(row):
+    return (row.get("host"), row.get("root_pid"), row.get("root_start"))
+
+
+def _bounded_claims(claims):
+    """The newest `OWNER_CLAIMS_MAX` rows; probe-recorded claims are dropped first."""
+    excess = len(claims) - OWNER_CLAIMS_MAX
+    if excess <= 0:
+        return list(claims)
+    dropped = set()
+    for index, row in enumerate(claims):
+        if len(dropped) == excess:
+            break
+        if isinstance(row, dict) and row.get("recorded_by") == BRIDGE_CLAIM_RECORDER:
+            dropped.add(index)
+    return [row for index, row in enumerate(claims) if index not in dropped][-OWNER_CLAIMS_MAX:]
+
+
+def _write_claims(root, claims):
+    """Replace the claim record atomically; the caller holds the claim lock."""
+    payload = {"schema_version": OWNER_CLAIMS_SCHEMA, "claims": _bounded_claims(claims)}
+    temp = root / (OWNER_CLAIMS + ".tmp.%d" % os.getpid())
+    try:
+        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=1,
+                                   sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(temp, _claim_path(root))
+    finally:
+        try:
+            temp.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _record_claim(run_root, claim):
     """Atomically replace one exact host/root identity claim under the shared run root."""
     root = Path(run_root)
@@ -242,22 +279,57 @@ def _record_claim(run_root, claim):
     with lock_path.open("a+", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         claims = _load_claims(root)
-        key = (claim["host"], claim["root_pid"], claim["root_start"])
-        claims = [row for row in claims
-                  if (row.get("host"), row.get("root_pid"), row.get("root_start")) != key]
+        key = _claim_key(claim)
+        claims = [row for row in claims if _claim_key(row) != key]
         claims.append(dict(claim))
-        payload = {"schema_version": OWNER_CLAIMS_SCHEMA, "claims": claims[-1024:]}
-        temp = root / (OWNER_CLAIMS + ".tmp.%d" % os.getpid())
-        try:
-            temp.write_text(json.dumps(payload, ensure_ascii=False, indent=1,
-                                       sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(temp, _claim_path(root))
-        finally:
-            try:
-                temp.unlink()
-            except FileNotFoundError:
-                pass
+        _write_claims(root, claims)
         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _record_bridge_claims(run_root, claims):
+    """Add the exact root claims a probe attributed only through a live SSH bridge.
+
+    The same record and meaning as `claim`, written by an observation: it never
+    replaces a claim already held for a host/root identity, never displaces a
+    claim a person recorded, creates no run root, leaves a record it cannot read
+    untouched, never waits for the lock, and writes nothing when no claim is
+    new.  Returns the claims it added.
+    """
+    root = Path(run_root)
+    if not claims or not root.is_dir():
+        return []
+    with (root / OWNER_CLAIMS_LOCK).open("a+", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return []  # Busy: the next probe proposes the same claim again.
+        try:
+            try:
+                payload = json.loads(_claim_path(root).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                payload = {"schema_version": OWNER_CLAIMS_SCHEMA, "claims": []}
+            except (OSError, ValueError):
+                return []
+            if (not isinstance(payload, dict)
+                    or payload.get("schema_version") != OWNER_CLAIMS_SCHEMA
+                    or not isinstance(payload.get("claims"), list)):
+                return []
+            rows = list(payload["claims"])
+            known = {_claim_key(row) for row in rows if isinstance(row, dict)}
+            recorded_at = datetime.datetime.now().isoformat(timespec="seconds")
+            added = []
+            for claim in claims:
+                if _claim_key(claim) in known:
+                    continue
+                known.add(_claim_key(claim))
+                added.append({**claim, "recorded_at": recorded_at})
+            kept = {id(row) for row in _bounded_claims(rows + added)}
+            added = [claim for claim in added if id(claim) in kept]
+            if added:
+                _write_claims(root, rows + added)
+            return added
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def _normalize_hostname(value):
@@ -335,13 +407,15 @@ def _ssh_namespace_config_options():
         return []
 
 
-def ssh_prefix(host):
-    """Argv prefix that runs a command on this host, locally or over SSH."""
+def ssh_prefix(host, options=()):
+    """Argv prefix that runs a command on this host, locally or over SSH.
+
+    ``options`` are ssh options that win over the defaults here (ssh keeps the first value)."""
     if is_self(host):
         return []
     target = host["ssh_host"]
     user = host.get("ssh_user")
-    argv = ["ssh", "-o", "BatchMode=yes",
+    argv = ["ssh", *options, "-o", "BatchMode=yes",
             "-o", f"ConnectTimeout={CONNECT_TIMEOUT}"]
     argv += _ssh_namespace_config_options()
     if host.get("ssh_port"):
@@ -350,7 +424,7 @@ def ssh_prefix(host):
     return argv
 
 
-def remote(host, script, *, timeout=PROBE_TIMEOUT, input=None):
+def remote(host, script, *, timeout=PROBE_TIMEOUT, input=None, stdin=None, options=()):
     """Run one shell script on a host and return the completed process.
 
     ssh joins its command arguments and hands the result to a remote shell,
@@ -361,17 +435,19 @@ def remote(host, script, *, timeout=PROBE_TIMEOUT, input=None):
     One argument holds at most about 128 KiB (the kernel's per-argument
     limit), so anything that grows with the host's state goes on standard
     input instead: pass a short ``script`` that reads it (``python3 -`` or
-    ``bash -s``) and the body as ``input``.
+    ``bash -s``) and the body as ``input``. A body too large to hold in memory
+    comes from an open file or pipe instead: its descriptor as ``stdin``.
     """
-    prefix = ssh_prefix(host)
+    prefix = ssh_prefix(host, options)
     argv = (prefix + [f"bash -lc {shlex.quote(script)}"] if prefix
             else ["bash", "-lc", script])
-    if input is None:
+    if input is None and stdin is None:
         run = lambda: subprocess.run(argv, text=True, capture_output=True, timeout=timeout)  # noqa: E731
     else:
+        body = {"stdin": stdin} if input is None else {"input": input.encode("utf-8", "replace")}
+
         def run():
-            done = subprocess.run(argv, input=input.encode("utf-8", "replace"),
-                                  capture_output=True, timeout=timeout)
+            done = subprocess.run(argv, **body, capture_output=True, timeout=timeout)
             return subprocess.CompletedProcess(
                 argv, done.returncode, done.stdout.decode("utf-8", "replace"),
                 done.stderr.decode("utf-8", "replace"))
@@ -534,11 +610,17 @@ def _unix_listener_inodes(proc_root=Path("/proc")):
 
 def _local_proc_identity(pid, proc_root=Path("/proc")):
     """Read the stable process start time only for this effective user."""
+    stat = _local_proc_stat(pid, proc_root)
+    return None if stat is None else stat[0]
+
+
+def _local_proc_stat(pid, proc_root=Path("/proc")):
+    """Read (start time, parent PID) only for a process of this effective user."""
     root = Path(proc_root) / str(pid)
     try:
         text = (root / "stat").read_text(encoding="utf-8", errors="replace")
         rest = text[text.rfind(")") + 2:].split()
-        start = int(rest[19])
+        start, parent = int(rest[19]), int(rest[1])
         status = (root / "status").read_text(encoding="utf-8", errors="replace")
         effective = None
         for line in status.splitlines():
@@ -548,7 +630,7 @@ def _local_proc_identity(pid, proc_root=Path("/proc")):
                 break
     except (OSError, ValueError, IndexError):
         return None
-    return start if effective == os.geteuid() else None
+    return (start, parent) if effective == os.geteuid() else None
 
 
 def _is_ssh_process(pid, proc_root=Path("/proc")):
@@ -592,9 +674,12 @@ def _unique_session_owner(values):
     candidates = set()
     for key, harness in SESSION_ENV_KEYS:
         session_id = values.get(key)
-        if not isinstance(session_id, str):
+        # Every declared alias counts, the legacy `CLAUDE_SESSION_ID` included, and an
+        # empty one is absent: the probe's `process_owner` reads the same list the same
+        # way. Headless workers export the other harnesses' aliases with empty values.
+        if not isinstance(session_id, str) or not session_id:
             continue
-        if (not session_id or len(session_id) > 256 or session_id != session_id.strip()
+        if (len(session_id) > 256 or session_id != session_id.strip()
                 or any(ord(char) < 32 or ord(char) == 127 for char in session_id)):
             return None
         candidates.add((harness, session_id))
@@ -642,9 +727,7 @@ def _launcher_session_setup(values=None, *, owner=_LAUNCHER_OWNER_UNSET):
 # lifecycle/registry claim, and a payload must treat every one of them as
 # optional: a launcher run outside any checkout or registered attempt
 # legitimately omits them, so a strict lookup must never fail the run.
-# (2026-10-06 KWS_Net eval loss: a payload's strict os.environ lookups for
-# exactly these two keys raised KeyError before the first inference, scoring
-# zero evaluations while training was unaffected.)
+# A strict lookup for either missing key can fail before a payload starts work.
 PROVENANCE_ATTEMPT_PATTERN = re.compile(r"att-[A-Za-z0-9._-]{1,240}\Z")
 PROVENANCE_AGENT_HOME_BYTES_MAX = 4096
 # Always exported, the empty string when the launcher cannot validate a value: a
@@ -1220,7 +1303,7 @@ def _resource_parent(values=None, route=None):
     return {"run_id": run_id, "registry": str(registry_path),
             "route_id": route["route_id"], "route_file": resolved_route,
             "route_hash": owner["route_hash"], "node": row.get("node"),
-            "parent_attempt_id": row.get("parent_attempt_id"),
+            "parent_attempt_id": row.get("parent_attempt_id"), "output_dir": row.get("output_dir"),
             "contract": parent_contract}
 
 
@@ -1619,8 +1702,9 @@ def _record_compute_outputs(run_dir, meta):
     return document
 
 
-def _socket_inodes(pid, proc_root=Path("/proc")):
-    inodes = set()
+def _fd_objects(pid, proc_root=Path("/proc")):
+    """Bounded `{("socket" | "pipe", inode)}` a process holds; None when unreadable."""
+    objects = set()
     try:
         entries = sorted((Path(proc_root) / str(pid) / "fd").iterdir(),
                          key=lambda entry: int(entry.name) if entry.name.isdigit() else 1 << 30)
@@ -1633,16 +1717,109 @@ def _socket_inodes(pid, proc_root=Path("/proc")):
             target = os.readlink(entry)
         except OSError:
             continue
-        if target.startswith("socket:[") and target.endswith("]"):
+        kind, separator, rest = target.partition(":[")
+        if separator and kind in ("socket", "pipe") and rest.endswith("]"):
             try:
-                inodes.add(int(target[8:-1]))
+                objects.add((kind, int(rest[:-1])))
             except ValueError:
                 continue
-    return inodes
+    return objects
+
+
+def _socket_inodes(pid, proc_root=Path("/proc")):
+    objects = _fd_objects(pid, proc_root)
+    return None if objects is None else {inode for kind, inode in objects if kind == "socket"}
+
+
+def _ssh_client_pids(proc_root=Path("/proc")):
+    """Bounded PIDs of ssh processes, or None when procfs cannot be listed."""
+    try:
+        pids = sorted(int(entry.name) for entry in Path(proc_root).iterdir()
+                      if entry.name.isdigit())[:SSH_BRIDGE_MAX_PROCESSES]
+    except OSError:
+        return None
+    return [pid for pid in pids if _is_ssh_process(pid, proc_root)]
+
+
+def _ssh_master_objects(ssh_pids, unix_listener_inodes, proc_root=Path("/proc")):
+    """Pipes and sockets held by this user's ssh processes that own a Unix listener.
+
+    ControlPersist forks the master off the first client, which keeps the master's
+    TCP socket (direct) or the pipes to its ProxyCommand child while the master
+    carries other sessions' channels over that one connection. Whatever shares
+    one of these objects forms no bridge. An unreadable ssh of this user may be
+    such a master, so it yields None: no bridge at all.
+    """
+    shared = set()
+    for pid in ssh_pids:
+        if _local_proc_stat(pid, proc_root) is None:
+            continue
+        objects = _fd_objects(pid, proc_root)
+        if objects is None:
+            if _local_proc_stat(pid, proc_root) is None:
+                continue  # it ended
+            return None
+        if any(kind == "socket" and inode in unix_listener_inodes for kind, inode in objects):
+            shared |= objects
+    return shared
+
+
+def _shares_master_objects(pid, master_objects, proc_root=Path("/proc")):
+    objects = _fd_objects(pid, proc_root)
+    return objects is None or bool(objects & master_objects)
+
+
+def _unshared_socket_inodes(pid, unix_listener_inodes, master_objects, proc_root=Path("/proc")):
+    """Socket inodes a process holds, or None when it holds a Unix listener or a master's object."""
+    objects = _fd_objects(pid, proc_root)
+    if objects is None or objects & master_objects:
+        return None
+    inodes = {inode for kind, inode in objects if kind == "socket"}
+    return None if inodes & unix_listener_inodes else inodes
+
+
+def _ssh_proxy_children(pid, proc_root=Path("/proc")):
+    """Bounded direct-child PIDs of an ssh client: its ProxyCommand candidates.
+
+    The kernel's children list only nominates; a candidate's own stat must still
+    name this ssh as its parent before any of its sockets count.
+    """
+    path = os.path.join(os.fspath(proc_root), str(pid), "task", str(pid), "children")
+    try:
+        with open(path, "rb") as handle:
+            tokens = handle.read(4096).split()
+    except OSError:
+        return []
+    return [int(token) for token in tokens if token.isdigit()][:SSH_BRIDGE_MAX_PROXY_CHILDREN]
+
+
+def _ssh_proxy_carrier(child, ssh_pid, owner, unix_listener_inodes, master_objects,
+                       proc_root=Path("/proc")):
+    """Return (start, socket inodes) when a ProxyCommand child carries this ssh's transport.
+
+    With `ProxyCommand` the ssh client keeps only pipes and its direct child holds the
+    TCP socket. The socket counts only when that child is this user's, names the same
+    one session as the ssh, holds no Unix listener and nothing a master holds, and
+    keeps its start time and parent across the read. An `ssh -W` (ProxyJump) child
+    is read as its own client.
+    """
+    if _is_ssh_process(child, proc_root):
+        return None
+    before = _local_proc_stat(child, proc_root)
+    if before is None or before[1] != ssh_pid:
+        return None
+    if _unique_session_owner(_local_identity_env(child, proc_root)) != owner:
+        return None
+    inodes = _unshared_socket_inodes(child, unix_listener_inodes, master_objects, proc_root)
+    if inodes is None:
+        return None
+    if _local_proc_stat(child, proc_root) != before:
+        return None
+    return before[0], inodes
 
 
 def _ssh_session_bridges_for_pid(pid, sockets, unix_listener_inodes,
-                                 proc_root=Path("/proc")):
+                                 proc_root=Path("/proc"), master_objects=frozenset()):
     # The ssh test is the cheaper filter for the host's many other processes.
     # Identity is read afterwards and re-verified, with the ssh test, below.
     if not _is_ssh_process(pid, proc_root):
@@ -1656,22 +1833,31 @@ def _ssh_session_bridges_for_pid(pid, sockets, unix_listener_inodes,
     inodes = _socket_inodes(pid, proc_root)
     if inodes is None or inodes & unix_listener_inodes:
         return []
+    if master_objects and _shares_master_objects(pid, master_objects, proc_root):
+        return []
+    holders = [({"_pid": pid, "_proc_start": before}, inodes)]
+    for child in _ssh_proxy_children(pid, proc_root):
+        carrier = _ssh_proxy_carrier(child, pid, owner, unix_listener_inodes, master_objects,
+                                     proc_root)
+        if carrier is not None:
+            holders.append(({"_pid": child, "_proc_start": carrier[0],
+                             "_ssh_pid": pid, "_ssh_start": before}, carrier[1]))
     after = _local_proc_identity(pid, proc_root)
     if before != after or not _is_ssh_process(pid, proc_root):
         return []
     rows = []
-    for inode in sorted(inodes):
-        connection = sockets.get(inode)
-        if connection is None:
-            continue
-        rows.append({
-            "_pid": pid,
-            "_proc_start": before,
-            "_socket_inode": inode,
-            "client_address": connection[0], "client_port": connection[1],
-            "server_address": connection[2], "server_port": connection[3],
-            "owner": dict(owner),
-        })
+    for holder, held in holders:
+        for inode in sorted(held):
+            connection = sockets.get(inode)
+            if connection is None:
+                continue
+            rows.append({
+                **holder,
+                "_socket_inode": inode,
+                "client_address": connection[0], "client_port": connection[1],
+                "server_address": connection[2], "server_port": connection[3],
+                "owner": dict(owner),
+            })
     return rows
 
 
@@ -1704,23 +1890,38 @@ def _deduplicate_ssh_session_bridges(rows):
 
 
 def collect_ssh_session_bridges(proc_root=Path("/proc")):
-    """Collect transient exact session evidence for live direct SSH transports."""
+    """Collect transient exact session evidence for live direct SSH transports.
+
+    The transport socket is the ssh client's own or, under `ProxyCommand`, its
+    direct child's; either way the ssh client's session names the owner. An ssh
+    sharing a pipe or socket with an ssh that owns a Unix listener (a ControlMaster,
+    such as the one ControlPersist forks off its first client) forms none, nor does
+    its ProxyCommand child.
+    """
     sockets_before = _established_tcp_sockets(proc_root)
     unix_listeners_before = _unix_listener_inodes(proc_root)
     if not sockets_before or unix_listeners_before is None:
         return []
-    try:
-        pids = sorted(int(entry.name) for entry in Path(proc_root).iterdir()
-                      if entry.name.isdigit())[:SSH_BRIDGE_MAX_PROCESSES]
-    except OSError:
+    ssh_pids = _ssh_client_pids(proc_root)
+    masters_before = (None if ssh_pids is None
+                      else _ssh_master_objects(ssh_pids, unix_listeners_before, proc_root))
+    if masters_before is None:
         return []
     rows = []
-    for pid in pids:
+    for pid in ssh_pids:
         rows.extend(_ssh_session_bridges_for_pid(
-            pid, sockets_before, unix_listeners_before, proc_root))
+            pid, sockets_before, unix_listeners_before, proc_root, masters_before))
+    if not rows:
+        return []
     sockets_after = _established_tcp_sockets(proc_root)
     unix_listeners_after = _unix_listener_inodes(proc_root)
     if unix_listeners_after is None:
+        return []
+    # A master forked during the pass has a new PID: list the ssh processes again.
+    ssh_after = _ssh_client_pids(proc_root)
+    masters_after = (None if ssh_after is None
+                     else _ssh_master_objects(ssh_after, unix_listeners_after, proc_root))
+    if masters_after is None:
         return []
     stable = []
     for row in rows:
@@ -1730,12 +1931,24 @@ def collect_ssh_session_bridges(proc_root=Path("/proc")):
                       row.get("server_address"), row.get("server_port"))
         if sockets_after.get(inode) != connection:
             continue
-        if (_local_proc_identity(pid, proc_root) != row.get("_proc_start")
-                or not _is_ssh_process(pid, proc_root)):
+        ssh_pid = row.get("_ssh_pid", pid)
+        ssh_start = row.get("_ssh_start", row.get("_proc_start"))
+        if (_local_proc_identity(ssh_pid, proc_root) != ssh_start
+                or not _is_ssh_process(ssh_pid, proc_root)):
             continue
-        current_inodes = _socket_inodes(pid, proc_root)
-        if (current_inodes is None or inode not in current_inodes
-                or current_inodes & unix_listeners_after):
+        current_inodes = _unshared_socket_inodes(
+            ssh_pid, unix_listeners_after, masters_after, proc_root)
+        if current_inodes is None:
+            continue
+        if ssh_pid != pid:
+            # A ProxyCommand child: the same process, still this ssh's child.
+            if _local_proc_stat(pid, proc_root) != (row.get("_proc_start"), ssh_pid):
+                continue
+            current_inodes = _unshared_socket_inodes(
+                pid, unix_listeners_after, masters_after, proc_root)
+            if current_inodes is None:
+                continue
+        if inode not in current_inodes:
             continue
         stable.append(row)
     return _deduplicate_ssh_session_bridges(stable)
@@ -1756,15 +1969,19 @@ import time
 import unicodedata
 from pathlib import Path
 
+# `probe_host` writes PROBE_INPUTS into this source; a direct run reads the environment.
+PROBE_INPUTS = globals().get("PROBE_INPUTS", os.environ)
 try:
-    OWNER_CLAIMS = json.loads(os.environ.get("HEARTING_OWNER_CLAIMS_JSON", "[]"))
+    OWNER_CLAIMS = json.loads(PROBE_INPUTS.get("HEARTING_OWNER_CLAIMS_JSON", "[]"))
 except (TypeError, ValueError):
     OWNER_CLAIMS = []
 if not isinstance(OWNER_CLAIMS, list):
     OWNER_CLAIMS = []
+# A probe-recorded claim (see BRIDGE_CLAIM_RECORDER) yields to one a person recorded.
+PROBE_CLAIM_RECORDER = "probe-ssh-bridge"
 try:
     SSH_SESSION_BRIDGE_ROWS = json.loads(
-        os.environ.get("HEARTING_SSH_SESSION_BRIDGES_JSON", "[]"))
+        PROBE_INPUTS.get("HEARTING_SSH_SESSION_BRIDGES_JSON", "[]"))
 except (TypeError, ValueError):
     SSH_SESSION_BRIDGE_ROWS = []
 if (not isinstance(SSH_SESSION_BRIDGE_ROWS, list)
@@ -1879,8 +2096,8 @@ def proc_stat(pid):
         raw = Path("/proc") / str(pid) / "stat"
         text = raw.read_text(encoding="utf-8", errors="replace")
         rest = text[text.rfind(")") + 2:].split()
-        return {"ppid": int(rest[1]), "pgid": int(rest[2]), "start": int(rest[19]),
-                "state": rest[0]}
+        return {"ppid": int(rest[1]), "pgid": int(rest[2]), "sid": int(rest[3]),
+                "start": int(rest[19]), "state": rest[0]}
     except (OSError, ValueError, IndexError):
         return None
 
@@ -2097,13 +2314,18 @@ def host_uptime_s():
         return None
 
 
+# Every adapter-declared session alias (harness-capabilities.json `session_identity.env`),
+# the legacy names included: the same list the local ssh bridge reads.
+PROBE_SESSION_ENV_KEYS = (
+    ("CLAUDE_CODE_SESSION_ID", "claude"), ("CLAUDE_SESSION_ID", "claude"),
+    ("CODEX_THREAD_ID", "codex"), ("CODEX_SESSION_ID", "codex"),
+    ("OPENCODE_SESSION_ID", "opencode"),
+)
 ENV_KEYS = {
     "AGENT_DISPATCH_ATTEMPT_ID", "AGENT_DISPATCH_SELF_SLUG",
     "HEARTING_COMPUTE_RUN_ID", "HEARTING_RESOURCE_RUN_ID", "HEARTING_COMPUTE_HOST",
-    "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
-    "OPENCODE_SESSION_ID", "SSH_CONNECTION",
-    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
-}
+    "SSH_CONNECTION", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
+} | {key for key, _harness in PROBE_SESSION_ENV_KEYS}
 
 
 def identity_env(pid):
@@ -2148,6 +2370,8 @@ def safe_label(value, fallback):
 def process_owner(pid, expected_start):
     candidates = {"job": [], "run": [], "session": [], "harness": []}
     claimed_sessions = []
+    probe_claimed_sessions = []
+    bridge_sessions = []
     seen = set()
     current = pid
     depth = 0
@@ -2186,10 +2410,7 @@ def process_owner(pid, expected_start):
             })
         if not run_boundary:
             sessions = []
-            for key, harness in (("CLAUDE_CODE_SESSION_ID", "claude"),
-                                 ("CODEX_THREAD_ID", "codex"),
-                                 ("CODEX_SESSION_ID", "codex"),
-                                 ("OPENCODE_SESSION_ID", "opencode")):
+            for key, harness in PROBE_SESSION_ENV_KEYS:
                 sid = env.get(key)
                 if sid:
                     sessions.append((harness, sid))
@@ -2204,7 +2425,7 @@ def process_owner(pid, expected_start):
             for bridge_owner in ssh_connection_owners(env.get("SSH_CONNECTION")):
                 harness = bridge_owner["harness"]
                 sid = bridge_owner["id"]
-                candidates["session"].append({
+                bridge_sessions.append({
                     "kind": "session", "id": sid,
                     "label": "%s:%s" % (harness, safe_label(sid[:8], "session")),
                     "harness": harness, "evidence_pid": current,
@@ -2226,7 +2447,8 @@ def process_owner(pid, expected_start):
             sid = owner.get("id")
             if harness not in {"claude", "codex", "opencode"} or not isinstance(sid, str) or not sid:
                 continue
-            claimed_sessions.append({
+            (probe_claimed_sessions if claim.get("recorded_by") == PROBE_CLAIM_RECORDER
+             else claimed_sessions).append({
                 "kind": "session", "id": sid,
                 "label": "%s:%s" % (harness, safe_label(sid[:8], "session")),
                 "harness": harness, "evidence_pid": current,
@@ -2256,10 +2478,17 @@ def process_owner(pid, expected_start):
     final_stat = proc_stat(pid)
     if final_stat is None or final_stat["start"] != expected_start:
         return None, "pid-reused-or-gone", None
+    # A session the process lineage names itself comes first; a live ssh bridge
+    # only fills the gap where no ancestor names one (a remote process inherits
+    # the transport's SSH_CONNECTION, not the local session that opened it).
+    if not candidates["session"]:
+        candidates["session"] = bridge_sessions
     # A claim binds an exact live root process to its current session.  Its
     # inherited launch environment may still name the previous session after
     # a handoff; only matching claims supersede that ambient evidence.  Keep
-    # all matching claims so conflicting owners remain ambiguous.
+    # all matching claims so conflicting owners remain ambiguous.  A claim a
+    # person recorded (a handover) comes before one a probe recorded from a bridge.
+    claimed_sessions = claimed_sessions or probe_claimed_sessions
     if claimed_sessions:
         if len({(claim["harness"], claim["id"]) for claim in claimed_sessions}) > 1:
             return None, "ambiguous-session", None
@@ -2290,6 +2519,129 @@ def process_owner(pid, expected_start):
         if len(unique) > 1:
             return None, "ambiguous-" + kind, session_owner
     return None, "no-exact-owner", session_owner
+
+
+BRIDGE_CLAIMS = {}
+BRIDGE_CLAIMS_MAX = 64
+
+
+def channel_login_shell(pid, expected_start):
+    # sshd starts each channel under the account's login shell as its session
+    # leader. That shell ends with the connection, so it never stands for the work.
+    try:
+        import pwd
+        shell = pwd.getpwuid(os.geteuid()).pw_shell
+    except (ImportError, KeyError):
+        return False
+    if not isinstance(shell, str) or not shell.startswith("/"):
+        return False
+    try:
+        target = os.readlink(Path("/proc") / str(pid) / "exe")
+    except OSError:
+        return False
+    if target.endswith(" (deleted)"):
+        target = target[:-len(" (deleted)")]
+    after = proc_stat(pid)
+    return (after is not None and after["start"] == expected_start
+            and os.path.realpath(shell) == target)
+
+
+def sshd_process(pid):
+    try:
+        comm = (Path("/proc") / str(pid) / "comm").read_text(
+            encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    return comm in {"sshd", "sshd-session"}
+
+
+def under_live_connection(root_pid, root_start, root_ppid, connection):
+    # SSH_CONNECTION is inherited at launch and outlives its connection, so a
+    # four-tuple a new connection reuses (or a tmux window another connection's
+    # session created) would name the wrong session. Only a live sshd holds its
+    # four-tuple: require one above the root that started before it, whose
+    # channel process (its child on this lineage) carries the same four-tuple.
+    child, current, seen = root_pid, root_ppid, {root_pid}
+    while current > 1 and current not in seen and len(seen) < 128:
+        seen.add(current)
+        stat = proc_stat(current)
+        if stat is None:
+            return False
+        if sshd_process(current):
+            channel = normalized_ssh_connection(identity_env(child).get("SSH_CONNECTION"))
+            after = proc_stat(current)
+            return (channel == connection and stat["start"] < root_start
+                    and after is not None and after["start"] == stat["start"])
+        child, current = current, stat["ppid"]
+    return False
+
+
+def bridge_claim(pid, expected_start, owner, session_owner):
+    # The exact root a live ssh bridge alone attributes, kept as a persistent claim
+    # so the session survives the connection. Only a process that carries the
+    # bridged SSH_CONNECTION itself qualifies; the root is its topmost same-EUID
+    # ancestor in the same process session with that connection and no other
+    # identity, the channel's login shell excluded, and it must still run under
+    # that connection's live sshd. Anything less exact is None.
+    if (not isinstance(owner, dict) or not isinstance(session_owner, dict)
+            or owner.get("kind") != "session"
+            or owner.get("source") != "ssh-connection+ancestry"
+            or owner.get("evidence_pid") != pid or owner.get("ancestry_depth") != 0
+            or (session_owner.get("harness"), session_owner.get("id"))
+            != (owner.get("harness"), owner.get("id"))):
+        return None
+    chain = []
+    connection = sid = None
+    current = pid
+    seen = set()
+    while current > 0 and current not in seen and len(seen) < 128:
+        seen.add(current)
+        stat = proc_stat(current)
+        if stat is None or not same_euid(current) or harness_process(current):
+            break
+        env = identity_env(current)
+        here = normalized_ssh_connection(env.get("SSH_CONNECTION"))
+        if not chain:
+            owners = ssh_connection_owners(env.get("SSH_CONNECTION"))
+            if (stat["start"] != expected_start or here is None
+                    or [(item["harness"], item["id"]) for item in owners]
+                    != [(owner["harness"], owner["id"])]):
+                return None
+            connection, sid = here, stat.get("sid")
+        elif here != connection or stat.get("sid") != sid:
+            break
+        if (env.get("AGENT_DISPATCH_ATTEMPT_ID") or env.get("HEARTING_COMPUTE_RUN_ID")
+                or env.get("HEARTING_RESOURCE_RUN_ID")
+                or any(env.get(key) for key, _harness in PROBE_SESSION_ENV_KEYS)):
+            return None
+        chain.append((current, stat["start"], stat["ppid"]))
+        current = stat["ppid"]
+    if not chain:
+        return None
+    if (len(chain) > 1 and sid is not None and chain[-1][0] == sid
+            and channel_login_shell(*chain[-1][:2])):
+        chain.pop()
+    root_pid, root_start, root_ppid = chain[-1]
+    if not under_live_connection(root_pid, root_start, root_ppid, connection):
+        return None
+    digest = process_command_hash(root_pid, root_start)
+    if digest is None:
+        return None
+    return {"root_pid": root_pid, "root_start": root_start, "root_cmdline_sha256": digest,
+            "owner": {"kind": "session", "harness": owner["harness"], "id": owner["id"]}}
+
+
+def record_bridge_claim(pid, expected_start, owner, session_owner):
+    if len(BRIDGE_CLAIMS) >= BRIDGE_CLAIMS_MAX:
+        return
+    claim = bridge_claim(pid, expected_start, owner, session_owner)
+    if claim is None:
+        return
+    key = (claim["root_pid"], claim["root_start"])
+    if key in BRIDGE_CLAIMS and BRIDGE_CLAIMS[key] != claim:
+        BRIDGE_CLAIMS[key] = None  # one root, two owners: claim neither
+    else:
+        BRIDGE_CLAIMS.setdefault(key, claim)
 
 
 def gpu_failure_status(error, running_count):
@@ -2440,6 +2792,7 @@ def gpu_proc_fallback():
                     or after.get("state") in {"Z", "X"} or not same_euid(pid)
                     or identity_env(pid) != env):
                 continue
+            record_bridge_claim(pid, before["start"], owner, session_owner)
             run_id = (env.get("HEARTING_COMPUTE_RUN_ID")
                       or env.get("HEARTING_RESOURCE_RUN_ID"))
             processes[pid] = (process, indexes, run_id, before["ppid"])
@@ -2554,6 +2907,8 @@ else:
         }
         if session_owner is not None:
             process["session_owner"] = session_owner
+        if stat is not None:
+            record_bridge_claim(pid, stat["start"], owner, session_owner)
         gpu = by_uuid.get(uuid)
         if gpu is None:
             payload["unmatched_processes"].append(process)
@@ -2564,19 +2919,58 @@ for gpu in payload["gpus"]:
     gpu["processes"].sort(
         key=lambda proc: (proc["used_memory_mib"] is None,
                           -(proc["used_memory_mib"] or 0), proc["pid"]))
+bridge_claims = sorted((claim for claim in BRIDGE_CLAIMS.values() if claim is not None),
+                       key=lambda claim: (claim["root_pid"], claim["root_start"]))
+if bridge_claims:
+    payload["ssh_bridge_claims"] = bridge_claims
 print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 PY
 """
 
 
+BRIDGE_CLAIMS_MAX = 64
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _bridge_claim_proposals(host_name, values, ssh_session_bridges):
+    """Claims for the roots the probe attributed only through a bridge it was sent."""
+    if not isinstance(values, list):
+        return []
+    owners = {(row["owner"].get("harness"), row["owner"].get("id"))
+              for row in ssh_session_bridges or ()
+              if isinstance(row, dict) and isinstance(row.get("owner"), dict)}
+    claims = []
+    for value in values[:BRIDGE_CLAIMS_MAX]:
+        if not isinstance(value, dict) or not isinstance(value.get("owner"), dict):
+            continue
+        root_pid, root_start = value.get("root_pid"), value.get("root_start")
+        digest = value.get("root_cmdline_sha256")
+        harness, session_id = value["owner"].get("harness"), value["owner"].get("id")
+        if (type(root_pid) is not int or root_pid <= 0
+                or type(root_start) is not int or root_start < 0
+                or not isinstance(digest, str) or not _SHA256_HEX.match(digest)
+                or value["owner"].get("kind") != "session"
+                or (harness, session_id) not in owners
+                or harness not in CANONICAL_SESSION_KEY
+                or _unique_session_owner({CANONICAL_SESSION_KEY[harness]: session_id}) is None):
+            continue
+        claims.append({
+            "host": host_name, "root_pid": root_pid, "root_start": root_start,
+            "root_cmdline_sha256": digest,
+            "owner": {"kind": "session", "id": session_id, "harness": harness,
+                      "label": "%s:%s" % (harness, session_id[:8])},
+            "recorded_by": BRIDGE_CLAIM_RECORDER,
+        })
+    return claims
+
+
 def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
     observed_at = datetime.datetime.now().timestamp()
-    claims_json = json.dumps(list(owner_claims or ()), ensure_ascii=False,
-                             separators=(",", ":"))
+    claims_json = json.dumps(list(owner_claims or ()), separators=(",", ":"))
     if ssh_session_bridges is None:
         ssh_session_bridges = collect_ssh_session_bridges()
     bridges_json = json.dumps(list(ssh_session_bridges)[:SSH_BRIDGE_MAX_CONNECTIONS],
-                              ensure_ascii=False, separators=(",", ":"))
+                              separators=(",", ":"))
     import gpu_leases
     lease_source = gpu_leases.serialized_snapshot_source()
     lease_code = ("\ntry:\n    lease_api = {}\n    exec(%r, lease_api)\n"
@@ -2585,12 +2979,14 @@ def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
                       lease_source, str(gpu_leases.state_path()))
     ending = "print(json.dumps(payload, ensure_ascii=False, sort_keys=True))"
     before, after = PROBE_SCRIPT.rsplit(ending, 1)
-    probe_script = before + lease_code + ending + after
-    script = ("export HEARTING_OWNER_CLAIMS_JSON=%s\n"
-              "export HEARTING_SSH_SESSION_BRIDGES_JSON=%s\n%s") % (
-                  shlex.quote(claims_json), shlex.quote(bridges_json), probe_script)
+    # Claims and bridges grow with the host's sessions. One environment string has
+    # the same 131072-byte limit as one argument, so they travel in the source.
+    opening = "python3 - <<'PY'\n"
+    inputs = {"HEARTING_OWNER_CLAIMS_JSON": claims_json,
+              "HEARTING_SSH_SESSION_BRIDGES_JSON": bridges_json}
+    before = before.replace(opening, "%sPROBE_INPUTS = %r\n" % (opening, inputs), 1)
+    script = before + lease_code + ending + after
     try:
-        # Claims and bridges grow with the host's sessions: send on stdin.
         result = remote(host, "bash -s", timeout=GPU_PROBE_TIMEOUT, input=script)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"host": name, "reachable": False, "detail": str(exc)[:120],
@@ -2647,6 +3043,11 @@ def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
         row["unplaced_gpu_reservations"] = payload.get("gpu_leases") or []
     if payload.get("process_error"):
         row["process_detail"] = str(payload["process_error"])[:120]
+    bridge_claims = _bridge_claim_proposals(name, payload.get("ssh_bridge_claims"),
+                                            ssh_session_bridges)
+    if bridge_claims:
+        # Private to `_probe_selected`, which records and removes it.
+        row["_ssh_bridge_claims"] = bridge_claims
     return row
 
 
@@ -2662,10 +3063,23 @@ def _probe_selected(selected, run_root=None):
     ssh_session_bridges = collect_ssh_session_bridges()
     workers = min(8, len(selected))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(
+        rows = list(pool.map(
             lambda item: probe_host(item[0], item[1], claims_by_host.get(item[0], ()),
                                     ssh_session_bridges),
             selected))
+    # A root a live bridge alone attributed keeps its session as a claim once the
+    # connection ends. A root that already holds a claim is never rewritten, and
+    # a failed write leaves this observation as it is.
+    known = {_claim_key(claim) for claim in claims}
+    fresh = [claim for row in rows if isinstance(row, dict)
+             for claim in row.pop("_ssh_bridge_claims", ())
+             if _claim_key(claim) not in known]
+    if run_root is not None and fresh:
+        try:
+            _record_bridge_claims(run_root, fresh)
+        except (OSError, ValueError, TypeError):
+            pass
+    return rows
 
 
 def _select(config, names):
@@ -3093,7 +3507,7 @@ def _print_run_gpu_observation(observation):
               "(idle at probe time)")
 
 
-def _progress_declaration_note(command, workdir, host, config, resource_parent):
+def _progress_declaration_note(command, workdir, host, config, resource_parent, output_dir=None):
     """One line when this launch declares no progress file or output folder; None otherwise.
     It never stops the launch (resource_progress.declaration_note)."""
     try:
@@ -3105,7 +3519,7 @@ def _progress_declaration_note(command, workdir, host, config, resource_parent):
         route = resource.get("route_file") or None
         return resource_progress.declaration_note({
             "command": list(command), "cwd": workdir, "path_namespace": host.get("path_namespace"),
-            "run_root": str(config["run_root"]), "output_dir": resource.get("output_dir"),
+            "run_root": str(config["run_root"]), "output_dir": output_dir or resource.get("output_dir"),
             "observation": resource.get("observation"), "route": route, "node": resource.get("node")})
     except Exception:  # noqa: BLE001
         return None
@@ -3163,6 +3577,9 @@ def cmd_run(args):
     workdir = args.cwd or host.get("workdir")
     if workdir:
         setup.append(f"cd {shlex.quote(workdir)}")
+    output_dir = getattr(args, "output_dir", None) or None
+    if output_dir:  # a path on that host, there or not yet; relative to the working directory
+        output_dir = os.path.normpath(os.path.join(workdir or "", output_dir))
     env = args.env or host.get("conda_env")
     if env:
         conda = host.get("conda")
@@ -3218,7 +3635,7 @@ def cmd_run(args):
         "HEARTING_COMPUTE_HOST": name,
         "HEARTING_GPU_LEASE_RELEASE": "",
     })
-    declaration_note = _progress_declaration_note(command, workdir, host, config, resource_parent)
+    declaration_note = _progress_declaration_note(command, workdir, host, config, resource_parent, output_dir)
     options = {"state_path": str(gpu_leases.state_path()), "observation": gpu_observation,
                "requested": requested, "share": share, "owner": lease_owner,
                "task": args.name or rendered, "run_id": run_id, "run_dir": str(run_dir),
@@ -3285,7 +3702,7 @@ def cmd_run(args):
             detail += " (diagnostic write failed)"
         raise ConfigError("invalid GPU launch receipt" + detail) from exc
     meta = {"run_id": run_id, "host": name, "command": command,
-            "cwd": workdir, "env": env, "gpus": admission["gpus"],
+            "cwd": workdir, "output_dir": output_dir, "env": env, "gpus": admission["gpus"],
             "artifact_root": os.environ.get("AGENT_ARTIFACT_ROOT") or None,
             "campaign_id": os.environ.get("AGENT_ARTIFACT_CAMPAIGN_ID") or None,
             "cycle_id": os.environ.get("AGENT_ARTIFACT_CYCLE_ID") or None,
@@ -3404,6 +3821,17 @@ def _run_session_alive(run_dir):
         return None
 
 
+def _host_exit_code(run_dir):
+    """The exit code the run's host kept at the same path when it never reached this folder."""
+    try:
+        meta = json.loads((Path(run_dir) / "meta.json").read_text(encoding="utf-8"))
+        (_name, host), = _select(load_config(), [meta["host"]])
+        done = remote(host, f"cat {shlex.quote(str(Path(run_dir) / 'exit_code'))}", timeout=CONNECT_TIMEOUT)
+        return int(done.stdout.strip()) if done.returncode == 0 else None
+    except Exception:  # noqa: BLE001 -- an unreadable answer keeps the watch
+        return None
+
+
 def _iso_time(epoch):
     return datetime.datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
 
@@ -3448,7 +3876,11 @@ def _observe_compute_experiment(meta, run_dir, now, *, final=False):
             pass
     output_dir = meta.get("output_dir") or resource.get("output_dir")
     declared_output = isinstance(output_dir, str) and bool(output_dir)
-    mapping = meta.get("path_namespace")
+    try:
+        import resource_progress
+        mapping = resource_progress.observer_namespace(meta)
+    except Exception:  # noqa: BLE001 -- observation must never change run completion
+        return None
     if isinstance(output_dir, str) and isinstance(mapping, dict):
         mapped = []
         candidate = Path(output_dir)
@@ -3467,7 +3899,7 @@ def _observe_compute_experiment(meta, run_dir, now, *, final=False):
     elif (isinstance(output_dir, str) and meta.get("host_is_local") is False
           and isinstance(meta.get("run_root"), str)):
         try:
-            if not Path(output_dir).is_relative_to(Path(meta["run_root"])):
+            if not resource_progress.on_shared_mount(output_dir, meta["run_root"]):
                 output_dir = None
         except (OSError, TypeError, ValueError):
             output_dir = None
@@ -3504,7 +3936,6 @@ def _observe_compute_experiment(meta, run_dir, now, *, final=False):
         return None
     alive_at = None if final else _run_alive_at(run_dir, now)
     try:
-        import resource_progress
         return resource_progress.observe_experiment(record, Path(run_dir) / "meta.json", now,
             root=output_dir, row_key=record.get("row_id") or record["run_id"],
             row_scoped=bool(record.get("row_id")), started_at=started,
@@ -3688,6 +4119,7 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
     exit_path = run_dir / "exit_code"
     last_observation = None
     next_session_probe = 0.0
+    next_host_look = 0.0
     while True:
         if not run_dir.is_dir():
             return 0
@@ -3695,6 +4127,13 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
             code = int(exit_path.read_text(encoding="utf-8").strip())
         except (OSError, ValueError):
             code = None
+        if code is None and now() >= next_host_look and not (run_dir / "log").exists():
+            # The payload's shell creates `log` first, so a run without one wrote elsewhere.
+            next_host_look = now() + QUIET_PROBE_SECONDS
+            code = _host_exit_code(run_dir)
+            if code is not None:
+                with contextlib.suppress(OSError):
+                    exit_path.write_text(f"{code}\n", encoding="utf-8")
         if code is not None:
             break
         observed_at = now()
@@ -3720,6 +4159,43 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
         # The end is known now; a reconnect has nothing late left to report.
         with contextlib.suppress(OSError):
             (run_dir / QUIET_RUN_MARKER).unlink()
+
+
+def _run_end_text(experiment, run_id, host, code, stop, provenance, route, final_observation):
+    """The run-end notice text from the shared catalog, in the declared language.
+
+    The English wording is byte-identical to the assembly it replaced, so an
+    older reader still parses it; new receipts are judged by their exit_code/host
+    fields in any language. A catalog that cannot be read leaves the legacy
+    assembly, never a field-naming fallback."""
+    observation = _compute_observation_summary(final_observation)
+    try:
+        import importlib.util
+        _path = Path(__file__).resolve().parent.parent / "tools" / "i18n" / "ui_text.py"
+        _spec = importlib.util.spec_from_file_location("hearting_ui_text_run_end", _path)
+        _module = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_module)
+        t = _module.translator()
+        parts = []
+        if experiment:
+            parts.append(t("compute-run.named", name=experiment["name"]))
+        parts.append(t("compute-run.ended", run_id=run_id, host=host, code=code))
+        if stop:
+            parts.append(t("compute-run.stopped", stop=stop))
+        if provenance.get("notify"):
+            parts.append(t("compute-run.started_by", attempt_id=provenance.get("attempt_id"),
+                           route_id=route.get("route_id")))
+        parts.append(observation)
+        parts.append(t("compute-run.read_with", run_id=run_id))
+        return "".join(parts)
+    except Exception:  # noqa: BLE001 -- the legacy wording still serves every reader
+        return ((f"{experiment['name']}: " if experiment else "")
+                + f"run {run_id} on {host} ended with exit {code}"
+                + (f" ({stop})" if stop else "")
+                + (f"; started by attempt {provenance.get('attempt_id')} in route {route.get('route_id')}"
+                   if provenance.get("notify") else "")
+                + observation
+                + f"; read it with: compute-hosts tail {run_id}")
 
 
 def _report_run_end(run_dir, code, last_observation, now):
@@ -3766,13 +4242,8 @@ def _report_run_end(run_dir, code, last_observation, now):
     # prefix (`_COMPUTE_RUN_NOTICE_RE`), so a named notice is recognized and folded like an unnamed one and
     # the folded summary carries the name.  An unnamed run's text is unchanged.
     experiment = _catalog_identity(_meta_artifact_root(meta), run_id, _meta_row_id(meta))
-    text = ((f"{experiment['name']}: " if experiment else "")
-            + f"run {run_id} on {meta.get('host', '-')} ended with exit {code}"
-            + (f" ({stop})" if stop else "")
-            + (f"; started by attempt {provenance.get('attempt_id')} in route {route.get('route_id')}"
-               if provenance.get("notify") else "")
-            + _compute_observation_summary(final_observation)
-            + f"; read it with: compute-hosts tail {run_id}")
+    text = _run_end_text(experiment, run_id, meta.get("host", "-"), code, stop,
+                         provenance, route, final_observation)
     here = str(Path(__file__).resolve().parent)
     if here not in sys.path:
         sys.path.insert(0, here)
@@ -3780,6 +4251,7 @@ def _report_run_end(run_dir, code, last_observation, now):
         import session_notice
         notify = session_notice.notify
         subject = "compute run, quiet" if quiet else "compute run"
+        host = meta.get("host") if isinstance(meta.get("host"), str) and meta.get("host") else None
         for target in notice_targets:
             if isinstance(target, dict):
                 harness, session_id = target.get("harness"), target.get("session_id")
@@ -3787,10 +4259,12 @@ def _report_run_end(run_dir, code, last_observation, now):
             else:
                 harness, session_id = target
                 lineage = None
+            # The end's code and host ride the receipt as fields, so the notice is judged by them
+            # and not by its words (`session_notice.RUN_FIELDS`).
             notify(harness, session_id,
                    key=f"compute-run:{run_id}:{harness}:{session_id}",
                    subject=subject, text=text, route_id=route.get("route_id") or "route-free",
-                   required_action="report-to-user", lineage=lineage)
+                   required_action="report-to-user", lineage=lineage, exit_code=code, host=host)
     except Exception:  # noqa: BLE001 -- the run and its exit code are already recorded
         return 0
     return 0
@@ -4472,11 +4946,47 @@ def cmd_runs(args):
     if not root.is_dir():
         print(f"no runs yet: {root}")
         return 0
+    candidates = []
+    stamp_pattern = re.compile(r"-(\d{8}-\d{6})(?=-|$)")
+    with os.scandir(root) as entries:
+        names = [entry.name for entry in entries
+                 if not entry.name.startswith(".") and entry.is_dir()]
+    for name in names:
+        matches = list(stamp_pattern.finditer(name))
+        # Multiple timestamps could be part of a host or a label. Metadata
+        # resolves that ambiguity; ordinary generated names need no NAS read.
+        meta = {}
+        if len(matches) != 1:
+            try:
+                meta = json.loads((root / name / "meta.json").read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    meta = {}
+            except (OSError, ValueError):
+                meta = {}
+            host = meta.get("host")
+            prefix = re.escape(host) if isinstance(host, str) and host else r".+?"
+            match = re.match(r"^" + prefix + r"-(\d{8}-\d{6})(?:-|$)", name)
+            if args.host and host != args.host:
+                continue
+        else:
+            match = matches[0]
+            if args.host and name[:match.start()] != args.host:
+                continue
+        stamp = None
+        if match:
+            try:
+                stamp = datetime.datetime.strptime(match.group(1), "%Y%m%d-%H%M%S").timestamp()
+            except ValueError:
+                pass
+        else:
+            try:
+                stamp = datetime.datetime.fromisoformat(str(meta.get("started_at"))).timestamp()
+            except (ValueError, OverflowError, OSError):
+                pass
+        candidates.append((stamp is None, -stamp if stamp is not None else 0, name))
     rows = []
-    for entry in sorted(root.iterdir(), reverse=True):
-        if entry.name.startswith(".") or not entry.is_dir():
-            continue
-        state = _run_state(config, entry.name)
+    for _, _, name in sorted(candidates):
+        state = _run_state(config, name)
         if args.host and state["meta"].get("host") != args.host:
             continue
         rows.append(state)
@@ -4635,6 +5145,7 @@ def build_parser():
     p_run.add_argument("--gpus", help="value for CUDA_VISIBLE_DEVICES")
     p_run.add_argument("--share", action="store_true", help="Allow intentional GPU sharing")
     p_run.add_argument("--name", help="label appended to the run id")
+    p_run.add_argument("--output-dir", help="folder on that host where the run's curves or progress file appear")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("command", nargs="*")

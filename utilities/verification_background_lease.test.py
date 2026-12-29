@@ -142,6 +142,46 @@ class ScratchLifetimeTest(unittest.TestCase):
     def lease_env(self):
         return {**os.environ, "TMPDIR": str(self.parent)}
 
+    @unittest.skipUnless(sys.platform == "linux", "NVIDIA device node fixture requires Linux")
+    def test_codex_preflight_reports_hidden_gpu_and_keeps_the_exit_code(self):
+        probe = self.root / "nvidia-smi"
+        probe.write_text("#!/bin/sh\nexit 9\n")
+        probe.chmod(0o700)
+        (self.root / "sitecustomize.py").write_text(
+            'from pathlib import Path\n'
+            'original_stat = Path.stat\n'
+            'def stat(self, *args, **kwargs):\n'
+            '    if str(self) == "/dev/nvidiactl":\n'
+            '        raise FileNotFoundError(self)\n'
+            '    return original_stat(self, *args, **kwargs)\n'
+            'Path.stat = stat\n'
+        )
+        environment = {**self.lease_env(), "PATH": f"{self.root}:{os.environ['PATH']}",
+                       "PYTHONPATH": str(self.root), "AGENT_HOME": str(HERE.parent)}
+        runner = ["sh", str(HERE.parent / "adapters/codex/bin/preflight.sh"), "verification-runner"]
+        check = subprocess.run([*runner, "--check", "--", "nvidia-smi", "-i", "3"],
+                               env=environment, capture_output=True, text=True, timeout=10)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn("check=command-available", check.stdout)
+        self.assertNotIn("verification_reason=", check.stdout)
+        for argv in (["nvidia-smi", "-i", "3"], [str(probe), "-L"]):
+            with self.subTest(argv=argv):
+                run = subprocess.run([*runner, "--timeout", "5", "--", *argv],
+                                     env=environment, capture_output=True, text=True, timeout=15)
+                self.assertEqual(run.returncode, 9, run.stderr)
+                self.assertEqual(run.stdout.splitlines()[-4:], [
+                    "verification_reason=gpu-device-not-visible",
+                    "GPU devices are not visible here. Run the host check in the session that launched the unit "
+                    "and include its output in the brief.",
+                    "status=failed",
+                    "exit_code=9",
+                ])
+        probe.write_text("#!/bin/sh\nexit 2\n")
+        invalid = subprocess.run([*runner, "--timeout", "5", "--", "nvidia-smi", "-L"],
+                                 env=environment, capture_output=True, text=True, timeout=15)
+        self.assertEqual(invalid.returncode, 2, invalid.stderr)
+        self.assertNotIn("verification_reason=", invalid.stdout)
+
     def run_lease(self, code, *args, timeout=5, env=None):
         environment = self.lease_env()
         if env:

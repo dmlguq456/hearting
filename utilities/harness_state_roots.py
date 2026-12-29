@@ -2,9 +2,11 @@
 """Which harness state a dispatched launch writes, decided once for every harness.
 
 Besides its own scope, a registered attempt writes harness state: progress
-files, the read-guard markers its portable hooks record, the spec-read marker,
-and -- when it closes its own registry row -- the dispatch state root. A
-committing linked-worktree run also writes Git metadata (`commit_policy`).
+files, the spec-read marker, an owner's route-chain ledger, and -- when it
+closes its own registry row -- the dispatch state root. A committing
+linked-worktree run also writes Git metadata (`commit_policy`). None of it lives
+in the release tree (`agent_home`), which is read-only and replaced on install
+while a route may still be running.
 
 Whether a launch needs each of these is a rule about the launch, not about a
 harness. It lived in the Codex wrapper because Codex is the adapter whose OS
@@ -27,10 +29,6 @@ def spec_grounding_dir(args, environ=None) -> Path:
     return state_root(os.environ if environ is None else environ) / "spec-grounding"
 
 
-def core_grounding_dir(args) -> Path:
-    return Path(args.agent_home) / ".core-grounding"
-
-
 def spec_read_marker_required(args) -> bool:
     """The portable worker kernel requires a witnessed governing-PRD read before
     spec-backed output, including workers without a route binding. Registration
@@ -46,18 +44,16 @@ def spec_read_marker_required(args) -> bool:
 
 
 def route_bound_worker_writable_dirs(args) -> tuple[Path, ...]:
-    """The portable read-guard state directory, for a route-bound launch or an
-    owner that dispatches children from inside its own sandbox."""
-    if not (getattr(args, "route_id", None) or getattr(args, "nested_headless_network", False)):
+    """The route-chain ledger, for an owner that dispatches children from inside
+    its own sandbox. A plain route-bound worker needs none: its spec-read marker
+    and registry row have their own rules above and below."""
+    if not getattr(args, "nested_headless_network", False):
         return ()
-    paths = [path.resolve() for path in (core_grounding_dir(args),) if path.is_dir()]
-    if getattr(args, "nested_headless_network", False):
-        # Owners that publish continuations also append their parent session's
-        # route chain. Use the ledger's own path resolver, including overrides.
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-        from fleet.route_chain import state_root
-        paths.append(Path(state_root()).resolve())
-    return tuple(paths)
+    # Owners that publish continuations append their parent session's route
+    # chain. Use the ledger's own path resolver, including overrides.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    from fleet.route_chain import state_root
+    return (Path(state_root()).resolve(),)
 
 
 def nested_opencode_store_writable_dirs(args, environ=None) -> tuple[Path, ...]:

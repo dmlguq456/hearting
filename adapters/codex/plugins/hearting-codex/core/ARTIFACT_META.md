@@ -68,7 +68,13 @@ of an entry is optional; the writer adds fields as they become known.
   (two or more digits), cycle `CODE-nn.k`.
 - **Identity.** `artifact_root_id` and `campaign_id` equal the root and the campaign of
   the folder the file sits in. `cycles` holds only cycles the producer currently
-  assigns to that campaign.
+  assigns to that campaign. A file that came along when its campaign was joined from
+  another root names that root until the join, or else the next write, puts this root's
+  IDs in with one history line; the proof is a move from that root in the record or the
+  manifest of a cycle the campaign holds now, and without it the file stays refused.
+  Titles, tags, and sources stay; when a number in it has another owner here the campaign
+  takes the next free one (an old number is an alias only when nobody here uses it, alone
+  or in front of a cycle's), and a branch missing here brings its definition.
 - **Presentation mark (optional).** The campaign entry may carry
   `presentation_kind: "archive_bundle"` — the single allowed value; absence means an
   ordinary campaign. While present, top-level `repository_id` is required and must
@@ -79,7 +85,8 @@ of an entry is optional; the writer adds fields as they become known.
   keeps folding underneath it. The writer is the official
   `set --presentation-kind archive_bundle` (a person or an agent may record the
   classification evidence in the existing optional `--reason`; the background
-  model judgement never creates it); readers
+  model judgement never creates it), and `set --presentation-kind none` takes the
+  mark off again: the field and its source go, and history keeps one `delete` line. Readers
   skip an invalid mark without repairing it.
 
 ```json
@@ -142,7 +149,7 @@ the goal and deciding metric are. One file per project root, next to `project-me
   "revision": 3,
   "updated_at": "2026-11-13T10:00:00Z",
   "terms": [{"term": "fix", "meaning": "화자 수 2명 고정 모델(원고의 기준)", "note": ""}],
-  "groups": [{"id": "grp_0123456789ab", "display_name": "AMI 가변 화자 개선",
+  "groups": [{"id": "grp_0123456789ab", "display_name": "가상 모델 개선",
               "goal": "AMI Dev에서 var WER이 fix 19.99%보다 낮은가",
               "metric": {"key": "wer", "unit": "%", "direction": "min", "split": "validation",
                          "scoring": "AMI Dev, oracle VAD"},
@@ -153,7 +160,7 @@ the goal and deciding metric are. One file per project root, next to `project-me
                   "display_name": "0.3초 이하 짧은 발화 유지, 최대 10명", "aliases": ["retain030"],
                   "former_names": [], "changes": "short_speech.mode=retain, max_n_spks=10",
                   "compared_to": null, "problem": "짧은 발화에서 화자 누락",
-                  "refs": {"runs": [{"run_id": "mpwav-…-retain030-n10", "row_id": null}],
+                  "refs": {"runs": [{"run_id": "example-run-001", "row_id": null}],
                            "output_dirs": [], "configs": []}}],
   "merged": []
 }
@@ -292,10 +299,72 @@ written again as the work moves, without the section.
   drew it (`core/references/session-shell.md`); a section it does not know is a folded line,
   so a new heading never breaks it.
 
+### `.runtime/artifact-producer/v1/deliverable-decisions*.jsonl`
+
+The append-only decision ledger holds a `deliverable-decisions-header/v1` header
+with the root identity and display-only `started_at`, then numbered pieces of
+`deliverable-decision/v1` events. Every event has `deliverable_id`, action,
+`event_id`, `at` and actor (`session` with harness and SID, or `cli`); `path` is
+a display path and `move` also records `from`. Optional `reason` records why;
+`add` and `move` carry the result row for the new location and its command-time
+version. The first piece is `deliverable-decisions.jsonl` and later pieces are
+`.2.jsonl`, `.3.jsonl`, and so on. Pieces hold at most 4 MiB and lines 64 KiB.
+Automatic inclusion follows the record format, not the header time. `add`,
+`confirm`, `retire` and `move` record the person's decisions without moving
+files. An occupied location is refused. A path confirmation resolves the read
+copy first and then a completed cycle source; an unknown or ambiguous path
+writes no event and exits 1. Events for an ID not yet read apply when it appears.
+Numbered pieces are read in order; invalid lines make coverage partial and remain
+intact. A foreign root identity refuses the ledger. Writes append under the
+ledger lock and never shorten existing history. Occupancy is checked under that
+lock against the published decision offsets, location summary and later ledger
+events; a conflicting move exits 2 and an already-listed add exits 0. A decision
+is applied to the read copy immediately when possible; a busy updater leaves it
+for the next worker and reports that it was recorded.
+
+| Deleted | Effect |
+|---|---|
+| read copy only | rebuild from sources and decisions; coverage is partial while rebuilding |
+| ledger only | person decisions disappear; route-sealed `chosen` remains |
+| both | rebuild automatic results from sources; manual additions must be added again |
+
+### `.runtime/deliverables/`
+
+This is a rebuildable read copy, not the source of results. `state.json` holds
+the cursor, 60-second rescan window, seen sources, decision offsets, failures,
+coverage and remaining work. `sources/` relates sources to their facts;
+`groups/` holds summaries and bounded fact pieces; `keys/` maps IDs, aliases and
+locations to groups; `recent.json` holds at most 500 recent summaries. Only an
+update writes keys. A lookup finding a missing or stale key may write a request
+in `repair/`, which the next worker verifies and repairs under the update lock.
+The worker processes sources in bounded batches and resumes remaining work;
+foreground commands apply decisions and eligible retries without scanning sources.
+Failures remain visible as partial coverage and never block a finish or seal.
+
+Cycle records may carry `completion` once, when a completed document is first
+sealed or the transaction's previous manifest state is known and was not
+completed. An already sealed cycle with unknown previous state, or a previously
+completed cycle with or without a `cycle_state` cache, does not gain it on refresh.
+For a Git document stage, optional `completion.candidate_ids` is a bounded pool
+of opaque artifact IDs allocated in the pre-publication journal. It gives each
+sorted commit-diff candidate without a declared target a stable ID across a
+rebuild, including when Git was unavailable at sealing; recovery reuses the pool.
+The route's optional `delivers`, `replaces`, `applies` and `chosen` fields carry
+purpose, requested replacements, approved replacements and a chosen design.
+`applies` records `path`, `repo_path`, `copy`, `sha256`, `cycle_id`;
+`repository_paths` records `prefix`, `checkout_top`, `primary_top`; `chosen`
+records `path`, `sha256`, `match`, `artifact_id` and, when bound to a cycle,
+`cycle_id`, `rel`, `completed_sha256`; its optional `at` and `unit` preserve the
+choice time and whether the selected result was a file or folder. `deliverables apply-check` reads and
+checks the sealed copy without writing project files. A replacement is linked
+only when the commit blob's original bytes hash to the sealed copy's sha256;
+filters are not run, and differing bytes wait as `applied-bytes-differ`.
+
 ### Root `README.md` / `index.html` — the read entrance
 
-Eight files directly under the artifact root, written by `utilities/artifact_entrance.py`:
-`README.md` and `index.html` (the entrance), `all-campaigns.md` / `all-campaigns.html`
+Ten files directly under the artifact root, written by `utilities/artifact_entrance.py`:
+`README.md` and `index.html` (the entrance), `all-deliverables.md` / `all-deliverables.html`
+(results), `all-campaigns.md` / `all-campaigns.html`
 (every campaign), `all-spec.md` / `all-spec.html` (every spec topic, plus the contents line below) and
 `recent-route-reports.md` / `recent-route-reports.html` (the recent route reports). They are a derived reading surface, not canonical records: admission,
 census and residue never take them as input, and deleting them is safe — the next publish
@@ -303,7 +372,8 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 
 - **When.** Right after a seal (the first seal and a re-seal refresh alike), and whenever
   `hearting reports` or `hearting open` runs. No other write path touches them.
-- **Content.** The entrance has up to four sections, top to bottom: **spec** (the 3 most
+- **Content.** The entrance has up to five sections, top to bottom: **results**
+  (up to five recent results and a link to `all-deliverables.*`), **spec** (the 3 most
   recently changed spec topics, each with the day it was last changed and its title, and
   one "N more" line, N being the topics not shown, absent when none is hidden, that opens
   `all-spec.*`), **campaigns** (the 3 most recent campaigns with date, title and the
@@ -332,6 +402,10 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   lines), with a link back to the entrance. Every link is a
   relative path; there is no absolute path, host name, user name, script or external
   resource in any file.
+  Results show their place, version, producing work and links to its records and
+  materials. Pages link only inside the artifact root; an outside result instead
+  gives `hearting open <id>`, which prints its checked path without launching an
+  external program. Candidates, pending choices and incomplete coverage remain visible.
 - **Reading rule.** A document row marked `audience: "user"` is user-facing; a row without
   that key (an older sealed cycle) follows the same name rule described above. The
   representative document per cycle is ranked by name only (`현황.md`/`STATUS.md`, then
@@ -357,7 +431,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **Ownership.** Each file starts with `<!-- hearting:artifact-entrance v1 -->` (an HTML
   file keeps `<!DOCTYPE html>` above it). A same-named file without that marker, or a
   symbolic link at that name, is never overwritten, followed, or moved — it stays its
-  owner's; this holds for all eight files. Rewriting is byte-deterministic: identical root
+  owner's; this holds for all ten files. Rewriting is byte-deterministic: identical root
   content and declared language produce identical bytes.
 - **First record.** When a root first shows a user-facing document, one call with a
   cycle id writes `.runtime/artifact-entrance.json`
@@ -403,7 +477,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   blanks folded to one; the first spelling written is the name shown. A job written under a campaign
   with no `###` heading above it stands in `No topic`; a campaign may keep that form and gain topics
   later. Jobs without a topic stay accessible on the board and in the document.
-- **Backlog count.** In conversation, reports and UI summaries, the backlog count means the number of distinct named topics with open work. Adding or closing one job within a still-open topic keeps that count. A new topic increases it, and closing its last job decreases it. Report a job count separately as items (할 일). A readable file with only ungrouped jobs has zero named topics.
+- **Backlog count.** In conversation, reports and UI summaries, the backlog count means the number of distinct named topics with open work. Adding or closing one job within a still-open topic keeps that count. A new topic increases it, and closing its last job decreases it. Report a job count separately as items (할 일), and the installed jobs not seen working yet as a third number beside them, in neither. A readable file with only ungrouped jobs has zero named topics.
 - **Topic identity.** A topic is its campaign heading and its folded name together: the same name under
   the same campaign is one topic however many times it is written, and the same name under another
   campaign is another topic (the board joins the campaign's name where it shows two of them together).
@@ -430,12 +504,35 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   choice or confirmation needs the person's answer, it is not put here:
   register it as a question, which stands on the question screens (the status document does not
   list it).
+
+  The decision seat is the question screens alone. When a job needs the person's answer, the
+  session that finds it runs `hearting run questions ask '…' --choice … --recommend N` (naming
+  the recommended choice), adds one note line to the job naming the question
+  (`question: S4:<id>`, by `hearting run backlog note`), and leaves the job at `state: waiting`.
+  When the answer comes back to that session, that session moves the job — `state: ready` when
+  the answer lets the work start, or closes it — and notes the chosen answer and the question id
+  on the job. `discuss` is only for a direction still being settled between sessions; it never
+  holds a decision waiting on the person. No new state, field or check carries this.
 - **`date:` line.** `YYYY-MM-DD`, the day the job came up; a date that does not exist or two
   different dates is no date (shown `—`).
-- **`priority:` line.** A session writes it only where the person said the order: a positive whole
-  number, 1 first (`priority: 1`); the same number again keeps the document's order. The panel's
-  BACKLOG part shows the ranked jobs alone, the first three; a job without one is not shown there
-  (it stays on the board, which neither sorts by nor changes the number). The value read is 1 to
+- **What the person said is done when it is seen working where they met it** (12-23, artifact-path-contract U11a), not
+  when it is installed. It holds for a job whose first `source:` names the person, or that has a `correction:` line.
+  - `close` never refuses: it keeps such a job in place under one `installed: YYYY-MM-DD <what was done>` line, shows the
+    person's words and what to do once it is seen; `close … --seen '<what was seen, and where>'` closes it at once. After
+    eight days the next write moves the ones not said again to `backlog-closed.md`.
+  - Said again, that job opens again with what was done then as its note: by `note '<title prefix>' '<their words>'
+    --correction`, or by `add` with its exact title. `add` shows up to three installed jobs a new one may be. New work
+    that takes the job on (`link`) opens it the same way.
+  - `correction: <words> · at <UTC time>` is the person's words alone (`--correction`, or an `add` whose `--source` names
+    them); a session's own remark is a `note:`.
+  - A job may carry `verify: <what counts as done>` and `route: <route id> · linked <UTC time>`, newest last (`add
+    --verify --route`, or `link '<title prefix>' <route id> [--verify …]`). That the work ended confirms nothing.
+- **`priority:` line.** A session may assign 1 to work the person requested, 2 to defects that stop
+  work, and 3 to the rest, without lowering a priority the person set. Order is by positive whole
+  number, 1 first (`priority: 1`), then by newest `date:` (no date
+  last, then the document's order). The panel's BACKLOG part shows the first jobs in this order; a
+  job without one follows the ranked ones, the newest first (the board neither sorts by nor changes
+  the number). The value read is 1 to
   999999; another value (`0`, a sign, a fraction, a word, seven digits or more) or two different
   numbers is no priority.
   A wrong value in any of these lines leaves only that cell undecided; the document still opens.
@@ -466,6 +563,11 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   `갱신 YYYY-MM-DD HH:MM` (ASCII digits) with a date and time that exist; surrounding
   whitespace is ignored. The first line of that shape and a real time is the date; any other
   line, or `갱신 2026-13-45 99:99`, is no date.
+- **What is a job.** Work someone still has to do: a defect seen in use or reproduced on main, or
+  the person's request. A review's or root-cause report's remarks that block nothing (a verdict's
+  🟡, "later", side findings) stay in that verdict or report, where the next look at the same code
+  reads them; one becomes a job only once it is seen in use or the person asks for it (11-28, the
+  person, with the backlog at 158 lines: "42줄 내리고, 앞으로는 판정 기록에만").
 - **Who and when.** The session that puts a job off adds one line, at that moment, under its campaign
   (and refreshes `갱신`), with its `date:` line and its `kind:` line then, and an `area:` and a
   `state:` line where they are known (each left out when it is not known). A person writes it by hand.
@@ -495,14 +597,20 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   `###` topic, the job's block as it was, then `closed:`), append only — never inserted in the middle,
   never rewritten. It is read as one history together with the older `backlog-closed-*.md` files, which
   are never written; only the open `backlog.md` decides what is still open.
-- **Readers.** The panel's BACKLOG part, its board and the entrance only read it; no code writes it.
+- **Readers.** The panel's BACKLOG part, its board and the entrance only read it. It is written by
+  `hearting run backlog add` (one job in this form, `utilities/backlog.py`) or by hand, which needs only this rule.
+- **Commands.** Beside `add`, the same tool edits one job block at a time, by exact title prefix
+  (exactly one match or nothing is written): `hearting run backlog close '<title prefix>' [--text '<decision and evidence>'] [--seen '<what was seen>']`
+  (the block moves to `backlog-closed.md` with its `closed:` line, or stays as `installed:`, above), `hearting run backlog state '<title prefix>' <state> [--note '<text>']`,
+  `hearting run backlog note '<title prefix>' '<text>'` (the next `noteN:` line), and `link` (above). All share `add`'s lock,
+  `.backlog.md.bak` copy and whole-file swap, and no byte outside the edited block (and the `갱신` stamp) changes.
   All three read the jobs, their lines and their topics by this one rule (`utilities/backlog_items.py`)
   and count each kind (`FIX`, `TASK`, `NOTE`, `TBD`) and state the same. With a topic in the document
   the board opens grouped by topic (`o`; `k`, `a`, `d` the other groupings), an opened job's lines carry
   its `topic`, and the board's head and the entrance say both numbers (`39 topics · 99 items`,
   `주제 39 · 할 일 99`); without one they say `0 topics · 99 items`. The entrance reads it by
-  name, never through a link, at most 1 MiB, the panel's own limit. No command, setting or step is
-  added.
+  name, never through a link, at most 1 MiB, the panel's own limit. Reading it needs no command, setting
+  or step.
 
 ### Optional local artifact viewer
 
@@ -522,6 +630,437 @@ its local URL. The original path remains available and all entrance operations
 continue without the optional viewer. Entrance files retain relative links. HTML
 is served unchanged in a sandbox; absolute filesystem links inside existing HTML
 are not rewritten. Markdown is rendered at its original URL with a raw view.
+
+### Handing a page to the person
+
+`hearting show <page|file|folder> [--name <english-name>]` hands a page or file
+to the person the same way from every runtime. It checks the bundle, registers
+it with the person's preview server, fetches the served files, copies the bundle
+to the laptop when configured, and prints:
+
+- `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived, or one
+  line saying there is no link to open on the laptop and why (with Cairn set up,
+  its registration line instead, or after these when its setting keeps the
+  laptop copy);
+- `file:///.../<laptop dir>/index.html`, the laptop's one-page list of hand-overs;
+- the server's self-check, the last browser request, the laptop arrival, and
+  one state: request from the person confirmed, arrival on the laptop
+  confirmed, or handed over and not yet confirmed.
+
+When Hearting runs on the person's own computer (macOS or Windows) there is no
+laptop to copy to: the preview server's `http://localhost:<port>/...` address is
+printed as the link, by `show` and `--status`, and `hearting view` and
+`hearting open` print their viewer address the same way. With Cairn set up the
+lines are the same on every platform.
+
+`hearting show --status [<id | name | path>]` prints the same later, and on a
+server alone prints the preview server's `http://localhost:<port>/<name>-<code>/<page>`: that
+address opens on the server's own screen only, not on the person's laptop, and
+is never handed to the person as a link (`--json` keeps it in `url`). A browser
+request appears there once the person opens the page. These lines are output
+only: nothing waits for them and nothing refuses work because of them.
+
+**One server per user, one port.** A session opens no port of its own. It
+registers the folder, and the command that finds the server down starts it
+again while it holds the user's state lock, so sessions handing pages at the
+same time share one server and one port. The port is recorded once in
+`~/.config/hearting/show.json` (`"port"`): the first run takes the first free
+number from 5501 (5500 stays with servers people start by hand). When another
+account or program holds the recorded number, the next free one is recorded
+and kept from then on. The server listens on `127.0.0.1` only, accepts a
+`Host` of `localhost` or `127.0.0.1` with any port (a forwarder may choose
+another local port), lists no folder, and serves a folder only under an
+address carrying an unguessable code; hidden names and symbolic links are not
+served. Pages are served as they are, without the viewer's sandbox, so
+`fetch()` and module scripts work; `Referrer-Policy: no-referrer` keeps the
+address away from outside resources. Requests are logged with their
+User-Agent in `~/.local/state/hearting/show/access.log`; the command's own
+checks and headless browsers are logged apart and never count as the
+person's. The server drops the dispatch and verification cleanup tags of the
+session that started it, so it outlives that session or worker.
+
+**Checks before handing over.** A reference the page needs (image, video,
+style sheet, script, frame) that points outside the folder, uses an absolute
+path, is missing, or differs from the file's name only in Unicode form, two
+names that become one on the laptop (case or Unicode form), and a file name
+that is not UTF-8 text stop the hand-over with the list to fix. Links to other
+pages, icons, manifests, preload or prefetch hints and guessed module imports
+are only reported. A folder hands over its visible regular files. Its entry
+is `index.html` or the only HTML page at the top level. In a folder with no
+HTML pages, the first relative file path in lexicographic order opens first.
+A single file carries itself and any references it reaches, including linked
+pages. Hand over the folder when a page loads files by script (`fetch()`).
+Files are served in place, so an edit shows on reload. Handing the same folder
+or file again keeps its address.
+
+**Laptop copy.** With `"laptop": {"ssh_host": ..., "ssh_port": ..., "ssh_user":
+..., "dir": "~/<folder>"}` in the same file, the folder is delivered over ssh
+as a **version**. Three IDs stay apart: the artifact ID (the producer cycle
+manifest's `artifact_id` when it lists the page, otherwise one derived from the
+artifact-root or source path; fixed the first time the page is handed over and
+kept by every later hand-over of the same entry path, as a file or as its folder,
+a producer ID listed later riding beside it as `producer_artifact_id` in new
+versions' lists), the version ID (the first 16 lowercase hex
+digits of the bundle hash: sha256 over one `<sha256>\t<bytes>\t<path>` line
+per sent file, sorted by path), and one attempt ID per transfer; sending the
+same version again keeps the first two. Each transfer receives into a hidden
+folder of its own, `<dir>/.hearting-delivery/<id>/incoming/<version>.<attempt>/`;
+only when every file's sha256 matches and nothing extra is there does that
+folder become `v/<version>/` in one rename, a fixed path whose files are never
+written again, and the `<dir>/<name>` alias move to it in one rename. The printed laptop link and every
+recorded open link name that fixed path, so a version keeps opening its own
+content after newer ones arrive. Nothing is decided on the laptop until the
+control part of the transfer arrived whole (its last member is there and the
+file list hashes to the bundle hash), and the state file is replaced only when
+written whole; an unreadable one is kept beside it. A failed or cut-off copy
+changes nothing that opens, and a version is published only when the end of
+the transfer arrived too. A copy cut off earlier continues next time with only
+the files whose sha256 does not match yet: the next send copies the ones that
+match from the cut copy into its own folder (never moving or linking them) and
+receives the rest, so a copy cut after its last file is published without
+sending a file. A
+version the laptop already holds is not sent again: it is checked where it is,
+and files changed there since are recorded, never written over. A version
+opens only while every file its list names is on the laptop (changed content
+opens as an edited copy): `openable` is read for every version, and `verified`
+and the alias follow, of the whole versions, the one handed over last among
+those that arrived, else the newest, or nothing. The order of hand-overs is the
+sender's own: each hand-over of a page gets a value strictly above the one
+before it, whatever the clocks say. **Sends may overlap and none waits**: no two write the
+same place. A send writes only into its own folder and records; a version is
+published by one rename of a folder checked whole, and when another send
+published it first (ours lands inside it) only ours is taken out and theirs is
+checked; that copy is never counted as a file of the version. `delivery.json`,
+the alias and the list are not edited but worked out again from what is on
+the disk (the version folders, their lists, the records of each hand-over) and
+replaced whole, then read again and rewritten if the disk changed meanwhile
+(at most three times), so whichever send writes last the same disk gives the
+same state, and a version handed over earlier that ends later never takes back
+what opens. Every file there that sends share changes only by one rename of a
+copy written in full; a send that could not write the state, the alias or its
+own record did not arrive (what it published stays, and the next send finds
+it there). Nothing looks at processes on the laptop: whenever a send ends,
+arrived or not, it clears, by age only and never failing for it, the folders
+left by sends that are gone (a day old, or ten minutes once their version is
+published, and nothing in them changed in the last ten minutes) and a send's
+own copy left inside a version (named `<version>.<attempt>` and holding that
+attempt's own mark; a person's copy there is never cleared and reads as a
+change there), never the one it copied from nor a folder others share; a send
+whose folder was cleared while it ran fails or finds the version published;
+it never publishes wrongly or loses a file there. On this computer, what a
+send handed over earlier ends with never replaces the record of one handed
+over later (handing a page over again starts its record afresh), except an
+arrival of the very version that later hand-over wants. What opens
+there (`laptop_current`) is as new as what the laptop had seen when it
+answered, the latest hand-over among the checked records there: an answer
+given before another send published never replaces a later one, whichever
+is recorded last, and one that saw every publish may go back to an earlier
+version, or to none, when a version broke there. The stream is unpacked only inside the send's
+own folder, never in the laptop folder itself; the command's size does not grow with the versions
+kept. A file whose name holds a backslash cannot be opened here and is left
+out, named in the output; an entry page named so is not sent, and the output
+says why. When the laptop cannot say in time whether the version is there,
+nothing is sent. No version folder is removed. The same IDs with other content are kept as a conflict and nothing is
+rewritten. A folder of the earlier format (a plain `<dir>/<name>/` with this
+hand-over's mark) still opens until a checked version replaces it, and is then
+kept as a version of its own. `<dir>/cairn` belongs to Cairn and is never
+written. `delivery.json` beside the versions records, for other programs on the
+laptop, the attempted version (attempt ID, state, missing, mismatched and extra
+paths, reasons), the verified version that opens, every kept version with its
+open path, and the last attempt and last success apart, so a failure never
+hides the last success; `manifests/<version>.json` lists the entry page and each
+sent file's path, size and sha256 with the bundle hash, plus the original's
+root, path and hash, a display name and the campaign and cycle when known. Files
+only: nothing is opened on the laptop. A name that the command did not create
+is left alone and `<name>-<id>` is used; `"dir": "~"` is the
+laptop's home folder. When the laptop cannot be reached the output says the
+page has not arrived; folders over 1 GB are not copied. Handing a page over
+again clears the earlier arrival: until this hand-over's copy is checked,
+`--status` says it has not arrived, also when that copy was cut off, and names
+the last checked copy that still opens; when the laptop said none is whole,
+`laptop_current` is null and the list links nothing for that page. Within the
+same ssh calls each copy reads the laptop folder (names, times, file counts,
+sizes, hand-over marks) and rewrites `<dir>/index.html` by rename once the
+check has decided: hand-overs by
+project, newest first, with the page title, the work (campaign and item from
+the source path and `meta.json`), arrival and a link only to a checked copy;
+older than
+seven days folded, folders from outside Hearting listed
+only, and no auto-reload. A page made in a temporary folder (`/tmp`,
+`/var/tmp`, `/dev/shm`) is a hand-over like any other: its path names no
+project, so it is listed under the project of the folder `hearting show` was
+called from (the main one for a linked worktree; the one known before when
+called from none), kept in its record as `caller`. When another hand-over
+rewrote the list meanwhile, it is read and made again, so neither page's row is lost. An `index.html` it
+did not write is left alone, and a
+list that cannot be written is one output line, never a failed hand-over.
+Outside folders are counted for at most five seconds after their names are
+read, so a large one (or `"dir": "~"`, which lists the whole home folder) never
+holds the copy; one not counted in time shows that instead of a size. A folder
+with a hand-over mark the record lacks is listed apart and not counted.
+
+**Registering on Cairn.** With `~/.config/hearting/cairn-register.json`
+(under `$XDG_CONFIG_HOME/hearting/` when that is absolute, as for `show.json`:
+`{"schema_version": 1, "cli_path": "<Cairn's .mjs, an existing file>",
+"server_root": "<its server folder>"}`, and `"synthetic": true` only in
+isolated tests; `server_root` must be a folder on the server's local disk, since
+Cairn refuses one on a network mount), each hand-over registers its version on
+the Cairn server of the same host with one command, `node <cli_path> register --root <server_root>
+--request <file>` (contract `cairn.instant-registration/v1`; the command gets
+only PATH, HOME, LANG, LC_*, TZ, TMPDIR and, when the caller has it,
+CAIRN_WORK_HOME_ALLOW_SYNTHETIC), and makes no laptop copy over ssh: Cairn
+alone brings files to the laptop, so no laptop line or link is printed.
+**What goes** is the whole file bundle for a folder with no HTML pages. A
+single file carries what its references reach. An HTML folder includes what
+its entry page reaches and what its reached scripts name, including their
+references, within the selection and resource limits. The output counts the
+other files in an HTML folder and names those copied to the laptop in one
+line and in `bundle.cairn.skipped_files` in JSON. A file a hint names (an icon, a
+`preload` or `modulepreload`) goes when it is there; one that is not there is
+not sent and nothing stands in for it. The version ID is that set's bundle hash. The request carries it with
+the page's artifact ID, the one fixed at its first hand-over (`page_artifact`,
+the same ID the laptop copy uses), and, on a new request only, the producer's
+ID once it is known (`artifact.producer_artifact_id`; a request already made
+keeps its words); a label (`v1`, `v2`, ... in the order this host first
+saw the artifact's versions) and the time it first saw the version (in
+milliseconds, strictly rising with the label: Cairn takes the latest as the
+current version, so an older waiting version sent later never replaces it); the
+project (the artifact root's repository ID and the project name); a
+provisional work, marked so in its title, since Hearting names no work of its
+own (the campaign, with an ID from the project and the campaign, or the
+project's one unsorted work); the page title; `--kind` (a document by
+default); and what the person is asked, `--ask review|select|approve` (a new
+result by default) with `--reason` (a default line per kind otherwise;
+`attention.stated` says whether the line sent is the given one);
+`synthetic` is always a boolean. The attention ID follows (project, work,
+artifact, kind) and stays across versions; the registration ID follows
+(artifact, version, attention). No absolute path, `show.json` or access log
+goes in. A page whose path names no artifact root (a temporary folder, a raw-data
+folder, any folder outside one) goes under the project it was called from (above)
+when that project's artifact root has an identity: its repository ID, also in
+`origin`, and its name. Otherwise the project is named and identified as before
+(by the page's path; a temporary folder by the calling project's name). Through
+an inbox with `blocked_folders`, a page made in a temporary folder goes only when
+this very call was made in a known project outside every blocked folder (and
+outside the temporary folders); otherwise it stays here and the line says why.
+**Beside these, and in no ID**, a new request carries what
+Hearting knows and leaves out the rest: `revision.summary`, what was done, on
+one line of at most 4,000 characters (`--summary "<line>"`, never required;
+else the page's own `<meta name="description">`; else, for a page below a
+cycle, the cycle's title); `origin`, the original's `repository_id`, `root_id`,
+`campaign_id` (or `campaign_key` when it has none), below a cycle `cycle_id`,
+and the laptop list chip's `campaign_short` (else the shortened campaign key)
+and `item`, each on one line of at most 200 characters; and `handed`: `at`, when
+the page was handed over, `not_sent_files`, how many files of the handed folder
+stay here (left out when none), and, on a host that registers itself and copies
+to the laptop,
+`laptop`: `state` (`arrived`, or `missing` whatever the cause), when that was
+seen (`at`) and the `version_id` of what was sent there. `handed.laptop.version_id`
+covers the whole handed folder and `revision.id` only the files the page
+reaches, so the two may differ for an unchanged source: compare a hash only
+with one of the same set, and never read "changed" from these two. A
+request keeps its first words, so a copy that arrives later is not in it.
+**One record per registration** is the only truth about it:
+`~/.local/state/hearting/show/cairn/records/<artifact key>/<server root
+key>/<registration ID>.json`, written whole and moved into place, with the
+request first made (word for word), its label, first-seen time, state and
+sequence. One function writes every record: it holds the registration's lock
+and reads the record first, never turns received into another state and
+never replaces a readable record with one made again, so a state only moves
+forward; refused stays until the page is handed over again. `bundles.json`
+holds no Cairn state. A hand-over's line and `--json` come only from the record
+of the version and request that hand-over worked out, never from another
+version's or request's receipt; when it has no record or it cannot be read,
+the line says why and either that the next `hearting show` tries again (only
+when its waiting copy is there) or that handing the page over again registers
+it (`deferred`). `--status` shows, with its label, the version the page's last
+recorded hand-over names (`cairn/pages/<token>.json`, identity only; an
+earlier hand-over ending late never replaces a later one's, by the page's
+strictly rising `order`) and says so when the page's last hand-over is not
+noted there (the line is then from the hand-over before it). That pointer is a side note, never a condition of registering:
+one that cannot be read counts as none (overwritten by the next hand-over, and
+`--status` shows nothing for the page meanwhile), and one that cannot be
+written (or whose lock cannot be had) does not stop the registration.
+When another command holds the registration, the line says so and points to
+`--status` for the result, promising no retry. Before the first call the
+request and a real copy of the sent files wait in `cairn/pending/<server root
+key>/<registration ID>/` (0700, files 0600), checked against the record before
+every call; only a copy whose contents really differ is not sent as that
+version. Exit 0 with one stdout line of JSON saying `ok`, `stored` or
+`duplicate`, the same registration ID and a positive sequence counts as
+received; the copy goes, the record and its request stay. Exit 2 or 4 is kept
+as refused with Cairn's `reason` code and, when Cairn gives one, its one-line
+`detail` (filtered and cut, never rewritten): the line shows the detail, then
+to fix it and hand the page over again, then the code (without a detail, the
+code and then what to do), and `--json` keeps `reason` (Cairn's code),
+`detail` (Cairn's words) and `note` (Hearting's guidance) apart; anything else
+waits. The time limit holds even
+when the command leaves a child holding its output. Registrations are apart
+for each server root, and moving the server root leaves the earlier root's
+records and waiting copies behind. A hand-over registers its own version first; then it,
+`--status`, and the entrance refresh worker once its own work is done and its
+ownership released, try what waits once more, least recently tried first,
+within a time limit (no daemon, no polling; without a setting the worker's
+turn is one file check). The same (artifact, version, attention) handed again
+keeps its first request (once received, nothing is called), and the line and
+`--json` (`not_taken`) name this call's reason, kind or title it does not
+carry; another `--ask` is another request. What earlier registrations tried
+again come to (received, refused, still waiting, not registered) is one group
+after everything else, headed "earlier Cairn registrations", each line naming
+its page as its block is headed (`name [id]`, or the title for one recorded
+before) and its version; "this page" is said only in the page's own lines, and
+`--json` (`cairn.retried`) gives each one's `page` and `label`. Records or
+copies that could not be read now are counted on a line of their own after
+it, never inside it. A record, copy,
+folder or lock that cannot be had now (permissions, a full disk, an I/O error,
+broken contents, a lock another command holds) is left as it is and the
+registration waits or is deferred, in one line (`--json` names what was
+blocked, below the state folder, or the error); a hand-over that could not do
+its work says so even when an earlier attempt of the same version was refused
+(only received stays received); a folder that cannot be listed is never taken as empty,
+and a missing or broken record is rebuilt from its waiting copy's request
+when one is there, never made anew. Nothing on the
+Cairn side fails `hearting show` or `--status`: the page's lines and the rest of the
+output always come. A received one's copy goes at once, refused copies after
+seven days (only while no command holds the registration) and half-made ones
+after one; records stay, and what still waits is never tidied. Received on
+the server is not arrived on the laptop. Without the file nothing above
+changes; a file that cannot be used is one setting-error line, nothing is
+registered or guessed, no laptop copy is made and what waits is left as it is.
+**Keeping the laptop copy beside it**: `"laptop_copy": "keep"` in the same file,
+on a host with a Cairn server or with either way below, leaves the laptop copy
+and its one-page list exactly as they are without the file, and each hand-over
+is registered besides. The page is copied first and its link lines are printed
+before Cairn is called, so a registration on this host's own Cairn carries what
+came of the copy (`handed.laptop`; through the inbox, `handed` has no such
+field); the registration's line follows, in `--status` too, where a page handed
+over before the line was added reads as not sent at that time. A
+laptop that cannot be reached does not stop the registration, and a refused,
+slow or failed registration does not hold back the copy or its link. The
+refresh worker tries waiting registrations only, never a laptop copy. The line
+counts whenever the file reads as a JSON object, so a file that is unusable for
+another reason still copies to the laptop beside its setting-error line; a file
+that cannot be read as JSON does not tell, and any value but `"keep"` is itself
+a setting error: then the setting-error line says that no laptop copy is made
+either. On the person's own computer nothing is copied over ssh, so the line
+changes nothing there. `harness config status` names a wrong value, and with
+`--verbose` says whether the copy is kept. A Hearting release from before this
+line ignores it and stops the copy, so update the host first.
+**Pages handed over before the setting was there** are registered by
+`hearting show --earlier [<id | name | path>]`, oldest first and one after
+another, with the request of any hand-over and `handed.earlier: true`,
+`handed.at` the time recorded then, and `handed.laptop` as recorded (no
+`version_id` when none was kept). The source goes as it is now.
+`handed.source_changed` says whether it changed since, by comparing the hash of
+what the laptop was sent with the hash of that same set now; without a recorded
+hash only another number of files or another size says so (`true`), and
+otherwise the field is left out. Title, project and what was done are read now by
+the rule of every hand-over; a project that rule does not give stays unknown. A
+page whose source is gone, that is too large or lies under a blocked folder is
+not sent, and its line says why. Each page is judged from its records as they
+stand right before it goes: one another command is copying to the laptop at that
+moment is left to that command, and one handed over and registered meanwhile
+does not go again. A page recorded both as a file and as its folder is one
+registration, of the later hand-over. Running it again goes on with what is
+left: a page whose last hand-over is registered is not sent again whatever
+became of its source, and a waiting one goes as its first request, word for
+word. `--dry-run` says what each page would come to, with totals and each
+project's, and sends and writes nothing; it also works where the setting is
+missing, and says so. Without `--dry-run` such a host sends nothing and says why
+in one line. The laptop, its list and `bundles.json` are not touched. The exit
+code is 1 while something that should go has not gone.
+**On a host without a Cairn server** the same file names a shared folder
+instead, Cairn's inbox: `{"schema_version": 1, "inbox_path": "<absolute
+folder>", "host": "<this host's name, [a-z0-9-]{1,40}>", "blocked_folders":
+["<absolute folder>", ...]}` (`blocked_folders` is empty when left out; both
+ways in one file is a setting error). No path is built in: moving the inbox is
+a new `inbox_path`, and what waits follows. Everything above holds except the
+call: the waiting copy is placed as `incoming/<host>/<registration ID>/` with
+an envelope (`hearting-inbox.json`: inbox, host, attempt, time, the sha256 of
+the request and manifest), written whole in a dot folder beside it, synced and
+renamed, and the command returns at once with the registration waiting. The
+next `hearting show`, `--status` or refresh worker reads
+`results/<host>/<registration ID>.json`, whose exit code and answer mean what
+the command's do; one for another attempt or request is never used. A bundle
+still there is never written over, and one gone without a usable answer is
+placed again (not within two minutes of placing it, since a shared folder shows
+files late). Nothing is placed when `inbox.json` is missing or of another
+schema, or does not accept `plain`. Its `paused` is Cairn's reason why answers
+are late, maybe for one bundle only: pages are placed all the same, and the
+waiting line shows it until it is lifted. When
+the real path of any file to send is under a blocked folder, or of any metadata
+file the request has words or IDs from (a campaign's `meta.json`, a cycle's
+`.cycle.json` and manifest, `root-identity.json`; for a page made in a
+temporary folder, the folder it was called from), nothing is placed and the
+line says so; a request that never left is made anew once those files are
+elsewhere. A page's artifact ID never changes for this: with folders to block,
+one the producer's manifest gave goes only when the file it was read from is
+known, now or from an earlier registration's record, and is not under a blocked
+folder; otherwise nothing is placed and the line says why. What was placed before its folder was blocked is
+not taken back and not placed again: its answer is still read, and its line
+says the folder was blocked afterwards. A copy or a hard link of a blocked file
+is not recognised. `hearting show` prints the page's lines before it touches the
+inbox. One command waits ten seconds in all for the shared folder, whatever it
+does there (`--json`, `--status`, the refresh worker and `harness config
+status` too); then the registration waits, the line says the shared folder does
+not answer, and the next command tries again. When the time runs out while a
+bundle is being written and the folder answered within the last quarter of that
+wait, the line says instead that it is being placed in the background, is
+recorded when done and shows in `hearting show --status`. The calls run in a child process,
+since one on a network folder that does not answer cannot be interrupted. A
+placement cut off so goes on by itself when the folder answers again; until it
+ends it keeps the registration's lock, so no command places the same one beside
+it, and what is visible in the inbox is only ever a whole bundle. Both files are another program's: read up to a limit, no
+link followed, absolute paths left out of what is shown. Only Cairn clears the
+inbox; Hearting removes only a dot folder it could not finish. Since several
+hosts share one Cairn, through an inbox and over ssh (below) only, the host's name is part of the
+registration ID, of the version label in the request (`v2 · <host>`; the
+record and the output keep `v2`), and of an artifact ID made from a path alone
+(a page outside every artifact root, or below one without an identity); a page
+below a root with an identity, or listed by the producer, is one artifact on
+every host.
+**On a host with neither a Cairn server nor its shared folder** the file names
+another registered server that has one: `{"schema_version": 1, "cairn_server":
+"<its name in compute-hosts.yaml>"}`, with `blocked_folders`, `laptop_copy` and
+`synthetic` as above (any key of the other two ways beside it is a setting
+error). Everything above holds except the call: the waiting copy (request,
+manifest, `reading/`) goes as one tar on the standard input of one ssh call,
+with the ssh options and the failure names of messages between servers
+(`peer_servers.py`), and no file name or content on a command line. The
+receiving Hearting (`cairn_register __arrive`, hidden) takes it only when its own
+setting names a Cairn on that very host, so nothing is ever sent on to a third
+server. It unpacks into a folder of its own, refuses a link, an absolute path,
+`..`, a file the manifest does not name or names with other bytes, a missing
+one, and more than a bundle may hold, runs the same `register` command as a
+hand-over there, answers with that command's exit code and line, and removes the
+folder however it ends (what a killed one left goes after a day, like any
+half-made copy). The sender judges the answer as its own command's, so a copy
+whose answer was lost is sent again and is a `duplicate`. The line says why one
+waits: the server does not answer, ssh to it is not open, its Hearting is from
+before it took copies, it has no Cairn setting of its own; after such an answer
+the command sends nothing more to it. The call runs in a process of its own
+that holds the registration's lock and writes the result in the record. The
+command waits for it as long as for its own Cairn (30 seconds) and then says
+the page is being sent in the background; the process goes on as long as bytes
+go, without a time limit, and ends with that one copy, so a large file on a slow
+line is never cut off and begun again. Only a call that stands still is ended: a
+connection that died within about a minute, a copy of which nothing more
+arrives after two minutes, a command there that neither reads nor answers after
+ten. The next `hearting show`, `--status` or refresh worker sends it again.
+With `"laptop_copy": "keep"` a late arrival on the laptop (`arrival`) is told
+the same way. The host's name in the IDs and the label is this server's name in
+`compute-hosts.yaml`.
+`harness config status` reads the file beside `show.json`. An OpenCode v1
+worker sees its own masked XDG folders, not this setting, so a page it hands
+over is not registered.
+
+**After a reboot** the server starts again at the next `hearting show` or
+`--status`, at the same address. No boot unit is installed: that would add an
+installation surface for every user, and the next command already revives it.
+Without the laptop entry, a person who reads from another machine still needs a
+forwarded port. claude.ai upload stays outside this path and is used only when
+the person asks for it. `hearting view` (8765) remains the separate viewer of
+the artifact root.
 
 ### Shared spec revisions and the latest view
 
@@ -562,11 +1101,25 @@ Changed public files store full bytes; new history slots can reuse a matching
 old PRD at a different source path. Single-component logical behavior is preserved
 while versioned physical storage and its separate size metrics can change.
 
+A committed spec revision is read-only on disk, files and directories, so an
+edit fails where it is made; spec changes go through publication. Publication
+seals the new revision and the earlier revisions it still reads files from,
+including ones published before sealing. A size or hash mismatch names the file,
+the recorded size and digest, and any copy in the reference that still holds the
+recorded bytes. Removing an artifact root by hand needs `chmod -R u+w` first.
+
 ## Internal files (no reader duty)
 
 - `.runtime/artifact-producer/v1/artifact-meta-state.json` (`artifact-meta-state/v1`):
-  per-branch and per-campaign number high-water, every issued short ID with its owner,
-  and the source of project fields.
+  per-branch and per-campaign number high-water, the spent short IDs with their owners,
+  and the source of project fields. `issued` holds every campaign number, but not every
+  cycle ID: a campaign number is never given to another campaign and a cycle keeps its
+  suffix when its campaign is renumbered, so one cycle row per campaign and suffix
+  answers every `<campaign number>.<suffix>` of that cycle. A row that cannot be read
+  that way (another cycle holding the same suffix under another number, a prefix with no
+  campaign row) stays as it is. Every write stores this compact form, also over rows an
+  older writer added. This one file is read up to 64 MiB (other files 8 MiB), so an
+  oversized state is compacted by the next write and needs no separate migration.
 - `.runtime/artifact-producer/v1/artifact-meta-transactions/`: at most one write-ahead
   intent per write, plus staging for history lines (see *Write path*).
 
@@ -580,14 +1133,22 @@ while versioned physical storage and its separate size metrics can change.
   Cycle = campaign ID + `.` + the next number inside that campaign (start order when
   several are numbered together). A removed, renamed, merged, or replaced ID is never
   issued again to anyone else; its owner may take it back.
-- The ID changes when a person edits it, when the representative branch changes (the new
-  branch's next number), or when a cycle's current campaign changes (the entry follows,
-  with the new campaign's next number). The old ID goes to `aliases`. Only the newest 16
-  aliases stay public; every issued ID stays in the internal state, so ownership is kept,
-  and a reader of the public file finds an old ID by `aliases` only within those 16.
+- The ID changes when a person edits it, when a person changes the representative branch
+  (`set --branches`, `branches rename`/`merge`; the new branch's next number), or when a
+  cycle's current campaign changes (the entry follows, with the new campaign's next
+  number). The old ID goes to `aliases`. Only the newest 16 aliases stay public; every
+  spent ID still resolves through the internal state, so ownership is kept, and a reader
+  of the public file finds an old ID by `aliases` only within those 16.
+- A background judgement never renumbers: in a campaign that has a short ID it keeps the
+  representative branch first and updates only the tags after it. `release` hands the
+  tags back on the same terms — to move the number afterwards, a person sets the
+  branches.
+- A renumbered campaign's cycles keep their suffixes. `<campaign number>.<suffix>` names
+  the cycle that holds that suffix in that campaign, even for a combination that was
+  never shown, and it is not given to another cycle.
 - The stable `camp_…`/`cyc_…` is the identity; links never use a short ID.
-- A missing state is rebuilt from the public files and from the history lines; a damaged
-  state is a typed failure and is not replaced.
+- A missing state is rebuilt, in the compact form, from the public files and from the
+  history lines; a damaged state is a typed failure and is not replaced.
 
 ## Who wrote a field (`source`)
 
@@ -598,8 +1159,8 @@ reason live only in the history line. The model never overwrites a field whose s
 goes back to `rule`); the next ordinary judgement refills it. A rewrite with an
 unchanged value changes neither value, source, time, nor history; a person who sets a
 model-written value to the same text only takes it over (the source becomes `human`, one
-history line for the source). A short ID fixed by a
-person also holds the model's change of the representative branch that would renumber it.
+history line for the source). The representative branch of a campaign that has a short ID
+is not the model's to move (*Short IDs*).
 
 An old display-declaration title carries no source, so it counts as a person's title: the
 first writer copies it into `meta.json` as `human` and the automatic review never overwrites it
@@ -629,8 +1190,8 @@ no destructive rotation or retention. File names and directory order are **not**
 global sequence; use `at`. Re-publishing an event with the same bytes is harmless (no new
 file), the same `event_id` with other bytes is a conflict.
 
-`history/LATEST.json` = `{"event_id", "at", "count"}`: the last event a publish created, its
-`at`, and the number of event files. It is rewritten (same-directory temp file, fsync,
+`history/LATEST.json` = `{"event_id", "at"}`: the last event a publish created and its `at`.
+It carries no count, because counting would list every event file under the lock. It is rewritten (same-directory temp file, fsync,
 atomic rename) inside the admission lock after a publish created new files, and not at
 all when nothing new was written. It is a convenience signal for a watcher: if that update
 fails the publish still succeeds and the next publish brings it back in step.
@@ -662,7 +1223,9 @@ Keys, in this order: `schema_version`, `contract`, `event_id`, `transaction_id`,
   close/reopen is `update` of `state` with plain state names; a delete is `operation=delete`,
   `field=state`, `before.value` = `{manifest_digest: sha256:…|null, path}`, `after.value` null.
   A file added, changed, or deleted after a close stays `kind=artifact`, `target.type=artifact`,
-  `field` = the file's relative path, `before`/`after` = digest and size.
+  `field` = the file's relative path, `before`/`after` = digest and size. A raw folder that left by its
+  marker (`<name>.retired.json`) is one line for the whole folder: `delete`, or `move` with the new place
+  below the raw data root in `after.value.moved_to`.
 - `operation` = `add` | `update` | `move` | `delete`. `field` is a field path
   (`campaign.title`, `cycles.<cycle_id>.summary`, `branches.CMD`, `groups.<group_id>`) or,
   for a file, its root-relative path.
@@ -697,7 +1260,7 @@ selector; a short ID or alias works when it names one owner.
 | Subcommand | Meaning |
 |---|---|
 | `show --campaign ID [--cycle ID]` / `show --project` | Values, sources, aliases. |
-| `set --campaign ID [--cycle ID] [--title] [--summary] [--branches A,B] [--kinds 학습,…] [--short-id ID] [--presentation-kind archive_bundle] [--by human\|agent] [--reason] [--session] [--dry-run]` | Change the given fields; each changed field is one history line. `--presentation-kind` is campaign-only (refused with `--cycle`) and official marks only. |
+| `set --campaign ID [--cycle ID] [--title] [--summary] [--branches A,B] [--kinds 학습,…] [--short-id ID] [--presentation-kind archive_bundle\|none] [--by human\|agent] [--reason] [--session] [--dry-run]` | Change the given fields; each changed field is one history line. `--presentation-kind` is campaign-only (refused with `--cycle`) and official marks only; `none` takes the mark off. |
 | `set --project --display-name TEXT` | Project display name. |
 | `release --campaign ID [--cycle ID] --field F … [--dry-run]` | Hand a field back to the model; the value stays. |
 | `branches list` / `add --code --label [--note]` / `import --input FILE` / `rename --code OLD [--new-code NEW] [--label] [--note]` / `merge --from OLD --into DEST` / `remove --code CODE` | Vocabulary. `import` takes `{"branches":[…]}` once, adds only, and is a no-op on rerun. A rename or merge rewrites every tag and, for a changed representative, the IDs. `remove` takes only unused codes; `ETC` cannot be renamed, merged away, or removed. |
@@ -739,10 +1302,16 @@ to twelve when the vocabulary is empty). The review does not read or write
 `workflow-groups.json`; existing declarations stay as they are. Past cycles are never
 filled in automatically.
 
-A failed call, an invalid answer, an unreadable `meta.json`, a conflict, or a busy lock writes
+Before the call the review reads what its write would read: the number state,
+`project-meta.json`, and that campaign's `meta.json`. When one of them cannot be read it
+asks no model and records nothing, so no failure is counted and a later seal picks the
+same cycles up.
+
+A failed call, an invalid answer, a failed write, a conflict, or a busy lock writes
 no metadata, vocabulary, number state, or history line and is retried at a
 later seal under the existing retry rules; the seal itself is never affected. (The review's
-own judgement record and counters keep working as before.) `--dry-run` writes nothing at all.
+own judgement record and counters keep working as before; the `reason` of a write that
+could not read a file names why, such as `file-size-limit`.) `--dry-run` writes nothing at all.
 `HEARTING_WORKFLOW_GROUP_REVIEW=off` disables the whole automatic job;
 `HEARTING_CAMPAIGN_TITLE_AUTO=off` keeps only the automatic **campaign title** out of it
 (everything else is still judged); explicit sweeps and a person's `set` ignore it.
@@ -777,3 +1346,29 @@ unknown, never inferred from a path or mtime. A versioned journal finish binds
 one immutable entry revision digest. Appending another entry cannot change that
 proof. Confirmed corrections append provenance and keep historical revisions;
 hand-edited drift is reported without inventing a correction event.
+
+Journal results, cycle facts and decisions use the same result-row format:
+
+| Field | Meaning |
+|---|---|
+| `path` | absolute result path; declared paths retain their checked original components |
+| `version` | object: `kind` (`commit`, `blob`, `sha256`, `unknown`), `value`, optional `commit`, `sha256`, `source` |
+| `role` | `deliverable`, `candidate`, or `changed`; absent in old rows |
+| `unit` | `file`, `folder`, or `repository` |
+| `repository` | sealed Git common-dir realpath for repository results |
+| `kind` | `code`, `document`, `design`, `research`, `experiment`, or `other` |
+| `artifact_id` | opaque `art_` ID assigned when a deliverable or candidate is recorded |
+| `observed` | `finish`, `git-snapshot`, `native-write`, `cycle`, `command`, or `chosen` |
+| `prior` | optional earlier evidence: `sha256` or `commit` |
+| `finished_at` | transaction time for ordering work, without changing the entry's original observation time |
+| `declared_path` | original worktree path when `path` is the canonical location |
+| `primary`, `title` | optional representative file and display title |
+| `note` | optional string or list: dirty, deleted, in-linked-worktree, path-unsafe, refreshed-after-seal, completion-copy-missing, unbound-completion, published-unverified, unbound-revision, not-applied-tracked, tracked-written, purpose-ambiguous, chosen-changed, chosen-unverified, applied-bytes-differ, object-unavailable, location-unverified, target-mismatch, version-unbound, staged-differs |
+| `observed_commit`, `observed_commits`, `source` | existing finish and automatic-observation fields |
+| `coverage` | optional `dropped`, `sampled`, `failed`, `unverified_existing`; the last remains only on that work's finish summary row |
+
+`version.sha256` and `prior.sha256` are lowercase 64-character hex, without the
+manifest `sha256:` prefix. Version `source` is `record-time-read`, `manifest`,
+`commit-tree`, `writer-record`, `completion-read`, `finish`, `command`, or
+`chosen`. The finish binds the exact journal revision. Old rows without `role`
+remain readable and are not added to the results list.

@@ -16,6 +16,8 @@ import stat
 import subprocess
 import time
 
+from dispatch_registry_archive import moved_rows
+
 SCHEMA_VERSION = 1
 _SAFE_ID = re.compile(r"att-[A-Za-z0-9._-]{1,240}\Z")
 _EXCLUDED_PARTS = frozenset({
@@ -682,7 +684,8 @@ def _design_review_subject(route: dict, node: dict) -> dict:
 
 
 def _generic_artifact_review_subject(route: dict, node: dict, *,
-                                     resolve_logical_directories: bool = True) -> dict | None:
+                                     resolve_logical_directories: bool = True,
+                                     for_diagnostics: bool = False) -> dict | None:
     """Observe only concrete, sealed artifact inputs a capped review consumes."""
     if node.get("kind") != "review-worker":
         return None
@@ -700,6 +703,34 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
     by_id = {str(item.get("id")): item for item in route.get("nodes", [])
              if isinstance(item, dict)}
     producer_nodes = [by_id[item] for item in ancestors if item in by_id]
+    # A continuation can satisfy a dependency outside its runnable suffix.
+    # Follow that edge only through the producer's sealed, current completion.
+    pending = [(route, consumer) for consumer in [node, *producer_nodes]
+               if consumer.get("reused_dependencies")]
+    from capability_route_continuation import verified_reused_dependency
+    seen_producers = set()
+    while pending:
+        generation, consumer = pending.pop()
+        for row in consumer["reused_dependencies"]:
+            dependency = row.get("node_id") if isinstance(row, dict) else None
+            if not isinstance(dependency, str) or not dependency:
+                raise SourceSubjectError("review-artifact-producer-unverified", consumer["id"])
+            try:
+                origin, producer, _ = verified_reused_dependency(
+                    generation, consumer, dependency, review_route=route)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise SourceSubjectError("review-artifact-producer-unverified", dependency) from exc
+            key = (origin["route_id"], dependency)
+            if key in seen_producers:
+                continue
+            seen_producers.add(key)
+            upstream = set(_ancestor_ids(origin, producer))
+            upstream.add(dependency)
+            for item in origin["nodes"]:
+                if item.get("id") in upstream:
+                    producer_nodes.append(item)
+                    if item.get("reused_dependencies"):
+                        pending.append((origin, item))
     producer_scopes = [scope for producer in producer_nodes
                        for scope in (producer.get("write_scope") or ())
                        if isinstance(scope, str)]
@@ -732,10 +763,17 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
         return ("/" in value or bool(PurePosixPath(value).suffix)
                 or value in logical_directories)
 
+    unbound = {"logs/**", "checkpoints/**", "raw-results/**", "experiment-artifact"}
+    if node.get("completion_gate") == "lab-diagnose" and not any(
+            "run.json" in (by_id[item].get("write_scope") or ()) and by_id[item].get("completion_gate") != "hash-bound-eval"
+            for item in node.get("depends_on") or () if item in by_id):
+        # After an evaluation a diagnosis reads the run record to find the raw results; finishing that
+        # record afterwards (status, best) changes nothing it judged.  Right after another run
+        # (`host-run`) the record is what it judges, and stays bound.
+        unbound.add("run.json")
     selectors = [value for value in (node.get("inputs") or ())
                  if isinstance(value, str) and value and "<" not in value and ">" not in value
-                 and concrete_selector(value)
-                 and value not in {"logs/**", "checkpoints/**", "raw-results/**", "experiment-artifact"}]
+                 and concrete_selector(value) and value not in unbound]
     if not sources and not selectors:
         return None
     artifact_root = Path(str(route.get("artifact_root") or ""))
@@ -756,7 +794,9 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
         raise
     except artifact_producer.ProducerError as exc:
         raise SourceSubjectError("review-artifact-cycle-unavailable", exc.code) from exc
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if for_diagnostics:
+            raise SourceSubjectError("review-artifact-output-unavailable", str(artifact_root)) from exc
         output_root = None
 
     family_anchor = (node.get("parallel_anchor") or node.get("completion_gate")
@@ -818,10 +858,15 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
             path.resolve(strict=True).relative_to(artifact_root.resolve(strict=True))
         except (OSError, ValueError) as exc:
             raise SourceSubjectError("review-artifact-input-outside-root", name) from exc
-        data, identity = _read_absolute_regular(path)
         logical = "sealed-input/" + name
-        files[logical] = {"path": logical, "kind": "file",
-                          "mode": stat.S_IMODE(identity[2]), "content_sha256": _sha(data)}
+        if name.endswith("/**") and path.is_dir() and not path.is_symlink():
+            # Compose seals a directory input as its folder: list the files in
+            # it like a selector does, so an empty folder lists none.
+            visit(path, logical[:-3], logical[:-3])
+        else:
+            data, identity = _read_absolute_regular(path)
+            files[logical] = {"path": logical, "kind": "file",
+                              "mode": stat.S_IMODE(identity[2]), "content_sha256": _sha(data)}
         observed_inputs.append(name)
 
     def normalized_scope(scope: str) -> str:
@@ -842,7 +887,7 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
             continue  # unresolved symbols/resources keep their existing identity contract
         if selector.startswith("/") or ".." in PurePosixPath(selector).parts or "\\" in selector:
             raise SourceSubjectError("review-artifact-input-path-invalid", selector)
-        if selector in {"logs/**", "checkpoints/**", "raw-results/**", "experiment-artifact"}:
+        if selector in unbound:
             continue
         if not concrete_selector(selector):
             continue
@@ -877,21 +922,23 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
             raise SourceSubjectError("review-artifact-input-changed", str(directory)) from exc
         if actual != expected:
             raise SourceSubjectError("review-artifact-input-changed", str(directory))
-    # This resolver supplies content identity when a sealed file is present;
-    # it is not a second input gate. The stage's existing input contract owns
-    # missing-file refusals. An incomplete manifest therefore stays unbound.
-    if missing_exact or missing_globs:
-        return None
+    provenance = {"producer_nodes": [str(item.get("id")) for item in producer_nodes], "cycle_id": cycle_id}
     manifest = [files[key] for key in sorted(files, key=os.fsencode)]
-    if not manifest:
-        if missing_globs:
-            raise SourceSubjectError("review-artifact-input-unavailable", missing_globs[0])
+    if for_diagnostics:
+        # Report the files that disappeared without giving a partial input a review identity.
+        return {"manifest": manifest, "provenance": provenance}
+    # The stage's existing input contract owns missing-file refusals.
+    if missing_exact or missing_globs or not manifest:
         return None
     return {"schema_version": SCHEMA_VERSION, "family": family,
             "digest": _subject_digest(family, manifest), "manifest": manifest,
             "scope": sorted(set(observed_inputs)),
-            "provenance": {"producer_nodes": [str(item.get("id")) for item in producer_nodes],
-                           "cycle_id": cycle_id}}
+            "provenance": provenance}
+
+
+def observe_artifact_files_for_diagnostics(route: dict, node: dict) -> dict | None:
+    """List the files still present for comparison with a previously sealed review."""
+    return _generic_artifact_review_subject(route, node, for_diagnostics=True)
 
 
 def observe(route: dict, node: dict, *, worktree: str | Path | None = None,
@@ -995,6 +1042,33 @@ def _write_once(path: Path, payload: dict) -> None:
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def subject_moved(jobs: str | Path | None, route: dict, node: dict, metadata: dict,
+                  current_digest: str | None) -> bool:
+    """Whether the subject attempt `metadata` was bound to is no longer the current one.
+
+    A retry of such an attempt cannot inherit its subject (`seal_attempt` refuses it), so the next launch
+    is a new review of the current source. An unbound (legacy) or unreadable attempt answers False: it
+    keeps the ordinary retry and the fences that judge it.
+    """
+    bound = metadata.get("review_subject_digest")
+    if not current_digest or not bound:
+        return False
+    if bound != current_digest:
+        return True
+    if jobs is None:
+        return False
+    try:
+        record = read_binding_record(jobs, metadata.get("attempt_id", ""))
+        if record is None:
+            return False
+        # The same bytes again after a different source is a new generation (A -> B -> A).
+        return record.get("source_epoch") != source_epoch(
+            route, node, current_digest, Path(jobs).resolve().parent / "completion" / route["route_id"],
+            family=record.get("family", "source"), jobs=jobs)
+    except SourceSubjectError:
+        return False
 
 
 def seal_attempt(jobs: str | Path, route: dict, node: dict, attempt_id: str, *,
@@ -1235,6 +1309,7 @@ def source_epoch(route: dict, node: dict, digest: str, completion_dir: str | Pat
         lines = []
     except OSError as exc:
         raise SourceSubjectError("review-source-registry-unreadable", str(jobs_path)) from exc
+    lines = [*moved_rows(jobs_path, lines, route_by_id), *lines]
     if isinstance(family, str) and family.startswith("document:"):
         latest_digest = None
         latest_epoch = 0
@@ -1563,8 +1638,14 @@ def marker_currency(route: dict, node: dict, marker: dict, completion_dir: str |
             # Newly resolvable logical directories change admission identity,
             # not the validity of already-issued legacy evidence. Preserve its
             # upstream-completion currency; never bind old PASS to today's bytes.
+            # A legacy suffix without a recorded subject may lack the scope
+            # that its reused producer supplies. Reopen it with a fresh
+            # attempt. An original unbound logical directory keeps its
+            # historical interpretation.
+            reused = bool(node.get("reused_dependencies"))
             artifact_review = _generic_artifact_review_subject(
-                route, node, resolve_logical_directories=False) is not None
+                route, node, resolve_logical_directories=reused,
+                for_diagnostics=reused) is not None
         except SourceSubjectError as exc:
             return "completion-evidence-unreadable", exc.reason
     if (not isinstance(subject, dict) and node.get("kind") == "review-worker"
@@ -1602,7 +1683,8 @@ def marker_currency(route: dict, node: dict, marker: dict, completion_dir: str |
         jobs_path = _currency_registry_path(route, completion_dir, jobs)
         rows = []
         try:
-            for line in jobs_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            lines = jobs_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            for line in [*moved_rows(jobs_path, lines, [route.get("route_id")]), *lines]:
                 fields = line.split("\t")
                 if len(fields) != 6:
                     continue

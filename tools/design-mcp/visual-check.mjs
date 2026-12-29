@@ -8,6 +8,7 @@
  */
 import fs from "node:fs"
 import path from "node:path"
+import { launch } from "./browser.mjs"
 
 function usage() {
   console.error("usage: visual-check.mjs <file.html> [--out <dir>] [--viewport <width>x<height>]")
@@ -66,9 +67,9 @@ const outDir = path.resolve(args.out || path.join(path.dirname(file), ".visual-h
 fs.mkdirSync(outDir, { recursive: true })
 const screenshot = path.join(outDir, `${path.basename(file).replace(/\W+/g, "-")}.png`)
 
-let chromium
+let browser
 try {
-  ;({ chromium } = await import("playwright"))
+  browser = await launch()
 } catch (error) {
   printField("status", "tool-contract")
   printField("reason", "playwright-unavailable")
@@ -77,7 +78,6 @@ try {
   process.exit(69)
 }
 
-const browser = await chromium.launch({ headless: true })
 const errors = []
 try {
   const page = await browser.newPage()

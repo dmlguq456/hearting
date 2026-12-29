@@ -13,7 +13,7 @@
 <p align="center">
 <strong>내 방식대로.</strong> 맡긴 일을 시작하기 전에 뜻을 확인하고, 고쳐 준 것과 정한 것을 기억해 다음 세션과 다른 에이전트(Claude Code, Codex, OpenCode)에도 이어 줍니다.<br>
 <strong>어디서든 같게.</strong> 하팅은 이 셋 위에 얹는 층이라, 어디서든 같은 요청, 단계, 검증으로 일합니다.<br>
-<strong>넘나들며, 보이게.</strong> Claude Code, Codex, OpenCode 세션이 서로 일을 맡기고, 한 세션이 셋 중 어느 쪽으로든 작업자를 띄웁니다. 그 과정이 패널과 Fleet(터미널의 전체 현황판)에 보여 언제든 바로잡을 수 있습니다.<br>
+<strong>넘나들며, 보이게.</strong> Claude Code, Codex, OpenCode 세션이 서로 일을 맡기고, 한 세션이 셋 중 어느 쪽으로든 작업자 세션을 띄웁니다. 그 과정이 패널과 Fleet(터미널의 전체 현황판)에 보여 언제든 바로잡을 수 있습니다.<br>
 <strong>기본은 단단히, 방식은 자유롭게.</strong> 분야마다 꼭 지킬 기본은 지키고, 일을 풀어 가는 방식은 묶어 두지 않습니다.
 </p>
 
@@ -36,7 +36,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/fleet/seat.png" alt="web-api 프로젝트의 Claude Code 세션 [4f]. 왼쪽은 예시 대화로, 요청 제한을 맡기는 말, 의도 카드, Proceed, route 줄, 세션 [b2]의 일부 보고가 보인다. 오른쪽은 하팅 패널로, 현황 단추가 달린 프로젝트와 Git 상태, 모델 Opus 5.5 xhigh와 문맥 46%, 제목 Rate limiting과 지금 하는 일, 2/4 execute의 Rate limiting route(파란 code(standard), 걸린 시간은 첫 줄 오른쪽 끝)와 그 owner(문맥 게이지 줄과 지금 하는 일이 함께)와 단계 글 아래 상자에 든 execute 작업자(자기 문맥 줄과 지금 하는 일이 함께, dispatch 선 아래), request 선 아래에 [b2]에 맡긴 요청 Test run(일부 답)이 든 route 상자, [b2]의 답과 [9c]에 보낸 메모가 든 MESSAGES, 프로젝트 결정과 전역 교훈과 정정이 든 MEM, 호스트마다 한 줄로 쓰이는 GPU 수와 그것을 잡은 세션, 가장 높은 GPU 사용률, CPU·메모리가 든 RESOURCES, Claude·Codex·OpenCode의 USAGE. 창의 맨 아래 줄에는 작업 폴더와 hearting v4.46.0." width="100%">
+  <img src="docs/fleet/seat.png" alt="web-api 프로젝트의 Claude Code 세션 [4f]. 왼쪽은 예시 대화로, 요청 제한을 맡기는 말, 의도 카드, Proceed, route 줄, 세션 [b2]의 일부 보고가 보인다. 오른쪽은 하팅 패널로, 현황 단추가 달린 프로젝트와 Git 상태, 모델 Opus 5.5 xhigh와 문맥 46%, 제목 Rate limiting과 지금 하는 일, 2/4 execute의 Rate limiting route(파란 code(standard), 걸린 시간은 첫 줄 오른쪽 끝)와 그 owner(문맥 게이지 줄과 지금 하는 일이 함께)와 단계 글 아래 상자에 든 execute 작업자(자기 문맥 줄과 지금 하는 일이 함께, dispatch 선 아래), request 선 아래에 [b2]에 맡긴 요청 Test run(일부 답)이 든 route 상자, [b2]의 답과 [9c]에 보낸 메모가 든 MESSAGES, 프로젝트 결정과 전역 교훈과 정정이 든 MEM, 호스트마다 한 줄로 쓰이는 GPU 수와 그것을 잡은 세션, 가장 높은 GPU 사용률, CPU·메모리가 든 RESOURCES, Claude·Codex·OpenCode의 USAGE. 창의 맨 아래 줄에는 작업 폴더와 hearting 판 번호가 보입니다." width="100%">
 </p>
 <p align="center"><sub>패널을 곁에 두고 일하는 세션 <code>[4f]</code>. route는 이 세션이 띄운 단계별 일입니다. 데모 데이터이며 대화는 예시입니다.</sub></p>
 
@@ -66,7 +66,7 @@ Fleet를 열고, **p**는 패널을 에이전트 화면 아래 띠로 접으며,
 있습니다.
 
 <p align="center">
-  <img src="docs/fleet/panel.png" alt="web-api 프로젝트 세션 [4f]의 창에서 REPO 줄의 현황 단추를 누른 모습: 창 가운데 팝업에 프로젝트 현황 문서가 뜬다. 한 줄 요약, 정해야 할 것, 다음 할 일, 최근 닫은 일. 뒤의 대화와 패널은 회색이고, 팝업 맨 아래 줄에 STATUS, NOW, ROUTE, MESSAGES. 창의 맨 아래 줄에는 작업 폴더와 hearting v4.46.0." width="100%">
+  <img src="docs/fleet/panel.png" alt="web-api 프로젝트 세션 [4f]의 창에서 REPO 줄의 현황 단추를 누른 모습: 창 가운데 팝업에 프로젝트 현황 문서가 뜬다. 한 줄 요약, 정해야 할 것, 다음 할 일, 최근 닫은 일. 뒤의 대화와 패널은 회색이고, 팝업 맨 아래 줄에 STATUS, NOW, ROUTE, MESSAGES. 창의 맨 아래 줄에는 작업 폴더와 hearting 판 번호가 보입니다." width="100%">
 </p>
 <p align="center"><sub><b>현황 누르기</b> — 프로젝트 현황 문서가 팝업으로 전문이 뜨고 나머지는 회색이 됩니다. 데모 데이터.</sub></p>
 
@@ -126,18 +126,18 @@ Fleet는 이 기계의 모든 Claude Code, Codex, OpenCode 세션과 하팅이 �
 사용자를 기다리는지가 보입니다.
 
 <p align="center">
-  <img src="docs/fleet/overview.png" alt="같은 순간의 Fleet OVERVIEW: Claude Code, Codex, OpenCode에 걸친 네 프로젝트의 세션 여덟. 세션 [4f]는 Rate limiting을 46%에서 돌리고, Codex 세션 [b2]는 [4f]를 위한 Test run에서 40개 중 31개 통과, [9c]는 답을 기다린다. 아래에는 열린 route 둘과 단계 줄 staged 2/4 execute, staged 2/4 eval-asr." width="100%">
+  <img src="docs/fleet/overview.png" alt="같은 순간의 Fleet OVERVIEW: Claude Code, Codex, OpenCode에 걸친 네 프로젝트의 세션 여덟. 세션 [4f]는 Rate limiting을 46%에서 돌리고, Codex 세션 [b2]는 [4f]의 요청에 일부만 답했으며, [d1]이 감독하는 [e8]이 바로 아래 서고, [9c]는 답을 기다린다. 아래에는 열린 route 둘과 단계 줄 staged 2/4 execute, staged 2/4 eval-asr." width="100%">
 </p>
 <p align="center"><sub>같은 순간의 Fleet OVERVIEW: 이 기계의 모든 세션을 프로젝트별로 봅니다.</sub></p>
 
 | 화면 | 알려 주는 것 |
 |---|---|
-| **OVERVIEW** | 프로젝트별로 묶은 모든 세션과, 프로젝트마다 열린 요청, 사용자 답을 기다리는 질문, 최근 결과. 세션마다 하네스, 모델, 남은 문맥, 지금 하는 일과 지난 시간. 펼치면 내가 마지막으로 입력한 말과 받은 메시지가 나옵니다. |
+| **OVERVIEW** | 프로젝트별로 묶은 모든 세션과, 프로젝트마다 열린 요청, 사용자 답을 기다리는 질문, 최근 결과. 세션마다 하네스, 모델, 남은 문맥, 지금 하는 일과 지난 시간. 감독받는 세션은 감독 바로 아래에 들여 쓰고, `LINK`는 열린 관계 중 가장 급한 하나를 적습니다: `→` 답을 기다리는 요청, `←` 답해야 할 요청, `⚑` 감독하는 세션, 나머지는 `+N`(창이 좁으면 `LINK`부터 빠집니다). 펼치면 내가 마지막으로 입력한 말과 받은 메시지가 나옵니다. |
 | **ROUTES** | 요청마다 지금 하는 쪽과 지금 위치(owner가 혼자 하면 `code(quick)`, 단계마다 작업자를 띄우면 `code(standard) · staged 3/7: execute`)와 그 아래에서 도는 작업자. |
 | **QUESTIONS** | 사용자의 답이나 승인을 기다리는 모든 에이전트와 언제부터인지, 어떻게 답하는지. 하네스가 답 경로를 주면 Fleet에서 바로 답하고, 아니면 해당 세션으로 안내합니다. |
 | **RESOURCES** | 이 기계와 설정한 호스트의 CPU, 메모리, GPU별 사용량과 각 GPU 프로세스를 가진 세션. |
 | **PEERS** | 메시지, 요청, 감독, 이어받음으로 이어진 세션들과 종류마다 가장 최근의 이어짐. |
-| **그 밖의 화면** | HISTORY, MEMORY, MODELS · SYSTEM. 프로젝트를 고르면 현황, 남은 일, route, 결과가 나옵니다. |
+| **그 밖의 화면** | HISTORY, 그리고 왼쪽 맨 아랫줄의 MODELS · MEMORY · SYSTEM. RESOURCES는 그 위의 상자를 눌러 열고, **Tab**은 모든 화면을 차례로 돕니다. 프로젝트를 고르면 현황, 남은 일, route, 결과가 나옵니다. |
 
 <table>
   <tr>
@@ -262,15 +262,22 @@ Claude Code만 쓰려면 `sh` 뒤에 `-s -- --runtime claude`를 붙이고 `runt
 ```bash
 hearting runtime status --runtime all   # 활성 릴리스, 최신 여부, 세션을 다시 열어야 하는지
 hearting update                         # 새 릴리스를 준비·검증한 뒤 전환, 실패하면 되돌림
+hearting connect                        # 일을 맡길 에이전트 CLI와 Herdr: 설치, 로그인, 연결
 hearting config status                  # 사용자가 소유한 모든 설정 파일과 그 상태
 hearting session shell status           # 새 터미널이 패널과 함께 열리는지
+hearting session recovery list           # 다른 호스트가 올린 Herdr 레이아웃 복구 기록(복원: core/references/herdr-host-recovery.md)
 ```
 
 업데이트가 이미 열린 세션의 지침을 다시 읽게 하지는 않습니다. `runtime status`가
-하네스마다 재호출, 새 세션, 재시작 중 무엇이 필요한지 알려 줍니다. 릴리스를
-고정하거나 예약 확인을 끄려면 그 릴리스의 설치기를 `--no-auto-update`와 함께
-쓰세요. 체크섬은 전송 중 손상이나 파일 손상을 잡습니다. 배포자 진위는 이 저장소의
-GitHub Release와 HTTPS에 기대며, 별도 서명은 없습니다.
+하네스마다 재호출, 새 세션, 재시작 중 무엇이 필요한지 알려 줍니다. 매일 확인은
+최신 릴리스를 따라갑니다. 릴리스를 고정하거나 예약 확인을 끄려면 그 릴리스의
+설치기를 `--no-auto-update`와 함께 쓰세요. `hearting update --version <태그>`도
+고정하고, `hearting update --version latest`는 다시 새 릴리스를 따라가게 합니다.
+이전 설치기는 자기 릴리스에 고정했으므로, 그 설치기로 깐 설치는 이것을 한 번
+돌려야 합니다. macOS에서 v4.105.2 이하로 깐 설치는 `hearting update`를 직접 두 번
+돌려야 합니다. 예전 매일 확인은 속도가 묶인 백그라운드 작업이라 업데이트를 끝내지
+못했고, 두 번째 실행이 그것을 보통 작업으로 다시 등록합니다. 체크섬은 전송 중 손상이나 파일 손상을 잡습니다. 배포자 진위는 이
+저장소의 GitHub Release와 HTTPS에 기대며, 별도 서명은 없습니다.
 
 ## 산출물과 기억
 
@@ -280,7 +287,8 @@ worktree가 함께 씁니다. 계획이 필요한 일은 `campaigns/<campaign>/<
 아래 회차(cycle) 폴더 하나를 쓰고, campaign은 관련된 요청을 묶습니다. 작은 직접 작업과
 자동 턴 기록은 campaign의 하루 일지(`journals/YYYY-MM-DD.md`)에 모입니다. 저장됨이 시험
 통과를 뜻하지는 않습니다. `hearting reports`가 최근 결과를 보여 주고, `hearting open
-<번호 또는 검색어>`가 하나를 열며, `hearting view`가 로컬 뷰어를 띄웁니다. 일이
+<번호 또는 검색어>`가 하나를 열며, `hearting view`가 로컬 뷰어를 띄웁니다.
+에이전트는 HTML 페이지를 `hearting show <페이지>`로 건넵니다. 일이
 막혔다고 `.agent_reports/`를 지우지 마세요. 다음 단계가 거기 남은 근거를 읽습니다.
 
 **사용자의 방식이 일에 닿는 길.** 셋이 있습니다.
@@ -400,6 +408,7 @@ git config core.hooksPath tools/git-hooks
 | 목적과 유지보수 원칙 | [AGENTS.md](AGENTS.md) |
 | 첫 작업, 자주 묻는 질문, 기여 | [QUICKSTART.ko.md](docs/QUICKSTART.ko.md), [FAQ.ko.md](docs/FAQ.ko.md), [CONTRIBUTING.md](CONTRIBUTING.md) |
 | 세션 패널: 키, 설정, 배치, 하네스별 세부 | [docs/session-panel.md](docs/session-panel.md)(영어) |
+| 처음 쓰는 순서대로 읽는 사용 설명서 | [MANUAL.ko.md](docs/MANUAL.ko.md) |
 | 전체 구조 한눈에 | [MANUAL.md](docs/MANUAL.md) |
 | 설치와 하네스별 투영 | [INSTALL_LAYOUT.md](docs/INSTALL_LAYOUT.md) |
 | 릴리스와 버전 | [RELEASE_POLICY.md](docs/RELEASE_POLICY.md) |

@@ -212,14 +212,14 @@ class RemovedNoticeKindsStayInThePanelTest(unittest.TestCase):
                 mock.patch.object(human_wait_state, "cached_statusline", return_value=((0, 0), label)):
             return shell.panel_projection("claude", SID, columns=40, rows=40, upgrade_note=upgrade_note)["panel"]
 
-    def render(self, panel, width, height):
+    def render(self, panel, width, height, tab="work"):
         script = r"""
-const view=require(process.argv[1]),model=JSON.parse(process.argv[2]),[width,height]=JSON.parse(process.argv[3]);
-const v=view.render({width,height,side:width<80,fill:width<80,configuration:{},model,questions:()=>[]});
+const view=require(process.argv[1]),model=JSON.parse(process.argv[2]),[width,height,tab]=JSON.parse(process.argv[3]);
+const v=view.render({width,height,side:width<80,fill:width<80,tab,configuration:{},model,questions:()=>[]});
 process.stdout.write(v.rows.map(r=>r.map(s=>s.text).join('')).join('\n'));
 """
         result = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell/panel-view.cjs"),
-                                 json.dumps(panel, ensure_ascii=False), json.dumps([width, height])],
+                                 json.dumps(panel, ensure_ascii=False), json.dumps([width, height, tab])],
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
@@ -239,8 +239,10 @@ process.stdout.write(v.rows.map(r=>r.map(s=>s.text).join('')).join('\n'));
         panel = self.project(routes=self.routes(), label="route 1")
         for width, height in ((40, 40), (80, 30)):
             with self.subTest(width=width):
+                # 12-01: beside the native area (width 40) MESSAGES is the requests tab's section and the ROUTE box the work tab's.
                 text = self.render(panel, width, height)
-                self.assertIn("#1445 merge ready", text, "the received report stays in MESSAGES")
+                messages = self.render(panel, width, height, "requests") if width < 80 else text
+                self.assertIn("#1445 merge ready", messages, "the received report stays in MESSAGES")
                 self.assertIn("Working route", text)
                 self.assertIn("Finished route", text, "the result stays in the ROUTE box beside a current route")
 
@@ -264,15 +266,17 @@ process.stdout.write(v.rows.map(r=>r.map(s=>s.text).join('')).join('\n'));
                 self.assertIn("✓ success · Passed route", text)
                 self.assertIn("✕ FAIL · Failed route", text, "not `✓`, and the folded row keeps the word")
 
-    def test_a_result_leaves_the_route_box_after_the_next_input_or_ten_minutes(self):
-        for name, ago, human_ago in (("ten minutes", 11 * 60, 3600), ("next input", 60, 30)):
-            with self.subTest(name):
-                panel = self.project(routes=self.results(ago), label="route 1", news=False, human_ago=human_ago)
-                self.assertEqual([row["id"] for row in panel["routes"]], ["rt-working"])
-                text = self.render(panel, 40, 40)
-                self.assertIn("Working route", text)
-                self.assertNotIn("Passed route", text)
-                self.assertNotIn("Failed route", text)
+    def test_a_passed_result_leaves_after_its_hour_and_input_never_clears_it(self):
+        # 12-18: a passed result stands for one hour whatever the person's input since; a result
+        # that did not pass stands until the person closes it.
+        panel = self.project(routes=self.results(60), label="route 1", news=False, human_ago=30)
+        self.assertEqual([row["id"] for row in panel["routes"]], ["rt-working", "rt-pass", "rt-fail"])
+        panel = self.project(routes=self.results(61 * 60), label="route 1", news=False, human_ago=3600)
+        self.assertEqual([row["id"] for row in panel["routes"]], ["rt-working", "rt-fail"])
+        text = self.render(panel, 40, 40)
+        self.assertIn("Working route", text)
+        self.assertNotIn("Passed route", text)
+        self.assertIn("Failed route", text)
         # With no current route, the box shows the fresh results alone.
         panel = self.project(routes=self.results(60)[1:], label="", news=False)
         self.assertEqual([row["id"] for row in panel["routes"]], ["rt-pass", "rt-fail"])

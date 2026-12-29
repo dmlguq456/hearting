@@ -317,6 +317,14 @@ class PublicContractTest(MetaBase):
         self.assertEqual(path.read_bytes(), broken)
         self.set(self.B, title="베타 수정")
 
+    def test_no_proof_of_a_move_is_looked_for_while_every_root_matches(self):
+        self.judge(self.A, new_branches=[{"code": "CMD", "label": "명령", "note": ""}])
+        with mock.patch.object(M.artifact_locator, "find_path_by_id", side_effect=AssertionError("looked up")), \
+                mock.patch.object(P, "open_manifest_path", side_effect=AssertionError("looked up")):
+            self.set(self.B, title="다른 캠페인")
+            M.check_writable(self.root, self.A["campaign_id"])
+            self.assertEqual(M.read_campaign_meta(self.root, self.A["campaign_id"]).status, "ok")
+
     def test_duplicate_keys_symlinks_and_garbage_are_rejected_not_repaired(self):
         self.vocab("CMD")
         self.set(self.A, title="제목", branches=["CMD"])
@@ -563,6 +571,106 @@ def proposal(**over):
     return entity
 
 
+class StoredNumberTest(MetaBase):
+    """The state stores one cycle row per (campaign, suffix); every other spent ID is read from it."""
+
+    def cycle_rows(self):
+        return {k: v["id"] for k, v in self.state()["issued"].items() if v["kind"] == "cycle"}
+
+    def resolved(self, tokens):
+        ws = M.Workspace(self.root, now=None, actor_by="human", session=None, reason="t", locked=False)
+        return {token: M.resolve(ws, token, "cycle") for token in tokens}
+
+    def renumber(self, times=6):
+        """Alternate the representative by hand; returns every cycle ID ever shown with its owner."""
+        self.vocab("CMD", "TTS")
+        self.judge(self.A, branches=["CMD"])
+        spent = {}
+        for turn in range(times):
+            if turn:
+                self.set(self.A, branches=[("CMD", "TTS")[turn % 2]])
+            spent.update({entry["short_id"]: cid for cid, entry in self.meta(self.A)["cycles"].items()})
+        return spent
+
+    def test_fifty_reviews_with_another_representative_neither_renumber_nor_grow_the_state(self):
+        self.vocab("CMD", "TTS", "OPS")
+        self.judge(self.A, branches=["CMD"])
+        number = self.meta(self.A)["campaign"]["short_id"]
+        state = (self.root / STATE).read_bytes()
+        for turn in range(50):
+            self.judge(self.A, title=f"제목 {turn}", branches=[("TTS", "OPS")[turn % 2], "CMD"])
+        campaign = self.meta(self.A)["campaign"]
+        self.assertEqual((campaign["short_id"], campaign["title"]), (number, "제목 49"))
+        self.assertEqual(campaign["branches"], ["CMD", "OPS"])
+        self.assertNotIn("aliases", campaign)
+        self.assertEqual((self.root / STATE).read_bytes(), state)
+
+    def test_renumbering_adds_one_row_per_campaign_number_and_every_spent_id_still_resolves(self):
+        spent = self.renumber()
+        self.assertEqual(len(spent), 18)  # six campaign numbers, three cycles
+        self.assertEqual(len(self.cycle_rows()), 3)
+        self.assertEqual(self.resolved(spent), spent)
+        before = (self.root / STATE).read_bytes()
+        self.set(self.A, self.A["cycles"][0], title="아무 쓰기")
+        self.assertEqual((self.root / STATE).read_bytes(), before)
+
+    def test_an_id_that_is_only_read_is_refused_to_another_cycle_and_returns_to_its_owner(self):
+        spent = self.renumber(2)
+        first, second = self.A["cycles"][:2]
+        old = next(k for k, v in spent.items() if v == first and k.startswith("CMD-01."))
+        moved = next(k for k, v in spent.items() if v == first and k.startswith("TTS-01."))
+        self.set(self.A, branches=["CMD"], short_id="CMD-01")
+        self.set(self.A, second, short_id="CMD-01.9")
+        with self.assertRaises(M.MetaError) as ctx:
+            self.set(self.A, second, short_id=old)
+        self.assertEqual(ctx.exception.code, "id-reserved")
+        self.assertEqual(self.resolved([old, moved]), {old: first, moved: first})
+        self.assertEqual(self.meta(self.A)["cycles"][first]["short_id"], old)
+
+    def test_a_suffix_already_held_under_a_campaign_number_is_not_numbered_again(self):
+        self.renumber(2)
+        state = self.state()
+        state["cycle_high_water"][self.A["campaign_id"]] = 0
+        state["issued"]["CMD-01.7"] = {"kind": "cycle", "id": "cyc_" + "7" * 32}
+        (self.root / STATE).write_text(json.dumps(state), encoding="utf-8")
+        ws = M.Workspace(self.root, now=None, actor_by="human", session=None, reason="t", locked=False)
+        self.assertEqual(ws.next_cycle_number(self.A["campaign_id"]), 4)
+
+    def test_two_cycles_that_share_a_suffix_under_different_numbers_both_keep_their_rows(self):
+        issued = {"CMD-01": {"kind": "campaign", "id": "camp_a"}, "CMD-02": {"kind": "campaign", "id": "camp_a"},
+                  "CMD-01.1": {"kind": "cycle", "id": "cyc_x"}, "CMD-02.1": {"kind": "cycle", "id": "cyc_y"},
+                  "OLD-01.1": {"kind": "cycle", "id": "cyc_z"}}
+        self.assertEqual(M.compact_issued(issued), issued)  # nothing here can be read from another row
+
+    def test_an_oversized_state_is_compacted_by_the_next_write_without_losing_an_id(self):
+        spent = self.renumber(2)
+        state = self.state()
+        campaign_id = self.A["campaign_id"]
+        for number in range(100, 30100):  # what the old writer piled up: every campaign number x cycle
+            state["issued"][f"CMD-{number}"] = {"kind": "campaign", "id": campaign_id}
+            for suffix, cycle_id in enumerate(self.A["cycles"], 1):
+                state["issued"][f"CMD-{number}.{suffix}"] = {"kind": "cycle", "id": cycle_id}
+        bloated = (json.dumps(state, indent=2) + "\n").encode("utf-8")
+        self.assertGreater(len(bloated), M.SIZE_CAP)
+        (self.root / STATE).write_bytes(bloated)
+        self.assertEqual(self.judge(self.A, title="다시 써짐")["status"], "applied")
+        self.assertEqual(self.meta(self.A)["campaign"]["title"], "다시 써짐")
+        self.assertEqual(len(self.cycle_rows()), 3)
+        self.assertLess((self.root / STATE).stat().st_size, len(bloated) // 2)
+        self.assertEqual(M.pending_intents(self.root), [])
+        every = {k: v["id"] for k, v in state["issued"].items() if v["kind"] == "cycle"}
+        every.update(spent)
+        ws = M.Workspace(self.root, now=None, actor_by="human", session=None, reason="t", locked=False)
+        self.assertEqual({k for k, v in every.items() if M.resolve(ws, k, "cycle") != v}, set())
+
+    def test_a_rebuilt_state_is_compact_and_reads_every_id_the_history_names(self):
+        spent = self.renumber()
+        (self.root / STATE).unlink()
+        self.set(self.A, title="다시 만듦")
+        self.assertEqual(len(self.cycle_rows()), 3)
+        self.assertEqual(self.resolved(spent), spent)
+
+
 class ProvenanceTest(MetaBase):
     def test_model_values_are_marked_model_and_rerunning_the_same_answer_changes_nothing(self):
         result = self.judge(self.A, new_branches=[{"code": "CMD", "label": "명령어", "note": "n"}])
@@ -622,18 +730,19 @@ class ProvenanceTest(MetaBase):
         M.apply_judgement(self.root, self.A["campaign_id"], campaign=entity, cycles={}, now=NOW)
         self.assertEqual(self.meta(self.A)["campaign"]["title"], "그 사이 사람이 고침")
 
-    def test_the_model_does_not_move_a_representative_branch_that_would_renumber_a_fixed_id(self):
+    def test_the_model_never_moves_the_representative_branch_of_a_numbered_campaign(self):
         self.vocab("CMD", "TTS")
         self.judge(self.A, branches=["CMD"])
         self.set(self.A, short_id="CMD-07")  # a person fixed the campaign ID
         self.judge(self.A, title="바뀐 제목", branches=["TTS"])
         campaign = self.meta(self.A)["campaign"]
-        self.assertEqual((campaign["branches"], campaign["short_id"], campaign["title"]), (["CMD"], "CMD-07", "바뀐 제목"))
-        # the same holds when only a cycle ID was fixed
-        self.set(self.A, self.A["cycles"][0], short_id="CMD-07.8")
-        self.write(lambda ws: M.op_release(ws, self.A["campaign_id"], None, ["short_id"]))
+        self.assertEqual((campaign["branches"], campaign["short_id"], campaign["title"]),
+                         (["CMD", "TTS"], "CMD-07", "바뀐 제목"))
+        # releasing the number or the branches hands back the other tags, not the representative
+        self.write(lambda ws: M.op_release(ws, self.A["campaign_id"], None, ["short_id", "branches"]))
         self.judge(self.A, branches=["TTS"])
-        self.assertEqual(self.meta(self.A)["campaign"]["branches"], ["CMD"])
+        campaign = self.meta(self.A)["campaign"]
+        self.assertEqual((campaign["branches"], campaign["short_id"]), (["CMD", "TTS"], "CMD-07"))
         # a person asking for the change gets the whole renumbering as one request
         self.set(self.A, branches=["TTS"])
         after = self.meta(self.A)
@@ -1036,6 +1145,60 @@ class WritePathTest(MetaBase):
         self.assertEqual(ctx.exception.code, "admission-busy")
         self.assertEqual(files_of(self.root), before)
 
+    def cycle_reads(self, write, before_lock=lambda: None):
+        """`(read before the lock, read while it is held)`: the cycle record names, for one write."""
+        import artifact_admission as adm
+        read, acquire, release = P._read_json, adm._acquire_lock, adm._release_lock
+        seen, held = ([], []), []
+
+        def counted(path):
+            if Path(path).parent.name == "cycles":
+                seen[len(held)].append(Path(path).stem)
+            return read(path)
+
+        def acquired(*args, **kwargs):
+            before_lock()
+            lock = acquire(*args, **kwargs)
+            held.append(1)
+            return lock
+
+        def released(*args, **kwargs):
+            held.clear()
+            return release(*args, **kwargs)
+
+        with patch_split(P, "_read_json", side_effect=counted), \
+                mock.patch.object(adm, "_acquire_lock", acquired), mock.patch.object(adm, "_release_lock", released):
+            write()
+        return seen
+
+    def test_a_write_reads_the_cycle_records_before_it_takes_the_admission_lock(self):
+        self.vocab("CMD")
+        everything = sorted(c for campaign in (self.A, self.B, self.G) for c in campaign["cycles"])
+        outside, inside = self.cycle_reads(lambda: self.judge(self.A))
+        self.assertEqual((sorted(outside), inside), (everything, []))
+        self.assertEqual(self.meta(self.A)["cycles"][self.A["cycles"][0]]["title"], "모델 제목 0")
+
+    def test_a_cycle_record_replaced_or_added_before_the_lock_is_read_again_under_it(self):
+        self.vocab("CMD")
+        cycle = self.A["cycles"][0]
+        self.set(self.A, cycle, title="옮길 것")
+        records = P.cycle_record_path(self.root, cycle).parent
+        added = cycle[:-4] + ("0000" if cycle[-4:] != "0000" else "1111")
+
+        def another_process():
+            for name in (cycle, added):
+                record = json.loads((records / f"{cycle}.json").read_text(encoding="utf-8"))
+                record.update(cycle_id=name, campaign_id=self.B["campaign_id"])
+                P._write_atomic(records / f"{name}.json", json.dumps(record).encode(), 0o600)
+
+        def write():
+            self.set(self.B, added, title="새로 생긴 것")
+        _outside, inside = self.cycle_reads(write, another_process)
+        self.assertEqual(sorted(inside), sorted([cycle, added]))
+        self.assertNotIn(cycle, self.meta(self.A)["cycles"])
+        entries = self.meta(self.B)["cycles"]
+        self.assertEqual((entries[cycle]["title"], entries[added]["title"]), ("옮길 것", "새로 생긴 것"))
+
     def locked(self):
         import artifact_admission as adm
         outer = self
@@ -1148,6 +1311,29 @@ class ReadOnlyTest(MetaBase):
 
 
 class CommandTest(MetaBase):
+    def test_the_archive_mark_comes_off_with_the_command_that_put_it_on(self):
+        def mark(value, *argv):
+            code, result = self.cli("set", "--artifact-root", str(self.root), "--campaign", self.A["campaign_id"],
+                                    "--presentation-kind", value, *argv)
+            self.assertEqual(code, 0, result)
+            return self.meta(self.A)["campaign"]
+
+        self.set(self.A, title="기록 묶음")
+        before = mark("none")  # nothing to take off
+        self.assertEqual(mark("archive_bundle")["presentation_kind"], "archive_bundle")
+        self.assertEqual(mark("none", "--reason", "다시 보통 캠페인으로"), before)
+        raw = self.raw_meta_path(self.A).read_bytes()
+        mark("none")
+        self.assertEqual(self.raw_meta_path(self.A).read_bytes(), raw)
+        # Lines of one second carry no order of their own.
+        changes = {e["operation"]: e for e in self.events() if e["field"] == "campaign.presentation_kind"}
+        self.assertEqual(sorted(changes), ["add", "delete"])
+        off = changes["delete"]
+        self.assertEqual((off["before"], off["after"], off["reason"]),
+                         ({"value": "archive_bundle"}, {"value": None}, "다시 보통 캠페인으로"))
+        with self.assertRaisesRegex(M.MetaError, "presentation-model-forbidden"):
+            self.set(self.A, by="model", presentation_kind=None)
+
     def test_show_set_release_and_branches_through_the_command(self):
         code, out = self.cli("branches", "add", "--artifact-root", str(self.root), "--code", "CMD", "--label", "명령어")
         self.assertEqual((code, out["status"]), (0, "applied"))

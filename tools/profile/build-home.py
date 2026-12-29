@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -256,6 +257,80 @@ def publish_symlink(source, target):
         if not target.is_symlink():
             raise ValueError(f'worker home collision: {target}')
         os.replace(temporary, target)
+
+
+def _opencode_locked_plugin_version(packages, name):
+    key = f'node_modules/{name}'
+    if key in packages:
+        return packages[key]['version']
+    # Installing through a symlinked config can leave a path before node_modules.
+    suffix = f'/{key}'
+    matches = [entry for path, entry in packages.items()
+               if path.endswith(suffix) and 'node_modules' not in path.removesuffix(suffix).split('/')]
+    return matches[0]['version'] if len(matches) == 1 else None
+
+
+def _opencode_plugin_versions_match(modules, versions):
+    root = modules.resolve()
+    for name, expected in versions.items():
+        if not isinstance(expected, str):
+            return False
+        package_path = (root / name / 'package.json').resolve(strict=True)
+        if not package_path.is_relative_to(root):
+            return False
+        installed = json.loads(package_path.read_text(encoding='utf-8'))
+        if installed.get('version') != expected:
+            return False
+    return True
+
+
+def reuse_opencode_plugin_install(source, home):
+    """Seed a V1 worker with private package files so a later install stays local.
+
+    V1's built-in install can outlast the 30-second configuration probe.
+    """
+    source, home = Path(source), Path(home)
+    modules = source / 'node_modules'
+    target = home / 'node_modules'
+    try:
+        if source.resolve() == home.resolve():
+            return
+        if target.is_symlink():
+            target.unlink(missing_ok=True)
+        if target.exists() or not modules.is_dir():
+            return
+
+        texts = {name: (source / name).read_text(encoding='utf-8')
+                 for name in ('package.json', 'package-lock.json')}
+        kinds = ('dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies')
+        packages = json.loads(texts['package-lock.json'])['packages']
+        declared, locked = (
+            {name: version for kind in kinds for name, version in (table.get(kind) or {}).items()}
+            for table in (json.loads(texts['package.json']), packages[''])
+        )
+        required = declared.keys() | {'@opencode-ai/plugin'}
+        if not required <= locked.keys() or any(locked[name] != version for name, version in declared.items()):
+            return
+        versions = {name: _opencode_locked_plugin_version(packages, name) for name in required}
+        if not _opencode_plugin_versions_match(modules, versions):
+            return
+
+        with tempfile.TemporaryDirectory(prefix='.worker-plugins-', dir=home) as directory:
+            staged = Path(directory) / 'node_modules'
+            shutil.copytree(modules, staged, symlinks=True)
+            root = staged.resolve()
+            for link in staged.rglob('*'):
+                if link.is_symlink() and not link.resolve(strict=True).is_relative_to(root):
+                    return  # Linked packages outside this copy use ordinary V1 setup.
+            # Check the staged bytes too, since the installed tree can change during copying.
+            if not _opencode_plugin_versions_match(staged, versions) or target.exists():
+                return
+            for name, text in texts.items():
+                write_worker_text(home / name, text)
+            staged.rename(target)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        # A missing package or an unusable copy leaves the runtime's normal setup available.
+        return
 
 
 def write_worker_text(path, text):
@@ -651,28 +726,27 @@ def _worker_account_selection(harness, env):
     """Read the existing validated dispatch-defaults config from this env."""
     defaults = _dispatch_defaults_module()
     config_path = defaults.default_config_path(environ=env)
-    # Inside a worker the path was pinned by the parent's build; a file the
-    # user removed since then means the shipped defaults, like at top level.
-    vanished = bool(env.get('HEARTING_WORKER_HOME'))
-    if (not env.get('DISPATCH_DEFAULTS_CONFIG') or vanished) and not os.path.lexists(config_path):
+    if not env.get('DISPATCH_DEFAULTS_CONFIG') and not os.path.lexists(config_path):
         # Account selection is optional. A minimal packaged root may omit the
         # shipped defaults file entirely; keep the pre-account worker-home
         # behavior in that case. Explicit paths and present configs still pass
         # through the validated loader below, so requested-input and content
         # errors remain visible.
-        return None, None
+        return None
     config, _warnings = defaults.load_validated(
         config_path, defaults.default_topology_path())
-    account = defaults.query_worker_account(config, harness)
-    configured = config.get('worker_account')
-    # A v1 OpenCode worker masks XDG_CONFIG_HOME, so a nested worker would fall
-    # back to the shipped defaults and miss the user's file (account selection
-    # and the user_rules switch). Pin any user file for OpenCode workers.
-    user_file = (os.path.realpath(config_path)
-                 != os.path.realpath(defaults.SHIPPED_CONFIG_PATH))
-    pin = (isinstance(configured, dict) and configured) or (harness == 'opencode' and user_file)
-    pin_config = str(Path(config_path).resolve(strict=False)) if pin else None
-    return account, pin_config
+    return defaults.query_worker_account(config, harness)
+
+
+def worker_config_values(sources):
+    """A worker's launch values for the person's dispatch-defaults files.
+
+    Every worker reads those files live under their own name, whatever the harness masks
+    and whichever file the person chose. The name a save resolves is cleared, so a
+    worker's save lands in its private home (`dispatch-defaults.py::save_path`).
+    """
+    return {_dispatch_defaults_module().USER_CONFIG_SOURCES_ENV: json.dumps(sources),
+            'DISPATCH_DEFAULTS_CONFIG': ''}
 
 
 def _resolve_worker_account_path(value, *, env, cwd=None):
@@ -780,16 +854,14 @@ def build_worker_home(agent_home, harness, worker_type, identity, *, env=None, d
     home.chmod(0o700)
     values = {'HEARTING_WORKER_HOME': str(home)}
     home_env = env.get('HOME') or str(Path.home())
-    account_value, defaults_config = _worker_account_selection(harness, env)
+    account_value = _worker_account_selection(harness, env)
     account_source = (
         _resolve_worker_account_path(account_value, env=env)
         if account_value is not None else None
     )
-    if defaults_config is not None:
-        # OpenCode's worker XDG_CONFIG_HOME is private. Carry the existing
-        # config path so nested workers read the same account selection and
-        # user_rules switch.
-        values['DISPATCH_DEFAULTS_CONFIG'] = defaults_config
+    config_sources = [os.path.abspath(path)
+                      for path in _dispatch_defaults_module().user_config_sources(env)]
+    values.update(worker_config_values(config_sources))
     if harness == 'codex':
         model_config_home = env.get('CODEX_HOME') or Path(home_env) / '.codex'
     elif harness == 'claude':
@@ -914,6 +986,11 @@ def build_worker_home(agent_home, harness, worker_type, identity, *, env=None, d
         settings = read_json(source / 'settings.json')
         settings['enabledPlugins'] = {name: False for name in settings.get('enabledPlugins', {})}
         settings['autoMemoryEnabled'] = False
+        # No signature line on a worker's commits and pull requests, also where
+        # the user's settings do not say so yet; a value they wrote stays.
+        attribution = read_json(agent_home / 'adapters/claude/settings.json').get('attribution')
+        if attribution is not None:
+            settings.setdefault('attribution', attribution)
         settings.pop('extraKnownMarketplaces', None)
         settings.pop('statusLine', None)
         utilities_dir = agent_home / 'utilities'
@@ -1011,6 +1088,7 @@ def build_worker_home(agent_home, harness, worker_type, identity, *, env=None, d
             config['permission'] = permission
             for name in ('plugins', 'plugin'):
                 symlink(source / name, home / name)
+            reuse_opencode_plugin_install(source, home)
             publish_opencode_user_rules(env.get('CLAUDE_CONFIG_DIR') or Path(home_env) / '.claude',
                                         home, config, env)
         write_json(home / 'opencode.json', config)
@@ -1063,6 +1141,7 @@ def build_worker_home(agent_home, harness, worker_type, identity, *, env=None, d
         metadata.update(
             codex_config_home=str(source.expanduser().absolute()),
             home_environment=str(Path(home_env).expanduser().absolute()),
+            dispatch_defaults_sources=config_sources,
         )
     if harness == 'claude':
         metadata['claude_secure_storage_dir'] = secure_storage

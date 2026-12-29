@@ -67,7 +67,7 @@ from .model import (fmt_min, dash, project_of, exec_child_is_wait,
                     current_background_shell_jobs, session_parent_visible,
                     current_attempt_rank)
 from . import gitinfo, titles
-from .config import ui_text
+from .config import light_ground, ui_text
 from .palette import _HUE_OF, _KIND_256, _ZONE_256, harness_spin, hue_colors
 from .explorer.style import normalize_style, question_style_parts
 from .palette import KIND_FIELDS as _KIND_FIELDS
@@ -105,7 +105,7 @@ from .render_cells import (  # noqa: F401
     _route_current_index, _ROUTE_STAGE_ZONE_MAX, _route_zone_width, _SESSION_CELL_MAX,
     _session_routing_column, _short_model_id, _shorten_model_suffix, _SPIN, _STAGE_RESERVE,
     _STAGE_ROLE, _stage_role_label, _STAGE_ZONE_MAX, _state_key, _STEWARD_PAIR, _TAG_W,
-    _KIND_PAIR_START, _TINT_PAIR_START, _ZONE_PAIR_START, _TINT_RGB_1000, _TITLE_MAX, _TWO_LINE_CUTOFF, _USAGE_BADGE_TEXT, _WIDE,
+    _KIND_PAIR_START, _TINT_PAIR_START, _ZONE_PAIR_START, _TINT_RGB_1000, _LIGHT_256, _LIGHT_TINT_256, _TITLE_MAX, _TWO_LINE_CUTOFF, _USAGE_BADGE_TEXT, _WIDE,
     _WIDE_STAGE_GAP, _WIDE_TIME_GAP, _wt_count, curses, NAME_KEYS,
 )
 from .render_stages import (  # noqa: F401
@@ -274,10 +274,15 @@ def _init_colors():
         bg = -1
     except Exception:
         bg = curses.COLOR_BLACK
+    # On a light terminal every hue below is its deep counterpart (`ink`), a band a step down from white (`band`).
+    light = bg == -1 and light_ground()
+    inks = {**_LIGHT_256, curses.COLOR_WHITE: -1} if light else {}
+    ink = lambda color: inks.get(color, color)
+    band = lambda color: _LIGHT_TINT_256.get(color, color) if light else color
     # Apply optional palette refinements before creating pairs.  Unsupported
     # terminals keep the checked xterm-256 colors without losing any semantics.
     try:
-        if curses.COLORS >= 256 and curses.can_change_color():
+        if curses.COLORS >= 256 and not light and curses.can_change_color():
             for name, rgb in _RICHER_RGB_1000.items():
                 curses.init_color(_MUTED_256[name], *rgb)
             for index, rgb in _TINT_RGB_1000.items():
@@ -297,7 +302,7 @@ def _init_colors():
         "h_claude": "claude", "h_codex": "codex", "h_opencode": "opencode",
     }
     spec = {
-        key: _palette_fg(palette_name.get(key, key), fallback)
+        key: ink(_palette_fg(palette_name.get(key, key), fallback))
         for key, fallback in fallback_spec.items()
     }
     n = 1
@@ -362,7 +367,7 @@ def _init_colors():
     n_pair = _FAMILY_PAIR_START                     # pairs 1-9 reserved above; families from 10
     for fam, fg in _fam.items():
         try:
-            curses.init_pair(n_pair, fg, bg)
+            curses.init_pair(n_pair, ink(fg), bg)
             hue = curses.color_pair(n_pair)
             n_pair += 1
         except Exception:
@@ -395,7 +400,7 @@ def _init_colors():
     _COLOR["tag"] = _COLOR.get("soft", 0)
     _COLOR["tag_dim"] = curses.A_DIM
     try:
-        curses.init_pair(_STEWARD_PAIR, _palette_fg("steward_pink", curses.COLOR_MAGENTA), bg)
+        curses.init_pair(_STEWARD_PAIR, ink(_palette_fg("steward_pink", curses.COLOR_MAGENTA)), bg)
         _COLOR["tag_steward"] = curses.color_pair(_STEWARD_PAIR) | curses.A_BOLD
     except Exception:
         _COLOR["tag_steward"] = (_COLOR.get("fam_fable", 0) & ~curses.A_DIM) | curses.A_BOLD
@@ -493,7 +498,7 @@ def _init_colors():
                 raise ValueError("tint pairs would reach the kind pairs")
             for tch, lvl in _TINT_LVL.items():
                 for hch, fg in hues.items():
-                    curses.init_pair(n_pair, fg, lvl)
+                    curses.init_pair(n_pair, ink(fg), band(lvl))
                     _TINT_PAIR[(tch, hch)] = curses.color_pair(n_pair)
                     n_pair += 1
             _TINT_OK = True
@@ -535,7 +540,7 @@ def _init_colors():
         hue = None
         try:
             if curses.COLORS >= 256:
-                curses.init_pair(_KIND_PAIR_START + number, _KIND_256["kind_" + field], bg)
+                curses.init_pair(_KIND_PAIR_START + number, ink(_KIND_256["kind_" + field]), bg)
                 hue = curses.color_pair(_KIND_PAIR_START + number)
         except Exception:
             hue = None
@@ -559,7 +564,7 @@ def _init_colors():
         try:
             if curses.COLORS < 256:
                 raise ValueError
-            curses.init_pair(_ZONE_PAIR_START + number, _ZONE_256[zone], bg)
+            curses.init_pair(_ZONE_PAIR_START + number, ink(_ZONE_256[zone]), bg)
             _COLOR[zone] = curses.color_pair(_ZONE_PAIR_START + number)
             if rule_hue:
                 _COLOR["zoned_" + zone[len("zone_"):]] = _COLOR[zone] | curses.A_DIM
@@ -1738,6 +1743,21 @@ def _pulse_segs(sessions, jobs, loading=False, observations=None):
     return pulse
 
 
+def _scheduled_unattributed_rows(rows):
+    """Fleet's residual scheduled list (12-14): reservations no session could be tied to.
+    A session's own reservations stand in its panel instead, never here."""
+    rows = [r for r in (rows or ()) if isinstance(r, dict) and r.get("name")]
+    if not rows:
+        return []
+    out = [[("· ", "dim"), ("예약 (세션 불명) %d" % len(rows), "dim")]]
+    for row in rows[:6]:
+        at = row.get("at")
+        when = time.strftime("%H:%M", time.localtime(at)) if isinstance(at, (int, float)) else "주기"
+        out.append([("· %s %s (%s)" % (when, str(row.get("name"))[:60],
+                                       row.get("source") or ""), "dim")])
+    return out
+
+
 def _diagnostic_rows(diagnostics, malformed=0, term_width=None):
     """One reader-evidence summary for group/process views; never infer execution failure."""
     rows = []
@@ -2879,6 +2899,7 @@ _EXPLORER_COMPOSE_GENERATION = None
 _EXPLORER_NATIVE_DISPLAY = None
 _EXPLORER_ORDER = []         # main-session ids in first-seen order, so the navigation does not reshuffle
 _EXPLORER_SIZE = None
+_EXPLORER_NOW_RECORD = None  # the record the open ``지금 보기`` window was last given
 _EXPLORER_EARLIER = False    # the output pane was scrolled past its first row: read further back once
 _EXPLORER_RUNTIME = None
 _EXPLORER_GENERATION = 0
@@ -3013,6 +3034,8 @@ def _explorer_requests(snapshot, state, model):
     state = _explorer_state_for(state, 0)
     kind, _, ident = str(state.scope or "-").partition(":")
     requests = {"panes": (FocusKey("*", "panes"), (), ())}
+    if state.now_view is not None:
+        requests["now"] = (FocusKey("*", "now"), (), (state.now_view.target.attempt,))
     if kind not in {"session", "route", "repo"} and state.view not in {"HISTORY", "PEERS"}:
         if state.view == "MODELS":
             requests["models"] = (FocusKey("*", "models"), (), ())
@@ -3098,9 +3121,9 @@ class _ExplorerFeed:
         for kind in _EXPLORER_INTERVALS:
             request = requests.get(kind)
             if request is None:
-                if kind == "session":
+                if kind in ("session", "now"):
                     self.selected.pop(kind, None)
-                    self.results["session"] = None
+                    self.results[kind] = None
                 continue
             pump = self._pump(kind)
             key, expanded, wants = request
@@ -3127,7 +3150,8 @@ class _ExplorerFeed:
                     from .explorer.focus import retain_focus_last_good
                     result = retain_focus_last_good(previous, result)
                 self.results[kind] = result
-        token = tuple(self._mark(kind) for kind in _EXPLORER_INTERVALS)
+        # ``now`` goes to the open window's state (``_explorer_accept_now_view``), not to the view model.
+        token = tuple(self._mark(kind) for kind in _EXPLORER_INTERVALS if kind != "now")
         changed = token != self.token
         self.token = token
         if changed:
@@ -3140,6 +3164,10 @@ class _ExplorerFeed:
                 config=records("models", "models", None), panes=records("panes", "panes", {}),
                 results=dict(self.results))
         return self.last, changed
+
+    def load_earlier(self):
+        """Read further back in what is open: the row's window, else the selected session's output."""
+        return self._pump("now" if "now" in self.selected else "session").load_earlier()
 
     def _mark(self, kind):
         """What identifies the content of a kind's newest result: a read that found the same thing again
@@ -3302,16 +3330,18 @@ def _explorer_apply_effects(effects, vm, *, snapshot=None):
     """Run typed explorer effects and publish immediate action feedback."""
     from dataclasses import replace as _replace_state
     global _EXPLORER_STATE, _EXPLORER_MODEL, _EXPLORER_PUBLISHED_MODEL
-    global _EXPLORER_COMPOSE_MODEL, _EXPLORER_RESULT
+    global _EXPLORER_COMPOSE_MODEL, _EXPLORER_RESULT, _EXPLORER_EARLIER
 
     effects = tuple(effects or ())
     for effect in effects:
+        if effect and effect[0] == "now-view.earlier":
+            _EXPLORER_EARLIER = True
         if effect and effect[0] == "shell.panel":
             _explorer_open_shell_panel(effect, snapshot, vm)
         elif effect and effect[0] == "owner-note.submit":
             _explorer_queue_owner_note(effect)
     effects = tuple(effect for effect in effects if not effect
-                    or effect[0] not in {"shell.panel", "owner-note.submit"})
+                    or effect[0] not in {"shell.panel", "owner-note.submit", "now-view.earlier"})
     question_effects = tuple(effect for effect in effects
                              if effect and isinstance(effect[0], str)
                              and effect[0].startswith("questions."))
@@ -3435,6 +3465,19 @@ def _explorer_accept_owner_note(receipt, *, restored=False):
             _EXPLORER_STATE = set_receipt(state, receipt)
     elif current is not None and current.request_id == receipt.request_id:
         _EXPLORER_STATE = set_receipt(state, receipt)
+
+
+def _explorer_accept_now_view(result):
+    """Hand the newest read of the open window's own attempt to that window."""
+    global _EXPLORER_STATE, _EXPLORER_NOW_RECORD
+    from dataclasses import replace
+    from .explorer.now_view import accept
+    view = getattr(_EXPLORER_STATE, "now_view", None)
+    record = (result.source_records or {}).get("now") if view is not None and result is not None else None
+    if record is None or (record is _EXPLORER_NOW_RECORD and view.state != "loading"):
+        return
+    _EXPLORER_NOW_RECORD = record
+    _EXPLORER_STATE = replace(_EXPLORER_STATE, now_view=accept(view, record))
 
 
 def _explorer_restore_owner_note(state, model):
@@ -4725,7 +4768,7 @@ def _build_lines(sessions, jobs, section, narrow, malformed, layout="wide", memo
                  term_width=None, live_order=None, resources=None, usage_snapshots=None,
                  governor=_IO_UNSET, loading=False, node_evidence=None,
                  route_entities=None, observations=None, resource_diagnostics=None,
-                 pending_delivery=None, display_snapshot=None):
+                 pending_delivery=None, display_snapshot=None, scheduled_unattributed=None):
     """One cell budget for plain output and curses, preserving row/map indexes."""
     if term_width and layout == "wide" and term_width < _TWO_LINE_CUTOFF:
         layout = "stack" if term_width < _NARROW_CUTOFF else "narrow"
@@ -4736,7 +4779,8 @@ def _build_lines(sessions, jobs, section, narrow, malformed, layout="wide", memo
                                     node_evidence=node_evidence, route_entities=route_entities,
                                     observations=observations, resource_diagnostics=resource_diagnostics,
                                     pending_delivery=pending_delivery,
-                                    display_snapshot=display_snapshot)
+                                    display_snapshot=display_snapshot,
+                                    scheduled_unattributed=scheduled_unattributed)
     if term_width is None:
         return lines
     width = max(1, term_width - 1)  # curses reserves its rightmost cell
@@ -4770,7 +4814,7 @@ def _build_unbounded_lines(sessions, jobs, section, narrow, malformed, layout="w
                  term_width=None, live_order=None, resources=None, usage_snapshots=None,
                  governor=_IO_UNSET, loading=False, node_evidence=None,
                  route_entities=None, observations=None, resource_diagnostics=None,
-                 pending_delivery=None, display_snapshot=None):
+                 pending_delivery=None, display_snapshot=None, scheduled_unattributed=None):
     """Return a flat list of segment-lines for the whole screen (None = blank line).
 
     Side effect: refreshes the module-level `_SELECTABLE` stash (F-27) — see its definition.
@@ -5648,6 +5692,7 @@ def _build_unbounded_lines(sessions, jobs, section, narrow, malformed, layout="w
 
     diagnostic_rows = _diagnostic_rows(resource_diagnostics, malformed, term_width)
     diagnostic_rows.extend(_delivery_pending_rows(pending_delivery))
+    diagnostic_rows.extend(_scheduled_unattributed_rows(scheduled_unattributed))
     if diagnostic_rows:
         lines.append(None)
         lines.extend(diagnostic_rows)
@@ -5790,7 +5835,8 @@ def render_once(collect_all, hfilter, section, *, compute_hosts_refresh=None):
                              route_entities=snapshot.route_entities, observations=snapshot.observations,
                              resource_diagnostics=resource_diagnostics,
                              pending_delivery=snapshot.pending_delivery,
-                             display_snapshot=getattr(snapshot, "display_snapshot", None))
+                             display_snapshot=getattr(snapshot, "display_snapshot", None),
+                             scheduled_unattributed=getattr(snapshot, "scheduled_unattributed", None))
     finally:
         _GIT_TELEMETRY = previous_git_telemetry
     colored = bool(getattr(sys.stdout, "isatty", lambda: False)()) and not os.environ.get("NO_COLOR")
@@ -6608,7 +6654,8 @@ def _draw(stdscr, sessions, jobs, section, malformed, memory=None, live_order=No
                              resource_diagnostics=(snapshot.resource_diagnostics if snapshot
                                                    else resource_diagnostics),
                              pending_delivery=snapshot.pending_delivery if snapshot else None,
-                             display_snapshot=getattr(snapshot, "display_snapshot", None))
+                             display_snapshot=getattr(snapshot, "display_snapshot", None),
+                             scheduled_unattributed=getattr(snapshot, "scheduled_unattributed", None))
         _RELOAD_FRAME = lines
         _RELOAD_FRAME_AT = min(now, _COMPUTE_HOSTS_SET_AT) if _COMPUTE_HOSTS_SET_AT is not None else now
         _RELOAD_FRAME_COMPUTE_AT = _COMPUTE_HOSTS_SET_AT
@@ -6731,15 +6778,8 @@ def _configure_input(curses_mod, env):
     below.
 
     **Mouse reporting is enabled by default**; explicitly set non-`1` values keep opt-out.
-    TUI in two different terminals — under herdr (2026-07-01) and in a VS Code terminal
-    (2026-09-09). The second was measured while stuck: 0 CPU, zero read and write syscalls,
-    one thread, sleeping on the tty, and the terminal's own output queue empty, so it was
-    waiting for input rather than blocked writing. The user reported that it freezes on
-    clicking away to another window and that any keypress advances it exactly one frame,
-    which is what a half-assembled mouse/focus escape sequence does: ncurses holds for bytes
-    that never arrive and the next keystroke terminates the parse.
-
-    Earlier freeze reports came from incomplete mouse/focus sequences. The current default
+    Incomplete mouse or focus sequences can make ncurses wait for bytes that never arrive,
+    holding the frame loop until a later keystroke terminates the parse. The default
     keeps press-only mouse events. Both mouse modes bypass ncurses' blocking keypad
     sequence decoder and assemble keys and SGR packets incrementally; opt-out consumes
     mouse packets without dispatching them. PTY evidence records tested terminal limits.
@@ -6919,7 +6959,8 @@ def _explorer_handle(ch, mouse_event=None, size=None, snapshot=None):
                  "question_refs": _explorer_question_refs()}
         if key == "e" and state.view == "QUESTIONS":
             _EXPLORER_TEXT = bytearray()
-        if key == "end" and not note_editing and _EXPLORER_MODEL is not None and size is not None:
+        if (key == "end" and not note_editing and state.now_view is None
+                and _EXPLORER_MODEL is not None and size is not None):
             from .explorer.frame import measure_pane_max
             event["max_scroll"] = measure_pane_max(
                 _EXPLORER_MODEL, state, int(size[1]), int(size[0]))
@@ -7378,6 +7419,7 @@ def _loop(stdscr, collect_all, hfilter, section, interval):
                 if focus_changed:
                     _EXPLORER_RESULT = focus_result
                     _HIT_VALID = False
+                _explorer_accept_now_view(selection_feed.results.get("now"))
 
             question_editing = _explorer_text_input()
             if (ch in (ord("q"), ord("Q")) and not _explorer_searching()
@@ -7428,7 +7470,7 @@ def _loop(stdscr, collect_all, hfilter, section, interval):
                 if _EXPLORER_EARLIER:
                     _EXPLORER_EARLIER = False
                     if selection_feed is not None:
-                        selection_feed.pump.load_earlier()
+                        selection_feed.load_earlier()
                 if (ch in (ord("r"), ord("R")) and not _explorer_searching()
                         and not question_editing):
                     pump.request(force=True)

@@ -69,7 +69,8 @@ def producer_lifecycle_applies(route: Mapping[str, Any]) -> bool:
             return False
         _TOPOLOGY = importlib.util.module_from_spec(topology_spec)
         topology_spec.loader.exec_module(_TOPOLOGY)
-    capability, mode = route.get("capability"), route.get("capability_mode", "default")
+    capability = route.get("capability")
+    mode = _TOPOLOGY.current_mode(capability, route.get("capability_mode", "default"))
     registry = _TOPOLOGY.load_registry(Path(__file__).resolve().parents[1] / "capabilities" / "topologies.json")
     manifest = json.loads((Path(__file__).resolve().parents[1] / "harness-manifest.json").read_text(encoding="utf-8"))
     known = ((capability, mode) in _TOPOLOGY.recipe_keys(registry)
@@ -551,6 +552,16 @@ def _seal_owner_envelope(*, request: TerminalCommitRequest, route: Mapping[str, 
     return text
 
 
+def _leg_items(request, route, primary):
+    """What the items files beside the report and the current qa-stage evidence say about the leg's
+    `done_when` (route_plan.route_leg_items), or None; a read that fails only leaves it out."""
+    try:
+        import route_plan
+        return route_plan.route_leg_items(route, primary, jobs=request.jobs)
+    except Exception:  # noqa: BLE001 -- an unreadable items file leaves the summary as it was
+        return None
+
+
 def _seal_completion_summary(request, route, primary, slot, *, publication=None) -> None:
     """Write-once runtime close text beside the envelope (WORKFLOW §0.5); never fails the commit."""
     try:
@@ -558,7 +569,7 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
         if (slot / work_intent.SUMMARY_NAME).exists():
             return
         from dispatch_owner_input import completion_corrections
-        assessment = owner = None
+        assessment = owner = row = None
         if work_intent.requested_owner(route):
             # Only work that asked for an owner harness can differ from it; the owner row names
             # the harness and model that ran, and without it the summary omits that line.
@@ -587,35 +598,149 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                     assessment = "FAIL"
         except Exception:  # noqa: BLE001 -- an unreadable row only leaves the assessment unnamed
             assessment = None
+        import review_seen
         import unit_ephemeral
+        t = work_intent.ui_translator()
+        seen = (review_seen.summary_line(route, request.jobs, request.owner_attempt_id, t)
+                if route.get("capability") == "unit" else "")
         if unit_ephemeral.is_scratch_root(route.get("artifact_root")):
             # An ephemeral unit route: the answer itself is what the caller is given.
-            text = unit_ephemeral.answer_summary(route, primary, head=work_intent.ui_translator()("completion.head"))
+            text = unit_ephemeral.answer_summary(route, primary, head=t("completion.head"), seen=seen)
         else:
+            from dispatch_replacement import unchanged_failure_continuation
+            continuation = unchanged_failure_continuation(request.jobs, route=route)
             text = work_intent.completion_summary(route, primary, route_file=request.route_file,
                                                   cost=_completion_cost(request, route),
                                                   corrections=completion_corrections(request.jobs, request.owner_attempt_id),
                                                   assessment=assessment, publication=publication, owner=owner,
-                                                  tier_notes=_tier_notes(request, route))
+                                                  closed_before=any(slot.parent.glob("*/" + work_intent.SUMMARY_NAME)),
+                                                  tier_notes=_tier_notes(request, route),
+                                                  same_model=_same_model_reviews(request, route),
+                                                  leg_items=_leg_items(request, route, primary), seen=seen,
+                                                  review=(None if assessment == "FAIL"
+                                                          else _review_need(request, route, row)),
+                                                  correction=_correction(request, route),
+                                                  continued_failure=bool(continuation and continuation['state'] == 'started'))
         if text:
             _write_exclusive(slot / work_intent.SUMMARY_NAME, text.encode())
     except Exception:  # noqa: BLE001 -- an existing or unrenderable summary keeps the delivery as it was
         return
 
 
-def _tier_notes(request, route) -> list:
-    """Each stage of this route the person selected at `top` that ran below it, from the route's registry
-    rows and its degradation ledger (`model_profile.top_stage_tier_notes`); [] when unreadable."""
+def _review_need(request, route, owner) -> Optional[dict]:
+    """What the close says about an independent review of code this work committed: `{"passed": True}` when the
+    route's own implementation reviews passed, else the product `lines` it changed and the recorded tier
+    (`profile`) of the owner that made them alone on that tier's own model. Where a review started beside the
+    work already passed on this branch, `lines` are those changed after the commit it saw (`since_pass`). None
+    when there is no such commit or a fact cannot be read."""
     try:
-        from model_profile import top_stage_selected, top_stage_tier_notes
-        if not any(top_stage_selected(node) for node in route.get("nodes") or ()):
+        from capability_route_close import outcome_path
+        from route_form import one_shot_owner
+        outcome = json.loads(outcome_path(request.route_file).read_text(encoding="utf-8"))
+        head = outcome.get("head_commit")
+        if route.get("capability") != "autopilot-code" or not head or head == route.get("source_commit"):
+            return None
+        from review_source_subject import is_implementation_review
+        reviews = [node["id"] for node in route.get("nodes") or () if is_implementation_review(route, node)]
+        if reviews and _reviews_passed(request.jobs, outcome.get("review_independence") or {}, reviews):
+            return {"passed": True}
+        import deliverables
+        common = route["source_repository"]["git_common_dir"]["path"]
+        lines = deliverables.product_lines(common, head)
+        if lines is None:
+            return None
+        owner = owner or {}
+        # A model the person pinned (`--pin owner=<harness>:<model>`) runs under the tier's name without being it.
+        made_at_tier = (not reviews and one_shot_owner(route)
+                        and not str(owner.get("model_source") or "").startswith("pin"))
+        need = {"lines": lines, "profile": owner.get("model_profile") if made_at_tier else None}
+        import work_intent
+        since = None if work_intent.review_free(need) else _lines_since_pass(request, route, common, head)
+        return need if since is None or since >= lines else {**need, "lines": since, "since_pass": True}
+    except Exception:  # noqa: BLE001 -- what cannot be read adds no line and never holds the close back
+        return None
+
+
+def _lines_since_pass(request, route, common, head) -> Optional[int]:
+    """Product lines changed after the commit the newest passing review of this branch saw, or None."""
+    try:
+        import deliverables
+        import review_seen
+        passed = review_seen.last_passed(request.jobs, route["artifact_root"], route["cwd"], head,
+                                         deliverables.default_branch(common))
+        return deliverables.product_lines(common, head, since=passed["commit"]) if passed else None
+    except Exception:  # noqa: BLE001 -- an unread review leaves the count of the whole branch
+        return None
+
+
+def _reviews_passed(jobs, seen, nodes) -> bool:
+    """Every one of these review nodes closed on an independent reviewer whose own verdict was PASS. A marker
+    alone does not say so: an owner may close the node over a FAIL, or name a reviewer that found something."""
+    from dispatch_completion_join import exact_attempt_row
+    return all((seen.get(node) or {}).get("review_independence") == "independent"
+               and verdict_pass(exact_attempt_row(Path(jobs), seen[node]["reviewer_identity"]).metadata)
+               for node in nodes)
+
+
+def _correction(request, route) -> str:
+    """The command that gives this same work a fix, as a start receipt prints it; "" when it takes none."""
+    try:
+        from parent_next_directive import correction_command
+        from work_start import takes_correction
+        return (correction_command(request.owner_attempt_id, request.jobs, agent_home=Path(__file__).resolve().parents[1])
+                if takes_correction(route) else "")
+    except Exception:  # noqa: BLE001 -- the summary is the same without the line
+        return ""
+
+
+def _tier_notes(request, route) -> list:
+    """Each stage of this route selected at `top` that ran below it, from the route's registry rows and
+    its degradation ledger (`model_profile.top_stage_tier_notes`), and each review leg that turned off
+    its named tier (`lowered_review_notes`); [] when unreadable."""
+    try:
+        from model_profile import (lowered_review_notes, named_review_nodes, top_stage_selected,
+                                   top_stage_tier_notes)
+        if not named_review_nodes(route) and not any(top_stage_selected(node) for node in route.get("nodes") or ()):
             return []
         from dispatch_degradation import route_rows
         from dispatch_registry_cache import registry_view
         records = registry_view(Path(request.jobs)).completion_related(
             request.owner_attempt_id, str(route.get("route_id") or ""), str(route.get("route_hash") or ""))
-        return top_stage_tier_notes(route, rows=[record.completion_metadata() for record in records],
-                                    degradations=route_rows(route.get("route_id"), jobs=request.jobs))
+        rows = [record.completion_metadata() for record in records]
+        return (top_stage_tier_notes(route, rows=rows,
+                                     degradations=route_rows(route.get("route_id"), jobs=request.jobs))
+                + lowered_review_notes(route, rows=rows))
+    except Exception:  # noqa: BLE001 -- an unreadable record leaves the summary without the line
+        return []
+
+
+def _same_model_reviews(request, route) -> list:
+    """`[(node, model, status)]` for each review leg of this route whose latest run judged with its
+    producer's model: `same-model` (the launcher looked and no other model was usable),
+    `same-model-selected` (the person's tier or model) or `same-model-unchecked` (it ran so without
+    that search); [] when unreadable."""
+    try:
+        from dispatch_registry_cache import registry_view
+        import review_round_cap as ROUND
+        records = registry_view(Path(request.jobs)).completion_related(
+            request.owner_attempt_id, str(route.get("route_id") or ""), str(route.get("route_hash") or ""))
+        latest = {}
+        for record in records:
+            meta = record.completion_metadata()
+            if meta.get("route_node") and meta.get("launch_started") == "1":
+                latest[meta["route_node"]] = (record, meta)
+        notes = []
+        for node, (record, meta) in latest.items():
+            if meta.get("model_diversity") not in ("same-model", "same-model-selected", "same-model-unchecked"):
+                continue
+            try:
+                judged = ROUND.classify_round_row(
+                    record.status, meta, worker_type=meta.get("worker_type") or "review") == "verdict"
+            except Exception:  # noqa: BLE001 -- this candidate alone stays unnamed
+                judged = False
+            if judged:
+                notes.append((node, str(meta.get("model") or "-"), meta["model_diversity"]))
+        return notes
     except Exception:  # noqa: BLE001 -- an unreadable record leaves the summary without the line
         return []
 
@@ -638,7 +763,7 @@ def _completion_cost(request, route, *, now=None) -> dict[str, Any]:
     log reports none is counted as unknown, never estimated; one whose started turn or step
     never reported counts as `partial`, and the total is then a lower bound."""
     cost: dict[str, Any] = {"elapsed_seconds": None, "tokens": None, "sessions": 0, "unknown": 0,
-                            "partial": 0}
+                            "partial": 0, "turns": 0}
     try:
         from dispatch_registry_cache import registry_view
         records = registry_view(Path(request.jobs)).completion_related(
@@ -683,6 +808,11 @@ def _completion_cost(request, route, *, now=None) -> dict[str, Any]:
             total = (total or 0) + tokens
             cost["partial"] += 0 if complete else 1
     cost["tokens"] = total
+    # This work's owner turns among the counted attempts (a correction's replacement owner is
+    # another turn; its workers and retries of a turn are not): derived here, stored nowhere new.
+    owners = {attempt for attempt, metadata in latest.items()
+              if metadata.get("worker_type") == "owner" or attempt == request.owner_attempt_id}
+    cost["turns"] = len(owners) if owners else (1 if latest else 0)
     return cost
 
 
@@ -1420,8 +1550,12 @@ def _related_route_identity(metadata, route):
     return True
 
 
-def _prove_route_children(request, route, gates, *, registry_rows=None):
-    """Use the shared attempt policy for initial closure and every replay."""
+def _prove_route_children(request, route, gates, *, registry_rows=None, settled=False):
+    """Use the shared attempt policy for initial closure and every replay.
+
+    `settled` reads work whose owner envelope is sealed. The settlement proved every process stopped
+    before it sealed and its claim fences later starts, so only the registry rows are read: measured
+    again, an old row can only lose the evidence of a stop that already happened."""
     from route_authority import decide_continuation
     related = []
     seen_attempts = set()
@@ -1475,7 +1609,9 @@ def _prove_route_children(request, route, gates, *, registry_rows=None):
         for status, meta, fields in related:
             never_started = status == "done" and dispatch_contract.attempt_row_never_started(fields)
             process = None
-            if not never_started:
+            if settled:
+                process = dispatch_contract.ProcessQuiescence("quiescent", "settled-at-seal")
+            elif not never_started:
                 if not scan_scope_open:
                     stack.enter_context(dispatch_contract.process_table_scan_scope())
                     scan_scope_open = True
@@ -1557,7 +1693,7 @@ def _settled_gate_rows(route_module, route, request, gates, *, historical=False,
     can report an evidence edit or missing report after settlement, so sealed
     replay rebuilds worker rows from the exact marker bytes and owner rows from
     the matching recorded outcome. It never invents a worker marker for an
-    owner, and callers still prove children and current execution cleanup.
+    owner, and callers still prove the related rows.
     """
     nodes = {node.get("id"): node for node in route.get("nodes", []) if isinstance(node, dict)}
     try:
@@ -1925,7 +2061,7 @@ def settle_terminal_commit(request: TerminalCommitRequest, services: Any = None)
                                        {"producer": "not-applicable"})
         if state.get("state") in {"producer-finalized", "not-applicable"}:
             if production_services:
-                _verify_settled_outputs(request, route, commit_id, binding_value)
+                _verify_settled_outputs(request, route, commit_id, binding_value, gates)
             envelope = services.seal_envelope(request=request, route=route, commit_id=commit_id,
                                                gates=gates, binding=binding_value, slot=path.parent,
                                                terminal_nodes=terminal_nodes)
@@ -1938,7 +2074,7 @@ def settle_terminal_commit(request: TerminalCommitRequest, services: Any = None)
             return _completed_result(request, services, route, binding_value, terminal_nodes, envelope)
         if state.get("state") == "owner-envelope-sealed":
             if production_services:
-                _verify_settled_outputs(request, route, commit_id, binding_value, historical=True)
+                _verify_settled_outputs(request, route, commit_id, binding_value, gates, historical=True)
             try:
                 envelope_text, after_seal = _sealed_owner_envelope(request, commit_id)
             except TerminalCommitError as exc:
@@ -2029,13 +2165,17 @@ def _read_sealed_owner_envelope(request, commit_id):
     return _sealed_owner_envelope(request, commit_id)[0]
 
 
-def _verify_settled_outputs(request, route, commit_id, binding, *, historical=False):
+def _verify_settled_outputs(request, route, commit_id, binding, gates, *, historical=False):
+    """The closure is this settlement's own: it names the settlement, or its parent closed and sealed
+    these same results first and the closure stays as it was sealed."""
+    from capability_route_close import closes_same_results
     outcome = json.loads(_route_module().outcome_path(request.route_file).read_text())
-    if (outcome.get("terminal_commit_id") != commit_id
-            or outcome.get("terminal_gate_proven") is not True
+    if (outcome.get("terminal_gate_proven") is not True
             or outcome.get("route_id") != route["route_id"]
             or outcome.get("route_hash") != route["route_hash"]
-            or outcome.get("terminal_owner_attempt_id") != request.owner_attempt_id):
+            or not (outcome.get("terminal_commit_id") == commit_id
+                    and outcome.get("terminal_owner_attempt_id") == request.owner_attempt_id
+                    or closes_same_results(outcome, gates, terminal_marker_digest(list(gates.values()))))):
         raise TerminalCommitError("transaction-conflict", "settled-outcome-mismatch")
     if binding is not None:
         import artifact_producer
@@ -2433,11 +2573,11 @@ def _observe_settled_transaction(request, state, *, selected_registry_rows=None,
             or (claim.get("proof") or {}).get("terminal_commit_id") != commit_id):
         raise TerminalCommitError("transaction-conflict", "historical-terminal-identity")
     children = _prove_route_children(
-        request, route, gates, registry_rows=selected_registry_rows)
+        request, route, gates, registry_rows=selected_registry_rows, settled=True)
     if children.status != "proved":
         raise TerminalCommitError(children.reason or "child-not-quiescent", children.detail or "")
     value = binding.binding if binding else None
-    _verify_settled_outputs(request, route, commit_id, value, historical=True)
+    _verify_settled_outputs(request, route, commit_id, value, gates, historical=True)
     envelope = _read_sealed_owner_envelope(request, commit_id)
     publication = _publication_observation(request, route, value) if publication else None
     goal_path = campaign_goal_path(request)
@@ -2520,8 +2660,37 @@ def _owner_completion_state_scoped(jobs, status, metadata, *, selected_registry_
         facts["commit_exists"] = path.exists()
         if facts["commit_exists"]:
             state = json.loads(path.read_text())
+            if not isinstance(state, dict):
+                raise ValueError("terminal-checkpoint-invalid")
             facts["checkpoint"] = state.get("state")
-            if facts["checkpoint"] == "route-closed":
+            if facts["checkpoint"] == "claimed":
+                from capability_route_close import _outcome_replay_matches, closes_same_results
+                from dispatch_notice_state import closed_outcome
+                route = json.loads(request.route_file.read_text())
+                outcome = closed_outcome(request.route_file, route)
+                if outcome:
+                    if type(outcome.get("terminal_gate_proven")) is not bool:
+                        raise ValueError("route-close-outcome-invalid")
+                    if "terminal_owner_attempt_id" in outcome:
+                        owner = _component(outcome["terminal_owner_attempt_id"], "owner")
+                        if owner == "-":
+                            raise ValueError("route-close-outcome-invalid")
+                    for key in ("terminal_commit_id", "terminal_marker_digest", "producer_binding_digest"):
+                        if key in outcome and not re.fullmatch(r"sha256:[0-9a-f]{64}", outcome[key]):
+                            raise ValueError("route-close-outcome-invalid")
+                    identity = dict(route_id=route["route_id"], route_hash=route["route_hash"],
+                                    owner_attempt_id=request.owner_attempt_id)
+                    marker, binding = state["terminal_marker_digest"], state["producer_binding_digest"]
+                    commit = terminal_commit_id(**identity, marker_digest=marker, producer_digest=binding)
+                    if state["terminal_commit_id"] != commit:
+                        raise ValueError("terminal-checkpoint-binding-mismatch")
+                    facts["claimed_close_conflict"] = not _outcome_replay_matches(
+                        outcome, **identity, terminal_commit_id=commit,
+                        terminal_marker_digest=marker, producer_binding_digest=binding,
+                        allow_partial_history=True) and not closes_same_results(
+                            outcome, _route_module().terminal_gate_observation(
+                                route, jobs=request.jobs, exact_terminal=True), marker)
+            elif facts["checkpoint"] == "route-closed":
                 # A deterministic finalize refusal whose recorded lineage
                 # evidence still holds is a proven-permanent block: the same
                 # settle would produce the same refusal.

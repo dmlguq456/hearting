@@ -41,7 +41,7 @@ UNITS = HERE.parent / "roles" / "units"
 # The units whose head names a default field (design 5): only where the field is clear.
 FIELD_HEADS = {
     "dev/backend": "code", "dev/frontend": "code", "dev/new-lib": "code", "dev/refactor": "code",
-    "qa/code-review": "code", "qa/security-review": "code", "qa/ml-debug": "lab",
+    "qa/code-review": "code", "qa/root-cause": "code", "qa/security-review": "code", "qa/ml-debug": "lab",
     "design/critic": "design", "design/maker": "design", "design/verifier": "design",
     "editorial/polish": "docs", "editorial/review": "docs", "editorial/translate": "docs",
     "research/research-survey": "research",
@@ -107,6 +107,18 @@ class UnitComposeTest(F.FramedBase):
         arguments.update(kw)
         return R.compose_route(**arguments)
 
+    def test_a_review_seals_the_commit_its_brief_names_beside_the_folders_tip(self):
+        tip = R._git_commit(R.ROOT)
+        brief = {"text": f"PR #12(head `{tip[:9]}`)를 본다", "owner_harness": None}
+        for unit in ("qa/code-review", "qa/test"):
+            with self.subTest(unit):
+                route = self.unit(unit, field="code", work_request=brief)
+                self.assertEqual((route["seen"]["commit"], route["source_commit"]), (tip, tip))
+                self.assertEqual(route["route_hash"], R.route_hash(route))
+                R.verify_route(route, R.ROOT)
+        self.assertNotIn("seen", self.unit("qa/root-cause", work_request=brief))
+        self.assertNotIn("seen", self.unit("qa/code-review", work_request={**brief, "text": "head 0123abcdef9"}))
+
     def sealed(self, route):
         """What a reader of the route file sees: the verifier accepts it."""
         return R.verify_route(json.loads(json.dumps(route)), R.ROOT)
@@ -127,6 +139,19 @@ class UnitComposeTest(F.FramedBase):
         self.assertNotIn("owner", [n.get("worker_type") for n in route["nodes"]])
         self.assertEqual(route["workflow_contract"]["terminal_nodes"], ["unit"])
         self.sealed(route)
+
+    def test_verify_rejects_a_hand_built_leg_naming_a_unit_that_may_not_start(self):
+        # The leg template is built from the unit head itself, so matching it
+        # cannot catch a hand-made route file naming a unit that is neither
+        # read-only nor writes-its-own-folder; verify re-checks the head.
+        route = self.unit("qa/code-review")
+        forged = json.loads(json.dumps(route))
+        node, = forged["nodes"]
+        node["unit"], node["role"], node["worker_type"] = "dev/backend", "fast implementer", "stage"
+        forged["route_hash"] = R.route_hash(forged)
+        forged["route_id"] = "rt-" + forged["route_hash"].split(":", 1)[1][:16]
+        with self.assertRaisesRegex(ValueError, "unit node axes mismatch"):
+            R.verify_route(forged, R.ROOT)
 
     def test_a_unit_with_a_field_records_it_as_explicit(self):
         route = self.unit("qa/test", field="code")
@@ -221,6 +246,24 @@ class UnitComposeTest(F.FramedBase):
         for unit in ("qa/no-such", "code-review", "_kernel/owner", "../x/y"):
             with self.subTest(unit=unit), self.assertRaisesRegex(ValueError, r"^compose-unit-unknown:.* \(units: .*qa/code-review"):
                 self.unit(unit)
+
+    def test_a_unit_route_refuses_an_owner_pin_and_points_at_the_worker_pin(self):
+        # `--owner H` seals as an owner pin, but a unit route has no owner: its one leg is a worker, so the
+        # pin would never reach the run. Refuse it by name and name the worker pin that means the same thing.
+        for pin, target in (({"harness": "codex", "model": None, "effort": None}, "codex"),
+                            ({"harness": "opencode", "model": "opencode/x", "effort": "max"},
+                             "opencode:opencode/x@max")):
+            with self.subTest(pin=pin), self.assertRaises(ValueError) as refused:
+                self.unit("qa/code-review", selection_pins={"owner": pin})
+            self.assertEqual(str(refused.exception),
+                             f"compose-unit-conflict:--owner {pin['harness']} (a unit route has no owner; "
+                             f"pin the worker instead: --pin worker={target})")
+        # The worker pin is the statement that reaches a unit leg: it composes and seals unchanged.
+        worker = {"harness": "codex", "model": None, "effort": None}
+        route = self.unit("qa/code-review", selection_pins={"worker": worker})
+        self.assertEqual(route["selection_pins"]["worker"], worker)
+        self.assertNotIn("owner", route["selection_pins"])
+        self.sealed(route)
 
     def test_arguments_that_contradict_the_kind_are_refused_by_name(self):
         for kwargs, needle in (({"capability": "autopilot-code"}, "--capability autopilot-code"),
@@ -413,11 +456,21 @@ class UnitCliTest(F.FramedBase):
                               (["--capability", "autopilot-code", "--shape", "staged", "--intensity", "quick", "--explain"],
                                "capability-route: compose-shape-intensity-mismatch:staged (allowed:"),
                               (["--unit", "qa/code-review", "--capability", "autopilot-code", "--explain"],
-                               "capability-route: compose-unit-conflict:--capability autopilot-code")):
+                               "capability-route: compose-unit-conflict:--capability autopilot-code"),
+                               (["--unit", "qa/code-review", "--owner", "codex", "--explain"],
+                                "capability-route: compose-unit-conflict:--owner codex (a unit route has no owner; "
+                                "pin the worker instead: --pin worker=codex)")):
             with self.subTest(extra=extra):
                 refused = self.run_cli(*extra)
                 self.assertEqual(refused.returncode, 64, refused.stderr)
                 self.assertIn(needle, refused.stderr)
+        # The worker pin reaches a unit leg, and `--owner` keeps its meaning on a shape that has an owner
+        # (team's is sealed in route_selection_pins.test.py: a staged route keeps its --owner pin).
+        for extra in (["--unit", "qa/code-review", "--pin", "worker=codex", "--explain"],
+                      ["--capability", "autopilot-code", "--shape", "solo", "--owner", "codex", "--explain"]):
+            with self.subTest(extra=extra):
+                opened = self.run_cli(*extra)
+                self.assertEqual(opened.returncode, 0, opened.stderr)
         for extra, shown in ((["--unit", "general/explore", "--explain"], "\n  field other (preset)\n"),
                              (["--unit", "general/explore", "--field", "research", "--explain"], "\n  field research (explicit)\n"),
                              (["--unit", "general/explore", "--profile", "deep", "--explain"], "\n  field other (preset)\n")):

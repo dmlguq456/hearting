@@ -74,6 +74,21 @@ class Split(unittest.TestCase):
         self.addCleanup(agents.stop)
         self.children = {}
         self.addCleanup(self._reap)
+        self.herdr_sends()                  # a number pass redraws headers: never through a real herdr
+
+    def herdr_sends(self):
+        """A stand-in `herdr` first on PATH that records the metadata Fleet sends."""
+        fake = self.root / "fakebin"
+        fake.mkdir(exist_ok=True)
+        log = self.root / "herdr-calls.jsonl"
+        (fake / "herdr").write_text("#!/bin/sh\n%s -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \"$@\" >> %s\n"
+                                    % (sys.executable, log))
+        (fake / "herdr").chmod(0o755)
+        patch = mock.patch.dict(os.environ, {"PATH": "%s:%s" % (fake, os.environ.get("PATH", ""))})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return lambda: [call for call in (json.loads(line) for line in log.read_text().splitlines())
+                        if call[:2] == ["pane", "report-metadata"]] if log.exists() else []
 
     def _reap(self):
         for child in self.children.values():
@@ -426,26 +441,11 @@ class ParkedFleetRow(Split):
         self.assertEqual(session_tags.assigned_tag("claude", OLD), window_tag)   # the window's own number, back
         self.assertEqual(list(herdr_projection._tag_metadata_targets(returned)), [((PANE, "claude", OLD), None)])
 
-    def herdr_sends(self):
-        """A stand-in `herdr` first on PATH that records the metadata Fleet sends."""
-        fake = self.root / "fakebin"
-        fake.mkdir(exist_ok=True)
-        log = self.root / "herdr-calls.jsonl"
-        (fake / "herdr").write_text("#!/bin/sh\n%s -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \"$@\" >> %s\n"
-                                    % (sys.executable, log))
-        (fake / "herdr").chmod(0o755)
-        patch = mock.patch.dict(os.environ, {"PATH": "%s:%s" % (fake, os.environ.get("PATH", ""))})
-        patch.start()
-        self.addCleanup(patch.stop)
-        return lambda: [call for call in (json.loads(line) for line in log.read_text().splitlines())
-                        if call[:2] == ["pane", "report-metadata"]] if log.exists() else []
-
     def send_pass(self, sessions, sent, *, echo=True):
-        """One Fleet pass that ends with the product's own header send; herdr then holds what it was
-        sent (``echo``) or keeps reporting the title it had. The number of headers sent."""
-        _, returned = self.number_pass(sessions)
+        """One Fleet pass; its number assignment ends with the product's own header send. Herdr then
+        holds what it was sent (``echo``) or keeps reporting the title it had. The number of headers sent."""
         before = len(sent())
-        herdr_projection.refresh_observed_tag_metadata(returned)
+        self.number_pass(sessions)
         calls = sent()[before:]
         if calls and echo:
             last = calls[-1]
@@ -507,6 +507,31 @@ class ParkedFleetRow(Split):
         # A new title of the held session is a new header: sent once again.
         titles.write(NEW, "the conversation, renamed", now=time.time() + 5)
         self.assertEqual([pass_keeping_the_title() for _ in range(2)], [1, 0])
+
+    def test_a_settled_held_header_is_not_computed_again(self):
+        # Review 12-09: every full collection looks at the linked window's pane now. While its
+        # number, sessions, title and answer wait stay the same, a pass runs no formatter and no
+        # steward judgment for it; a new title of the held session is computed and sent once.
+        sent = self.herdr_sends()
+        self.split(parked=False)
+        titles.write(NEW, "the conversation goes on", now=time.time())
+        session_tags.assign_observed("claude", OLD, pane_id=PANE, pid=self.children["viewer"].pid,
+                                     proc_start=sr._proc_start(self.children["viewer"].pid))
+        self.agents = [self.window_header()]
+        self.park()
+        self.assertEqual(self.send_pass(self.rows(), sent), 1)   # the held session's header
+        self.assertEqual(self.send_pass(self.rows(), sent), 0)   # settled; its inputs remembered
+        with mock.patch.object(herdr_projection, "_formatter_overrides",
+                               wraps=herdr_projection._formatter_overrides) as formatter, \
+                mock.patch.object(herdr_projection, "is_steward", wraps=herdr_projection.is_steward) as steward:
+            self.assertEqual([self.send_pass(self.rows(), sent) for _ in range(3)], [0, 0, 0])
+            self.assertEqual((formatter.call_count, steward.call_count), (0, 0))
+            titles.write(NEW, "the conversation, renamed", now=time.time() + 5)
+            self.assertEqual(self.send_pass(self.rows(), sent), 1)
+            self.assertIn("the conversation, renamed", self.agents[0]["title"])
+            computed = formatter.call_count
+            self.assertEqual([self.send_pass(self.rows(), sent) for _ in range(2)], [0, 0])
+            self.assertEqual(formatter.call_count, computed)
 
     # --- the pane proof reads the same module ----------------------------------------------
     def test_pane_proof_withdraws_on_one_fact(self):

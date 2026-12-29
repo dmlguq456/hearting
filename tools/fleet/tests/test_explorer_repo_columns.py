@@ -39,7 +39,8 @@ def _pane_rows(frame, cols):
 
 
 def _cell_column(frame, y, glyph):
-    return next(index for index, cell in enumerate(frame.cells[y]) if cell[0] == glyph)
+    """The glyph's first column in the pane (the session tree beside it has brackets of its own)."""
+    return next(index for index, cell in enumerate(frame.cells[y]) if index >= 34 and cell[0] == glyph)
 
 
 class RepoColumnTests(unittest.TestCase):

@@ -72,6 +72,13 @@ Code 작업자에만 적용됩니다. Codex 작업자는 Codex의 `workspace-wri
 선택 사항: `hearting view`로 로컬 뷰어를 열고 Ctrl-C로 끕니다. 실행 중에는 `hearting open`이 URL도 보여 줍니다.
 기본 포트는 8765이고, 포트가 사용 중이면 `hearting view --port 0`으로 빈 포트를
 쓰거나 `--port 8766`으로 직접 고릅니다.
+에이전트가 만든 HTML 페이지(시안, 분석 페이지)는 `hearting show`로 받습니다.
+`~/.config/hearting/show.json`에 노트북이 적혀 있으면 노트북 사본과 거기서 열리는 링크가
+옵니다. 사용자 미리보기 서버의 고정 주소는 그 서버 화면에서만 열립니다
+(`hearting show --status`). 하팅이 사용자 자신의 맥 · 윈도우 PC에서 돌면 그 주소가
+곧 링크이고 복사는 하지 않습니다. 복사할 때마다 사본 옆 목록 한 장
+(`<노트북 폴더>/index.html`)도 새로 써지니, 이 한 장을 열어 두고 새로고침하면 모든
+전달을 찾을 수 있습니다. `hearting show --status`가 브라우저에서 열렸는지 알려 줍니다.
 
 계획이 필요한 일은 회차(cycle) 폴더 `campaigns/<campaign>/<cycle>/artifacts/`
 하나를 씁니다. 안에는 `plans/`(계획, 체크리스트, 개발·시험 로그, 근거, 최종
@@ -94,7 +101,9 @@ campaign의 하루 일지(`journals/YYYY-MM-DD.md`)에 모입니다.
 
 Python 3.11 이상과 그 인터프리터용 PyYAML(`python3 -m pip install --user pyyaml`
 또는 `python3-yaml` 같은 OS 패키지)이 필요합니다. `python3`가 3.11보다 낮으면
-설치기가 분명한 메시지와 함께 멈춥니다. PyYAML은 설치하지 않으며, 빠져 있으면
+설치기가 분명한 메시지와 함께 멈춥니다. 설치한 뒤에는 PATH의 첫 `python3`가 더 낮아도
+`hearting`과 훅이 다른 자리의 3.11 이상을 찾아 쓰고, 없으면 그 까닭을 한 줄로 알려
+줍니다. PyYAML은 설치하지 않으며, 빠져 있으면
 `hearting runtime doctor`가 알려 줍니다. PyYAML이 없으면 계획 단계로 시작하는 일은
 계획 전에 멈추고, 한 번에 끝나는 direct 수정은 그대로 돕니다.
 

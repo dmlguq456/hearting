@@ -273,6 +273,14 @@ def _edit_targets(tool: str, args: dict, payload: dict) -> list[str]:
     return []
 
 
+def write_targets(tool: str, args):
+    """The paths one native file-write tool call names, as given (``[]`` when it names none);
+    None for any other tool. Shell commands are never read for paths."""
+    if not isinstance(tool, str) or not (tool in _EDIT_TOOLS or tool in _PATCH_TOOLS or "apply_patch" in tool):
+        return None
+    return [target for target in _edit_targets(tool, args if isinstance(args, dict) else {}, args) if target]
+
+
 # ----------------------------------------------------------------------- shell
 
 
@@ -505,8 +513,8 @@ def refusal(root: str, top: Path, kind: str, target: str, env) -> str:
     return (f"hearting: this session has no route for {root} yet (core/WORKFLOW.md §0.4). "
             f"For one atomic, reversible inline change, run this once, then retry:\n{command}\n"
             f"{task_guidance} Replace <field> with the work's field, e.g. code or docs "
-            "(compose names the others; admin and other also need --capability). "
-            "For other new work, open --shape solo|team --capability <kind> when the direction is clear; otherwise omit --shape "
+            "(compose names the others; other also needs --capability). "
+            "For other new work, open --shape solo --capability <kind>, one per goal, when the direction is clear; otherwise omit --shape "
             "and use compose --start --prompt-file <task>, and the frame decides the route. "
             "Follow an already-decided frame or person-specified route under core/WORKFLOW.md §0.2.1. "
             "To continue a route you already have: capability-route.py start --route <route-file>.")

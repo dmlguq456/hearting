@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -268,7 +269,7 @@ class CompletionMarkerTest(unittest.TestCase):
         return subprocess.run(command, text=True, capture_output=True, env=self.base_env())
 
     def revise(self, route_path, node_id, evidence_path, *, basis, answers=None, direction=None,
-               reason=None, jobs=None, author_attempt_id="att-revise-fixture"):
+               reason=None, jobs=None, author_attempt_id="att-revise-fixture", in_process=False):
         command = [sys.executable, str(ROOT / "utilities/capability-route.py"), "revise",
                    "--route", str(route_path), "--node", node_id, "--evidence", str(evidence_path),
                    "--basis", basis, "--author-attempt-id", author_attempt_id]
@@ -276,6 +277,16 @@ class CompletionMarkerTest(unittest.TestCase):
         if direction: command += ["--direction", direction]
         if reason: command += ["--reason", reason]
         if jobs is not None: command += ["--jobs", str(jobs)]
+        if in_process:
+            # The same command line without a new interpreter; main() exits non-zero on a refusal.
+            out, code = io.StringIO(), 0
+            with mock.patch.dict(os.environ, self.base_env(), clear=True), \
+                    mock.patch.object(sys, "argv", command[1:]), contextlib.redirect_stdout(out):
+                try:
+                    ROUTE.main()
+                except SystemExit as exc:
+                    code = exc.code or 0
+            return SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr="")
         return subprocess.run(command, text=True, capture_output=True, env=self.base_env())
 
     def registered_axes(self):
@@ -509,6 +520,8 @@ class CompletionMarkerTest(unittest.TestCase):
             result = self.revise(
                 route_path, "plan", evidence, basis="user-direction",
                 direction=f"long-chain-{sequence}",
+                # The chain's length is the subject: only its ends start their own process.
+                in_process=2 < sequence < 130,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         canonical_dir = self.stable_dispatch / "completion" / route["route_id"]
@@ -733,7 +746,7 @@ class CompletionMarkerTest(unittest.TestCase):
         return route, route_path, evidence, marker_path
 
     def _consumed_incident_route(self, name, *, registered_after_observation=True):
-        """SR_ModelA rt-a2361c0d97558824 shape, through the real writers: `plan`
+        """The route shape through the real writers: `plan`
         completes, its evidence is edited and that edit is observed, then
         `plan-check` and `execute` register and complete on the edited plan."""
         from datetime import datetime, timezone
@@ -750,7 +763,7 @@ class CompletionMarkerTest(unittest.TestCase):
                     if registered_after_observation else "2026-07-19T00:00:00Z")
         review = evidence.parent / "_internal" / "plan_reviews" / "round_1.md"
         review.parent.mkdir(parents=True, exist_ok=True)
-        review.write_text("plan-check passes the amended plan\n", encoding="utf-8")
+        review.write_text("## Verdict: PASS\n\nplan-check passes the amended plan\n", encoding="utf-8")
         self.write_row("open", "plan-check-r1", "att-consumed-pc", "worker_type=review",
                        node_id="plan-check", ts=launched)
         ROUTE.complete_node(route, nodes["plan-check"], "plan-check", review, self.jobs, "att-consumed-pc")
@@ -809,7 +822,7 @@ class CompletionMarkerTest(unittest.TestCase):
             launched = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             review = evidence.parent / "_internal" / "plan_reviews" / "round_1.md"
             review.parent.mkdir(parents=True, exist_ok=True)
-            review.write_text("plan-check consumes B\n", encoding="utf-8")
+            review.write_text("## Verdict: PASS\n\nplan-check consumes B\n", encoding="utf-8")
             self.write_row("open", "plan-check-r1", "att-auto-consumed-pc",
                            "worker_type=review", node_id="plan-check", ts=launched)
             ROUTE.complete_node(route, nodes["plan-check"], "plan-check", review,
@@ -898,7 +911,7 @@ class CompletionMarkerTest(unittest.TestCase):
                 attempt_id = f"att-source-consumer-{node_id}"
                 evidence = _plan_evidence.parent / "_internal" / "source-revision" / f"{node_id}.md"
                 evidence.parent.mkdir(parents=True, exist_ok=True)
-                evidence.write_text(f"{node_id} consumed the current source\n", encoding="utf-8")
+                evidence.write_text(f"## Verdict: PASS\n\n{node_id} consumed the current source\n", encoding="utf-8")
                 self.write_source_bound_row("open", node_id, attempt_id,
                                            node_id=node_id, ts=launched)
                 result = self.complete(route_path, node_id, evidence,
@@ -2090,7 +2103,9 @@ class CompletionMarkerTest(unittest.TestCase):
                         "registered_worker": False, "fallback_hop": "inline",
                     },
                 )
-        attempts = (f"att-scope89-{name}-r1", f"att-scope89-{name}-r2")
+        # Review convergence: two blocking rounds without a review-ledger leave one last check, so the
+        # list ends (and owner-closure opens) when that third, last check blocks too.
+        attempts = (f"att-scope89-{name}-r1", f"att-scope89-{name}-r2", f"att-scope89-{name}-r3")
         reviews = tuple(self.review_blocking_row(
             attempt, round_no, directory=source_output, node_id=node_id, source_bound=True,
         ) for round_no, attempt in enumerate(attempts, 1))
@@ -2176,7 +2191,7 @@ class CompletionMarkerTest(unittest.TestCase):
                     for attempt, review in zip(attempts, reviews)
                 ]
                 self.assertEqual(proof["reviews"], expected_reviews)
-                self.assertEqual(proof["rounds"], 2)
+                self.assertEqual(proof["rounds"], 3)
                 self.assertEqual(proof["source_attempt_id"], attempts[-1])
 
                 marker_path = ROUTE.completion_dir(route["route_id"], jobs=self.jobs) / f"{node['id']}.json"
@@ -2397,7 +2412,7 @@ class CompletionMarkerTest(unittest.TestCase):
         node = by_id["plan-check"]
         self.write_row("open", "plan-check-r1", "att-census-pc-r1", "worker_type=review", node_id="plan-check")
         evidence = self.base / "plan-check.md"
-        evidence.write_text("plan-check passes\n", encoding="utf-8")
+        evidence.write_text("## Verdict: PASS\n\nplan-check passes\n", encoding="utf-8")
         with mock.patch.dict(os.environ, self.base_env(), clear=True):
             marker, _ = ROUTE.complete_node(route, node, "plan-check", evidence, self.jobs, "att-census-pc-r1")
         self.assertEqual(marker.get("round_census"), {
@@ -2912,6 +2927,84 @@ class CompletionMarkerTest(unittest.TestCase):
                         ROUTE.complete_node(source, source_node, node["id"], memo, self.jobs, "att-source-review-r2")
             self.assertFalse((ROUTE.completion_dir(source["route_id"], jobs=self.jobs) / "plan-check.json").exists())
 
+    def test_review_restart_survives_a_missing_plan_and_names_a_recovery_that_can_run(self):
+        """6a15d227e independent review #3/#4 on the current source: a missing published plan body or
+        plan completion marker keeps the existing review results readable (the shared admission does
+        not raise, so an exact batch start can still classify its existing attempts), a new launch on
+        no current input is refused by the existing input check, and the owner notice names a step that
+        can run for each missing piece instead of a start or revision that cannot."""
+        import review_input
+        import worker_bootstrap as bootstrap
+        from dispatch_contract import resolve_dispatch_state_root
+        route, node, output, owner = self.sd161_input_fixture(
+            graph="plan,plan-check,execute,impl-review,test,report")
+        producer = next(n for n in route["nodes"] if n["id"] == "plan")
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            plan_a = output / "A" / "plan.md"
+            plan_a.parent.mkdir()
+            plan_a.write_text("plan A\n")
+            ROUTE._publish_completion_locked(
+                route, producer, "plan", plan_a, jobs=self.jobs, attempt_id="att-inline-plan",
+                attempt_metadata={"attempt_schema_version": 2, "dispatch_depth": producer["dispatch_depth"],
+                                  "transport": "interactive", "execution_surface": "inline",
+                                  "registered_worker": False, "fallback_hop": "inline"})
+            review = self.review_blocking_row("att-missing-A", 1, directory=output)
+            self.sd161_bind_row(route, "att-missing-A", plan_a)
+            plan_b = output / "B" / "plan.md"
+            plan_b.parent.mkdir()
+            plan_b.write_text("plan B\n")
+            ROUTE.publish_revision_locked(route, "plan", plan_b, jobs=self.jobs, basis="user-direction",
+                                          direction="move-B", author_attempt_id=owner)
+            meta = {**self.read_row("att-missing-A")[1], "route_file": str(self.current_route_file)}
+            present = bootstrap.continuation_followup_for_row(meta, self.jobs)
+            self.assertIn(str(review), present)
+            # the plan moved to B after A's FAIL: the notice targets B and the same start resolves it (old:
+            # `--reviewed-evidence <A>`, a start on the plan that FAIL already judged)
+            self.assertIn(f"one correction of {plan_b}", present)
+            self.assertIn("stage-dispatch-fallback", present)
+            self.assertNotIn("--reviewed-evidence", present)
+            before = DISPATCH_NODE.admit_round(route, node, self.jobs, record_auto_revisions=False)
+            # (#3) the published body is gone: results stay readable, a new launch has no input
+            parked = plan_b.rename(plan_b.with_name("in-transit.md"))
+            try:
+                admitted = DISPATCH_NODE.admit_round(route, node, self.jobs, record_auto_revisions=False)
+                self.assertIsNotNone(admitted.budget)
+                with self.assertRaises(D.DispatchContractError):
+                    review_input.resolve_input(route, node, self.jobs)
+                missing_body = bootstrap.continuation_followup_for_row(meta, self.jobs)
+                self.assertIn(str(review), missing_body)
+                self.assertIn(f"The published plan `{plan_b}` is missing", missing_body)
+                self.assertIn("Restore that file", missing_body)
+                self.assertNotIn("--reviewed-evidence", missing_body)
+            finally:
+                parked.rename(plan_b)
+            # (#4) the plan's completion marker is gone: neither the start nor `revise` can run
+            marker = (resolve_dispatch_state_root(Path(bootstrap.__file__).resolve().parents[1], self.jobs)
+                      / "completion" / route["route_id"] / "plan.json")
+            parked = marker.rename(marker.with_name("plan.json.in-transit"))
+            try:
+                DISPATCH_NODE.admit_round(route, node, self.jobs, record_auto_revisions=False)
+                missing_marker = bootstrap.continuation_followup_for_row(meta, self.jobs)
+                self.assertIn(str(review), missing_marker)
+                self.assertIn(f"completion marker `{marker}` is missing", missing_marker)
+                self.assertIn("complete the plan stage again with its start", missing_marker)
+                self.assertIn("--node plan --start", missing_marker)
+                self.assertNotIn(" revise ", missing_marker)
+                self.assertNotIn("--reviewed-evidence", missing_marker)
+                # the named plan start passes its completion gate; the review's own gate stays closed
+                self.assertIsNone(D.completion_marker_gate(str(self.current_route_file), "plan", "start",
+                                                           self.agent_home, jobs=self.jobs))
+                with self.assertRaises(D.DispatchContractError):
+                    D.completion_marker_gate(str(self.current_route_file), "plan-check", "start",
+                                             self.agent_home, jobs=self.jobs)
+            finally:
+                parked.rename(marker)
+            # restored: the same notice and admission as before
+            self.assertEqual(bootstrap.continuation_followup_for_row(meta, self.jobs), present)
+            self.assertEqual(DISPATCH_NODE.admit_round(route, node, self.jobs,
+                                                       record_auto_revisions=False).budget.state,
+                             before.budget.state)
+
     def test_sd161_input_revision_recovery_and_current_input_filter(self):
         import review_input
         route, node, output, owner = self.sd161_input_fixture()
@@ -3395,7 +3488,7 @@ class CompletionMarkerTest(unittest.TestCase):
         self.write_row("running", "review-pass", "att-original-pass", "worker_type=review", node_id="plan-check")
         self._reap_real_process("att-original-pass")
         passed = self.base / "review-pass.md"
-        passed.write_text("independent PASS on original plan\n")
+        passed.write_text("## Verdict: PASS\n\nindependent PASS on original plan\n")
         result = self.complete(path, "plan-check", passed, jobs=self.jobs, attempt_id="att-original-pass")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         plan.write_text("corrected plan\n")
@@ -3505,7 +3598,7 @@ class CompletionMarkerTest(unittest.TestCase):
         self.write_row("running", "plan-check-r1", "att-stale-r1", "worker_type=review", node_id="plan-check")
         self._reap_real_process("att-stale-r1")
         passed = self.base / "plan-check-pass.md"
-        passed.write_text("round 1: PASS\n", encoding="utf-8")
+        passed.write_text("## Verdict: PASS\n\nround 1\n", encoding="utf-8")
         first = self.complete(route_path, "plan-check", passed, jobs=self.jobs, attempt_id="att-stale-r1")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertEqual(json.loads((directory / "plan-check.json").read_text())["attempt_id"], "att-stale-r1")
@@ -3526,7 +3619,7 @@ class CompletionMarkerTest(unittest.TestCase):
         self.write_row("running", "plan-check-r1", "att-old-r1", "worker_type=review", node_id="plan-check")
         self._reap_real_process("att-old-r1")
         passed = self.base / "plan-check-pass.md"
-        passed.write_text("round 1: PASS\n", encoding="utf-8")
+        passed.write_text("## Verdict: PASS\n\nround 1\n", encoding="utf-8")
         self.assertEqual(self.complete(route_path, "plan-check", passed, jobs=self.jobs,
                                        attempt_id="att-old-r1").returncode, 0)
         r2 = self.review_blocking_row("att-old-r2", 2)
@@ -3803,6 +3896,269 @@ class CompletionMarkerTest(unittest.TestCase):
             self.assertEqual(restarted, {aid: "started" for aid in second_ids})
             # Registered and started, the set keeps its id: asking again changes nothing.
             self.assertEqual(SUBDIV.current_slice_chain_id(*args, self.jobs), second_chain)
+
+    # A detached worker whose post-exit watcher ended before its receipt ---------
+    # (11-27: a PASS that never got its marker sat open for hours under a person's
+    # Claude session; its readiness wait only read the row. The `complete` call is the
+    # watcher's own, so a stage row here stands for a unit route's leg as well.)
+    LOST_WATCHER_SID = "sess-lost-watcher"
+
+    def lost_watcher_attempt(self, attempt_id, *, watcher=None):
+        """One open detached `plan` attempt that ended with a PASS naming its report.
+
+        Its leader has exited. ``watcher`` is the recorded post-exit watcher's pid; by
+        default a process that has already ended, as the 11-27 one had."""
+        route = self.compile_route()
+        route_path = self.write_route(route)
+        report = self.artifact / f"{attempt_id}-report.md"
+        report.write_text("plan body\n", encoding="utf-8")
+        log = self.base / f"{attempt_id}.claude.jsonl"
+        log.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                   "result": f"artifact: {report}\nverdict: PASS\nblocker: none"}) + "\n",
+                       encoding="utf-8")
+        leader = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                  stdin=subprocess.PIPE, start_new_session=True)
+        identity = D.process_launch_identity(leader.pid)
+        leader.communicate(input=b"", timeout=10)
+        if watcher is None:
+            ended = subprocess.Popen([sys.executable, "-c", "pass"])
+            ended.wait(timeout=10)
+            watcher = ended.pid
+        fields = {**identity, "launch_lifecycle": "detached", "reap_watch": "post-exit",
+                  "reap_watch_pid": str(watcher), "route_file": str(route_path),
+                  "log_file": str(log), "artifact_root": str(self.artifact), "harness": "claude",
+                  "worker_type": "stage", "parent_completion_delivery": "claude-parent-runtime",
+                  "parent_sid": self.LOST_WATCHER_SID, "parent_attempt_id": "att-lost-watcher-parent"}
+        self.write_row("open", "plan-worker", attempt_id, ",".join(f"{k}={v}" for k, v in fields.items()))
+        return route
+
+    def readiness(self):
+        spec = importlib.util.spec_from_file_location(
+            "dispatch_attempt_ready_lost_watcher", ROOT / "utilities/dispatch-attempt-ready.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def deliveries(self):
+        import dispatch_pending_delivery as P
+        return sorted(P.record_directory(self.base, self.LOST_WATCHER_SID).glob("delivery-*.json"))
+
+    # A depth-1 leg (unit, review, frame) whose watcher cannot close it -------------
+    # (12-22: a reboot ends the worker and its watcher together. The runner settled only
+    # owners, so a review unit from 11-27 was still open 25 days later, its parent untold.)
+    def dead_leg(self, attempt_id, *, worker_type="review", result=True, rebooted=True,
+                 watcher=None, **changes):
+        import resource_run_registry as R
+        if getattr(self, "leg_template", None) is None:
+            self.leg_template = self.lost_watcher_attempt("att-leg-template") and self.read_row("att-leg-template")[1]
+            self.leg_route = ROUTE.compose_route(
+                capability=None, capability_mode=None, shape=None, graph=None, slug="dead-leg",
+                cwd=self.repo, artifact_root=self.artifact, unit="qa/code-review", spec_read="fixture",
+                unassigned=True, registered_headless_evidence={"candidates": [{
+                    "harness": "claude", "surface": "registered-headless", "transport": "headless",
+                    "status": "supported", "probe_source": "fixture", "probe_time": "2026-10-08T00:00:00Z"}]})
+            self.write_route(self.leg_route, self.leg_route["route_id"] + ".json")
+        node = self.leg_route["nodes"][0]
+        log = self.base / f"{attempt_id}.claude.jsonl"
+        log.write_text(Path(self.leg_template["log_file"]).read_text() if result else "", encoding="utf-8")
+        meta = {**self.leg_template, "attempt_id": attempt_id, "log_file": str(log),
+                "dispatch_depth": "1", "worker_type": worker_type, "launch_started": "1",
+                "capability": "unit", "route_file": str(self.current_route_file), "parent_attempt_id": None,
+                "route_id": self.leg_route["route_id"], "route_hash": self.leg_route["route_hash"],
+                "registry_digest": self.leg_route["registry_digest"], "route_node": node["id"],
+                "completion_gate": node["completion_gate"],
+                **({"reap_watch_pid": str(watcher)} if watcher else {}), **changes}
+        staged = self.base / "jobs.next"      # a registry write replaces the file, as the real writer does
+        staged.write_text("\t".join((
+            "2026-07-19T00:00:00Z", "open", str(self.repo), str(self.repo), "leg",
+            ",".join(f"{key}={value}" for key, value in meta.items() if value is not None))) + "\n",
+            encoding="utf-8")
+        staged.replace(self.jobs)
+        state = self.artifact / ".runtime/model-worker-governor/state.json"
+        state.unlink(missing_ok=True)
+        if rebooted:
+            state.parent.mkdir(parents=True, exist_ok=True)
+            state.write_text(json.dumps({"claims": {"token": {"claimant_identity": {
+                "pid": int(meta["pid"]), "starttime": meta["pid_start"],
+                "pid_namespace": int(re.search(r"[0-9]+", meta["pid_ns"]).group()),
+                "boot_id": "10000094-0000-4000-8000-0000000000a3",
+                "boot_host": R.boot_identity()["boot_host"]}}}}), encoding="utf-8")
+        return meta
+
+    def runner_pass(self, times=2):
+        import dispatch_batch_obligations as B
+        import peer_obligations
+        context = B.OwnerSettlementReadContext()
+        self.addCleanup(context.close)
+        with mock.patch.dict(os.environ, self.base_env(), clear=True), \
+             mock.patch.object(peer_obligations, "service_script", return_value=(self.base / "none.py", {}, None)), \
+             mock.patch.object(peer_obligations, "ensure_normal_runner"):
+            for _ in range(times):
+                B.ensure_observers(self.jobs, settlement_context=context)
+
+    def told(self):
+        """Every notice stored for the parent: its attempts and its kind (a completion has none)."""
+        return [(record["attempt_ids"], record["receipt"].get("kind"))
+                for record in (json.loads(path.read_text()) for path in self.deliveries())]
+
+    def test_runner_closes_a_leg_a_reboot_ended_and_tells_its_parent_once(self):
+        # The recorded watcher PID belongs to another live process now, as after a reboot.
+        reused = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(reused.wait, 5)
+        self.addCleanup(reused.kill)
+        for worker_type in ("review", "support", "frame"):
+            for result, note in ((False, "dead-"), (True, "completed-marker")):
+                with self.subTest(worker_type=worker_type, result=result):
+                    for path in self.deliveries():
+                        path.unlink()
+                    attempt = f"att-leg-{worker_type}-{int(result)}"
+                    # A PASS of a real unit also completes its artifact cycle, which this fixture has not.
+                    self.dead_leg(attempt, worker_type=worker_type, result=result, watcher=reused.pid,
+                                  workflow_completion=None if result else "runtime-v1")
+                    self.runner_pass()
+                    status, meta = self.read_row(attempt)
+                    self.assertEqual(status, "done", meta)
+                    self.assertTrue(meta["note"].startswith(note), meta["note"])
+                    self.assertEqual(self.told(), [([attempt], None)])  # and no stall notice beside it
+
+    def test_runner_closes_a_leg_only_when_nobody_else_will(self):
+        watcher = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(watcher.wait, 5)
+        self.addCleanup(watcher.kill)
+        worker = D.process_launch_identity(watcher.pid)
+        cases = (
+            ("its-watcher-still-runs", dict(watcher=watcher.pid), "open"),
+            ("its-wrapper-may-close-it", dict(launch_lifecycle="foreground-scoped"), "open"),
+            ("its-process-lives", dict(worker), "open"),
+            ("no-process-was-recorded", dict(pid=None, pid_start=None, pgid=None), "open"),
+            ("no-parent-to-tell", dict(parent_sid=None), "open"),
+            ("its-watcher-is-gone", {}, "done"),
+        )
+        for name, changes, expected in cases:
+            with self.subTest(name):
+                for path in self.deliveries():
+                    path.unlink()
+                self.dead_leg("att-leg-held", rebooted=False, **changes)
+                before = self.jobs.read_bytes()
+                self.runner_pass(times=1)
+                self.assertEqual(self.read_row("att-leg-held")[0], expected)
+                if expected == "open":
+                    self.assertEqual(self.jobs.read_bytes(), before)
+                    self.assertNotIn((["att-leg-held"], None), self.told())
+                else:
+                    self.assertEqual(self.told(), [(["att-leg-held"], None)])
+
+    def test_readiness_takes_the_step_of_a_lost_reap_watcher(self):
+        route = self.lost_watcher_attempt("att-lost-watcher")
+        ready = self.readiness()
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            receipt = ready.classify_selection(
+                self.jobs, ready.selected_rows(self.jobs, attempt_id="att-lost-watcher"))
+        status, meta = self.read_row("att-lost-watcher")
+        self.assertEqual((status, meta.get("note")), ("done", "completed-marker"), receipt)
+        self.assertEqual(receipt["state"], "ready", receipt)
+        directory = self.stable_dispatch / "completion" / route["route_id"]
+        self.assertEqual(json.loads((directory / "plan.json").read_text())["attempt_id"], "att-lost-watcher")
+        self.assertEqual(len(self.deliveries()), 1)
+
+    def test_readiness_leaves_a_row_whose_watcher_still_runs_unwritten(self):
+        watcher = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(watcher.wait, 5)
+        self.addCleanup(watcher.kill)
+        route = self.lost_watcher_attempt("att-live-watcher", watcher=watcher.pid)
+        before = self.jobs.read_bytes()
+        ready = self.readiness()
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            receipt = ready.classify_selection(
+                self.jobs, ready.selected_rows(self.jobs, attempt_id="att-live-watcher"))
+        self.assertEqual(receipt["state"], "pending", receipt)
+        self.assertEqual(self.jobs.read_bytes(), before)
+        self.assertFalse((self.stable_dispatch / "completion" / route["route_id"]).exists())
+        self.assertEqual(self.deliveries(), [])
+
+    def test_readiness_callers_at_once_publish_one_marker_and_one_delivery(self):
+        """Two sessions' wake hooks and the steward ask about the same finished row at once.
+
+        Both in-process callers are held at the completion command until each has reached
+        it, so two `complete` runs really overlap; a third caller is the hook's own process.
+        The node completion lock and the registry lock serialize them, the pending-delivery
+        record is created exclusively, and only one close edge exists."""
+        import threading
+        from peer_read_context import PeerReadContext
+        from runtime_observation import ObservationContext
+        route = self.lost_watcher_attempt("att-lost-watcher-race")
+        ready = self.readiness()
+        join = ready.JOIN
+        real_run = join.run_route_completion
+        meeting = threading.Barrier(2, timeout=60)
+        entered = []
+
+        def held_run(command, **kwargs):
+            entered.append(threading.current_thread().name)
+            meeting.wait()
+            return real_run(command, **kwargs)
+
+        receipts = {}
+
+        def hook():   # the hook's in-process read, as `dispatch-attempt-ready.py` makes it
+            receipts["hook"] = ready.classify_selection(
+                self.jobs, ready.selected_rows(self.jobs, attempt_id="att-lost-watcher-race"))
+
+        def steward():   # `peer-steward.py` `_reconcile_readiness_observations`
+            rows = ready.selected_rows(self.jobs, attempt_id="att-lost-watcher-race",
+                                       read_context=PeerReadContext(registry_append_only=True),
+                                       append_only=True)
+            receipts["steward"] = ready.classify_selection(
+                self.jobs, rows, settle=False, observation_context=ObservationContext(),
+                registry_append_only=True)
+
+        environment = self.base_env()
+        with mock.patch.dict(os.environ, environment, clear=True), \
+                mock.patch.object(join, "run_route_completion", side_effect=held_run):
+            other_session = subprocess.Popen(
+                [sys.executable, str(ROOT / "utilities/dispatch-attempt-ready.py"), "--jobs", str(self.jobs),
+                 "--attempt-id", "att-lost-watcher-race"],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment)
+            threads = [threading.Thread(target=target, name=target.__name__) for target in (hook, steward)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=120)
+            out, err = other_session.communicate(timeout=120)
+        self.assertEqual(sorted(entered[:2]), ["hook", "steward"], entered)
+        self.assertEqual({name: receipt["state"] for name, receipt in receipts.items()},
+                         {"hook": "ready", "steward": "ready"}, receipts)
+        self.assertEqual(other_session.returncode, 0, out + err)
+        rows = [line for line in self.jobs.read_text(encoding="utf-8").splitlines()
+                if "attempt_id=att-lost-watcher-race," in line]
+        self.assertEqual(len(rows), 1, rows)
+        status, meta = self.read_row("att-lost-watcher-race")
+        self.assertEqual((status, meta.get("note")), ("done", "completed-marker"))
+        directory = self.stable_dispatch / "completion" / route["route_id"]
+        self.assertTrue((directory / "plan.1.json").is_file())
+        self.assertFalse((directory / "plan.2.json").exists())
+        self.assertEqual(json.loads((directory / "plan.json").read_text())["attempt_id"], "att-lost-watcher-race")
+        self.assertEqual(len(self.deliveries()), 1)
+
+    def test_the_claude_wake_hook_wakes_its_session_for_a_lost_watchers_pass(self):
+        """The hook's command-line readiness wait (the steward-projected wait reads the same
+        `classify_selection` answer) ends `ready` instead of waiting out its six hours."""
+        self.lost_watcher_attempt("att-lost-watcher-wake")
+        spec = importlib.util.spec_from_file_location("dispatch_owner_rewake_lost_watcher",
+                                                      ROOT / "hooks/dispatch-owner-rewake.py")
+        rewake = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = rewake
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(rewake)
+        launch = rewake.Launch(attempt_id="att-lost-watcher-wake", jobs=self.jobs,
+                               session_id=self.LOST_WATCHER_SID)
+        environment = {**self.base_env(), "AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS": "1"}
+        with mock.patch.dict(os.environ, environment, clear=True):
+            outcome = rewake.wait_for_attempt(launch, ROOT / "utilities/dispatch-attempt-ready.py",
+                                              deadline=time.monotonic() + 30)
+        self.assertEqual(outcome, ("ready", "terminal-quiescent"))
+        self.assertEqual(self.read_row("att-lost-watcher-wake")[1].get("note"), "completed-marker")
+        self.assertEqual(len(self.deliveries()), 1)
 
 
 class RevisionConsumerProofTest(unittest.TestCase):
@@ -4137,7 +4493,7 @@ class ReviewSelfDispositionPublicationTest(unittest.TestCase):
         f.historical_fixture()
         def observe():
             return fixture.R._publish_completion_locked(f.route,f.node,f.node["id"],f.evidence,
-                attempt_id="att-review-self",attempt_metadata=fixture.R._find_attempt_row_metadata(f.jobs,"att-review-self"),
+                attempt_id=f.review_attempt_id,attempt_metadata=fixture.R._find_attempt_row_metadata(f.jobs,f.review_attempt_id),
                 jobs=f.jobs,review_claim=f.claim,require_existing_link=True,check_only=True)
         before={p:p.read_bytes() for p in f.base.rglob('*') if p.is_file()}
         self.assertEqual(observe(),f.origin)

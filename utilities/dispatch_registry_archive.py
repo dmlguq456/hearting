@@ -14,8 +14,6 @@ whole, when each of its rows
   - is bound to a route whose exact closure is at least ARCHIVE_AFTER_NS old (a row bound
     to no route has no closure to wait for),
   - owes no parent delivery (none, or resolved),
-  - if it ever started, has its route's completion markers on disk (whether a continuation
-    ran is read from its started rows or its markers; the markers then still answer),
   - has no attempt log left: the attempt-log retention, which needs the row to
     judge the log, retires a settled log first, and
   - is valid UTF-8, one line by every reader's line rules, and appears once.
@@ -30,12 +28,13 @@ between the two steps leaves a row in both places, never in neither, and a later
 does not archive it twice. The pass runs from the dispatch reap watch, beside the
 attempt-log retention, at most once every DUE_SECONDS.
 
-Readers that decide from a row's absence find moved rows: a replay of a closed route puts
-its rows back (`restore`), route and attempt ids resolve through `archived_rows`, and a
-registration whose preparation spanned a move does not count the moved rows as a change
-(`moved_only`). `python3 dispatch_registry_archive.py restore [--id <route or attempt id>]`
-puts archived rows back into the registry in time order; a later pass moves rows that
-still qualify again.
+Readers that decide from a row's absence find moved rows: a replay of a closed route or a
+correction puts its rows back (`restore`), route and attempt ids, and whether a continuation
+ran, resolve through `archived_rows`, the review history of a continued route takes its
+earlier generations from `moved_rows`, and a registration whose preparation spanned a move
+does not count the moved rows as a change (`moved_only`).
+`python3 dispatch_registry_archive.py restore [--id <route or attempt id>]` puts archived
+rows back into the registry in time order; a later pass moves rows that still qualify again.
 """
 
 from __future__ import annotations
@@ -121,34 +120,15 @@ def _log_written_ns(path):
         return None
 
 
-def _markers_present(root: Path):
-    """Whether a route's completion markers exist (`completion/<route id>` is not empty)."""
-    seen = {}
-
-    def present(route_id):
-        if route_id not in seen:
-            try:
-                with os.scandir(root / "completion" / route_id) as entries:
-                    seen[route_id] = any(True for _entry in entries)
-            except OSError:
-                seen[route_id] = False
-        return seen[route_id]
-
-    return present
-
-
-def select(lines, *, now_ns, route_closed_ns, delivery_settled, deadline=None, ended=None,
-           markers_present=None):
+def select(lines, *, now_ns, route_closed_ns, delivery_settled, deadline=None, ended=None):
     """The indexes of `lines` whose whole groups may move to the archive.
 
     `route_closed_ns(metadata)` is the exact closure time of the row's route, or None when
     it is open, pending or unknown; `delivery_settled(metadata)` says the row owes no parent
-    delivery; `markers_present(route_id)` says the route's completion markers exist. `ended`
-    maps an attempt to its remembered end (the last write of its log seen well after
-    registration); this call adds what it sees. Past `deadline` (monotonic) no further row
-    is judged, so it stays."""
+    delivery. `ended` maps an attempt to its remembered end (the last write of its log seen
+    well after registration); this call adds what it sees. Past `deadline` (monotonic) no
+    further row is judged, so it stays."""
     from dispatch_contract import parse_registry_metadata
-    from route_authority import continuation_attempt_state
     horizon = now_ns - ARCHIVE_AFTER_NS
     ended = {} if ended is None else ended
     counts = Counter(lines)
@@ -173,10 +153,6 @@ def select(lines, *, now_ns, route_closed_ns, delivery_settled, deadline=None, e
         closed = route_closed_ns(metadata)
         if closed is None or closed > horizon or not delivery_settled(metadata):
             continue
-        if markers_present is not None and continuation_attempt_state(metadata) != "unstarted" and not all(
-                markers_present(metadata[key]) for key in ("route_id", "route", "owner_route_id")
-                if metadata.get(key)):
-            continue   # its started rows are the only proof this route's work ran
         eligible[index] = True
     groups = _groups(lines)
     blocked = {group for index, group in enumerate(groups) if not eligible[index]}
@@ -427,8 +403,7 @@ def _pass(jobs: Path, root: Path, state: dict, now_ns: int) -> dict:
     closed, seen = _route_closure(jobs, proven)
     indexes = select(lines, now_ns=now_ns, route_closed_ns=closed,
                      delivery_settled=_delivery_settled(root),
-                     deadline=time.monotonic() + MAX_SELECT_SECONDS, ended=ended,
-                     markers_present=_markers_present(root))
+                     deadline=time.monotonic() + MAX_SELECT_SECONDS, ended=ended)
     # Proven closures are final; keep those of routes the registry still names, and the
     # remembered ends of attempts it still holds.
     named = set(_ID_RE.findall("\n".join(lines)))
@@ -536,23 +511,32 @@ def sweep_best_effort(jobs):
         return None
 
 
-def archived_rows(jobs, needle: str = "", *, needles=()):
+def archived_rows(jobs, needle: str = "", *, needles=(), unreadable=None):
     """Raw registry lines moved to the archive, oldest first (a segment keeps its appends in
     order), each once; with `needle` or `needles` (route or attempt ids, or any text) only those
-    that contain one. History, id resolution and closed-route replays read these; liveness,
-    terminal and marker judgments never do (the archive holds only settled rows)."""
+    that contain one. History, id resolution, closed-route replays and "did this ever start"
+    read these; liveness, terminal and marker judgments never do (the archive holds only settled
+    rows). A part that cannot be read is skipped, and named in the list `unreadable` when given:
+    a caller that decides from a row's absence then knows it does not know."""
     archive = Path(jobs).expanduser().resolve(strict=False).parent / "archive"
     found, seen = [], set()
     texts = [text for text in (needle, *needles) if text] or [""]
     encoded = [text.encode("utf-8") for text in texts]
+    unreadable = [] if unreadable is None else unreadable
     try:
-        segments = sorted(archive.glob(SEGMENT_PREFIX + "*"))
+        segments = sorted(archive / name for name in os.listdir(archive) if name.startswith(SEGMENT_PREFIX))
+    except FileNotFoundError:
+        return found   # nothing was ever moved
     except OSError:
+        unreadable.append(archive)
         return found
     for segment in segments:
         try:
             data = (segment / "rows.jsonl").read_bytes()
+        except FileNotFoundError:
+            continue   # a segment that has no row yet
         except OSError:
+            unreadable.append(segment)
             continue
         for line in data.split(b"\n"):
             if not any(text in line for text in encoded):
@@ -567,6 +551,28 @@ def archived_rows(jobs, needle: str = "", *, needles=()):
     return found
 
 
+def _last_versions(archived) -> dict:
+    """Archived rows by attempt, each as its last archived version (they come oldest first)."""
+    latest = {}
+    for raw in archived:
+        latest[_attempt_of(raw) or raw] = raw
+    return latest
+
+
+def _registered_at(raw: str) -> str:
+    return raw.split("\t", 1)[0]
+
+
+def moved_rows(jobs, lines, routes) -> list:
+    """The archived rows of those `routes` (ids) that no live registry line in `lines` names, in
+    time order, each attempt once: the history a reader puts before the live lines. A group moves
+    whole, so a route some live line names has no row here and the archive is then not read."""
+    missing = [route for route in routes if route and not any(f"={route}" in line for line in reversed(lines))]
+    if not missing:
+        return []
+    return sorted(_last_versions(archived_rows(jobs, needles=missing)).values(), key=_registered_at)
+
+
 def restore(jobs, needle: str = "") -> int:
     """Put archived rows back into the registry in time order; returns how many came back.
 
@@ -574,25 +580,26 @@ def restore(jobs, needle: str = "") -> int:
     comes back once, as its last archived version, and never while a row of it is live (a
     replay may have marked the row it brought back). The archive keeps its copy, so a later
     pass moves rows that still qualify again. Runs under the registry's own lock and atomic
-    replace."""
+    replace. Nothing found in an archive that cannot be read whole is an error, not 0."""
     from dispatch_contract import _atomic_registry_replace
     jobs = Path(jobs).expanduser().resolve(strict=False)
+    unreadable = []
     if needle:
         # The group: rows that name the needle, then rows that name their ids, until it closes.
         # Each round reads the archive once and parses only the lines that name an id.
         ids, archived = {needle}, []
         while True:
-            archived = archived_rows(jobs, needles=sorted(ids))
+            archived = archived_rows(jobs, needles=sorted(ids), unreadable=unreadable)
             grown = ids | {token for raw in archived for token in _ID_RE.findall(raw)}
             if grown == ids:
                 break
             ids = grown
     else:
-        archived = archived_rows(jobs)
-    latest = {}
-    for raw in archived:   # oldest first: a later version of an attempt replaces an earlier one
-        latest[_attempt_of(raw) or raw] = raw
+        archived = archived_rows(jobs, unreadable=unreadable)
+    latest = _last_versions(archived)
     if not latest:
+        if unreadable:
+            raise OSError("registry-archive-unreadable")
         return 0
     with open(f"{jobs}.lock", "a", encoding="utf-8") as lock:
         if not _lock_registry(lock, time.monotonic() + LOCK_WAIT_SECONDS):
@@ -603,7 +610,7 @@ def restore(jobs, needle: str = "") -> int:
         present = set(lines)
         live = {_attempt_of(line) for line in lines} - {""}
         back = sorted((raw for key, raw in latest.items() if raw not in present and key not in live),
-                      key=lambda raw: raw.split("\t", 1)[0])
+                      key=_registered_at)
         if not back:
             return 0
         merged, position = [], 0

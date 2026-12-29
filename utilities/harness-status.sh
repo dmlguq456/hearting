@@ -43,7 +43,7 @@ git_repo=unknown; git_root=unknown
 git_dirty_tracked=unknown; git_untracked=unknown; git_extra_worktrees=unknown
 git_artifact_root=unknown; git_artifact_root_kind=unknown
 git_artifact_root_exists=unknown; git_artifact_root_scope=unknown
-observation=$(python3 "$self_dir/../tools/fleet/gitinfo.py" --display shell "$cwd" 2>/dev/null) || observation=""
+observation=$("${HEARTING_PYTHON:-python3}" "$self_dir/../tools/fleet/gitinfo.py" --display shell "$cwd" 2>/dev/null) || observation=""
 # Values are shell-quoted by the shared reader, including untrusted path names.
 eval "$observation"
 for key in repo root gitdir common branch detached operation dirty dirty_tracked untracked dirty_total worktree_count extra_worktrees upstream ahead behind default_branch branch_done merged observed_at completed_at observation; do
@@ -106,7 +106,7 @@ if [ "$facts" = signal ]; then
   exit 0
 fi
 if [ -n "$jobs_log" ] && [ -f "$jobs_log" ]; then
-  if registry_facts=$(python3 "$self_dir/dispatch-registry.py" status-snapshot --jobs "$jobs_log" --agent-home "$status_home" 2>/dev/null); then
+  if registry_facts=$("${HEARTING_PYTHON:-python3}" "$self_dir/dispatch-registry.py" status-snapshot --jobs "$jobs_log" --agent-home "$status_home" 2>/dev/null); then
     printf '%s\n' "$registry_facts" | grep -v '^resource_count_' || true
     resource_counts=$(printf '%s\n' "$registry_facts" | sed -n 's/^resource_count_//p')
   else
@@ -126,7 +126,7 @@ fi
 # F-59: the same exact-identity classifier used by Fleet. A malformed index or
 # registry is diagnostic data, never a reason for the status snapshot to fail.
 if [ -z "$resource_counts" ]; then
-  resource_counts=$(python3 "$self_dir/resource_run_registry.py" counts --format shell 2>/dev/null || true)
+  resource_counts=$("${HEARTING_PYTHON:-python3}" "$self_dir/resource_run_registry.py" counts --format shell 2>/dev/null || true)
 fi
 resource_live=$(printf '%s\n' "$resource_counts" | awk -F= '$1=="working"{print $2; exit}')
 resource_stale=$(printf '%s\n' "$resource_counts" | awk -F= '$1=="stale"{print $2; exit}')

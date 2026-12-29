@@ -21,7 +21,7 @@ import artifact_locator
 import artifact_manifest
 
 from artifact_producer_store import (
-    _closed_record, _cycle_rel, _digest, _LayoutScan, _QUIET_HISTORY, _read_json,
+    _closed_record, _cycle_rel, _digest, _LayoutScan, _QUIET_HISTORY, _read_json, _read_many,
     _record_content_digest, _record_cycle_manifest_path, _write_atomic,
     _write_campaign_runtime_record, _write_cycle_record, campaign_dir, CAMPAIGN_RUNTIME_DIR,
     campaign_runtime_record, CONTRACT, cycle_record_path, journal_path, producer_dir,
@@ -86,12 +86,27 @@ def _history_file_ref(row: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     return {"digest": row["content_digest"], "bytes": row["byte_size"]}
 
 
+def _gone_tree_ref(tree: Mapping[str, Any]) -> Dict[str, Any]:
+    """The after value of a tree that left by its marker.
+
+    The recorder refuses a value over its limit and the line would be dropped, so a new place too long to
+    stand beside the rest stands alone; the line's target is the marker, which has all of it."""
+    value = {"retired": tree["marker"], "files": tree["files"], "kept": tree["kept"]}
+    if not tree.get("moved_to"):
+        return {"value": value}
+    value["moved_to"] = tree["moved_to"]
+    module = _history_module()
+    whole = module.value_ref(value) if module else {"value": value}
+    return whole if "value" in whole else module.value_ref({"moved_to": tree["moved_to"]})
+
+
 def _refresh_history_lines(root: Path, record: Mapping[str, Any], directory: Path,
                            previous: Mapping[str, Any], refreshed: Mapping[str, Any],
                            changes: Mapping[str, Sequence[str]], *, trigger: str,
                            excluded_roots: Sequence[str] = (),
                            now: float) -> List[Dict[str, Any]]:
-    """One `make_event` argument set for each file added, changed or removed since the close.
+    """One `make_event` argument set for each file added, changed or removed since the close, and one for
+    each tree deleted in place after approval, or moved, whose files, marker and file list have none of their own.
 
     File content is only ever a digest and a size.  The IDs come from the cycle, the
     new document and the file, and the time is fixed here, so a line that is built again
@@ -104,8 +119,23 @@ def _refresh_history_lines(root: Path, record: Mapping[str, Any], directory: Pat
     actor = _history_actor("rule")
     cycle_rel = Path(os.path.relpath(str(directory), str(root))).as_posix()
     lines: List[Dict[str, Any]] = []
+    told: set = set()
+    for tree in changes.get("retired", []):
+        marker = new_rows[tree["marker"]]
+        told |= {tree["marker"], tree["file_list"]}
+        lines.append({
+            "kind": "artifact", "target_type": "artifact", "target_id": marker["artifact_id"],
+            "target_path": f"{cycle_rel}/{tree['path']}",
+            "operation": "move" if tree.get("moved_to") else "delete", "field": tree["path"],
+            "before": {"digest": tree["tree_digest"], "bytes": tree["bytes"]},
+            "after": _gone_tree_ref(tree),
+            "reason": trigger, "transaction_id": transaction_id,
+            "event_id": _history_id("hevt", "retired", cycle_id, revision_id, tree["path"]),
+            "now": now, **actor})
     for operation, key in (("add", "added"), ("update", "modified"), ("delete", "removed")):
         for rel in changes.get(key, []):
+            if rel in told:
+                continue
             before, after = old_rows.get(rel), new_rows.get(rel)
             target = after or before
             if target is None:
@@ -159,7 +189,9 @@ def _history_deliver_locked(root: Path, lines: Sequence[Mapping[str, Any]]) -> b
 
     `False` when there is no recorder or it failed: the caller keeps the lines (and
     must not call a change recorded).  A line the recorder rejects as malformed is
-    dropped rather than kept forever: it could never be delivered."""
+    dropped rather than kept forever: it could never be delivered.  A pending copy
+    whose stable ID is already published with other bytes (`event-conflict`) is
+    dropped the same way: the published canonical line stands untouched."""
     if not lines:
         return True
     module = _history_module()
@@ -172,8 +204,15 @@ def _history_deliver_locked(root: Path, lines: Sequence[Mapping[str, Any]]) -> b
                 events.append(module.make_event(**dict(line)))
             except Exception:  # noqa: BLE001
                 continue
-        if events:
-            module.publish_events_locked(root, events)
+        for event in events:
+            try:
+                module.publish_events_locked(root, [event])
+            except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "code", None) != "event-conflict":
+                    return False
+                # The canonical line with this stable ID is already published
+                # (a remade line differs only in `at`/actor): keep it untouched
+                # and drop only this pending copy.
         return True
     except Exception:  # noqa: BLE001 -- the recorder failing never fails the change
         return False
@@ -555,7 +594,7 @@ def _observe_root_controls(root: Path, scan: _LayoutScan, *, now: Optional[float
     The earliest cycle also watches the campaign locator cache, so it is always observed."""
     memo = _read_control_memo(root)
     look_ns = time.time_ns()  # identities are judged against the moment before they were read
-    keys = {cid: _control_keys(root, cid, folder) for cid, folder in scan.cycles.items()}
+    keys = dict(zip(scan.cycles, _read_many(lambda item: _control_keys(root, *item), scan.cycles.items())))
     quiet = {cid: memo[cid] for cid, folder in scan.cycles.items()
              if keys[cid] is not None and isinstance(memo.get(cid), dict)
              and memo[cid].get("dir") == _cycle_rel(root, folder) and memo[cid].get("keys") == keys[cid]}

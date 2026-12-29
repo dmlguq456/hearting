@@ -14,14 +14,27 @@ who answers it now, and whether it is current, older or ownerless. A steward rel
 that summary with the recommendation to its person through its own native question
 surface; it never answers on the person's behalf.
 
+A question goes on with its seat: once the session that asked it has ended, the first one its seat was
+handed on to that has not is its owner here, gets the answer and closes it (``human_wait_state.message_holder``).
+
 ``hearting run questions close ID`` withdraws one of this session's own questions: only that
-id closes, every other question and draft stays.
+id closes, every other question and draft stays. A question whose holder ended (ownerless) can
+also be closed by another session or by a person at a shell; who
+closed it stays on its record, and an answer it has not received yet is withdrawn with it. While
+the end cannot be verified the close is refused as that. Nothing closes by itself. An answer the
+person gave that never reached this session does not hold the close; the output shows it.
+
+``hearting run questions ask TEXT --choice A --choice B --multi`` lets several be chosen
+(12-11): ``answer ID --choice 1 --choice 3`` sends them, as the panel's popup and Fleet do,
+and so do several numbers typed in the session ("1,3", "1 3").
 
 ``hearting run questions answer ID ...`` sends the person's chosen answer through the
 same selected-request path Fleet uses (``human_wait_state.submit_selected_response``):
 S2 releases the route gate, S3 continues the blocked owner with a correction, S1 Codex
 and OpenCode questions use their native reply. A wait without a reply surface (a Claude
 native question, a legacy S4 marker) is reported with its reason and left for that session.
+A registered question answered by the session that asked it (the person answered in that
+conversation) just closes: the answer is not delivered back to that session.
 """
 from __future__ import annotations
 
@@ -40,6 +53,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import human_wait_state as HWS  # noqa: E402
 
 _CACHE_WAIT_SECONDS = 15.0
+# The values of a sent answer its panel line shows: every one a several-choice answer can hold
+# (eight choices and a note, 12-11; four before).
+SENT_SHOWN = 9
 _DELIVERED = {"applied", "received", "submitted"}
 _KIND_LABEL = {"S1": "native question", "S2": "human gate", "S3": "blocked owner",
                "S4": "marked question"}
@@ -56,14 +72,36 @@ def _age(seconds):
     return "%dd %dh" % (seconds // 86400, seconds % 86400 // 3600)
 
 
-def load_board(*, wait=None):
+def _late_board():
+    """The last publication while a live producer's pass runs long, else None.
+
+    Same rule as the panel's route rows (``late_route_view``): up to 600 seconds old, the
+    producer's own idle cut. It only finds a question; an id it lacks may be newer than it,
+    so it never counts as a complete observation."""
+    view = HWS.cached_view(request=False, max_age=600.0)
+    if view is None or not HWS._producer_running():
+        return None
+    return dict(view, complete=False)
+
+
+def load_board(*, wait=None, wanted=None):
     """The shared projection Fleet reads, or None while it is unobserved.
 
     A missing or expired projection asks the existing producer for one pass and
-    waits a bounded moment for its publication; it never computes a second view."""
+    waits a bounded moment for its publication; it never computes a second view.
+    ``wanted`` is the one id being answered: a marked question's (S4) own file says
+    whether it is still open, so a late publication finds it at once. The other
+    sources are read from the fresh projection, so they wait for it."""
     wait = _CACHE_WAIT_SECONDS if wait is None else wait
     deadline = time.monotonic() + max(0.0, wait)
     view = HWS.cached_view(request=True)
+    if view is None and str(wanted or "").startswith("S4:"):
+        # Only a question the late publication lists: one asked after it waits for the next
+        # publication as before, instead of reading as a question that does not exist.
+        late = _late_board()
+        if late is not None and any(isinstance(item, dict) and item.get("id") == wanted
+                                    for item in late.get("items") or ()):
+            view = late
     while view is None and time.monotonic() < deadline:
         time.sleep(0.5)
         view = HWS.cached_view(request=False)
@@ -89,12 +127,30 @@ def _registered(envelope):
         envelope.get("native_ref") or {}).get("transport") == "hearting-message-answer"
 
 
+def _recommended(value, count):
+    """A question's recommended choice index (0-based) or None; a several-choice question's several, a
+    list (12-11). Anything out of range is no recommendation."""
+    if type(value) is int:
+        return value if 0 <= value < count else None
+    if (isinstance(value, list) and value and len(set(value)) == len(value)
+            and all(type(at) is int and 0 <= at < count for at in value)):
+        return list(value)
+    return None
+
+
+def recommended_at(question, index):
+    """Whether choice ``index`` (0-based) is recommended: the one, or one of a several-choice question's."""
+    value = question.get("recommended") if isinstance(question, dict) else None
+    return value == index if type(value) is int else isinstance(value, list) and index in value
+
+
 def questions_of(envelope):
     """``[{id, question, choices, recommended}]`` from one selected request envelope.
 
     A registered question (``questions ask``) takes words beside its choices, as ``[value, text]`` or text
     alone (11-22): a native form keeps the schema's own ``is_other``. A question whose choices say
-    something under their names also has ``descriptions`` (one per choice, ``""`` for none)."""
+    something under their names also has ``descriptions`` (one per choice, ``""`` for none). One where
+    several may be chosen (12-11) has ``multi: true`` and may recommend several (``recommended`` a list)."""
     registered = _registered(envelope)
     detail = envelope.get("detail") if isinstance(envelope, dict) else None
     listed = detail.get("questions") if isinstance(detail, dict) else None
@@ -105,16 +161,19 @@ def questions_of(envelope):
                 continue
             choices = question.get("choices") if isinstance(question.get("choices"), list) else []
             recommended = question.get("recommended")
+            several = registered and question.get("multi") is True and bool(choices)
             row = {"id": str(question["id"]), "question": str(question.get("question") or ""),
                    "choices": choices,
-                   "recommended": recommended if type(recommended) is int
-                   and 0 <= recommended < len(choices) else None,
+                   "recommended": _recommended(recommended, len(choices)) if several else
+                   recommended if type(recommended) is int and 0 <= recommended < len(choices) else None,
                    "free_text": bool(question.get("is_other", registered or not choices)) and not (
                        choices and (envelope.get("native_ref") or {}).get("transport") == "opencode-http-v2"
                        and question.get("field_type") != "multiselect"),
                    "secret": bool(question.get("is_secret"))}
             # 11-27 (design 가): each choice's words under its name, for the board to draw; only where one
             # has any, so a question without them reads exactly as before. Never part of an answer.
+            if several:
+                row["multi"] = True
             described = HWS.choice_descriptions(question)
             if any(described):
                 row["descriptions"] = described
@@ -189,7 +248,7 @@ def describe(item, *, now, detail=True, read_selected=None):
                   ["•••" if qid in secret else str(value)
                    for qid, listed in (sent["answers"] if isinstance(sent.get("answers"), dict) else {}).items()
                    if isinstance(listed, list)
-                   for value in listed][:4])
+                   for value in listed][:SENT_SHOWN])
         row["sent"] = [value[:200] for value in values]
     return row
 
@@ -239,9 +298,11 @@ def render(board, rows, folded):
             continuation = " " * len(prefix)
             lines.extend(continuation + line for line in body_lines[1:])
             described = question.get("descriptions") or ()
+            if question.get("multi"):
+                lines.append(continuation + "(several may be chosen)")
             for number, choice in enumerate(question["choices"], 1):
                 mark = ("  (" + recommended_label + ")"
-                        if question["recommended"] == number - 1 else "")
+                        if recommended_at(question, number - 1) else "")
                 lines.append("      %d) %s%s" % (number, _choice_label(choice), mark))
                 # The choice's words, under its name as the board draws them (a relay keeps them).
                 if number <= len(described) and described[number - 1]:
@@ -252,6 +313,8 @@ def render(board, rows, folded):
                 how = "--decision approve|reject|defer"
             elif len(listed) > 1:
                 how = "--choice N per question"
+            elif listed and listed[0].get("multi") and not listed[0].get("secret"):
+                how = "--choice N [--choice N ...] | --text-file FILE"
             elif listed and listed[0]["choices"] and not listed[0].get("secret"):
                 how = "--choice N | --text-file FILE"
             else:
@@ -347,8 +410,18 @@ def build_response(envelope, *, choices=(), text=None, decision=None, answers=No
         return {"answers": {questions[0]["id"]: [text]}}, None
     if not choices:
         return None, "give --choice, --text, --text-file or --answers-file"
+    if len(questions) == 1 and questions[0].get("multi") and len(choices) > 1:
+        # Several of one question's choices (12-11): each once, sent in the question's order.
+        question = questions[0]
+        for number in choices:
+            if not 1 <= number <= len(question["choices"]):
+                return None, "choice %d is outside 1..%d for %s" % (
+                    number, len(question["choices"]), question["id"])
+        return {"answers": {question["id"]: [_choice_value(question["choices"][number - 1])
+                                             for number in sorted(set(choices))]}}, None
     if len(choices) != len(questions):
-        return None, "give one --choice per question (%d)" % len(questions)
+        return None, "give one --choice per question (%d)" % len(questions) + (
+            "; several only for a question where several may be chosen" if len(questions) == 1 else "")
     out = {}
     for question, number in zip(questions, choices):
         if not 1 <= number <= len(question["choices"]):
@@ -359,7 +432,7 @@ def build_response(envelope, *, choices=(), text=None, decision=None, answers=No
 
 
 def _answer(args):
-    board = load_board()
+    board = load_board(wanted=args.id)
     if board is None:
         print("questions: unknown · the shared answer-wait observation is not available yet",
               file=sys.stderr)
@@ -418,6 +491,10 @@ def _answer(args):
     action_id = uuid.uuid4().hex
     attachment = getattr(args, "answer_attachment", None)
     options = {"answer_attachment": attachment} if attachment is not None else {}
+    # Only the command line names who records it; the panel calls here without one (a person's pick).
+    recorder = getattr(args, "recorder", None)
+    if recorder is not None:
+        options["recorded_by"] = recorder
     result = HWS.submit_selected_response(ref, response, action_id=action_id, **options)
     result = result if isinstance(result, dict) else {}
     state = result.get("state") or "unknown"
@@ -480,11 +557,41 @@ def _caller():
     return harness, sid, seat
 
 
-def _close(args):
-    """Withdraw one of this session's own questions by its full id; every other stays open."""
+def _recorder():
+    """The interactive session running this command, or None when that cannot be told (a plain
+    shell, a worker, an ambiguous caller): its answer is then delivered as any other."""
+    try:
+        return _caller()[:2]
+    except Exception:  # noqa: BLE001 - not knowing who records only keeps the delivery
+        return None
+
+
+def _withdraw(item_id):
+    """Close this session's own question, asked here or handed on with the seat, or an ownerless one
+    for any session or a person.
+
+    Anything else keeps the refusal the caller got before: a worker, an ambiguous caller, or a
+    question another session may still take an answer for."""
+    from dispatch_parent_completion import interactive_parent_identity
     try:
         harness, sid, seat = _caller()
-        result = HWS.close_message(harness, sid, seat.key, args.id)
+        closed_by = {"actor": "session", "harness": harness, "session_id": sid}
+        return HWS.close_message(harness, sid, seat.key, item_id)
+    except ValueError as exc:
+        if str(exc) == "question-caller-unknown" and not any(interactive_parent_identity()):
+            closed_by = {"actor": "person"}
+        elif str(exc) != "question-not-in-this-session":
+            raise
+        result = HWS.close_ownerless_message(item_id, closed_by)
+        if result is None:
+            raise
+        return result
+
+
+def _close(args):
+    """Withdraw one question by its full id; every other stays open."""
+    try:
+        result = _withdraw(args.id)
     except (OSError, ValueError, RuntimeError) as exc:
         print("questions: " + str(exc), file=sys.stderr)
         return 2
@@ -493,6 +600,8 @@ def _close(args):
     else:
         print("questions: %s %s" % (result["id"], result["state"]) + (
             " (its answer is on the way; its receipt ends it)" if result["state"] == "submitted" else ""))
+        if result.get("undelivered"):
+            print("  " + HWS.ui_translator()("questions.undelivered", answer=", ".join(result["undelivered"])))
     return 0 if result["state"] == "cancelled" else 1
 
 
@@ -507,10 +616,13 @@ def _ask(args):
         from fleet.process_identity import current_launch_context
         launch = current_launch_context(harness, sid)
         incarnation = ({key: launch[key] for key in ("pid", "proc_start")} if launch else None)
+        recommended = [number - 1 for number in args.recommend or ()]
+        if len(recommended) > 1 and not args.multi:
+            raise ValueError("give one --recommend; several only with --multi")
         value = HWS.register_message(harness, sid, seat, text,
             sequence=tidy.read_prompt_seq(seat), choices=args.choice or (),
-            recommended=args.recommend - 1 if args.recommend is not None else None,
-            secret=args.secret, incarnation=incarnation,
+            recommended=recommended if len(recommended) > 1 else recommended[0] if recommended else None,
+            secret=args.secret, incarnation=incarnation, multi=args.multi,
             descriptions=_choice_description_args(args.choice or (), args.choice_description or ()))
     except (OSError, ValueError, RuntimeError) as exc:
         print("questions: " + str(exc), file=sys.stderr)
@@ -544,13 +656,16 @@ def main(argv=None):
                      help="one choice the person can pick (repeat); list what is to be chosen here, not in the text")
     ask.add_argument("--choice-description", action="append", metavar="N=WORDS",
                      help="words shown under choice N (1-based; repeat; optional)")
-    ask.add_argument("--recommend", type=int)
+    ask.add_argument("--recommend", type=int, action="append",
+                     help="the recommended choice's number (1-based; with --multi, repeat for several)")
+    ask.add_argument("--multi", action="store_true",
+                     help="several of the choices may be chosen (needs --choice)")
     ask.add_argument("--secret", action="store_true")
     ask.add_argument("--json", action="store_true")
     answer = sub.add_parser("answer", allow_abbrev=False,
                             help="send the person's chosen answer the existing way")
     close = sub.add_parser("close", allow_abbrev=False,
-                           help="withdraw one of this session's own questions (only that id)")
+                           help="withdraw one of this session's own questions, or an ownerless one (only that id)")
     close.add_argument("id", help="the full question id")
     close.add_argument("--json", action="store_true")
     for target, default in ((parser, False), (listing, argparse.SUPPRESS)):
@@ -560,7 +675,8 @@ def main(argv=None):
     answer.add_argument("id", help="the full question id from the list")
     picked = answer.add_mutually_exclusive_group(required=True)
     picked.add_argument("--choice", type=int, action="append",
-                        help="1-based choice number; repeat once per question in list order")
+                        help="1-based choice number; repeat once per question in list order, "
+                        "or for each one chosen where several may be chosen")
     picked.add_argument("--text", help="free-text answer for a single question "
                         "(use --text-file for anything private)")
     picked.add_argument("--text-file", help="file holding the free-text answer")
@@ -571,6 +687,7 @@ def main(argv=None):
     if args.command == "ask":
         return _ask(args)
     if args.command == "answer":
+        args.recorder = _recorder()
         return _answer(args)
     if args.command == "close":
         return _close(args)

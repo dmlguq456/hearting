@@ -59,18 +59,19 @@ if __name__ == "__main__":
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
 import time
-from typing import Callable
+from typing import Callable, NamedTuple
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,7 +110,10 @@ from dispatch_contract import (  # noqa: E402
     observed_attempt_liveness,
     parse_registry_metadata,
     process_identity_disposition,
+    process_start_ticks,
+    process_table_scan_outside,
     launched_attempt_identity,
+    reap_watcher_state,
     reconcile_attempt_terminal,
     residue_live_pids,
     resolve_attempt_cleanup,
@@ -119,16 +123,20 @@ from dispatch_contract import (  # noqa: E402
     validate_attempt_metadata,
 )
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
+import notice_text  # noqa: E402
 import dispatch_subsession_advance as subsession_advance  # noqa: E402
 from codex_dispatch_terminal import (  # noqa: E402
     REVIEW_BLOCKING_NOTE,
+    blocking_review_evidence,
     review_blocking_handoff,
     inspect_terminal_attempt,
+    inspect_terminal_log,
     terminal_envelope_observed,
+    _escape_and_bound,
 )
 from dispatch_degradation import record_degradation  # noqa: E402
 from dispatch_attempt_policy import (  # noqa: E402
-    SAME_PROVIDER_REFUSAL, content_refusal, provider_failure_kind,
+    SAME_PROVIDER_REFUSAL, content_refusal, provider_failure_kind, readable_result,
 )
 from dispatch_supervisor_terminal import (  # noqa: E402
     classify_supervisor_log, missing_result_terminal,
@@ -257,6 +265,13 @@ NO_PARENT_ATTEMPT = "-"
 PENDING_DELIVERY_LOG = "dispatch-pending-delivery.log"
 
 
+def route_free_delivery(metadata: dict) -> bool:
+    """A standalone review or verification stage addresses its own attempt."""
+    return (metadata.get("worker_type") in {"review", "stage"}
+            and metadata.get("dispatch_depth") == "1"
+            and not any(metadata.get(key) for key in ROUTE_IDENTITY_METADATA_KEYS))
+
+
 def pending_record_identity(
     metadata: dict[str, str], jobs: Path | None = None
 ) -> tuple[str, str, str]:
@@ -290,9 +305,7 @@ def pending_record_identity(
     # 2026-10-08: the first-NOW stage completed but no pending record could
     # be materialized, leaving the native courier retrying an absent ledger.
     worker_type = metadata.get("worker_type")
-    if (worker_type in {"review", "stage"}
-            and metadata.get("dispatch_depth") == "1"
-            and not any(metadata.get(key) for key in ROUTE_IDENTITY_METADATA_KEYS)):
+    if route_free_delivery(metadata):
         attempt_id = metadata.get("attempt_id", "")
         return (f"{worker_type}:{attempt_id}" if attempt_id else "", f"_{worker_type}",
                 parent_attempt_id or NO_PARENT_ATTEMPT)
@@ -351,7 +364,8 @@ def pending_record_identity(
     return route_id, route_node, parent_attempt_id
 
 
-def _log_pending_delivery_refusal(jobs: Path, attempt_id: str, reason: str) -> None:
+def _log_pending_delivery_refusal(jobs: Path, attempt_id: str, reason: str,
+                                  event: str = "delivery-persistence-refused") -> None:
     """Durable trace of a swallowed materialize failure. stderr alone is not
     kept by any supervisor, so a refusal used to leave no evidence anywhere
     (2026-08-29: three owner terminals refused, zero trace). Never raises."""
@@ -361,12 +375,26 @@ def _log_pending_delivery_refusal(jobs: Path, attempt_id: str, reason: str) -> N
         from dispatch_observation_log import append_record
         append_record(dispatch_state_root(jobs), PENDING_DELIVERY_LOG, {
             "ts": time.time(),
-            "event": "delivery-persistence-refused",
+            "event": event,
             "attempt_id": attempt_id,
             "reason": reason,
         })
     except OSError:
         pass
+
+
+def _note_materialize_reason(jobs: Path, attempt_id: str, reason: str, *,
+                             on_reason=None, previous_reason=None, log: bool = True,
+                             event: str = "delivery-persistence-held") -> None:
+    """Hand the reason a materialize call returned ``None`` to its caller and to
+    the one existing refusal log. A caller that loops passes the reason it was
+    last given as ``previous_reason`` (a ``(attempt_id, reason)`` pair), so the
+    same reason is written once however many times the loop asks again."""
+
+    if on_reason is not None:
+        on_reason(reason)
+    if log and previous_reason != (attempt_id, reason):
+        _log_pending_delivery_refusal(jobs, attempt_id, reason, event)
 
 
 def log_delivery_refusal(jobs: Path, attempt_id: str, reason: str) -> None:
@@ -379,7 +407,51 @@ def log_delivery_refusal(jobs: Path, attempt_id: str, reason: str) -> None:
     _log_pending_delivery_refusal(jobs, attempt_id, reason)
 
 
-def materialize_pending_delivery(jobs: Path, row_fields: list[str]) -> Path | None:
+def owner_delivery_admission(jobs: Path, status: str, metadata: dict) -> str:
+    """Observe whether the owner result can publish now, wait, or is held."""
+    if metadata.get("workflow_completion") == "runtime-v1":
+        from dispatch_terminal_commit import owner_completion_state
+        state = owner_completion_state(jobs, status, metadata).state
+        if state in {"pending", "unknown", "blocked"}:
+            return state
+    return "ready"
+
+
+def completion_overdue(jobs: Path, row_fields: list[str]) -> bool:
+    """Whether a finished execution, with every row its settlement counts (its children and
+    its route's rows), ended longer ago than an undelivered notice is kept.
+
+    A row that is open, or whose process still runs, has not ended. A closed row keeps its
+    launch time, so the last write of its log counts too."""
+    from dispatch_contract import process_table_scan_scope
+    from worker_home_retention import _Row, _ended_ns
+    own = parse_registry_metadata(row_fields[5])
+    view = registry_view(jobs)
+    view.require_complete_text()
+    related = view.completion_related(
+        own.get("attempt_id", ""), own.get("owner_route_id") or own.get("route_id", ""),
+        own.get("owner_route_hash") or own.get("route_hash", ""))
+    rows = [_Row("", fields) for fields in (row_fields, *(record.fields for record in related))]
+    ended = [None if row.status in OPEN_STATES else _ended_ns(row) for row in rows]
+    if (None in ended
+            or time.time_ns() - max(ended) < pending_delivery.NOTICE_TTL_SECONDS * 1_000_000_000):
+        return False
+    with process_table_scan_scope():
+        return all(attempt_process_quiescence(row.meta).state != "live" for row in rows)
+
+
+def completion_retry_over(jobs: Path, row_fields: list[str], metadata: dict) -> bool:
+    """Whether a settlement still refused has nothing left to deliver and is not tried again:
+    its delivery is over (see `materialize_pending_delivery`) or was never owed, and all of its
+    work ended past the notice TTL. A later explicit finish still settles it."""
+    return ((metadata.get("delivery_intent") != "1"
+             or bool(unpersistable_recipient_kind(metadata))
+             or completion_delivery_finished(jobs, metadata))
+            and completion_overdue(jobs, row_fields))
+
+
+def materialize_pending_delivery(jobs: Path, row_fields: list[str], *, refused: str = "",
+                                 on_reason=None, previous_reason=None) -> Path | None:
     """Carrier-independent idempotent materializer (SD-111 P2 round 2 C-1).
 
     Turns one already-intent-stamped row into its durable pending-delivery
@@ -387,25 +459,52 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str]) -> Path | No
     ``row_fields`` already in the caller's hand, exactly the property that
     keeps a ``registry.lock -> record.lock`` nesting from ever existing
     (§4.4, the reason direction B was chosen over A). Two independent
-    triggers call this: (1) in-process, right after the terminal transaction
-    commits and the registry lock is released, and (2) the dispatch
-    reconcile path's idempotent backstop. Both converge on
+    callers reach this: (1) in-process, right after the terminal transaction
+    commits and the registry lock is released, and (2) the carrier that waits
+    for that execution, when the record is still missing
+    (`ensure_completion_record`). Both converge on
     ``dispatch_pending_delivery.create``'s ``O_EXCL`` + identity-verify
     semantics, so N calls for the same row produce exactly one record.
 
     Returns the record path, or ``None`` if the row carries no delivery
-    intent (nothing to materialize).
+    intent (nothing to materialize) or its result is not admitted yet. The
+    reason for a ``None`` goes to ``on_reason`` and, unless it is the ordinary
+    ``no-intent``, to the pending-delivery log (once per ``previous_reason``).
+
+    ``refused`` is the settlement's own refusal of this result. A result still refused once
+    all of its work ended past the notice TTL (`completion_overdue`) is not tried again: its
+    record is written already expired with that refusal, so every carrier finds the delivery
+    over and nobody is told late. When that record cannot be written the refusal stands as it
+    was noted, and the result stays owed.
     """
 
     if len(row_fields) != 6:
         raise JoinContractError("delivery-receipt-invalid")
     metadata = parse_registry_metadata(row_fields[5])
-    if metadata.get("workflow_completion") == "runtime-v1":
-        from dispatch_terminal_commit import owner_completion_pending
-        if owner_completion_pending(jobs, row_fields[1], metadata):
+    if not refused:
+        if metadata.get("delivery_intent") != "1":
+            _note_materialize_reason(jobs, metadata.get("attempt_id", ""), "no-intent",
+                                     on_reason=on_reason, log=False)
             return None
-    if metadata.get("delivery_intent") != "1":
+        admission = owner_delivery_admission(jobs, row_fields[1], metadata)
+        refused = "" if admission == "ready" else f"admission-{admission}"
+    if refused:
+        _note_materialize_reason(jobs, metadata.get("attempt_id", ""), refused,
+                                 on_reason=on_reason, previous_reason=previous_reason)
+        with suppress(OSError, ValueError, RuntimeError, ImportError):
+            if (metadata.get("delivery_intent") == "1"
+                    and materialize_backstop_due(jobs.resolve(strict=False).parent,
+                                                 metadata.get("parent_sid"), metadata.get("delivery_id"))
+                    and completion_overdue(jobs, row_fields)):
+                _create_delivery_record(jobs, metadata, undelivered=refused)
         return None
+    record = _create_delivery_record(jobs, metadata)
+    return pending_delivery.record_path(
+        jobs.resolve(strict=False).parent, metadata["parent_sid"], record["delivery_id"])
+
+
+def _create_delivery_record(jobs: Path, metadata: dict, *, undelivered: str = "") -> dict:
+    """Create the record of one intent-stamped row from the identity sealed in it."""
     required = (
         "delivery_id", "delivery_recipient_kind", "delivery_receipt_digest",
         "delivery_receipt_b64", "delivery_row_revision", "attempt_id",
@@ -416,10 +515,9 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str]) -> Path | No
             "delivery-persistence-refused", "intent-fields-incomplete"
         )
     receipt = unseal_delivery_receipt(metadata["delivery_receipt_b64"])
-    root = jobs.resolve(strict=False).parent
     route_id, route_node, parent_attempt_id = pending_record_identity(metadata, jobs)
-    record = pending_delivery.create(
-        root,
+    return pending_delivery.create(
+        jobs.resolve(strict=False).parent,
         recipient_kind=metadata["delivery_recipient_kind"],
         recipient_key=metadata["parent_sid"],
         delivery_id=metadata["delivery_id"],
@@ -432,8 +530,8 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str]) -> Path | No
         receipt=receipt,
         receipt_digest=metadata["delivery_receipt_digest"],
         row_revisions={metadata["attempt_id"]: metadata["delivery_row_revision"]},
+        undelivered=undelivered,
     )
-    return pending_delivery.record_path(root, metadata["parent_sid"], record["delivery_id"])
 
 
 def unpersistable_recipient_kind(metadata: dict) -> str:
@@ -449,12 +547,34 @@ def unpersistable_recipient_kind(metadata: dict) -> str:
     return kind
 
 
-def materialize_after_terminal_close(jobs: Path, attempt_id: str) -> Path | None:
-    """SD-111 P2 trigger 1 -- shared helper. Call once, right after a
-    lock-releasing terminal close (`close_attempt_row`, `close_attempt_row_if`,
+def _wake_obligation_runner(jobs: Path) -> None:
+    """Tell a resting obligation runner that a completion record is there: for a parent with no
+    carrier of its own left (OpenCode, a Claude whose hook is gone) the runner carries it."""
+    try:
+        from peer_obligations import ObligationStore
+        from shared_readiness import wake_runner
+        wake_runner(ObligationStore(jobs.resolve(strict=False).parent,
+                                    allow_state_root_creation=False).root)
+    except Exception:  # noqa: BLE001 - a wake only hastens; the runner's next pass finds the record
+        pass
+
+
+def materialize_after_terminal_close(jobs: Path, attempt_id: str, *,
+                                     on_reason=None, previous_reason=None) -> Path | None:
+    """SD-111 shared helper: turn a closed row's sealed delivery intent into
+    its pending-delivery record. Called right after a lock-releasing terminal
+    close (`close_attempt_row`, `close_attempt_row_if`,
     `reconcile_attempt_terminal`'s `closed` outcome, or
-    `marker_bound_delivery_transaction`'s `advanced` outcome) returns.  Never
-    from inside the registry lock, never from a carrier.
+    `marker_bound_delivery_transaction`'s `advanced` outcome) returns, and
+    again by the one carrier that waits for this execution
+    (`ensure_completion_record`) when the record is still missing. Never from
+    inside the registry lock.
+
+    A ``None`` result names its reason through ``on_reason`` (``row-missing``,
+    ``no-intent``, ``admission-<state>``, ``settlement-<result>:<reason>`` or
+    the refusal text) and the pending-delivery log; ``previous_reason`` is the
+    ``(attempt_id, reason)`` a looping caller last received, so a repeated
+    reason is not written again.
 
     Reads the just-closed row unlocked -- by the time this runs the delivery
     identity fields are already write-once immutable (§4.4), so an unlocked
@@ -478,20 +598,25 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str) -> Path | None
     try:
         row = current_attempt_row(jobs, attempt_id)
         if row is None:
+            _note_materialize_reason(jobs, attempt_id, "row-missing", on_reason=on_reason,
+                                     previous_reason=previous_reason)
             return None
         if row.metadata.get("worker_type") == "owner":
             from dispatch_owner_input import materialize_unresolved
             materialize_unresolved(jobs, attempt_id)
         if row.metadata.get("workflow_completion") == "runtime-v1":
-            from dispatch_terminal_commit import owner_completion_state, settle_owner_completion
-            # A held deterministic finalize refusal means this settle would
-            # re-drive the same refusal; only a lineage or runtime change
-            # clears the hold (the next finish/join judges again).
-            if owner_completion_state(jobs, row.status, row.metadata).reason == "producer-finalize-refused":
-                return None
-            settlement = settle_owner_completion(jobs, row.status, row.metadata)
-            if settlement is not None and settlement.result != "completed":
-                return None
+            from dispatch_terminal_commit import settle_owner_completion
+            refused = ""
+            if owner_delivery_admission(jobs, row.status, row.metadata) == "blocked":
+                refused = "admission-blocked"
+            else:
+                settlement = settle_owner_completion(jobs, row.status, row.metadata)
+                if settlement is not None and settlement.result != "completed":
+                    refused = f"settlement-{settlement.result}:{settlement.reason}"
+            if refused:
+                return materialize_pending_delivery(
+                    jobs, row.raw.split("\t"), refused=refused, on_reason=on_reason,
+                    previous_reason=previous_reason)
         if unpersistable_recipient_kind(row.metadata):
             # No record can ever take this kind; skip the claim work the notice
             # would gate and keep the existing refusal trace below.
@@ -508,12 +633,19 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str) -> Path | None
             sys.stderr.write(
                 f"replacement-duty-not-accepted attempt_id={attempt_id} reason={exc}\n"
             )
-        return materialize_pending_delivery(jobs, row.raw.split("\t"))
+        path = materialize_pending_delivery(jobs, row.raw.split("\t"), on_reason=on_reason,
+                                            previous_reason=previous_reason)
+        if path is not None:
+            _ack_parent_closed(jobs, row)
+            _wake_obligation_runner(jobs)
+        return path
     except (JoinContractError, pending_delivery.PendingDeliveryError, OSError, ImportError) as exc:
         sys.stderr.write(
             f"delivery-persistence-refused attempt_id={attempt_id} reason={exc}\n"
         )
-        _log_pending_delivery_refusal(jobs, attempt_id, str(exc))
+        _note_materialize_reason(jobs, attempt_id, str(exc), on_reason=on_reason,
+                                 previous_reason=previous_reason,
+                                 event="delivery-persistence-refused")
         return None
 
 
@@ -577,14 +709,14 @@ def supersede_pending_delivery_for_advance(jobs: Path, predecessor_attempt_id: s
 
 
 def materialize_backstop_due(root, parent_sid, delivery_id) -> bool:
-    """Whether the idempotent materialize backstop may run for one row.
+    """Whether a missing record may still be made for one row.
 
-    Shared by the global sweep below and the exact-attempt scope in
-    ``dispatch-registry.py`` so both honor the same condition: only when the
-    record file is absent AND no prune tombstone exists. A pruned record's
-    tombstone is proof its terminal state was already delivered and retained
-    past retention -- the backstop must never resurrect it as a fresh pending
-    obligation (B1). Read-only: no files are created, moved, or unlinked here.
+    Read by the carriers' creator (`ensure_completion_record`) and by the
+    retire observation: only when the record file is absent AND no prune
+    tombstone exists. A pruned record's tombstone is proof its terminal state
+    was already delivered and retained past retention -- a later call must
+    never resurrect it as a fresh pending obligation (B1). Read-only: no files
+    are created, moved, or unlinked here.
     """
     if not parent_sid or not delivery_id:
         return False
@@ -596,8 +728,193 @@ def materialize_backstop_due(root, parent_sid, delivery_id) -> bool:
         and not pending_delivery.tombstone_path(record_file).is_file()
 
 
+RECORD_WAIT_BACKOFF_CAP_SECONDS = 300.0
+
+
+class RecordOutcome(NamedTuple):
+    """What `ensure_completion_record` found: the record path once it exists,
+    else the reason it does not and whether waiting can still change that."""
+
+    path: Path | None
+    reason: str
+    wait: bool
+
+
+def ensure_completion_record(jobs: Path, attempt_id: str, memo: dict, *,
+                             interval: float = 5.0, now: float | None = None) -> RecordOutcome:
+    """The one call a completion carrier makes when it reads the exact record of
+    the execution it waits for and finds none.
+
+    Every carrier of every harness (the Claude rewake hook and its retained
+    successor, the Codex completion observer, the OpenCode turn helper) calls
+    this same function; none decides on its own. It only reaches
+    `materialize_after_terminal_close` -- the idempotent creator the close
+    already used, whose settlement and admission checks keep an unapproved
+    result from becoming a record -- when the record is absent with no
+    tombstone, and then not on every loop: the read-only admission is looked
+    at each time, the creator runs on the first absence, when that admission
+    changes, and when a backoff (the carrier's interval, doubling to
+    ``RECORD_WAIT_BACKOFF_CAP_SECONDS``) has passed. ``memo`` is the caller's own
+    dict and carries that state between its loops; nothing is written to disk
+    for it. ``wait`` is False when no loop can change the answer (no intent, a
+    record that already exists or was pruned, an unpersistable kind).
+    """
+
+    now = time.monotonic() if now is None else now
+    try:
+        row = current_attempt_row(jobs, attempt_id)
+        if row is None:
+            return RecordOutcome(None, "row-missing", True)
+        metadata = row.metadata
+        if row.status != "done":
+            return RecordOutcome(None, "not-closed", True)
+        if metadata.get("delivery_intent") != "1":
+            return RecordOutcome(None, "no-intent", False)
+        if unpersistable_recipient_kind(metadata):
+            return RecordOutcome(None, "recipient-kind-unknown", False)
+        root = jobs.resolve(strict=False).parent
+        if not materialize_backstop_due(root, metadata.get("parent_sid"),
+                                        metadata.get("delivery_id")):
+            record_file = pending_delivery.record_path(
+                root, metadata["parent_sid"], metadata["delivery_id"])
+            if record_file.is_file():
+                return RecordOutcome(record_file, "record-present", False)
+            return RecordOutcome(None, "record-retired", False)
+        admission = owner_delivery_admission(jobs, row.status, metadata)
+    except (JoinContractError, pending_delivery.PendingDeliveryError, OSError,
+            ImportError, ValueError) as exc:
+        return RecordOutcome(None, f"unreadable:{type(exc).__name__}", True)
+    changed = memo.get("admission") != admission
+    memo["admission"] = admission
+    if not changed and now < memo.get("next_at", 0.0):
+        return RecordOutcome(None, memo.get("reason", "waiting"), True)
+    reasons: list[str] = []
+    path = materialize_after_terminal_close(
+        jobs, attempt_id, on_reason=reasons.append, previous_reason=memo.get("logged"))
+    if path is not None:
+        memo.clear()
+        return RecordOutcome(path, "created", False)
+    reason = reasons[-1] if reasons else "not-created"
+    memo["logged"] = (attempt_id, reason)
+    memo["reason"] = reason
+    wait = memo["backoff"] = (interval if "backoff" not in memo else
+                              min(RECORD_WAIT_BACKOFF_CAP_SECONDS, memo["backoff"] * 2))
+    memo["next_at"] = now + wait
+    return RecordOutcome(None, reason, True)
+
+
+def completion_delivery_finished(jobs: Path, metadata: dict) -> bool:
+    """Whether this execution's own completion delivery is already over: its exact
+    record is terminal (received, expired or retired) or was pruned after that.
+
+    A closure judged again later (an old route closed another way, a route file that
+    is gone) then has nothing new to tell the parent. Unreadable is not over.
+    """
+    parent, delivery_id = metadata.get("parent_sid"), metadata.get("delivery_id")
+    if metadata.get("delivery_intent") != "1" or not parent or not delivery_id:
+        return False
+    root = Path(jobs).resolve(strict=False).parent
+    try:
+        if materialize_backstop_due(root, parent, delivery_id):
+            return False
+        record = pending_delivery.read(root, parent, delivery_id)
+    except (pending_delivery.PendingDeliveryError, OSError):
+        return False
+    return record is None or record.get("state") in pending_delivery.TERMINAL_STATES
+
+
+PARENT_READ_ACTOR = "parent-read:"
+
+
+def parent_reader_session(environ=None) -> str | None:
+    """The parent session whose own command this process is, or None.
+
+    A dispatched worker inherits its parent's session id, a native sub-session reports to it, and
+    runtime code that runs a command reads the output for itself: none of them is the parent."""
+    from parent_next_directive import RUNTIME_READER_ENV
+    env = os.environ if environ is None else environ
+    if (env.get("AGENT_DISPATCH_CHILD") == "1" or env.get("AGENT_DISPATCH_ATTEMPT_ID")
+            or env.get(RUNTIME_READER_ENV) == "1"):
+        return None
+    from session_identity import identity
+    reader = identity(env)
+    return reader.session_id if reader.known and reader.session_id and not reader.native_session_id else None
+
+
+def acknowledge_parent_read(jobs: Path, attempt_ids, *, environ=None) -> list[str]:
+    """Settle the completion delivery of each result the parent session just read itself.
+
+    A parent whose own command printed a finished result (`start` on the route, an
+    exact `harvest` with its verdict) or that closed the route has received it, so the
+    one record every carrier delivers from is acked here and no carrier brings the same
+    result again. Only a command that printed the result calls this, after printing it:
+    one that shows just that the work ended (`status`) leaves the delivery owed. A record that does not exist yet is made through `ensure_completion_record`
+    first: otherwise it would appear, and be delivered, after the parent went on.
+
+    Only the session that answers for the attempt now is its reader; anyone else
+    (`parent_reader_session`) leaves the delivery owed. Returns the acked delivery
+    ids; never raises.
+    """
+    session_id = parent_reader_session(environ)
+    if session_id is None:
+        return []
+    jobs = Path(jobs)
+    acked = []
+    for attempt_id in sorted({aid for aid in attempt_ids if aid}):
+        try:
+            if ensure_completion_record(jobs, attempt_id, {}).path is not None:
+                acked += _ack_read(jobs, attempt_id, session_id)
+        except Exception as exc:  # noqa: BLE001 -- an unproved read leaves the delivery owed
+            _log_pending_delivery_refusal(jobs, attempt_id, f"{PARENT_READ_ACTOR}{exc}")
+    return acked
+
+
+def _ack_read(jobs: Path, attempt_id: str, session_id: str) -> list[str]:
+    """Ack this execution's existing record for the session that already has its result."""
+    from route_authority import owns
+    row = current_attempt_row(jobs, attempt_id)
+    if (row is None or row.status != "done" or terminal_conflict_pending(row.metadata)
+            or owns(row.metadata, session_id, jobs) is not True):
+        return []
+    root = jobs.resolve(strict=False).parent
+    storage, delivery_id = row.metadata["parent_sid"], row.metadata["delivery_id"]
+    record = pending_delivery.read(root, storage, delivery_id)
+    if record is not None and not record["claim_authority"]:
+        # Nobody took it yet. Take it as a carrier does (the ledger acks only a record
+        # that was claimed); a carrier that wins this race has it claimed all the same.
+        with suppress(pending_delivery.PendingDeliveryError):
+            pending_delivery.claim(root, storage, delivery_id, lease_seconds=60.0,
+                                   claim_owner=f"{PARENT_READ_ACTOR}{os.getpid()}")
+        record = pending_delivery.read(root, storage, delivery_id)
+    if record is None or record["state"] not in pending_delivery.OPEN_STATES:
+        return []
+    settled = pending_delivery.ack_received(
+        root, storage, delivery_id,
+        expected_identity=pending_delivery.received_ack_identity(record, storage, delivery_id),
+        acked_by=PARENT_READ_ACTOR + session_id)
+    if settled["state"] != "acked":
+        return []
+    from dispatch_session_sweep import retire_queue_copies
+    retire_queue_copies(root, session_id, [(storage, settled)])
+    return [delivery_id]
+
+
+def _ack_parent_closed(jobs: Path, row) -> None:
+    """A record made after its parent had closed the route holds a result that parent already took."""
+    if row.metadata.get("workflow_completion") != "runtime-v1":
+        return
+    try:
+        from dispatch_notice_state import route_obligation_outcome
+        session_id = (route_obligation_outcome(row.metadata, jobs) or {}).get("closed_by_session")
+        if session_id:
+            _ack_read(jobs, row.metadata["attempt_id"], session_id)
+    except Exception as exc:  # noqa: BLE001 -- an unproved read leaves the delivery owed
+        _log_pending_delivery_refusal(jobs, row.metadata.get("attempt_id", ""), f"{PARENT_READ_ACTOR}{exc}")
+
+
 _DEAD_RECIPIENT_ROW_FIELDS = (
-    "attempt_id", "parent_sid", "parent_harness", "parent_runtime_pid",
+    "attempt_id", "parent_sid", "parent_harness", "main_runtime_harness",
+    "parent_completion_delivery", "parent_runtime_pid",
     "parent_runtime_pid_start", "parent_runtime_ns", "delivery_intent",
     "delivery_id", "delivery_receipt_digest", "delivery_row_revision",
     "route_id", "route_hash", "route_node", "owner_route_id",
@@ -626,16 +943,17 @@ def is_recorded_parent_runtime(owner_metadata: dict[str, str], binding) -> bool:
 def expire_pending_for_dead_recipient(
     jobs: Path, owner_metadata: dict[str, str], record: dict, *, attempt_id: str,
 ) -> str:
-    """Expire one exact pending delivery only for its positively dead original parent.
+    """Expire one exact pending delivery when the original process died and the session is absent.
 
     This is the shared single-record rule used by the periodic reconcile sweep
     and the retained-obligation runner. A handover changes the effective
     recipient and protects the original record; missing, unknown, or changed
     identity remains pending. Fresh registry lineage and record identity are
-    checked immediately before the existing declared expiry actor writes.
+    checked immediately before the existing declared expiry actor writes. The
+    same session can still receive delivery after resuming in another process.
 
-    Returns expired, pending (not positively dead), protected (successor or
-    identity changed), or skipped (incomplete/unreadable).
+    Returns expired, pending (process death or session absence unconfirmed),
+    protected (successor or identity changed), or skipped (incomplete/unreadable).
     """
     return _expire_exact_pending(
         jobs, owner_metadata, record, attempt_id=attempt_id,
@@ -665,9 +983,30 @@ def expire_pending_for_replaced_recipient(
         runtime_binding=tuple(runtime_binding))
 
 
+def expire_pending_for_ended_successor(
+    jobs: Path, owner_metadata: dict[str, str], record: dict, *, attempt_id: str,
+    successor: tuple[str, str],
+) -> str:
+    """Expire one exact pending delivery whose job moved to a session that ended too.
+
+    After a handover the launch-time process says nothing about who receives the
+    result. ``successor`` is the ``(harness, session id)`` the caller read as the
+    current recipient: it must still be the end of the confirmed lineage, and the
+    session itself must have ended. The same exact row and record checks as the
+    dead-recipient rule apply; the caller owns how old the delivery must be.
+
+    Returns expired, pending (the session's end is unconfirmed), protected
+    (another successor or identity changed), or skipped (incomplete/unreadable).
+    """
+    return _expire_exact_pending(
+        jobs, owner_metadata, record, attempt_id=attempt_id,
+        reason="recipient-session-gone", disposition_wanted="dead", successor=tuple(successor))
+
+
 def _expire_exact_pending(
     jobs: Path, owner_metadata: dict[str, str], record: dict, *, attempt_id: str,
     reason: str, disposition_wanted: str, runtime_binding: tuple[str, str, str] | None = None,
+    successor: tuple[str, str] | None = None,
 ) -> str:
     if not isinstance(owner_metadata, dict) or not isinstance(record, dict):
         return "skipped"
@@ -685,20 +1024,20 @@ def _expire_exact_pending(
             or pending_delivery.recipient_digest(recipient_key) != record.get("recipient_digest")
             or record.get("state") not in {"pending", "claimed", "sent-ambiguous"}):
         return "skipped"
+    holder = recipient_key if successor is None else successor[1]
     raw_pid = owner_metadata.get("parent_runtime_pid", "")
     pid_start = owner_metadata.get("parent_runtime_pid_start", "")
     try:
-        if not raw_pid or not pid_start:
-            return "skipped"
-        pid = int(raw_pid)
-        if pid <= 0:
-            return "skipped"
+        pid = int(raw_pid) if raw_pid and pid_start else 0
     except (TypeError, ValueError):
+        pid = 0
+    if successor is None and pid <= 0:
         return "skipped"
     if runtime_binding is not None and not is_recorded_parent_runtime(owner_metadata, runtime_binding):
         return "pending"
 
-    from dispatch_seat_handover import effective_parent, lineage_effect_lock
+    from dispatch_seat_handover import (
+        _registered_parent_harness, completion_recipient, effective_parent, lineage_effect_lock)
 
     def exact_current_row():
         current = current_attempt_row(jobs, attempt_id)
@@ -708,7 +1047,7 @@ def _expire_exact_pending(
         if any(metadata.get(key, "") != owner_metadata.get(key, "")
                for key in _DEAD_RECIPIENT_ROW_FIELDS):
             return None
-        if effective_parent(metadata, jobs) != recipient_key:
+        if effective_parent(metadata, jobs) != holder:
             return None
         return current
 
@@ -718,12 +1057,20 @@ def _expire_exact_pending(
         return "protected"
     if current is None:
         return "protected"
-    try:
-        disposition = process_identity_disposition(pid, pid_start)
-    except (ValueError, OSError):
-        return "pending"
-    if disposition != disposition_wanted:
-        return "pending"
+    if successor is not None:
+        from peer_steward_native import native_lifetime
+        if native_lifetime(*successor) != "ended":
+            return "pending"
+    else:
+        try:
+            disposition = process_identity_disposition(pid, pid_start)
+        except (ValueError, OSError):
+            return "pending"
+        if disposition != disposition_wanted:
+            return "pending"
+    if (disposition_wanted == "dead"
+            and completion_recipient(current.metadata, jobs, status=current.status, fresh=True)[0] != holder):
+        return "protected"      # nobody is left there, and its one supervisor is still to be told
 
     root = jobs.resolve(strict=False).parent
     try:
@@ -740,7 +1087,7 @@ def _expire_exact_pending(
     # Close both observation races: the attempt and its effective parent must
     # still be the same exact row after liveness and record rereads.
     try:
-        with lineage_effect_lock(owner_metadata, jobs, recipient_key) as current_owner:
+        with lineage_effect_lock(owner_metadata, jobs, holder) as current_owner:
             if not current_owner or exact_current_row() is None:
                 return "protected"
             # Recheck the exact record after acquiring the seat writer lock;
@@ -753,6 +1100,13 @@ def _expire_exact_pending(
                     or fresh_record.get("row_revisions") != record.get("row_revisions")
                     or attempt_id not in (fresh_record.get("attempt_ids") or [])):
                 return "protected"
+            if disposition_wanted == "dead":
+                from peer_address import presence
+
+                parent_harness = (_registered_parent_harness(owner_metadata) if successor is None
+                                  else successor[0])
+                if presence(parent_harness, holder) != "absent":
+                    return "pending"
             expired = pending_delivery.expire_if_due(
                 root, recipient_key, delivery_id,
                 actor="dispatch-reconcile",
@@ -961,24 +1315,26 @@ def _notice_owner_row_unreceivable(attempt_id: str, observation: NoticeOwnerObse
 def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
                                time_budget_s: float | None = None,
                                start_after: str | None = None,
-                               registry_start: int | None = None) -> dict[str, int]:
-    """SD-111 P2 trigger 2 + the single declared expiry actor (§2-b-2/§2-c).
+                               registry_start: int | None = None,
+                               read_context=None) -> dict[str, int]:
+    """The single declared expiry actor (§2-b-2/§2-c) and the retention prune.
 
     Meant to run on the same bounded cadence as ``dispatch-registry.py
     reconcile --apply`` (the existing "dispatch reconcile path" -- no new
-    driver process is introduced; this function is called from there).  Two
-    independent sweeps, neither depending on the other:
+    driver process is introduced; this function is called from there).  It
+    makes no completion record: a record is made by the close's first call or
+    by the carrier waiting for that execution (``ensure_completion_record``).
+    Independent sweeps, neither depending on the other:
 
-    1. **Materialize backstop.** Any row with ``delivery_intent`` stamped
-       that trigger 1 has not yet turned into a record (the crash window
-       between the terminal commit and trigger 1's in-process call) is
-       materialized here, idempotently converging with any other trigger.
+    1. **Owner input.** An owner row's unresolved input is materialized here,
+       idempotently converging with every other trigger.
     3. **Retention prune** (v67): terminal records past retention and orphan
        lock files are unlinked by the bounded prune the HOME retention pass
        also runs -- see ``pending_delivery.prune_bounded`` (its own per-call
        record/time budget, independent of the registry walk).
-       A pruned record leaves a tombstone that sweep 1 honours, so the
-       append-only row never re-materializes a delivered receipt (B1).
+       A pruned record leaves a tombstone that ``materialize_backstop_due``
+       honours, so the append-only row never re-materializes a delivered
+       receipt (B1).
     2. **Expiry.** Any open-state (``pending``/``claimed``/``sent-ambiguous``)
        record whose owning row's recorded launch-time incarnation
        (``parent_runtime_pid``/``parent_runtime_pid_start``, §2-a-5) is
@@ -1003,18 +1359,18 @@ def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
     end the returned ``cursor`` is ``None``, otherwise it is the last processed
     relative path.
 
-    A bounded pass whose backstops stop early does not reach the record loop
-    in that pass; the record loop starts once the backstops have reached the
+    A bounded pass whose owner-input walk stops early does not reach the record
+    loop in that pass; the record loop starts once the walk has reached the
     last row. Retention pruning still runs because it reads the records alone.
 
-    The per-row materialize backstops are the expensive part of the registry
-    pass, so a bounded pass resumes them: ``registry_start`` is the row index
+    The per-row owner-input walk is the expensive part of the registry
+    pass, so a bounded pass resumes it: ``registry_start`` is the row index
     to continue from, and a pass cut off by its budget returns the next index
     as ``registry_cursor``. Once they reach the last row, ``registry_cursor``
     is the row count until the record walk finishes, so the next pass goes on
     with the records. The authority view is still parsed from every row on
     every pass. A pass that resumes the record walk (``start_after``) skips
-    the backstops, which finished earlier in the same cycle. Without the
+    the owner-input walk, which finished earlier in the same cycle. Without the
     resume a pass that could not reach the last row restarted at row 0
     forever: on a 10k-row registry the runner re-read the same ~150 rows on
     every pass and never reached the record walk or the duties after it
@@ -1042,13 +1398,19 @@ def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
 
     bounded = max_rows is not None or time_budget_s is not None
     root = jobs.resolve(strict=False).parent
-    result = {"materialized": 0, "expired": 0, "skipped": 0,
+    result = {"expired": 0, "skipped": 0,
               "pruned_records": 0, "pruned_locks": 0, "prune_skipped": 0}
     counters = {"rows_read": 0, "records_read": 0, "budget_exhausted": 0}
     registry_complete = True
     registry_cursor = None
     try:
-        snapshot = registry_snapshot(jobs)
+        # The runner can supply its append-only observation for this scan.
+        # This is not a surrounding registry scope: later claim/effect checks
+        # still open and validate their own fresh authority.
+        snapshot = (read_context.registry_snapshot(jobs) if read_context is not None
+                    else registry_snapshot(jobs))
+        if snapshot is None:
+            raise FileNotFoundError(str(jobs))
         lines = snapshot.view.lines
         # The shared reader already says when a generation is not whole (a torn
         # last line, invalid UTF-8, a malformed row): such a read observed nothing.
@@ -1071,7 +1433,7 @@ def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
         if attempt_id:
             rows_by_attempt[attempt_id] = metadata
         parsed.append(metadata)
-    # The backstops ran to the last row earlier in this cycle when the record
+    # The owner-input walk ran to the last row earlier in this cycle when the record
     # walk is being resumed; otherwise continue them where the last pass stopped.
     first = len(parsed) if start_after is not None else min(registry_start or 0, len(parsed))
     for index in range(first, len(parsed)):
@@ -1088,20 +1450,11 @@ def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
         if attempt_id and metadata.get("worker_type") == "owner":
             from dispatch_owner_input import materialize_unresolved
             materialize_unresolved(jobs, attempt_id)
-        if attempt_id and metadata.get("delivery_intent") == "1":
-            if unpersistable_recipient_kind(metadata):
-                # Its refusal was recorded when the row closed; a stamped kind
-                # never changes, so retrying each sweep only repeats it.
-                result["skipped"] += 1
-            elif materialize_backstop_due(root, metadata.get("parent_sid"),
-                                          metadata.get("delivery_id")) \
-                    and materialize_after_terminal_close(jobs, attempt_id) is not None:
-                result["materialized"] += 1
 
     if registry_complete and start_after is None:
-        # The backstops reached the last row in this pass. If the record walk
+        # The owner-input walk reached the last row in this pass. If the record walk
         # below cannot finish too, the next pass must start at the records,
-        # not at row 0 again: a walk whose backstops end just as the budget
+        # not at row 0 again: a walk whose owner-input pass ends just as the budget
         # does would otherwise restart forever.
         registry_cursor = len(parsed)
     cursor = start_after
@@ -1325,6 +1678,87 @@ def _child_note(jobs: str, child, key: str = "note") -> str | None:
         return None
 
 
+def _is_blocked_owner_row(row) -> bool:
+    """The blocked_owner_followup gate, without its corrections sub-gate."""
+    meta = getattr(row, "metadata", None) or {}
+    return (getattr(row, "status", None) == "done" and meta.get("worker_type") == "owner"
+            and meta.get("note") == "dead-worker-blocked")
+
+
+def _receipt_has_blocked_owner(jobs: str, children) -> bool:
+    """True when the receipt holds a done owner child that ended dead-worker-blocked.
+
+    A BLOCKED owner's notice body predates the blocker line and delivery
+    recovery matches already-sent bytes against completion_match_followups,
+    whose legacy variant omits that body; adding any blocker line would leave
+    no variant equal to what main delivered. The suppression is therefore
+    receipt-wide, not per child: a sibling's line in a mixed receipt (say a
+    BLOCKED frame next to the owner) would push the pre-line body out of the
+    current and ignore_answer variants just the same. Mirror
+    blocked_owner_followup's owner/note gate, without its corrections
+    sub-gate: answered or not, both pre-line bodies (the blocked-owner text
+    and the generic handle) must reproduce."""
+    if not jobs:
+        return False
+    for child in children or ():
+        # Only a child that would carry a blocker line can be that owner; an
+        # unreadable row is skipped, never allowed to fail the whole notice.
+        if child.get("required_action") != "inspect-done-failure":
+            continue
+        try:
+            if _is_blocked_owner_row(exact_attempt_row(Path(jobs), child["attempt_id"])):
+                return True
+        except Exception:  # advisory gate only, like _child_blocker_line
+            continue
+    return False
+
+
+def _child_blocker_line(jobs: str, child, *, suppress: bool = False) -> str:
+    """`Blocker reported by <attempt>: <why>`, the blocker line of a BLOCKED child's own final handoff, read
+    from its log as the next round's worker reads it and escaped/bounded like a PASS note; "" when none,
+    unreadable, or suppressed for the whole receipt (see _receipt_has_blocked_owner)."""
+    if suppress:
+        return ""
+    try:
+        row = exact_attempt_row(Path(jobs), child["attempt_id"])
+        meta = row.metadata
+        if _is_blocked_owner_row(row):
+            return ""
+        view = (inspect_terminal_log(meta.get("log_file")) or {}) if readable_result(meta) == "BLOCKED" else {}
+        blocker = str(view.get("blocker") or "").strip()
+        if view.get("verdict") != "BLOCKED" or blocker in {"", "-", "none"}:
+            return ""
+        return f"Blocker reported by {child['attempt_id']}: {_escape_and_bound(blocker)[0]}"
+    except Exception:  # advisory text only: an unreadable row or log keeps the notice as it was
+        return ""
+
+
+def network_cause_line(metadata) -> str:
+    """The one line an end notice adds when the worker died without reaching its API server, else ""."""
+    from dispatch_supervisor_terminal import api_unreachable
+    cause = api_unreachable(metadata)
+    if not cause:
+        return ""
+    return (f"Cause for {metadata.get('attempt_id')}: network — its API server could not be reached ({cause})."
+            + (" `start` on the route continues this unit." if metadata.get("capability") == "unit" else ""))
+
+
+def unstarted_replacement(reason) -> str:
+    """What follows the cause line when its replacement was refused rather than still waiting."""
+    from dispatch_replacement import NETWORK_WAIT
+    return f" Its replacement did not start: {reason}." if reason and reason != NETWORK_WAIT else ""
+
+
+def _child_network_line(jobs: str, child, attention=()) -> str:
+    try:
+        cause = network_cause_line(exact_attempt_row(Path(jobs), child["attempt_id"]).metadata)
+        reason = next((item.get("reason") for item in attention or ()
+                       if item.get("source_attempt_id") == child["attempt_id"]), "")
+        return cause and cause + unstarted_replacement(reason)
+    except Exception:  # advisory text only: an unreadable row or log keeps the notice as it was
+        return ""
+
+
 def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
     """`Next ready:` lines for an owner's depth-2 stage/review row that just finished; [] when unsure.
 
@@ -1364,6 +1798,8 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
                     if test["id"] in missing and not set(missing) & set(test.get("depends_on") or ()):
                         lines.append("Next ready: " + worker_bootstrap.route_start_command(route_file, test["id"]))
                 completed = dispatch_stage_advance.completed_nodes(Path(jobs), route["route_id"])
+                if meta.get("note") == review_round_cap.REVIEW_BLOCKING_NOTE and not one_shot_review_route(route):
+                    completed -= {meta.get("route_node")}  # an earlier PASS marker of this node opens nothing now
                 started = dispatch_stage_advance.started_nodes(Path(jobs), route["route_id"], route["route_hash"])
                 for node in dispatch_stage_advance.runnable_successors(route, completed, started):
                     if test is not None and node.get("id") == test["id"]:
@@ -1381,7 +1817,7 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
                                          "Act on its verdict as your task describes, then return your final handoff.")
                     elif worker_bootstrap._dispatchable_stage(node):
                         lines.append("Next ready: " + worker_bootstrap.route_start_command(route_file, node["id"]))
-                    elif step := worker_bootstrap.human_run_step(route, route_file, node, jobs):
+                    elif step := worker_bootstrap.human_run_step(route, route_file, node, jobs, owner=True):
                         lines.append(f"Next ready: {step}")
                     else:
                         lines.append(f"Next ready: run {node['id']} yourself (per your Route steps).")
@@ -1391,6 +1827,51 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
     except ImportError:
         return []
     return list(dict.fromkeys(lines))
+
+
+def _group_gap_starts(receipt: dict, jobs: str) -> dict[str, str]:
+    """A `Next ready` start for each child whose sealed parallel group can continue now: the group
+    start's own discovery finds one member that ended without a result (process ended), the others
+    passed, and no successor is sealed yet. A dead leg's line replaces its inspection, so the owner
+    sees one step; a still-running peer keeps the ordinary lines. {} when unsure (advisory only)."""
+    starts: dict[str, str] = {}
+    found: dict[tuple[str, str], str] = {}
+    if not jobs:
+        return starts
+    for child in receipt.get("children") or ():
+        try:
+            meta = exact_attempt_row(Path(jobs), child["attempt_id"]).metadata
+            group = meta.get("batch_group")
+            if (meta.get("dispatch_depth") != "2" or meta.get("worker_type") in {"frame", "owner"}
+                    or not group or not meta.get("batch_manifest_sha256")):
+                continue
+            from route_identity import route_hash
+            import worker_bootstrap
+            route_file = Path(meta["route_file"])
+            route = json.loads(route_file.read_text())
+            if route.get("route_hash") != route_hash(route) or route["route_hash"] != meta.get("route_hash"):
+                continue
+            if "_join_dispatch_batch" not in sys.modules:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("_join_dispatch_batch",
+                                                              ROOT / "utilities/dispatch-batch.py")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                sys.modules["_join_dispatch_batch"] = module
+            batch = sys.modules["_join_dispatch_batch"]
+            key = (str(route_file), group)
+            if key not in found:
+                found[key] = ""
+                _record, partial = batch.discover_unstarted_partial_group(
+                    Path(jobs), route, batch.parallel_nodes(route, group), group)
+                if partial is not None and batch.partial_gap_lineage(Path(jobs), partial)["seal"] is None:
+                    found[key] = ("Next ready (continues only the leg that ended without a result; passed peers "
+                                  "are kept): " + worker_bootstrap.route_start_command(route_file, partial["gap_leg_id"]))
+            if found[key]:
+                starts[child["attempt_id"]] = found[key]
+        except Exception:  # advisory text only: a wait, an unreadable route or row keeps the receipt as it was
+            continue
+    return starts
 
 
 def _owner_handed_over_lines(route: dict, route_file: Path, node_id) -> list[str]:
@@ -1424,6 +1905,20 @@ RUNTIME_V1_FOLLOWUP_PREFIXES = {
            "do not reproduce it for the person."),
     False: "Owner finished; no harvest. Close per §0.5.",
 }
+_RUNTIME_V1_FOLLOWUP_KEYS = {True: "notice.followup.finished_summary", False: "notice.followup.finished"}
+
+
+def runtime_v1_followup_prefix(has_summary: bool, lang: str | None = None) -> str:
+    """The current first line of a finished runtime-v1 owner, in ``lang`` (default: declared)."""
+    return notice_text.text(_RUNTIME_V1_FOLLOWUP_KEYS[has_summary],
+                            RUNTIME_V1_FOLLOWUP_PREFIXES[has_summary], lang)
+
+
+def runtime_v1_followup_forms(has_summary: bool) -> tuple[str, ...]:
+    return notice_text.forms(_RUNTIME_V1_FOLLOWUP_KEYS[has_summary],
+                             RUNTIME_V1_FOLLOWUP_PREFIXES[has_summary])
+
+
 # The first line v4.32.4 shipped (frozen; receipt recovery only).
 SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES = {
     True: ("Original request/format apply. Review the result and continue approved work or its existing "
@@ -1464,33 +1959,123 @@ def unit_leg_report_line(metadata, *, jobs=None) -> str:
 
 
 def unit_leg_reason_line(metadata) -> str:
-    """`Reason: <why>` for a continued unit turn (one that wakes an earlier session) that ended as an error,
-    from the reason the row already records (`app-server-request-failed:thread/resume` when Codex refused to
-    wake the thread). "" for a first turn, any other row, or an end that recorded none."""
+    """`Reason: <why>` from what the row already records: a leg its launcher closed before the worker
+    spawned (its note), or a continued unit turn (one that wakes an earlier session) that ended as an error
+    (`app-server-request-failed:thread/resume` when Codex refused to wake the thread). "" for a first turn
+    that ran, any other row, or an end that recorded none."""
+    if (metadata.get("launch_outcome") == "never-launched" and metadata.get("launch_started") != "1"
+            and metadata.get("failure_class") != "cancelled"):
+        note = str(metadata.get("note") or "").removeprefix("dead-").strip()
+        return f"Reason: the worker did not start ({note or 'no reason recorded'}); nothing ran."
     reason = str(metadata.get("reconcile_reason") or "").strip()
     if not metadata.get("continues_attempt_id") or not reason:
         return ""
     return f"Reason: {reason}"
 
 
-def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failure: bool = True) -> str:
+def _owner_result_line(row: ChildRow, jobs) -> str:
+    from dispatch_replacement import _blocked_handoff
+    log = row.metadata.get("log_file")
+    path = _blocked_handoff(row.raw.split("\t"), row.metadata)
+    if not path and log and log != "-" and os.path.isfile(log):
+        path = log
+    return (f"Read the owner's result at {path}." if path else
+            "Inspect the owner's result with this command.\n"
+            + completion_harvest_command(row.attempt_id, "inspect-done-failure", jobs=str(jobs)))
+
+
+def blocked_owner_followup(row: ChildRow | None, *, jobs, agent_home=ROOT, ignore_answer=False) -> str:
+    """Give an unanswered BLOCKED owner outside a parked gate its existing answer handle."""
+    from dispatch_replacement import _retained_corrections
+    from parent_next_directive import correction_command
+    if (row is None or row.status != "done" or row.metadata.get("worker_type") != "owner"
+            or row.metadata.get("note") != "dead-worker-blocked"
+            or (not ignore_answer and _retained_corrections(jobs, row.attempt_id))):
+        return ""
+    return (f"Owner {row.attempt_id} ended BLOCKED. {_owner_result_line(row, jobs)}\n"
+            "Get the person's answer, put it in a file, and run correction_command.\n"
+            f"{correction_command(row.attempt_id, jobs, agent_home=agent_home)} --message-file <answer file>")
+
+
+def ended_review_followup(row: ChildRow | None, route, *, jobs, resume, agent_home=ROOT, ignore_answer=False) -> str:
+    """The next step of a solo owner that ended FAIL or BLOCKED on a review that admits no further check:
+    the findings left open, and the correction that gets their fix reviewed again. "" for any other end."""
+    from dispatch_attempt_policy import readable_result
+    from dispatch_replacement import _retained_corrections
+    from parent_next_directive import correction_command
+    import review_convergence
+    verdict = readable_result(row.metadata) if row is not None and row.status == "done" else ""
+    if (not verdict or row.metadata.get("worker_type") != "owner"
+            or (not ignore_answer and _retained_corrections(jobs, row.attempt_id))):
+        return ""
+    try:
+        left = review_convergence.ended_for_owner(route, jobs, row.attempt_id)
+    except (OSError, ValueError, KeyError, TypeError):  # an unreadable lineage claims nothing about the review
+        return ""
+    if not left:
+        return ""
+    findings = review_convergence.findings_text(left)
+    return (f"Owner {row.attempt_id} ended {verdict}: its independent review still blocks and admits no further "
+            f"check of the owner's own corrections. {_owner_result_line(row, jobs)}\n"
+            + (f"Findings still open: {findings}.\n" if findings else "")
+            + "Put how to fix them in a file and run correction_command: the corrected content then gets its "
+            "independent review again.\n"
+            f"{correction_command(row.attempt_id, jobs, agent_home=agent_home)} --message-file <fix file>"
+            + ("\nTo accept the result as it is or stop the work instead, run this handle; its receipt names the "
+               f"command:\n{resume}" if verdict == "FAIL" else ""))
+
+
+# Current body first. The remaining variants are only for exact delivery matching.
+# ``legacy_refusal_tail`` reproduces the body main delivered before the refused-review tail
+# changed: the provider line is present, but the tail is the pre-refusal wording. The network
+# cause line and the ended review's own next step are newer still, so that older body has neither.
+COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_answer": True},
+                             {"legacy_refusal_tail": True}, {"ignore_answer": True, "legacy_refusal_tail": True})
+
+
+def completion_match_followups(receipt: dict, *, jobs: str, current: str | None = None) -> tuple[str, ...]:
+    """Keep the current send body first and render the other match variants."""
+    if current is None:
+        current = completion_followup_text(receipt, jobs=jobs)
+    rendered = (current, *(completion_followup_text(receipt, jobs=jobs, **options)
+                           for options in COMPLETION_MATCH_VARIANTS[1:]))
+    # A sent body may have been worded in another language than this reader's: only the
+    # follow-up's first line differs, so swap it instead of reading the registry again.
+    swapped = []
+    for has_summary in RUNTIME_V1_FOLLOWUP_PREFIXES:
+        forms = runtime_v1_followup_forms(has_summary)
+        swapped.extend(text.replace(sent, other, 1) for text in rendered
+                       for sent in forms if sent in text for other in forms if other != sent)
+    return (*rendered, *(text for text in dict.fromkeys(swapped) if text not in rendered))
+
+
+def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failure: bool = True,
+                             ignore_answer: bool = False, legacy_refusal_tail: bool = False,
+                             lang: str | None = None) -> str:
     if not include_provider_failure:
-        return _completion_work_followup(receipt, jobs=jobs)
+        return _completion_work_followup(receipt, jobs=jobs, legacy=True, lang=lang)  # exact shipped body for replay matching
     lines = []
     refused = False
+    suppress_blocker_lines = _receipt_has_blocked_owner(jobs, receipt.get("children"))
     for child in receipt.get("children") or ():
         # The receipt keeps its delivery identity; the closed row holds the kind.
         if child.get("required_action") == "inspect-done-failure" and jobs:
             if kind := provider_failure_kind(_child_note(jobs, child, "provider_failure_kind")):
                 lines.append(f"Provider failure for {child['attempt_id']} was {kind}.")
                 refused = refused or content_refusal(kind)
+            elif blocker := _child_blocker_line(jobs, child, suppress=suppress_blocker_lines):
+                lines.append(blocker)
+            elif not legacy_refusal_tail and (
+                    cause := _child_network_line(jobs, child, receipt.get("replacement_attention"))):
+                lines.append(cause)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)
-    lines.append(_completion_work_followup(receipt, jobs=jobs))
+    lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer, refused=refused,
+                                           legacy_refusal_tail=legacy_refusal_tail, lang=lang))
     return "\n".join(lines)
 
 
-def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
+def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False, ignore_answer: bool = False, refused: bool = False, legacy_refusal_tail: bool = False, lang: str | None = None) -> str:
     if settled_parent_close(receipt.get("children")):
         return ("Parent-requested close has settled. No harvest, next-stage launch, "
                 "route restart, or manual finalization is required.")
@@ -1502,7 +2087,8 @@ def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
     summaries = []
     kept_notes = []
     parked_notes = []
-    unit_reports, other_work = [], False
+    blocked_notes = {}
+    unit_reports, other_work, unreached = [], False, False
     if jobs:
         from route_identity import route_hash
         for child in receipt["children"]:
@@ -1544,6 +2130,7 @@ def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
                 report = unit_leg_report_line(meta)
                 if meta["worker_type"] not in {"owner", "frame"}:
                     unit_reports.append("\n".join(filter(None, (report, unit_leg_reason_line(meta)))))
+                    unreached = unreached or not (legacy or legacy_refusal_tail) and bool(network_cause_line(meta))
                 else:
                     other_work = True
                 if meta["worker_type"] == "owner" and child["required_action"] == "inspect-done-failure":
@@ -1554,20 +2141,41 @@ def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
                             f"Owner {child['attempt_id']} paused at human gate {parked['gate']} "
                             f"({parked['status']}); this is not a failure. The start handle below returns "
                             "the exact release command, or starts the continuation once the gate is released.")
+                    elif not legacy and (blocked := not legacy_refusal_tail and ended_review_followup(
+                            row, route, jobs=jobs, resume=work_commands[child["attempt_id"]], ignore_answer=ignore_answer)
+                            or blocked_owner_followup(row, jobs=jobs, ignore_answer=ignore_answer)):
+                        blocked_notes[work_commands[child["attempt_id"]]] = blocked
             except (OSError, ValueError, KeyError, JoinContractError):
                 continue  # Legacy/corrupt context retains the exact inspection surface below.
-    commands = [work_commands.get(child["attempt_id"]) or
+    if blocked_notes:
+        remaining = [child for child in receipt["children"]
+                     if work_commands.get(child["attempt_id"]) not in blocked_notes]
+        return "\n".join(blocked_notes.values()) + ("\n" + _completion_work_followup(
+            {**receipt, "children": remaining}, jobs=jobs, ignore_answer=ignore_answer, refused=refused,
+            legacy_refusal_tail=legacy_refusal_tail, lang=lang) if remaining else "")
+    gap_starts = _group_gap_starts(receipt, jobs)
+    commands = list(dict.fromkeys(work_commands.get(child["attempt_id"]) or gap_starts.get(child["attempt_id"]) or
                 completion_harvest_command(child["attempt_id"], child["required_action"],
-                    jobs=jobs) for child in receipt["children"]]
+                    jobs=jobs) for child in receipt["children"]))
     if completed_work and all(child["attempt_id"] in completed_work for child in receipt["children"]):
         notes = [f"The approved route plan names a next leg (index {child['next_leg']['index']}): "
                  f"{child['next_leg']['compose_command']}" for child in receipt["children"] if child.get("next_leg")]
-        return (RUNTIME_V1_FOLLOWUP_PREFIXES[bool(summaries)]
+        has_command = bool(notes)
+        for child in receipt["children"]:
+            followup = child.get("apply_followup") or {}
+            if followup.get("targets"):
+                has_command = True
+                names = ", ".join(item["path"] for item in followup["targets"])
+                notes.append(f"The request asked these files to be replaced by this route's results, which are not applied yet ({names}). Open the apply task: {followup['display']}")
+            if followup.get("unrequested"):
+                names = ", ".join(followup["unrequested"])
+                notes.append(f"Results not applied to tracked files and not marked for replacement by the request: {names}.")
+        return (runtime_v1_followup_prefix(bool(summaries), lang)
                 + "".join("\n" + summary for summary in summaries)
                 + "".join("\n" + note for note in kept_notes)
                 + ("".join("\n" + note for note in notes)
                    + ("\nIf this next leg is already approved, execute it in this turn or its existing registered continuation. "
-                      "Nothing starts it from receipt alone; obtain approval only for work outside the existing scope." if notes else "")))
+                      "Nothing starts it from receipt alone; obtain approval only for work outside the existing scope." if has_command else "")))
     if work_commands and not other_work and unit_reports and len(unit_reports) == len(work_commands):
         # A unit route's review that ended failed and was not read as finished work: no frame is
         # involved, so say what the handle returns and where the report is.
@@ -1576,7 +2184,13 @@ def _completion_work_followup(receipt: dict, *, jobs: str) -> str:
                 + "Continue the existing work with its exact handle:\n"
                 + "\n".join(dict.fromkeys(command for command in commands if command))
                 + "\nThis reuses registered attempts and the shared outcome/cleanup controller. "
-                  "No replacement launch or manual workflow/cycle finalization is implied.")
+                + ("The handle runs this review once more on this route without the refused harness and model, "
+                   "or its receipt says why not and what to run (for a route pinned to that harness, how to move "
+                   "the pin). No manual workflow/cycle finalization is implied."
+                   if refused and not legacy_refusal_tail else
+                   "This notice started nothing by itself, and no manual workflow/cycle finalization is implied."
+                   if unreached else
+                   "No replacement launch or manual workflow/cycle finalization is implied."))
     if work_commands:
         text = "\n".join(dict.fromkeys(command for command in commands if command))
         return ("\n".join(parked_notes) + ("\n" if parked_notes else "")
@@ -1716,6 +2330,8 @@ def _batch_receipt_projection(
 
 
 def _received_ack_actor_valid(acked_by: object, carrier: str, recipient_sid: str, *, jobs=None, record=None) -> bool:
+    if acked_by == PARENT_READ_ACTOR + recipient_sid:
+        return True
     if isinstance(acked_by, str) and acked_by.startswith("peer-received:"):
         if jobs is None or record is None:
             return False
@@ -1788,8 +2404,8 @@ def cached_batch_delivery_state(
     ``resolved``: the ledger already closed this delivery. Every child record
     is terminal (acked/expired/rejected) or was pruned after a terminal state.
     ``unmaterialized``: a child row carries intent but has neither a record
-    nor a prune tombstone. Its terminal close or the reconcile backstop owns
-    that record, never a carrier; absence is not resolution.
+    nor a prune tombstone. Its terminal close or the carrier waiting for that
+    execution makes that record; absence is not resolution.
     ``partial``: some child deliveries were retired while another child's
     record is still open. The batch can no longer be sent as one, and the
     open record still owes its delivery, so nothing is resent or completed.
@@ -1990,6 +2606,26 @@ def _completed_next_leg(jobs: Path, attempt_id: str):
         return None
 
 
+def _completed_apply_followup(jobs: Path, attempt_id: str):
+    try:
+        row = exact_attempt_row(Path(jobs), attempt_id)
+        meta = row.metadata
+        if meta.get("worker_type") != "owner" or meta.get("dispatch_depth") != "1":
+            return None
+        from dispatch_terminal_commit import owner_completion_state
+        if owner_completion_state(Path(jobs), row.status, meta).state != "complete":
+            return None
+        from route_identity import route_hash
+        route = json.loads(Path(meta.get("owner_route_file") or meta.get("route_file") or "").read_text())
+        if (route.get("route_hash") != route_hash(route)
+                or route["route_hash"] != (meta.get("owner_route_hash") or meta.get("route_hash"))):
+            return None
+        import deliverables
+        return deliverables.apply_followup(route)
+    except (OSError, ValueError, KeyError, TypeError, JoinContractError, DispatchContractError):
+        return None
+
+
 def settle_open_pass(jobs: Path, attempt_id: str) -> bool:
     """Close an open stage child whose process has exited and whose own envelope is a
     readable PASS, through the runtime's own settlement (`settle_finished_attempt`), so a
@@ -2091,6 +2727,11 @@ def receipt_with_delivery_observability(
             child["next_leg"] = next_leg
         else:
             child.pop("next_leg", None)
+        apply_followup = _completed_apply_followup(jobs, attempt_id) if classification == "success" else None
+        if apply_followup is not None:
+            child["apply_followup"] = apply_followup
+        else:
+            child.pop("apply_followup", None)
         children.append(child)
     projected = dict(receipt)
     projected["children"] = children
@@ -2217,9 +2858,22 @@ class SupervisedDispatchContext:
 
 
 def runtime_wait_requested(value: object) -> bool:
-    """Accept only the exact owner park sentinel, never prose that mentions it."""
+    """Accept the owner park sentinel as a line of its own that ends the message.
 
-    return isinstance(value, str) and value.strip() == RUNTIME_WAIT_SENTINEL
+    Text before it is ignored, as the terminal handoff ignores a sentence before its
+    block: an owner that explained its wait first was read as a broken handoff and
+    ended dead-contract (2026-12-25), without the one correction a wait gets. Prose that
+    mentions the line is still no request, and a finished handoff stays the result.
+    """
+
+    if not isinstance(value, str):
+        return False
+    *before, last = value.strip().splitlines() or [""]
+    if last.strip() != RUNTIME_WAIT_SENTINEL:
+        return False
+    from route_authority import handoff_search
+
+    return handoff_search("\n".join(before)) is None
 
 
 def unstarted_child_attempts(rows: list[ChildRow]) -> set[str]:
@@ -2354,7 +3008,20 @@ def settle_runtime_wait_children(
 def start_retry_prompt(attempts: set[str] | None = None) -> str:
     """Bounded same-session correction for a preview/register-only park."""
 
-    exact = ",".join(sorted(attempts or ())) or "none"
+    if not attempts:
+        # The owner waits for something, but nothing it registered is still open: what it
+        # waits for has ended (its receipt came earlier) or was never started.
+        return (
+            "Runtime wait was rejected because no registered child or resource run of yours "
+            "is still open (registered-only attempts: none). First read the results already "
+            "delivered to you: continue from the result of work that has ended, and do not "
+            "start it again. If a child was never started, rerun the checked child "
+            "dispatch with --start, not --dry-run or --register, and yield "
+            "`runtime_wait: registered-children` only after the start receipt itself reports "
+            "registered=1, started=1, and child_spawned=1. If nothing is left to do, end with "
+            "the terminal handoff. Do not perform unrelated work."
+        )
+    exact = ",".join(sorted(attempts))
     return (
         "Runtime wait was rejected because no fully started child batch exists "
         f"(registered-only attempts: {exact}). In this turn, rerun the checked child "
@@ -2506,10 +3173,9 @@ def _append_supervisor_transition(
     """Append the exact outer process and phase edge for later diagnosis."""
 
     try:
-        stat_fields = (Path("/proc") / str(os.getpid()) / "stat").read_text(
-            encoding="utf-8"
-        )
-        process_start = stat_fields[stat_fields.rfind(")") + 2 :].split()[19]
+        process_start = process_start_ticks(os.getpid())
+        if not process_start:
+            raise OSError("own start unread")
         event = {
             "schema_version": 1,
             "parent_attempt_id": parent_attempt_id,
@@ -4400,6 +5066,7 @@ def recover_receiptless_attempt(jobs: Path, row: ChildRow) -> dict[str, object]:
                 "reason": "recovery-process-failed"}
 
 
+@process_table_scan_outside()      # a join inside an observer's pass reaches this
 def settle_finished_attempt(
     jobs: Path, row: ChildRow, previous: tuple[object, object] | None = None
 ) -> dict[str, object]:
@@ -4801,6 +5468,23 @@ def _join_snapshot(
         time.sleep(interval)
 
 
+def _settle_lost_watcher(jobs: Path, row: ChildRow, previous=None) -> dict[str, object]:
+    """Settle an open detached attempt whose post-exit watcher ended before its receipt.
+    Any other row is left to its live watcher or a recovering join, unwritten."""
+    if row.status not in OPEN_STATES or reap_watcher_state(row.metadata) != "lost":
+        return {"attempt_id": row.attempt_id, "closed": False, "reason": "terminal-commit-pending"}
+    return settle_unwatched_attempt(jobs, row, previous)
+
+
+def settle_unwatched_attempt(jobs: Path, row: ChildRow, previous=None) -> dict[str, object]:
+    """Take the last step of an attempt nobody watches any more, as its post-exit watcher
+    would: close it, and close a repeated refusal typed. The caller proved the watcher gone."""
+    outcome = settle_finished_attempt(jobs, row, previous)
+    if outcome.get("closed") is False and str(outcome.get("reason") or "").startswith("completion-"):
+        outcome = settle_finished_attempt(jobs, row, (False, outcome["reason"]))
+    return outcome
+
+
 def join_selected_attempts(*, jobs: Path, expected_attempts: set[str],
                            timeout: float = 0.0, interval: float = 2.0,
                            recover: bool = True, observation_context=None,
@@ -4816,15 +5500,20 @@ def join_selected_attempts(*, jobs: Path, expected_attempts: set[str],
         return [exact_attempt_row(jobs, attempt, registry_append_only=registry_append_only)
                 for attempt in sorted(attempts)]
 
+    initial = refresh(expected_attempts)
+    # A read-only wait still takes a lost watcher's step: a person's session has no other settler.
+    lost_watcher = not recover and any(
+        row.status in OPEN_STATES and reap_watcher_state(row.metadata) == "lost" for row in initial)
     return _join_snapshot(
         jobs=jobs,
-        initial=refresh(expected_attempts), refresh=refresh,
+        initial=initial, refresh=refresh,
         identity={"selected_attempts": ",".join(sorted(expected_attempts))},
         interval=interval, timeout=timeout, liveness_command=None,
         liveness_probe_timeout=30.0, env=None,
         recovery=(lambda row: recover_receiptless_attempt(jobs, row)) if recover else None,
         observation_jobs=jobs if recover else None,
-        settlement=(lambda row, previous=None: settle_finished_attempt(jobs, row, previous)) if recover else None,
+        settlement=(lambda row, previous=None: settle_finished_attempt(jobs, row, previous)) if recover
+        else (lambda row, previous=None: _settle_lost_watcher(jobs, row, previous)) if lost_watcher else None,
         observation_context=observation_context,
         registry_append_only=registry_append_only,
         stop_when=stop_when,
@@ -5507,7 +6196,8 @@ def _reconcile_late_terminal_conflict(row: ChildRow, *, jobs: str | Path) -> str
             "reconcile_reason": f"late-terminal-envelope:{terminal.get('verdict')}",
         }
         if note == REVIEW_BLOCKING_NOTE and terminal.get("artifact_path_b64"):
-            evidence["review_artifact_b64"] = str(terminal["artifact_path_b64"])
+            # The report reference with its byte binding, as every other blocking-review writer records it.
+            evidence.update(blocking_review_evidence(terminal))
         reconcile_attempt_terminal(Path(jobs), current.attempt_id, note, evidence=evidence)
         updated = exact_attempt_row(Path(jobs), current.attempt_id)
         return ("terminal-evidence-conflict"
@@ -5722,7 +6412,8 @@ def close_reaped_child(
 
     reason = close_finished_child(row, jobs=jobs)
     if (reason.startswith("completion-") and row.status in OPEN_STATES
-            and (refused_before is True or (refused_before and refused_before == reason))):
+            and (refused_before is True or (refused_before and completion_reason_base(refused_before)
+                                            == completion_reason_base(reason)))):
         return _close_refused_completion(row, jobs=jobs, reason=reason)
     return reason
 
@@ -5843,6 +6534,35 @@ def _close_invalid_envelope_child(
     return closed
 
 
+COMPLETION_REJECTED = "completion-rejected"
+# `capability-route: <typed-reason>[:detail]` -- the hyphenated word only; never the detail, a path
+# or an id, and not the first word of a plain sentence.
+_REFUSAL_LINE = re.compile(r"capability-route: (?P<word>[a-z0-9]+(?:-[a-z0-9]+)+)(?=$|[\s:])")
+
+
+def _refusal_word(stderr: object) -> str:
+    """``:<typed reason>`` when the refusal's last ``capability-route:`` line is typed, else ``""``.
+
+    A diagnostic for the row's ``reconcile_reason`` and nothing else: every
+    decision reads ``completion_reason_base``. Only the last such line counts
+    (the ``next_action=`` line that can follow a typed wait is skipped): a
+    plain last line leaves no reason rather than an earlier warning's word.
+    """
+
+    for line in reversed(stderr.splitlines() if isinstance(stderr, str) else []):
+        line = line.strip()
+        if line.startswith("capability-route: ") and not line.startswith("capability-route: next_action="):
+            match = _REFUSAL_LINE.match(line)
+            return ":" + match["word"][:80] if match else ""
+    return ""
+
+
+def completion_reason_base(reason: str) -> str:
+    """``completion-rejected`` for a refusal that names its typed reason; any other reason as is."""
+
+    return COMPLETION_REJECTED if reason.startswith(COMPLETION_REJECTED + ":") else reason
+
+
 def run_route_completion(command: list[str], *, timeout: float = 60.0) -> str:
     """Named seam for the completion invocation — tests replace only this.
 
@@ -5858,7 +6578,7 @@ def run_route_completion(command: list[str], *, timeout: float = 60.0) -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return "completion-transient:%s" % type(exc).__name__
-    return "" if result.returncode == 0 else "completion-rejected"
+    return "" if result.returncode == 0 else COMPLETION_REJECTED + _refusal_word(result.stderr)
 
 
 COMPLETION_BUDGET_S = 600.0
@@ -5873,7 +6593,7 @@ def complete_route_with_budget(
 ) -> str:
     """Retry a completion command until it settles or the budget runs out.
 
-    ``""`` is success. ``"completion-rejected"`` is a genuine typed contract
+    ``""`` is success. ``"completion-rejected[:<typed reason>]"`` is a genuine typed contract
     refusal and gets exactly one immediate retry (recovers the ordinary
     marker-already-published race) before being returned as-is -- this is
     the pre-existing "one bounded retry" both former call sites did.
@@ -5895,7 +6615,7 @@ def complete_route_with_budget(
     reason = run(command)
     if not reason:
         return ""
-    if reason == "completion-rejected":
+    if completion_reason_base(reason) == COMPLETION_REJECTED:
         return run(command)
     if not reason.startswith("completion-transient:"):
         return reason
@@ -5910,7 +6630,7 @@ def complete_route_with_budget(
         reason = run(command, timeout=min(120.0, remaining))
         if not reason:
             return ""
-        if reason == "completion-rejected":
+        if completion_reason_base(reason) == COMPLETION_REJECTED:
             return run(command)
         if not reason.startswith("completion-transient:"):
             return reason

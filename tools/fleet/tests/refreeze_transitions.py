@@ -56,8 +56,7 @@ for case in cases:
             if event.get("type") == "key" and event.get("key") == "q":
                 continue
             frame = draw(vm, state, case["cols"], 45, beat=1)
-            tabs = tuple(hit.action[1] for hit in frame.hits if hit.action[:1] == ("tab",))
-            state, _effects = reduce(state, {**event, "tabs": tabs, "order": order}, frame)
+            state, _effects = reduce(state, {**event, "order": order}, frame)
             step = by_state.get(T._nav_projection(state))
             if step is None:
                 raise SystemExit(f"{case['name']}: unexpected state {T._nav_projection(state)}")

@@ -262,6 +262,12 @@ class Scenario:
         with self.transcript_path().open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(event, ensure_ascii=False) + "\n")
 
+    def model(self, *blocks: dict):
+        """The model's next reply, as Claude Code writes it."""
+        self.replies = getattr(self, "replies", 0) + 1
+        self.transcript({"type": "assistant", "message": {
+            "id": f"msg-{self.replies}", "role": "assistant", "model": "claude-fixture", "content": list(blocks)}})
+
     @staticmethod
     def notification(text: str) -> str:
         # Claude Code's shape: the notification block, then the hook output in a reminder.
@@ -354,6 +360,9 @@ def _claude(scenario: Scenario, prompts=PROMPTS_AFTER) -> None:
     def tool_boundary(item=None) -> str:
         # The model's next tool names the completion it just read, as a turn that acts on it does.
         command = f"dispatch-harvest.py --attempt {item['attempt']}" if item else "true"
+        scenario.model({"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": command}})
+        scenario.transcript({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}})
         payload = scenario.payload("PostToolUse", tool_name="Bash", tool_input={"command": command})
         if hasattr(pmr, "note_turn_tool"):
             pmr.note_turn_tool(payload)
@@ -365,7 +374,10 @@ def _claude(scenario: Scenario, prompts=PROMPTS_AFTER) -> None:
         elif "defer_queued" in parameters:
             kwargs["defer_queued"] = True
         text, batches = pmr.tool_boundary_records(PARENT_SID, time.monotonic() + 6, **kwargs)
-        pmr.settle_tool_boundary_records(PARENT_SID, batches, bool(text))
+        if "payload" in inspect.signature(pmr.settle_tool_boundary_records).parameters:
+            pmr.settle_tool_boundary_records(PARENT_SID, batches, bool(text), payload)
+        else:
+            pmr.settle_tool_boundary_records(PARENT_SID, batches, bool(text))
         if text:
             scenario.transcript({"type": "attachment", "attachment": {
                 "type": "hook_additional_context", "hookEvent": "PostToolUse", "content": [text]}})
@@ -378,7 +390,8 @@ def _claude(scenario: Scenario, prompts=PROMPTS_AFTER) -> None:
             def flush(self):
                 self.flushed = True
         out = Out()
-        pmr.handle_stop(scenario.payload("Stop"), out)
+        scenario.model({"type": "text", "text": "ok"})
+        pmr.handle_stop(scenario.payload("Stop", last_assistant_message="ok"), out)
         text = ""
         for line in out.getvalue().splitlines():
             with contextlib.suppress(ValueError, KeyError, TypeError):
@@ -472,6 +485,8 @@ def _claude_queue_order(scenario, item, rewake_emit, prompt_hook, tool_boundary,
         if pattern == "q-unarmed":
             scenario.carry("stop", stop(), extra_turn=True)
         else:
+            scenario.transcript({"type": "assistant", "isApiErrorMessage": True, "message": {
+                "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "API Error"}]}})
             scenario.turn += 1
             scenario.carry("prompt-hook", prompt_hook(typed_next, typed=True), prompt="typed")
         return None
@@ -483,6 +498,8 @@ def _claude_queue_order(scenario, item, rewake_emit, prompt_hook, tool_boundary,
         # Esc hands the queued notification back and cuts the turn: no Stop runs.
         scenario.carry("tool-boundary", tool_boundary(item))
         scenario.transcript({"type": "queue-operation", "operation": "popAll", "content": note})
+        scenario.transcript({"type": "user", "message": {"role": "user", "content": [
+            {"type": "text", "text": "[Request interrupted by user]"}]}})
         scenario.turn += 1
         scenario.carry("prompt-hook", prompt_hook(typed_next, typed=True), prompt="typed")
     elif pattern in {"q-absorbed", "q-moved"}:
@@ -692,6 +709,15 @@ STEWARD_STEPS = (
 )
 
 
+def _notice_header_heads(sweep) -> tuple[str, ...]:
+    """How the notice header line starts, in every language the measured tree can word it."""
+    try:
+        import notice_text
+    except ImportError:  # a tree from before notices followed the declared language
+        return ("Hearting notice",)
+    return ("Hearting notice", *notice_text.forms("notice.header.notice", sweep.NOTICE_DELIVERY_HEADER))
+
+
 def _steward(scenario: Scenario) -> dict:
     """The periodic steward check, through the tree's own `steward_check` and notice carrier."""
     import peer_obligations
@@ -735,7 +761,8 @@ def _steward(scenario: Scenario) -> dict:
                 sweep.ack_delivered(scenario.state, sid, records_out, acked_by="fixture-steward")
                 duty = store.get(SC.duty_id(harness, sid))
                 SC.advance(duty, store, now=due + 100)
-            header = next((line for line in text.splitlines() if line.startswith("Hearting notice")), "")
+            header = next((line for line in text.splitlines()
+                           if line.startswith(_notice_header_heads(sweep))), "")
             steps.append({"step": index, "label": label, "woke": bool(text), "chars": len(text),
                           "fixed_header_chars": len(header), "text": text})
     return {"steps": steps, "wakes": sum(step["woke"] for step in steps),

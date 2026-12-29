@@ -81,6 +81,10 @@ which seals a fresh epoch, activates the writer fence, and folds the remote
 into the new store. `--dry-run` prints the policy without writing or joining,
 and `harness memory status` reports what is recorded.
 
+An `https://github.com/...` remote works as well on a machine whose git logs in
+there (`gh auth login`, then `gh auth setup-git`). When the remote cannot be reached the join says so and
+exits 1; run the same command again once `git ls-remote <url>` works there.
+
 The store must be empty: a machine that already holds memory needs the
 sealed-seed cutover (`mem migration`) instead, and the join refuses it rather
 than forking that history. The exchange directory must be a private per-host
@@ -91,6 +95,25 @@ refused when the home directory is itself a registered project root. The
 remote holds only immutable operation objects under `protocol/v2/ops/`, never
 executable content, so the exchange repository is a data channel and never an
 instruction source.
+
+A newly joined device may still lack settings of your own, and Hearting does
+not know which those are. Name a command of yours that does in
+`${XDG_CONFIG_HOME:-$HOME/.config}/hearting/personal-setup.json`:
+
+```json
+{"command": ["python3", "~/my-check.py"]}
+```
+
+`harness memory join` runs it once at its end and shows what it found;
+`harness verify` shows the same later. The command runs without a shell, from
+your home directory, for at most 30 seconds. It prints one finding a line —
+`differs <path>`, `missing <what> <name>`, or `optional <what> <name>`; any
+other line is shown as it is — and exits 1 when something differs or is
+missing, else 0. Keep secret values out of both the command and what it
+prints. Hearting only shows the answer: it changes no setting, and the result
+and exit code of the join and of `verify` stay the same whatever the check
+does. On a device where no check is named, the join says so in one line and
+`verify` says nothing.
 
 ## User model configuration
 
@@ -153,7 +176,12 @@ activation record carrying a retired `profile*` field is read but ignored.
 
 - Managed `packaged` releases are the general-user default. The release
   updater verifies an archive in staging, activates only runtimes still bound
-  to the previous managed release, then atomically switches `current`.
+  to a managed release (`releases/*`, the previous one or an earlier one a
+  skipped update left behind), then atomically switches `current`. Rerunning
+  it on the same release brings those left behind up to date. It reads the
+  user's runtime homes: a worker's private config home (one with
+  `worker-home.json`) leads back to the home it replaced, while a config
+  directory the user set stays as set.
 - The SHA-256 sidecar is an integrity/corruption check. Authenticity remains
   anchored to the repository's GitHub Release and HTTPS publisher account; the
   sidecar is not an independent signature.
@@ -217,6 +245,18 @@ harness install claude
   The operation records an original-checksum backup and a transaction journal.
   The legacy plugin generator is an optional distribution artifact and is not
   part of Phase 1 activation.
+- **No signature lines on commits and pull requests:** the Claude settings
+  carry `attribution` = `{"commit": "", "pr": "", "sessionUrl": false}`. It is a
+  default, not an enforced value: activation adds it only when `settings.json`
+  has no `attribution` key, a value the user wrote (any value, including a
+  partial object) stays without a conflict, and uninstall removes it only if
+  activation added it and it is unchanged. A value copied with a fresh
+  `settings.json` therefore stays after uninstall. Every registered Claude
+  worker home gets the same default when it is built; a home already built for a
+  running attempt is not rewritten. Codex has no local switch: its
+  `Co-authored-by` trailer and pull-request line follow the commit attribution
+  setting of the signed-in ChatGPT account (API-key sign-in has none), so turn
+  it off there. The OpenCode CLI adds no signature line of its own.
 - **Hook coexistence semantics** (`runtime_activation.py` merge contract):
   pre-existing user hook entries are preserved verbatim and keep their array
   position; harness entries are appended after them within each event, so on
@@ -290,8 +330,8 @@ bash "$(sh ~/.local/share/hearting/current/utilities/agent-home.sh)/adapters/cla
    (`CLAUDE.md`, `statusline.sh`) are absent or pointer-text on
    Windows, and `~/.claude/CLAUDE.md` never loads. The installer copies each from
    its single source of truth (`adapters/claude/<name>`) into the runtime home
-   when the target is missing or a pointer — the Windows equivalent of the Linux
-   `ln -sfn` step.
+   when the target is missing or a pointer — the Windows equivalent of the
+   installer's Linux symlink step.
 
 The installer also restores the per-machine memory DB from the git-tracked
 `dump.jsonl` mirror when it is missing (`mem import`).
@@ -330,7 +370,8 @@ Remote hosts and detached runs still require inventory configuration.
 
 Every user-owned configuration file the harness reads is registered in
 `tools/install/user_config.py`: the compute-host inventory, the dispatch
-routing policy, the report bundle root, the memory exchange policy, and each
+routing policy, the report bundle root, the memory exchange policy, your own
+check of a new device, and each
 runtime's `agent-config/models.conf`, plus Fleet title preferences. `harness install` prints this registry
 at the end of a run, `harness verify` checks the surfaces that can be invalid,
 and `harness config status [--verbose] [--json]` repeats the same view on
@@ -349,15 +390,9 @@ collectors and optional enrichment features may still depend on runtime-specific
 state or providers. The public `fleet` launcher opens Explorer; `fleet-monitor`
 keeps the group/process monitor, and `fleet2` remains an Explorer compatibility
 alias for existing scripts. Direct `fleet.py` defaults to the group/process
-monitor. Install the three PATH names with:
-
-```bash
-export AGENT_HOME="$HOME/hearting"
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$AGENT_HOME/tools/fleet/fleet.sh" "$HOME/.local/bin/fleet"   # needs ~/.local/bin on PATH
-ln -sfn "$AGENT_HOME/tools/fleet/fleet-monitor.sh" "$HOME/.local/bin/fleet-monitor"
-ln -sfn "$AGENT_HOME/tools/fleet/fleet2.sh" "$HOME/.local/bin/fleet2"
-```
+monitor. The installer places the three PATH names (`fleet`, `fleet-monitor`,
+and `fleet2`) in `~/.local/bin` (that directory needs to be on `PATH`); do not
+hand-link them. `harness verify` checks the installed launchers.
 
 No install step at all still works — run `bash "$AGENT_HOME/tools/fleet/fleet.sh"`,
 `bash "$AGENT_HOME/tools/fleet/fleet-monitor.sh"`, or the compatibility
@@ -385,6 +420,8 @@ Change this single value to `ko`/`Korean` or `en`/`English` to set the language
 of both the title and NOW (`FLEET_NOW_LANG` still wins). Korean/Japanese/Chinese titles use at
 most 20 characters, English titles at most 40 characters and 3–6 words.
 Absent or invalid preferences use `auto`; `harness config status` reports the file.
+`hearting disconnect herdr` adds `"herdr": "disconnected"` to it, so a later install or
+update does not put the previous-conversation key back; `hearting connect herdr` removes it.
 The same selection also chooses the language of screen text kept in the shared
 catalog `tools/i18n/messages.json` (English unless Korean is declared); no
 separate language setting exists.
@@ -501,16 +538,19 @@ harness install opencode
 | OpenCode-native skills/agents/commands | symlink fan-out (`skills/*`, `agents/*.md`, `commands/*.md`; an agent is an activation-owned regular file when the selected `models.conf` differs) | Uses the current official plural discovery paths |
 | guard plugin | V1: `plugins/hearting-guards.js` link; V2: regular `plugins/hearting-guards/index.ts` | One active discovery carrier per generation; the V2 entry directly imports the active bundle's JS module by absolute path |
 | Herdr backend/TUI assets | regular copies at `plugins/herdr-agent-state.js`, `herdr-tui-session.js`, and `herdr-opencode/tui.js` | Herdr reinstall can replace its own files in the runtime home; Hearting update restores current pinned bytes |
-| `opencode.json`/`opencode.jsonc` `skills.paths` | non-destructive merge | Preserves user config; reports conflicts and stops instead of guessing an automatic merge |
+| `opencode.json`/`opencode.jsonc` `skills.paths` | non-destructive merge | Preserves user config; reports conflicts and stops instead of guessing an automatic merge. Install, update and refresh take out only the `<harness root>/opencode_setting/opencode-skills` entries an install before 2026-11-04 wrote into `opencode.json`: they listed every withheld Skill in each session |
 | `opencode.json`/`opencode.jsonc` `instructions[]` | conditional merge | Bootstrap carrier of last resort: added only when the config-home `AGENTS.md` auto-load is missing, and a previously installed entry is dropped once that link exists. User entries are never touched |
 
 The existing bounded version resolver distinguishes V1, V2, and unknown.
 V2 does not project a flat guard JS link into discovery. Each update renders
 the package import against the selected active root; verification checks both
-the regular entry and the imported module. Unknown preserves a valid existing
-carrier and binding, or restores a single prior carrier receipt; only a fresh
-unknown installation uses the legacy JS compatibility fallback. Ambiguous
-existing layouts remain intact and are diagnosed through normal verification.
+the regular entry and the imported module. Unknown, which includes a device
+without OpenCode, keeps the carrier already in use: one that matches its receipt
+exactly, or is missing while a single receipt remains, is bound to the active
+root at every update like any other. A carrier without a matching receipt is left
+as it is. Only a fresh unknown installation uses the legacy JS compatibility
+fallback. Ambiguous existing layouts remain intact and are diagnosed through
+normal verification.
 Explicit `.disabled`, `.disabled-*`, `.v1-disabled-*`, and `.dup-disabled-*`
 siblings prevent recreation of their absent active leaf and remain untouched,
 including dangling links. A disabled JS sibling does not disable a V2 package.

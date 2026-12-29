@@ -27,7 +27,8 @@ class ReplayCandidatesTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tempdir = tempfile.TemporaryDirectory(prefix="replay-", dir="/var/tmp")
+        cls.tempdir = tempfile.TemporaryDirectory(prefix="replay-")
+        cls.addClassCleanup(cls.tempdir.cleanup)
         cls.root = Path(cls.tempdir.name)
         cls.project = cls.root / "project"
         cls.project.mkdir()
@@ -56,10 +57,6 @@ class ReplayCandidatesTest(unittest.TestCase):
             f"{SECRET} gadget again",
             "gadget widget cache once more",
         ]) + "\n")
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.tempdir.cleanup()
 
     @classmethod
     def environment(cls):
@@ -93,7 +90,8 @@ class ReplayCandidatesTest(unittest.TestCase):
         self.assertEqual(a["calls"], 5)
         self.assertGreater(a["total_bytes"], b["total_bytes"], "dedup must remove repeats")
         self.assertLess(b["distinct_ids"] + 1, a["ids_shown"])
-        self.assertEqual(a["distinct_ids"], b["distinct_ids"])
+        # The history frees the first places, so the line the third place kept back comes later.
+        self.assertGreaterEqual(b["distinct_ids"], a["distinct_ids"])
         self.assertGreaterEqual(a["most_repeated_count"], 5)
         self.assertEqual(b["most_repeated_count"], 1)
         self.assertTrue(report["verdicts"]["b_lt_a"])

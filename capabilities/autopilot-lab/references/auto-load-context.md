@@ -5,7 +5,7 @@ The skill should not require the user to restate the experiment context. Read th
 | Layer | Source | Accumulation unit | Priority and use |
 |---|---|---|---|
 | **Experiment conventions** | `<artifact-root>/analysis_project/code/experiment_conventions.md` | Project | **First priority.** This project's actual conventions are the source of truth, including external-reference, alternate-framework, and legacy constraints. |
-| Cross-project user patterns | `mem profile 07_coding_convention` or `python3 <agent-home>/tools/memory/mem.py profile 07_coding_convention` | Cross-project | **Second priority and fallback.** Fill only gaps in project conventions. If absent, recommend `/analyze-user coding_convention`. |
+| Cross-project user patterns | Delivered coding-convention preferences (`bootstrap-context`) | Cross-project | **Second priority and fallback.** Fill only gaps in project conventions. If absent, recommend `/analyze-user coding_convention`. |
 | Project timeline | Last five rows of `<artifact-root>/experiments/_RUNLOG.md` | One row per experiment | Prior context plus pending and complete status |
 | Previous experiment detail | `summary.md` and `STORY.md` from the latest experiment | One experiment narrative | Results and next candidates |
 | **Parent experiment** | Parent `summary.md`, `STORY.md`, config, and checkpoint path when `--parent` is used | One experiment | Fine-tuning base or reevaluation target |

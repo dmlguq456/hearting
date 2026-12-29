@@ -15,16 +15,20 @@ wrapper module keep reaching the code they patch.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import signal
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import dispatch_parent_completion as parent_completion
+import dispatch_registry_cache
+from dispatch_lifecycle import timeout_by_end
 from launch_receipt import timed_start_call
 # The inheritance rule lives in its own small module so the summary owner and the
 # capacity probe apply it without loading this one; re-exported for the wrappers.
@@ -166,6 +170,13 @@ def dispatch_metadata_prompt(h, args, *, guard_session_id: bool = True) -> str:
     # 11-20: a unit route has no intensity (one unit does one job, nothing checks it), so its worker is
     # told neither a `qa:` nor an `intensity:` value. The row and the environment keep the recorded `quick`.
     qa, intensity = ("-", "-") if getattr(args, "capability", None) == "unit" else (args.qa, args.intensity)
+    artifact_env = {
+        **os.environ,
+        "AGENT_ARTIFACT_ROOT": args.artifact_root,
+        "AGENT_RUNTIME_DIR": getattr(args, "runtime_dir", ""),
+        "AGENT_RAW_DATA_DIR": getattr(args, "raw_data_dir", ""),
+        "AGENT_RAW_DATA_SOURCE": getattr(args, "raw_data_source", ""),
+    }
     return (
         "Dispatch metadata:\n"
         f"- capability: {args.capability}\n"
@@ -190,7 +201,7 @@ def dispatch_metadata_prompt(h, args, *, guard_session_id: bool = True) -> str:
         f"- owner_harness: {args.owner_harness or '-'}\n"
         f"- worktree: {args.worktree}\n"
         f"- artifact_root: {args.artifact_root}\n"
-        f"{h.artifact_context_prompt({**os.environ, 'AGENT_RUNTIME_DIR': getattr(args, 'runtime_dir', ''), 'AGENT_RAW_DATA_DIR': getattr(args, 'raw_data_dir', '')})}"
+        f"{h.artifact_context_prompt(artifact_env)}"
     )
 
 
@@ -207,12 +218,14 @@ def owner_continuation_prompt(h, args, prompt: str, recovery: str) -> str:
 
 
 def launch_policy_prompt(args) -> str:
-    """This launch's commit policy and this node's declared scope, which a woken owner session is told again:
-    the launch decides them, not the earlier attempt whose instructions the session holds."""
+    """Give a woken owner this launch's policies even if its session holds older instructions."""
     import commit_policy
     import worker_bootstrap as wb
     commit = commit_policy.prompt_clause(args) or "This launch's commit policy: commit as the owner contract says.\n"
-    return commit + wb.declared_scope_prompt(args, os.environ)
+    policy = commit + wb.declared_scope_prompt(args, os.environ)
+    if getattr(args, "assigned_contract", None) == "autopilot-code":
+        policy += "\n" + wb.owner_runtime_commands_prompt(args.assigned_contract) + "\n"
+    return policy
 
 
 def owner_session_arguments(args) -> list:
@@ -238,7 +251,20 @@ def carry_session(h, args, home, *, jobs: Path, prompt_path: Path, fresh_prompt:
         pass
     args.session_plan = unit_continue.SessionPlan("fresh", "session-missing", "", "")
     h.annotate_attempt_row(jobs, args.attempt_id, {"session": args.session_plan.row_value})
-    Path(h.frame_repository.execution_path(prompt_path)).write_text(fresh_prompt(), encoding="utf-8")
+    text = fresh_prompt()
+    Path(h.frame_repository.execution_path(prompt_path)).write_text(text, encoding="utf-8")
+    record_input_digest(h, args, jobs, text)
+
+
+def record_input_digest(h, args, jobs: Path, text: str) -> None:
+    """Record the digest of the input just written, which later proves a kept copy is that input.
+
+    A digest that cannot be recorded costs only that proof, never the launch."""
+    try:
+        h.annotate_attempt_row(jobs, args.attempt_id,
+                               {"input_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()})
+    except (h.DispatchContractError, OSError):
+        pass
 
 
 def assignment_prompt_tail(h, args, task: str, *, heartbeat: str, commit_clause: str) -> str:
@@ -251,6 +277,16 @@ def assignment_prompt_tail(h, args, task: str, *, heartbeat: str, commit_clause:
         f"{h.unit_bootstrap_prompt(args, task, os.environ)}"
         f"{h.assignment_prompt(args, task, os.environ)}"
     )
+
+
+def unit_leg_ending(h, worker_type) -> str:
+    """How a unit route's worker ends: the kernel's closing contract, without the paragraph that only a
+    supervised owner reads, how a review opens its report, and the one ending rule. The terminal reader
+    takes only that three-line end, so every turn of the leg is told it."""
+    import worker_bootstrap as wb
+    contract = "\n\n".join(paragraph for paragraph in wb.worker_terminal_contract(h.ROOT).split("\n\n")
+                            if "supervised owner" not in paragraph)
+    return f"{contract}\n\n{wb.unit_verdict_prompt(worker_type)}{wb.worker_ending_prompt()}"
 
 
 def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | None:
@@ -266,6 +302,9 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
     import json
     import worker_bootstrap as wb
     route = json.loads(Path(args.route_file).read_text(encoding="utf-8"))
+    from dispatch_contract_rows import caller_attempt_receipt
+    caller = caller_attempt_receipt(args).removeprefix(",caller_attempt_id=")
+    corrections = wb.owner_correction_prompt(args, caller=caller) if caller else ""
     scope = wb.resolve_node_scope(route, args.route_node, wb._child_scope_environment(args, route, os.environ),
                                   parent_attempt_id=getattr(args, "parent_attempt_id", None),
                                   route_file=args.route_file)
@@ -275,16 +314,17 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
         if unit_continue.is_review_reply(route, args) or unit_continue.frame_reply_origin(args, route):
             task = unit_continue.review_reply_prompt(plan, task)
         elif plan is not None and plan.kind == "resumed":
-            # The woken session holds the brief and the kernel's rules already: only this turn's facts and text.
-            return unit_continue.turn_prompt(args, plan, dispatch_metadata_prompt(h, args), task, args.jobs_path)
+            # The woken session holds the brief and the kernel's rules already: only this turn's facts and text,
+            # and how to end, which a long or compacted session no longer reliably holds (11-21: a closure check
+            # told only "End as before" wrote its report and ended on `artifact:` and `verdict: PASS` without
+            # `blocker:`, so its success read as a malformed handoff and came as an attention notice).
+            return (unit_continue.turn_prompt(args, plan, dispatch_metadata_prompt(h, args), task, args.jobs_path)
+                    + "\n" + corrections + unit_leg_ending(h, args.worker_type))
         else:
             task = unit_continue.turn_prompt(args, plan, "", task, args.jobs_path)
     persona = wb.unit_persona_body(h.ROOT, args.unit, wb.unit_route_field(args)) or ""
     stance = wb.unit_stance_text(h.ROOT, args.unit)
     unit_text = "\n\n".join(part for part in (stance if stance and stance not in persona else "", persona) if part)
-    # The kernel's closing contract, without the paragraph that only a supervised owner reads.
-    contract = "\n\n".join(paragraph for paragraph in wb.worker_terminal_contract(h.ROOT).split("\n\n")
-                            if "supervised owner" not in paragraph)
     # A support leg (a lookup) starts no other worker, as `roles/worker-types/support.md` says: it is not told how.
     call = "" if args.worker_type == "support" else f"{wb.unit_call_prompt(h.ROOT)}\n"
     return (f"{unit_text}\n\n"
@@ -292,12 +332,13 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
             f"{commit_clause}"
             f"{wb.unit_safety_prompt(args.worker_type)}"
             f"{call}"
+            f"{corrections}"
             f"{wb.unit_bootstrap_prompt(args, task, os.environ)}"
             f"Assignment:\n{task.rstrip()}\n\n"
-            f"{wb.node_scope_prompt(scope)}\n"
-            f"{contract}\n\n"
-            f"{wb.unit_verdict_prompt(args.worker_type)}"
-            f"{wb.worker_ending_prompt()}")
+            f"{wb.worker_decisions_prompt(args)}"
+            f"{wb.node_scope_prompt(scope, route, args.route_file)}\n"
+            f"{wb.unit_output_folder_prompt(h.ROOT, args.unit, scope)}"
+            f"{unit_leg_ending(h, args.worker_type)}")
 
 
 def registry_gates(h, args, action: str, *, agent_home: Path, jobs: Path) -> int | None:
@@ -363,6 +404,8 @@ def bind_live_parent(h, args, action: str, *, jobs: Path,
 
 def bind_entry(h, args, argv: list[str]) -> int | None:
     """Reconcile the launch lifecycle and validate the retry evidence and worktree path."""
+    # A launch asks the registry many times; it keeps the generation it read.
+    dispatch_registry_cache.hold_registry()
     args.replacement_input_argv = h.frame_repository.durable_argv(argv[1:])
     # parent_sandbox is used here only to tighten the override gate, never to
     # loosen it, so consuming it before the tuple-validity check is safe even
@@ -611,8 +654,9 @@ def select_model_settings(h, args, *, harness: str, label: str, knob: str,
         raise h.ModelSelectionError("invalid-dispatch-model-profile", str(exc)) from exc
     try:
         binding = getattr(args, "owner_route_binding", None)
+        route_file = getattr(args, "route_file", None) or getattr(binding, "route_file", None)
         h.require_top_route(
-            getattr(args, "route_file", None) or getattr(binding, "route_file", None),
+            route_file,
             profile=args.model_profile or "",
             # Pass the launching node so a frame anchor leg is checked against
             # ITS OWN sealed profile, not the owner's. Without this the route
@@ -664,51 +708,51 @@ def select_model_settings(h, args, *, harness: str, label: str, knob: str,
             # `top` label but the top model itself, even where `top` collapses
             # onto another tier and the resolved label no longer says `top`.
             raise h.ModelSelectionError(*top_override)
-        try:
-            resolved, _receipt = h.resolve_runtime_profile(
-                harness, args.model_profile, source_root=h.ROOT
-            )
-        except h.ModelProfileError as exc:
-            reason = exc.reason if exc.reason == "profile-not-set" else "invalid-dispatch-model-profile"
-            raise h.ModelSelectionError(reason, str(exc)) from exc
-        model = args.model or resolved["model"]
-        if not top_from_request and resolved["profile"] == top_profile and args.model:
-            # No cascade in or out: nothing runs under the `top` label but the
-            # top model itself (top review m1).
-            raise h.ModelSelectionError(*top_override)
         # A route-sealed selection pin (`compose --pin`) beats the profile's
-        # own model; a checked capacity retry still replaces it, and the receipt
+        # own model. A checked capacity retry can replace an ordinary pin, and the receipt
         # then says `pin+capacity` with the pinned model so nothing is
         # overwritten silently.
         try:
-            pin = h.route_selection_pin(
-                getattr(args, "route_file", None)
-                or getattr(getattr(args, "owner_route_binding", None), "route_file", None),
-                worker_type=args.worker_type, adapter=harness,
-            )
+            pin = h.route_selection_pin(route_file, worker_type=args.worker_type, adapter=harness)
         except h.ModelProfileError as exc:
             raise h.ModelSelectionError(exc.reason, str(exc)) from exc
         pin_model = pin.get("model")
+        is_frame = h.route_authority.pin_target(args.worker_type) == "frame"
+        try:
+            resolved, _receipt = h.resolve_runtime_profile(harness, args.model_profile, source_root=h.ROOT)
+        except h.ModelProfileError as exc:
+            from model_profile import top_model_pin
+
+            if (exc.reason != "profile-not-set" or not args.registered_worker or args.model_profile == top_profile
+                    or is_frame or not pin_model
+                    or not top_model_pin({"harness": harness, "model": pin_model}, config=h._model_policy())):
+                reason = exc.reason if exc.reason == "profile-not-set" else "invalid-dispatch-model-profile"
+                raise h.ModelSelectionError(reason, str(exc)) from exc
+            # Off leaves this profile without a default model. The pin supplies one.
+            balanced, _ = h.resolve_runtime_profile(harness, "balanced", source_root=h.ROOT)
+            resolved = {**balanced, "profile": args.model_profile}
+        model = args.model or resolved["model"]
+        if not top_from_request and resolved["profile"] == top_profile and args.model:
+            raise h.ModelSelectionError(*top_override)
         value = tuning or resolved["budget"]
         if pin["status"] == "applied":
+            if args.model and not is_frame:
+                from model_profile import top_model_pin
+
+                if top_model_pin({"harness": harness, "model": pin_model}, config=h._model_policy()):
+                    raise h.ModelSelectionError(top_override[0], "a capacity retry cannot replace a pinned top model")
             if not args.model:
                 model, value = pin_model, pin["effort"] or resolved["budget"]
             source = "pin+capacity" if args.model else "pin"
-            if h.route_authority.pin_target(args.worker_type) != "frame":
-                # Compose already dropped a main-session-only pin model; this
-                # guards a route edited after sealing and the model a capacity
-                # retry actually substitutes.
+            # route_selection_pin screens top models on copied advisory pins before this exemption.
+            if not is_frame and (args.model or not args.registered_worker):
                 h._require_headless_model(model, source)
         elif top_from_request:
             source = "profile+capacity" if args.model else "profile"
             if args.model_profile != top_profile:
-                # The route-sealed `top` profile is the one door to a
-                # main-session-only model, as on the other adapters.
                 h._require_headless_model(model, f"profile:{args.model_profile}")
         elif resolved["profile"] == top_profile:
-            # The one door: a route-sealed `top` profile resolves to the
-            # main-session-only model on purpose (2026-09-09 maintainer decision). The
-            # waiver covers exactly that resolved model.
+            # The sealed top profile covers exactly the model it resolves to.
             source = "profile-top"
         else:
             h._require_headless_model(model, f"profile:{args.model_profile}")
@@ -860,6 +904,30 @@ class GovernorClaim:
     reservation_token: str = ""
 
 
+def begin_clean_head_read(args) -> None:
+    """Read a depth-1 owner's source state beside the launch steps that follow.
+
+    `git status` takes up to three seconds in a cold network checkout; the worker's home,
+    grant and scope are prepared meanwhile, so the launch does not wait for it twice."""
+    if not (args.dispatch_depth == 1 and args.worker_type == "owner" and args.registered_worker
+            and args.capability.startswith("autopilot-")):
+        return
+    from dispatch_replacement import clean_source_head
+    found: list = []
+    reader = threading.Thread(
+        target=lambda: found.append(clean_source_head(args.worktree, args.artifact_root)), daemon=True)
+    args.clean_head_reader = (reader, found)
+    reader.start()
+
+
+def clean_head_read(args) -> str | None:
+    """The head `begin_clean_head_read` found clean, or None when it was not read or not clean."""
+    reader, found = getattr(args, "clean_head_reader", (None, []))
+    if reader is not None:
+        reader.join()
+    return found[0] if found else None
+
+
 def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: Path,
                              prompt_text: str,
                              before_claim: Callable[[], int | None] | None = None) -> GovernorClaim:
@@ -929,7 +997,9 @@ def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: P
                     detail=str(exc), child_spawned="0",
                 )
                 return claim
+            record_input_digest(h, args, jobs, prompt_text)
             if action == "start":
+                begin_clean_head_read(args)
                 try:
                     timed_start_call("artifact-owner-binding", h.bind_owner_launch, args, jobs)
                 except h.ProducerError as exc:
@@ -996,6 +1066,8 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
             child_spawned="0",
         )
     fence_failure_read_fd, fence_failure_write_fd = os.pipe()
+    if args.launch_lifecycle == h.FOREGROUND_SCOPED:
+        args.foreground_timeout = timeout_by_end(args.foreground_timeout, os.environ)
     args.watchdog_budget = h.begin_finite_watchdog(args.foreground_timeout)
     def spawn_worker(gate_fd: int) -> subprocess.Popen:
         fence_command = [
@@ -1088,6 +1160,9 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
         spec.metadata_after_grant(launch_metadata, env)
     if args.dispatch_depth >= 2 and os.environ.get("AGENT_DISPATCH_CHILD") == "1":
         launch_metadata["pid_scope"] = "namespace-local"
+    # Settled before the fenced spawn takes its locks and before this process forks the worker.
+    if grant_route_id and (head := clean_head_read(args)):
+        launch_metadata["launch_clean_head"] = head
     # Apply after the masked home and every nested environment merge.
     env.update(h.git_optional_locks_env())
     try:
@@ -1401,7 +1476,8 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
             spec.after_foreground_settle(outcome, terminal, terminal_closed)
     else:
         # SD-15: detached launches retain the short early-death watch.
-        death = h.watch_early_death(proc, log_path, args.early_exit_watch)
+        death = h.watch_early_death(proc, log_path, args.early_exit_watch,
+                                    jobs=jobs, attempt_id=args.attempt_id)
         if death:
             reason, reset = death
             h.close_job_row(jobs, args.slug, args.worktree, reason, reset, args.attempt_id)

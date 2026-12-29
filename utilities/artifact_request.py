@@ -4,7 +4,10 @@ No request IDs or store: producer records retain a checked reference, and each
 logical execution retains the normal cycle controls and manifest history.
 """
 from functools import partial
+import os
 from pathlib import Path
+import re
+import stat
 
 import artifact_locator as locator
 import route_identity
@@ -99,13 +102,20 @@ def execution_dir(root, record, *, anchor=None):
     root = Path(root).resolve()
     path = _safe(root, root / ".runtime/routes" / (record["route_id"] + ".json"))
     route = locator._read_json(path)
+    # A record moved here from another root keeps its route as history, never as a runnable
+    # route here: read that copy, and judge the sealed paths against the root that sealed them.
+    moved = record.get("relocation") or {}
+    origin = Path(moved["original_root"]) if moved.get("original_root") else root
+    if route is None and re.fullmatch(r"move_[0-9a-f]{32}", str(moved.get("operation_id"))):
+        route = locator._read_json(_safe(root, root / ".runtime/artifact-producer/v1/relocations"
+            / moved["operation_id"] / "historical/.runtime/routes" / (record["route_id"] + ".json")))
     if (not route or route_identity.route_hash(route) != record.get("route_hash")
             or route.get("route_id") != record["route_id"]):
         raise ValueError("request-execution-route-mismatch")
     sealed = route_plan.validate_sealed(route.get("route_plan"))
     decision = Path(sealed["decision"])
-    decision = decision if decision.is_absolute() else root / decision
-    expected = root / saved["path"] / "artifacts" / route_plan.RECORD_RELATIVE
+    decision = decision if decision.is_absolute() else origin / decision
+    expected = origin / saved["path"] / "artifacts" / route_plan.RECORD_RELATIVE
     if (any(saved.get(key) != sealed[key] for key in ("decision", "digest", "index"))
             or decision != expected
             or not locator._CYCLE_ID.fullmatch(record["cycle_id"])):
@@ -142,6 +152,23 @@ def _execution_place(root, directory):
     """Both reads again: the place a begin's reuse check compares (`locator.iter_cycle_dirs`)."""
     return ("dir", tuple((path.name, inode) for path, inode in _execution_listing(root, directory)[1]
                          if _walked(path)))
+
+
+def has_execution_folder(directory):
+    """False only when `members` has nothing to yield or refuse here: no execution folder.
+
+    Two `lstat`s at most, no open. A link or a file on the way, or a look that
+    fails, answers True so `members` judges the folder as it always does.
+    """
+    container = Path(directory) / EXECUTIONS[0]
+    try:
+        if stat.S_ISDIR(os.lstat(container).st_mode):
+            os.lstat(container / EXECUTIONS[1])
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def members(root, directory, *, strict=True, include_deleted=False, _seen=None):

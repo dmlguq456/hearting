@@ -76,6 +76,11 @@ class MessageQuestionFixture:
         return waits.submit_selected_response(envelope,
             {"answers": {"message-response": [text]}}, action_id=action)
 
+    def submit_values(self, envelope, values, action="fixture-action"):
+        """As ``submit`` with the panel's own list of values: choices, and a note beside them."""
+        return waits.submit_selected_response(envelope,
+            {"answers": {"message-response": list(values)}}, action_id=action)
+
     def record(self, signal):
         """The delivery of the question's current answer: the question's own key, or, after an
         earlier answer's delivery ended without arriving, the later answer's own (``notify``)."""
@@ -92,6 +97,7 @@ class MessageQuestionFixture:
 
     display = False   # True: the receiver has shown it reads the short forms, the producer's line is sealed
     shell = True      # False: the session has no shell host, so its rows wait for its own callbacks
+    screen = {"state": "idle", "empty": True}   # what that host reads of its window
 
     def prepare(self, signal):
         """The existing courier's real claim, body rendering, sealing and pending path."""
@@ -124,8 +130,9 @@ class MessageQuestionFixture:
         store.update(duty["id"], observation={"transfer_ref": ref, "transfer_bindings": {ref: producer}})
         return text, ref, recipient
 
-    def courier(self, signal):
-        """Run the real retained courier with only native census/RPC/I/O replaced."""
+    def courier(self, signal, to=None, *, codex_rpc=None, delivery_id=None):
+        """Run the real retained courier with only native census/RPC/I/O replaced. ``to``: the
+        ``(harness, sid)`` whose window this pass can reach (the asking session's own otherwise)."""
         from split_module_fixture import patch_split
         import codex_queue_delivery as queue
         import codex_queue_dispatch
@@ -142,7 +149,7 @@ class MessageQuestionFixture:
             self.bodies.append(Path(args.body_file).read_text(encoding="utf-8").rstrip("\n"))
             return real_prompt(args, **kwargs)
         runner.cmd_prompt = prompt
-        harness, sid = signal["harness"], signal["session_id"]
+        harness, sid = to or (signal["harness"], signal["session_id"])
         pane = "fixture:p1"
         resolved = {"pane": pane, "harness": harness, "session_id": sid,
                     "name": "fixture", "state": "idle"}
@@ -178,7 +185,7 @@ class MessageQuestionFixture:
 
         def control(current, operation, **fields):
             if operation == "status":
-                return {"ok": True, "state": "idle", "empty": True, "focused": False, "epoch": 1}
+                return {"ok": True, **self.screen, "focused": False, "epoch": 1}
             if operation != "inject":
                 return {"ok": False, "reason": "unsupported-operation", "not_started": True}
             row, claim = self.peer._read_pending(fields.get("ref")), fields.get("claim") or {}
@@ -196,8 +203,9 @@ class MessageQuestionFixture:
                 mock.patch.object(runner.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(inventory))),
                 mock.patch.object(session_shell, "exact_binding", side_effect=exact_binding),
                 mock.patch.object(session_shell, "control", side_effect=control),
-                mock.patch.object(peer_address, "presence", return_value="present"),
-                mock.patch.object(queue, "_rpc", side_effect=rpc),
+                mock.patch.object(peer_address, "presence", side_effect=lambda want_harness, want_sid, **_kwargs:
+                    "present" if to is None or (want_harness, want_sid) == to else "absent"),
+                mock.patch.object(queue, "_rpc", side_effect=codex_rpc or rpc),
                 mock.patch.object(queue, "_known_consumed", return_value=None),
                 mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=self.root / "fixture.sock"),
             ):
@@ -205,7 +213,8 @@ class MessageQuestionFixture:
             with contextlib.redirect_stdout(io.StringIO()):
                 runner._resume_session_notice_obligations(store.list(kinds={"run-notice"}), store)
         duty = next(item for item in store.list(kinds={"run-notice"})
-                    if item["intent"]["delivery_id"] == self.record(signal)["delivery_id"])
+                    if item["intent"]["delivery_id"] == (
+                        delivery_id or self.record(signal)["delivery_id"]))
         ref = (duty.get("observation") or {}).get("transfer_ref")
         return calls, ref, self.peer._read_pending(ref) if ref else None
 
@@ -238,7 +247,7 @@ class MessageQuestionFixture:
             # `chat.message` first asks the guidance its system context carries, with the very
             # Python call written in the plugin, then receives the text.
             plugin = (root / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
-            call = json.loads(re.search(r'const guidance = spawnSync\(\s*"python3",\s*\["-c", ("(?:[^"\\]|\\.)*")\]',
+            call = json.loads(re.search(r'const guidance = spawnSync\(\s*process\.env\.HEARTING_PYTHON \|\| "python3",\s*\["-c", ("(?:[^"\\]|\\.)*")\]',
                                         plugin).group(1))
             guidance = subprocess.run([sys.executable, "-B", "-c", call], cwd=root, text=True,
                 env=dict(os.environ, AGENT_HOME=str(root)), capture_output=True, timeout=15,
@@ -439,8 +448,7 @@ const session = {
 };
 hooks = await AgentHarnessGuards({directory: dir, worktree: dir, client: {session, app: {log: async () => {}}},
   ...(cfg.v2 ? {nativeHost: "v2"} : {})});
-// Carrier ticks start work without returning its promise. Let their callbacks
-// run and join the real CLI children before observing the next event.
+// Join the real CLI children too: V1 timer callbacks do not return their work.
 const settle = async () => {
   do {
     await Promise.all([...children]);
@@ -475,7 +483,7 @@ for (const step of cfg.steps || []) {
   else if (kind === "idle") await idle(name === "hold");
   else if (kind === "turn") await runTurns();
   else if (kind === "status") { await hooks.event({event: {type: "session.status", properties: {sessionID: sid, status: {type: name}}}}); await settle() }
-  else if (kind === "tick") { for (const cb of intervals) cb(); await settle() }
+  else if (kind === "tick") { await Promise.all(intervals.map(cb => cb())); await settle() }
   else if (kind === "tool") await tool();
   else if (kind === "call") await modelCall(name || "call-" + (++k), false);   // a tool loop's next call
   else if (kind === "text") await person(name, [{type: "text", text: "the person's message " + name}], false);

@@ -46,6 +46,9 @@ from typing import Iterator, Mapping, Optional
 ISOLATION_BASE = Path(os.environ.get("HEARTING_TIDY_TEST_ISOLATION_BASE") or "/var/tmp")
 RUNNER_ISOLATION_BASE = bool(os.environ.get("HEARTING_TIDY_TEST_ISOLATION_BASE"))
 
+# Read once: a test that replaces os.environ must not change where children look.
+RUNNER_BYTECODE = os.environ.get("PYTHONPYCACHEPREFIX", "") if os.environ.get("HEARTING_TEST_ISOLATED") else ""
+
 # Captured before anything patches the environment, from the passwd database
 # (not from $HOME, which a runner may already have replaced).
 REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
@@ -123,6 +126,16 @@ class IsolationError(AssertionError):
     """A real path (or a forbidden variable) reached the isolated environment."""
 
 
+def bytecode_env() -> dict[str, str]:
+    """Where a child keeps bytecode: the test runner's private folder, else nowhere.
+
+    The runner removes that folder with the suite. Without it every child
+    compiled each module it imports again (0.75 s a child, 2026-12-23).
+    """
+    folder = RUNNER_BYTECODE
+    return {"PYTHONPYCACHEPREFIX": folder} if folder else {"PYTHONDONTWRITEBYTECODE": "1"}
+
+
 def scrub(environ: Mapping[str, str]) -> dict[str, str]:
     """Return ``environ`` without remote, pane, worker and session markers."""
     out: dict[str, str] = {}
@@ -194,7 +207,7 @@ class IsolatedEnv:
             "CODEX_HOME": str(self.codex_home),
             "CLAUDE_CONFIG_DIR": str(self.claude_dir),
             "OPENCODE_DB": str(self.opencode_db),
-            "PYTHONDONTWRITEBYTECODE": "1",
+            **bytecode_env(),
             "HEARTING_STATE_CONFINEMENT": str(self.root),
             # Same pin as tools/memory/test-isolation.sh: no detached exchange worker is
             # spawned by a write or read made inside a test.

@@ -11,7 +11,7 @@
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 AGENT_HOME="${AGENT_HOME:-$("$SCRIPT_DIR/../utilities/agent-home.sh" 2>/dev/null)}"
 [ -n "$AGENT_HOME" ] || exit 0
-command -v python3 >/dev/null 2>&1 || exit 0
+command -v "${HEARTING_PYTHON:-python3}" >/dev/null 2>&1 || exit 0
 
 # The heredoc below feeds python its program on stdin, so the hook JSON must be captured first
 # and handed over out-of-band (env), not left on stdin.
@@ -21,7 +21,7 @@ CG_INPUT=$(cat 2>/dev/null)
 AGENT_HOME="$AGENT_HOME" \
 CG_UTIL="$SCRIPT_DIR/../utilities/capability-grounding.sh" \
 CG_INPUT="$CG_INPUT" \
-python3 - <<'PY'
+"${HEARTING_PYTHON:-python3}" - <<'PY'
 import json, os, re, subprocess, sys
 
 try:

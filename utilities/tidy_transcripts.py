@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import datetime
 import json
 import os
 from pathlib import Path
@@ -49,6 +50,7 @@ import sqlite3
 import stat
 import sys
 import time
+import unicodedata
 from typing import Iterator, Optional
 
 _HERE = Path(__file__).resolve().parent
@@ -87,6 +89,8 @@ class Chunk:
     choices: list = dataclasses.field(default_factory=list)
     skipped_oversize: int = 0
     blocked: str = ""      # "open-question": stopped before an unanswered question
+    said: list = dataclasses.field(default_factory=list)   # [offset in text, row time] of each ``[user]`` line
+    own: list = dataclasses.field(default_factory=list)    # offsets of the ``[user]`` lines surely the person's own (``_own_line``)
     error: str = ""
     unit: str = "byte"     # "byte" (Claude, Codex) | "rowid" (OpenCode V1) | "seq" (OpenCode 2)
     total: int = 0         # end of the snapshot this chunk was cut from
@@ -615,28 +619,43 @@ def _queued_texts(att) -> list:
         t.lstrip().startswith("<task-notification") for t in parts) else parts
 
 
-def _text_of_jsonl_row(data, harness: str, peer: bool = False) -> tuple[str, str]:
-    """``(role, text)`` for one Claude/Codex row, ("", "") when it carries no dialogue.  ``peer`` (the tidy
-    input only) also reads Claude's mid-turn ``queued_command`` rows."""
+def _dialogue_blocks(data, harness: str, peer: bool = False) -> tuple[str, list[str]]:
+    """Keep native text boundaries for tidy when a block ends in a sender tail."""
     if not isinstance(data, dict):
-        return "", ""
+        return "", []
     if harness == "claude":
         if data.get("isSidechain") or data.get("isMeta"):
-            return "", ""
+            return "", []
         if peer and data.get("type") == "attachment":
             texts, role = _queued_texts(data.get("attachment")), "user"
         elif data.get("type") not in ("user", "assistant"):
-            return "", ""
+            return "", []
         else:
             texts, role = _rt._claude_text(data), data["type"]
     else:
         texts = _rt._codex_text(data)
         payload = data.get("payload") or {}
         role = str(payload.get("role") or ("assistant" if data.get("type") == "item.completed" else ""))
-    text = "\n".join(t.strip() for t in texts if isinstance(t, str) and t.strip())
+    blocks = [t.strip() for t in texts if isinstance(t, str) and t.strip()]
+    text = "\n".join(blocks)
     if role == "user" and harness == "codex" and _rt._codex_bootstrap_user_text(text):
-        return "", ""
-    return (role, text) if text else ("", "")
+        return "", []
+    if peer and role == "user" and len(blocks) > 1:
+        # A native block supplies the start that a display tail alone cannot
+        # identify within free text. Leave adjacent ordinary blocks joined.
+        groups, pending = [], []
+        for block in blocks:
+            if _sender_tail(block) and "\n" in block:
+                if pending:
+                    groups.append("\n".join(pending))
+                    pending.clear()
+                groups.append(block)
+            else:
+                pending.append(block)
+        if pending:
+            groups.append("\n".join(pending))
+        return role, groups
+    return role, [text] if text else []
 
 
 _ENVELOPE_OPEN = re.compile(r"<cross-session-message\b[^>]*>")
@@ -644,33 +663,145 @@ _ENVELOPE_CLOSE = "</cross-session-message>"
 _PEER_TRAILER_LINE = re.compile(r"\((?:peer|runtime)-from:[^\n]*\)[ \t]*")
 # ``runtime_turn_source`` rescans from every opener, so it judges only a row with a handful of them.
 _RUNTIME_OPENER = re.compile(r"<(?:task-notification|subagent|agent-message|system-reminder|shell)")
+# Claude's introduction of an ``<agent-message>`` turn, word for word: what the person adds to it is theirs.
+_AGENT_INTRO = "Another Claude session sent a message:"
+_LOOSE_INTRO = re.compile(r"\s*Another Claude session sent a message([^\n:]*):")
+# Its fixed closing paragraph (as ``runtime_turn_source`` reads it), bounded so a long line is not rescanned.
+_AGENT_NOTE = re.compile(r'\s*That "other Claude session" is an agent working inside this same session\b'
+                         r"[^\n]{0,600}?that's permission laundering\.")
+# Blocks whose two edges the runtime writes, by opener: their closer.
+_BLOCK_OPEN = re.compile(r"<(cross-session-message|agent-message|pasted_content)\b")
+_BLOCK_CLOSE = {"cross-session-message": _ENVELOPE_CLOSE, "agent-message": "</agent-message>",
+                "pasted_content": "</pasted_content"}
+_PASTE_OPEN = re.compile(r'<pasted_content id="([^"\r\n]+)">')
+
+
+def _sender_tail(body: str) -> bool:
+    last = body.rpartition("\n")[2]
+    return re.fullmatch(_rt._DISPLAY_TAIL_LINE, last) is not None or _PEER_TRAILER_LINE.fullmatch(last) is not None
 
 
 def _peer_row(text: str) -> bool:
     """True only when the whole user row is another session's or the runtime's: one complete cross-session
     envelope, a display form (a body ending in its ``— [d4]`` tail), a body ending in the
     sender trailer, Claude's ``<agent-message>`` turn alone, or one paste wrapper holding such a row.
-    One linear look, no scan for pieces: a row with any words of the person's own stays ``[user]``."""
+    One linear look, no scan for pieces: a row with any words of the person's own is not wholly peer."""
     body = text.strip()
     wrapped = session_tidy._PROMPT_PASTE_BLOCK.fullmatch(body)
     if wrapped:
         body = wrapped.group("body").strip()
     if not body:
         return False
-    last = body.rpartition("\n")[2]
     if _ENVELOPE_OPEN.match(body):
         return body.find(_ENVELOPE_CLOSE) == len(body) - len(_ENVELOPE_CLOSE)
-    return (re.fullmatch(_rt._DISPLAY_TAIL_LINE, last) is not None
-            or _PEER_TRAILER_LINE.fullmatch(last) is not None
+    return (_sender_tail(body)
             or ("<agent-message" in body and len(_RUNTIME_OPENER.findall(body)) <= 8
-                and session_tidy.runtime_turn_source(body) == "peer"))
+                and session_tidy.runtime_turn_source(body) == "peer" and _exact_intro(body)))
 
 
-def _dialogue_line(role: str, text: str, peer: bool = False) -> str:
-    """One tidy-input line.  ``peer`` (the tidy input only; Fleet's views keep ``[user]``) tags a user
-    row that is wholly another session's ``[peer]``."""
-    role = "peer" if peer and role == "user" and _peer_row(text) else role
-    return f"[{role}] {text}" if role else text
+def _exact_intro(body: str) -> bool:
+    """Claude's introduction, when the turn has one, carries no word of the person's (``runtime_turn_source``
+    takes any words before its colon as framing)."""
+    loose = _LOOSE_INTRO.match(session_tidy._RUNTIME_BLOCK.sub("", body))
+    return not loose or not loose.group(1)
+
+
+def _row_parts(text: str) -> list:
+    """``(is_peer, piece)`` of a user row that is not wholly peer, in its order.  Only a block whose two
+    edges the runtime wrote is another session's: a complete cross-session envelope, Claude's
+    ``<agent-message>`` with its exact introduction and closing paragraph, or a paste holding a whole peer
+    row.  The words around them stay the person's.  One forward look, never into a block: an opener without
+    its own closer, or with another of its kind before it, ends the look and the rest stays the person's."""
+    spans, at, pos = [], 0, 0
+    while True:
+        found = _BLOCK_OPEN.search(text, pos)
+        if not found:
+            break
+        kind, start = found.group(1), found.start()
+        inner = text.find(">", found.end()) + 1
+        close = text.find(_BLOCK_CLOSE[kind], inner) if inner else -1
+        if close < 0 or text.find("<" + kind, found.end(), close) >= 0:
+            break
+        end, peer = close + len(_BLOCK_CLOSE[kind]), True
+        if kind == "pasted_content":
+            opener = _PASTE_OPEN.fullmatch(text, start, inner)
+            shut = opener and next((s for s in (">", f' id="{opener.group(1)}">') if text.startswith(s, end)), None)
+            if not shut:
+                break
+            end, peer = end + len(shut), _peer_row(text[inner:close])
+        elif kind == "agent-message":
+            head = len(text[at:start].rstrip()) + at - len(_AGENT_INTRO)
+            if head >= at and text.startswith(_AGENT_INTRO, head) and (head == at or text[head - 1] == "\n"):
+                start = head
+            note = _AGENT_NOTE.match(text, end)
+            end = note.end() if note else end
+        if peer:
+            spans += [(False, at, start), (True, start, end)]
+            at = end
+        pos = end
+    spans.append((False, at, len(text)))
+    parts: list = []
+    for peer, lo, hi in spans:
+        if not text[lo:hi].strip():
+            continue
+        if parts and parts[-1][0] == peer:      # blocks side by side read as one line
+            parts[-1][2] = hi
+        else:
+            parts.append([peer, lo, hi])
+    return [(peer, text[lo:hi].strip()) for peer, lo, hi in parts] or [(False, text)]
+
+
+OWN_LINE_MAX = 800
+# Someone else's words inside a line: markup a harness or hook writes, a sender's mark, a speaker's name
+# before the words, a quoted line.
+_OWN_DOUBT = re.compile(r"</?[A-Za-z][\w-]*(?:[\s/>]|$)|^>|<<|\[Pasted |\((?:peer|runtime)-from:"
+                        r"|— (?:\[[0-9a-f?]{1,2}\]|claude|codex|opencode)"
+                        r"|^[^\s:：]{1,20}(?: [^\s:：]{1,20}){0,3} ?(?::\s|：)|^\[[^\]]{1,20}\]\s|^\S{1,20}> ")
+_APOSTROPHE = re.compile(r"(?<=[A-Za-z])['’](?=[A-Za-z])")
+_QUOTE_MARKS = frozenset("\"'`´＂＇｀〝〞〟❛❜❝❞〈〉⟨⟩《》≪≫「」『』｢｣【】〔〕")
+
+
+def _quotes(line: str) -> bool:
+    """Any quotation mark at all: a mark that closes may touch the next word (Korean particles do), so
+    only an apostrophe between two Latin letters is none."""
+    return any(ch in _QUOTE_MARKS or unicodedata.category(ch) in ("Pi", "Pf") for ch in _APOSTROPHE.sub("", line))
+
+
+def _typed_row(harness: str, data) -> bool:
+    """Whether the harness recorded this row as typed at the person's prompt.
+
+    Claude names a row's origin and prompt source, Codex the kind of every item in it; a row without
+    that mark does not say who wrote it.  OpenCode files what it writes itself under other types."""
+    if harness == "opencode":
+        return True
+    if not isinstance(data, dict):
+        return False
+    if harness == "claude":
+        note = data.get("attachment") if data.get("type") == "attachment" else None
+        origin = (note if isinstance(note, dict) else data).get("origin")
+        if (origin.get("kind") if isinstance(origin, dict) else origin) != "human" or "hookText" in data:
+            return False
+        return note.get("commandMode") == "prompt" if isinstance(note, dict) else \
+            data.get("promptSource") in ("typed", "queued")
+    meta = (data.get("payload") or {}).get("internal_chat_message_metadata_passthrough")
+    kinds = meta.get("content_item_kinds") if isinstance(meta, dict) else None
+    return isinstance(kinds, list) and bool(kinds) and all(kind == "user.text" for kind in kinds)
+
+
+def _typed_by_hearting(line: str) -> bool:
+    """A bare line Hearting itself types into a window: the two follow-ups of a session tidy.  What else it
+    types carries a sender's mark, opens with a name and a colon (Codex's automatic continuation), is a slash
+    command, or is longer than one line may be (the card request)."""
+    import session_tidy_clear as clear  # the module that types them owns their words; it reads this one too
+    return line in (clear.CONTINUE_TEXT, clear.STATUS_ONLY_TEXT)
+
+
+def _own_line(text: str) -> bool:
+    """One typed line with nobody else's words in it.  A Codex record marks no paste, and the others only
+    one of four lines or more, so a row of several lines may hold one anywhere and never counts."""
+    line = text.strip()
+    return (0 < len(line) <= OWN_LINE_MAX and len(line.splitlines()) == 1 and not _OWN_DOUBT.search(line)
+            and not _quotes(line) and bool(_rt._human_language_text(line)) and not _typed_by_hearting(line))
 
 
 def _split_answer(answer: str, labels: list, multi: bool) -> list:
@@ -702,7 +833,8 @@ def _option_list(question: dict) -> list:
     return out
 
 
-def _choice_record(harness, call_id, asked_at, question, answers, answer_raw, note="", index=0) -> Optional[dict]:
+def _choice_record(harness, call_id, asked_at, question, answers, answer_raw, note="", index=0,
+                   answered_at="") -> Optional[dict]:
     text = str(question.get("question") or "").strip()
     answers = [str(a).strip() for a in answers if str(a).strip()]
     if not text or not answers:
@@ -712,6 +844,7 @@ def _choice_record(harness, call_id, asked_at, question, answers, answer_raw, no
         "call_id": call_id,
         "index": index,
         "asked_at": asked_at,
+        "answered_at": _row_time(answered_at) if answered_at else "",   # the answer row's own time
         "header": str(question.get("header") or ""),
         "question": text,
         "options": _option_list(question),
@@ -764,7 +897,8 @@ def _claude_choices(data, uses: dict) -> list:
                 note = notes.get(key) or {}
                 rec = _choice_record("claude", tid or "", asked, question,
                                      _split_answer(str(raw), labels, bool(question.get("multiSelect"))),
-                                     str(raw), str(note.get("notes") or "") if isinstance(note, dict) else "", index)
+                                     str(raw), str(note.get("notes") or "") if isinstance(note, dict) else "", index,
+                                     answered_at=stamp)
                 if rec:
                     out.append(rec)
     return out
@@ -809,7 +943,7 @@ def _codex_records(data, calls: dict, path: Optional[Path], before: int) -> list
         if not isinstance(value, list):
             continue
         rec = _choice_record("codex", str(call_id), call["asked_at"], question, value,
-                             json.dumps(value, ensure_ascii=False), "", index)
+                             json.dumps(value, ensure_ascii=False), "", index, answered_at=data.get("timestamp"))
         if rec:
             out.append(rec)
     return out
@@ -923,6 +1057,50 @@ def _complete_rows(path: Path, cursor: int, limit: int) -> tuple[list, int, bool
         return rows, new_cursor, new_cursor >= size, skipped
 
 
+def _add_dialogue(chunk: Chunk, texts: list, role: str, text: str, stamp, peer: bool, typed: bool = False) -> None:
+    """Record the time of every user part before rendering. Fleet keeps the original row.
+    ``typed``: the whole native row is this one text, and the harness says the person typed it."""
+    if role != "user":
+        texts.append(f"[{role}] {text}" if role else text)
+        return
+    when = _row_time(stamp)
+    parts = [(False, text)]
+    if peer:
+        parts = [(True, text)] if _peer_row(text) else _row_parts(text)
+        if typed and parts == [(False, text.strip())] and _own_line(text):
+            chunk.own.append(len(texts))
+    for is_peer, piece in parts:
+        if not is_peer:
+            chunk.said.append([len(texts), when])
+        texts.append(f"[{'peer' if is_peer else 'user'}] {piece}")
+
+
+def _join_lines(chunk: Chunk, texts: list) -> None:
+    """``chunk.text`` from its lines; ``said`` and ``own`` then hold their lines' offsets in that text."""
+    starts, at = [], 0
+    for line in texts:
+        starts.append(at)
+        at += len(line) + 1
+    chunk.said = [[starts[index], stamp] for index, stamp in chunk.said]
+    chunk.own = [starts[index] for index in chunk.own]
+    chunk.text = "\n".join(texts)
+
+
+def _row_time(stamp) -> str:
+    """A row's time (ISO with its zone, or OpenCode epoch milliseconds) as UTC
+    ``YYYY-MM-DDTHH:MM:SS.mmmZ``; anything else, or out of range, is ""."""
+    try:
+        if isinstance(stamp, int) and not isinstance(stamp, bool) and stamp > 0:
+            moment = datetime.datetime.fromtimestamp(stamp / 1000, datetime.timezone.utc)
+        else:
+            moment = datetime.datetime.fromisoformat(str(stamp).strip().replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            return ""
+        return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    except (ValueError, OverflowError, OSError):
+        return ""
+
+
 def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chunk, peer: bool = False) -> None:
     """Fill ``chunk`` (rows, text, choices) from whole JSONL rows; ``before`` is where they start."""
     texts: list = []
@@ -934,14 +1112,15 @@ def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chun
         except ValueError:
             continue
         chunk.rows += 1
-        role, text = _text_of_jsonl_row(data, harness, peer)
-        if text:
-            texts.append(_dialogue_line(role, text, peer))
+        role, blocks = _dialogue_blocks(data, harness, peer)
+        typed = peer and role == "user" and len(blocks) == 1 and _typed_row(harness, data)
+        for text in blocks:
+            _add_dialogue(chunk, texts, role, text, data.get("timestamp"), peer, typed)
         if harness == "claude":
             chunk.choices.extend(_claude_choices(data, uses))
         else:
             chunk.choices.extend(_codex_records(data, calls, path, before))
-    chunk.text = "\n".join(texts)
+    _join_lines(chunk, texts)
 
 
 def _read_jsonl(harness: str, path: Path, cursor: int, limit: int, peer: bool = False) -> Chunk:
@@ -986,7 +1165,8 @@ def _opencode_session(db_path: Path, session_id: str, after: int = 0, limit: Opt
             parts = _opencode_v2_parts(role, data)
         else:
             parts = [data] if isinstance(data, dict) else []
-        rows.append((int(row["cursor"]), int(row.get("updated") or 0), size, role, parts, source))
+        rows.append((int(row["cursor"]), int(row.get("updated") or 0), size, role, parts, source,
+                     row.get("created")))
     return ("seq" if generation == "v2" else "rowid"), rows, ""
 
 
@@ -1042,9 +1222,10 @@ def _digest_opencode(rows, chunk: Chunk, peer: bool = False) -> None:
             if part.get("type") != "text" or part.get("synthetic") or part.get("ignored"):
                 continue
             text = _rt._opencode_text(part).strip()
-            if text:
-                texts.append(_dialogue_line(role, text, peer))
-    chunk.text = "\n".join(texts)
+            if text:  # when its message was made (``time_created``), never when the row last changed
+                _add_dialogue(chunk, texts, role, text, row[6] if len(row) > 6 else None, peer,
+                              typed=_typed_row("opencode", part))
+    _join_lines(chunk, texts)
 
 
 def _read_opencode(db_path: Path, session_id: str, cursor: int, limit: int,
@@ -1186,12 +1367,30 @@ def turn_anchor(harness, sid, hint=None, *, at=None):
     return anchor
 
 
+def _codex_patch(value) -> str:
+    """Patch blocks with file headers inside a Codex exec call, decoding line escapes as needed."""
+    text = value if isinstance(value, str) else json.dumps(value) if isinstance(value, (dict, list)) else ""
+    file_header = re.compile(r'^\*\*\* (?:Add|Update|Delete) File: ', re.MULTILINE)
+    blocks, start = [], text.find('*** Begin Patch')
+    while start >= 0:  # every patch the call applies, not only the first
+        end = text.find('*** End Patch', start)
+        end = len(text) if end < 0 else end + len('*** End Patch')
+        patch = text[start:end]
+        start = text.find('*** Begin Patch', end)
+        if not file_header.search(patch):
+            patch = patch.replace('\\n', '\n')
+            if not file_header.search(patch):
+                continue
+        blocks.append(patch)
+    return '\n'.join(blocks)
+
+
 def turn_observations(harness, sid, anchor, payload=None, *, until=None):
     """Bounded native facts, not a test verdict. Full stdout stays at its source."""
     from work_intent import redact_secrets
 
     payload = payload or {}
-    result = {'commands': [], 'reply': '', 'terminal': 'stop-observed',
+    result = {'commands': [], 'writes': [], 'reply': '', 'terminal': 'stop-observed',
               'coverage': 'unknown', 'source': anchor.get('source', ''), 'error': anchor.get('error', '')}
     def text(value, cap=1200):
         return redact_secrets(value if isinstance(value, str) else '')[:cap]
@@ -1205,6 +1404,23 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
         item = {'tool': name, 'id': str(key), 'command': text(label, 240),
                 'state': 'unknown', 'exit_codes': [], 'reference': ref}
         result['commands'].append(item)
+        return item
+    def write(name, key, args, ref):
+        """A file-write tool call: the paths its input names (never its content), or None."""
+        import route_presence_gate
+        if isinstance(args, str):
+            try:
+                parsed = json.loads(args)
+                args = parsed if isinstance(parsed, dict) else args
+            except ValueError:
+                pass  # a freeform patch stays text
+        targets = route_presence_gate.write_targets(name, args)
+        if targets is None:
+            return None
+        # A path computed in code (`${...}`) is no readable path: the call stays, its path unknown.
+        item = {'tool': name, 'id': str(key), 'targets': [target[:4096] for target in targets if '${' not in target],
+                'state': 'unknown', 'reference': ref}
+        result['writes'].append(item)
         return item
     def output(item, value, *, failed=False):
         codes, running = [], False
@@ -1272,7 +1488,7 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
                 except ValueError:
                     result['coverage'] = 'malformed row; partial observations'
                 offset += len(line)
-        calls = {}
+        calls, writes = {}, {}
         for ref, row, message in rows:
             if not isinstance(row, dict):
                 continue
@@ -1284,9 +1500,18 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
                     item.update(state='running' if state.get('status') in ('pending', 'running') else
                         'failed' if state.get('status') == 'error' else 'exited' if isinstance(code, int) else 'unknown',
                         exit_codes=[code] if isinstance(code, int) and not isinstance(code, bool) else [])
+                elif row.get('type') == 'tool':
+                    state = row.get('state') or {}
+                    item = write(row.get('tool'), row.get('callID', ''), state.get('input'), ref)
+                    if item is not None:
+                        item['state'] = {'error': 'failed', 'completed': 'completed'}.get(state.get('status'), 'unknown')
                 if row.get('type') == 'text' and message.get('role') == 'assistant' and not row.get('synthetic'):
                     result.update(reply=text(row.get('text')), reply_reference=ref)
             elif harness == 'claude':
+                # Conversation rows only: an `api-request-blob` row replays earlier turns' tool
+                # calls (attempt_view._HIDDEN_TYPES keeps such rows out the same way).
+                if row.get('type') not in ('assistant', 'user'):
+                    continue
                 msg = row.get('message') or {}
                 if not isinstance(msg, dict):
                     continue
@@ -1295,10 +1520,16 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
                         continue
                     if block.get('type') == 'tool_use' and block.get('name') in ('Bash', 'bash', 'shell'):
                         calls[block.get('id')] = command(block['name'], block.get('id'), block.get('input'), ref)
+                    elif block.get('type') == 'tool_use':
+                        item = write(block.get('name'), block.get('id'), block.get('input'), ref)
+                        if item is not None:
+                            writes[block.get('id')] = item
                     elif block.get('type') == 'tool_result' and block.get('tool_use_id') in calls:
                         item = calls[block['tool_use_id']]
                         output(item, row.get('toolUseResult') or block.get('content'), failed=block.get('is_error', False))
                         item['result_reference'] = ref
+                    elif block.get('type') == 'tool_result' and block.get('tool_use_id') in writes:
+                        writes[block['tool_use_id']]['state'] = 'failed' if block.get('is_error') else 'completed'
                     elif block.get('type') == 'text' and msg.get('role') == 'assistant':
                         result.update(reply=text(block.get('text')), reply_reference=ref)
             else:
@@ -1308,10 +1539,26 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
                 kind = p.get('type')
                 if kind in ('function_call', 'custom_tool_call') and re.search(r'(?:^|\.)(?:exec|exec_command|write_stdin|wait)$', p.get('name', '')):
                     calls[p.get('call_id')] = command(p['name'], p.get('call_id'), p.get('arguments') or p.get('input'), ref)
+                    # Codex writes files with apply_patch inside these calls: a patch's own file
+                    # headers name them. Whether it applied is not known from this output.
+                    patch = _codex_patch(p.get('arguments') or p.get('input'))
+                    if patch:
+                        write(p['name'] + ' (apply_patch)', p.get('call_id'), patch, ref)
+                elif kind in ('function_call', 'custom_tool_call'):
+                    item = write(p.get('name'), p.get('call_id'), p.get('arguments') or p.get('input'), ref)
+                    if item is not None:
+                        writes[p.get('call_id')] = item
                 elif kind in ('function_call_output', 'custom_tool_call_output') and p.get('call_id') in calls:
                     item = calls[p['call_id']]
                     output(item, p.get('output'))
                     item['result_reference'] = ref
+                elif kind in ('function_call_output', 'custom_tool_call_output') and p.get('call_id') in writes:
+                    try:  # only the native exit field decides; any other output stays unknown
+                        code = (json.loads(p.get('output')).get('metadata') or {}).get('exit_code')
+                    except (ValueError, TypeError, AttributeError):
+                        code = None
+                    if isinstance(code, int) and not isinstance(code, bool):
+                        writes[p['call_id']]['state'] = 'completed' if code == 0 else 'failed'
                 elif kind == 'message' and p.get('role') == 'assistant' and p.get('channel') in (None, 'final'):
                     result.update(reply=text('\n'.join(_rt._codex_text(row))), reply_reference=ref)
                 elif kind in ('turn_aborted', 'task_aborted'):

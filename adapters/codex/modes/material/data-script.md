@@ -74,12 +74,9 @@ preference for universal restoration. Never evaluate a result from only one grou
 
 ### Procedure
 
-1. Confirm input files (paths / logs / CSV / JSON) and the analytical objective; ask a
-   one-line clarification when the objective is ambiguous.
-2. Use pandas and NumPy where appropriate and state NaN or missing-value handling
-   explicitly.
-3. Write the script, then generate the requested CSV, Markdown, LaTeX, or JSON.
-4. Sanity-check the result and report it concisely.
+- Confirm input files (paths / logs / CSV / JSON) and the analytical objective; ask a
+  one-line clarification when the objective is ambiguous.
+- Whatever tools you use, state NaN or missing-value handling explicitly.
 
 Small numerical checks are in scope: Pearson or Spearman correlation, mean/std/
 median/IQR, and a justified t-test or Mann–Whitney comparison. Default to descriptive
@@ -108,10 +105,17 @@ analysis/loss_comparison.md -- ✅ table generated
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 Invocation: `analyze <data path> <objective>` or an equivalent natural-language request.
+
+### Procedure — default order
+
+1. Confirm the inputs and objective as the must layer says.
+2. Use pandas and NumPy where appropriate.
+3. Write the script, then generate the requested CSV, Markdown, LaTeX, or JSON.
+4. Sanity-check the result and report it concisely.
 
 ### Paper Table Defaults for Speech and TF-DNN Work
 
@@ -138,10 +142,10 @@ Invocation: `analyze <data path> <objective>` or an equivalent natural-language 
 | Continuous speech separation | WER(%) on LibriCSS, overlap 0S/0L/10/20/30/40 |
 | ASR robustness | WER(%) on CHiME-4 dt/et/sim/real |
 
-Analysis conventions follow `mem profile 04_analysis_methodology`
-(`python3 <agent-home>/tools/memory/mem.py profile 04_analysis_methodology`); domain
-abbreviations and terminology for labels follow `mem profile 05_domain_expertise`.
-Current-turn user instructions override the profile defaults.
+Analysis conventions follow the delivered analysis-methodology preferences
+(`mem bootstrap-context`); domain abbreviations and terminology for labels
+follow the delivered domain-terminology preferences. Current-turn user
+instructions override the preference defaults.
 
 ### Automatic Entry Points
 

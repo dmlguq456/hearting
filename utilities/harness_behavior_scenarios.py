@@ -21,6 +21,13 @@ Usage::
     python3 utilities/harness_behavior_scenarios.py --scenario all \
         --harness claude,codex,opencode --output-dir DIR [--keep]
 
+For scheduled window scenarios, add the session shell::
+
+    python3 utilities/harness_behavior_scenarios.py --scenario NAMES \
+        --harness claude,codex,opencode --session-shell --output-dir DIR
+
+Run the Codex rows outside a Codex worker: its sandbox hides /tmp/codex-daemon-<uid>, where the Codex queue server opens its socket.
+
 The JSON result (one row per harness x scenario) is printed and written to
 ``DIR/results.json``; ``DIR/results.md`` is the comparison table.
 """
@@ -36,6 +43,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -130,7 +138,8 @@ class Reply:
         return value
 
 
-def _flatten_text(value) -> str:
+def _text_parts(value) -> list[str]:
+    """Every string of the payload in order, each one input's own text: where one ends is where it ended on the wire."""
     out: list[str] = []
 
     def walk(node):
@@ -145,7 +154,11 @@ def _flatten_text(value) -> str:
             for item in node:
                 walk(item)
     walk(value)
-    return "\n".join(out)
+    return out
+
+
+def _flatten_text(value) -> str:
+    return "\n".join(_text_parts(value))
 
 
 def _last_turn(payload: dict, protocol: str):
@@ -170,6 +183,8 @@ def _last_turn(payload: dict, protocol: str):
         items = payload.get("input") or []
         if isinstance(items, str):
             return "user", items
+        while items and isinstance(items[-1], dict) and items[-1].get("role") == "developer":
+            items = items[:-1]
         if not items:
             return "none", ""
         last = items[-1]
@@ -364,7 +379,7 @@ class ModelFixture:
     def _answer(self, protocol: str, payload: dict, raw: bytes):
         names = _tool_names(payload)
         kind, last_text = _last_turn(payload, protocol)
-        text = _flatten_text({k: v for k, v in payload.items() if k != "tools"})
+        parts = _text_parts({k: v for k, v in payload.items() if k != "tools"})
         main = bool(names)
         with self.lock:
             index = len([r for r in self.requests if r["main"]])
@@ -375,7 +390,7 @@ class ModelFixture:
                 "main_index": index if main else None,
                 "last_kind": kind, "last_text": last_text[-4000:],
                 "turn_text": _turn_text(payload, protocol)[-4000:],
-                "text": text, "tools": names[:60],
+                "text": "\n".join(parts), "parts": parts, "tools": names[:60],
                 "user_inputs": _user_inputs(payload, protocol),
                 "sha256": hashlib.sha256(raw).hexdigest(),
             }
@@ -567,6 +582,12 @@ def _fixture_env(root: Path) -> dict:
         registry.chmod(0o600)
         env["AGENT_DISPATCH_JOBS"] = str(registry)
     _hide_shared_surfaces(root, env)
+    # Printed commands read `hearting run …`: once this HOME is installed its own launcher
+    # answers them, ahead of any release the operator's PATH carries.
+    parts = env["PATH"].split(os.pathsep)
+    at = next((i for i, part in enumerate(parts) if (Path(part) / "hearting").exists()), len(parts))
+    parts.insert(at, str(Path(env["HOME"]) / ".local" / "bin"))
+    env["PATH"] = os.pathsep.join(parts)
     return env
 
 
@@ -625,8 +646,11 @@ class InstalledHome:
             done = subprocess.run(["bash", str(SOURCE / "tools/install/harness.sh"), "install",
                                    self.harness], cwd=str(SOURCE), env=self.env,
                                   stdout=log, stderr=subprocess.STDOUT, timeout=900)
+        # Which launcher a printed `hearting run` reaches here: a failed install would leave
+        # the operator's answering, and the record shows it.
         return {"exit": done.returncode, "seconds": round(_now() - started, 1),
-                "log": str(self.install_log)}
+                "log": str(self.install_log),
+                "hearting": shutil.which("hearting", path=self.env.get("PATH"))}
 
     def install_herdr_integration(self) -> dict:
         """Install again with the private ``herdr`` on PATH.
@@ -780,6 +804,7 @@ class InstalledHome:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(SOURCE / source, target)
         self.env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+        self.env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
         self.env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
         self.env["OPENCODE_DISABLE_LSP_DOWNLOAD"] = "1"
 
@@ -827,12 +852,18 @@ class PrivateTui:
         """Type into the composer, confirm it is visible, then submit."""
         probe = text[:24]
         for _ in range(attempts):
+            if not self.alive():
+                return False
             self._tmux("send-keys", "-t", "scenario", "-l", text)
-            if wait_for(lambda: probe in self.screen(), 6):
+            if wait_for(lambda: self.alive() and probe in self.screen(), 6):
                 time.sleep(0.6)
+                if not self.alive():
+                    return False
                 self._tmux("send-keys", "-t", "scenario", "Enter")
                 return True
             # A startup notice may own the keyboard; clear it and retry.
+            if not self.alive():
+                return False
             self._tmux("send-keys", "-t", "scenario", "Escape")
             time.sleep(1.5)
         return False
@@ -1010,11 +1041,11 @@ class PrivateHerdrTui:
             wait_for(lambda: len(self.read(name).strip()) > 40, 60)
         return result
 
-    def _send(self, name, text):
+    def _send(self, name, text, attempts: int = 4):
         """Type into the agent's pane, confirm it is visible, then submit."""
         pane = self.panes.get(name, name)
         probe = text[:24]
-        for _ in range(4):
+        for _ in range(attempts):
             sent = self.herdr("pane", "send-text", pane, text, timeout=15)
             if sent.returncode == 0 and wait_for(lambda: probe in self.read(name), 6):
                 time.sleep(0.6)
@@ -1042,8 +1073,8 @@ class PrivateHerdrTui:
         return bool(self.started and self.server and self.server.poll() is None
                     and self.herdr("agent", "get", self.name, timeout=10).returncode == 0)
 
-    def type_text(self, text: str, attempts: int = 2):
-        return self._send(self.name, text)
+    def type_text(self, text: str, attempts: int = 4):
+        return self._send(self.name, text, attempts)
 
     def settle(self, quiet: float = 3, timeout: float = 45):
         # The class itself: a scenario may swap the module's ``PrivateTui`` for a factory.
@@ -1202,6 +1233,16 @@ READY_MARKERS = {
 # Scenario plumbing
 # --------------------------------------------------------------------------
 
+def _codex_queue_sandbox_note(directory: Path) -> str | None:
+    try:
+        mode = directory.stat().st_mode
+    except OSError:
+        return None
+    if stat.S_ISDIR(mode) and stat.S_IMODE(mode) == 0:
+        return f"{directory} is hidden by an enclosing Codex sandbox; run this row outside it"
+    return None
+
+
 class Run:
     """One harness x scenario execution."""
 
@@ -1251,21 +1292,59 @@ class Run:
             self.fixture = fixture
             self.scenario.prepare(self)
             row["surface"] = SURFACE
+            can_drive = True
             if getattr(self.scenario, "needs_tui", True):
                 argv = harness_argv(self.harness, binary) + list(
                     getattr(self.scenario, "extra_argv", lambda _harness: [])(self.harness))
                 tui = self.scenario.make_tui(self, root, argv)
                 self.tui = tui
                 tui.start()
-                ready = wait_for(lambda: tui.alive() and self._ready(tui.screen()), 90)
-                self.evidence["ready"] = bool(ready)
-                self._dismiss_startup(tui)
-            verdict = self.scenario.drive(self)
-            declared = declared_carrier(self.harness, self.scenario)
-            if verdict == "gap" and declared:
-                verdict = "fail"
-                self.note(f"declared carrier {declared} did not deliver")
-            row["verdict"] = verdict
+                def startup_state():
+                    if not tui.alive():
+                        return "exited"
+                    return "ready" if self._ready(tui.screen()) else None
+                startup = wait_for(startup_state, 90)
+                if startup == "ready":
+                    self._dismiss_startup(tui)
+                    if not tui.alive():
+                        startup = "exited"
+                elif startup is None:
+                    if tui.alive():
+                        # A trust or update prompt may hide the usual ready marker.
+                        self._dismiss_startup(tui)
+                        startup = wait_for(startup_state, 15)
+                    else:
+                        startup = "exited"
+                self.evidence["ready"] = startup == "ready"
+                can_drive = startup == "ready"
+                if not can_drive:
+                    self.note("TUI exited before the first input" if startup == "exited"
+                              else "TUI did not become ready for the first input")
+                if startup == "exited":
+                    if self.harness == "codex":
+                        directory = Path(f"/tmp/codex-daemon-{os.geteuid()}")
+                        note = _codex_queue_sandbox_note(directory)
+                        if note:
+                            self.note(note)
+                    screen = ""
+                    with contextlib.suppress(Exception):
+                        screen = ANSI_RE.sub("", tui.screen())
+                    marker = re.compile(r"^HEARTING-SCENARIO-TUI-EXIT=(-?\d+)$")
+                    lines = [line.strip() for line in screen.splitlines() if line.strip()]
+                    codes = [match[1] for line in lines if (match := marker.fullmatch(line))]
+                    tail = [line for line in lines if not marker.fullmatch(line)][-4:]
+                    self.note(f"Exit code {codes[-1] if codes else 'unknown'}. "
+                              + ("Last screen lines: " + " / ".join(line[:200] for line in tail)
+                                 if tail else "No screen lines captured."))
+            if can_drive:
+                verdict = self.scenario.drive(self)
+                declared = declared_carrier(self.harness, self.scenario)
+                if verdict == "gap" and declared:
+                    verdict = "fail"
+                    self.note(f"declared carrier {declared} did not deliver")
+                row["verdict"] = verdict
+            else:
+                row["verdict"] = "inconclusive"
         except Exception as exc:  # the row carries the failure; other rows still run
             row["verdict"] = "error"
             row["error"] = f"{type(exc).__name__}: {exc}"
@@ -1313,6 +1392,9 @@ class Run:
                 and "skip" in screen:
             tui.key("Enter")
             time.sleep(2)
+        if "make auto mode your default" in tui.screen().lower():
+            tui.key("Escape")
+            time.sleep(2)
 
     # -- helpers scenarios share -------------------------------------------
     def prompt(self, text: str, expect_request: bool = True):
@@ -1320,7 +1402,8 @@ class Run:
         typed = self.tui.type_text(text)
         if not typed:
             self.note(f"prompt not visible in composer: {text[:40]}")
-        if expect_request and not self.wait_requests(before + 1, 15):
+        if expect_request and self.tui.alive() and not self.wait_requests(before + 1, 15) \
+                and self.tui.alive():
             self.tui.key("Enter")
         return typed
 
@@ -1491,7 +1574,7 @@ def render_markdown(rows: list[dict]) -> str:
                 cells.append("-")
                 continue
             row = match[0]
-            note = ("; ".join(row["notes"]))[:160]
+            note = ("; ".join(row["notes"]))[:160].replace("|", "\\|")
             cells.append(row["verdict"] + (f" — {note}" if note else ""))
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"

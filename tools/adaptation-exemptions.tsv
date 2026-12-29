@@ -11,5 +11,3 @@
 #     가드가 live canonical 재해시 후 이 값과 불일치 시 red — canonical 이 바뀌면(예: S-1 형 fix) 재파생을 강제.
 #     생성/갱신: `python3 tools/build-manifest.py --sync-baselines`. 검증: `--check` + check-adaptation-boundary.sh.
 #
-adapters/claude/hooks/registered-parent-park.py	wrapper	exec-delegates to $AGENT_HOME/hooks/registered-parent-park.py; Claude receives this PreToolUse bridge through the supervised command's additional --settings payload without mutating user-owned runtime settings.	-
-adapters/claude/hooks/worker-state-compact.py	wrapper	exec-delegates to $AGENT_HOME/hooks/worker-state-compact.py; Claude hook registration remains adapter-owned while ledger and compaction semantics stay portable.	-

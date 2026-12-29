@@ -22,6 +22,25 @@ Implements the runtime design harness loop used by design capabilities.
 | `node console-check.mjs <file.html>` | Deterministic console/page-error check for design HTML post-write hooks. |
 | `node visual-check.mjs <file.html> [--out <dir>] [--viewport <width>x<height>]` | Render one HTML file, capture a screenshot, and report console errors as machine-readable status lines. Codex/OpenCode adapter-owned visual harness wrappers call this checker without projecting the full MCP package. |
 
+## Packages and browser
+
+An installed release carries no `node_modules`. `hearting` install and update prepare
+the packages and headless Chromium once per `package-lock.json`, outside the release
+(`tools/install/design_tools_install.py`):
+
+- packages: `${XDG_CACHE_HOME:-~/.cache}/hearting/design-tools/<key>/`, found by every
+  release through one link, `<data root>/node_modules` beside `releases/`;
+- browser: Playwright's own cache (`~/.cache/ms-playwright`, on macOS
+  `~/Library/Caches/ms-playwright`), which other projects share; nothing there is removed.
+  The tools start the file that was prepared, whatever `PLAYWRIGHT_BROWSERS_PATH` says later.
+
+They count as ready once the browser has drawn a page on this host. Until then each tool
+prints one line naming what is missing instead of a Node error, and `hearting verify`
+shows the same line as a warning. `hearting update` goes on where the last try stopped.
+`HARNESS_NO_NODE_INSTALL=1` skips the preparation together with the Node install.
+
+A checkout keeps its own: `npm ci && npx playwright install chromium --only-shell` here.
+
 ## Registration Boundary
 
 This package is portable tool source. Runtime-specific registration belongs in
@@ -29,7 +48,6 @@ adapter docs. The Claude Code realization is documented in
 `adapters/claude/ADAPTATION.md`.
 
 The static server roots at the launch cwd (the project). Override with `DESIGN_ROOT=/abs/path`.
-Browsers resolve from the default Playwright cache (`~/.cache/ms-playwright`).
 
 ## Smoke test
 
@@ -43,6 +61,6 @@ Validates §2.5 of the spec: preview→screenshot→view_image round-trip, conso
 
 ## Used by
 
-`autopilot-design` (design-init self-provisions & smoke-tests it; design-components /
+`autopilot-design` (design-init checks & smoke-tests it; design-components /
 design-review / design-tokens render through it). Replaces the older ad-hoc
 `preview_screenshot` + per-tool rasterizer references.

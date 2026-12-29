@@ -357,8 +357,10 @@ class NativeRealAttachTest(unittest.TestCase):
         # forwarded the keys, so the typed /compact never ran.
         fd, writer = os.pipe()
         self.addCleanup(os.close, fd); self.addCleanup(os.close, writer)
-        threading.Timer(0.2, os.write, (writer, b"\x1b[2J repaint")).start()
+        # Read the clock before arming the answer: starting the timer's thread takes a few
+        # hundred microseconds, and its 0.2 s already runs during them.
         started = time.monotonic()
+        threading.Timer(0.2, os.write, (writer, b"\x1b[2J repaint")).start()
         native.keep_open_after_send(fd, limit=3.0)
         self.assertGreaterEqual(time.monotonic() - started, 0.2 + 0.3)      # the answer, then quiet
         self.assertLess(time.monotonic() - started, 2.0)

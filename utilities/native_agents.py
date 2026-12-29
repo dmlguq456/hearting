@@ -86,6 +86,7 @@ class Agent:
     reason: str = ""
     body: str = ""
     model: Optional[str] = None
+    reason_code: str = ""
 
 
 # The portable profile a native sub-agent gets when neither the spawn nor its
@@ -165,7 +166,7 @@ def plan_agents(fmt: Format, cfg: Mapping[str, str]) -> list[Agent]:
         try:
             body, model = fmt.render(name, profile, cfg)
         except model_profile.ProfileNotSet as exc:
-            agents.append(Agent(name, relpath, dest, "withheld", str(exc)))
+            agents.append(Agent(name, relpath, dest, "withheld", str(exc), reason_code=exc.reason))
             continue
         except RenderError as exc:
             agents.append(Agent(name, relpath, dest, "skipped", str(exc)))
@@ -363,7 +364,8 @@ def generate(fmt: Format, check: bool) -> int:
     cfg = model_profile.load_config(fmt.shipped_conf)
     parse_catalog(cfg)
     agents = plan_agents(fmt, cfg)
-    broken = [a for a in agents if a.status != "render"]
+    broken = [a for a in agents if a.status != "render"
+              and not (a.status == "withheld" and a.reason_code == "profile-not-set")]
     if broken:
         for agent in broken:
             print(f"{fmt.label} native agent {agent.name}: {agent.status} ({agent.reason})",
@@ -371,7 +373,7 @@ def generate(fmt: Format, check: bool) -> int:
         return 1
 
     out = fmt.out_dir
-    expected = {out / a.shipped_relpath: a.body for a in agents}
+    expected = {out / a.shipped_relpath: a.body for a in agents if a.status == "render"}
     stale: list[str] = []
     for path, body in expected.items():
         if check:

@@ -29,7 +29,14 @@ class SessionNoticeTest(unittest.TestCase):
         for change in ({"key": "other"}, {"subject": "capacity resume"}, {"required_action": "read-notice"}):
             self.assertNotEqual(N.classify({**receipt, **change}), N.ATTENTION)
         middle = {**receipt, "subject": "capacity resume: live process waiting", "required_action": "read-notice"}
+        # The settling-exit twins share exactly this policy, and only with their own action.
+        last_settling = {**receipt, "subject": N.CAPACITY_SETTLING_SUBJECT[receipt["subject"]]}
+        middle_settling = {**middle, "subject": N.CAPACITY_SETTLING_SUBJECT[middle["subject"]]}
+        self.assertEqual(N.classify(last_settling), N.ATTENTION)
+        self.assertNotEqual(N.classify({**last_settling, "required_action": "read-notice"}), N.ATTENTION)
+        self.assertNotEqual(N.classify({**middle_settling, "required_action": "report-to-user"}), N.ATTENTION)
         for harness in ("claude", "codex", "opencode"):
+            self.assertTrue(N.waits_for_next_delivery({"receipt": middle_settling}, harness, "sid"))
             self.assertTrue(N.waits_for_next_delivery({"receipt": middle}, harness, "sid"))
             sid = "sid-" + harness
             with mock.patch("peer_obligations.ensure_normal_runner", return_value=False), \

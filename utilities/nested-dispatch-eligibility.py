@@ -24,6 +24,7 @@ from dispatch_contract import (  # noqa: E402
     ensure_global_registry_writable,
 )
 from environment_inheritance import inherited_environment  # noqa: E402
+import opencode_runtime  # noqa: E402
 
 # WHOSE RUNTIME THIS PROBE DESCRIBES
 # ---------------------------------
@@ -113,19 +114,8 @@ def codex_login_status(output: str) -> bool:
 
 
 def opencode_auth_listed(output: str) -> bool:
-    """Accept a stored credential in either `opencode auth list` layout.
-
-    OpenCode 1.x marks each configured provider with a filled bullet; 2.x prints
-    a table whose rows end in a `stored` status column instead.
-    """
-
-    if "\u25cf" in output:
-        return True
-    return any(
-        line.split()[-1] == "stored"
-        for line in output.splitlines()
-        if len(line.split()) > 1
-    )
+    """OpenCode 1.x marks each configured provider in `opencode auth list` with a filled bullet."""
+    return "\u25cf" in output
 
 
 def auth_check(child_harness: str, worktree: str | Path | None = None) -> tuple[bool, str]:
@@ -158,6 +148,8 @@ def auth_check(child_harness: str, worktree: str | Path | None = None) -> tuple[
     # worktree.  Running the auth probe from the primary checkout falsely
     # reported auth-unavailable even though the projected CODEX_HOME was valid.
     cwd = Path(worktree).resolve() if worktree else ROOT
+    if child_harness == "opencode" and opencode_runtime.is_v2(environ=env):
+        return (True, "") if opencode_runtime.credential_stored(environ=env) else (False, "auth-unavailable")
     try:
         result = subprocess.run(
             command,
