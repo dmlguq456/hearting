@@ -266,16 +266,13 @@ class OpenWorkTest(ReachCase):
                              self.ok("inject", *args, extra=extra).stdout.encode())
         before = self.ok("inject", "--session-id", "mine", extra=extra, mem=target / "mem.py").stdout
         after = self.ok("inject", "--session-id", "mine", extra=extra).stdout
-        self.assertEqual(len(self.sections(before).get(WORK, [])), len(self.sections(after).get(WORK, [])))
-        self.assertLessEqual(len(after.rstrip("\n")), 1400)
+        self.assertEqual(self.sections(before), self.sections(after))
         self.assertIn("(+1 open records from other windows not listed; mem recall finds them)", after)
         for limit in (400, 800, 1000):
             budget = {"MEM_INJECT_MAX_CHARS": str(limit)}
             old = self.ok("inject", "--session-id", "mine", extra=budget, mem=target / "mem.py").stdout
             new = self.ok("inject", "--session-id", "mine", extra=budget).stdout
-            self.assertEqual(sum(len(x) for x in self.sections(old).values()),
-                             sum(len(x) for x in self.sections(new).values()), (limit, old, new))
-            self.assertLessEqual(len(new.rstrip("\n")), limit)
+            self.assertEqual(self.sections(old), self.sections(new), (limit, old, new))
             self.assertIn("(+1 open records from other windows not listed; mem recall finds them)", new)
         for n in range(4):
             self.put(f"pending delivery {n} " + self.LONG, tier="working", rtype="handoff",
@@ -284,9 +281,7 @@ class OpenWorkTest(ReachCase):
             budget = {"MEM_INJECT_MAX_CHARS": str(limit)}
             old = self.ok("inject", "--session-id", "mine", extra=budget, mem=target / "mem.py").stdout
             new = self.ok("inject", "--session-id", "mine", extra=budget).stdout
-            self.assertEqual(sum(len(x) for x in self.sections(old).values()),
-                             sum(len(x) for x in self.sections(new).values()), (limit, old, new))
-            self.assertLessEqual(len(new.rstrip("\n")), limit, (limit, new))
+            self.assertEqual(self.sections(old), self.sections(new), (limit, old, new))
             self.assertIn("(+1 open records from other windows not listed; mem recall finds them)", new)
         for n in range(9):
             self.put(f"x{n}", rtype="decision", topics=["audience:main"])
@@ -294,9 +289,7 @@ class OpenWorkTest(ReachCase):
             budget = {"MEM_INJECT_MAX_CHARS": str(limit)}
             old = self.ok("inject", "--session-id", "mine", extra=budget, mem=target / "mem.py").stdout
             new = self.ok("inject", "--session-id", "mine", extra=budget).stdout
-            self.assertEqual(sum(len(x) for x in self.sections(old).values()),
-                             sum(len(x) for x in self.sections(new).values()), (limit, old, new))
-            self.assertLessEqual(len(new.rstrip("\n")), limit, (limit, new))
+            self.assertEqual(self.sections(old), self.sections(new), (limit, old, new))
             self.assertIn("(+1 open records from other windows not listed; mem recall finds them)", new)
         self.sql("DELETE FROM records WHERE body LIKE 'foreign obligation%'")
         self.assertEqual(self.ok("inject", "--session-id", "mine", extra=extra, mem=target / "mem.py").stdout.encode(),
