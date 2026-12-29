@@ -387,37 +387,47 @@ def _resolve_pane(target, endpoint, *, unselected=False):
     return _identity(seat[0], seat[1], pane=target), None
 
 
+def start_name(entry):
+    """The name ``start`` printed for the window of a steward entry, else None. An entry a later
+    ``watch`` or ``wait`` wrote again has the session's own name and keeps this one beside it
+    (``peer-message.grant_steward``)."""
+    return entry.get("name") if entry.get("source") == "start" else entry.get("start_name")
+
+
 def _started_window(target, started, endpoint, sessions, unselected):
     """The one session or window the caller's own starts of ``target`` opened, while it lives.
 
     A session need not keep its start name: Claude names its own, OpenCode's have none. A start
     record that names its session is that exact session, never the window's next one. One without
     (the session came after the start) is its window, only while the process the start launched
-    (``start_process``: same pid and birth) holds it, so a reused window id never matches."""
-    found = {}
+    (``start_process``: same pid and birth) holds it, so a reused window id never matches. One that
+    may still live but cannot be told leaves the name untold: no other start is it instead."""
+    from dispatch_contract import process_identity_disposition
+    found, untold = {}, False
     for entry in started or ():
-        if (not isinstance(entry, dict) or entry.get("source") != "start" or entry.get("name") != target
+        if (not isinstance(entry, dict) or start_name(entry) != target
                 or entry.get("harness") not in HARNESSES):
             continue
         harness, sid = entry["harness"], entry.get("session_id")
         if sid:
-            if presence(harness, sid, sessions=sessions) == "present":
+            state = presence(harness, sid, sessions=sessions)
+            if state == "present":
                 found[harness, sid] = None
+            untold |= state == "unknown"
             continue
         process = entry.get("start_process")
+        if not isinstance(process, list) or len(process) != 2:
+            continue
         pane = started_pane_address(entry, endpoint)
-        if not pane or not isinstance(process, list) or len(process) != 2:
-            continue
-        seat, _reason = window_seat(pane, endpoint, sessions)
-        if seat is None or seat[0] != harness or len(seat[2]) != 1:
-            continue
-        row = seat[2][0]
-        binding = row.get("binding") or {}
-        birth = binding.get("native_start") if binding.get("native_pid") == row["pid"] else None
-        if birth is None:
-            birth = (process_row.row(row["pid"]) or {}).get("start")
-        if [row["pid"], str(birth or "")] == [process[0], str(process[1])]:
+        seat = window_seat(pane, endpoint, sessions)[0] if pane else None
+        state = process_identity_disposition(process[0], str(process[1]))
+        if (state == "live" and seat is not None and seat[0] == harness
+                and [row["pid"] for row in seat[2]] == [process[0]]):
             found[harness, seat[1] or pane] = pane
+        else:
+            untold |= state != "dead"
+    if untold:
+        return None, "target-observation-unavailable"
     if len(found) != 1:
         return (None, "target-name-ambiguous") if found else _not_found(sessions, "target-name-not-found")
     ((harness, sid), pane), = found.items()

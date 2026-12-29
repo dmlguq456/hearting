@@ -531,14 +531,15 @@ class StartNameTest(_Home):
         self.assertEqual(peer_address.resolve("fresh", server=self.server, started=[self.start_entry()]),
                          ({"harness": "opencode", "session_id": MADE, "pane": self.pane}, None))
 
-    def test_another_birth_another_harness_or_an_ended_session_keeps_the_name_unfound(self):
-        for entry in (self.start_entry(start_process=[self.native["pid"], "1"]),
-                      self.start_entry(harness="codex"),
-                      self.start_entry(session_id=AGAIN)):  # the record names its session: never the window's next one
-            with self.subTest(entry=entry["harness"]):
+    def test_another_birth_another_harness_or_an_ended_session_is_not_the_window(self):
+        for entry, reason in ((self.start_entry(start_process=[self.native["pid"], "1"]), "target-name-not-found"),
+                              # The process lives, and is not seen as the harness it was started as.
+                              (self.start_entry(harness="codex"), "target-observation-unavailable"),
+                              # The record names its session: never the window's next one.
+                              (self.start_entry(session_id=AGAIN), "target-name-not-found")):
+            with self.subTest(entry=entry["harness"], reason=reason):
                 self.assertEqual(peer_address.resolve("fresh", server=self.server, unselected=True,
-                                                      started=[entry]),
-                                 (None, "target-name-not-found"))
+                                                      started=[entry]), (None, reason))
 
     def test_a_request_by_start_name_reaches_the_window(self):
         self.window["empty"] = False

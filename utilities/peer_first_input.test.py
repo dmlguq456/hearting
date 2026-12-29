@@ -363,6 +363,8 @@ class StartNameTest(Fixture):
         super().setUp()
         self.seats, self.names, self.sent = {}, {}, 0
         self.patch(peer_address, "_registry_name", side_effect=lambda h, s: self.names.get(s, "its own title"))
+        self.stack.enter_context(mock.patch("dispatch_contract.process_identity_disposition",
+                                            side_effect=lambda pid, start: "live" if (pid, start) == self.owner else "dead"))
 
     def native_sessions(self):
         return [{"harness": harness, "sid": sid, "pid": self.owner[0] + i, "binding": None,
@@ -419,6 +421,83 @@ class StartNameTest(Fixture):
                 with self.subTest(harness=harness, case=label):
                     self.both(expected)
 
+    def start(self, harness, *sids):
+        """The windows the sender started under NAME one after another, by the real writer of a start."""
+        self.scene(harness, live=(SID, OTHER_SID))
+        for sid in sids:
+            args = SimpleNamespace(kind=harness, name=self.NAME, pane=self.seats[sid][1])
+            steward._mark_started(args, sid, "bypass")
+
+    def looked_at(self, by, harness, sid):
+        """The sender's `watch` or `wait` answered about this window: the real command, its look at the window given."""
+        seen = {"harness": harness, "session_id": sid, "pane_id": self.seats[sid][1], "name": "its own title",
+                "agent_status": "idle", "server": "default"}
+        if by == "wait":
+            with mock.patch.object(steward.terminal_surface, "wait_native", return_value={"result": {"agent": seen}}):
+                status, output = self.command("wait", f"{harness}:{sid}")
+            self.assertEqual(status, 0, output)
+        else:
+            steward._mark_observed(harness, sid, seen["name"], pane=seen["pane_id"], server="default")
+        entry = pm._steward_marker("claude", SENDER)["targets"][sid]
+        self.assertEqual((entry["source"], entry["name"]), ("watch", "its own title"))
+        return entry
+
+    def test_a_watch_or_a_wait_leaves_the_start_name_on_its_window(self):
+        for harness in self.HARNESSES:
+            for by in ("watch", "wait"):
+                self.sid = SID
+                with self.subTest(harness=harness, by=by, windows="one"):
+                    self.start(harness, SID)
+                    self.both(SID)
+                    self.looked_at(by, harness, SID)
+                    self.both(SID)
+                    self.looked_at(by, harness, SID)  # and again: the entry it renews is a watch's own
+                    self.both(SID)
+                with self.subTest(harness=harness, by=by, windows="two, the newer one looked at"):
+                    self.start(harness, SID, OTHER_SID)
+                    self.both("target-name-ambiguous")
+                    self.looked_at(by, harness, OTHER_SID)
+                    self.both("target-name-ambiguous")  # never the older window alone
+                with self.subTest(harness=harness, by=by, windows="the registry's goes first"):
+                    self.names = {OTHER_SID: self.NAME}
+                    self.start(harness, SID)
+                    self.names = {OTHER_SID: self.NAME}
+                    self.looked_at(by, harness, SID)
+                    self.both(OTHER_SID)
+
+    def test_an_entry_without_the_start_name_reads_as_before(self):
+        for harness in self.HARNESSES:
+            with self.subTest(harness=harness):
+                self.start(harness, SID)
+                self.looked_at("watch", harness, SID)
+                path = pm.steward_marker_path("claude", SENDER)
+                marker = json.loads(path.read_text())
+                self.assertEqual(marker["targets"][SID].pop("start_name"), self.NAME)
+                path.write_text(json.dumps(marker))
+                self.both("target-name-not-found")
+                self.looked_at("watch", harness, SID)  # a later look makes no name up
+                self.assertNotIn("start_name", pm._steward_marker("claude", SENDER)["targets"][SID])
+
+    def test_a_start_that_cannot_be_told_is_not_left_out(self):
+        presence = peer_address.presence
+        self.patch(peer_address, "presence", side_effect=lambda harness, sid, **options: (
+            "unknown" if sid == OTHER_SID else presence(harness, sid, **options)))
+        for harness in self.HARNESSES:
+            for started in ([SID, OTHER_SID], [OTHER_SID]):
+                with self.subTest(harness=harness, started=len(started)):
+                    self.scene(harness, live=[SID, OTHER_SID], started=started)
+                    self.both("target-observation-unavailable")
+        # One that named no session: its process lives, its window does not show it (another server's, or read in part).
+        path = pm.steward_marker_path("claude", SENDER)
+        self.scene("codex", started=[SID])
+        marker = json.loads(path.read_text())
+        marker["targets"][self.NAME] = {"source": "start", "harness": "codex", "name": self.NAME, "session_id": None,
+                                        "pane": OTHER_PANE, "server": "another", "start_process": [*OWNER]}
+        path.write_text(json.dumps(marker))
+        self.both("target-observation-unavailable")
+        self.owner = (OWNER[0], "987654")  # that process ended
+        self.both(SID)
+
     def test_a_discussion_finds_the_start_name_too(self):
         self.scene("claude", started=[SID])
         request_id, _ref = self.request("what do you think", "--discussion", target=self.NAME)
@@ -458,7 +537,6 @@ class StartNameTest(Fixture):
             steward._mark_started(SimpleNamespace(kind="codex", name=self.NAME, pane=PANE), None, "bypass")
         self.assertEqual(target["start_process"], [*OWNER])
         self.patch(pm, "_steward_marker", return_value={"targets": {self.NAME: target}})
-        self.patch(peer_address.process_row, "row", side_effect=lambda pid: {"start": self.owner[1]})
         self.both("target-session-unresolved")  # Codex has not named its session yet
         self.seats = {SID: ("codex", PANE)}
         self.both(SID)
@@ -466,7 +544,6 @@ class StartNameTest(Fixture):
         self.both("target-name-not-found")
 
     def test_a_start_that_named_no_session_is_read_on_its_own_server_and_socket(self):
-        self.patch(peer_address.process_row, "row", side_effect=lambda pid: {"start": self.owner[1]})
         self.seats = {SID: ("codex", PANE)}
         tmux = str(self.tmp_root / "tmux.sock")
         marker = self.patch(pm, "_steward_marker")
@@ -474,7 +551,8 @@ class StartNameTest(Fixture):
                 (dict(HERDR_SOCKET_PATH=str(self.tmp_root / "A.sock")),
                  dict(pane=PANE, server="default", namespace=str(self.tmp_root / "A.sock")), SID),
                 (dict(HERDR_SOCKET_PATH=str(self.tmp_root / "A.sock")),
-                 dict(pane=PANE, server="default", namespace=str(self.tmp_root / "B.sock")), "target-name-not-found"),
+                 dict(pane=PANE, server="default", namespace=str(self.tmp_root / "B.sock")),
+                 "target-observation-unavailable"),  # its process lives, on a window that cannot be seen from here
                 (dict(HERDR_SESSION="sandbox"), dict(pane=PANE, server="sandbox"), SID),
                 (dict(TMUX=tmux + ",1,0", TMUX_PANE="%12"), dict(pane="%12@" + tmux, server="tmux:" + tmux), SID)):
             marker.return_value = {"targets": {self.NAME: {

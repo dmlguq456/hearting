@@ -2297,7 +2297,7 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
                                                    return_value=payload["result"]["agent"]))
             stack.enter_context(mock.patch.object(peer_steward, "_read_screen", return_value=[]))
             stack.enter_context(mock.patch.object(peer_steward, "_mark_started"))
-            stack.enter_context(mock.patch.object(peer_address.process_row, "row", return_value={"start": "123456"}))
+            stack.enter_context(mock.patch("dispatch_contract.process_identity_disposition", return_value="live"))
             stack.enter_context(mock.patch.object(peer_address, "native_sessions", return_value=[
                 {"harness": "codex", "sid": "", "pid": 44101, "env": {"HERDR_PANE_ID": pane}}]))
             stack.enter_context(mock.patch.object(peer_steward.peer_message, "_steward_marker", return_value=marker))
