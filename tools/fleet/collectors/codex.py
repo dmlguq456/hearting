@@ -1904,7 +1904,9 @@ def _tcp_listener_snapshot(port, scan=None):
 
     ``scan`` is one observation's shared fd-table read: the ports a caller
     snapshots together reuse a single walk of every process instead of one walk
-    per port. A caller re-observing passes a fresh one.
+    per port. A caller re-observing passes a separate scan. A scan marked
+    ``fresh`` reads the current TCP table and owners for that phase without
+    consulting the collection pass or the remembered owners.
     """
     if sys.platform == "darwin":
         from .procscan import process_row
@@ -1916,9 +1918,11 @@ def _tcp_listener_snapshot(port, scan=None):
     ports = scan.setdefault("ports", {}) if scan is not None else None
     if ports is not None and port in ports:
         return ports[port]
+    fresh = scan is not None and scan.get("fresh", False)
     table = scan.get("tcp_table") if scan is not None else None
     if table is None:
-        rows = _proc_net_tcp_rows("/proc/net/tcp")
+        read_rows = _proc_net_tcp_rows_read if fresh else _proc_net_tcp_rows
+        rows = read_rows("/proc/net/tcp")
         if rows is None:
             table = _TCP_UNKNOWN
         else:
@@ -1947,6 +1951,8 @@ def _tcp_listener_snapshot(port, scan=None):
         return result
     if scan is not None and "owners" in scan:
         by_inode = scan["owners"]
+    elif fresh:
+        by_inode = scan["owners"] = _socket_owners_by_inode_walk()
     else:
         by_inode = _known_listener_owners(inodes)
         if by_inode is None:
@@ -2028,11 +2034,12 @@ def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=Fa
         origins = _daemon_thread_origins(env, fresh=True) if fresh else _daemon_thread_origins(env)
     if origins is None:
         return None
-    if fresh:
-        _LISTENER_OWNERS.clear()  # a permission check walks for itself
+    if not fresh and isinstance(observation, DaemonIdentityObservation):
+        scan, recheck = observation.initial_scan, observation.recheck_scan
+    else:
+        scan, recheck = {"fresh": fresh}, {"fresh": fresh}
     listeners = {}
     candidates = set()
-    scan = observation.initial_scan if not fresh and isinstance(observation, DaemonIdentityObservation) else {}
     for thread_id, (port, source) in origins.items():
         if not port or not source or source == "subagent":
             continue
@@ -2050,9 +2057,6 @@ def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=Fa
             candidates.add(thread_id)
     if not candidates:
         return candidates
-    if fresh:
-        _LISTENER_OWNERS.clear()
-    recheck = observation.recheck_scan if not fresh and isinstance(observation, DaemonIdentityObservation) else {}
     if (not _daemon_endpoint_current(origins)
             or any(not _listener_unchanged(port, observed, recheck)
                    for port, observed in listeners.items())
@@ -2079,7 +2083,8 @@ def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=
     port, source = row
     if not source or source == "subagent":
         return None
-    observed = _tcp_listener_snapshot(port) if port else (frozenset(), frozenset())
+    scan = {"fresh": True} if fresh else None
+    observed = _tcp_listener_snapshot(port, scan) if port else (frozenset(), frozenset())
     if observed is None:
         _invalidate_origins(origins)
         return None
@@ -2097,8 +2102,9 @@ def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=
     start = _live_tui_start(pid)
     if not start:
         return None
+    recheck = {"fresh": True} if fresh else None
     if (not _daemon_endpoint_current(origins)
-            or not _listener_unchanged(port, observed)
+            or not _listener_unchanged(port, observed, recheck)
             or procscan.read_proc_start(pid) != start):
         _invalidate_origins(origins)
         return None
