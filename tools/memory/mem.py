@@ -701,10 +701,10 @@ def _key_project(con, project, tier, rtype, source_of):
 
     That is a former name when it alone has a record of the key, ``project`` has none, and no other project reads
     that name: the record then changes in place, as if the project had never been renamed. Repositories split from
-    one keep apart what each writes. A record in use counts before a retired one. The label's records keep to the
-    label (memory-system D-96)."""
-    every = project_names(project, con)
-    names = [name for name in every if name != "id:" + getattr(project, "label", "")]
+    one keep apart what each writes; one still in use under that name sees the change (the store cannot tell). A record
+    in use counts before a retired one. What the label reads is the label's (memory-system D-96)."""
+    links = _former_names(con)
+    names = with_former_names([str(project)], links)
     if len(names) == 1 or source_of(names[0]) in (None, "", NAMES_SOURCE):
         return project
     held = {}
@@ -722,8 +722,7 @@ def _key_project(con, project, tier, rtype, source_of):
     holders = [name for name, active in held.items() if active or not any(held.values())]
     if len(holders) != 1 or holders[0] == names[0]:
         return project
-    links = _former_names(con)
-    shared = any(holders[0] in with_former_names([other], links) for other in links if other not in every)
+    shared = any(holders[0] in with_former_names([other], links) for other in links if other not in names)
     return project if shared else holders[0]
 
 
@@ -7282,7 +7281,9 @@ def link_folder_names(asked=(), *, apply=False, undo=False, json_output=False):
                 held = {owner: [name for name in _former_names(con).get(str(owner), ()) if not asked or name in asked]
                         for owner in owners}
                 links = {name: None for names in held.values() for name in names}
-                refused, overlaps = {name: "not-read-here" for name in asked if name not in links}, []
+                via = {name: f"read by way of {old}; take that name back to end both" for owner in owners
+                       for old in _former_names(con).get(str(owner), ()) for name in project_names(old, con)}
+                refused, overlaps = {name: via.get(name, "not-read-here") for name in asked if name not in links}, []
             else:
                 links, refused, overlaps = _folder_name_sources(con, current, set(asked))
         finally:
@@ -11022,7 +11023,8 @@ def _store_files_state(value=None):
     """``(db, wal, header)`` of a store's files, read without creating or changing any of them.
 
     ``db`` is the database file's ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` (None when
-    absent); ``wal`` its WAL's ``(st_ino, st_size)`` and ``header`` the WAL's first 32 bytes (checkpoint
+    absent); ``wal`` its WAL's ``(st_ino, st_size, st_mtime_ns)`` (a commit over the old frames
+    of a restarted WAL changes the time alone) and ``header`` the WAL's first 32 bytes (checkpoint
     sequence and salts, new at every WAL restart, TRUNCATE or re-creation). An absent WAL, an empty one
     and one shorter than its 32-byte header (a header write cut short) are the same state (None, b""):
     none holds a commit the database file lacks, since every commit frame follows a whole header."""
@@ -11040,7 +11042,7 @@ def _store_files_state(value=None):
         return db, None, b""
     if st.st_size < _WAL_HEADER_BYTES:
         return db, None, b""
-    return db, (st.st_ino, st.st_size), header
+    return db, (st.st_ino, st.st_size, st.st_mtime_ns), header
 
 
 def _same_committed_files(before, after):

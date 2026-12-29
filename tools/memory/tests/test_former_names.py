@@ -31,6 +31,22 @@ for rid, topic, part, title in json.loads(sys.argv[2]):
                                  topics=[topic], parts=[part], short_title=title)
     assert not result["error"] and result["parts"] and result["topics"], result
 """
+# A process that stays open while another one links: the write-ahead log starts over at the same length.
+STAY = """
+import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import mem
+keep, con = mem.get_con(), mem.get_con()
+con.execute("CREATE TABLE pad(x)")
+for size in [9000] * 300 + [1]:
+    if size == 1:
+        con.execute("PRAGMA wal_checkpoint(RESTART)")
+    con.execute("INSERT INTO pad VALUES(?)", ("x" * size,)); con.commit()
+assert mem.project_names(sys.argv[2]) == [sys.argv[2]]
+subprocess.run([sys.executable, sys.argv[1] + "/mem.py", "reattribute", "--folder", "--from", sys.argv[3], "--apply"],
+               check=True, stdout=subprocess.DEVNULL)
+print(mem.project_names(sys.argv[2]))
+"""
 
 
 class FormerNamesCase(moves.LabelledFolders, unittest.TestCase):
@@ -295,6 +311,12 @@ class LinkTest(FormerNamesCase):
             shown = self.out("recall", "orchid", cwd=folder)
             self.assertIn(first, shown)
             self.assertIn(second, shown)
+        self._ok("a", "reattribute", "--folder", "--undo", cwd=self.old)
+        refused = self._mem("a", "reattribute", "--folder", "--undo", "--from", OLD, cwd=third)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(f"{OLD}: read by way of {NEW}", refused.stderr)
+        self._ok("a", "reattribute", "--folder", "--undo", "--from", NEW, cwd=third)
+        self.assertNotIn(first, self.out("recall", "orchid", cwd=third))
 
     def test_labels_for_one_repository_hold_under_its_new_name(self):
         rule = self._written_id(self._ok("a", "add", "durable", "preference", "orchid pages are printed on both sides",
@@ -373,7 +395,9 @@ class LinkTest(FormerNamesCase):
 
     def test_the_record_of_names_is_shown_to_nobody_by_itself(self):
         self._add("a", "orchid began here", cwd=self.old)
-        self.link(self.new, OLD)
+        seen = subprocess.run([sys.executable, "-c", STAY, str(fixtures.MEMORY_DIR), NEW, OLD], cwd=self.new,
+                              env=self._environment("a"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(seen.stdout.strip(), str([NEW, OLD]), seen.stderr)     # a process that stays open sees it too
         rid, = self.sql("SELECT id FROM records WHERE source='project-names'")[0]
         for args in (("inject",), ("topics",), ("topics", "--heads", "--json"), ("curate-snapshot",), ("structure", "select"),
                      ("view", "list", "--project", NEW), ("candidates", "names this project had before records read here")):
@@ -437,6 +461,7 @@ class LinkTest(FormerNamesCase):
         self._add("a", "orchid went on here", cwd=self.new)
         self.assertEqual(self.projects(), {NEW: 2})
         self.assertEqual(json.loads(self.out("view", "list", "--project", OLD, cwd=self.new))["total"], 1)
+        self.sql("UPDATE records SET created='2026-01-01' WHERE source='project-names'")
         self._move("a", "--from", NEW, cwd=self.old)        # renamed back: the name in use now is the one listed
         self.assertEqual(self.projects(), {OLD: 2})
         self._ok("a", "reattribute", "--folder", "--undo", cwd=self.old)

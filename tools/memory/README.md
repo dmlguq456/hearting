@@ -167,7 +167,9 @@ any other record and shown nowhere by itself. A former name's own former names c
 - New memories are stored under the current name. A `--source` key or a keyed preference is written where its key already
   is: the record of a former name changes in place and keeps that name, also when a tidy writes it or `mem history`
   brings a text back. It starts a new record only when the key is nowhere yet, when two former names have it, or when
-  another project reads that former name too, so repositories split from one never overwrite each other's records.
+  another project reads that former name too, so the repositories split from one never overwrite each other's records.
+  The one they were split from is not known to be in use: where it is, it sees what a new repository writes under the
+  same key, and `mem history <id> --restore <n>` brings its own words back.
   `merge` joins no two records kept under two names.
 - The lists of parts of all the names are used together, the current name's first, and tidy files the records of a former
   name too. What it finds is stored for the name the record has, so the repository that still uses that name sees it.

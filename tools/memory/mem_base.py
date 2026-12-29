@@ -273,7 +273,7 @@ def former_names(con):
     its versions count: a name read once too often hides nothing."""
     where = "scope='project' AND tier='durable' AND source=? AND type=? AND status='active' AND instr(COALESCE(tags,''), ?)>0"
     named = NAMES_SOURCE, NAMES_TYPE, f'"{NAMES_TAG}"'
-    held = con.execute(f"SELECT cwd_origin, body FROM records WHERE {where} ORDER BY created, rowid", named).fetchall()
+    held = con.execute(f"SELECT cwd_origin, body FROM records WHERE {where} ORDER BY created, id", named).fetchall()
     if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_conflicts'").fetchone():
         fields = ", ".join(f"json_extract(version, '$.{name}') AS {name}" for name in (
             "cwd_origin", "body", "scope", "tier", "source", "type", "status", "tags"))

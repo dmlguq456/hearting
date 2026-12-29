@@ -314,6 +314,17 @@ class ProjectMemoryReadTest(_TmpStoreCase):
                          {"kept"})
         self.assertEqual({row["id"] for row in memcol.newest_records("after", 9)[0]}, {"kept", "todo", "own"})
         self.assertEqual({row["id"] for row in memcol.newest_records("before", 9)[0]}, {"kept", "todo"})
+        # Only the owner changed: both addresses are one name on the screen, and each decision counts once.
+        old, new = "git:github.com/aaa/hall", "git:github.com/bbb/hall"
+        (self.store / "memory.db").unlink()
+        self._make_db([{"id": "d%d" % n, "cwd_origin": old if n < 2 else new, "headline": "decision %d" % n, **work}
+                       for n in range(3)] + [
+            {"id": "todo", "cwd_origin": old, "headline": "[backlog] still open", "tags": '["backlog"]', **work, "type": "task"},
+            {"id": "names", "cwd_origin": new, "type": "convention", "source": "project-names", "updated": "2026-11-02",
+             "tags": '["reach:search-only:project-names"]', "body": "Former names\n- " + old, "headline": "Names"}])
+        entry = memcol._read_project_memory("2026-11-02", repo="hall")["by_repo"]["hall"]
+        self.assertEqual((entry["decisions_today"], len(entry["decisions"])), (3, 3))
+        self.assertEqual([row["cwd_origin"] for row in entry["open"]], [new])
 
     def test_open_candidates_carry_markers_tags_and_route_links(self):
         self._make_db([

@@ -356,7 +356,8 @@ def _repo_label(origin):
 
 def _names_read(con, origins):
     """``[(stored name, project)]``: under which of ``origins`` each stored name's records are shown, its own first,
-    then every project that was called so before (memory-system D-116); [] when no project was."""
+    then every project that was called so before (memory-system D-116); [] when no project was. Under one
+    name on the screen a stored name stands once, for the project that reads the other."""
     if not con.execute("SELECT 1 FROM records WHERE source='project-names' LIMIT 1").fetchone():
         return []
     root = Path(__file__).resolve().parents[3]
@@ -365,7 +366,9 @@ def _names_read(con, origins):
             sys.path.insert(0, str(part))
     from mem_base import former_names, with_former_names
     links = former_names(con)
-    return [(name, origin) for origin in origins if origin for name in with_former_names([origin], links)]
+    shown = {(name, _repo_label(origin)): origin for origin in sorted(filter(None, origins), key=links.__contains__)
+             for name in with_former_names([origin], links)}
+    return [(name, origin) for (name, _label), origin in shown.items()]
 
 
 def _db_stamp(path):

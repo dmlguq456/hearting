@@ -276,8 +276,12 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         folder = self.folders["a"]
         old_id = self._add("a", "orchid budget was approved for the talk")
         sub_id = self._add("a", "orchid venue changed to the second hall", cwd=folder / "2026.12")
+        kept = self._add("a", "orchid status is on track", "--source", "status")
         self._label(LABEL, "a")
         self._move()
+        copy = self.root / "copy"
+        shutil.copytree(folder, copy)
+        self._address(copy, "copy")
         git(folder, "init")
         self.assertEqual(self._keys(folder), ["id:" + LABEL] * 2)
         git(folder, "remote", "add", "origin", "https://example.invalid/team/talk.git")
@@ -285,6 +289,10 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         self.assertEqual(self._move()["state"], "no-op")
         for rid in (old_id, sub_id):
             self.assertTrue(self._sees("a", rid, "orchid"))
+        # What the label reads along is the label's: a copy with its own address reads it too.
+        own = self._add("a", "orchid status is delayed", "--source", "status")
+        self.assertNotEqual(own, kept)
+        self.assertIn("on track", self._ok("a", "show", kept, cwd=copy).stdout)
         self._ok("a", "reinforce", sub_id)
         self._add("a", "orchid catering is ordered for forty people")
         self._exchange()
