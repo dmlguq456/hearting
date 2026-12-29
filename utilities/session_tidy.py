@@ -2784,15 +2784,22 @@ def take_goal_lines(body: str) -> tuple[str, list[str]]:
     return (edited, taken) if taken else (body, [])
 
 
-def _put_goal_lines(body: str, sid: str, carried: list[str], cwd: str) -> str:
-    """Put the latest goal document this session's work pointed at first in the original-goal field
-    (without one, this window's line the card already carried), unless the writer named that file there."""
+def _goal_of(sid: str, cwd: str) -> tuple[str, str]:
+    """The goal line this window's card carries (``goal_line.card_line``), ("", "") without one."""
     try:
         import goal_line
-        found = goal_line.recent_goals([sid])[:goal_line.CARD_GOALS]
-        if found:
-            t = _ui_translator()
-            lines = [(os.path.basename(goal["path"]), goal_line.line(goal, root, t)) for goal, root in found]
+        return goal_line.card_line(sid, cwd, _ui_translator())
+    except Exception:  # noqa: BLE001 -- the card is saved as written
+        return "", ""
+
+
+def _put_goal_lines(body: str, sid: str, carried: list[str], cwd: str, goal: tuple[str, str]) -> str:
+    """Put the line of this window's latest open goal document, with the count of its other open ones, first in the
+    original-goal field (without one, this window's line the card already carried), unless the writer named that file there."""
+    try:
+        import goal_line
+        if goal[0]:
+            lines = [goal]
         else:
             kept = goal_line.own_lines(carried, sid, cwd)[:goal_line.CARD_GOALS]
             lines = [(goal_line.written_name(line), line) for line in kept]
@@ -2809,8 +2816,9 @@ def _put_goal_lines(body: str, sid: str, carried: list[str], cwd: str) -> str:
 def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
                now: Optional[float] = None, prompt_seq: Optional[int] = None,
                handoff_prompt_seq: Optional[int] = None, covers_until: Optional[float] = None,
-               origin: Optional[str] = None, compact_context: Optional[dict] = None) -> dict:
-    """Write this author's newest card (caller holds the shared seat lock)."""
+               origin: Optional[str] = None, compact_context: Optional[dict] = None,
+               goal: Optional[tuple[str, str]] = None) -> dict:
+    """Write this author's newest card (caller holds the shared seat lock). ``goal``: the goal line read before the lock was taken."""
     seat = session_seat(seat, harness, sid)
     if _native_session_key(harness, sid):
         prepare_native_session_state(seat)
@@ -2866,6 +2874,7 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
     if previous and isinstance(previous.get("memory_refs"), dict):
         card["memory_refs"] = previous["memory_refs"]   # layer B outlives the card: only its revision moves it
     if compact is None:
+        goal = _goal_of(sid, cwd) if goal is None else goal
         history = state_root() / "card-history" / card_key(seat)
         full_path = history / f"{generation:08d}.json"
         bounded = card_format.bounded_body(body, CARD_BODY_MAX_BYTES, str(full_path))
@@ -2874,9 +2883,9 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
             # Save the complete incoming generation first. A failed history
             # write must leave the previous latest card intact.
             ensure_dir(history)
-            atomic_write_json(full_path, dict(card, body=_put_goal_lines(body, sid, carried, cwd)))
+            atomic_write_json(full_path, dict(card, body=_put_goal_lines(body, sid, carried, cwd, goal)))
             card["source_history"] = str(full_path)
-        card["body"] = _put_goal_lines(bounded, sid, carried, cwd)
+        card["body"] = _put_goal_lines(bounded, sid, carried, cwd, goal)
     _write_card_pair(seat, card, rollback_on_error=compact is not None)
     if previous:
         try:
@@ -5156,6 +5165,7 @@ def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: st
     the ``card`` event, then writes the card. ``prompt_seq`` defaults to the
     current frontier exactly as the caller-card path does.
     """
+    goal = _goal_of(sid, cwd)              # (reads the project's folder: before the lock a prompt's hook may wait for)
     with session_state_lock(seat):
         prepare_native_session_state(seat)
         previous = read_latest_card(seat)
@@ -5163,7 +5173,7 @@ def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: st
         record_event(seat, harness, sid, "card", cwd=cwd, card_generation=generation)
         card = write_card(seat, harness, sid, body, cwd=cwd,
                           prompt_seq=read_prompt_seq(seat) if prompt_seq is None else prompt_seq,
-                          handoff_prompt_seq=handoff_prompt_seq, covers_until=covers_until)
+                          handoff_prompt_seq=handoff_prompt_seq, covers_until=covers_until, goal=goal)
         if capture is not None and _native_session_key(harness, sid):
             card["_handoff_capture"] = capture.enter_context(handoff_capture_locked(seat))
         return card
@@ -5521,6 +5531,7 @@ def accept_reply_card(harness: str, sid: str, cwd: str, reply: str, *,
     request = (clear.read_reservation(seat.key) or {}).get("idle_request")
     if isinstance(request, dict) and request.get("state") == "accepted":
         return "reply-card=skipped reason=already-accepted"       # the session ran ``tidy`` itself
+    goal = _goal_of(sid, cwd)              # (before the lock, as ``write_session_card``)
     with session_state_lock(seat):
         prepare_native_session_state(seat)
         previous = read_latest_card(seat)
@@ -5528,7 +5539,7 @@ def accept_reply_card(harness: str, sid: str, cwd: str, reply: str, *,
                 and previous.get("prompt_seq") == read_prompt_seq(seat)):
             generation = int(previous.get("generation", 0) or 0) + 1 if previous else 1
             record_event(seat, harness, sid, "card", cwd=cwd, card_generation=generation)
-            write_card(seat, harness, sid, body, cwd=cwd, prompt_seq=read_prompt_seq(seat), origin="idle")
+            write_card(seat, harness, sid, body, cwd=cwd, prompt_seq=read_prompt_seq(seat), origin="idle", goal=goal)
     line, _idle = _enqueue_caller((seat, harness, sid), cwd, no_clear=False, no_continue=False)
     return "reply-card=accepted " + line
 

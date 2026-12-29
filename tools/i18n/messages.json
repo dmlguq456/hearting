@@ -4326,9 +4326,17 @@
    "en": "Context",
    "ko": "문맥 길이"
   },
+  "fleet.session_panel.goal_achieved": {
+   "en": "✓ achieved",
+   "ko": "✓ 이룸"
+  },
   "fleet.session_panel.goal_finished": {
    "en": "Finished work {n}",
    "ko": "끝난 작업 {n}"
+  },
+  "fleet.session_panel.goal_folded": {
+   "en": "Stalled goals {n}",
+   "ko": "멈춘 목표 {n}"
   },
   "fleet.session_panel.goal_more": {
    "en": "+{n} more",
@@ -4338,9 +4346,21 @@
    "en": "none",
    "ko": "없음"
   },
+  "fleet.session_panel.goal_resting": {
+   "en": "rests to {day}",
+   "ko": "{day}까지 쉼"
+  },
   "fleet.session_panel.goal_running": {
    "en": "{n} running",
    "ko": "도는 {n}"
+  },
+  "fleet.session_panel.goal_stalled": {
+   "en": "stalled {n}d",
+   "ko": "{n}일째 멈춤"
+  },
+  "fleet.session_panel.goal_stopped": {
+   "en": "stopped",
+   "ko": "그만둠"
   },
   "fleet.session_panel.goal_worked": {
    "en": "WORKED BY",
@@ -5710,9 +5730,29 @@
    "en": "Goal: {end} (goal file changed {date} · {path})",
    "ko": "목표: {end} (목표 글 {date} 고침 · {path})"
   },
+  "goal.line_others": {
+   "en": "other open goals {n}",
+   "ko": "그 밖에 열린 목표 {n}"
+  },
   "goal.line_premise": {
    "en": "Goal: {end} · premise: {premise} (goal file changed {date} · {path})",
    "ko": "목표: {end} · 전제: {premise} (목표 글 {date} 고침 · {path})"
+  },
+  "goal.resting": {
+   "en": "Resting goal: {end} · rests until {day} ({path})",
+   "ko": "쉬는 목표: {end} · {day}까지 쉼 ({path})"
+  },
+  "goal.stalled": {
+   "en": "Stalled goal: {end} · no movement for {days} days ({path})",
+   "ko": "멈춘 목표: {end} · {days}일째 멈춤 ({path})"
+  },
+  "goal.stalled_next": {
+   "en": "Carry each stalled goal on. With a reason to rest, write `Status: resting until YYYY-MM-DD — why` under the title of its goal file; once it is achieved, write `Status: achieved YYYY-MM-DD — what you saw` there and tell the user. Write `Status: stopped YYYY-MM-DD — their words` only when the user said to stop. Put what the user has to decide to them as a panel question.",
+   "ko": "멈춘 목표는 이어 하세요. 쉴 까닭이 있으면 목표 글 제목 아래에 `상태: 쉼 YYYY-MM-DD까지 — 까닭`을 적고, 이뤘으면 `상태: 이룸 YYYY-MM-DD — 본 것`을 적은 뒤 사용자께 말하세요. `상태: 그만둠 YYYY-MM-DD — 그 말씀`은 사용자가 그만두라고 하신 때만 적습니다. 사용자가 정하실 것은 패널 질문으로 올리세요."
+  },
+  "goal.stalled_unknown": {
+   "en": "Stalled goal: {end} · no movement for {days} days · no window in charge known ({path})",
+   "ko": "멈춘 목표: {end} · {days}일째 멈춤 · 맡은 창 모름 ({path})"
   },
   "goal.words_cut": {
    "en": "…(more of the user's words · goal file: {path})",

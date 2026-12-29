@@ -75,7 +75,9 @@ the words you gave. A goal is shown in the window that set it and, for a day, in
 those windows stand on one row under it (`WORKED BY  [83] [5a]`), counted from the launches, so nobody keeps the list.
 When a window hands its seat on, its goals and its open discussion go on in the window that takes it, under that window's number, and
 leave the earlier one; what the earlier one starts later is its own. A goal's routes stand in their usual boxes under it. A route that names no goal goes under the
-window's goal when it has only one, and under `GOAL none` when it has several. Shell commands and schedules keep one box each below the goals, and your discussion one above them. A press on a heading opens the goal document and the work finished for it. A window without a goal
+window's goal when it has only one, and under `GOAL none` when it has several. Shell commands and schedules keep one box each below the goals, and your discussion one above them. A press on a heading opens the goal document and the work finished for it.
+A goal stays until its document says it was achieved or stopped (a status line under its title). One that has not moved for two days, one at rest and, for a day,
+an ended one stand last, a row each (`stalled 5d`, `rests to 01-01`, `✓ achieved`, `stopped`); short of rows one row counts them (`Stalled goals 4 ›`). A window without a goal
 looks as it did before.
 
 In the expanded side ROUTE box, the owner's and workers' context values end in

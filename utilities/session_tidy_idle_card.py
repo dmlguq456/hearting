@@ -126,6 +126,7 @@ def publish(item: dict, body: str) -> bool:
         path, context["nonce"], _sending_claim=req.get("idle_request"))
     if checked is None:
         return False
+    goal = st._goal_of(item["sid"], item["cwd"])       # (reads the project's folder: before any lock, as `write_session_card`)
     # All seat locks precede lineage, as in the existing lifecycle writers.
     with st.session_state_lock(seat), st.seat_lock(LINEAGE_WRITE_KEY):
         checked, _why = clear.recheck_idle_input(path, checked)
@@ -142,7 +143,7 @@ def publish(item: dict, body: str) -> bool:
         st.record_event(seat, item["harness"], item["sid"], "card", cwd=item["cwd"],
                         card_generation=generation)
         card = st.write_card(seat, item["harness"], item["sid"], body, cwd=item["cwd"],
-                             prompt_seq=sequence, origin="idle")
+                             prompt_seq=sequence, origin="idle", goal=goal)
         item["card_generation"] = card["generation"]
         runner.write_item(item)
         acceptance = {"schema": 1, "source": "memory-helper", "nonce": context["nonce"],

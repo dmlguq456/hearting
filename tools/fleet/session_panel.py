@@ -2034,6 +2034,8 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         "tab_work", "tab_requests", "tab_records",
         # 12-24: the work tab's headings (what is under no goal, 12-26 the windows that launched work for one in the last day; 12-27 the SAID popup).
         "goal_none", "goal_running", "goal_worked", "said_title", "said_answer",
+        # 12-29: where a goal nobody works on stands, and the one row that counts them.
+        "goal_stalled", "goal_resting", "goal_achieved", "goal_stopped", "goal_folded",
         # 12-07: the steward popup's keys, lines and reasons (its title and buttons are fixed words, as a section's name).
         "popup_steward", "steward_none", "steward_turn_on", "steward_saving", "steward_turning_off", "steward_failed",
         *("steward_" + why for why in ("limited", "target_gone", "not_on", "not_watched", "not_released", "not_off",
