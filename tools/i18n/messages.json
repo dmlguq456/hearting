@@ -5683,8 +5683,8 @@
    "ko": "사용자 말씀 (원문 · 이 세션의 말 기록에서 최근):"
   },
   "handoff.context.manifest": {
-   "en": "[handoff] Read the original files listed in {path} for the context after input {after} through {through}. List SHA-256 {digest}.",
-   "ko": "[인계] 입력 {after} 이후 {through}까지의 원문 파일 목록입니다. {path}에 적힌 원문을 읽어 이어가세요. 목록 SHA-256 {digest}."
+   "en": "[handoff] This lists the original files of what the old window received after its card (inputs after {after} through {through}, and messages that arrived while it was working). Read every original listed in {path} before you go on. List SHA-256 {digest}.",
+   "ko": "[인계] 카드 뒤에 앞 창이 받은 글의 원문 파일 목록입니다(입력 {after} 이후 {through}까지와 일하는 도중에 받은 글). {path}에 적힌 원문을 모두 읽고 이어가세요. 목록 SHA-256 {digest}."
   },
   "handoff.context.not_kept": {
    "en": "The originals of inputs {first} through {last} are no longer kept, so they are not in the list.",

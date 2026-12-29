@@ -97,8 +97,9 @@ def _settled_handoff_acceptance_duties(store):
             context, predecessor, _successor, _requester, target = \
                 tidy_runner._handoff_context(row, peer=peer_message)
             retired_identity = ((retire or {}).get("intent") or {}).get("identity") or {}
+            # Not only a settled one: replaying a row the last version settled at its acceptance opens it
+            # again until the old window ends, and this runner may have started in between.
             if (acceptance.get("read_and_accepted") is not True
-                    or acceptance.get("settled") is not True
                     or not isinstance(retire, dict)
                     or (retire.get("intent") or {}).get("kind") != "retire"
                     or retire.get("state") in {"cancelled", "failed"}
