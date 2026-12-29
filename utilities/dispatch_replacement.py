@@ -799,6 +799,35 @@ def _retained_corrections(jobs, aid):
     return retained(Path(jobs), aid) if jobs is not None and aid else []
 
 
+def parent_corrected(jobs, review, owner=None):
+    """Whether a correction the route's parent session sent after this review started has restarted
+    the review's owner, up to `owner` (default: the last owner that launched).
+
+    Read from the launched replacement lineage, the claim that created each owner and the correction
+    that claim pinned. The owner's own restart, an automatic retry, a capacity or human-gate
+    continuation and the runtime's own notice are not one; evidence that cannot be read proves none."""
+    from dispatch_owner_input import _path, correction_receipt
+    first, seen = review.get('parent_attempt_id'), set()
+    try:
+        rows = registry_rows(jobs)
+        since = _instant(rows[review['attempt_id']][0][0]).timestamp()
+        aid = owner or next(iter(effective_attempts(jobs, {first})[0]))
+        while aid != first and aid not in seen:
+            seen.add(aid)
+            meta = rows[aid][1]
+            family = meta['replacement_family_id']
+            record = _check_record(_read(_record_path(jobs, family)), family, meta)
+            aid = record['original_attempt_id']
+            pinned = {(item['id'], item['digest']) for item in record['proof'].get('corrections') or []}
+            if any((item['id'], item['digest']) in pinned and item.get('from_route_parent') is True
+                   and item['events'][0]['time'] > since
+                   for item in correction_receipt(_path(jobs, aid)).get('requests', [])):
+                return True
+    except (DC.DispatchContractError, OSError, ValueError, KeyError, TypeError, IndexError):
+        return False
+    return False
+
+
 def _blocked_handoff(fields, meta):
     """The report a BLOCKED owner named in its own terminal result, or None."""
     try:

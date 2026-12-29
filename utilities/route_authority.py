@@ -1111,7 +1111,13 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         if (node.get("kind") == "review-worker" and source_aware and not _is_deploy_review(route, node)
                 and not _ROUND.is_deterministic_check(node)):
             import review_convergence as _CONVERGENCE
-            convergence = _CONVERGENCE.assess(rows, cap=cap, worker_type=worker_type)
+            corrected = None
+            if review_cell and facts.get("registry") is not None:
+                # A solo owner cannot close its own review, so its parent's correction is what
+                # opens an ended list again (one new episode for each).
+                from dispatch_replacement import parent_corrected
+                corrected = lambda verdict: parent_corrected(facts["registry"], verdict)  # noqa: E731
+            convergence = _CONVERGENCE.assess(rows, cap=cap, worker_type=worker_type, corrected=corrected)
         if convergence is not None and state not in {"blocked-live", "blocked-unsettled", "verdictless-bound"}:
             latest_digest = next(((meta.get("_review_subject_digest") or meta.get("review_subject_digest"))
                                   for status, meta in reversed(rows)
