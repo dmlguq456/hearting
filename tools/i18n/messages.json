@@ -786,6 +786,10 @@
    "en": "Spec: not confirmed — nothing says whether the changed screens or behavior are in the PRD",
    "ko": "명세: 확인 안 됨 — 바뀐 화면이나 동작이 PRD에 들어갔는지 적혀 있지 않습니다"
   },
+  "completion.start_recorded": {
+   "en": "Stood in for by the record the earlier run passed at its start, not run again: {nodes}",
+   "ko": "앞 실행이 시작할 때 통과한 기록으로 대신한 단계(새로 돌리지 않음): {nodes}"
+  },
   "completion.tier_note": {
    "en": "Ran below the selected tier: {items}",
    "ko": "고른 등급보다 낮게 돈 단계: {items}"
