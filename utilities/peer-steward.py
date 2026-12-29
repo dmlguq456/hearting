@@ -9610,6 +9610,24 @@ def _runner_maintenance_pass(store):
     except (OSError, ValueError, RuntimeError):
         pass
     try:
+        # The processes that watch compute and resource runs end with the server, and only an install attached
+        # them again. The first pass of a boot does now, then one per due window; an end nobody watched is told.
+        state, boot = peer_obligations.read_runner_duty_state(root, "run-watch"), _boot_id()
+        from dispatch_contract import stable_state_root
+        if (root == stable_state_root(os.environ).resolve()   # never a fixture's own root
+                and (state.get("boot_id") != boot
+                     or peer_obligations.runner_duty_due(state, MAINTENANCE_DUE_SECONDS))):
+            peer_obligations.write_runner_duty_state(
+                root, "run-watch", {"last_pass_ns": time.time_ns(), "boot_id": boot},
+                expected_root_identity=identity)
+            child = end_with_test(subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().parent / "resource-observers.py")],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True, cwd=str(root)))
+            result["run_watch"] = {"started": child.pid}
+    except (OSError, ValueError, RuntimeError):
+        pass
+    try:
         # The post-exit retention passes (worker homes, attempt logs, reusable runtimes,
         # the registry archive) otherwise run only when a dispatch's reap watch ends; with
         # nothing dispatched they never would. Each keeps its own due gate; they may take

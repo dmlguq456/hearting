@@ -3751,6 +3751,12 @@ RUN_QUIET_SECONDS = 7 * 24 * 3600
 # Written when watching stops for that reason; a later exit code is then
 # reported once by the next observer reconnect (`resource-observers`).
 QUIET_RUN_MARKER = ".observation-unknown"
+# An end nobody watched (the server was down) is still told while a missing notice means "not told":
+# `dispatch_pending_delivery` keeps a settled one this long.
+LATE_END_SECONDS = 7 * 24 * 3600
+# Each session told of the run's end, one `harness:session` a line. It is in the run folder, so a server
+# the session moves to later does not tell it again.
+END_TOLD = ".observation-watch.lock"
 # A quiet run's session is asked about at most this often (one ssh probe).
 QUIET_PROBE_SECONDS = 3600
 
@@ -4106,6 +4112,30 @@ def told_from_here(meta):
     return is_self(host)
 
 
+def _run_end_key(run_id, harness, session_id):
+    return f"compute-run:{run_id}:{harness}:{session_id}"
+
+
+def _told_line(harness, session_id):
+    """The session's line in `END_TOLD`, or None where it was not opened: a notice of that server never reaches it."""
+    import session_tidy
+    return f"{harness}:{session_id}" if session_tidy.opened_here(harness, session_id) else None
+
+
+def end_untold(run_dir, meta):
+    """Whether a session opened on this server was never told this ended run's end."""
+    import resource_progress
+    import session_notice
+    record, provenance = Path(run_dir) / END_TOLD, meta.get("provenance") or {}
+    told = {None, *(record.read_text(encoding="utf-8").split() if record.is_file() else ())}
+    run_id = meta.get("run_id") or Path(run_dir).name
+    targets = [(one["harness"], one["session_id"]) for one in resource_progress._notice_targets(
+        {key: provenance.get(key) for key in ("session", "notify")})]
+    return any(_told_line(harness, session_id) not in told
+               and not session_notice.kept(session_id, _run_end_key(run_id, harness, session_id))
+               for harness, session_id in targets)
+
+
 def cmd_watch_run(args, *, sleep=time.sleep, now=time.time):
     """`ensure_watch` keeps one observer of a run on this server. A lock in the run folder, which every server
     sees, would let another server's observer keep out the one that can tell the session."""
@@ -4161,6 +4191,10 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
         except (OSError, ValueError, TypeError):
             pass
         sleep(COMPLETION_POLL_SECONDS)
+    if last_observation is None:   # nobody watched it end: it ended when its exit code was written
+        with contextlib.suppress(OSError):
+            ended = exit_path.stat().st_mtime
+            now = lambda: ended
     try:
         return _report_run_end(run_dir, code, last_observation, now)
     finally:
@@ -4269,10 +4303,14 @@ def _report_run_end(run_dir, code, last_observation, now):
                 lineage = None
             # The end's code and host ride the receipt as fields, so the notice is judged by them
             # and not by its words (`session_notice.RUN_FIELDS`).
-            notify(harness, session_id,
-                   key=f"compute-run:{run_id}:{harness}:{session_id}",
-                   subject=subject, text=text, route_id=route.get("route_id") or "route-free",
-                   required_action="report-to-user", lineage=lineage, exit_code=code, host=host)
+            kept = notify(harness, session_id,
+                          key=_run_end_key(run_id, harness, session_id),
+                          subject=subject, text=text, route_id=route.get("route_id") or "route-free",
+                          required_action="report-to-user", lineage=lineage, exit_code=code, host=host)
+            line = _told_line(harness, session_id)
+            if kept and line:
+                with contextlib.suppress(OSError), (run_dir / END_TOLD).open("a", encoding="utf-8") as told:
+                    told.write(line + "\n")
     except Exception:  # noqa: BLE001 -- the run and its exit code are already recorded
         return 0
     return 0

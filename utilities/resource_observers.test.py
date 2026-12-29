@@ -203,6 +203,47 @@ class AdoptionTest(unittest.TestCase):
                     {'told-on-a', 'told-on-b', 'claimed-on-b', 'tells-nobody'} - set(watched)))
                 self.assertEqual(sorted(row['run_id'] for row in result['results']), watched)
 
+    def test_an_end_nobody_watched_is_told_once_where_its_session_is(self):
+        """12-30: a run that ended while the server was down was never told, and a window moved to another server
+        must not hear again what the first one told it."""
+        import session_notice
+        written = time.time() - 2 * 3600
+        for harness in ('claude', 'codex', 'opencode'):
+            sid, first, second = harness + '-sid', harness + '-a', harness + '-b'
+            def ended(name, at, session=sid):
+                run = self.run_folder(f'{harness}-{name}', host='gone', provenance={
+                    'session': {'harness': harness, 'id': session}})
+                (run / 'exit_code').write_text('0\n')
+                os.utime(run / 'exit_code', (at, at))
+                return run.name
+            missed = ended('missed', written)
+            ended('long-ago', time.time() - 8 * 24 * 3600)
+            ended('of-a-session-elsewhere', written, session='elsewhere')
+            def reconcile(server):
+                """The runs `server` attached to, each attached watcher run to its end here."""
+                state = self.base / server
+                state.mkdir(exist_ok=True)
+                with self.server(server, (harness, sid)) as compute, \
+                     mock.patch.dict(os.environ, {'HARNESS_STATE_ROOT': str(state),
+                                                  'AGENT_DISPATCH_JOBS': str(state / 'jobs.log')}), \
+                     mock.patch.object(compute, '_observe_compute_experiment', return_value=None) as look, \
+                     mock.patch.object(compute, '_spawn_completion_watch', side_effect=lambda run, *_a, **_kw: not (
+                         compute._watch_run(SimpleNamespace(run_dir=str(run)), sleep=self.fail))) as attach, \
+                     mock.patch.object(OBS, 'retire_watch', side_effect=self.fail):
+                    OBS.reconcile()
+                    key = compute._run_end_key(missed, harness, sid)
+                    return ([Path(call.args[0]).name for call in attach.call_args_list],
+                            [call.args[2] for call in look.call_args_list], session_notice.kept(sid, key))
+            with self.subTest(harness=harness):
+                told, looks, kept = reconcile(first)
+                self.assertEqual((told, kept), ([missed], True))
+                self.assertEqual(looks, [written])     # it ended then, not when it was told
+                self.assertEqual(reconcile(first)[0], [])
+                self.assertEqual(reconcile(second), ([], [], False))
+                # A notice this server holds is enough where the run has no line (one told by an older release).
+                (self.base / 'compute' / missed / OBS.load_tool('compute-hosts').END_TOLD).unlink()
+                self.assertEqual(reconcile(first)[0], [])
+
     def _contend(self, *, observer_at=None, work=0.5, delay=0.0, late_row=None, until=600):
         """A supervisor polls every second with the one-minute gate v4.78.2 has, from t=0, and reads
         first; the real observer loop starts at `observer_at` (if any) and spends `delay` seconds on its
