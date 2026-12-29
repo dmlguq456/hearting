@@ -1109,6 +1109,9 @@ def close_message(harness, session_id, seat_key, item_id):
     Only that id becomes ``cancelled``, under its seat lock, and a draft of it goes with it. One
     already answered or closed returns that end state; one whose chosen answer is on its way, or
     whose answer record cannot be read, stays for that answer's own receipt (``submitted``).
+    An answer that this session's conversation already holds closes the question as answered; one
+    that never arrived does not hold it, and comes back as ``undelivered`` (its values, a secret
+    one as ``•••``).
     No other question or draft is touched. The caller must hold neither this seat's
     seat lock nor ``_cache_write_lock`` (both are non-reentrant flocks)."""
     import session_tidy as tidy
@@ -1126,7 +1129,32 @@ def close_message(harness, session_id, seat_key, item_id):
         raise ValueError("question-storage-unreadable")
     if item_id not in rows or message_holder(rows[item_id]) not in (None, (harness, session_id)):
         raise ValueError("question-not-in-this-session")
-    return _withdraw_message(item_id, rows[item_id], {"actor": "asker"})
+    missed = _missed_answer(_settle_sent_answer(rows[item_id], (harness, session_id)))
+    result = _withdraw_message(item_id, rows[item_id], {"actor": "asker"})
+    if missed is None or result["state"] != "cancelled":
+        return result
+    values = [str(value) for listed in (missed.get("answers") or {}).values() for value in listed]
+    secret = rows[item_id]["detail"]["questions"][0].get("is_secret")
+    return {**result, "undelivered": ["•••"] if secret else values}
+
+
+def _settle_sent_answer(row, holder):
+    """This question's answer record, after one look for a sent answer whose receipt never came
+    (``peer_obligations.settle_handed_answer``). Best effort: what cannot be told stays as it is."""
+    import dispatch_pending_delivery as pending
+    from peer_obligations import ObligationStore, answer_duty, settle_handed_answer
+    envelope = _message_envelope(row)
+    try:
+        entry = _selected_entry(envelope)
+        if entry and entry.get("state") == "submitted":
+            for root, record in _answer_deliveries(entry.get("message_binding")):
+                store = ObligationStore(root)
+                if record.get("state") == "sent-ambiguous" and (duty := answer_duty(store, record)):
+                    settle_handed_answer(store, duty, record, row["session_id"], holder=holder, resend=False)
+            entry = _selected_entry(envelope)
+        return entry
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, pending.PendingDeliveryError):
+        return None
 
 
 def close_ownerless_message(item_id, closed_by):
@@ -1489,6 +1517,24 @@ def message_answer_submission_current(binding):
     entry = _selected_entry(envelope)
     return bool(entry and entry.get("message_binding") == binding
                 and _answer_attachment_current(entry.get("answer_attachment"), envelope))
+
+
+def answer_on_its_way(binding):
+    """Whether this exact answer is still ``submitted``: sent, and neither received nor given back."""
+    if not message_binding_valid(binding):
+        return False
+    entry = _selected_entry({**{key: binding[key] for key in ("harness", "session_id", "request_id", "question_id")},
+                             "turn_id": None})
+    return bool(entry and entry.get("state") == "submitted" and entry.get("message_binding") == binding)
+
+
+def _missed_answer(entry):
+    """The answer the person's last pick gave when it never reached its session (``NOT_RECEIVED``), else None."""
+    reason = (entry.get("result") or {}).get("reason") if entry else None
+    if not reason or entry.get("state") != "open" or entry.get("action_id"):
+        return None
+    from session_notice import NOT_RECEIVED
+    return (entry.get("response") or {}) if reason == NOT_RECEIVED else None
 
 
 def _settled_waits(value):
@@ -5441,9 +5487,16 @@ def _workflow_selected_transport(base, *, display_reads=None):
         entry = _selected_entry(base, display_reads=display_reads)
         if signal.get("completion") and entry and entry.get("action_id"):
             state = entry["state"]
+        detail = signal["detail"]
+        if state == "open" and _missed_answer(entry) is not None:
+            # Over the question's own words, so the panel, Fleet and `questions list` all show why it is back.
+            question = detail["questions"][0]
+            detail = {**detail, "questions": [{**question, "question": ui_translator()(
+                "questions.answer_not_received") + "\n\n" + str(question.get("question") or "")},
+                *detail["questions"][1:]]}
         return {"state": state if current or state != "open" else "unknown", "kind": "question",
                 "request_id": signal["id"], "turn_id": None, "question_id": "message-response",
-                "detail": signal["detail"], "support": current and signal.get("lifecycle") == "open",
+                "detail": detail, "support": current and signal.get("lifecycle") == "open",
                 "result": entry.get("result") if entry else None,
                 "reason": None if current else "message-session-incarnation-unreadable",
                 "native_ref": _message_ref(signal)}

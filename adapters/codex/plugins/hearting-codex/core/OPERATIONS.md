@@ -3627,7 +3627,11 @@ the question's words with the answer, on one line cut at a fixed length. `hearti
 it; one whose holder is proved ended (ownerless) can also be
 closed by another session or a person at a shell, which stays on its record. An answer still
 on its way to an ownerless question is withdrawn with it and its delivery ended; a received
-one stays. While the holder's end cannot be verified, the close is refused as exactly that.
+one stays. An answer typed into a Claude window without its receipt is looked for in that session's
+conversation (12-29): found, it closes the question; proved missing, it goes once more within an
+hour of being given, else the question stands again and says so. The asking session may then close
+it, and is shown the missing answer. While the holder's end cannot be verified, the close is
+refused as exactly that.
 Nothing closes by itself.
 Ordinary message questions are registered by `hearting run questions ask`; their
 private S4 source is stored under the exact harness and session that asked, even when several
