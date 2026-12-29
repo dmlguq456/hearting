@@ -26,7 +26,6 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-import types
 
 import process_row
 
@@ -100,18 +99,14 @@ def _running_here(view, sid, route, jobs):
 
 
 def open_routes(harness, sid, *, jobs=None):
-    """Route files of this session's ledger, oldest first, whose launched work still runs.
+    """Route files this session launched or was handed, oldest first, whose launched work still runs.
 
-    Every ledger line counts whatever its event: a route this session composed and
-    started has only the compose line (`_record_route_chain` skips a repeated start).
-    The dispatch registry then keeps only a route with no outcome yet that this
-    session launched and whose latest owner (or, without one, any attempt) is
-    `open`/`running`. A composed-only route has no attempt and is left alone.
-    A route handed to this session counts too: it holds the route, though nothing of
-    its own ledger names one it has not started itself.
+    Both come from what a recovery snapshot carries, so a window reopened on another server finds its own work
+    too: the dispatch registry names the session that launched each attempt, and the hand-off lineage the one that
+    holds it now. Of those only a route with no outcome yet, whose latest owner (or, without one, any attempt) is
+    `open`/`running`, is left. A composed-only route has no attempt and is left alone.
     """
     _tools()
-    from fleet import route_chain
     import capability_route_close
     import session_notice
     from dispatch_registry_cache import registry_view
@@ -119,20 +114,21 @@ def open_routes(harness, sid, *, jobs=None):
     if not registry.is_file():
         return []
     view = registry_view(registry)
-    session = types.SimpleNamespace(harness=harness, session_id=sid, session_aliases=[])
-    seen, found = set(), []
-    paths = [line.get("route_file") for line in route_chain.session_lines(session, full_history=True)]
+    launched = [record.completion_metadata() for record in view.completion_parent_records(sid)]
     try:
         from dispatch_seat_handover import handed_route_holders, lineage_graph
-        graph = lineage_graph()   # whether a session in `unread` still holds its routes is unknown
-        handed = sorted((held["ts"], rid) for rid, held in handed_route_holders(graph).items()
-                        if (held["harness"], held["session_id"]) == (harness, sid) and (harness, sid) not in graph.unread)
+        graph = lineage_graph()
+        handed = {rid: held["ts"] for rid, held in handed_route_holders(graph).items()
+                  if (held["harness"], held["session_id"]) == (harness, sid)}
+        if (harness, sid) in graph.unread:  # whether it still holds what it was handed is unknown
+            launched = [meta for meta in launched if (meta.get("owner_route_id") or meta.get("route_id")) not in handed]
+            handed = {}
     except (OSError, ValueError, TypeError):
-        handed = []  # an unreadable hand-off starts nothing; the next opening looks again
-    for _ts, rid in handed:
-        metas = [record.completion_metadata() for record in view.route_alias_candidates(rid)]
-        paths += [meta.get("owner_route_file") or meta.get("route_file") for meta in metas]
-    for path in paths:
+        handed = {}  # an unreadable hand-off starts nothing; the next opening looks again
+    received = [record.completion_metadata() for rid in sorted(handed, key=handed.get)
+                for record in view.route_alias_candidates(rid)]
+    seen, found = set(), []
+    for path in (meta.get("owner_route_file") or meta.get("route_file") for meta in launched + received):
         if not isinstance(path, str) or path in seen:
             continue
         seen.add(path)
