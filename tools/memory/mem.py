@@ -3802,6 +3802,18 @@ def _example_word_groups(text, *, labels=(), limit=None):
         terms = [term.strip('"') for term in reach.prompt_terms(_this_module(), search_word)]
         if not terms:
             continue
+        # When a longer form in this text establishes an otherwise unknown
+        # short form, keep its literal spelling as an alternative in the same
+        # evidence slot. The other side need not contain that longer form.
+        surface = word if _EXAMPLE_HADA_FORM.fullmatch(word) else terms[0]
+        form = _EXAMPLE_HADA_FORM.fullmatch(surface)
+        literal = None
+        if form:
+            root = form.group("root")
+            base = root[1:] if root in _EXAMPLE_KO_REPEATS else root
+            if (surface[form.end("root"):] in _EXAMPLE_SHORT_ENDINGS and root in explicit
+                    and base not in _EXAMPLE_HADA_STEMS):
+                literal = surface
         if re.fullmatch(r"[가-힣]+", word):
             # A particle can also follow the repeat form itself.
             terms = [_example_korean_root(terms[0], explicit)]
@@ -3812,6 +3824,8 @@ def _example_word_groups(text, *, labels=(), limit=None):
             key = terms[0]
             singles.add(key)
         groups.setdefault(key, set()).update(terms)
+        if literal is not None:
+            groups[key].add(literal)
         if quantity and reach.prompt_terms(_this_module(), quantity):
             quantities.setdefault(key, set()).add(quantity)
 

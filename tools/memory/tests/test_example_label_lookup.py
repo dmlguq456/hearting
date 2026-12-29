@@ -325,6 +325,44 @@ class ExampleLookupTest(LegacyExamplesFixture):
                 with self.subTest(stem=stem, ending=ending):
                     self.assertEqual(mem._example_word_groups(stem), mem._example_word_groups(stem + ending))
 
+    def test_short_form_keeps_exact_match_when_long_form_supplies_evidence(self):
+        body = 'Synthetic matrix processing example with sufficient details for storage.'
+        route = self.iso.root / 'alias-route.json'
+        route.write_text(json.dumps({'field': 'code', 'nodes': []}))
+        args = SimpleNamespace(worker_type='stage', unit='dev/backend', completion_gate=None,
+                               worktree=str(self.proj), attempt_id='synthetic', artifact_root=None,
+                               route_file=str(route), route_id='example', owner_route_binding=None)
+        topics = ('--topic', 'field:code', '--topic', 'unit:dev/backend')
+        rid = self.seed(body, '--headline', '정규화한 행렬', '--alias', '행렬을 정규화하는 절차',
+                        '--topic', 'field:invented-synthetic', rtype='personal-example')
+        for query in ('정규화한 행렬', '행렬을 정규화하는 절차'):
+            with self.subTest(query=query):
+                self.assertIn(rid, self.ok('examples', query, *topics).stdout)
+                self.assertIn(body, self.ok('examples', query, *topics, '--open', rid).stdout)
+                prompt = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=HERE.parents[2])
+                self.assertIn(rid, prompt)
+                self.assertNotIn(body, prompt)
+        other = self.seed(body + ' Another.', '--headline', '정제한 로그', '--topic',
+                          'field:invented-synthetic', rtype='personal-example')
+        for query in ('정제한 로그', '정제한 로그를 보고 로그를 정제하는 절차를 개선해 주세요'):
+            with self.subTest(query=query):
+                self.assertIn(other, self.ok('examples', query, *topics).stdout)
+                self.assertIn(body, self.ok('examples', query, *topics, '--open', other).stdout)
+                self.assertIn(other, worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=HERE.parents[2]))
+        for flag, value in (('--alias', '센서를 보정하는 절차'), ('--entity', '보정하는')):
+            with self.subTest(flag=flag):
+                saved = self.ok('add', 'durable', 'personal-example', body + flag,
+                                '--headline', '보정한 센서', '--topic', 'field:code', flag, value).stdout
+                result = json.loads(saved.split('[example] ', 1)[1])
+                self.assertEqual('saved', result['status'])
+                self.assertIn(body + flag, self.ok('examples', result['query'], '--topic', 'field:code',
+                                                 '--open', result['id']).stdout)
+        repeated = '정규화한 정규화하는'
+        self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body,
+                                       '--headline', repeated, '--topic', 'field:code').returncode)
+        self.assertLess(mem._example_overlap(mem._example_word_groups(repeated),
+                                             mem._example_word_groups(repeated)), 2)
+
     def test_short_hada_forms_do_not_split_unrelated_nouns(self):
         body = 'A synthetic product note with sufficient detail for the isolated example.'
         route = self.iso.root / 'noun-route.json'
