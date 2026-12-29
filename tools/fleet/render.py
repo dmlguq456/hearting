@@ -2181,6 +2181,8 @@ def _resource_now_text(entity, room=None):
             command = label if label != process["command"] else _resource_command_label(label)
     progress = _resource_progress_tail(child)
     log = _resource_log_age(child)
+    if getattr(child, "wait_files", None):
+        where = log = ""  # a file wait runs nowhere and writes no log
     extra = "+%d" % (len(children) - 1) if len(children) > 1 else ""
     facts = " · ".join(part for part in (where, fmt_min(child.elapsed_min), progress, extra, log) if part)
     label = subject_command(node, command)
@@ -2190,7 +2192,7 @@ def _resource_now_text(entity, room=None):
             label = _clip_w(label, budget)
         else:
             # Narrow NOW still identifies the work and its observed location.
-            return _clip_age_tail(node + " · " + where + " · " + log, room)
+            return _clip_age_tail(" · ".join(part for part in (node, where, log) if part), room)
     return _clip_age_tail(label + " · " + facts, room)
 
 

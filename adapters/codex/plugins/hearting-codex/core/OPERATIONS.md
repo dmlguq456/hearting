@@ -3500,9 +3500,14 @@ and the acceptance say when a window is being read again (`old_window=rechecking
 the send's line) and when only a person can close it (`old_window=by-hand`).
 The booked requester receives one result line for this end as for a normal exit.
 While a retire waits, the duty records the reason, rewritten only when it changes,
-and closing as already gone keeps it. A wait on a handoff card that the retiring
-session's later input or card has passed cannot clear by itself: the requester is
-told once for that card, and the retire stays booked for a new accepted handoff.
+and closing as already gone keeps it. What reaches the old window after a handoff's
+card, whichever handoff it is, goes to the successor as a list of saved originals: other
+sessions' messages and runtime notices, also those read between two tools (they move no
+input number), and a rewritten card, but nothing the successor wrote itself. The exit
+waits for that list's receipt and looks once more before its key. The person's own words
+in the old window of a same-seat handoff are the exception: that wait cannot clear by
+itself, the requester is told once for that card, and the retire stays booked for a new
+accepted handoff.
 Resumed retirement determines self-target from its recorded requester's session
 and pane identity. A cancelled request is terminal history:
 a new explicit request for the same lifetime accepts a fresh duty while retaining

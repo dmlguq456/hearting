@@ -152,7 +152,7 @@ class ParentCloseTest(unittest.TestCase):
         self.jobs = self.base / "dispatch" / "fixture-jobs.log"
         self.jobs.parent.mkdir()
         self.jobs.write_text("")
-        self.artifacts = self.base / ".agent_reports"
+        self.artifacts = self.output = self.base / ".agent_reports"
         self.artifacts.mkdir()
         self.processes = []
         self.suffix = self.base.name
@@ -849,7 +849,7 @@ class ParentCloseTest(unittest.TestCase):
         finally:
             fixture.doCleanups()
 
-    def _lab_stage_pass(self, name, evidence, label):
+    def _lab_stage_pass(self, name, evidence, label, reviewed=True):
         import review_source_subject as SUBJECT
 
         node = WS.route_node(self.route, name)
@@ -859,6 +859,8 @@ class ParentCloseTest(unittest.TestCase):
                         fallback_hop="same-harness-headless", registered_worker="1",
                         attempt_id=attempt, route_id=self.route["route_id"],
                         route_hash=self.route["route_hash"], route_node=name)
+        if reviewed and node["kind"] == "review-worker":
+            metadata.update(worker_type="review", failure_class="pass")
         process = self.process(label)
         metadata.update(DC.process_launch_identity(process.pid), launch_started="1")
         process.terminate()
@@ -873,31 +875,35 @@ class ParentCloseTest(unittest.TestCase):
                                     ",".join(f"{key}={value}" for key, value in metadata.items())]) + "\n")
         return marker
 
-    def _start_lab_resource(self, smoke, exit_code):
+    def _start_lab_resource(self, smoke, exit_code, owner=None, run_id="lab-run"):
         import artifact_producer
         import dispatch_resource_wait as WAIT
 
         runner = WAIT.supervisor().runner()
-        owner = self.row("original", harness="claude", capability="autopilot-lab",
-                         capability_mode="setup")
+        session, live = "original-thread", {}
+        if owner:  # a leased owner can settle its own run
+            owner = JOIN.exact_attempt_row(self.jobs, owner).metadata
+            session, live = "successor-thread", {"owner_pid": owner["pid"], "owner_start": owner["pid_start"]}
+        else:
+            owner = self.row("original", harness="claude", capability="autopilot-lab", capability_mode="setup")
         release = self.base / "release-payload"
         starts = self.base / "payload-starts"
-        log = self.artifacts / "payload.log"
+        log = self.output / ("payload.log" if run_id == "lab-run" else run_id + ".log")
         command = [sys.executable, "-B", "-c",
                    "from pathlib import Path; import sys,time\n"
                    "with Path(sys.argv[1]).open('a') as log: log.write('start\\n')\n"
                    "while not Path(sys.argv[2]).exists(): time.sleep(.01)\n"
                    "raise SystemExit(int(sys.argv[3]))",
                    str(starts), str(release), str(exit_code)]
-        registry = self.artifacts / "resource-runs.json"
+        registry = self.output / "resource-runs.json"
         saved_owner = owner["attempt_id"]
-        body = dict(run_id="lab-run", route_id=self.route["route_id"], node="full-run",
+        body = dict(run_id=run_id, route_id=self.route["route_id"], node="full-run",
                     cwd=str(self.base), command=command, log=str(log),
                     sentinel=str(log.with_suffix(".exit")), artifact_root=str(self.artifacts),
                     parent_attempt_id=saved_owner, status="launching",
-                    owner_wait=dict(parent_attempt_id=saved_owner, session_id="original-thread",
+                    owner_wait=dict(parent_attempt_id=saved_owner, session_id=session,
                                     route_id=self.route["route_id"], route_hash=self.route["route_hash"],
-                                    jobs=str(self.jobs)))
+                                    jobs=str(self.jobs), **live))
         args = SimpleNamespace(jobs=str(self.jobs), run_id=body["run_id"], node="full-run",
                                smoke_attestation=str(smoke), config_manifest=None)
         watch = self.process("existing-watch")
@@ -910,7 +916,7 @@ class ParentCloseTest(unittest.TestCase):
             return child
 
         with mock.patch.object(artifact_producer, "prepare_route_artifact_env",
-                               return_value={"AGENT_ARTIFACT_OUTPUT_DIR": str(self.artifacts)}), \
+                               return_value={"AGENT_ARTIFACT_OUTPUT_DIR": str(self.output)}), \
                 mock.patch.object(runner.gpu_leases, "resource_admission", return_value=(None, None, {})), \
                 mock.patch.object(runner, "start_watch", return_value=(watch, RR.proc_identity(watch.pid))), \
                 mock.patch.object(runner.subprocess, "Popen", side_effect=keep_payload), \
@@ -936,7 +942,7 @@ class ParentCloseTest(unittest.TestCase):
         self.route = json.loads(self.path.read_text())
         return handoff
 
-    def _leased_lab_owner(self, label, harness):
+    def _leased_lab_owner(self, label, harness, sandbox="workspace-write", **extra):
         import dispatch_owner_input as INPUT
 
         label = "att-" + label
@@ -945,22 +951,23 @@ class ParentCloseTest(unittest.TestCase):
         transcript = self.base / "successor-result.jsonl"
         owner = self.row(label, harness=harness, process=process, capability="autopilot-lab",
                          capability_mode="setup", owner_harness=harness,
-                         runtime_sandbox="workspace-write", supervisor_lease=DC.SUPERVISOR_LEASE_KIND,
+                         runtime_sandbox=sandbox, supervisor_lease=DC.SUPERVISOR_LEASE_KIND,
                          supervisor_lease_file=str(lease), supervisor_lease_nonce="b" * 64,
                          log_file=str(transcript),
                          completion_delivery=("app-server-supervised" if harness == "codex"
-                                              else "session-resume-supervised"))
+                                              else "session-resume-supervised"), **extra)
         owner_attempt = owner["attempt_id"]
-        context = DC.hold_supervisor_lease(self.jobs, owner_attempt, lease)
-        context.__enter__()
-        self.addCleanup(context.__exit__, None, None, None)
+        held = contextlib.ExitStack()
+        held.enter_context(DC.hold_supervisor_lease(self.jobs, owner_attempt, lease))
         owner_input = INPUT.OwnerInput(self.jobs, owner_attempt, "successor-thread",
                                        "codex-active-turn" if harness == "codex" else "claude-session-resume",
                                        lambda _: None)
-        self.addCleanup(owner_input.close)
+        held.callback(owner_input.close)
+        self.release_owner = held.close  # an owner lets go before its route is handed over
+        self.addCleanup(held.close)
         return owner_attempt, process, transcript
 
-    def _finish_lab_owner_report(self, report, owner, process, transcript, harness):
+    def _finish_lab_owner_report(self, report, owner, process, transcript, harness, closed="closed"):
         handoff = f"artifact: {report}\nverdict: PASS\nblocker: none"
         events = ([{"type": "result", "subtype": "success", "is_error": False, "result": handoff}]
                   if harness == "claude" else
@@ -970,14 +977,13 @@ class ParentCloseTest(unittest.TestCase):
         process.terminate()
         process.wait(timeout=5)
         self.assertEqual(DC.reconcile_attempt_terminal(
-            self.jobs, owner, "completed-supervisor", evidence={"failure_class": "pass"}), "closed")
+            self.jobs, owner, "completed-supervisor", evidence={"failure_class": "pass"}), closed)
 
-    def _check_lab_handoff(self, case):
-        import dispatch_resource_wait as WAIT
-        import review_source_subject as SUBJECT
-        import route_authority as AUTH
-        import worker_bootstrap
+    def _smoked_lab_route(self, begin=None, reported=False):
+        """A lab route through its passed smoke: origin route, driver, smoke writer, record and marker.
 
+        ``begin`` opens the route's artifact cycle; the stages then write in that cycle's folder.
+        ``reported`` completes the smoke with its reviewer's report instead of the record itself."""
         self.jobs = self.jobs.with_name("jobs.log")
         self.jobs.touch()
         os.environ["AGENT_DISPATCH_JOBS"] = str(self.jobs)
@@ -989,18 +995,20 @@ class ParentCloseTest(unittest.TestCase):
         self.path = ROUTE.canonical_route_path(self.artifacts, self.route["route_id"])
         ROUTE.write_once(self.path, self.route)
         origin = self.route
-        source = self.artifacts / "experiment-scaffold" / "driver.py"
-        config = self.artifacts / "config" / "config.yaml"
+        if begin:
+            self.output = begin()
+        source = self.output / "experiment-scaffold" / "driver.py"
+        config = self.output / "config" / "config.yaml"
         source.parent.mkdir()
         config.parent.mkdir()
         source.write_text("print('A')\n")
         config.write_text("steps: 1\n")
-        evidence = self.artifacts / "scaffold.json"
+        evidence = self.output / "scaffold.json"
         evidence.write_text('{"verdict":"PASS"}')
         self._lab_stage_pass("scaffold", evidence, "scaffold")
 
         def attest(name, flags=("-B",)):
-            report = self.artifacts / "reviews" / name
+            report = self.output / "reviews" / name
             subprocess.run([sys.executable, "-B", str(HERE.parent / "tools/smoke-attestation.py"),
                             "attest", "--input", str(source.parent), "--input", str(config.parent),
                             "--cwd", str(self.base), "--output", str(report), "--",
@@ -1008,7 +1016,20 @@ class ParentCloseTest(unittest.TestCase):
             return report
 
         original_smoke = attest("smoke-attestation.json")
-        original_marker = self._lab_stage_pass("smoke", original_smoke, "original-smoke")
+        smoke_evidence = original_smoke
+        if reported:
+            smoke_evidence = original_smoke.with_name("smoke-report.md")
+            smoke_evidence.write_text("## Verdict: PASS\n")
+        original_marker = self._lab_stage_pass("smoke", smoke_evidence, "original-smoke")
+        return origin, source, attest, original_smoke, original_marker
+
+    def _check_lab_handoff(self, case):
+        import dispatch_resource_wait as WAIT
+        import review_source_subject as SUBJECT
+        import route_authority as AUTH
+        import worker_bootstrap
+
+        origin, source, attest, original_smoke, original_marker = self._smoked_lab_route()
         exit_code = 7 if case == "failed-exit" else 0
         registry, body, args, payload, release, starts = self._start_lab_resource(original_smoke, exit_code)
         origin_watch = SUP.armed_dir(SUP.ledger_for(origin, self.jobs)) / "full-run.json"
@@ -1097,7 +1118,8 @@ class ParentCloseTest(unittest.TestCase):
         if not exit_code:
             refuse_duplicate()
         if not unchanged and not reviewed_before_handoff:
-            self.assertEqual(admit()[0], "resource-owner-stage-admission-blocked")
+            if exit_code:
+                self.assertEqual(admit()[0], "resource-owner-stage-admission-blocked")
             flags = ("-I",) if case == "changed-command" else ("-B",)
             refreshed = attest("smoke-attestation.r2.json", flags)
             marker = self._lab_stage_pass("smoke", refreshed, "fresh-smoke")
@@ -1151,6 +1173,488 @@ class ParentCloseTest(unittest.TestCase):
                 self.assertEqual(self.path.with_suffix(".outcome.json").read_bytes(), closed)
         self.assertEqual(list(json.loads(registry.read_text())["runs"]), ["lab-run"])
         self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+    def _start_reviewer(self, owner):
+        """The owner's own start command, with a stand-in `claude` that only keeps what it was given."""
+        fake, given = self.base / "fakebin" / "claude", self.base / "reviewer-input.txt"
+        if not fake.exists():
+            fake.parent.mkdir()
+            fake.write_text('#!/bin/sh\ncase "$*" in *--version*) echo 2.1.300; exit 0;; esac\n'
+                            f'echo run >> {given}.runs\ncat > {given}.part\nmv {given}.part {given}\nexec sleep 60\n')
+            fake.chmod(0o755)
+        env = dict(os.environ, AGENT_DISPATCH_ATTEMPT_ID=owner, AGENT_DISPATCH_SELF_SLUG=owner,
+                   AGENT_ROUTE_FILE=str(self.path), CLAUDE_DISPATCH_EARLY_EXIT_WATCH="0",
+                   PATH=str(fake.parent) + os.pathsep + os.environ["PATH"])
+        out = subprocess.run([sys.executable, "-B", str(HERE / "stage-dispatch-fallback.py"), "--route", str(self.path),
+                              "--node", "run-verify", "--jobs", str(self.jobs), "--start",
+                              "--progress-window-seconds", "1", "--watchdog-max-windows", "1"],
+                             cwd=self.base, env=env, capture_output=True, text=True, timeout=60)
+        deadline = time.monotonic() + 20
+        while "child_spawned=1\n" in out.stdout and not given.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        return out.stdout, given
+
+    def _check_start_record_review(self, case):
+        """A run ended under its successor, whose inputs changed and whose smoke was not (yet) run again."""
+        import dispatch_contract_gates as GATES
+        import dispatch_resource_wait as WAIT
+        import route_authority as AUTH
+        import worker_bootstrap
+
+        origin, source, attest, smoke, _ = self._smoked_lab_route()
+        exit_code = 7 if case == "failed-exit" else 0
+        registry, _, _, payload, release, starts = self._start_lab_resource(smoke, exit_code)
+        marker_dir = ROUTE.completion_dir(origin["route_id"], jobs=self.jobs)
+        origin_watch = SUP.armed_dir(SUP.ledger_for(origin, self.jobs)) / "full-run.json"
+        originals = {path: path.read_bytes() for path in (self.path, origin_watch, marker_dir / "smoke.json", smoke)}
+        prompt_args = lambda node, path=None: SimpleNamespace(  # noqa: E731
+            worker_type="review", route_file=str(path or self.path), route_node=node, jobs_path=str(self.jobs),
+            artifact_root=str(self.artifacts), worktree=str(self.base), parent_attempt_id=None)
+        prompt = lambda node, path=None: worker_bootstrap.assignment_prompt(  # noqa: E731
+            prompt_args(node, path), "Judge the recorded run.", os.environ)
+        changed_line = "Inputs changed since the inherited run started"
+        after = case.startswith("after")  # the change comes once the successor already reuses the smoke
+        copied = case in {"source-changed", "second-handoff", "after-handoff", "after-second-handoff"}
+        if copied:
+            copy = source.parent.parent / "attested" / source.parent.name
+            shutil.copytree(source.parent, copy)
+        if not after:
+            source.write_text("print('B')\n")
+        # The route that started the run is an ordinary route: neither its decision nor any wording changes.
+        run = json.loads(registry.read_text())["runs"]["lab-run"]
+        full_run, holder = WS.route_node(origin, "full-run"), WAIT.resource_holder(run)
+        self.assertFalse(holder["inherited"])
+        with mock.patch.object(GATES, "_launch_record_problem", side_effect=AssertionError("read for an ordinary run")):
+            self.assertTrue(GATES.inherited_resource_prerequisites_current(origin, full_run, run, self.jobs, holder))
+            for observed in (True, False):
+                self.assertEqual(GATES.inherited_resource_refusal_detail(
+                    origin, full_run, run, self.jobs, dict(holder, observed=observed)), "")
+            self.assertNotIn(changed_line, prompt("run-verify"))
+
+        self._pin_lab_owner("codex")
+        self.assertEqual(self.route["resume_from_node"], "full-run" if after else "smoke")
+        if case in {"second-handoff", "after-second-handoff", "middle-smoke"}:
+            if case == "middle-smoke":
+                self._lab_stage_pass("smoke", attest("smoke-attestation.r2.json"), "middle-smoke")
+                source.write_text("print('C')\n")
+            self.row("middle", harness="codex", capability="autopilot-lab", capability_mode="setup")
+            self._pin_lab_owner("claude")
+            self.assertEqual(self.route["resume_from_node"], "full-run" if after else "smoke")
+        if after:
+            source.write_text("print('B')\n")
+        harness = "claude" if case in {"second-handoff", "after-second-handoff", "middle-smoke"} else "codex"
+        sandbox = ROUTE.WRAPPER_PARENT_SANDBOXES[harness][0] if harness == "claude" else "workspace-write"
+        owner, _, _ = self._leased_lab_owner("successor", harness, sandbox)
+        start = SimpleNamespace(route_file=str(self.path), route_node="run-verify",
+            route_id=self.route["route_id"], route_hash=self.route["route_hash"],
+            jobs=str(self.jobs), parent_attempt_id=owner, dispatch_depth=2,
+            attempt_id=self.aid("att-verify"), parent_slug=owner, parent_harness=harness,
+            parent_transport="headless", parent_sandbox=sandbox, worktree=str(self.base))
+        own_dir = ROUTE.completion_dir(self.route["route_id"], jobs=self.jobs)
+
+        def admit():
+            return AUTH.completion_gate(start, "start", HERE.parent, self.jobs, gate=DC.completion_marker_gate)
+
+        def refused(text="resource-owner-prerequisites-unverified:full-run"):
+            reason, code, fields = admit()
+            self.assertEqual((reason, code, fields["detail"]), ("resource-owner-stage-admission-blocked", 65, text))
+            self.assertFalse(SUP.ledger_for(self.route, self.jobs).claims())
+            self.assertFalse((own_dir / "full-run.json").exists())
+            missing = ROUTE.owner_terminal_prerequisites(self.route, WS.route_node(self.route, "handoff"), self.jobs)
+            self.assertTrue({"full-run", "run-verify"} <= set(missing), missing)
+            if self.route["resume_from_node"] == "smoke" and case != "other-smoke":
+                self.assertEqual(missing["smoke"], "completion-marker-absent"
+                                 + text.partition("unverified:full-run")[2])
+
+        if case == "still-running":
+            refused()
+        release.touch()
+        self.assertEqual(payload.wait(timeout=5), exit_code)
+        bound = hashlib.sha256(originals[smoke]).hexdigest()
+        if case.endswith(("record-changed", "record-missing")):
+            if case.endswith("record-missing"):
+                smoke.unlink()
+                now = "missing"
+            else:
+                smoke.write_bytes(originals[smoke] + b"\n")
+                now = hashlib.sha256(smoke.read_bytes()).hexdigest()
+            refused("resource-owner-prerequisites-unverified:full-run: start-bound smoke_attestation "
+                    f"{smoke} is not the file this run started with (start {bound}, now {now})")
+            smoke.write_bytes(originals[smoke])
+        elif case in {"other-smoke", "other-smoke-unreadable", "other-smoke-marker-gone"}:
+            self._lab_stage_pass("smoke", attest("smoke-attestation.r2.json"), "fresh-smoke")
+            if case == "other-smoke-unreadable":
+                (own_dir / "smoke.json").write_text("{")
+            elif case == "other-smoke-marker-gone":
+                for path in own_dir.glob("smoke*"):
+                    path.unlink()
+            refused()
+        elif case == "smoke-failed":
+            # A smoke the successor finished with FAIL is a finished smoke: nothing is taken from the start.
+            self.row("att-failed-smoke", parent="att-successor", status="done", route_node="smoke",
+                     worker_type="review", failure_class="fail", note=POLICY.REVIEW_BLOCKING_NOTE)
+            refused()
+        elif case in {"failed-exit", "middle-smoke"}:
+            refused()
+        else:
+            row = lambda: json.loads(registry.read_text())["runs"]["lab-run"]  # noqa: E731
+            if harness == "claude":
+                receipt, given = self._start_reviewer(owner)
+                self.assertIn("child_spawned=1\n", receipt)
+                self.assertIn("reason=prior-attempt-still-live\n", self._start_reviewer(owner)[0])
+                self.assertEqual(Path(f"{given}.runs").read_text(), "run\n")
+            else:
+                self.assertIsNone(admit())
+            settled = {path: path.read_bytes() for path in own_dir.glob("*.json")}
+            if harness != "claude":
+                self.assertIsNone(admit())
+            ledger = SUP.ledger_for(self.route, self.jobs)
+            self.assertEqual(len(ledger.claim_history()), 1)
+            self.assertEqual({path: path.read_bytes() for path in own_dir.glob("*.json")}, settled)
+            self.assertEqual((row()["status"], row()["exit_code"]), ("succeeded", 0))
+            tool = WAIT.supervisor()._load_module("fixture_smoke", "tools/smoke-attestation.py")
+            recorded = next(item["sha256"] for item in json.loads(smoke.read_text())["inputs"]
+                            if item["path"] == str(source.parent))
+            text = prompt("run-verify")
+            line = next(line for line in text.splitlines() if line.startswith(changed_line))
+            self.assertTrue(line.endswith(
+                f"lab-run: `{source.parent}` start sha256 {recorded}, now {tool.digest(source.parent)}, "
+                + (f"start-time copy `{copy}`" if copied else "no start-time copy found")), line)
+            self.assertNotIn(str(self.artifacts / "config"), line)
+            self.assertEqual(text.count(changed_line), 1)
+            if harness == "claude":
+                self.assertEqual([row for row in given.read_text().splitlines() if changed_line in row], [line])
+            self.assertNotIn(changed_line, prompt("handoff"))
+            source.write_text("print('A')\n")
+            self.assertEqual(prompt("run-verify"), text.replace(line + "\n", ""))
+            source.write_text("print('B')\n")
+            if case == "source-changed":
+                # A smoke finished later with other settings is compared again: the old result stops being current.
+                self._lab_stage_pass("smoke", attest("smoke-attestation.r2.json"), "late-smoke")
+                self.assertEqual(admit()[0], "resource-owner-stage-admission-blocked")
+                self.assertEqual(len(ledger.claim_history()), 1)
+            elif harness == "codex":
+                # The same reviewer is registered on its own input reading and publishes its verdict once.
+                verdict = self.artifacts / "reviews" / "run-verdict.json"
+                verdict.write_text('{"verdict":"PASS"}')
+                self.assertEqual(self._lab_stage_pass("run-verify", verdict, "verify")["sequence"], 1)
+                missing = ROUTE.owner_terminal_prerequisites(
+                    self.route, WS.route_node(self.route, "handoff"), self.jobs)
+                self.assertEqual(missing, {})
+        self.assertEqual(starts.read_text(), "start\n")
+        self.assertEqual(list(json.loads(registry.read_text())["runs"]), ["lab-run"])
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+    def _check_review_order(self, order, command=False):
+        """One order of: L the run starts (first, when not named), E it ends, S its owner settles it, C an input
+        changes, H the route is handed over, X the start-bound record is lost. The last owner's review then
+        opens, is told and publishes once, or is refused by the lost record's name. ``command`` opens it with
+        the owner's own start command."""
+        import route_authority as AUTH
+        import worker_bootstrap
+
+        origin, source, _, smoke, _ = self._smoked_lab_route()
+        harness, ordinal = "claude", 0
+        sandbox = lambda: ROUTE.WRAPPER_PARENT_SANDBOXES[harness][0] if harness == "claude" else "workspace-write"  # noqa: E731
+        owner, process, _ = self._leased_lab_owner("owner-0", harness, sandbox())
+        record = smoke.read_bytes()
+
+        def gate():
+            start = SimpleNamespace(route_file=str(self.path), route_node="run-verify",
+                route_id=self.route["route_id"], route_hash=self.route["route_hash"],
+                jobs=str(self.jobs), parent_attempt_id=owner, dispatch_depth=2,
+                attempt_id=self.aid("att-verify"), parent_slug=owner, parent_harness=harness,
+                parent_transport="headless", parent_sandbox=sandbox(), worktree=str(self.base))
+            return AUTH.completion_gate(start, "start", HERE.parent, self.jobs, gate=DC.completion_marker_gate)
+
+        for step in order if "L" in order else "L" + order:
+            if step == "L":
+                registry, _, _, payload, release, starts = self._start_lab_resource(smoke, 0, owner)
+            elif step == "E":
+                release.touch()
+                self.assertEqual(payload.wait(timeout=5), 0)
+            elif step == "S":
+                self.assertIsNone(gate())
+            elif step == "C":
+                source.write_text("print('B')\n")
+            elif step == "X":
+                smoke.unlink()
+            else:
+                self.release_owner()
+                process.terminate()
+                process.wait(timeout=5)
+                harness, ordinal = "codex" if harness == "claude" else "claude", ordinal + 1
+                self._pin_lab_owner(harness)
+                owner, process, _ = self._leased_lab_owner(f"owner-{ordinal}", harness, sandbox())
+        verdict = self.artifacts / "reviews" / "run-verdict.json"
+        verdict.write_text('{"verdict":"PASS"}')
+        told = f"lab-run: `{source.parent}` start sha256 "
+        if command:
+            receipt, given = self._start_reviewer(owner)
+            if "X" in order:
+                self.assertIn("child_spawned=0\n", receipt)
+                self.assertIn(f"start-bound smoke_attestation {smoke} is not the file this run started with", receipt)
+                smoke.write_bytes(record)
+            else:
+                self.assertIn("child_spawned=1\n", receipt)
+                self.assertEqual(given.read_text().count(told), 1)
+        elif "X" in order:
+            refusal = gate()
+            if refusal is None:
+                with self.assertRaises(ValueError) as raised:
+                    ROUTE.review_lineage_routes(self.route, "run-verify")
+                refusal = str(raised.exception)
+            self.assertIn(f"start-bound smoke_attestation {smoke} is not the file this run started with", str(refusal))
+            smoke.write_bytes(record)
+        else:
+            self.assertIsNone(gate())
+            args = SimpleNamespace(worker_type="review", route_file=str(self.path), route_node="run-verify",
+                                   jobs_path=str(self.jobs), artifact_root=str(self.artifacts),
+                                   worktree=str(self.base), parent_attempt_id=None)
+            text = worker_bootstrap.assignment_prompt(args, "Judge the recorded run.", os.environ)
+            self.assertEqual(text.count(told), 1, text)
+            self.assertEqual(self._lab_stage_pass("run-verify", verdict, "verify")["sequence"], 1)
+            self.assertEqual(ROUTE.owner_terminal_prerequisites(
+                self.route, WS.route_node(self.route, "handoff"), self.jobs), {})
+        self.assertEqual(starts.read_text(), "start\n")
+        self.assertEqual(list(json.loads(registry.read_text())["runs"]), ["lab-run"])
+        self.assertEqual(smoke.read_bytes(), record)
+
+    def _check_start_record_close(self, case):
+        """The last owner's handoff over a run that stands on its start record, through the runtime's settlement."""
+        import artifact_identity
+        import artifact_producer as PRODUCER
+        import dispatch_terminal_commit as TERMINAL
+        import review_source_subject as SUBJECT
+        import route_authority as AUTH
+        import work_intent
+
+        language = "en" if case == "twice" else "ko"
+        os.environ["FLEET_NOW_LANG"] = language
+        seat = SimpleNamespace(ordinal=-1)
+
+        def take_seat():
+            seat.ordinal += 1
+            seat.harness = "codex" if seat.ordinal % 2 else "claude"
+            seat.sandbox = ("workspace-write" if seat.harness == "codex"
+                            else ROUTE.WRAPPER_PARENT_SANDBOXES[seat.harness][0])
+            seat.owner, seat.process, seat.transcript = self._leased_lab_owner(
+                f"owner-{seat.ordinal}", seat.harness, seat.sandbox, workflow_completion="runtime-v1")
+            return PRODUCER.begin(self.artifacts, route_file=self.path, capability="autopilot-lab",
+                                  intensity=self.route["effective_intensity"], jobs=self.jobs,
+                                  owner_attempt_id=seat.owner)
+
+        def begin():
+            ids = artifact_identity.IdAllocator()
+            PRODUCER.activate(self.artifacts, repository_id=ids.allocate("repository"),
+                              artifact_root_id=ids.allocate("artifact_root"), w7={"campaign_id": ids.allocate("campaign")})
+            return Path(take_seat()["cycle_dir"]) / "artifacts"
+
+        def hand_over():
+            self.release_owner()
+            seat.process.terminate()
+            seat.process.wait(timeout=5)
+            self._pin_lab_owner("claude" if seat.harness == "codex" else "codex")
+            take_seat()
+
+        def review_gate():
+            start = SimpleNamespace(route_file=str(self.path), route_node="run-verify",
+                route_id=self.route["route_id"], route_hash=self.route["route_hash"], jobs=str(self.jobs),
+                parent_attempt_id=seat.owner, dispatch_depth=2, attempt_id=self.aid("att-verify"),
+                parent_slug=seat.owner, parent_harness=seat.harness, parent_transport="headless",
+                parent_sandbox=seat.sandbox, worktree=str(self.base))
+            return AUTH.completion_gate(start, "start", HERE.parent, self.jobs, gate=DC.completion_marker_gate)
+
+        def missing():
+            return ROUTE.owner_terminal_prerequisites(self.route, WS.route_node(self.route, "handoff"), self.jobs)
+
+        origin, source, attest, smoke, completed = self._smoked_lab_route(begin, reported=case == "reported")
+        if case == "rewritten":  # the record is written again in its place before the run starts on it
+            shutil.copy(smoke, smoke.with_name("smoke-attestation.r1.json"))
+            smoke.unlink()
+            attest(smoke.name, ("-I",))
+        named = completed["evidence"]["sha256"] == hashlib.sha256(smoke.read_bytes()).hexdigest()
+        self.assertEqual(named, case not in {"rewritten", "reported"})
+        registry, _, _, payload, release, starts = self._start_lab_resource(smoke, 0, seat.owner)
+        origin_smoke = ROUTE.completion_dir(origin["route_id"], jobs=self.jobs) / "smoke.json"
+        originals = {path: path.read_bytes() for path in (self.path, origin_smoke, smoke)}
+        reused = case in {"reused", "unchanged"}
+        if not reused:
+            source.write_text("print('B')\n")
+        hand_over()
+        if case == "twice":
+            hand_over()
+        self.assertEqual(self.route["resume_from_node"], "full-run" if reused else "smoke")
+        if case == "reused":
+            source.write_text("print('B')\n")
+        release.touch()
+        self.assertEqual(payload.wait(timeout=5), 0)
+        verdict = self.output / "reviews" / "run-verdict.json"
+        verdict.write_text('{"verdict":"PASS"}')
+        absent = "completion-marker-absent"
+        stands = absent + ": the run's start record answers for it once these pass: "
+        if not reused:
+            self.assertEqual(missing()["smoke"], stands + "full-run, run-verify")
+        self.assertIsNone(review_gate())
+        own_dir = ROUTE.completion_dir(self.route["route_id"], jobs=self.jobs)
+        if case == "twice":
+            # A PASS for the same run under the owner before does not judge it for this one.
+            self._lab_stage_pass("run-verify", verdict, "earlier-verify")
+            self.assertEqual(missing(), {})
+            earlier = own_dir
+            hand_over()
+            self.assertEqual(self.route["resume_from_node"], "smoke")
+            own_dir = ROUTE.completion_dir(self.route["route_id"], jobs=self.jobs)
+            self.assertIsNone(review_gate())
+            copied = [own_dir / path.name for path in earlier.glob("run-verify*")]
+            for path in copied:
+                path.write_bytes((earlier / path.name).read_bytes())
+            found = missing()
+            self.assertEqual((set(found), found["smoke"]), ({"smoke", "run-verify"}, stands + "run-verify"))
+            for path in copied:
+                path.unlink()
+        if not reused:
+            self.assertEqual(missing(), {"run-verify": absent, "smoke": stands + "run-verify"})
+        if case == "handed-over":
+            rows = self.jobs.read_bytes()
+            self.row("att-failed-verify", parent=f"owner-{seat.ordinal}", status="done", route_node="run-verify",
+                     worker_type="review", failure_class="fail", note=POLICY.REVIEW_BLOCKING_NOTE)
+            self.assertEqual(missing(), {"run-verify": absent, "smoke": stands + "run-verify"})
+            self.jobs.write_bytes(rows)
+            self._lab_stage_pass("run-verify", verdict, "own-verify", reviewed=False)
+            self.assertEqual(missing(), {"smoke": absent + ": run-verify is not an independent review's PASS"})
+        self._lab_stage_pass("run-verify", verdict, "verify")
+        self.assertEqual(missing(), {})
+        if case == "handed-over":
+            bound = hashlib.sha256(originals[smoke]).hexdigest()
+            for altered in (None, originals[smoke] + b"\n"):
+                now = "missing"
+                if altered is None:
+                    smoke.unlink()
+                else:
+                    smoke.write_bytes(altered)
+                    now = hashlib.sha256(altered).hexdigest()
+                found = missing()
+                self.assertIn("full-run", found)
+                self.assertEqual(found["smoke"], f"{absent}: start-bound smoke_attestation {smoke} is not the file "
+                                                 f"this run started with (start {bound}, now {now})")
+                smoke.write_bytes(originals[smoke])
+            origin_smoke.unlink()
+            self.assertEqual(missing(), {"smoke": absent + ": the smoke the run was started after was never completed"})
+            origin_smoke.write_bytes(originals[origin_smoke])
+            rows = self.jobs.read_bytes()
+            self.row("att-failed-smoke", parent=f"owner-{seat.ordinal}", status="done", route_node="smoke",
+                     worker_type="review", failure_class="fail", note=POLICY.REVIEW_BLOCKING_NOTE)
+            found = missing()
+            self.assertEqual((found["smoke"], "full-run" in found), (absent, True))
+            self.jobs.write_bytes(rows)
+            self.assertEqual(missing(), {})
+        if case == "smoke-again":
+            self._lab_stage_pass("smoke", attest("smoke-attestation.r2.json"), "late-smoke")
+            found = missing()
+            self.assertNotIn("smoke", found)
+            self.assertIn("full-run", found)
+            return
+        report = self.output / "setup-handoff.json"
+        report.write_text('{"verdict":"PASS"}')
+        if case == "own-marker":
+            ROUTE.complete_node(self.route, WS.route_node(self.route, "handoff"), "handoff", report,
+                                attempt_id=seat.owner, jobs=self.jobs)
+        self.release_owner()
+        self._finish_lab_owner_report(report, seat.owner, seat.process, seat.transcript, seat.harness,
+                                      closed="already-terminal" if case == "own-marker" else "closed")
+
+        def settle():
+            return TERMINAL.settle_owner_completion(
+                self.jobs, "done", JOIN.exact_attempt_row(self.jobs, seat.owner).metadata)
+
+        markers = {path: path.read_bytes() for path in own_dir.rglob("*") if path.is_file()}
+        first = settle()
+        self.assertEqual(first.result, "completed", first)
+        slot = TERMINAL.terminal_slot(self.artifacts, self.route["route_id"], seat.owner)
+        summary = (slot / work_intent.SUMMARY_NAME).read_text()
+        line = {"ko": "앞 실행이 시작할 때 통과한 기록으로 대신한 단계(새로 돌리지 않음): smoke",
+                "en": "Stood in for by the record the earlier run passed at its start, not run again: smoke"}[language]
+        self.assertEqual(summary.splitlines().count(line), 0 if reused else 1, summary)
+        outcome = json.loads(self.path.with_suffix(".outcome.json").read_text())
+        self.assertTrue(outcome["terminal_gate_proven"], outcome)
+        self.assertEqual(settle().result, "completed")
+        self.assertEqual((slot / work_intent.SUMMARY_NAME).read_text(), summary)
+        self.assertEqual({path: path.read_bytes() for path in own_dir.rglob("*") if path.is_file()}, markers)
+        self.assertFalse(list(own_dir.glob("smoke*")))
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+        self.assertEqual(starts.read_text(), "start\n")
+        self.assertEqual(list(json.loads(registry.read_text())["runs"]), ["lab-run"])
+
+    def _each_start_record_close(self, *cases):
+        for case in cases:
+            with self.subTest(case=case):
+                fixture = ParentCloseTest()
+                fixture.setUp()
+                try:
+                    fixture._check_start_record_close(case)
+                finally:
+                    fixture.doCleanups()
+
+    def test_handoff_closes_a_run_reviewed_on_its_start_record(self):
+        self._each_start_record_close("handed-over")
+
+    def test_handoff_closes_after_two_handovers(self):
+        self._each_start_record_close("twice")
+
+    def test_handoff_the_owner_completed_itself_names_the_start_record_too(self):
+        self._each_start_record_close("own-marker")
+
+    def test_reused_smoke_closes_without_the_start_record_line(self):
+        self._each_start_record_close("reused", "unchanged")
+
+    def test_handoff_closes_on_the_bytes_the_run_started_with(self):
+        # What the smoke's completion names is another file: an earlier writing of the record, or a report.
+        self._each_start_record_close("rewritten", "reported")
+
+    def test_handoff_keeps_comparing_a_smoke_the_new_owner_finished(self):
+        self._each_start_record_close("smoke-again")
+
+    def test_handed_over_review_of_no_run_is_told_nothing_new(self):
+        import worker_bootstrap
+
+        route = {"reason": "owner-pin-handoff:fixture", "nodes": [
+            {"id": "review", "kind": "review-worker", "depends_on": ["draft"], "reused_dependencies": [{"node_id": "plan"}]},
+            {"id": "draft", "kind": "pipeline-stage"}]}
+        self.assertEqual(worker_bootstrap.inherited_run_inputs_prompt(SimpleNamespace(route_node="review"), route), "")
+
+    def test_review_opens_in_every_order_of_end_settlement_change_and_handover(self):
+        for order, command in (("ESCH", False), ("ESHC", False), ("EHSHC", False), ("CHESH", False), ("HCHES", False),
+                               ("HLHEC", False), ("ESHCX", False), ("EHSCH", True), ("EHSCHX", True)):
+            with self.subTest(order=order):
+                fixture = ParentCloseTest()
+                fixture.setUp()
+                try:
+                    fixture._check_review_order(order, command)
+                finally:
+                    fixture.doCleanups()
+
+    def _each_start_record_case(self, *cases):
+        for case in cases:
+            with self.subTest(case=case):
+                fixture = ParentCloseTest()
+                fixture.setUp()
+                try:
+                    fixture._check_start_record_review(case)
+                finally:
+                    fixture.doCleanups()
+
+    def test_finished_inherited_run_is_reviewed_on_its_start_record(self):
+        self._each_start_record_case("source-changed", "no-copy", "second-handoff", "after-handoff",
+                                      "after-second-handoff")
+
+    def test_smoke_the_successor_finished_is_still_compared(self):
+        self._each_start_record_case("other-smoke", "other-smoke-unreadable", "other-smoke-marker-gone", "middle-smoke",
+                                      "smoke-failed")
+
+    def test_unfinished_run_or_altered_start_record_stays_refused(self):
+        self._each_start_record_case("still-running", "failed-exit", "record-changed", "record-missing",
+                                      "after-handoff-record-changed", "after-handoff-record-missing")
 
     def test_pin_handoff_after_smoke_recheck_uses_the_existing_payload(self):
         for case in ("unchanged", "changed", "changed-command", "old-epoch", "second-handoff",

@@ -2657,6 +2657,20 @@ def _retire_foreground(pane, harness, *, strict=True, info=None):
             "shell_start": shell_start}
 
 
+def _same_window(left, right):
+    """Whether two readings of a pane's foreground are one agent in one shell, on one session.
+
+    The host that draws the window is not compared: installing a release replaces it and leaves the
+    agent running, so what was booked or sealed before the update is still about this window."""
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return left == right
+
+    def lasting(seen):
+        return (*(seen.get(key) for key in ("pid", "start", "shell_pid", "shell_start", "session_id")),
+                (seen.get("attachment") or {}).get("sid"))
+    return lasting(left) == lasting(right)
+
+
 _UNSELECTED_SEAT = "-"
 
 
@@ -3176,7 +3190,7 @@ def _bind_unbound_retire(store, duty, exact):
     foreground = exact.get("foreground")
     if (_retire_booked_foreground(duty) is not None or not _handoff_lifetime_valid(foreground)
             or any(row["id"] != duty["id"] and _same_retire_source(row["intent"]["identity"], exact)
-                   and row["intent"]["identity"].get("foreground") == foreground
+                   and _same_window(row["intent"]["identity"].get("foreground"), foreground)
                    for row in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"}))):
         return duty
     return store.bind_retire_lifetime(duty["id"], foreground) or duty
@@ -3246,7 +3260,7 @@ def _handoff_retire_deferral(duty):
         context, predecessor, successor, requester, _target = runner._handoff_context(row, peer=peer_message)
         if ((row.get("acceptance") or {}).get("read_and_accepted") is not True
                 or not _same_retire_source(predecessor, intent["identity"])
-                or predecessor.get("foreground") != intent["identity"].get("foreground")
+                or not _same_window(predecessor.get("foreground"), intent["identity"].get("foreground"))
                 or not _retire_requester_matches(duty, requester)):
             return "handoff-context-unreadable"
         if _heir_ended(successor):
@@ -3314,7 +3328,8 @@ def _retire_request(target, exact, *, requester=None, handoff_ref=None):
             booked = [row for row in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"})
                       if _same_retire_source(row["intent"]["identity"], exact)
                       and (row["intent"].get("handoff_ref") or _booked_unbound(row))
-                      and _retire_booked_foreground(row) in (exact.get("foreground"), None)
+                      and ((held := _retire_booked_foreground(row)) is None
+                           or _same_window(held, exact.get("foreground")))
                       and _retire_requester_matches(row, requester)]
             if len([row for row in booked if row["intent"].get("handoff_ref")
                     and _retire_booked_foreground(row) is not None]) > 1:
@@ -3696,9 +3711,9 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
         _HERDR_SESSION = old_server
 
 
-# Waits only a new handoff from the retiring session can end: its input frontier and
-# card only move forward from the accepted ones, so no later look clears them.
-_CARD_STALE_WAITS = ("handoff-context-new-input", "handoff-context-new-card")
+# The wait only a new handoff from the retiring session can end: the person typed in a same-seat
+# handoff's old window after its card, and no later look takes that back.
+_CARD_STALE_WAITS = ("handoff-context-new-input",)
 
 # What releases a pending retire, by the family of its reason (`retire.wait.*`).
 _RETIRE_WAITS = {
@@ -3928,7 +3943,7 @@ def cmd_retire(args):
     identity = _retire_foreground(pane, harness)
     if identity is None:
         return finish("foreground-unverified", pending=True)
-    if identity != booked_foreground:
+    if not _same_window(identity, booked_foreground):
         return finish("foreground-changed", pending=True)
     seat = _retire_seat(identity)
     seen = {}  # the seat's screen epoch: the last look before the first key compares it

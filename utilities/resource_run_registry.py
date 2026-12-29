@@ -29,6 +29,8 @@ from dispatch_contract import resolve_dispatch_state_root as _resolve_dispatch_s
 INDEX_SCHEMA = 1
 REGISTRY_SCHEMA = 1
 IDENTITY_KEYS = ("pid", "starttime", "command_hash")
+# A row that waits for files (`resource_file_wait`): no process of its own, only the supervisor looking.
+FILE_WAIT_POLICY = "file-wait"
 _LEGACY_RESOURCE_IDENTITY_CACHE: dict[str, tuple[tuple[str, int, int], dict[str, list[dict]]]] = {}
 _PASSIVE_READ = ContextVar("resource_passive_read", default=None)
 
@@ -527,10 +529,30 @@ def _detached_wrapper_exited(run, pid):
         return False
 
 
+def _classify_file_wait(run, identity_reader):
+    """A wait lives while it is open and the supervisor that looks for it does."""
+    if run.get("status") != "running":
+        return "exited", None, "file-wait-ended"
+    watcher = run.get("watched_by")
+    if not isinstance(watcher, dict):
+        return "working", None, "file-wait-registered"  # its owner has not ended the turn yet
+    try:
+        if watcher.get("pid_namespace") != os.readlink("/proc/self/ns/pid"):
+            return "stale", None, "process-namespace-mismatch"
+    except OSError:
+        return "stale", None, "process-namespace-unreadable"
+    current = identity_reader(watcher.get("pid"))
+    if current and all(str(current[key]) == str(watcher.get(key)) for key in IDENTITY_KEYS):
+        return "working", None, "file-wait-watched"
+    return "exited", None, "file-wait-watcher-absent"
+
+
 def classify_identity(run: dict, identity_reader=proc_identity) -> tuple[str, dict | None, str]:
     """Return working/reaping/exited/stale without trusting registry status."""
     if not isinstance(run, dict):
         return "stale", None, "recorded-identity-incomplete"
+    if run.get("resource_policy") == FILE_WAIT_POLICY:
+        return _classify_file_wait(run, identity_reader)
     execution = run.get("execution")
     if isinstance(execution, dict) and execution.get("kind") == "compute-hosts":
         # Shared classification is used by surveys and writer-lock callbacks:
@@ -1004,7 +1026,7 @@ def normalize_run(run_id: str, run: dict, registry: Path, identity_reader=proc_i
     local_placement = None
     from resource_progress import read_progress
     progress = read_progress({**run, "run_id": str(run_id)}, now)
-    if liveness == "working":
+    if liveness == "working" and run.get("resource_policy") != FILE_WAIT_POLICY:
         from resource_progress import collect as collect_progress, remote_candidates
         from resource_placement import observe as observe_placement
         local_placement = observe_placement({**run, "run_id": str(run_id)})
@@ -1072,6 +1094,7 @@ def normalize_run(run_id: str, run: dict, registry: Path, identity_reader=proc_i
     return {
         "job_type": "resource", "resource_class": "lab", "run_id": str(run_id),
         "resource_policy": run.get("resource_policy"), "observer_of": run.get("observer_of"),
+        "wait_files": run.get("wait_files"),
         "cwd": cwd, "elapsed_min": elapsed_min, "liveness": liveness,
         "pid": run.get("pid"), "starttime": run.get("starttime"),
         "command_hash": run.get("command_hash"), "process_group": run.get("process_group"),
