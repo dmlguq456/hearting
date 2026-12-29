@@ -1338,6 +1338,26 @@ class BoundaryReadsOnlyItsListTest(IndexTestCase):
         self.assertEqual([row["ref"] for row in shown], [ref])
         self.assertEqual(set(opens.names), {ref + ".json"})
 
+    def test_the_first_list_a_send_leaves_holds_what_names_another_session(self):
+        """A background session's window, and the request that followed a seat: the send reads those too."""
+        import dispatch_seat_handover as handover
+        import session_tidy as tidy
+
+        window, held, old, new = ({"harness": "claude", "session_id": sid} for sid in (
+            "held-window", "background-session", "asked-window", "next-window"))
+        _text, kept = self.pending("sent to the window", recipient=window)
+        _text, asked = peer_message.prepare_peer_message(
+            "a question", self.sender, old, defer=True, refs=["peer-request:rq-000000:1:request"])
+        self.assertIsNotNone(handover.record_retire_handover(
+            old["session_id"], "claude", new["session_id"], "claude", successor_seat=tidy.Seat("pane", "next-seat")))
+        links = {"successor": {window["session_id"]: {"session_id": held["session_id"], "started_at": 0}},
+                 "origin": {held["session_id"]: {"viewer_sid": window["session_id"]}}}
+        with mock.patch.object(peer_message, "_parked_link", side_effect=lambda key, sid: links[key].get(sid)):
+            for receiver, earlier in ((held, kept), (new, asked)):
+                self.index_path(receiver).unlink(missing_ok=True)
+                _text, sent = self.pending("another letter", recipient=receiver)
+                self.assertEqual(set(self.listed(receiver)), {earlier, sent})
+
 
 class BoundedScanTest(IndexTestCase):
     """What a hook boundary may read: rows naming its endpoints, until its deadline."""

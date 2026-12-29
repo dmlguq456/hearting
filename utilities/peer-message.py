@@ -3378,8 +3378,9 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     pending = _pending_dir()
     # The session index is discovery for the non-strict recipient call
     # (`pending_messages`) and for one session's own received-or-sent call
-    # (`emit_peer_context`). Intent reuse, sender-only or mixed-session scans
-    # and the full scans keep reading every row. Outside a boundary, a missing
+    # (`emit_peer_context`). Sender-only or mixed-session scans and the full
+    # scans keep reading every row; a send's look reads those of its ``body``
+    # and its receiver's. Outside a boundary, a missing
     # or stale index falls back to that same full scan below.
     use_index = (recipient is not None and not strict and ref is None
                  and (sender is None or _same_transfer_session(sender, recipient)))
