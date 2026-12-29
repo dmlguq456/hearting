@@ -1218,6 +1218,8 @@ _SHIPPED_SUCCESS_FOLLOWUP_START = codex_queue_delivery._SHIPPED_SUCCESS_FOLLOWUP
 _LEGACY_HISTORY_MISMATCH = {"queue-peer-history-mismatch", "queue-peer-history-conflict",
                             "queue-peer-pending-mismatch"}
 _IMMEDIATE_RECEIPT_KINDS = {"human-gate", "supervision", "notice"}
+_UNSENT_WAIT_SECONDS = 15.0
+_RECEIPT_WAIT_SECONDS = 60.0
 QUEUE_BODY_LIMIT = 15 * 1024  # codex_queue_delivery refuses a message over 16 KiB
 
 
@@ -1859,7 +1861,10 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
                     or result.get("reason") == "native-queue-target-changed"):
                 delay = base_delay
             else:
-                delay = min(15.0, delay * 1.7)
+                # Once the thread holds the item, a pass sends nothing and only looks for the
+                # receipt. One can stay unread for days, so an unchanged answer is asked less often.
+                held = submitted or result.get("reason") in _LEGACY_HISTORY_MISMATCH
+                delay = min(_RECEIPT_WAIT_SECONDS if held else _UNSENT_WAIT_SECONDS, delay * 1.7)
             last_observation = observation
             time.sleep(min(delay, remaining))
     args._time_budget_spent = True

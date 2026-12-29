@@ -2505,12 +2505,12 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
         if native_text != rendered:
             # Before failure kinds were rendered, the same immutable receipt was sent
             # with this exact body. Compare whole messages under the existing bindings.
-            from dispatch_completion_join import COMPLETION_MATCH_VARIANTS
+            from dispatch_completion_join import COMPLETION_MATCH_VARIANTS, with_sent_wordings
             # Every variant in every language it may have been sent in is an exact match
             # candidate. The prior-delivery derivations are built from the English
             # no-provider-line legacy body: earlier releases sent English only.
-            exact = (delivery_context(batches, lang=language, **options)
-                     for language in notice_text.LANGUAGES for options in COMPLETION_MATCH_VARIANTS)
+            exact = (form for language in notice_text.LANGUAGES for options in COMPLETION_MATCH_VARIANTS
+                     for form in with_sent_wordings((delivery_context(batches, lang=language, **options),)))
             if native_text not in exact and native_text not in _opencode_prior_delivery_bodies(
                     delivery_context(batches, lang="en", **COMPLETION_MATCH_VARIANTS[1]), selected):
                 continue

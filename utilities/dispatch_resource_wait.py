@@ -114,7 +114,7 @@ def start_binding(route, route_file, args, environ):
     jobs = jobs.resolve()
     if environ.get("AGENT_DISPATCH_JOBS") and Path(environ["AGENT_DISPATCH_JOBS"]).resolve() != jobs:
         raise ValueError("resource-owner-jobs-conflict")
-    binding, _ = OWNER.resolve_owner_route_lifecycle(jobs, owner_attempt_id=attempt)
+    binding, _ = OWNER.current_owner_route(jobs, owner_attempt_id=attempt)
     if (binding is None or binding.route_file != str(route_file)
             or binding.route_id != route["route_id"] or binding.route_hash != route["route_hash"]):
         raise ValueError("resource-owner-route-conflict")
@@ -296,7 +296,7 @@ def current_responsibility(row, *, route, owner_attempt_id, session_id, jobs, hi
     import owner_route_binding as OWNER
     selected = expected_jobs or owner.get("jobs")
     try:
-        binding, _ = OWNER.resolve_owner_route_lifecycle(
+        binding, _ = OWNER.current_owner_route(
             selected, owner_attempt_id=owner_attempt_id)
     except (OWNER.OwnerRouteBindingError, OSError, ValueError, TypeError):
         return None
@@ -560,7 +560,7 @@ def context(args, control):
                 raise JOIN.JoinContractError("resource-owner-binding-invalid")
             raise HolderUnobserved("holder-unobserved:" + str(holder.get("unobserved_reason")))
         if binding is None:
-            binding, _ = OWNER.resolve_owner_route_lifecycle(jobs, owner_attempt_id=args.parent_attempt_id)
+            binding, _ = OWNER.current_owner_route(jobs, owner_attempt_id=args.parent_attempt_id)
             if (binding is None or binding.route_file != current_route["route_file"]
                     or binding.route_id != args.route_id or binding.route_hash != args.route_hash):
                 raise JOIN.JoinContractError("resource-owner-route-changed")

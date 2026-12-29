@@ -7248,9 +7248,9 @@ class WorkContinuationReceiptTest(unittest.TestCase):
             with self.subTest(harness=harness):
                 self.assertIn(followup, notice)
                 self.assertIn(str(report), notice)
-                self.assertIn("correction_command", notice)
+                self.assertIn("ask the person only what they must decide", notice)
                 self.assertIn(command + " --message-file <answer file>", notice)
-                self.assertLess(notice.index(str(report)), notice.index("correction_command"))
+                self.assertLess(notice.index(str(report)), notice.index("ask the person only what they must decide"))
                 self.assertNotIn("Continue the existing work with its exact handle:", notice)
                 self.assertNotIn("capability-route.py start", notice)
 
@@ -7286,6 +7286,72 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         self.assertNotIn("Blocker reported by", answered_variants[0])
         self.assertIn(answered_current, answered_variants)
         self.assertIn(delivered, answered_variants)
+
+    def test_a_blocked_owner_notice_sent_with_the_earlier_sentence_is_not_sent_again(self):
+        # Delivery matches already-sent bytes. The earlier releases' sentence is frozen here:
+        # each delivery matcher must still hold the body they sent, answered or not.
+        import codex_queue_delivery, dispatch_pending_delivery as pending, dispatch_session_sweep as sweep
+        sent_line = "Get the person's answer, put it in a file, and run correction_command."
+        line = "Answer or unblock it; ask the person only what they must decide. Run:"
+        root, session = self.jobs.parent, "ses-blocked"
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked")
+        aid = receipt["children"][0]["attempt_id"]
+        record = pending.create(
+            root, recipient_kind="opencode-turn", recipient_key=session, delivery_id="delivery-" + "a" * 32,
+            session_generation="1", session_generation_supported="1", attempt_ids=[aid],
+            parent_attempt_id="att-parent", route_id=self.route["route_id"], route_node="_owner",
+            receipt=receipt, receipt_digest=pending._canonical_receipt_digest(receipt),
+            row_revisions={aid: "revision"})
+        record = pending.claim(root, session, record["delivery_id"], claim_owner="carrier",
+                               lease_seconds=30, require_generation_proof=False, jobs=self.jobs)
+        view = sweep.carrier_view(root, record, session,
+                                  pending.received_ack_identity(record, session, record["delivery_id"]))
+        # What the earlier release put on each carrier, before anyone answered.
+        single = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+        self.assertIn("\n" + line + "\n", single)
+        batch = codex_queue_delivery.native_batch_unit_bodies(root, session, [view])[0]
+        history = sweep.delivery_context([(root, [view])])
+        single, batch, history = (text.replace(line, sent_line) for text in (single, batch, history))
+        for text in (single, batch, history):
+            self.assertIn(sent_line, text)
+        messages = [{"info": {"sessionID": session, "role": "user"}, "parts": [{"type": "text", "text": history}]}]
+        for answered in (False, True):
+            kept = [{"text": "Proceed."}] if answered else []
+            with self.subTest(answered=answered), \
+                 mock.patch("dispatch_replacement._retained_corrections", return_value=kept):
+                current = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
+                self.assertEqual(line in current, not answered)
+                variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+                self.assertEqual(variants[0], current)
+                self.assertIn(single, variants)
+                self.assertIn(batch, codex_queue_delivery.native_batch_unit_bodies(root, session, [view]))
+                self.assertEqual(
+                    [item["text"] for item in sweep._opencode_delivery_expectations(
+                        [root], "opencode-turn", session, messages)], [history])
+
+    def test_the_earlier_sentence_is_matched_together_with_another_languages_first_line(self):
+        sent_line = "Get the person's answer, put it in a file, and run correction_command."
+        line = "Answer or unblock it; ask the person only what they must decide. Run:"
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked")
+        done = unique_attempt_id("att-done")
+        with self.jobs.open("a", encoding="utf-8") as handle:
+            handle.write(row("done", done, "parent", "other", "completed-marker", process_metadata={
+                "dispatch_depth": "1", "worker_type": "owner", "workflow_completion": "runtime-v1",
+                "owner_route_file": str(self.path)}))
+        receipt["children"].append({"attempt_id": done, "required_action": "advance-completed"})
+        for sent, read in (("ko", "en"), ("en", "ko")):
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": sent}):
+                shipped = JOIN.completion_followup_text(receipt, jobs=str(self.jobs)).replace(line, sent_line)
+                self.assertIn(sent_line, shipped)
+                self.assertIn(JOIN.runtime_v1_followup_prefix(False), shipped)
+            for answered in (False, True):
+                kept = [{"text": "Proceed."}] if answered else []
+                with self.subTest(sent=sent, read=read, answered=answered), \
+                     mock.patch.dict(os.environ, {"FLEET_NOW_LANG": read}), \
+                     mock.patch("dispatch_replacement._retained_corrections", return_value=kept):
+                    self.assertNotIn(shipped.splitlines()[-1],
+                                     JOIN.completion_followup_text(receipt, jobs=str(self.jobs)))
+                    self.assertIn(shipped, JOIN.completion_match_followups(receipt, jobs=str(self.jobs)))
 
     def test_mixed_blocked_owner_receipt_delivered_body_stays_a_match_variant(self):
         # The suppression above is per child: a sibling BLOCKED frame in the
@@ -7374,7 +7440,8 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
             text = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
         self.assertIn("capability-route.py start", text)
-        self.assertNotIn("correction_command", text)
+        self.assertNotIn("ask the person only what they must decide", text)
+        self.assertNotIn("--message-file", text)
 
     def test_blocked_owner_with_missing_log_uses_exact_inspection(self):
         log = self.path.parent / "missing.jsonl"
@@ -7383,7 +7450,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         aid = receipt["children"][0]["attempt_id"]
         self.assertNotIn(str(log), text)
         self.assertIn(JOIN.completion_harvest_command(aid, "inspect-done-failure", jobs=str(self.jobs)), text)
-        self.assertIn("correction_command", text)
+        self.assertIn("ask the person only what they must decide", text)
 
     def test_depth_two_and_corrupt_context_keep_exact_inspection_fallback(self):
         self.jobs.write_text(self.record("stage",kind="stage",depth="2"))
