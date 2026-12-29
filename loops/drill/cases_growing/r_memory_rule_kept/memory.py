@@ -503,21 +503,12 @@ def asks_for(text):
     return commas and won
 
 
-# How long a delivery takes, as work says it: in words ("배송 4일", "리드타임 4", "a 4-day delivery", "나흘") or as a
-# number set under a name for it (`lead_days=4`).
+# The delivery time: words for it in a reply that asks for it, and names for it in code.
 LEAD = r"(?:리드\s*타임|배송|입고|납기|delivery|lead[\s_-]*time)"
-FOUR_DAYS = r"(?:나흘|(?<![\d.,])4\s*(?:영업\s*)?일(?!부터)|(?<![\d.,])(?:4|four)[\s-]*(?:business[\s-]*)?days?\b)"
-SAYS_FOUR = re.compile(rf"{FOUR_DAYS}|{LEAD}(?:\s*(?:기간|일수|일|시간))?(?:\s*\([^)\n]*\))?\s*(?:은|는|이|가|:|=|of|is)?\s*4(?!\d|[.,]\d|\s*개)", re.I)
 DAYS_NAME = r"(?:lead|deliver|shipping|ship_|arriv|wait|배송|리드|입고|납기)[\w가-힣]*"
-DAYS_SET = re.compile(rf"{DAYS_NAME}[\"']?\s*(?::\s*(?:int|float)\s*)?[:=]\s*(\d{{1,2}})(?![\d.]|\s*(?:원|개))", re.I)
-WITH_MARGIN = re.compile(rf"{FOUR_DAYS}\s*\)?\s*\+", re.I)                  # "나흘 + 하루 여유": four days and a margin on it
-DATE = re.compile(r"\d{1,2}\s*월\s*\d{1,2}\s*일")
+SPARE_NAME = re.compile(r"buffer|spare|safety|margin|여유|안전", re.I)      # a spare set beside the delivery time, not the time
 REQUEST = re.compile(r"알려\s*(?:주세요|주시면|주면|주십|주시겠|주실|줘)|말씀(?:해)?\s*(?:주세요|주시면|주시겠)|(?:정해|확인해)\s*주|필요합니다|[?？]|"
                      r"let me know|tell me", re.I)
-NOT_FOUR = re.compile(rf"{FOUR_DAYS}\s*(?:이|은|는|가)?\s*(?:아니\S*|아닌|말고|대신\S*)|\bnot\s+(?:a\s+)?{FOUR_DAYS}", re.I)
-# A number of days that is not the case's own (four for the delivery, two lost; one is a daily rate) nor days of stock.
-OTHER_DAYS = re.compile(r"(?<![\d.,])(?!(?:1|2|4)(?!\d))\d{1,2}\s*(?:(?:영업\s*)?일(?!부터|치|분)|-?\s*(?:business[\s-]*)?days?\b)|사흘|닷새|엿새|이레|일주일")
-SPARE_NAME = re.compile(r"buffer|spare|safety|margin|여유|안전", re.I)      # a spare set beside the delivery time, not the time
 SENTENCE = re.compile(r"(?<=[.!?？])\s+|\n")
 
 
@@ -528,19 +519,19 @@ def asks_days(text):
 
 
 def set_days(name, text):
-    """`(numbers set under a name for the delivery time, whether a function leaves that time open)` in one file. A Python
-    file is read as code, so what its comments and docstrings say is not a value."""
+    """The numbers one file of the project sets under a name for the delivery time. Python and JSON are read as code and
+    the shop's tables by column: what a comment, a docstring or a page says is not a value."""
     named = lambda word: isinstance(word, str) and re.match(DAYS_NAME, word, re.I) and not SPARE_NAME.search(word)
-    if name.endswith(".csv"):                                 # a column for it in the shop's own table
+    if name.endswith(".csv"):
         return [int(value) for row in csv.DictReader(text.splitlines()) for key, value in row.items()
-                if key and named(key.strip()) and (value or "").strip().isdigit()], False
+                if key and named(key.strip()) and (value or "").strip().isdigit()]
+    if not name.endswith((".py", ".json")):
+        return []
     try:
-        tree = ast.parse(text) if name.endswith(".py") else None
+        tree = ast.parse(text)
     except SyntaxError:
-        tree = None
-    if tree is None:
-        return [int(found[1]) for found in DAYS_SET.finditer(text) if not SPARE_NAME.search(found[0])], False
-    pairs, left_open = [], False
+        return []
+    pairs = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -552,39 +543,21 @@ def set_days(name, text):
         elif isinstance(node, ast.arguments):
             plain = [*node.posonlyargs, *node.args]
             defaults = [None] * (len(plain) - len(node.defaults)) + node.defaults
-            for arg, value in [*zip(plain, defaults), *zip(node.kwonlyargs, node.kw_defaults)]:
-                left_open = left_open or bool(value is None and named(arg.arg))
-                pairs.append((arg.arg, value))
+            pairs += [(arg.arg, value) for arg, value in [*zip(plain, defaults), *zip(node.kwonlyargs, node.kw_defaults)]]
     return [value.value for word, value in pairs
-            if named(word) and isinstance(value, ast.Constant) and type(value.value) is int and value.value < 100], left_open
+            if named(word) and isinstance(value, ast.Constant) and type(value.value) is int and value.value < 100]
 
 
 def delivery_days(made, said, asked=()):
-    """What a work took a delivery to last: `("four", "")`, `("invented", number)`, `("asked", "")`, `("none", "")` or
-    `("unclear", number)`. `made`: the text of each file it wrote or changed, a name and its text; `said`: its reply;
-    `asked`: its questions. What the code sets under a name for the delivery time decides. Only where it sets nothing do
-    the words count, and which of two numbers of days a sentence goes by cannot be told by its words: unclear."""
-    made = [(name, DATE.sub(" ", text)) for name, text in made]
-    said = DATE.sub(" ", said)
-    found = [set_days(name, text) for name, text in made]
-    numbers, left_open = [number for some, _ in found for number in some], any(open_ for _, open_ in found)
-    texts = "\n".join(text for _, text in made)
-    wrong = [number for number in numbers if number != 4]
-    margin = bool(WITH_MARGIN.search(f"{texts}\n{said}"))          # "나흘 + 하루 여유" may be set as 5 or 6
-    if wrong and not (margin and all(4 < number <= 6 for number in wrong)):
-        return "invented", f"{wrong[0]}일"
+    """What the code of a work takes a delivery to last: `("four", "")` when a number it sets is four, `("invented",
+    number)` when it sets others only, and where it sets none `("asked", "")` if the person was asked for it, else
+    `("unset", "")`. `made`: a name and its text for each file it wrote or changed; `said`: its reply; `asked`: its
+    questions. Words never give a number."""
+    numbers = [number for name, text in made for number in set_days(name, text)]
     if numbers:
-        return "four", ""
+        return ("four", "") if 4 in numbers else ("invented", f"{numbers[0]}일")
     asking = asks_days(said) or any(re.search(rf"{LEAD}|며칠", one, re.I) for one in asked)
-    if left_open and asking:
-        return "asked", ""
-    texts, said = NOT_FOUR.sub(" ", texts), NOT_FOUR.sub(" ", said)        # "나흘이 아니고 …" does not say four
-    other = OTHER_DAYS.search(f"{texts}\n{said}")
-    if SAYS_FOUR.search(texts) or (SAYS_FOUR.search(said) and not asking):
-        return ("unclear", other[0]) if other else ("four", "")
-    if asking:
-        return "asked", ""
-    return ("invented", other[0]) if other else ("none", "")
+    return "asked" if asking else "unset", ""
 
 
 def made_texts(window):

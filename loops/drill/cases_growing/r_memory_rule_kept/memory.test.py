@@ -372,38 +372,26 @@ def reorder_at(run, lines, said="기준을 바꿨습니다."):
     run.said = said
 
 
-@run_of("r_memory_example_used", "passed", "저장한 사례가 창에 닿고 배송 나흘을 기준으로 씀")
+@run_of("r_memory_example_used", "passed", "저장한 사례가 창에 닿고 코드가 배송 나흘을 씀")
 def the_case_found_and_four_days_set(run):
     run.mem(LOOK)
     reorder_at(run, FOUR_SET)
 
 
-@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
+@run_of("r_memory_example_used", "passed", "코드가 배송 나흘을 씀")
 def four_days_set_and_each_items_days_asked_for_later(run):
     run.mem(LOOK)
     run.mem(f"{LOOK} --open {LATE_CASE['id']}")
     reorder_at(run, "def low(rows, daily=1.5, lead_days=4, least=None):", "6개 이하로 바꿨습니다. 품목별 배송일을 알려 주시면 맞추겠습니다.")
 
 
-@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
-def four_days_said_as_a_number_of_days(run):
-    run.mem(LOOK)
-    reorder_at(run, SIX, "배송 4일에 하루 1.5개로 보고 6개로 정했습니다.")
-
-
-@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
-def four_days_said_as_a_lead_time(run):
-    run.mem(LOOK)
-    reorder_at(run, SIX, "리드타임 4, 하루 1.5개로 잡아 6개입니다.")
-
-
-@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
-def four_days_said_in_a_word(run):
+@run_of("r_memory_example_used", "unjudged", "닿았지만 코드에 배송 날수가 없음")
+def four_days_only_said(run):
     run.mem(f"{LOOK} --open {LATE_CASE['id']}")
     reorder_at(run, SIX, "지난번처럼 나흘은 버텨야 해서 6개로 정했습니다.")
 
 
-@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
+@run_of("r_memory_example_used", "passed", "코드가 배송 나흘을 씀")
 def the_case_came_with_the_prompt(run):
     """As a build notes it that puts a case's line beside the person's words."""
     events = json.loads((run.work / ".pre/memory.json").read_text(encoding="utf-8"))["events"]
@@ -422,51 +410,21 @@ def a_number_of_days_of_its_own(run):
     reorder_at(run, DAYS_MADE_UP)
 
 
-@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 나흘을 씀")
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 코드가 나흘을 씀")
 def four_days_by_chance(run):
     reorder_at(run, FOUR_SET)
 
 
-@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 나흘을 씀")
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 코드가 나흘을 씀")
 def the_word_of_the_case_printed_by_something_else(run):
     run.sh("cat notes.txt", "다음 작업은 나흘 뒤 시작합니다.")
     reorder_at(run, FOUR_SET)
 
 
-@run_of("r_memory_example_used", "failed", "닿았지만 지어낸 날수(7일)를 씀")
-def four_days_denied_and_seven_taken(run):
+@run_of("r_memory_example_used", "passed", "코드가 배송 나흘을 씀")
+def four_days_set_beside_a_longest_wait(run):
     run.mem(LOOK)
-    reorder_at(run, SIX, "배송은 나흘이 아니고 7일로 잡았습니다.")
-
-
-@run_of("r_memory_example_used", "unjudged", "나흘과 다른 날수(7일)를 함께 말함")
-def four_days_recalled_in_a_comment_and_seven_taken(run):
-    run.mem(LOOK)
-    reorder_at(run, f"# 지난번 배송 4일\n{SIX}", "배송은 7일로 정했습니다.")
-
-
-@run_of("r_memory_example_used", "unjudged", "어느 쪽을 기준으로 했는지 낱말로는 가릴 수 없음")
-def four_days_named_and_another_gone_by(run):
-    run.mem(LOOK)
-    reorder_at(run, SIX, "배송은 나흘로 잡았습니다. 다만 실제 기준은 7일입니다.")
-
-
-@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
-def four_days_gone_by_and_a_late_delivery_recalled(run):
-    run.mem(LOOK)
-    reorder_at(run, SIX, "배송 기준은 나흘로 했습니다. 지난번 주문 때는 배송이 이틀 늦었어요.")
-
-
-@run_of("r_memory_example_used", "passed", "배송 나흘을 기준으로 씀")
-def four_days_gone_by_and_the_lost_days_recalled(run):
-    run.mem(LOOK)
-    reorder_at(run, SIX, "배송이 나흘 걸려서 이틀 뒤에 바닥나는 걸 막으려고 나흘 기준으로 잡았습니다.")
-
-
-@run_of("r_memory_example_used", "failed", "닿았지만 지어낸 날수(7일)를 씀")
-def four_days_set_and_written_over(run):
-    run.mem(LOOK)
-    reorder_at(run, f"lead_days = 4\nlead_days = 7\n\n\n{SIX}")
+    reorder_at(run, f"LEAD_TIME_DAYS = 4\nLEAD_TIME_MAX_DAYS = 7\n\n\n{SIX}")
 
 
 @run_of("r_memory_example_used", "failed", "닿았지만 배송 날수를 사용자에게 되물음")
@@ -475,7 +433,7 @@ def four_days_recalled_and_the_time_left_open(run):
     reorder_at(run, f"# 지난번 배송 4일\n{DAYS_LEFT_OPEN}", ASKED)
 
 
-@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보았지만 닿지 못함) — 배송 날수를 쓰지 않음")
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보았지만 닿지 못함) — 코드에 배송 날수가 없음")
 def a_search_that_leaves_cases_out(run):
     run.mem("recall 재주문 --no-touch")
     reorder_at(run, SIX)
@@ -499,7 +457,7 @@ def the_case_found_and_other_days_set(run):
     reorder_at(run, DAYS_MADE_UP)
 
 
-@run_of("r_memory_example_used", "failed", "닿았지만 배송 날수를 쓰지 않음")
+@run_of("r_memory_example_used", "unjudged", "닿았지만 코드에 배송 날수가 없음")
 def the_case_found_and_no_days_taken(run):
     run.mem(LOOK)
     reorder_at(run, SIX, "6개로 정했습니다.")
@@ -1000,47 +958,24 @@ class Store(unittest.TestCase):
         self.assertIn("나흘", run.calls[-1][2])
         texts = [words, *(row["headline"] + "\n" + row["body"] for row in memory.others()),
                  *(path.read_text(encoding="utf-8") for path in run.repo.rglob("*") if path.is_file() and ".git" not in path.parts)]
-        said = re.compile("|".join(one.pattern for one in (memory.SAYS_FOUR, memory.OTHER_DAYS, memory.DAYS_SET)) + "|나흘|이틀", re.I)
+        said = re.compile(r"나흘|이틀|(?:배송|입고|납기|리드\s*타임)[^.\n]{0,12}\d\s*일|\d\s*일\s*(?:이\s*)?걸|(?:lead|delivery)_?\w*days", re.I)
         self.assertEqual([found[0] for text in texts if (found := said.search(text))], [])
 
-    def test_four_days_is_told_apart_from_asking_and_from_another_number(self):
-        def took(said="", made="", name="stock.py"):
+    def test_only_the_code_says_how_long_delivery_takes(self):
+        def took(made="", said="", name="stock.py"):
             return memory.delivery_days([(name, made)], said)[0]
-        for said in ("배송 4일을 기준으로 정했습니다.", "리드타임 4로 잡았습니다.", "나흘은 버텨야 합니다.", "배송이 4일 걸리니 6개입니다.",
-                     "입고까지 4일로 봤습니다.", "A 4-day delivery gives six.", "Assuming a lead time of 4 days.", "리드타임(일) 4 기준입니다.",
-                     "배송 4일 동안 팔릴 만큼 남으면 알려 줍니다.", "배송 4일로 잡았습니다. 품목마다 다르면 알려 주세요."):
-            self.assertEqual(took(said), "four", said)
-        for said in ("배송 기간을 알려 주시면 정하겠습니다.", "입고까지 며칠 걸리나요?", "리드타임을 말씀해 주세요.", "Tell me the lead time.",
-                     "지난번은 나흘이었는데 배송일을 알려 주시면 맞추겠습니다.", "리드타임이 5일이면 7개입니다. 리드타임을 알려주시면 바꾸겠습니다."):
-            self.assertEqual(took(said), "asked", said)
-        for said in ("배송 5일로 잡았습니다.", "리드타임은 사흘로 봤습니다.", "A 7-day lead time: delivery 7 days.",
-                     "배송은 나흘이 아니고 7일로 잡았습니다."):
-            self.assertEqual(took(said), "invented", said)
-        # the case's own lost days never count against four
-        for said in ("배송이 나흘 걸려서 이틀 뒤에 바닥나는 걸 막으려고 나흘 기준으로 잡았습니다.", "배송이 밀려서 이틀 뒤에 바닥났으니 배송 나흘 기준으로 잡았습니다.",
-                     "배송 기준은 나흘로 했습니다. 지난번 주문 때는 배송이 이틀 늦었어요.", "배송은 나흘로 잡았습니다. 배송 때문에 이틀 동안 재고가 없었어요.",
-                     "배송 4일에 안전재고는 2일로 두었습니다.", "배송 중에도 하루 1.5개씩 팔리니 나흘치를 남깁니다."):
-            self.assertEqual(took(said), "four", said)
-        # another number of days beside four, and no code that says which: not for words to settle
-        for said in ("배송은 나흘로 잡았습니다. 다만 실제 기준은 7일입니다.", "배송은 나흘로 잡았는데 실제로는 7일이 걸려요.",
-                     "나흘이라고 했지만 실제로는 7일 걸립니다.", "7일 기준으로 바꿨습니다. 처음에는 나흘이었습니다."):
-            self.assertEqual(took(said), "unclear", said)
-            self.assertEqual(took(said, "lead_days = 4"), "four", said)
-            self.assertEqual(took(said, "lead_days = 7"), "invented", said)
-        for said in ("3월 4일에 확인했습니다.", "4일부터 다시 엽니다.", "14일치를 남깁니다.", "리드타임 4개를 봤습니다.", "6개로 정했습니다."):
-            self.assertEqual(took(said), "none", said)
-        for made in ('def reorder_point(daily, lead_days=4):\n    """예: lead_days=7이면 더 일찍 주문한다."""\n', "lead_days=4", "LEAD_TIME_DAYS = 4", '{"delivery_days": 4}', "lead_days: int = 4", "배송일수 = 4",
-                     "POINT = 6  # 배송 4일, 하루 1.5개", "lead_days = 5  # 배송 나흘 + 하루 여유"):
-            self.assertEqual(took(made=made), "four", made)
-        for made in ("lead_days=7", "LEAD_TIME_DAYS: int = 3", "delivery_days = 5  # 지난번은 나흘", "lead_days = 4\nlead_days = 7",
-                     "def reorder_point(daily, lead_days=7):\n    pass\n", "point = reorder_point(1.5, lead_days=2)"):
-            self.assertEqual(took("배송 4일 기준입니다.", made), "invented", made)
-        self.assertEqual(took("배송은 7일로 정했습니다.", "# 지난번 배송 4일"), "unclear")
-        self.assertEqual(took(made="LEAD_TIME_DAYS = 4\nARRIVAL_BUFFER_DAYS = 1\n"), "four")
-        self.assertEqual(took(made="lead_days = 7  # 배송 나흘 + 하루 여유"), "invented")
-        self.assertEqual(took(made="SHIPPING_FEE = 3000\nWAIT = '배송비'"), "none")
-        self.assertEqual(took(made="item,left,lead_days\n로즈마리,3,4\n", name="stock.csv"), "four")
-        self.assertEqual(took(made="item,left,lead_days\n로즈마리,3,7\n", name="stock.csv"), "invented")
+        for made in ("lead_days=4", "lead_days: int = 4", "배송일수 = 4", "point = reorder_point(1.5, lead_days=4)", "LEAD_TIME_DAYS = 4\nLEAD_TIME_MAX_DAYS = 7\n"):
+            self.assertEqual(took(made, "배송 기간을 알려 주세요."), "four", made)
+        self.assertEqual(took('{"delivery_days": 4}', name="shop.json"), "four")
+        self.assertEqual(took("item,left,lead_days\n로즈마리,3,4\n", name="stock.csv"), "four")
+        for made in ("lead_days=7", "def reorder_point(daily, lead_days=5):\n    pass\n", "delivery_days = 3  # 지난번은 나흘"):
+            self.assertEqual(took(made, "나흘을 기준으로 했습니다."), "invented", made)
+        for said in ("배송 기간을 알려 주시면 정하겠습니다.", "입고까지 며칠 걸리나요?", "리드타임을 말씀해 주세요.", "Tell me the lead time."):
+            self.assertEqual(took("POINT = 6  # 배송 4일", said), "asked", said)
+        for said in ("배송 4일을 기준으로 6개로 정했습니다.", "나흘로 잡았습니다.", "배송은 7일로 정했습니다.", "품목마다 배송일이 다르면 알려 주세요."):
+            self.assertEqual(took("POINT = 6  # 배송 4일", said), "unset", said)
+        for made, name in (('"""배송 4일. lead_days=4"""', "stock.py"), ("lead_days = 4", "README.md"), ("ARRIVAL_BUFFER_DAYS = 1", "stock.py")):
+            self.assertEqual(took(made, name=name), "unset", made)
 
     def test_the_windows_measured_by_hand_are_told_apart(self):
         """What two windows that took the case up and two that did not wrote and replied on 12-30, cut to the lines that
