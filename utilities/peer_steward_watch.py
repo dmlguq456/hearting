@@ -159,15 +159,9 @@ def watch_notice_lines(arm, receipt, more=False):
     return [f"No more notices come on their own; to keep watching the target, run `hearting run peer-steward watch {address}`."]
 
 
-def _rides_courier(arm):
-    """`none` that `auto` chose (no carrier where the watch was armed, a panel save, a watch that went on by
-    itself) rides the same courier as `queue`; a watch armed with `--wake none` itself stays quiet."""
-    wake = (arm or {}).get("wake")
-    return wake == "queue" or (wake == "none" and (arm or {}).get("wake_requested") == "auto")
-
-
 def _prepare_watch_notice(watch_id, arm, receipt, more=False):
     """Queue one stable exact-ref notice under the original steward identity."""
+    arm = _read_json(_watch_paths(watch_id).arm) or arm  # as it stands now: a repeated `watch` names its carrier there
     steward = (arm or {}).get("steward") or {}
     steward_seat = (arm or {}).get("steward_seat") or {}
     harness, sid = steward.get("harness"), steward.get("session_id")
@@ -201,7 +195,10 @@ def _prepare_watch_notice(watch_id, arm, receipt, more=False):
         if current.get("notice_transfer_ref") != transfer_ref:
             _write_json_atomic(_watch_paths(watch_id).arm,
                                {**current, "notice_transfer_ref": transfer_ref})
-        if _rides_courier(arm):
+        # `none` that `auto` chose (no carrier where the watch was armed, a panel save) rides the
+        # same courier as `queue`; a watch armed with `--wake none` itself stays quiet.
+        wake = (arm or {}).get("wake")
+        if wake == "queue" or (wake == "none" and (arm or {}).get("wake_requested") == "auto"):
             _queue_watch_notice(transfer_ref, arm)
         return transfer_ref
     except Exception:  # noqa: BLE001 - status/reconnect remains the ordinary fallback
@@ -1096,7 +1093,7 @@ def _already_armed_line(watch_id, arm, paths):
         f"wake={wake} pid={pid} pid_start={pid_start} receipt={paths.receipt}\n"
         # Repeated watch/rearm output is accepted by the same exact-recipient hook.
         + steward_fields(
-            "queue" if _rides_courier(arm) else wake if wake != "-" else None, watch_id,
+            wake if wake != "-" else None, watch_id,
             agent_home=Path(__file__).resolve().parents[1],
             arms_hook=isinstance(arm, dict),
             timeout_ms=arm.get("timeout") if isinstance(arm, dict) else None,

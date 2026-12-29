@@ -69,7 +69,7 @@ _UTILITIES_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_UTILITIES_DIR))
 from dispatch_contract import (pidfd_open, process_namespace_identity, process_start_ticks, resolve_agent_home,
                                resolve_dispatch_state_root)  # noqa: E402
-from parent_next_directive import steward_fields  # noqa: E402
+from parent_next_directive import STEWARD_WAKES, steward_fields  # noqa: E402
 import peer_obligations  # noqa: E402
 import process_row  # noqa: E402
 from process_row import descriptor_path  # noqa: E402
@@ -4221,6 +4221,9 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
 _WATCH_WAKE_FD = None
 
 
+_CLOSED_PROCESS = {"session-ended", "steward-exited"}  # ends a watch can come back from (`_goes_on_reopened`)
+
+
 def _watch_ending(paths, reason=None):
     """An end request (read first: its receipt precedes its removal) or a receipt, of
     ``reason`` when one is given."""
@@ -4277,6 +4280,7 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         "session-ended": "session-ended", "session-replaced": "session-replaced",
         "herdr-unavailable": "herdr-unavailable", _TARGET_RELEASED: "released",
     }.get(reason, "pane-exited")
+    seen = _kept_native_wait(paths)
     receipt = {
         "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
         "target": (arm or {}).get("target", "-"),
@@ -4289,7 +4293,8 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         "refs": list((arm or {}).get("refs") or []),
         "observer_generation": (arm or {}).get("observer_generation", 1),
         "reason": reason, **successor,
-        **{key: value for key, value in _kept_native_wait(paths).items() if key == "observed_status"},
+        **({"observed_status": seen["observed_status"]} if "observed_status" in seen
+           and (seen.get("native_wait") or {}).get("state") != "result" else {}),  # a result is a turn not told yet
     }
     _write_json_atomic(paths.receipt, receipt)
     with contextlib.suppress(OSError, ValueError):
@@ -4459,48 +4464,62 @@ def _arm_again(watch_id, arm, heir, seat):
 
 def _goes_on_reopened(watch_id, arm, receipt):
     """A watch that ended only because its target's or its steward's process did (a reboot, a move to another
-    server, a closed window) goes on once both sessions are open again and the steward still names the target.
+    server, a closed window) goes on once both sessions are open again and its steward of now holds the target.
 
-    A target last seen idle is watched from now; any other keeps the turn it was armed at, so work that was cut
-    is told. The end itself is no news then. The runner's next pass attaches the observer. True when a watch stands."""
+    A target last seen idle is watched from now and its watch's end is no news: True, for the caller to tell
+    nothing. Any other keeps the turn it was armed at, and the end is told: its work was cut. The runner's next
+    pass attaches the observer."""
     import dispatch_seat_handover as handover
     agent, steward = arm.get("agent") or {}, arm.get("steward") or {}
     target = (agent.get("harness"), agent.get("session_id"))
-    if receipt.get("reason") not in {"session-ended", "steward-exited"}:
+    if receipt.get("reason") not in _CLOSED_PROCESS:
         return False
     live = ((native_agent(*target) or {}).get("result") or {}).get("agent")
     holder = (_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder") or {
         "harness": steward.get("harness"), "sid": steward.get("session_id")}
     held_by = (holder["harness"], holder["sid"])
-    if (not live or native_lifetime(*held_by) != "live"
-            or target not in (_steward_marker_names() or {}).get(held_by, ())):
+    if not live or native_lifetime(*held_by) != "live":
+        return False
+    held = [*peer_message.steward_evidence_targets(_read_json(peer_message.steward_marker_path(*held_by)) or {}),
+            *(entry for row in peer_message.open_roles_of(*held_by) if row.get("holder") == holder
+              for entry in row.get("targets") or ())]  # as `_follow_successor` reads what a holder names
+    if target not in {(entry.get("harness"), entry.get("session_id")) for entry in held}:
         return False
     now = {**{key: live[key] for key in ("pid", "pid_start", "pid_namespace")}, "pane": live["pane_id"]}
     kept = {key: value for key, value in arm.items() if key not in {"foreground_identity", "pane_identity"}}
-    if receipt.get("observed_status") in {"idle", "done"} and live.get("turn_mark") is not None:
+    quiet = receipt.get("observed_status") in {"idle", "done"} and live.get("turn_mark") is not None
+    if quiet:
         kept.update(initial_turn=live["turn_mark"], initial_state=live.get("agent_status"))
     _arm_again(watch_id, {**kept, "target": ":".join(target), "agent": {**agent, **now}}, holder,
                arm.get("steward_seat"))
-    if handover.acknowledge_watch(watch_id, *held_by, "session-reopened", wait=1.0) in ("created", "already"):
+    if quiet and handover.acknowledge_watch(watch_id, *held_by, "session-reopened", wait=1.0) in ("created", "already"):
         peer_message.settle_watch_transfers(watch_id, *held_by)
     peer_obligations.ensure_normal_runner(reconciliation_required=True)
-    return True
+    return quiet
 
 
 def session_reopened(harness, sid):
-    """This session is open again: the last watch of each pair it is one side of goes on, if a closed session
-    is all that ended it. Called once an opening (`session_route_resume`)."""
+    """This session is open again: each watch it is one side of, as the target or as the steward of now, goes on
+    if a closed process ended it and no later watch of the pair ended otherwise. Called once an opening
+    (`session_route_resume`)."""
+    import dispatch_seat_handover as handover
+    graph = handover.lineage_graph()  # a steward's /clear hands its watches on
     entries = [(watch_id, arm) for watch_id, arm in _watch_entries(_watch_root()) if isinstance(arm, dict)]
-    followed, last = {arm.get("followed_from") for _watch_id, arm in entries}, {}
+    followed, pairs = {arm.get("followed_from") for _watch_id, arm in entries}, {}
     for watch_id, arm in entries:
-        sides = [tuple((arm.get(side) or {}).get(key) for key in ("harness", "session_id")) for side in ("agent", "steward")]
-        if (harness, sid) in sides and watch_id not in followed:
-            pair = (*sides, *sorted(arm.get("until") or ()))
-            last[pair] = max(last.get(pair, ("", "")), (arm.get("armed_ts") or "", watch_id))
-    for _armed, watch_id in last.values():
-        paths = _watch_paths(watch_id)
-        with contextlib.suppress(Exception):  # one that cannot go on keeps none of the others
-            _goes_on_reopened(watch_id, _read_json(paths.arm) or {}, _read_json(paths.receipt) or {})
+        target, steward = (((arm.get(side) or {}).get("harness"), (arm.get(side) or {}).get("session_id"))
+                           for side in ("agent", "steward"))
+        steward = (steward[0], handover._chain_end(graph, *steward)[0])
+        if (harness, sid) in (target, steward) and watch_id not in followed:
+            pairs.setdefault((target, steward), []).append((arm.get("armed_ts") or "", watch_id))
+    for watches in pairs.values():
+        for _armed, watch_id in sorted(watches, reverse=True):
+            paths = _watch_paths(watch_id)
+            receipt = _read_json(paths.receipt) or {}
+            if receipt.get("reason") not in _CLOSED_PROCESS:
+                break
+            with contextlib.suppress(Exception):  # one that cannot go on keeps none of the others
+                _goes_on_reopened(watch_id, _read_json(paths.arm) or {}, receipt)
 
 
 def hand_over_role(predecessor, successor, seat):
@@ -5066,6 +5085,11 @@ def cmd_watch(args):
                                     admit=lambda: not _watch_ending(existing_paths) and (
                                         not follows or follows() or refused.append(True)))
             if (marked or {}).get("reason") != "admission-withdrawn" or refused:
+                if (wake in STEWARD_WAKES and existing_arm.get("wake") == "none"
+                        and existing_arm.get("wake_requested") == "auto"):
+                    # One that went on by itself rides the courier; its steward, asking again, brings its own carrier.
+                    existing_arm = {**(_read_json(existing_paths.arm) or existing_arm), "wake": wake}
+                    _write_json_atomic(existing_paths.arm, existing_arm)
                 print(_already_armed_line(existing_id, existing_arm, existing_paths))
                 return 0
 
