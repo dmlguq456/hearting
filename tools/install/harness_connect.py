@@ -581,7 +581,8 @@ def _connect_cairn(cairn, server, t, paint) -> dict:
             if "inbox_path" in setting:
                 if command is not None:
                     return other(t("connect.cairn.value.here", command=command))
-                return unconfirmed(setting, "inbox", t("connect.cairn.why.inbox"))
+                # An inbox takes no trial and answers no question: nothing to check now or later.
+                return done("configured", 3, t("connect.cairn.inbox"), reason="inbox")
             command = command or setting.get("cairn_command")
             if command is not None:
                 said = cairn.contracts({"cairn_command": command})

@@ -127,7 +127,7 @@ if args[1] in ('contracts', 'listed', 'on'):     # what `connect` asks; `cairn.j
     with open(os.path.join(BASE, 'ask.log'), 'a') as log:
         log.write(json.dumps({'argv': args, 'request': open(request).read() if request else None,
                               'env': sorted(os.environ)}) + '\n')
-    how = conf.get(args[1])
+    how = conf.get(args[1]) if args[0] == 'cairn' else 'usage'     # `cli.mjs` has none of the three
     if how == 'silent':
         time.sleep(30)
     if how in ('usage', 'busy', 'error'):
@@ -146,8 +146,9 @@ if args[1] in ('contracts', 'listed', 'on'):     # what `connect` asks; `cairn.j
     rid = json.loads(open(request).read())['registration_id']
     db_path = os.path.join(opts['--root'], 'db.json')
     seen = json.load(open(db_path))['seen'] if os.path.exists(db_path) else {}
-    print(json.dumps({'ok': True, 'status': 'listed' if rid in seen and how != 'not-listed' else 'not-listed',
-                      'registration_id': rid, 'title': 'trial'}))
+    there = rid in seen and how != 'not-listed'
+    print(json.dumps({'ok': True, 'status': 'listed' if there else 'not-listed', 'registration_id': rid,
+                      'title': 'trial' if there else None}))
     sys.exit(0)
 text = open(request, 'rb').read() if os.path.isfile(request) else b''
 files, rid = {}, None
@@ -4006,6 +4007,8 @@ class ConnectTests(ConnectSide, CairnRegisterTests):
         self.assertEqual(json.loads(listed['request']),
                          {'schema': 'cairn.listed/v1', 'registration_id': request['registration_id']})
         self.assertEqual([call['argv'][1] for call in self.asked()], ['contracts', 'listed'])
+        # A trial even where the caller has the synthetic switch: with it Cairn would keep it as a real one.
+        self.assertIsNone(register['synthetic_env'])
         # The trial is no hand-over: no record, no waiting copy, no scratch left.
         cairn = self.show_state() / 'cairn'
         self.assertEqual([p.name for p in cairn.iterdir()], [])
@@ -4013,7 +4016,10 @@ class ConnectTests(ConnectSide, CairnRegisterTests):
         # The second call checks again what is there and changes nothing.
         self.assertEqual(self.hearting('connect', 'cairn'), CONNECTED)
         self.assertEqual(self.setting_file().read_bytes(), written)
+        # Each call sends something else: its own ID and its own page, with this server's name and the time.
         self.assertEqual(len({json.loads(c['request'])['registration_id'] for c in self.calls()}), 2)
+        self.assertEqual(len({json.loads(c['request'])['artifact']['id'] for c in self.calls()}), 2)
+        self.assertEqual(len({c['files']['index.html'] for c in self.calls()}), 2)
         # A page handed over now goes through the `cairn` command.
         self.assertIn('Received by the Cairn server', self.show_page().stdout)
         self.assertEqual(self.calls()[-1]['argv'][:4], ['cairn', 'register', '--root', str(self.server_root)])
@@ -4086,10 +4092,13 @@ class ConnectTests(ConnectSide, CairnRegisterTests):
         before = self.setting_file().read_bytes()
         self.assertEqual(self.hearting('connect', 'cairn'), CONNECTED)
         self.assertEqual(self.setting_file().read_bytes(), before)
-        # Without a `cairn` command the setting's own way is checked.
+        # It registers the way hand-overs go; `listed` is asked of the `cairn` command, which alone has it.
+        self.assertEqual((self.calls()[-1]['argv'][:2], self.asked()[-1]['argv'][:2]),
+                         ([self.cli, 'register'], ['cairn', 'listed']))
+        # Without the command there is nobody to ask: a Cairn from before it.
         (self.bin / 'cairn').unlink()
-        self.assertEqual(self.hearting('connect', 'cairn'), CONNECTED)
-        self.assertEqual(self.asked()[-1]['argv'][:2], [self.cli, 'listed'])
+        self.assertEqual(self.hearting('connect', 'cairn', code=3),
+                         ['  cairn  설정됨 — 아직 확인하지 못했습니다: 케언이 옛 판입니다', NEXT])
         self.assertEqual(self.setting_file().read_bytes(), before)
 
     def test_a_setting_of_another_cairn_or_one_that_cannot_be_read_is_never_written_over(self):
@@ -4112,8 +4121,11 @@ class ConnectTests(ConnectSide, CairnRegisterTests):
         self.assertEqual(self.calls(), [])
         (self.bin / 'cairn').unlink()
         self.set_cairn(json.dumps({'schema_version': 1, 'inbox_path': str(other), 'host': 'host-a'}))
+        before, calls = self.setting_file().read_bytes(), len(self.calls())
         self.assertEqual(self.hearting('connect', 'cairn', code=3),
-                         ['  cairn  설정됨 — 아직 확인하지 못했습니다: 공유 접수함으로는 확인할 수 없습니다', NEXT])
+                         ['  cairn  설정됨 — 이 방식(공유 접수함)으로는 확인할 수 없습니다'])
+        self.assertEqual((self.setting_file().read_bytes(), len(self.calls())), (before, calls))
+        self.assertTrue(self.hearting('connect')[-1].endswith('확인 —'))
 
     def test_the_earlier_receipts_stay_after_the_setting_is_replaced_and_the_laptop_copy_goes_on(self):
         self.set_show(laptop=LaptopCopyKeptTests.LAPTOP)
@@ -4193,12 +4205,18 @@ class ConnectServerTests(ConnectSide, ServerSide):
         super().setUp()
         self.setting_file().unlink()
         self.third = self.make_server(self.THIRD)
+        self.there_cairn()
+
+    def there_cairn(self, **conf):
+        """The `cairn` command on the other server, beside its `cli_path` setting."""
+        self.install_cairn(self.there / '.local', self.there / 'cairn-server', **conf)
 
     def third_has_cairn(self):
         root = self.third / 'cairn-server'
         root.mkdir(exist_ok=True)
         (self.third / '.config' / 'hearting' / 'cairn-register.json').write_text(json.dumps(
             {'schema_version': 1, 'cli_path': self.cli, 'server_root': str(root)}))
+        self.install_cairn(self.third / '.local', root)
 
     def test_the_one_server_with_a_cairn_is_taken(self):
         self.assertEqual(self.hearting('connect', 'cairn'),
@@ -4216,7 +4234,6 @@ class ConnectServerTests(ConnectSide, ServerSide):
         self.assertIn('Received by the Cairn server', self.show_page().stdout)
 
     def test_a_server_whose_setting_is_the_new_form_takes_it_too(self):
-        self.install_cairn(self.there / '.local', self.there / 'cairn-server')
         self.set_there(json.dumps({'schema_version': 1, 'cairn_command': str(self.there / '.local' / 'bin' / 'cairn'),
                                    'server_root': str(self.there / 'cairn-server')}))
         self.assertEqual(self.hearting('connect', 'cairn')[0], '  cairn  연결됨 — main-a의 케언')
@@ -4244,9 +4261,11 @@ class ConnectServerTests(ConnectSide, ServerSide):
         self.assertEqual(self.hearting('connect', 'cairn', code=3),
                          [none, '  main-a: 그 서버의 하팅이 옛 판이라 케언을 물어볼 수 없습니다'])
         (self.there / 'hearting-is').unlink()
-        (self.there / '.local' / 'cairn.json').write_text(json.dumps({'contracts': 'usage'}))
+        self.there_cairn(contracts='usage')
         self.assertEqual(self.hearting('connect', 'cairn', code=3), [OLD, '  main-a: 케언이 옛 판입니다'])
-        (self.there / '.local' / 'cairn.json').unlink()
+        (self.there / '.local' / 'bin' / 'cairn').unlink()       # its Cairn is from before the command
+        self.assertEqual(self.hearting('connect', 'cairn', code=3), [OLD, '  main-a: 케언이 옛 판입니다'])
+        self.there_cairn()
         self.way('closed')
         lines = self.hearting('connect', 'cairn', code=3)
         self.assertEqual((lines[0], [line.split(':')[0] for line in lines[1:]]), (none, ['  main-a', '  third-c']))
@@ -4255,7 +4274,7 @@ class ConnectServerTests(ConnectSide, ServerSide):
         self.assertEqual(self.calls_there(), [])
 
     def test_a_trial_the_server_does_not_list_is_set_up_and_not_connected(self):
-        (self.there / '.local' / 'cairn.json').write_text(json.dumps({'listed': 'not-listed'}))
+        self.there_cairn(listed='not-listed')
         self.assertEqual(self.hearting('connect', 'cairn', code=3), [
             '  cairn  설정됨 — 아직 확인하지 못했습니다: 시험 자료를 받았지만 ‘지금 볼 것’에 없습니다', NEXT])
         self.assertEqual(self.setting(), {'schema_version': 1, 'cairn_server': self.THERE})

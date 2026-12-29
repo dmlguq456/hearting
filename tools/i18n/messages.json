@@ -938,6 +938,10 @@
    "en": "Cairn found: {value}",
    "ko": "찾은 케언: {value}"
   },
+  "connect.cairn.inbox": {
+   "en": "set up — this way (a shared inbox) gives no way to check",
+   "ko": "설정됨 — 이 방식(공유 접수함)으로는 확인할 수 없습니다"
+  },
   "connect.cairn.left": {
    "en": "Not brought back: {names} has no place with this computer's own Cairn. It stays in {path}",
    "ko": "{names}: 이 컴퓨터의 케언에는 쓰지 않는 값이라 옮기지 않았습니다. {path}에 그대로 있습니다"
@@ -1045,10 +1049,6 @@
   "connect.cairn.why.hearting-too-old": {
    "en": "the Hearting on that server is an older version that cannot be asked about Cairn",
    "ko": "그 서버의 하팅이 옛 판이라 케언을 물어볼 수 없습니다"
-  },
-  "connect.cairn.why.inbox": {
-   "en": "a shared inbox gives no way to check",
-   "ko": "공유 접수함으로는 확인할 수 없습니다"
   },
   "connect.cairn.why.launch": {
    "en": "the Cairn command could not be run",

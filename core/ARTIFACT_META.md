@@ -822,9 +822,12 @@ registered servers over ssh and takes the one whose own setting names a Cairn
 contracts` (`cairn.contracts/v1`: `state`, `server_root`, `accepts`), runs
 `cairn on` when the state is `off`, writes the setting, and then says
 "connected" only when two looks succeed: a trial page (`"synthetic": true`, its
-own project and work) is registered as `stored`, and `cairn listed`
-(`cairn.listed/v1`) answers `listed` for it. Cairn takes the trial away by
-itself. Short of both, the setting stays and the line says it is set up and what
+own project and work, the server's name and the time in it, so no two are the
+same) is registered as `stored`, and `cairn listed` (`cairn.listed/v1`) answers
+`listed` for it. Cairn takes the trial away by itself. `contracts` and `listed`
+are the `cairn` command's alone, so a `cli_path` setting is asked through that
+command when the computer has one. A shared inbox takes no trial: such a setting
+is said to be set up and not checkable, and left as it is. Short of both, the setting stays and the line says it is set up and what
 is not known. Exit 2 is called an older Cairn only when `contracts`, asked
 again, shows it; hand-overs never ask `contracts`. A setting already there is
 checked as it is and never written over: one naming another Cairn, or that

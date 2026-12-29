@@ -211,6 +211,7 @@ CONTRACTS_SECONDS = 10.0
 ON_SECONDS = 120.0                          # `cairn on` may have to bring the screen and its data up
 FIND_SECONDS = 15.0                         # asking another server's Cairn, the ssh line included
 TRIAL_SECONDS = 60.0                        # the trial's copy to another server, its registration there included
+TRIAL_KEY = 'hearting-connect-check'        # the trial's own project
 RECORD_SCHEMA = 'hearting-cairn-registration/v1'
 KINDS = ('document', 'drawing', 'research', 'design', 'image', 'logo', 'screenshot', 'report', 'data', 'other')
 ASKS = ('review', 'select', 'approve')
@@ -1132,12 +1133,13 @@ def _run_once(setting: dict, request: Path | None, rid: str, timeout: float, com
         return judge(code, out.read(MAX_REPLY + 1), rid)
 
 
-def call(setting: dict, request: Path | None, rid: str, timeout: float, command: str = 'register', judge=judge) -> dict:
+def call(setting: dict, request: Path | None, rid: str, timeout: float, command: str = 'register', judge=judge,
+         env: dict | None = None) -> dict:
     """The command once, and `busy` up to twice more within `timeout`."""
     deadline = time.monotonic() + timeout
     pauses = list(BUSY_PAUSES)
     while True:
-        result = _run_once(setting, request, rid, deadline - time.monotonic(), command, judge)
+        result = _run_once(setting, request, rid, deadline - time.monotonic(), command, judge, env)
         if result.get('reason') != 'busy' or not pauses or deadline - time.monotonic() < pauses[0] + 0.5:
             return result
         time.sleep(pauses.pop(0))
@@ -2588,6 +2590,24 @@ def find_command() -> str | None:
     return None
 
 
+def _asking(setting: dict) -> dict:
+    """The way `contracts` and `listed` are asked: they are the `cairn` command's alone (Cairn's `cli.mjs`, which a
+    `cli_path` setting names, has neither), so such a setting is asked through this computer's command when it has one.
+    """
+    command = find_command() if 'cli_path' in setting else None
+    return {'cairn_command': command, 'server_root': setting['server_root']} if command else setting
+
+
+def _is_trial(request: dict) -> bool:
+    project = request.get('project')
+    return isinstance(project, dict) and project.get('id') == 'proj_' + _h(TRIAL_KEY)
+
+
+def _trial_environment() -> dict:
+    """Without the synthetic switch: with it Cairn stores a synthetic request as a real one and never takes it away."""
+    return {key: value for key, value in call_environment().items() if key != SYNTHETIC_ENV}
+
+
 def _raw(code: int, stdout: bytes, rid: str) -> dict:
     """An answer as it came, for the calls that register nothing; `busy` is still tried again (`call`)."""
     return {'state': 'pending', 'reason': 'busy' if code == 75 else None, 'exit': code, 'reply': _reply(stdout)}
@@ -2656,7 +2676,7 @@ def turn_on(command: str) -> str | None:
 
 def _outdated(setting: dict, schema: str) -> bool:
     """After exit 2: whether `contracts`, asked again, shows a Cairn from before this request."""
-    said = contracts(setting)
+    said = contracts(_asking(setting))
     if not said['ok']:
         return said['reason'] == 'old'
     names = said['accepts']
@@ -2667,24 +2687,26 @@ def _outdated(setting: dict, schema: str) -> bool:
 def _trial(setting: dict, folder: Path, words: dict) -> tuple[str, dict[str, Path]]:
     """A registration of one small page made only to be looked for: (its ID, its files by their names in a copy).
 
-    Its own project and work, `"synthetic": true` whatever the setting says, a
-    new artifact ID each time. It is no hand-over: no record is kept and no copy
+    Its own project and work, `"synthetic": true` whatever the setting says. Its
+    page and its artifact ID carry this server's name and the time, so no two
+    servers and no two calls send the same thing (Cairn would answer `duplicate`
+    and not list the second). It is no hand-over: no record is kept and no copy
     waits. Cairn takes it away by itself.
     """
-    title, host = words['title'], setting.get('host', '')
+    title, host, now = words['title'], setting.get('host', ''), _utc()
+    server = host or other_servers()[0]
     page = folder / READING / 'index.html'
     _mkdirs(page.parent)
     _write_private(page, f'<!doctype html>\n<meta charset="utf-8">\n<title>{title}</title>\n<h1>{title}</h1>\n'
-                         f'<p>{words["body"]}</p>\n')
+                         f'<p>{words["body"]}</p>\n<p>{server} · {now}</p>\n')
     sha, size = _sha_file(page)
     rows = [{'path': 'index.html', 'bytes': size, 'sha256': sha}]
     bundle = _listing_hash(rows)
-    project = {'id': 'proj_' + _h('hearting-connect-check'), 'title': title}
+    project = {'id': 'proj_' + _h(TRIAL_KEY), 'title': title}
     work = {'id': 'work_' + _h(project['id'] + '\nconnect-check'), 'title': title}
-    artifact_id, version = 'show_' + secrets.token_hex(16), bundle[:16]
+    artifact_id, version = 'show_' + _h(f'{TRIAL_KEY}\n{server}\n{now}\n{secrets.token_hex(16)}'), bundle[:16]
     attention = attention_id(project['id'], work['id'], artifact_id, 'new_result')
     rid = registration_id(artifact_id, version, attention, host)
-    now = _utc()
     request = build_request(
         {**setting, 'synthetic': True}, rid=rid, project=project, work=work,
         artifact={'id': artifact_id, 'title': title, 'kind': 'document'},
@@ -2708,7 +2730,7 @@ def try_listed(setting: dict, words: dict) -> dict:
     with _scratch() as folder:
         rid, files = _trial(setting, folder, words)
         got = CairnServer(setting).ask(files, rid, TRIAL_SECONDS) if 'cairn_server' in setting \
-            else call(setting, files[REQUEST], rid, CALL_SECONDS)
+            else call(setting, files[REQUEST], rid, CALL_SECONDS, env=_trial_environment())
     if got.get('state') != 'accepted':
         if got.get('state') == 'fix':
             why = 'usage' if got.get('code') == 2 else 'rejected'
@@ -2716,7 +2738,7 @@ def try_listed(setting: dict, words: dict) -> dict:
                 why = 'old'
             return {'ok': False, 'why': why, 'detail': got.get('detail') or got.get('reason')}
         return {'ok': False, 'why': got.get('reason') or 'error', 'detail': None}
-    asked = exchange(setting, 'listed', {'schema': LISTED_SCHEMA, 'registration_id': rid},
+    asked = exchange(_asking(setting), 'listed', {'schema': LISTED_SCHEMA, 'registration_id': rid},
                      FIND_SECONDS if 'cairn_server' in setting else CALL_SECONDS)
     why = _unanswered(asked)
     if why is None:
@@ -3101,7 +3123,9 @@ def arrive() -> int:
             let_finish()        # the command has its own limit
             command = COMMANDS[request['schema']]
             asked, rid = (None, '') if command == 'contracts' else (folder / REQUEST, request['registration_id'])
-            result = call(setting, asked, rid, CALL_SECONDS, command, hear)
+            way = _asking(setting) if command in ('contracts', 'listed') else setting
+            result = call(way, asked, rid, CALL_SECONDS, command, hear,
+                          _trial_environment() if _is_trial(request) else None)
             answer = {'reason': result['reason']} if result.get('reason') in ('launch', 'timeout') else \
                 {'exit': said[0], 'reply': said[1]}
         except (_CutOff, tarfile.TarError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
