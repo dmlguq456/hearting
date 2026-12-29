@@ -734,6 +734,35 @@ class StewardCheckUnresolvedTest(CheckBase):
 class StewardCheckRemainingWorkTest(CheckBase):
     """Remaining work turns a quiet check into concrete next actions, never a release."""
 
+    def test_manual_and_periodic_actions_agree_after_42_minutes_waiting(self):
+        self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0,
+                     "open_work": ["#1425 review"]}
+        self.register()
+        observation = dict(self.obs())
+        observation["waiting_since"] = {"sid-e7": T0 + INTERVAL - 42 * 60}
+        self.store.update(self.duty()["id"], observation=observation)
+        self.step(T0 + INTERVAL)
+        sent = self.notice()
+        expected = ("open: #1425 review → one-off: start a route · ongoing duty: "
+                    "give it to a waiting window ([e7] 42 min)")
+        self.assertEqual(sent["required_action"], "assign-next")
+        self.assertIn(expected, sent["text"])
+        manual = self.check(T0 + INTERVAL)
+        self.assertIn("next=" + expected + "\n", manual)
+        self.assertEqual(manual.count("next=open: #1425 review"), 1)
+
+    def test_periodic_check_reminder_includes_both_work_paths(self):
+        self.seen = {"targets": [target("e7", state="working")], "pending_messages": 0,
+                     "open_work": []}
+        self.register()
+        self.step(T0 + INTERVAL)
+        sent = self.notice()
+        self.assertEqual(sent["required_action"], "run-steward-check")
+        self.assertIn("Start a route for one-off work", sent["text"])
+        self.assertIn("give ongoing duties to waiting windows", sent["text"])
+        self.assertNotIn("assign open work to waiting targets", sent["text"])
+        self.assertIn("does not mean nothing remains", sent["text"])
+
     def test_open_work_options_use_each_eligible_window_once_in_wait_order(self):
         targets = [target("new", state="idle"), target("old", state="idle"),
                    dict(target("busy", state="idle"), route_running=True),
