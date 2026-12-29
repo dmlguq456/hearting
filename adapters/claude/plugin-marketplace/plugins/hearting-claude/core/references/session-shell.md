@@ -239,7 +239,10 @@ client socket. Its PID/birth and exact wrapped PTY checks still apply. After
 native footer judgment may select one of those roots from two unchanged raw
 PTY viewport observations, joined to that same live TUI's fresh native origin.
 The host frame and that judgment accept the same footer forms, including
-Codex 0.163's status line with no help row. The frame keeps every whole or
+Codex 0.163's status line with no help row and the rows Codex 0.177 wraps a
+status line over in a narrow window, joined back into one row. The frame marks
+only a standing location menu as refused; any other screen it cannot read goes
+back empty and leaves the answer to the native proof. It keeps every whole or
 clipped thread-id of an accepted row in place and drops nothing, so whether ids
 repeat or conflict is decided once, by that judgment. Two conditions now admit
 a root that was refused before, both only when the exact process-native proof
