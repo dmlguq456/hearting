@@ -3394,13 +3394,13 @@
    "en": "not sent · another action is running · Enter again",
    "ko": "아직 안 보냄 · 다른 작업 처리 중 · 다시 Enter"
   },
-  "fleet.session_block.answer_below": {
-   "en": "answer below",
-   "ko": "아래 입력창에 답"
-  },
   "fleet.session_block.answer_any_window": {
    "en": "its window is closed · answer in any open window",
    "ko": "물은 창이 닫힘 · 열린 창에서 답"
+  },
+  "fleet.session_block.answer_below": {
+   "en": "answer below",
+   "ko": "아래 입력창에 답"
   },
   "fleet.session_block.answer_closed": {
    "en": "closed",
@@ -3482,13 +3482,13 @@
    "en": "The window that asked has closed.",
    "ko": "물은 창은 닫혔습니다."
   },
-  "fleet.session_block.compact_answer_below": {
-   "en": "answer below",
-   "ko": "입력창에 답"
-  },
   "fleet.session_block.compact_answer_any_window": {
    "en": "any window",
    "ko": "열린 창에서"
+  },
+  "fleet.session_block.compact_answer_below": {
+   "en": "answer below",
+   "ko": "입력창에 답"
   },
   "fleet.session_block.compact_answer_closed": {
    "en": "closed",
