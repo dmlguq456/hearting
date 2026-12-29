@@ -199,10 +199,51 @@ def _head(path: str | os.PathLike) -> str:
         return ''
 
 
+MARKDOWN_SUFFIXES = ('.md', '.markdown')
+
+
+def is_markdown(path: str | os.PathLike) -> bool:
+    return str(path).lower().endswith(MARKDOWN_SUFFIXES)
+
+
+def _markdown_title(text: str) -> str:
+    """The `title` of the leading metadata block, else the first `# ` heading outside code blocks; '' without either."""
+    lines = text.lstrip('\ufeff').splitlines()
+    if lines and lines[0].rstrip() == '---':
+        end = next((i for i in range(1, len(lines)) if lines[i].rstrip() in ('---', '...')), 0)
+        for line in lines[1:end]:
+            match = re.fullmatch(r'title:\s+(.*?)\s*', line)
+            if match:
+                value = match.group(1)
+                quoted = re.fullmatch(r'(["\'])(.*)\1', value)
+                value = quoted.group(2) if quoted else value
+                if value.strip() and value[:1] not in '|>':
+                    return value
+        lines = lines[end + 1:] if end else lines
+    fence = ''
+    for line in lines:
+        mark = re.match(r' {0,3}(`{3,}|~{3,})(.*)', line)
+        if fence:
+            if mark and mark.group(1).startswith(fence) and not mark.group(2).strip():
+                fence = ''
+        elif mark:
+            fence = mark.group(1)
+        else:
+            match = re.fullmatch(r' {0,3}#[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*', line)
+            # A heading is read as it is shown: a link by its words, no code or bold marks.
+            title = re.sub(r'`|\*\*|\[([^\]]*)\]\([^)]*\)', lambda m: m.group(1) or '', match.group(1)) if match else ''
+            if title.strip():
+                return title
+    return ''
+
+
 def page_title(path: str | os.PathLike) -> str | None:
-    """The page's `<title>`, whitespace folded; None when absent or unreadable."""
-    match = re.search(r'<title[^>]*>(.*?)</title>', _head(path), re.S | re.I)
-    title = html.unescape(' '.join(match.group(1).split())) if match else ''
+    """The page's `<title>`, or a Markdown file's own title, whitespace folded; None when absent or unreadable."""
+    if is_markdown(path):
+        title = ' '.join(_markdown_title(_head(path)).split())
+    else:
+        match = re.search(r'<title[^>]*>(.*?)</title>', _head(path), re.S | re.I)
+        title = html.unescape(' '.join(match.group(1).split())) if match else ''
     return unicodedata.normalize('NFC', title)[:200] or None
 
 

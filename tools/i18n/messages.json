@@ -7330,6 +7330,10 @@
    "en": "Cairn registration being sent{which} — another command is sending it; see `hearting show --status` for the result",
    "ko": "케언 등록 보내는 중{which} — 다른 명령이 이 등록을 보내고 있음. 결과는 `hearting show --status`에서"
   },
+  "show.cairn.no_record": {
+   "en": "No Cairn registration is recorded for it",
+   "ko": "케언 접수 기록 없음"
+  },
   "show.cairn.not_taken": {
    "en": "not taken in ({fields}): the request first sent stands",
    "ko": "반영되지 않음({fields}): 처음 보낸 요청 그대로입니다"
@@ -7915,12 +7919,32 @@
    "ko": "위 주소는 사용자에게 링크로 건네지 마세요. 페이지, 파일, 폴더를 건네려면 `hearting show <페이지|파일|폴더>`를 쓰세요."
   },
   "show.next": {
-   "en": "Give the person the lines above as they are. `hearting show --status {id}` later says whether their browser opened the page.",
-   "ko": "위 줄을 그대로 사용자에게 건네세요. 나중에 `hearting show --status {id}`가 사용자 브라우저가 열었는지 답합니다."
+   "en": "Lines for the person — pass on only what follows, as is (`hearting show --status {id}` later says whether their browser opened the page):",
+   "ko": "사용자에게 건넬 줄 — 아래만 그대로 전하세요 (사용자 브라우저가 열었는지는 나중에 `hearting show --status {id}`):"
   },
   "show.none": {
    "en": "No page has been handed over yet.",
    "ko": "아직 건넨 페이지가 없습니다."
+  },
+  "show.person.handed": {
+   "en": "“{title}” ({label}) in Cairn artifacts, under ‘건넨 것’ (handed over)",
+   "ko": "케언 산출물의 ‘건넨 것’에 있는 「{title}」 ({label})"
+  },
+  "show.person.head": {
+   "en": "Lines for the person — pass on only what follows, as is:",
+   "ko": "사용자에게 건넬 줄 — 아래만 그대로 전하세요:"
+  },
+  "show.person.now": {
+   "en": "“{title}” ({label}) in Cairn artifacts, under ‘지금 볼 것’ (to look at now)",
+   "ko": "케언 산출물의 ‘지금 볼 것’에 있는 「{title}」 ({label})"
+  },
+  "show.person.there": {
+   "en": "“{title}” ({label}) in Cairn artifacts",
+   "ko": "케언 산출물에 있는 「{title}」 ({label})"
+  },
+  "show.person.withheld": {
+   "en": "Not for the person (for the agent):",
+   "ko": "사용자에게 건네지 않는 줄 (에이전트 확인용):"
   },
   "show.port_moved": {
    "en": "Port {old} is held by another account or program; the server now uses {new}, recorded in {config} and kept from now on.",

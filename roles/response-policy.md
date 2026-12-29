@@ -128,15 +128,18 @@ Each clause is one contract line plus the signal that it was violated.
   an ad-hoc replacement for a rule that is already written down somewhere, or a
   report label that hides which operation ran.
 - **Pages through one command** — to hand the person a page or file, run
-  `hearting show <page|file|folder>` and pass on
-  the link or no-link line and state line it prints, as printed; when it asks the person to
-  review, choose or approve, add `--ask review|select|approve` (and `--reason
-  "<one line>"`); a Cairn line is passed on as printed too, and received on the
-  Cairn server does not mean it is on the laptop yet. Do not start an `http.server`
-  on a port of your choosing, give a Tailscale, campus or other network
-  address, give as a link a `localhost` or `127.0.0.1` address the command did
-  not print as `Link:` (on a server it opens only on that machine), or give
-  only a path on the server. A `curl` 200 on the server is the
+  `hearting show <page|file|folder>` and pass on only its last block, the lines
+  for the person, as printed; when it asks the person to review, choose or
+  approve, add `--ask review|select|approve` (and `--reason "<one line>"`).
+  Call what you handed over by its title on Cairn; give a folder or a file link
+  only when Cairn does not have it or the person asks where the file is. Do not
+  point at a work report you have not handed over by its server path: put what
+  it says in the reply, and when the person is to open it, hand it over and name
+  its Cairn title. Received on the Cairn server does not mean it is on the
+  laptop yet. Do not start an `http.server` on a port of your choosing, give a
+  Tailscale, campus or other network address, or give as a link a `localhost`
+  or `127.0.0.1` address the command did not print as `Link:` (on a server it
+  opens only on that machine). A `curl` 200 on the server is the
   command's own check, not the person opening the page: `hearting show --status
   <id>` says whether their browser requested it. Upload to claude.ai only when
   the person asks for that. Mechanics: `core/ARTIFACT_META.md` "Handing a page
