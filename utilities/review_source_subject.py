@@ -6,6 +6,7 @@ publication identity live in a separate immutable binding beside jobs.log.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import contextvars
 import hashlib
@@ -424,6 +425,18 @@ def _read_regular(path: Path) -> tuple[bytes, tuple[int, ...]]:
     return b"".join(chunks), _stat_key(after)
 
 
+def _digest_regular(root: Path, relative: str) -> tuple[str, tuple[int, ...]]:
+    data, observed = _read_regular(_safe_checkout_path(root, relative))
+    return _sha(data), observed
+
+
+def _digest_ahead(root: Path, relative: str) -> tuple[str | None, tuple[int, ...] | None]:
+    try:
+        return _digest_regular(root, relative)
+    except (OSError, SourceSubjectError):
+        return None, None   # `_snapshot_once` looks at this path itself and names what is wrong
+
+
 # What one settlement holds: ``sources`` (root, scopes) -> (subject, snapshots, trusted) of a tree
 # read in full, and ``gates``, the passing `terminal_gate_observation` rows. None outside one.
 _HELD = contextvars.ContextVar("settlement_held_observations", default=None)
@@ -477,7 +490,11 @@ def _snapshot_once(root: Path, scopes: tuple[str, ...], snapshots: list,
     source_paths = {relative for relative in paths if _candidate(relative, scopes)}
     manifest: list[dict] = []
     observations: list[tuple[Path, tuple[int, ...] | None]] = []
-    for relative in sorted(source_paths, key=os.fsencode):
+    ordered = sorted(source_paths, key=os.fsencode)
+    # Opening one file at a time is most of a read over NFS, so eight are opened together.
+    with ThreadPoolExecutor(8) as readers:
+        ahead = list(readers.map(lambda relative: _digest_ahead(root, relative), ordered))
+    for relative, (digest, observed) in zip(ordered, ahead):
         path = _safe_checkout_path(root, relative)
         index_mode, index_oid = staged.get(relative, (0, ""))
         try:
@@ -507,9 +524,10 @@ def _snapshot_once(root: Path, scopes: tuple[str, ...], snapshots: list,
                              "gitlink_oid": index_oid, "content_sha256": nested_digest})
             observations.append((path, _stat_key(info)))
         elif stat.S_ISREG(info.st_mode):
-            data, observed = _read_regular(path)
+            if observed != _stat_key(info):
+                digest, observed = _digest_regular(root, relative)
             manifest.append({"path": relative, "kind": "file", "mode": mode,
-                             "content_sha256": _sha(data)})
+                             "content_sha256": digest})
             observations.append((path, observed))
         else:
             raise SourceSubjectError("review-source-file-kind-unsupported", relative)
