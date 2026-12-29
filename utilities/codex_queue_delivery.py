@@ -955,6 +955,12 @@ def _observe_peer_message(path, thread_id, client_message_id, *, timeout,
             state_db.close()
 
 
+def native_history_unknown(path: Path, thread_id: str, client_message_id: str, *,
+                           timeout: float = 5.0) -> bool:
+    """Whether the history cannot say now if this message was read (neither found nor absent)."""
+    return _observe_peer_message(path, thread_id, client_message_id, timeout=timeout).status == "unknown"
+
+
 def received_texts(path: Path, thread_id: str, delivery_id: str) -> list[str]:
     """The texts of this thread's own user messages that Hearting queued and that name ``delivery_id``. Another
     process asks this read-only; a store that cannot be read shows none."""

@@ -3597,6 +3597,27 @@ class HandedOnQueueTest(unittest.TestCase):
         self.assertEqual(self.observer()["status"], "accepted")
         self.assertEqual((self.got(), self.state()), ((1, 0), "acked"))
 
+    def test_a_restarted_courier_does_not_queue_again_what_it_cannot_see_was_read(self):
+        """Each update starts the couriers again; the history of a busy thread, or of a Codex home others can
+        write, answered none of them, and the session read every open completion once more per restart."""
+        self.observer()
+        self.reads(self.OLD)
+        queue = self.module.codex_queue_delivery
+        with mock.patch.object(queue, "_known_consumed", lambda *_a, **_k: None), \
+             mock.patch.object(queue, "native_history_unknown", lambda *_a, **_k: True, create=True):
+            self.observer(), self.observer()
+        self.assertEqual((self.got(), self.state() != "acked"), ((1, 0), True))
+        self.assertEqual(self.observer()["status"], "accepted", "readable again")
+        self.assertEqual((self.got(), self.state()), ((1, 0), "acked"))
+
+    def test_a_restarted_courier_queues_again_what_a_readable_history_does_not_show(self):
+        self.observer()
+        self.queue[self.OLD] = []
+        with mock.patch.object(self.module.codex_queue_delivery, "native_history_unknown",
+                               lambda *_a, **_k: False, create=True):
+            self.observer()
+        self.assertEqual(self.got(), (1, 0))
+
     def test_the_same_courier_moves_the_item_it_queued_itself(self):
         real, passes = self.module._native_queue_delivery_once, []
 

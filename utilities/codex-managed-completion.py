@@ -1217,6 +1217,7 @@ _PRIOR_SUCCESS_FOLLOWUP = codex_queue_delivery._PRIOR_SUCCESS_FOLLOWUP
 _SHIPPED_SUCCESS_FOLLOWUP_START = codex_queue_delivery._SHIPPED_SUCCESS_FOLLOWUP_START
 _LEGACY_HISTORY_MISMATCH = {"queue-peer-history-mismatch", "queue-peer-history-conflict",
                             "queue-peer-pending-mismatch"}
+_QUEUE_ACCEPTED_SOURCE = "codex-native-queue-accepted"  # ``record_send`` of an item this queue took
 _IMMEDIATE_RECEIPT_KINDS = {"human-gate", "supervision", "notice"}
 QUEUE_BODY_LIMIT = 15 * 1024  # codex_queue_delivery refuses a message over 16 KiB
 
@@ -1517,6 +1518,19 @@ def _native_queue_delivery_once(
                             }, earlier
             raise
 
+    def accepted_out_of_sight(unit_records: list[dict]) -> bool:
+        """Whether an earlier courier's send was accepted here and the history cannot say what became of it.
+
+        A courier that starts again (an update, a time budget) knows nothing of the one before it.
+        Its record does. The history is unreadable while the thread writes, or always where others
+        can write the Codex home; adding the item again then makes the session read one completion
+        once more for every restart. A readable history that does not show the item still sends it."""
+        if target != args.thread_id or any(
+                (record.get(pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}).get("last_send_source")
+                != _QUEUE_ACCEPTED_SOURCE for record in unit_records):
+            return False
+        return codex_queue_delivery.native_history_unknown(path, target, unit_client_id, timeout=5.0)
+
     def deliver_unit(unit_records: list[dict], bodies: list[str]) -> dict[str, Any]:
         nonlocal retry_failure
         unit_ids = [record["delivery_id"] for record in unit_records]
@@ -1524,7 +1538,7 @@ def _native_queue_delivery_once(
         body = bodies[0]
         send_observed = False
         # What an earlier holder's thread read, or still had unread, `keep_claim` settled or took back.
-        if allow_enqueue:
+        if allow_enqueue and not accepted_out_of_sight(unit_records):
             result, body = send_unit(unit_records, bodies)
             send_observed = (result.get("status") == "queued"
                              and not result.get("already_pending"))
@@ -1595,7 +1609,7 @@ def _native_queue_delivery_once(
                 try:
                     pending_delivery.record_send(
                         root, args.thread_id, delivery_id,
-                        source="codex-native-queue-accepted", event_id=unit_client_id)
+                        source=_QUEUE_ACCEPTED_SOURCE, event_id=unit_client_id)
                 except (pending_delivery.PendingDeliveryError, OSError):
                     pass  # Timestamp evidence is advisory and never changes delivery acceptance.
         for delivery_id in unit_ids:
