@@ -675,27 +675,18 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
         self.close_the_old_window_by_hand("b" * 32)
 
     def test_unconfirmed_states_say_to_close_the_old_window_by_hand(self):
-        for reason, broken in (
-                ("handoff-context-unreadable",
-                 lambda: mock.patch.object(self.runner.st, "_native_address_status", return_value="conflict")),
-                ("handoff-original-lifetime-unavailable",
-                 lambda: mock.patch.object(self.steward, "_handoff_lifetime_valid", return_value=False))):
-            with self.subTest(reason=reason):
-                self.foregrounds[11] = "101"
-                self.processes.add(11)
-                self.source("old-" + reason, "next-" + reason)
-                ref = ("c" if reason.endswith("unreadable") else "d") * 32
-                self.card_then_handoff(ref, "card")
-                with broken():
-                    lines, accepted = self.accept_ref(ref)
-                self.assert_held(lines, accepted, reason, self.CLOSE)
-                self.close_the_old_window_by_hand(ref)
+        reason = "handoff-context-unreadable"
+        self.source("old-" + reason, "next-" + reason)
+        self.card_then_handoff("c" * 32, "card")
+        with mock.patch.object(self.runner.st, "_native_address_status", return_value="conflict"):
+            lines, accepted = self.accept_ref("c" * 32)
+        self.assert_held(lines, accepted, reason, self.CLOSE)
+        self.close_the_old_window_by_hand("c" * 32)
 
     def test_only_waits_that_clear_by_themselves_promise_the_exit_in_both_languages(self):
         held = {"handoff-context-history-pending": "redo", "handoff-context-history-expired": "redo",
                 "handoff-context-original-changed": "redo", "handoff-context-input-unobserved": "close",
-                "handoff-context-unreadable": "close", "handoff-physical-endpoint-unavailable": "close",
-                "handoff-original-lifetime-unavailable": "close"}
+                "handoff-context-unreadable": "close", "handoff-physical-endpoint-unavailable": "close"}
         self.assertEqual(set(held), self.runner._HANDOFF_HELD)
         for language, promise, actions in (
                 ("Korean", "저절로", {"redo": self.REDO, "close": self.CLOSE}),
@@ -709,7 +700,8 @@ class NamedHandoffTest(same_seat.without_its_tests(same_seat.base.SupervisedHand
                             line = self.runner._seat_taken_line(state, reason, self.steward)
                             self.assertIn(actions[action], line)
                             self.assertNotIn(promise, line)
-                for reason in ("handoff-context-carrying", "handoff-context-transfer-pending", "draft"):
+                for reason in ("handoff-context-carrying", "handoff-context-transfer-pending", "draft",
+                               "handoff-original-lifetime-unavailable"):  # read again on every later look
                     with self.subTest(language=language, reason=reason):
                         self.assertIn(promise, self.runner._seat_taken_line("waiting", reason, self.steward))
 

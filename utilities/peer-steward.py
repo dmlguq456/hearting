@@ -93,7 +93,7 @@ from peer_steward_base import (  # noqa: F401
     _PROMPT_BARE_TAG_ADDRESS, _prompt_collapse_rows, _prompt_fleet_tag, _PROMPT_HARNESSES,
     _prompt_inventory_fields, _prompt_inventory_panes, _prompt_listed_session_id,
     _prompt_message_kind, _PROMPT_TAG_ADDRESS, _retained_tui_selection, _RETIRE_ACTIONS,
-    _retire_background_dialog_lines, _retire_booked_foreground, _retire_predecessor,
+    _process_born_after, _retire_background_dialog_lines, _retire_booked_foreground, _retire_predecessor,
     _retire_process_record, _RETIRE_SECONDS, _retire_shell_returned, _retire_subject_state,
     _retire_zombie_matches, _screen_lines, _seat_successor_lock, _seat_successor_path,
     _session_registry, _source_before_acceptance, _start_request_key, _start_stderr_code,
@@ -2812,6 +2812,79 @@ def _retire_request_identity(ident, foreground):
     return exact
 
 
+def _read_window_identity(ident, *, info=None):
+    """The identity a handoff or a retire books for the window ``ident`` names, as it reads now.
+
+    ``foreground`` is None when that window's process could not be proved."""
+    return _retire_request_identity(
+        ident, _retire_foreground(ident["pane"], ident["harness"], strict=False, info=info))
+
+
+def _window_listed(pane, server):
+    """Whether its own server lists ``pane`` now; None unless that whole list was read."""
+    if terminal_surface.is_tmux_pane(pane):
+        tmux = _tmux_surface(pane)
+        return tmux.listed(pane) if tmux is not None else None
+    import peer_address
+    if _PEER_NAMESPACE and peer_address.herdr_namespace(
+            _herdr_env_for_server(server), server) != os.path.realpath(_PEER_NAMESPACE):
+        return None  # the list this process reads is another Herdr's
+    census = herdr_observation.pane_census(session=server)
+    if herdr_observation.confirms_absence(census, pane, endpoint=server):
+        return False
+    return True if census is not None and any(row.get("pane_id") == pane for row in census.panes) else None
+
+
+def _reread_window(identity, since):
+    """Look again at a window that was booked at ``since`` without its process: ``(state, exact)``.
+
+    ``same``: the booked session is in it, in a process that was already there at ``since``;
+    ``exact`` is the identity the booking would have read. ``gone``: a whole window list lacks it,
+    the agent in it started later, or only its shell is left and the session is proven ended.
+    ``unknown``: anything else, such as an unread list or another conversation in the old process."""
+    global _HERDR_SESSION
+    pane, harness, sid = (identity.get(key) for key in ("pane", "harness", "session_id"))
+    if not isinstance(pane, str) or pane in {"", "-"}:
+        return "unknown", None
+    server = identity.get("server") or "default"
+    old_server = _HERDR_SESSION
+    _HERDR_SESSION = None if server == "default" else server
+    try:
+        listed = _window_listed(pane, server)
+        if not listed:
+            return ("unknown" if listed is None else "gone"), None
+        observed = _retire_target(pane)
+        state, now, _code, unavailable = observed
+        named = peer_message.usable_session_id(sid)
+        if state == "agent-not-found":
+            return ("gone" if named and _session_ended(harness, sid) else "unknown"), None
+        if unavailable or now.get("pane") != pane:
+            return "unknown", None
+        held = _retire_foreground(pane, now["harness"], strict=False)
+        later = _process_born_after(held["start"], since) if _handoff_lifetime_valid(held) else None
+        if later:
+            return "gone", None
+        if later is None or now["harness"] != harness:
+            return "unknown", None
+        info = None
+        if named:
+            current, _reason = _prompt_current_candidate(
+                pane, expected_harness=harness, expected_sid=sid, require_process_session=True,
+                target_observation=observed)
+            if current is None or current["_native_session_id"] != sid:
+                return "unknown", None
+            now, info = dict(current["_identity"], session_id=sid), current["_pane_info"]
+        elif now["session_id"] != sid:
+            return "unknown", None
+        exact = _read_window_identity(now, info=info)
+        found = exact["foreground"]
+        if not _handoff_lifetime_valid(found) or (found["pid"], found["start"]) != (held["pid"], held["start"]):
+            return "unknown", None
+        return "same", exact
+    finally:
+        _HERDR_SESSION = old_server
+
+
 def _complete_gone_retire(store, duty):
     handover = _retire_handover(duty)
     phase = (duty.get("observation") or {}).get("phase", "waiting")
@@ -3061,29 +3134,59 @@ def _unbound_retire_requester_matches(duty, requester):
             and saved.get("pane") in (None, "", "-", requester.get("pane")))
 
 
-def _settle_closed_unbound_retire(store, duty, requester):
-    if not _unbound_retire_requester_matches(duty, requester):
-        return False
-    already = duty.get("state") == "cancelled" and duty.get("result") == "target-closed-unproven"
-    if not already:
-        identity = (duty.get("intent") or {}).get("identity") or {}
-        pane, server = identity.get("pane"), identity.get("server")
-        if not pane or terminal_surface.is_tmux_pane(pane) or server != requester.get("server"):
-            return False
-        census = herdr_observation.pane_census(session=server)
-        if not herdr_observation.confirms_absence(census, pane, endpoint=server):
-            return False
-        settled = store.update(duty["id"], state="cancelled", result="target-closed-unproven",
+def _reread_unbound_retire(store, duty, requester=None):
+    """Look again at the window of an unsent retire booked without its process; the duty as it now stands.
+
+    The process found there is what the request then closes. A window that is gone settles it
+    (``cancelled``) without claiming a normal exit. ``requester`` is the session asking in a command,
+    which looks only for its own request; the runner looks for every one it keeps."""
+    duty = store.get(duty["id"]) or duty
+    identity = (duty.get("intent") or {}).get("identity") or {}
+    if requester is not None and (not _unbound_retire_requester_matches(duty, requester)
+                                  or identity.get("server") != requester.get("server")):
+        return duty
+    if duty.get("state") != "cancelled":
+        if (_retire_booked_foreground(duty) is not None
+                or (duty.get("observation") or {}).get("phase", "waiting") != "waiting"):
+            return duty
+        pane = identity.get("pane")
+        state, exact = _reread_window(identity, duty.get("accepted_at"))
+        if state == "same":
+            with _retire_source_lock(identity):
+                return _bind_unbound_retire(store, duty, exact)
+        if state != "gone":
+            return duty
+        duty = store.update(duty["id"], state="cancelled", result="target-closed-unproven",
             delivery="not-required", cleanup="complete", expected_phases={"waiting"},
             observation={"phase": "cancelled", "reason": "target-closed-unproven"})
-        if settled.get("state") != "cancelled" or settled.get("result") != "target-closed-unproven":
-            return False
+        if duty.get("result") != "target-closed-unproven":
+            return duty
         _record(to_harness=identity.get("harness"), to_name=identity.get("name"), kind="notice",
                 to_session_id=identity.get("session_id"), to_pane=pane,
                 summary_text="[retire] request settled; native exit unproven",
                 receipt="target-closed-unproven", status="failed")
+    elif duty.get("result") != "target-closed-unproven":
+        return duty
     print(f"retired=false reason=target-closed-unproven request_id={duty['id']}")
-    return True
+    return duty
+
+
+def _bind_unbound_retire(store, duty, exact):
+    """Give ``duty`` the process in ``exact``, unless another open request already closes that one."""
+    foreground = exact.get("foreground")
+    if (_retire_booked_foreground(duty) is not None or not _handoff_lifetime_valid(foreground)
+            or any(row["id"] != duty["id"] and _same_retire_source(row["intent"]["identity"], exact)
+                   and row["intent"]["identity"].get("foreground") == foreground
+                   for row in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"}))):
+        return duty
+    return store.bind_retire_lifetime(duty["id"], foreground) or duty
+
+
+def _booked_unbound(duty):
+    """Whether this retire was booked without its window's process, found since or not: its id says so."""
+    intent = duty["intent"]
+    return duty["id"] == peer_obligations.stable_duty_id(
+        "retire", {**intent["identity"], "foreground": None}, intent.get("retry_of") or intent.get("target"))
 
 
 def _retire_source_lock(identity, *, wait=None):
@@ -3167,6 +3270,7 @@ def _bind_existing_handoff_retire(store, exact, requester, ref, *, replace=False
     duty = _matching_handoff_retire(store, exact, requester)
     if not duty or not ref or duty.get("state") == "complete":
         return duty
+    duty = _bind_unbound_retire(store, duty, exact)
     previous_ref = duty["intent"].get("handoff_ref")
     if previous_ref and (previous_ref == ref or not replace or not _handoff_retire_deferral(duty)):
         return duty
@@ -3193,7 +3297,9 @@ def _retire_request(target, exact, *, requester=None, handoff_ref=None):
     retry_of = None
     # Cancellation is history, not an outstanding exit claim. Derive the next
     # id from that history so repeated requests still converge on one duty.
-    while duty is not None and duty.get("state") == "cancelled":
+    # An id without a process names no lifetime either: a finished one is history as well.
+    while duty is not None and (duty.get("state") == "cancelled"
+                                or duty.get("state") == "complete" and exact.get("foreground") is None):
         retry_of = duty_id
         duty_id = peer_obligations.stable_duty_id("retire", exact, retry_of)
         duty = store.get(duty_id)
@@ -3203,16 +3309,21 @@ def _retire_request(target, exact, *, requester=None, handoff_ref=None):
             requester = {"session_id": own_sid, "harness": own_harness,
                          "pane": _caller_pane(), "server": _HERDR_SESSION or "default"}
             # The same accepted handoff may have been booked using a pane
-            # address while this ordinary retry used its display name.
-            handoffs = [row for row in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"})
-                        if row["intent"].get("handoff_ref")
-                        and _same_retire_source(row["intent"]["identity"], exact)
-                        and row["intent"]["identity"].get("foreground") == exact.get("foreground")
-                        and _retire_requester_matches(row, requester)]
-            if handoffs:
-                if len(handoffs) != 1:
-                    raise ValueError("handoff-retire-requester-conflict")
-                return store, handoffs[0]
+            # address while this ordinary retry used its display name; a request
+            # booked before its window's process could be read has another id too.
+            booked = [row for row in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"})
+                      if _same_retire_source(row["intent"]["identity"], exact)
+                      and (row["intent"].get("handoff_ref") or _booked_unbound(row))
+                      and _retire_booked_foreground(row) in (exact.get("foreground"), None)
+                      and _retire_requester_matches(row, requester)]
+            if len([row for row in booked if row["intent"].get("handoff_ref")
+                    and _retire_booked_foreground(row) is not None]) > 1:
+                raise ValueError("handoff-retire-requester-conflict")
+            if booked:
+                # Several can wait unread under different addresses: one closes the window, the rest settle on it.
+                chosen = min(booked, key=lambda row: (_retire_booked_foreground(row) is None,
+                                                      not row["intent"].get("handoff_ref"), row["id"]))
+                return store, _bind_unbound_retire(store, chosen, exact)
         intent = {"target": target, "requester": requester}
         if handoff_ref:
             intent["handoff_ref"] = handoff_ref
@@ -3484,9 +3595,11 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
         return
     if duty.get("state") == "cancelled":
         return
-    if (phase == "waiting" and _settle_closed_unbound_retire(
-            store, duty, (duty.get("intent") or {}).get("requester") or {})):
-        return
+    if phase == "waiting" and _retire_booked_foreground(duty) is None:
+        duty = _reread_unbound_retire(store, duty)
+        if duty.get("state") == "cancelled":
+            return
+        ident = dict(duty["intent"]["identity"])
     if phase == "shell-returned":
         foreground = observation.get("foreground") or {}
         if foreground:
@@ -3592,6 +3705,7 @@ _RETIRE_WAITS = {
     "draft": "draft", "draft-unknown": "draft-unknown",
     "form-open": "form", "native-trust-wait": "form",
     "foreground-unverified": "foreground", "pane-identity-unverified": "foreground",
+    "foreground-unread": "unread",
     "foreground-changed": "changed", "target-changed": "changed", "shell-changed": "changed",
     "screen-unavailable": "screen", "shell-screen-large": "screen", "shell-editor-open": "screen",
     "shell-no-answer": "screen", "shell-host-outdated": "screen",
@@ -3680,6 +3794,8 @@ def _finish_retire(store, duty, target, ident, reason, retired=False, handover=N
             status="sent" if retired else "unknown" if pending else "failed")
     work_reasons = {work_reason for _, _, work_reason in blockers}
     wait_reason = next(iter(work_reasons)) if len(work_reasons) == 1 else reason
+    if reason == "foreground-unverified" and duty and _retire_booked_foreground(duty) is None:
+        wait_reason = "foreground-unread"  # the runner reads that window again on every pass
     print(f"retired={str(retired).lower()} reason={reason} agent={ident['harness']} "
           f"name={ident['name']} pane={ident['pane']}{tail}"
           + (f" pending=true request_id={duty_id}" if pending and duty_id else "")
@@ -3742,7 +3858,8 @@ def cmd_retire(args):
                 return 0
             if _retire_subject_state(saved) == "gone" and _complete_gone_retire(store, saved):
                 return 0
-            if _settle_closed_unbound_retire(store, saved, current_requester):
+            settled = _reread_unbound_retire(store, saved, current_requester)
+            if settled.get("state") == "cancelled" and settled.get("result") == "target-closed-unproven":
                 return 0
         return finish(reason or "pane-unverified")
     pane, harness = ident["pane"], ident["harness"]
@@ -3763,8 +3880,7 @@ def cmd_retire(args):
     if duty is None:
         if getattr(args, "_resume_request_id", None):
             return finish("retire-obligation-missing", pending=True)
-        foreground = _retire_foreground(pane, harness, strict=False)
-        exact = _retire_request_identity(ident, foreground)
+        exact = _read_window_identity(ident)
         with _retire_source_lock(exact):
             store, duty = _retire_request(target, exact)
         duty_id = duty["id"]

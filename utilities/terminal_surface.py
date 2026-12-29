@@ -944,6 +944,12 @@ class TmuxSurface:
                  if line.strip()]
         return bool(lines) and _PROMPT_LINE.search(lines[-1]) is not None
 
+    def listed(self, pane):
+        """Whether this server lists ``pane`` now; None when it does not answer for it."""
+        target = self._target(pane)
+        rows = self._rows(1, "list-panes", "-a", "-F", "#{pane_id}") if target else None
+        return None if rows is None else [target] in rows
+
     def _created(self, out, avoid):
         pane = (out or "").strip()
         return pane if pane and pane != avoid else None

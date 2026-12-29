@@ -3169,8 +3169,8 @@ acceptance and native receipt are not a completed check. A harness whose transpo
 unconfirmed stays unconfirmed. `steward check` shows only the caller's own
 `role_targets` (one winner per target) and uses only existing observations (herdr
 state, liveness, undelivered messages and notices): a live PID alone is not health and
-an unobserved session is not declared dead. It also matches waiting targets against
-remaining work from existing sources only — the holder repository's open records
+an unobserved session is not declared dead. It also shows remaining work from existing
+sources only — the holder repository's open records
 (`fleet.session_work.observe`, the repo page's work source, kept only when the shared
 `memory.open_stage` classification calls them open; a record awaiting a user decision is
 shown as one to raise with the user, not one to assign; a record handed off — every route
@@ -3181,9 +3181,14 @@ the memory write names its writer — is that session's, not the holder's, unles
 took over from it through a confirmed `/clear` or handover, or the writer is proven ended
 with no successor), peer requests still queued for
 delivery to the holder or a live target (an ended target's undeliverable rows are left
-out) — and prints each as a `next=` action (for example
-`next=[e7] waiting 42 min · #1425 review → assign now`); the wait time comes from the
-duty's own earlier observations, restarted from the later observation when the
+out) — and prints each as a `next=` action. For example,
+`next=open: #1425 review → one-off: start a route · ongoing duty: give it to a waiting window ([e7] 42 min)`.
+These are conditional options, not a classification from the title or an assignment: a
+one-off starts on the steward's route, while an ongoing duty can be given to an eligible
+waiting window. Targets with a queued delivery or their own running route are not offered;
+each eligible window appears at most once, longest waiting first. Without an eligible
+window, only the one-off option appears. Waiting windows remain in the separate status.
+The wait time comes from the duty's own earlier observations, restarted from the later observation when the
 target's last turn changed between observations. `changes=none` does not mean nothing remains: while
 any next action exists the request names those actions (`assign-next`) and leaves release
 or stop advice out; it repeats each interval while a target is live and unfinished and is
@@ -3482,7 +3487,17 @@ when it was requested, including before a pane has a session. Reconnection
 compares that original lifetime before sending input. A proven-dead or reused
 agent PID completes the obligation as `target-already-gone`, without input,
 pane closure or handover to a later process in the same pane. Unreadable birth
-evidence remains unknown; a later observation cannot supply a missing original.
+evidence remains unknown. A handoff or retire booked while that process could not
+be read looks at the window again at the acceptance and on each runner pass: only
+the same session in the same pane, in a process already running at the booking,
+supplies the missing lifetime, and the exit then goes through every ordinary check.
+The sealed card stays as sent; the lifetime found later is kept with its acceptance.
+When a whole window list lacks that pane, its agent started after the booking, or
+only its shell is left and the session is proven ended, the handoff ends: inputs
+saved after the card go to the successor first, and the old window gets nothing. An
+unread list, or another conversation in the old process, keeps it waiting. The send
+and the acceptance say when a window is being read again (`old_window=rechecking` on
+the send's line) and when only a person can close it (`old_window=by-hand`).
 The booked requester receives one result line for this end as for a normal exit.
 While a retire waits, the duty records the reason, rewritten only when it changes,
 and closing as already gone keeps it. A wait on a handoff card that the retiring
@@ -4349,9 +4364,9 @@ while a stop after a sent key keeps the exit requested with the keys sent. A nat
 that proves a session the attachment does not name stays unverified. A returned shell and
 the original native lifetime's exit still govern cleanup, independently of
 wrapper process names or foreground process counts.
-An owned retire request without a recorded native lifetime can settle as
-`target-closed-unproven` when a complete observation of its original Herdr
-endpoint confirms the pane is absent. This cancels only that unsent request;
+An unsent retire request still without a recorded native lifetime settles as
+`target-closed-unproven` when that same look finds its window gone on its original
+endpoint. This cancels only that unsent request;
 it establishes neither normal native exit nor handover and keeps the original
 target without selecting a replacement. The requester and failed evidence remain recorded.
 For Claude and OpenCode peers outside the session shell, `peer-steward.py prompt`

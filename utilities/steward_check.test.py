@@ -734,6 +734,55 @@ class StewardCheckUnresolvedTest(CheckBase):
 class StewardCheckRemainingWorkTest(CheckBase):
     """Remaining work turns a quiet check into concrete next actions, never a release."""
 
+    def test_manual_and_periodic_actions_agree_after_42_minutes_waiting(self):
+        self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0,
+                     "open_work": ["#1425 review"]}
+        self.register()
+        observation = dict(self.obs())
+        observation["waiting_since"] = {"sid-e7": T0 + INTERVAL - 42 * 60}
+        self.store.update(self.duty()["id"], observation=observation)
+        self.step(T0 + INTERVAL)
+        sent = self.notice()
+        expected = ("open: #1425 review → one-off: start a route · ongoing duty: "
+                    "give it to a waiting window ([e7] 42 min)")
+        self.assertEqual(sent["required_action"], "assign-next")
+        self.assertIn(expected, sent["text"])
+        manual = self.check(T0 + INTERVAL)
+        self.assertIn("next=" + expected + "\n", manual)
+        self.assertEqual(manual.count("next=open: #1425 review"), 1)
+
+    def test_periodic_check_reminder_includes_both_work_paths(self):
+        self.seen = {"targets": [target("e7", state="working")], "pending_messages": 0,
+                     "open_work": []}
+        self.register()
+        self.step(T0 + INTERVAL)
+        sent = self.notice()
+        self.assertEqual(sent["required_action"], "run-steward-check")
+        self.assertIn("Start a route for one-off work", sent["text"])
+        self.assertIn("give ongoing duties to waiting windows", sent["text"])
+        self.assertNotIn("assign open work to waiting targets", sent["text"])
+        self.assertIn("does not mean nothing remains", sent["text"])
+
+    def test_open_work_options_use_each_eligible_window_once_in_wait_order(self):
+        targets = [target("new", state="idle"), target("old", state="idle"),
+                   dict(target("busy", state="idle"), route_running=True),
+                   dict(target("queued", state="idle"), owed=1)]
+        seen = {"targets": targets, "pending_messages": 0,
+                "open_work": ["one", "two", "three"]}
+        actions = SC.next_actions(seen, {"sid-old": T0 - 7200, "sid-new": T0 - 60}, T0)
+        self.assertEqual(actions, [
+            "open: one → one-off: start a route · ongoing duty: give it to a waiting window ([old] 120 min)",
+            "open: two → one-off: start a route · ongoing duty: give it to a waiting window ([new] 1 min)",
+            "open: three → one-off: start a route",
+        ])
+
+    def test_headline_truncation_and_conditional_options_do_not_depend_on_title(self):
+        headline = "x" * 90
+        seen = {"targets": [target("a", state="idle")], "pending_messages": 0,
+                "open_work": [headline]}
+        self.assertEqual(SC.next_actions(seen, {}, T0), [
+            f"open: {'x' * 69}… → one-off: start a route · ongoing duty: give it to a waiting window ([a])"])
+
     def assert_no_stop_advice(self, text):
         for phrase in ("start no new work", "Start no new work", "steward off"):
             self.assertNotIn(phrase, text)
@@ -748,7 +797,7 @@ class StewardCheckRemainingWorkTest(CheckBase):
         self.step(T0 + 60 + INTERVAL)
         sent = self.notice()
         self.assertEqual(sent["required_action"], "assign-next")
-        self.assertIn("[e7] waiting 120 min · #1425 review → assign now", sent["text"])
+        self.assertIn("open: #1425 review → one-off: start a route · ongoing duty: give it to a waiting window ([e7] 120 min)", sent["text"])
         self.assert_no_stop_advice(sent["text"])
         self.assertLessEqual(len(sent["text"]), session_notice.MAX_TEXT)
 
@@ -758,7 +807,7 @@ class StewardCheckRemainingWorkTest(CheckBase):
         self.step(T0 + INTERVAL)
         sent = self.notice()
         self.assertEqual(sent["required_action"], "assign-next")
-        self.assertIn("open: fix steward wording → assign or do now", sent["text"])
+        self.assertIn("open: fix steward wording → one-off: start a route", sent["text"])
         self.assert_no_stop_advice(sent["text"])
 
     def test_finished_targets_with_open_work_get_the_work_not_a_tidy(self):
@@ -768,7 +817,7 @@ class StewardCheckRemainingWorkTest(CheckBase):
         self.step(T0 + INTERVAL)
         sent = self.notice()
         self.assertEqual(sent["required_action"], "assign-next")
-        self.assertIn("[a] waiting · next slice → assign now", sent["text"])
+        self.assertIn("open: next slice → one-off: start a route · ongoing duty: give it to a waiting window ([a])", sent["text"])
         self.assertNotIn("[b]", sent["text"])  # an ended session gets no assignment
         self.assert_no_stop_advice(sent["text"])
 
@@ -799,7 +848,7 @@ class StewardCheckRemainingWorkTest(CheckBase):
         self.step(T0 + INTERVAL)
         sent = self.notice()
         self.assertEqual(sent["required_action"], "assign-next")
-        self.assertIn("open: next slice → assign or do now", sent["text"])
+        self.assertIn("open: next slice → one-off: start a route", sent["text"])
         self.assertNotIn("queued, not yet delivered", sent["text"])
 
     def test_remaining_work_is_sent_again_every_interval(self):
@@ -820,14 +869,14 @@ class StewardCheckRemainingWorkTest(CheckBase):
         text = self.notice()["text"]
         self.assertLessEqual(len(text), session_notice.MAX_TEXT)
         self.assertIn("more", text)
-        self.assertIn("→ assign now", text)
+        self.assertIn("→ one-off: start a route", text)
 
     def test_cmd_check_prints_next_actions_and_no_release_hint(self):
         self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0,
                      "open_work": ["#1425 review"]}
         self.register()
         out = self.check(T0 + 10)
-        self.assertIn("next=[e7] waiting · #1425 review → assign now", out)
+        self.assertIn("next=open: #1425 review → one-off: start a route · ongoing duty: give it to a waiting window ([e7])", out)
         self.assertIn("open_work=1", out)
         self.assertIn("hint=do the next actions now", out)
         self.assertNotIn("steward off", out)
@@ -836,7 +885,7 @@ class StewardCheckRemainingWorkTest(CheckBase):
         self.seen = {"targets": [], "pending_messages": 0, "open_work": ["#1425 review"]}
         self.register()
         out = self.check(T0 + 10)
-        self.assertIn("next=open: #1425 review → assign or do now", out)
+        self.assertIn("next=open: #1425 review → one-off: start a route", out)
         self.assertNotIn("steward off", out)
 
     def test_nothing_remaining_still_releases(self):
@@ -2774,7 +2823,7 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         idle session as "assign now" every interval while the recipient's routes ran it."""
         self.write_request(self.REQUEST, "partial")
         work, sent = self.request_scene(self.REQUEST_ROWS)
-        self.assertNotIn("assign now", sent["text"])
+        self.assertNotIn("백로그 묶음", sent["text"])
         self.assertNotEqual(sent["required_action"], "assign-next")
         self.assertEqual(work, [])
 
@@ -2784,7 +2833,7 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         work, sent = self.request_scene(rows)
         self.assertEqual(work, ["주인 없이 열린 일"])
         self.assertEqual(sent["required_action"], "assign-next")
-        self.assertIn("[dd] waiting · 주인 없이 열린 일 → assign now", sent["text"])
+        self.assertIn("open: 주인 없이 열린 일 → one-off: start a route · ongoing duty: give it to a waiting window ([dd])", sent["text"])
         self.assertNotIn("백로그 묶음", sent["text"])
 
     def test_a_request_whose_recipient_ended_is_open_work_again(self):
@@ -2804,7 +2853,7 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         work, sent = self.request_scene(
             self.REQUEST_ROWS, successors={"sid-steward-old": (SID, HARNESS)})
         self.assertEqual(work, [])
-        self.assertNotIn("assign now", sent["text"])
+        self.assertNotIn("백로그 묶음", sent["text"])
 
     def test_a_request_record_hands_off_only_while_open_and_sent_by_this_session(self):
         for state, requester in (("final", SID), ("cancelled", SID), ("open", "sid-other")):
@@ -2893,10 +2942,11 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
                     "role_targets": lambda *a, **k: targets, "role_flag": lambda *a, **k: flagged,
                     "_peer_message_module": lambda: None})
                 actions = SC.next_actions(seen, {}, T0)
-                assigned = [action for action in actions if "assign now" in action]
-                self.assertEqual(len(assigned), 1, actions)
-                self.assertTrue(assigned[0].startswith("[over] waiting"), actions)
-                self.assertEqual(sum(action.startswith("open: ") for action in actions), 1, actions)
+                offered = [action for action in actions if "ongoing duty:" in action]
+                self.assertEqual(len(offered), 1, actions)
+                self.assertIn("([over])", offered[0], actions)
+                self.assertNotIn("[busy]", " ".join(actions))
+                self.assertEqual(sum(action.startswith("open: ") for action in actions), 2, actions)
 
     def test_parity_register_rows_are_not_steward_work(self):
         """PR #1443 review P1: register rows stay on the Fleet screen, not in every check."""
@@ -3065,7 +3115,7 @@ class LabRegressionTest(CheckBase):
         self.assertIn("`peer-steward steward check`", receipt["text"])
 
     def test_totals_and_one_new_unknown_name_pair_with_intact_advice(self):
-        self.seen["open_work"] = [f"task {i} " + "x" * 55 for i in range(4)]
+        self.seen["open_work"] = [f"task {i} " + "x" * 30 for i in range(4)]
         groups = [dict(name=f"healthy-{i}", headline_name="best-model-" + "x" * 20,
                        unknown=0, failed=0, stagnant=0) for i in range(4)]
         groups.append(dict(name="attention-group", headline_name="missing-condition",
@@ -3079,6 +3129,21 @@ class LabRegressionTest(CheckBase):
         self.assertIn("(묶음 5개)", text)
         self.assertNotIn("외 ", text)
         self.assertNotIn("…", text)
+
+    def test_long_actions_keep_lab_totals_when_name_pair_does_not_fit(self):
+        self.seen["open_work"] = [f"task {i} " + "x" * 55 for i in range(4)]
+        groups = [dict(name=f"healthy-{i}", headline_name="best-model-" + "x" * 20,
+                       unknown=0, failed=0, stagnant=0) for i in range(4)]
+        groups.append(dict(name="attention-group", headline_name="missing-condition",
+                           unknown=12, failed=0, stagnant=0))
+        self.tick(self.labs(groups=groups))
+        text = self.record()["receipt"]["text"]
+        self.assertLessEqual(len(text), session_notice.MAX_TEXT)
+        self.assertIn("미확인 12", text)
+        self.assertIn("(묶음 5개)", text)
+        self.assertNotIn("missing-condition", text)  # whole actions take priority over the name pair
+        for work in self.seen["open_work"]:
+            self.assertIn(work, text)
 
     def test_runtime_failure_and_stagnation_display_without_waking(self):
         self.tick(self.labs())
@@ -3193,7 +3258,7 @@ class LabRegressionTest(CheckBase):
             self.assertEqual(self.tick(lab), 0)
 
     def test_healthy_name_does_not_displace_actions_but_counts_remain(self):
-        self.seen["open_work"] = [str(i) + "x" * 69 for i in range(4)]
+        self.seen["open_work"] = [str(i) + "x" * 40 for i in range(4)]
         self.tick(self.labs(groups=[dict(name="healthy" + "가" * 30, headline_name="best" + "나" * 20,
                                         unknown=0, failed=0, stagnant=0)]))
         text = self.notice()["text"]
@@ -3201,6 +3266,19 @@ class LabRegressionTest(CheckBase):
         self.assertIn("LAB: 미확인 0·이름 없음 0·실패 0·정체 0", text)
         for work in self.seen["open_work"]:
             self.assertIn(work, text)
+
+    def test_long_actions_are_omitted_whole_with_an_accurate_count(self):
+        self.seen["open_work"] = [str(i) + "x" * 69 for i in range(4)]
+        self.tick(self.labs(groups=[dict(name="healthy" + "가" * 30,
+                                        headline_name="best" + "나" * 20,
+                                        unknown=0, failed=0, stagnant=0)]))
+        text = self.notice()["text"]
+        self.assertLessEqual(len(text), session_notice.MAX_TEXT)
+        self.assertIn("LAB: 미확인 0·이름 없음 0·실패 0·정체 0", text)
+        self.assertIn("+1 more", text)
+        for work in self.seen["open_work"][:3]:
+            self.assertIn(work, text)
+        self.assertNotIn(self.seen["open_work"][3], text)
 
     def test_new_run_same_condition_and_new_unlinked_run(self):
         lab = self.labs(unknown=1, unlinked=1)
@@ -3516,10 +3594,10 @@ class StewardStreamsTest(CheckBase):
             self.check(T0)
             marks["sid-a1"] = 102
             self.step(T0 + INTERVAL)
-            self.assertIn("[b2] waiting 120 min · review", self.notice()["text"])
-            self.assertIn("next=[b2] waiting 121 min · review", self.check(T0 + INTERVAL + 60))
+            self.assertIn("open: review → one-off: start a route · ongoing duty: give it to a waiting window ([b2] 120 min)", self.notice()["text"])
+            self.assertIn("next=open: review → one-off: start a route · ongoing duty: give it to a waiting window ([b2] 121 min)", self.check(T0 + INTERVAL + 60))
             marks["sid-b2"] = 203
-            self.assertIn("next=[a1] waiting 2 min · review", self.check(T0 + INTERVAL + 120))
+            self.assertIn("next=open: review → one-off: start a route · ongoing duty: give it to a waiting window ([a1] 2 min)", self.check(T0 + INTERVAL + 120))
 
     def test_an_idle_target_waiting_on_its_own_routes_is_counted_from_the_registry(self):
         import peer_steward_native

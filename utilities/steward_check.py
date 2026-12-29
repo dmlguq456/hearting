@@ -58,8 +58,8 @@ TEXT_TIDY_AND_RELEASE = (
     "or peer request remains. Tidy those sessions through the existing tidy path, then "
     "release your own flag with `peer-steward steward off`.")
 TEXT_RUN_CHECK = (
-    "Periodic steward check is due. Run `peer-steward steward check` now and act on the "
-    "next actions it lists: assign open work to waiting targets; queued peer requests "
+    "Periodic steward check is due. Run `peer-steward steward check` now. Start a route "
+    "for one-off work; give ongoing duties to waiting windows. Queued peer requests "
     "deliver on their own. An unchanged state does not mean nothing remains.")
 TEXT_ASSIGN_NEXT = (
     "Steward check: work remains. Do these now: {actions}. Then run "
@@ -1331,9 +1331,11 @@ def _streams_tails(seen: dict, waiting_since, now) -> list[str]:
 
 
 def next_actions(observation: dict, waiting_since=None, now: float | None = None) -> list[str]:
-    """Concrete next steps: queued peer requests, waiting targets (not those waiting on their
-    own running route) paired with open work, unassigned open work, then decisions awaiting the
-    user. Empty when nothing remains."""
+    """Open work with conditional options, then decisions awaiting the user.
+
+    Each eligible waiting target is offered at most once; queued requests and reboot
+    interruptions retain their existing priority. Empty when nothing remains.
+    """
     now = _now() if now is None else now
     waiting_since = waiting_since or {}
     targets = observation["targets"]
@@ -1343,14 +1345,14 @@ def next_actions(observation: dict, waiting_since=None, now: float | None = None
                       if _waiting(t) and not _queued_for(t) and not t.get("route_running")),
                      key=lambda t: waiting_since.get(str(t.get("session_id")), now))
     actions = []
-    for target in waiting:
-        minutes = int(max(0.0, now - float(waiting_since.get(str(target.get("session_id")), now))) // 60)
-        since = f" {minutes} min" if minutes else ""
-        if not work:
-            break
-        actions.append(f"{_label(target['name'])} waiting{since} · {work.pop(0)} → assign now")
-    for headline in work:
-        actions.append(f"open: {headline} → assign or do now")
+    for index, headline in enumerate(work):
+        line = f"open: {headline} → one-off: start a route"
+        if index < len(waiting):
+            target = waiting[index]
+            minutes = int(max(0.0, now - float(waiting_since.get(str(target.get("session_id")), now))) // 60)
+            since = f" {minutes} min" if minutes else ""
+            line += f" · ongoing duty: give it to a waiting window ({_label(target['name'])}{since})"
+        actions.append(line)
     for headline in observation.get("user_decisions") or ():
         short = headline if len(headline) <= _MAX_HEADLINE else headline[:_MAX_HEADLINE - 1] + "…"
         actions.append(f"awaiting user decision: {short} → raise it to the user")

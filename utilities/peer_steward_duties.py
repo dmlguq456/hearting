@@ -699,6 +699,9 @@ def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None
                 or received > cutoff):
             continue
         context = row.get("handoff") or {}
+        if context:
+            from session_tidy_runner import handoff_as_read
+            context = handoff_as_read(row)
         if isinstance(context, dict) and context.get("capture"):
             from session_tidy import StateError, retire_handoff_capture
             accepted = row.get("acceptance") or {}

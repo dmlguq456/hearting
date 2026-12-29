@@ -7,6 +7,9 @@ above. Read documents only as needed.
 
 - Consult existing artifacts, code and memory first. When answering from
   memory alone, say so and flag uncertain specifics, even in explanations.
+- Only when the user explicitly asks to keep their case as an example, save it this turn with
+  `mem add durable personal-example` (body, `--headline`, `--topic` as literal data; see `--help`).
+  Use the current project unless that case was explicitly made global, and report the result.
 - When a personal example would help apply guidance or a capability, use the current work's
   words and known `field:` / `unit:` labels with `mem examples "<context>" --topic <label>`.
   Open a relevant title with the same context and label plus `--open <id>`; the lookup rechecks
