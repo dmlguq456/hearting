@@ -400,6 +400,37 @@ def _source_evidence_snapshot(route, node_ids):
         raise ValueError(error)
     return rows,digest,turns
 
+
+def verified_reused_dependency(route, node, dependency):
+    """Resolve a projected dependency to the producer and its current completion."""
+    from capability_route_markers import _continuation_node_projection
+    from route_lineage import begins_own_cycle
+
+    lineage = verified_route_lineage(route, observe=True)
+    for child, parent in zip(lineage, lineage[1:]):
+        if begins_own_cycle(child):
+            break
+        parent_node = next((item for item in parent["nodes"] if item["id"] == node["id"]), None)
+        if parent_node is None:
+            break
+        reused = child.get("reused_nodes") or []
+        projected = _continuation_node_projection(parent_node, reused)
+        if any(projected.get(key) != node.get(key) for key in (
+                "depends_on", "source_depends_on", "reused_dependencies", "source_contract_hash")):
+            break
+        if dependency not in (parent_node.get("depends_on") or []):
+            node = parent_node
+            continue
+        producer = next((item for item in parent["nodes"] if item["id"] == dependency), None)
+        sealed = next((item for item in reused if item.get("node_id") == dependency), None)
+        if producer is None or sealed is None:
+            break
+        current, _ = _continuation_reused_evidence(parent, producer)
+        if current == sealed:
+            return parent, producer, current
+        break
+    raise ValueError(f"continuation-reused-dependency-unverified:{dependency}")
+
 def _reused_pass_superseded(route, node_id):
     """True when the node's PASS marker is stale or unbound, or its upstream completed again.
 

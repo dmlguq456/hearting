@@ -957,6 +957,10 @@ def start_verified(registry, args, route, route_file, placeholder, *,
                 settle(registry, previous['run_id'], previous, data=data)
         from route_authority import require_resource_predecessors
         if intent_only:
+            # An inherited execution already has its reservation on the
+            # origin route. Apply its execution fence before queuing another
+            # launch on the successor, even with different evidence paths.
+            require_resource_predecessors(inherited_history, placeholder, observations=captured_compute)
             sup.require_resource_intent_predecessors([*matches, *history], placeholder)
         elif captured_compute:
             require_resource_predecessors([*matches, *history], placeholder,
@@ -991,9 +995,16 @@ def start_verified(registry, args, route, route_file, placeholder, *,
         if ledger and sup.resource_continuation_cancelled(route, ledger):
             raise ValueError("resource-parent-close-requested")
         history_pairs = sup.resource_predecessors(ledger, args.node) if ledger else []
+        inherited_history = []
         if ledger:
             known_history = {sup.resource_watch_key(armed_row) for armed_row, _ in history_pairs}
             for armed_row, row in held_history(route, jobs, args.node):
+                inherited_history.append(row)
+                # A successful preserved payload can exit while its new owner
+                # is still rechecking inputs. Keep that execution reserved for
+                # verification even when the usual live-run check has cleared.
+                if row.get("status") == "succeeded" or read_sentinel(row.get("sentinel")) == 0:
+                    raise ValueError("resource-route-body-conflict")
                 if sup.resource_watch_key(armed_row) in known_history:
                     continue
                 known_history.add(sup.resource_watch_key(armed_row))
@@ -2376,6 +2387,35 @@ def read_smoke_attestation(launch_inputs):
     if not RESOURCE_ENV.valid_execution_identity(recorded):
         raise ValueError("smoke-execution-environment-unbound")
     return data
+
+
+def current_smoke_matches_launch(row, evidence):
+    """Verify the current attestation and compare it to the launch-bound proof."""
+    from dispatch_resource_wait import supervisor
+
+    launch = row.get("launch_request") or {}
+    current = read_smoke_attestation({
+        "smoke_attestation": evidence["path"],
+        "smoke_attestation_sha256": evidence["sha256"],
+    })
+    if current is None or not launch.get("smoke_attestation_sha256"):
+        return False
+    smoke = supervisor()._load_module("resource_smoke_attestation", "tools/smoke-attestation.py")
+    smoke.verify(current)
+    manifest = launch.get("config_manifest")
+    manifest_digest = launch.get("config_manifest_sha256")
+    if (manifest or manifest_digest) and (
+            not manifest or hashlib.sha256(Path(manifest).read_bytes()).hexdigest() != manifest_digest):
+        return False
+    if evidence["sha256"] == launch["smoke_attestation_sha256"]:
+        return True
+    original = read_smoke_attestation(launch)
+    if original is None:
+        return False
+    smoke.verify(original)
+    unsigned = {"executed_at", "attestation_hash"}
+    return ({key: value for key, value in original.items() if key not in unsigned}
+            == {key: value for key, value in current.items() if key not in unsigned})
 
 
 def verify_smoke_execution_environment(attestation, command, cwd, *, environ, operation):
