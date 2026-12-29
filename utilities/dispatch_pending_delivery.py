@@ -138,6 +138,8 @@ TIMESTAMP_PROVENANCE_KEYS = frozenset({
     "last_send_event_id",
     "receive_at_utc", "receive_source", "observed_send_count", "observed_redelivery_count",
 })
+_SEND_WITHDRAWAL_PENDING = "withdrawing:"
+_SEND_WITHDRAWAL_CONFIRMED = "withdrawn:"
 COURIER_RETRY_FIELD = "courier_retry"
 COURIER_RETRY_FIELDS = frozenset({
     "schema_version", "context_digest", "failure_digest", "failure_count",
@@ -1740,7 +1742,8 @@ def ack(
 
 
 def record_send(root: Path, recipient_key: str, delivery_id: str, *, source: str,
-                event_id: str, expected_identity: dict | None = None) -> dict:
+                event_id: str, expected_identity: dict | None = None,
+                expected_timeline: dict | None = None) -> dict:
     """Record one confirmed send event, outside receipt identity and CAS state."""
     if (not isinstance(source, str) or not source or len(source) > 128
             or not isinstance(event_id, str) or not event_id or len(event_id) > 128):
@@ -1756,6 +1759,8 @@ def record_send(root: Path, recipient_key: str, delivery_id: str, *, source: str
                 value, recipient_key, delivery_id) != expected_identity:
             raise PendingDeliveryError("pending-delivery-identity-conflict", "send-identity-changed")
         old = value.get(TIMESTAMP_PROVENANCE_FIELD)
+        if expected_timeline is not None and (old or {}) != expected_timeline:
+            raise PendingDeliveryError("pending-delivery-identity-conflict", "send-evidence-changed")
         timeline = dict(old) if old is not None else _timestamp_provenance(
             materialized_source="legacy-unknown")
         if timeline.get("last_send_event_id") == event_id:
@@ -1774,6 +1779,48 @@ def record_send(root: Path, recipient_key: str, delivery_id: str, *, source: str
         updated[TIMESTAMP_PROVENANCE_FIELD] = timeline
         _write_unlocked(path, updated)
         return _public_record(updated)
+
+
+def send_withdrawal_pending(event_id: str, observed: object) -> bool:
+    return isinstance(observed, str) and observed.startswith(f"{_SEND_WITHDRAWAL_PENDING}{event_id}:")
+
+
+def record_send_withdrawal(root: Path, recipient_key: str, delivery_id: str, *,
+                           expected_identity: dict, source: str, event_id: str,
+                           queue_item_id: str, legacy_event_id: str | None = None,
+                           prepared_event: str | None = None) -> str | None:
+    """Prepare withdrawal of an exact queued item, or confirm its successful deletion."""
+    path = record_path(root, recipient_key, delivery_id)
+    with _record_reference_lock(path):
+        value = _read_unlocked(path)
+        if value is None or value["state"] not in OPEN_STATES:
+            return None
+        if received_ack_identity(value, recipient_key, delivery_id) != expected_identity:
+            raise PendingDeliveryError("pending-delivery-identity-conflict", "withdrawal-identity-changed")
+        timeline = value.get(TIMESTAMP_PROVENANCE_FIELD) or _timestamp_provenance(
+            materialized_source="legacy-unknown")
+        last_event = timeline.get("last_send_event_id")
+        same_source = timeline.get("last_send_source") == source
+        item_digest = hashlib.sha256(queue_item_id.encode("utf-8")).hexdigest()[:16]
+        item_prefix = f"{_SEND_WITHDRAWAL_PENDING}{event_id}:{item_digest}:"
+        if prepared_event is not None:
+            if not same_source or last_event != prepared_event or not prepared_event.startswith(item_prefix):
+                return None
+            next_event = _SEND_WITHDRAWAL_CONFIRMED + prepared_event.removeprefix(_SEND_WITHDRAWAL_PENDING)
+        else:
+            if same_source and str(last_event).startswith(item_prefix):
+                return last_event
+            pending_withdrawal = send_withdrawal_pending(event_id, last_event)
+            prior_withdrawal = str(last_event).startswith(f"{_SEND_WITHDRAWAL_CONFIRMED}{event_id}:")
+            if last_event is not None and not (
+                    same_source and (last_event in {event_id, legacy_event_id} or pending_withdrawal or prior_withdrawal)):
+                return None
+            # The exact queue item was observed even if its add response was lost.
+            next_event = item_prefix + secrets.token_hex(8)
+        _write_unlocked(path, {**value, TIMESTAMP_PROVENANCE_FIELD: {
+            **timeline, "last_send_source": source, "last_send_event_id": next_event,
+        }})
+        return next_event
 
 
 def received_ack_identity(record: dict, recipient_key: str, delivery_id: str) -> dict:
@@ -1961,6 +2008,23 @@ def reject_claimed(root: Path, recipient_key: str, delivery_id: str, *, claim_ow
         updated = dict(value)
         updated["state"] = "rejected"
         updated["expiry_reason"] = str(reason)[:1024] or "gateway-rejected"
+        _write_unlocked(path, updated)
+        return _public_record(updated)
+
+
+def reject_missed(root: Path, recipient_key: str, delivery_id: str, *,
+                  expected_identity: dict, reason: str) -> dict:
+    """Close an open delivery that its recipient's own conversation shows never arrived.
+
+    A carrier that holds a live claim keeps it, and a receipt that came first stands."""
+    path = record_path(root, recipient_key, delivery_id)
+    with _record_reference_lock(path):
+        value = _read_unlocked(path)
+        if value is None or received_ack_identity(value, recipient_key, delivery_id) != expected_identity:
+            raise PendingDeliveryError("pending-delivery-identity-conflict", "reject-identity-changed")
+        if value["state"] not in OPEN_STATES or (value["state"] == "claimed" and claim_is_live(value)):
+            raise PendingDeliveryError("pending-delivery-claim-refused", f"state={value['state']}")
+        updated = dict(value, state="rejected", expiry_reason=reason)
         _write_unlocked(path, updated)
         return _public_record(updated)
 

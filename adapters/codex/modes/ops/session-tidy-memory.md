@@ -103,6 +103,10 @@ only — no Markdown fence, no prose:
 
 ### What to write
 
+- Personal examples are saved immediately by the user's main conversation only when explicitly
+  requested. Never propose a `personal-example` add or turn an existing example into a rule;
+  keep an independently stated preference or correction through its ordinary path.
+
 - **Update before you add.** If an existing record already covers the point, supersede
   it with the corrected body, or `reinforce` it when it is still right and was used.
   Add a new record only for what nothing existing covers, within what is left of the

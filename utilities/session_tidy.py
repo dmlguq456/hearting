@@ -2784,9 +2784,9 @@ def take_goal_lines(body: str) -> tuple[str, list[str]]:
     return (edited, taken) if taken else (body, [])
 
 
-def _put_goal_lines(body: str, sid: str, carried: list[str]) -> str:
+def _put_goal_lines(body: str, sid: str, carried: list[str], cwd: str) -> str:
     """Put the latest goal document this session's work pointed at first in the original-goal field
-    (without one, the line the card already carried), unless the writer named that file there."""
+    (without one, this window's line the card already carried), unless the writer named that file there."""
     try:
         import goal_line
         found = goal_line.recent_goals([sid])[:goal_line.CARD_GOALS]
@@ -2794,7 +2794,8 @@ def _put_goal_lines(body: str, sid: str, carried: list[str]) -> str:
             t = _ui_translator()
             lines = [(os.path.basename(goal["path"]), goal_line.line(goal, root, t)) for goal, root in found]
         else:
-            lines = [(goal_line.written_name(line), line) for line in carried[:goal_line.CARD_GOALS]]
+            kept = goal_line.own_lines(carried, sid, cwd)[:goal_line.CARD_GOALS]
+            lines = [(goal_line.written_name(line), line) for line in kept]
 
         def edit(section):
             added = [line for name, line in lines if not any(name in said for said in section)]
@@ -2871,9 +2872,9 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
             # Save the complete incoming generation first. A failed history
             # write must leave the previous latest card intact.
             ensure_dir(history)
-            atomic_write_json(full_path, dict(card, body=_put_goal_lines(body, sid, carried)))
+            atomic_write_json(full_path, dict(card, body=_put_goal_lines(body, sid, carried, cwd)))
             card["source_history"] = str(full_path)
-        card["body"] = _put_goal_lines(bounded, sid, carried)
+        card["body"] = _put_goal_lines(bounded, sid, carried, cwd)
     _write_card_pair(seat, card, rollback_on_error=compact is not None)
     if previous:
         try:
@@ -3748,6 +3749,24 @@ def retire_handoff_capture(context: dict, *, pruned_ref=None, cancelled_ref=None
         elif pruned_ref is None and cancelled_ref is None:
             _stop_handoff_capture(seat, directory)
     return True
+
+
+def keep_recent_handoff_inputs(context: dict, capture: str) -> bool:
+    """Keep the saved inputs a closed window took after its same-seat card, as that handoff's own capture."""
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError, StateError):
+        seat = seat_from_dict(context["source_seat"])
+        directory = handoff_capture_path(seat, capture)
+        with seat_lock(seat_state_key(seat)):
+            frontier = _read_prompt_frontier(seat)
+            if frontier is None or frontier["seq"] <= context["prompt_seq"]:
+                return False
+            if not (directory / "recent-from.json").exists():
+                shutil.rmtree(directory, ignore_errors=True)  # what an interrupted copy left
+                ensure_dir(directory)
+                _seed_handoff_capture(seat, directory, frontier["seq"])
+            atomic_write_json(directory / "refs" / (capture + ".json"), capture)
+        return True
+    return False
 
 
 def publish_handoff_file(path: Path, payload: bytes) -> None:
@@ -5472,6 +5491,8 @@ def cmd_handoff(args) -> int:
             _report_named_handoff(line)
         else:
             print(line)
+            if said := runner._with_unread_window("", runner.sent_window_wait(line)):
+                print("say=" + said)
         return code
     if args.target is None:
         return _handoff_own_seat(args)

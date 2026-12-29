@@ -326,6 +326,8 @@ def _discover_session_notice_duties(store, *, read_context=None):
                         # Its fresh authority/read/write check did not hand this
                         # recoverable notice to a duty. Keep the same waiting owner.
                         observed = False
+                    elif "answer_binding" in receipt:
+                        peer_obligations.reopen_set_aside_answer(store, record)
                 except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                     observed = False
     return observed
@@ -699,6 +701,9 @@ def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None
                 or received > cutoff):
             continue
         context = row.get("handoff") or {}
+        if context:
+            from session_tidy_runner import handoff_as_read
+            context = handoff_as_read(row)
         if isinstance(context, dict) and context.get("capture"):
             from session_tidy import StateError, retire_handoff_capture
             accepted = row.get("acceptance") or {}

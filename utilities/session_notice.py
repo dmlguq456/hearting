@@ -311,11 +311,14 @@ def retain_pending(jobs, record) -> bool:
 
 
 # The one delivery end that proves the session got nothing: a courier refused the delivery it had
-# claimed before handing anything over (`keep_claim`, the only way an answer's delivery is
-# rejected). `acked` reached it; an open record (`sent-ambiguous` included) may still; `expired`
-# is an operator's recovery, which also takes a delivery a queue may already hold, so it stays
-# "sent" as before.
+# claimed before handing anything over (`keep_claim`), or the session's own conversation, read from
+# the hand-over on, does not hold it (`NOT_RECEIVED`, `peer_obligations.settle_handed_answer`).
+# `acked` reached it; an open record (`sent-ambiguous` included) may still; `expired` is an
+# operator's recovery, which also takes a delivery a queue may already hold, so it stays "sent" as
+# before.
 UNDELIVERED = frozenset({"rejected"})
+# Why an answer handed to its session's window is the person's to give again; their question says so.
+NOT_RECEIVED = "answer-not-received"
 
 
 def _ended_undelivered(record) -> bool:

@@ -106,7 +106,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `delete <id> [--force]` | User-initiated single-record deletion. Pending records require prior consumption or explicit `--force`. |
 | `graduate <id> [--to durable]` | Move a whitelisted working record to durable. |
 | `reattribute <id>` | Reassign a true orphan to the current project without deleting it. Reverse gates reject live, global, profile, or self targets. |
-| `reattribute --folder [--from <name>]… [--apply] [--json]` | List the memories stored under this folder's path names (subfolders included) that its `.claude-project-id` label should hold; `--apply` moves them. `--from` adds an old path name whose folder is not on this device (`orphans` lists them), or one the list shows as an overlap. See "Folder labels". |
+| `reattribute --folder [--from <name>]… [--apply] [--json]` | List the memories stored under this folder's path names (subfolders included) that its `.claude-project-id` label should hold; `--apply` moves them. `--from` adds an old path name whose folder is not on this device (`orphans` lists them), an overlap, or an explicitly named old `git:` address. See "Folder labels". |
 | `reattribute --undo <migration-id>…` | Move back exactly what those moves moved. A move with a record changed since is refused whole; the others are still undone. With `--json`, one object per line. |
 | `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. When the older one is a promise and the newer one says that it ended and that nothing is left, the newer one gets the tag `reach:search-only:done` (below). |
 | `activate <id>` | Guardedly reactivate a historical row only when its successor is no longer active and no canonical ambiguity exists. |
@@ -164,6 +164,15 @@ in the meantime becomes a conflict and is hidden until `mem conflicts` and `mem 
 5. Run `mem sync` there, then on the others. Only after that, on a device whose copy had its own path name, repeat step
    4: only that device can tell which folder the name belonged to. Running it again later also collects anything stored
    late.
+
+**After splitting or merging repositories:** put the same one-line `.claude-project-id` at the top of every new
+repository and in the parent folder if it should read the memories too. After updating and syncing all devices as above,
+run `mem reattribute --folder --from git:<old-address>` in a labelled folder and inspect the preview. Run it again with
+`--apply`, then run `mem sync` there and on the other devices. Only the explicitly named address moves; it must have
+project records in this device's store. Other copies still using that address need the same label to keep reading those
+records. What such a copy stores later stays under the address; run the same command again to collect it.
+The command cannot discover those copies. If path names are collected in the same command, all the moved records
+stay under the label; a later path-only move can move the label's records to the current repository's address.
 
 **Overlaps.** A path name writes `/`, `.` and `_` all as `-`, so `work/notes` and `work_notes` have the same name. When a
 name fits folders of different projects, the list shows it as an overlap with those folders and `--apply` leaves it
@@ -1073,9 +1082,10 @@ holds the shape.
 ## Curator safety invariant (D-18/D-35/D-40)
 
 There is no automatic distiller (D-78): the main session decides in the moment
-what to write, and any write it makes must declare one of `decision`,
+what to write, and an ordinary lifecycle write declares one of `decision`,
 `user-correction`, `unresolved-obligation`, or `artifact-pointer`; the latter
-requires `artifact_refs` and must not duplicate artifact prose. A manual write of an
+requires `artifact_refs` and must not duplicate artifact prose. An explicitly
+requested personal example follows the separate user-directed path below. A manual write of an
 `unresolved-obligation` or `obligation` record keeps its writing session among the
 entities as `maker-session:<harness>:<session id>` (left empty when the session is
 unknown); a later replacement keeps the first writer, and the steward check reads it. Guarded
@@ -1249,14 +1259,26 @@ recall completes the backfill. `--no-touch` recall never gets neighbors.
 
 ### Personal examples at use time
 
-To keep an example the user explicitly wants available, use the normal write path, for example
-`mem add durable personal-example "<private example>" --headline "<searchable title>" --topic field:code`.
-Use the appropriate existing `field:` or `unit:` label and optional `--scope global`; the default
-is the current project. When guidance or a capability calls for an example, use its work words and
-known label: `mem examples "<work context>" --topic field:code`. A worker receives matching titles
-from its route and task in the same lookup as preferences. Titles use only the space left after preferences.
-A main session can use the same lookup when useful. Open a chosen title with
-`mem examples "<same work context>" --topic field:code --open <id>`. This rechecks the
+When the user explicitly asks to keep a particular case, the main conversation judges the request
+and scope and writes it immediately. The current project is the default; global is for a case the
+user explicitly chose for every project. Give the case a short title with at least two independent
+searchable words apart from routing names and a known `field:` or `unit:` label. Supply the body,
+`--headline` and `--topic` as literal arguments to `mem add durable personal-example`. In a shell,
+quote all values as data, never interpolate user text into shell source; a quoted here-document or
+an argument list passed directly to a subprocess can preserve quotes, dollar signs, backticks and
+newlines. Put options before `--` and the body after it when it starts with a hyphen.
+
+Use `--scope=global` only when explicitly chosen. Exact same-body, same-scope records are preserved
+without reinforcing or replacing metadata. The one-line JSON result gives the stored body, scope,
+lookup query and topics, with newlines escaped as data. A failed or invisible match is unconfirmed;
+choose a descriptive title and the applicable work label and retry without broadening the scope.
+Input that would be redacted is refused instead of claiming an exact save. `mem add --help` lists
+the options. The session-tidy applier does not create
+or repurpose personal examples. When guidance or a capability calls for an example, use its work
+words and known label, supplied as data: `mem examples --topic="$case_topic" -- "$case_query"`.
+A worker receives matching titles from its route and task in the same lookup as preferences. Titles
+use only the space left after preferences. A main session can use the same lookup when useful. Open
+a chosen title with the same query and topic plus `--open <id>`. This rechecks the
 current record and audience before opening it. Titles are not instructions or approval. An empty or unreadable store
 changes nothing. This lookup uses title, aliases, and entities, so give a new record a descriptive
 headline or `--alias` when the work may be described in different words. At least two useful

@@ -490,7 +490,16 @@ def _failed_attempt(rows: CandidateOutcomes, failures: list[dict], ordinal: int,
     reason = diagnostic_token(reason)
     failures.append({"attempt_id": diagnostic_token(attempt_id, 120),
                      "exit": diagnostic_token(str(exit_code), 16),
-                     "reason": reason, "detail": candidate_detail(reason, detail)})
+                     "reason": reason, "detail": candidate_detail(reason, detail),
+                     "said": diagnostic_line(detail)})
+
+
+def _parent_access_refusal(failures: list[dict]) -> str:
+    """What the wrapper said when it could not read this owner's own access record, for the
+    printed receipt only: which recorded root leads where now. The ledger keeps the reason."""
+    last = failures[-1] if failures else {}
+    return (f"{last['reason']}: {last['said']}"
+            if str(last.get("reason", "")).startswith("execution-access-parent-") and last.get("said") else "")
 
 
 def _record_leg_failure(route: dict, node: dict, hop: dict, reason: str,
@@ -3347,8 +3356,9 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             print("registered_worker=0")
             print("fallback_hop=inline")
             print(f"reason={hop['reason_enum']}")
-            if work_detail:
-                print(f"detail={work_detail}")
+            shown_detail = work_detail or _parent_access_refusal(direct_failures)
+            if shown_detail:
+                print(f"detail={shown_detail}")
             print("fleet_visibility=none")
             print("route_reuse=required")
             print(f"route_id={route['route_id']}")
@@ -3434,7 +3444,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 if direct_failures else None),
             route_file=str(args.route), completion_gate=node.get("completion_gate"), parent=args.parent,
         )
-        return fail("worker-pin-unavailable", 79, detail=detail, worker_pin=worker_pin,
+        said = _parent_access_refusal(direct_failures)
+        return fail("worker-pin-unavailable", 79, detail=detail + (f"; {said}" if said else ""), worker_pin=worker_pin,
                     candidate_outcomes=candidate_outcomes,
                     attempt_trace="|".join(attempts),
                     degradation_ledger=str(ledger) if ledger else "-")
@@ -3462,7 +3473,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     return fail("fallback-chain-exhausted", 79, attempt_trace="|".join(attempts),
                 candidate_outcomes=candidate_outcomes,
                 degradation_ledger=str(ledger) if ledger else "-",
-                **({"detail": tail_detail} if tail_detail else {}))
+                **({"detail": shown} if (shown := tail_detail or _parent_access_refusal(direct_failures)) else {}))
 
 
 def main() -> int:

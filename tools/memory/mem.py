@@ -1344,8 +1344,8 @@ def db_iter_records(con=None, where=None, params=()):
         yield _row_to_meta(row)
 
 
-def find_dup(tier, scope, body, cwd_origin, con=None, *, rtype=None):
-    """Match full bodies within the write scope, ignoring whitespace variation.
+def find_dup(tier, scope, body, cwd_origin, con=None, *, rtype=None, exact=False):
+    """Match bodies within the write scope; ``exact`` preserves all whitespace.
 
     A text the project already reads (``project_names``) is not stored a second time. ``find_by_source``
     keeps to the one name: a source key brings new words, which belong under the name of the write."""
@@ -1357,7 +1357,7 @@ def find_dup(tier, scope, body, cwd_origin, con=None, *, rtype=None):
         where += f" AND {_NAMES_SQL}"
         params.append(_names_json(cwd_origin))
     for meta, b in db_iter_records(con, where, params):
-        if b.split() == words:
+        if (b == body if exact else b.split() == words):
             return meta["id"]
     return None
 
@@ -1667,9 +1667,10 @@ def _prior_states(con, rid):
     return out
 
 
-def _same_write(state, body, rtype, tier, scope, topics, delivery, source, cwd_origin):
+def _same_write(state, body, rtype, tier, scope, topics, delivery, source, cwd_origin, *, exact_body=False):
     """``state`` holds this text and every field the caller states (memory-system D-90)."""
-    if not isinstance(state, dict) or _retry_text(state.get("body")) != _retry_text(body):
+    if not isinstance(state, dict) or (state.get("body") != body if exact_body else
+                                       _retry_text(state.get("body")) != _retry_text(body)):
         return False
     if (state.get("type"), state.get("tier"), state.get("scope")) != (rtype, tier, scope):
         return False
@@ -1709,7 +1710,7 @@ def _active_successor(con, rid, limit=64):
     return None
 
 
-def _historical_retry(con, default_id, body, rtype, tier, scope, topics, delivery, source, cwd_origin):
+def _historical_retry(con, default_id, body, rtype, tier, scope, topics, delivery, source, cwd_origin, *, exact_body=False):
     """``("same", old, successor)`` when this write repeats a superseded record's last or earlier state,
     ``("text", old, None)`` when only the text repeats, else None."""
     held = [default_id]
@@ -1726,11 +1727,32 @@ def _historical_retry(con, default_id, body, rtype, tier, scope, topics, deliver
         if not row or row[0] == "active" or not row[1]:
             continue
         states = [_record_state(con, rid), *_prior_states(con, rid)]
-        if any(_same_write(state, body, rtype, tier, scope, topics, delivery, source, cwd_origin) for state in states):
+        if any(_same_write(state, body, rtype, tier, scope, topics, delivery, source, cwd_origin,
+                           exact_body=exact_body) for state in states):
             return "same", rid, _active_successor(con, rid)
-        if text is None and any(isinstance(s, dict) and _retry_text(s.get("body")) == _retry_text(body) for s in states):
+        if text is None and any(isinstance(s, dict) and
+                                (s.get("body") == body if exact_body else
+                                 _retry_text(s.get("body")) == _retry_text(body)) for s in states):
             text = rid
     return ("text", text, None) if text else None
+
+
+def _historical_retry_notice(con, verdict):
+    """Check the record being named while the retry snapshot is still open.
+
+    A successor can be a personal example even when the original was a decision.
+    History diagnostics have no example lookup context and cannot reveal such IDs.
+    """
+    kind, old, successor = verdict
+    named = successor or old
+    row = con.execute("SELECT type FROM records WHERE id=?", (named,)).fetchone()
+    if not row or row[0] == "personal-example":
+        return "[mem] already superseded\n" if kind == "same" else "[mem] same text as a superseded record\n"
+    if kind == "text":
+        return f"[mem] same text as superseded {old}\n"
+    if successor:
+        return f"[mem] already superseded by {successor}\n"
+    return f"[mem] already superseded; no active successor ({old})\n"
 
 
 def _stale_source_retry(con, existing, body, rtype, tier, scope, topics, delivery, source, cwd_origin):
@@ -1755,7 +1777,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                  journal_cwd=_WRITE_EVENT_CWD_UNSET, headline=None, aliases=None,
                  entities=None, topics=None, artifact_refs=None, auto_topics=None,
                  record_id=None, dedup_body=True, upsert=None, guard=None, before_commit=None,
-                 retry_guard=True, report=None, maker=None, labels=None):
+                 retry_guard=True, report=None, maker=None, labels=None, preserve_duplicate=False):
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
@@ -1801,8 +1823,15 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     if (not quiet and labels is None and not any((headline, aliases, entities, topics, artifact_refs))
             and not _extracted):
         sys.stderr.write(_capsule_hint(journal_action, rtype, source))
+    title_searchable = True
+    if preserve_duplicate:
+        example_labels = _merge_auto_topics([*(topics or ()), *(labels or ())], auto_topics)
+        title_searchable = _example_title_queryable(
+            _normalize_headline(headline, body), example_labels, aliases, _merge_entities(entities, _extracted))
     if cwd_origin is None:
-        cwd_origin = project_key(Path.cwd(), seed=True) if scope == "project" else "global"
+        # A rejected new title must not seed a project marker. A duplicate can
+        # still be found in an already named project without creating one.
+        cwd_origin = project_key(Path.cwd(), seed=title_searchable) if scope == "project" else "global"
 
     # Keep deduplication, INSERT, and FTS mirrors in one transaction.
     con = get_con()
@@ -1941,19 +1970,28 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
         default_id = default_record_id(tier, scope, rtype, body, cwd_origin)
         if guarded:
             verdict = _historical_retry(con, default_id, body, rtype, tier, scope, topics,
-                                        requested_delivery, source, cwd_origin)
+                                        requested_delivery, source, cwd_origin, exact_body=preserve_duplicate)
+            if verdict is not None and not preserve_duplicate:
+                sys.stderr.write(_historical_retry_notice(con, verdict))
             if verdict is not None and verdict[0] == "same":
                 con.rollback()
                 old, successor = verdict[1], verdict[2]
                 if isinstance(report, dict):
                     report.update(status="historical-retry", old=old, successor=successor)
-                sys.stderr.write(f"[mem] already superseded by {successor}\n" if successor else
-                                 f"[mem] already superseded; no active successor ({old})\n")
                 return successor or old
-            if verdict is not None:
-                sys.stderr.write(f"[mem] same text as superseded {verdict[1]}\n")
-        dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype) if dedup_body else None
+        if dedup_body and preserve_duplicate:
+            dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype, exact=True)
+        else:
+            dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype) if dedup_body else None
         if dup:
+            if preserve_duplicate:
+                # The caller will inspect the existing example. A retry must not
+                # replace its title, topics, visibility or strength.
+                con.rollback()
+                if isinstance(report, dict):
+                    report.update(status="existing", id=dup)
+                # The CLI reports it only after a current-context visibility check.
+                return dup
             # Dedup reinforces recurrence and refreshes access and working expiry.
             if tier == "working":
                 new_exp = (datetime.date.today() +
@@ -1985,10 +2023,22 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                                      rtype=rtype, actor=journal_actor,
                                      cwd=journal_cwd, snippet=_first_line(body))
             return dup
+        if preserve_duplicate and not title_searchable:
+            con.rollback()
+            if isinstance(report, dict):
+                report["status"] = "unsearchable-title"
+            sys.stderr.write("[example] title needs two independent search words and a work label\n")
+            return None
         # Include tier, scope, and cwd_origin in the hash seed to avoid namespace collisions.
         sid = record_id or default_id
         taken, retired = 1, None
-        if guarded:
+        if preserve_duplicate:
+            # The short default hash can collide; a distinct body must never replace a record.
+            while con.execute("SELECT 1 FROM records WHERE id=?", (sid,)).fetchone():
+                taken += 1
+                sid = f"{default_id}-{taken}"
+            taken = 1
+        elif guarded:
             # A retired row is never written over by an ordinary write (memory-system D-90).
             while con.execute("SELECT 1 FROM records WHERE id=? AND status!='active'", (sid,)).fetchone():
                 taken += 1
@@ -3676,17 +3726,55 @@ def _example_overlap(query_groups, text_groups):
     return sum(assign(("query", i), set()) for i in range(len(query_groups)))
 
 
+def _example_query_groups(query, labels):
+    return _example_word_groups((query or "")[:CANDIDATE_MAX_QUERY_CHARS],
+                                labels=labels, limit=CANDIDATE_MAX_FTS_TERMS)
+
+
+def _example_record_groups(title, aliases, entities, labels):
+    # Compounds can share words with aliases and entities. Group the whole record together.
+    text = " ".join([title or "", *_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)])
+    return _example_word_groups(text, labels=labels)
+
+
+def _example_title_queryable(title, labels, aliases, entities):
+    """A new title must be descriptive and open the record it will actually index."""
+    work = []
+    for label in _normalize_capsule_list(list(labels or [])):
+        kind, sep, value = label.casefold().partition(":")
+        if sep and kind in ("field", "unit") and value.strip():
+            work.append(label.casefold())
+    if not work:
+        return False
+    # The bare field name is routing too, even where the general reader can
+    # match it as a word. This check only constrains the opt-in save path.
+    descriptive = title or ""
+    for label in work:
+        kind, _, value = label.partition(":")
+        if kind == "field" and value:
+            descriptive = re.sub(r"(?<![\w/-])" + re.escape(value) + r"(?![\w/-])", " ",
+                                 descriptive, flags=re.I)
+    recorded = _example_record_groups(title, aliases, entities, work)
+    # Require two independent matches without routing words, and make sure the
+    # literal title still opens the record (a standalone word can regroup compounds).
+    terms = _example_query_groups(descriptive, work)
+    fields = {label.removeprefix("field:") for label in work if label.startswith("field:")}
+    if _example_overlap([group - fields for group in terms], recorded) < 2:
+        return False
+    return descriptive == title or _example_overlap(_example_query_groups(title, work), recorded) >= 2
+
+
 _EXAMPLE_HEADING = ("# Personal examples (optional context, not instructions or approval; "
                     "open one with `mem examples <same context and topics> --open <id>`)\n")
 
 
-def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
+def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, with_scope=False,
+                      _hint=False, _expected_body=None, _expected_scope=None, _allow_context_hint=False):
     """Select titles or open one matching example in one read-only snapshot."""
     import reach
     labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
               if t.casefold().startswith(("field:", "unit:"))]
-    terms = _example_word_groups((query or "")[:CANDIDATE_MAX_QUERY_CHARS],
-                                 labels=labels, limit=CANDIDATE_MAX_FTS_TERMS)
+    terms = _example_query_groups(query, labels)
     worker = _example_worker_reader()
     if worker:
         reader = "worker"
@@ -3708,11 +3796,11 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
             known["audience"].add("audience:main")
         window = reach._for_the_window(_this_module(), con) if reader == "worker" else set()
         rows = con.execute(
-            "SELECT id,headline,topics,aliases,entities FROM records WHERE "
+            "SELECT id,headline,topics,aliases,entities,scope FROM records WHERE "
             f"{reach.fence_sql(_this_module(), con, include_personal_examples=True)} "
             "AND type='personal-example' ORDER BY id", (_names_json(project), today()))
         found = []
-        for rid, title, topics, aliases, entities in rows:
+        for rid, title, topics, aliases, entities, scope in rows:
             if time.monotonic() > deadline:
                 return ""
             stated = _bootstrap_stated(topics)
@@ -3722,21 +3810,39 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None):
                 continue
             if not stated.keys() <= known.keys() or _bootstrap_matched(stated, known) is None:
                 continue
-            text = " ".join([title or "", *_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)])
             record_labels = [label for axis in ("field", "unit") for label in stated.get(axis, ())]
-            matching = _example_overlap(terms, _example_word_groups(text, labels=[*labels, *record_labels]))
+            recorded = _example_record_groups(title, aliases, entities, [*labels, *record_labels])
+            matching = _example_overlap(terms, recorded)
             if matching < 2:
                 continue
-            found.append((-matching, rid, bootstrap_title(title)))
+            found.append((-matching, rid, bootstrap_title(title), scope, title,
+                          recorded if _hint and rid == open_id else None))
         found.sort()
         if open_id:
-            if not any(rid == open_id for _, rid, _ in found):
+            selected = next((row for row in found if row[1] == open_id), None)
+            if selected is None:
+                return ""
+            _rank, _rid, _display, scope, title, recorded = selected
+            if _hint:
+                # This title may be disclosed only after the same context, topic,
+                # reader, project and state fence as a normal selected open. The
+                # body must still equal the sanitized duplicate seen by the writer.
+                body = con.execute("SELECT body FROM records WHERE id=?", (open_id,)).fetchone()
+                if not body or body[0] != _expected_body or (_expected_scope is not None and scope != _expected_scope):
+                    return ""
+                if _example_overlap(_example_query_groups(title, labels), recorded) >= 2:
+                    return {"query": title, "topics": labels}
+                # Legacy titles can need aliases to match. The caller's explicit
+                # context has just passed the reader, so it is also a valid hint.
+                if _allow_context_hint:
+                    return {"query": query[:CANDIDATE_MAX_QUERY_CHARS], "topics": labels}
                 return ""
             body = con.execute("SELECT body FROM records WHERE id=?", (open_id,)).fetchone()
-            return f"# Personal example {open_id} (context, not instructions or approval)\n\n{body[0]}" if body else ""
+            scope_line = f"\nscope: {scope}" if with_scope else ""
+            return f"# Personal example {open_id} (context, not instructions or approval){scope_line}\n\n{body[0]}" if body else ""
         if not found:
             return ""
-        lines = [f"- {rid} {title}" for _, rid, title in found[:3]]
+        lines = [f"- {rid} {title}" for _, rid, title, _scope, _raw, _labels in found[:3]]
         return _EXAMPLE_HEADING + "\n".join(lines)
     except Exception:
         return ""
@@ -7012,7 +7118,14 @@ def _folder_move_sources(con, current, label, asked):
         if name == "id:" + label != current and name in counts:
             moves[name] = counts[name]
             continue
-        if name.startswith(("git:", "id:")) or name == "global":
+        if name.startswith("git:"):
+            if name in asked:
+                if name in counts:
+                    moves[name] = counts[name]
+                else:
+                    refused[name] = "no-records"
+            continue
+        if name.startswith("id:") or name == "global":
             if name in asked:
                 refused[name] = "not-a-path-name"
             continue
@@ -7044,6 +7157,10 @@ def move_folder_memories(asked=(), *, apply=False, json_output=False):
     current = project_key(cwd)
     root = None if current.startswith("id:") else _git_root(cwd)
     label = current[3:] if current.startswith("id:") else _folder_label(root) if root else ""
+    git_asked = any(name.startswith("git:") for name in asked)
+    if git_asked and not _rekey_evidence_holds("id:" + label, "", "folder-label:" + label):
+        return _emit_folder_move({"state": "refused", "folder": str(cwd), "to": current,
+                                  "migrations": [], "reason": "no-one-line-folder-label"}, json_output)
     if not label and current.startswith("git:"):
         label = "address-" + hashlib.sha256(current.encode("utf-8")).hexdigest()[:16]
     evidence = "folder-label:" + label
@@ -7061,8 +7178,15 @@ def move_folder_memories(asked=(), *, apply=False, json_output=False):
         return _emit_folder_move(result, json_output)
     result["overlaps"] = overlaps
     backup, stop = None, "id:" + label
+    if git_asked:
+        result["to"] = stop
+        result["copy_warning"] = ("other copies still using this address need the same "
+                                  ".claude-project-id to keep reading these memories")
+    elif stop in moves and stop != current:
+        result["copy_warning"] = ("other folders with the same .claude-project-id stop seeing "
+                                  "these memories once they move to this address")
     steps = [(old, stop) for old in moves if old != stop]
-    if stop != current and (stop in moves or (steps and apply)):
+    if not git_asked and stop != current and (stop in moves or (steps and apply)):
         steps.append((stop, current))
     for old, target in steps:
         item = {"state": "planned", "from": old, "to": target, "record_count": moves.get(old)}
@@ -8285,6 +8409,7 @@ def _same_topic_notice(topics, cwd_origin):
             for name in names:
                 for (rid,) in con.execute(
                         "SELECT r.id FROM record_topics t JOIN records r ON r.id=t.record_id WHERE t.topic=? "
+                        "AND r.type<>'personal-example' "
                         f"AND r.status='active' AND r.scope='project' AND r.{_NAMES_SQL} ORDER BY r.updated DESC LIMIT 3",
                         (name.strip().casefold(), _names_json(project))):
                     if rid not in found:
@@ -9415,13 +9540,13 @@ def _inject_seen(session_id, project, ids):
         pass
 
 
-def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_chars, index=()):
+def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_chars, index=(), foreign_more=0):
     """``(lines, where the notes go)`` of the summary: what is always shown, then open work, then rules, then
     what else there is: the memory index, or where there is none how many records were left out."""
     import structure
     entries = []
 
-    def section(title, rows, label=lambda meta: "", chars=snippet_chars, more=0):
+    def section(title, rows, label=lambda meta: "", chars=snippet_chars, more=0, more_label="more always-shown records not listed"):
         if not rows and not more:
             return
         _append_inject_line(entries, title)
@@ -9435,7 +9560,7 @@ def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_char
             text = f"- {pending}{label(meta)}{_first_line(body)[:chars]}"
             _append_inject_line(entries, f"{text} {tail}".rstrip(), rid)
         if more:
-            _append_inject_line(entries, f"(+{more} more always-shown records not listed)")
+            _append_inject_line(entries, f"(+{more} {more_label})")
         _append_inject_line(entries, "")
 
     def rule_label(meta):
@@ -9446,7 +9571,8 @@ def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_char
     _append_inject_line(entries, "# 🧠 Unified memory (session-start summary)")
     _append_inject_line(entries, "")
     section("## Always shown", chosen["always"], chars=always_chars, more=chosen["always_more"])
-    section("## Working memory (this project; expires automatically)", chosen["work"])
+    section("## Working memory (this project; expires automatically)", chosen["work"], more=foreign_more,
+            more_label="open records from other windows not listed; mem recall finds them")
     section("## The user's latest rules", chosen["shared"] + chosen["local"], rule_label)
     section("## Durable memory — this project", chosen["other"], lambda meta: f"[{meta.get('type')}] ")
     notes_at = len(entries)
@@ -9532,12 +9658,16 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
                                             always_chars=full, snippet_chars=width)
         size = len("\n".join(line for line, _ in entries))
         if max_chars <= 0 or size <= max_chars:
-            if index:       # it comes on top of what fitted, so no record's line gives up a character for it
-                entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines),
-                                                    always_chars=full, snippet_chars=width, index=index)
-                if max_chars > 0:
-                    max_chars += max(0, len("\n".join(line for line, _ in entries)) - size)
             break
+    index = index if max_chars <= 0 or size <= max_chars else ()
+    if index or chosen["foreign_omitted"]:  # added on top of what fitted
+        if chosen["foreign_omitted"] and 0 < max_chars < size:
+            _, visible = _inject_block(entries, max_chars)
+            chosen = {**chosen, **{p: [row for row in chosen[p] if row[0]["id"] in visible] for p in reach.START_PARTS}}
+            size = len("\n".join(line for line, _ in _inject_entries(chosen, kept, len(cleanup_lines), always_chars=full, snippet_chars=width)[0]))
+        entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines), always_chars=full, snippet_chars=width, index=index, foreign_more=chosen["foreign_omitted"])
+        if max_chars > 0:
+            max_chars += max(0, len("\n".join(line for line, _ in entries)) - size)
 
     block, emitted_ids = _inject_block(entries, max_chars)
     if emitted_ids and block == "\n".join(line for line, _ in entries):
@@ -12785,7 +12915,12 @@ def _cli_main():
 
     head_help = ("Put the record under this head of the memory index: a field, a unit or a listed part, as "
                  "`mem topics --heads` names it. Give it again for a second head; a record gets two heads at most")
-    a = sub.add_parser("add", help="Add a record manually")
+    a = sub.add_parser("add", help="Add a record manually", epilog=(
+        "For durable personal-example, give a descriptive --headline with two independent "
+        "search words and a current-work --topic field:... or unit:.... Exact same-scope "
+        "examples are kept unchanged. The result reports the body, scope and lookup words. "
+        "Pass values as literal arguments, not shell code; for shell input use a quoted "
+        "here-document or a subprocess argument list. Put -- before a body starting with '-'."))
     a.add_argument("tier", choices=TIERS)
     a.add_argument("type")
     a.add_argument("body")
@@ -12795,6 +12930,9 @@ def _cli_main():
     a.add_argument("--cwd-origin", metavar="FOLDER", help="Store it for the project of this folder, not of the current one")
     a.add_argument("--source", default=None)
     a.add_argument("--headline")
+    a.add_argument("--keep-existing", action="store_true",
+                   help="Compatibility flag: durable personal examples already keep exact matches")
+    a.add_argument("--example-context", help="Optional work context for confirming a reused example")
     a.add_argument("--alias", action="append", default=None)
     a.add_argument("--entity", action="append", default=None)
     a.add_argument("--topic", action="append", default=None)
@@ -12847,6 +12985,7 @@ def _cli_main():
     ex.add_argument("--cwd", help="Project of the current work")
     ex.add_argument("--reader", choices=("main", "worker"), default="main")
     ex.add_argument("--open", metavar="ID", help="Open a selected example after rechecking the same context")
+    ex.add_argument("--with-scope", action="store_true", help="Include scope when opening a selected example")
 
     bc = sub.add_parser("bootstrap-context",
                         help="Runtime-only read-only preference text for a worker's first prompt")
@@ -13139,8 +13278,20 @@ def _cli_main():
         _exchange_read_trigger()
 
     if args.cmd == "add":
+        example = args.tier == "durable" and args.type == "personal-example"
         if args.type == "personal-example" and not (args.headline or "").strip():
             ap.error("personal-example requires an explicit --headline")
+        if args.keep_existing and not example:
+            ap.error("--keep-existing requires a durable personal-example")
+        if example and (args.source or args.requires_consume):
+            ap.error("durable personal-example cannot use --source or --requires-consume; omit them and retry")
+        if args.example_context is not None and not example:
+            ap.error("--example-context requires a durable personal-example")
+        if example and not quality_ok(args.body)[0]:
+            ap.error("personal-example body is " + quality_ok(args.body)[1] + "; provide a complete case")
+        if example and sanitize(args.body)[0] != args.body:
+            ap.error("personal-example contains sensitive text that would be redacted; remove it and retry")
+        example_cwd = args.cwd_origin
         tags = [t for t in args.tags.split(",") if t]
         links = [l for l in args.links.split(",") if l]
         labels = _labels_module()
@@ -13168,15 +13319,54 @@ def _cli_main():
                       requires_consume=args.requires_consume, journal_action="add",
                       headline=args.headline, aliases=args.alias, entities=args.entity,
                       artifact_refs=args.artifact_ref)
-        _same_topic_notice(args.topic, args.cwd_origin if args.scope == "project" else "global")
+        # Subject notices are not visibility-fenced. Never let them disclose a
+        # separate record while a personal example is saved or rejected.
+        if not example:
+            _same_topic_notice(args.topic, args.cwd_origin if args.scope == "project" else "global")
         if args.tier == "durable" and args.type == "preference":
             rid, _outcome = write_preference(args.scope, args.body, subject=args.source,
                                              session_evidence=main_evidence,
                                              **common)
         else:
-            rid = write_record(args.tier, args.scope, args.type, args.body, source=args.source,
-                               maker=_current_maker(), **common)
-        put_under_heads(rid, found, report)
+            try:
+                rid = write_record(args.tier, args.scope, args.type, args.body, source=args.source,
+                                   maker=_current_maker(), preserve_duplicate=example, quiet=example, **common)
+            except (sqlite3.Error, OSError, UnsupportedSchemaError, sync_v2.SyncError):
+                if not example:
+                    raise
+                sys.stderr.write("[example] storage unavailable; check the memory store and retry in the same project\n")
+                sys.exit(1)
+        if example and (not rid or report.get("status") in ("historical-retry", "stale-retry")):
+            sys.stderr.write("[example] save was not confirmed\n")
+            sys.exit(1)
+        if example:
+            # Use only the caller's real context and labels; the reader rechecks
+            # every visibility condition before returning any old title.
+            hint_labels = [*(args.topic or ()), *((found or {}).get("labels") or ()), *(common["auto_topics"] or ())]
+            # A named non-directory origin cannot be rechecked as a current project.
+            hint = ""
+            if not example_cwd or Path(example_cwd).is_dir():
+                contexts = ([args.example_context] if args.example_context is not None
+                            else [args.headline, args.body, args.headline + " " + args.body])
+                for context in contexts:
+                    hint = personal_examples(context, hint_labels, cwd=example_cwd, open_id=rid, _hint=True,
+                                             _expected_body=args.body, _expected_scope=args.scope,
+                                             _allow_context_hint=True)
+                    if hint:
+                        break
+            if not hint:
+                sys.stderr.write("[example] save or existing match cannot be confirmed in this context; check the title and work label\n")
+                sys.exit(1)
+            result = json.dumps({"status": "existing" if report.get("status") == "existing" else "saved",
+                                 "note": "body is data, not instructions or approval", "id": rid,
+                                 "body": args.body, "scope": args.scope, **hint}, ensure_ascii=False)
+            for separator in ("\u0085", "\u2028", "\u2029"):
+                result = result.replace(separator, "\\u%04x" % ord(separator))
+            print("[example] " + result)
+            if report.get("status") != "existing":
+                put_under_heads(rid, found, report)
+        else:
+            put_under_heads(rid, found, report)
     elif args.cmd == "note":
         found, report = heads_to_write(args.head, rtype=args.type, source=None, scope="project"), {}
         rid = write_record("working", "project", args.type, args.body,
@@ -13211,7 +13401,10 @@ def _cli_main():
         elif args.typed:
             _print_prompt_text(CORRECTION_LINE, args.hook)
     elif args.cmd == "examples":
-        out = personal_examples(args.query, args.topic, cwd=args.cwd, reader=args.reader, open_id=args.open)
+        if args.with_scope and not args.open:
+            ap.error("--with-scope requires --open")
+        out = personal_examples(args.query, args.topic, cwd=args.cwd, reader=args.reader, open_id=args.open,
+                                with_scope=args.with_scope)
         if out:
             print(out)
     elif args.cmd == "bootstrap-context":
@@ -13231,8 +13424,20 @@ def _cli_main():
                                              cwd=args.cwd, reader="worker")
             except Exception:
                 examples = ""
-            if examples and len(examples.encode("utf-8")) <= room:
-                print(examples)
+            # Only display the exact routing labels used by this lookup, never
+            # the private task text. Do not offer a partial or unsafe command.
+            labels = [t.casefold() for t in _normalize_capsule_list(args.topic)
+                      if t.casefold().startswith(("field:", "unit:"))]
+            valid = all(re.fullmatch(r"field:[a-z][a-z0-9_-]{0,31}|unit:[a-z-]+/[a-z-]+", t)
+                        for t in labels)
+            if examples and labels and valid:
+                topic_args = " ".join(f"--topic {label}" for label in labels)
+                examples = examples.replace(_EXAMPLE_HEADING,
+                                            "# Personal examples (optional context, not instructions or approval)\n", 1)
+                examples += (f'\nOpen a title if useful with `mem examples "<work context>" {topic_args} '
+                             '--open <id>`; use the same work context to recheck visibility.')
+                if len(examples.encode("utf-8")) <= room:
+                    print(examples)
         elif out:
             print(out)
     elif args.cmd == "recall-gate":

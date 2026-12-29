@@ -29,10 +29,13 @@ the shared admission needs after its latest verdict:
   latest check progressed. A stall admits exactly one last independent check of corrected
   content (``cause_check``) after the owner re-examines cause, design or ownership; a blocking
   result of that check, or a finding that regresses twice, ends the episode (``terminal``).
+* An ended episode of a solo route's review opens again only from outside the owner's work: a
+  correction the parent session sent after it, once it restarted the owner (``corrected``), starts
+  one new episode whose list is what the ended one left open.
 
 Finite by construction: in progress mode an open finding survives at most one more check and an
 episode admits new blockers in at most one check, so the checks are bounded by the findings
-themselves; the cause check happens once per episode.
+themselves; the cause check happens once per episode, and each parent correction gives one episode.
 """
 
 from __future__ import annotations
@@ -244,8 +247,12 @@ def _blocking_kind(status, meta, worker_type) -> str:
 
 
 def assess(rows: Iterable, *, cap: int, worker_type: str = "review",
-           ledger_of: Callable[[Mapping], dict | None] | None = None) -> Convergence:
-    """Fold one leg's lineage rows ``(status, metadata)`` into the next-round convergence."""
+           ledger_of: Callable[[Mapping], dict | None] | None = None,
+           corrected: Callable[[Mapping], bool] | None = None) -> Convergence:
+    """Fold one leg's lineage rows ``(status, metadata)`` into the next-round convergence.
+
+    ``corrected(verdict)`` says whether the parent session's correction restarted the owner after
+    the verdict that ended an episode; it is asked only for such a verdict."""
     ledger_of = ledger_of or read_ledger
     closed_ever: dict[str, str] = {}
     regressions: Counter = Counter()
@@ -283,6 +290,12 @@ def assess(rows: Iterable, *, cap: int, worker_type: str = "review",
             _check(episode, ledger, attempt, closed_ever, regressions, tracking)
         after_pass = False
         _admission(episode, cap, regressions)
+        if episode.terminal and corrected is not None and corrected(meta):
+            # The ended list, as its last verdict left it, is the new episode's opening list.
+            episode = _Episode(verdicts=1, known=episode.known, open=dict.fromkeys(episode.open, 0),
+                               first_attempt=attempt)
+            regressions.clear()
+            _admission(episode, cap, regressions)
     if episode is None:
         return Convergence(open_list=False, last_pass=last_pass, closed_findings=tuple(closed_ever),
                            tracking=tuple(sorted((key, count) for key, count in tracking.items() if count)), last_attempt=last_attempt)
@@ -449,6 +462,37 @@ def owner_text(conv: Convergence | None) -> str:
                 "scope behind these findings (or hand the correction to another owner) instead of patching again; "
                 "the next check of corrected content is the last independent check of this list.")
     return ""
+
+
+def findings_text(convs: Iterable[Convergence]) -> str:
+    """The open findings of these lists by id and title, for the one who decides their fix."""
+    found = [item for conv in convs for item in conv.open_findings]
+    more = len(found) - RENDER_LIMIT
+    return ", ".join(f"`{qid}`" + (f" ({title})" if title else "") for qid, _carried, title in found[:RENDER_LIMIT]
+                     ) + (f" (+{more} more in the review reports)" if more > 0 else "")
+
+
+def ended_for_owner(route: Mapping, jobs, owner: str) -> list[Convergence]:
+    """The open review lists a solo route's owner left when one of them had ended, else [].
+
+    Read as of that owner's end: what a later owner's reviews or a later correction did is left out,
+    so the answer stays the same once the work goes on."""
+    from dispatch_replacement import parent_corrected, verified_replacement_history
+    from review_round_cap import max_review_rounds
+    from route_form import one_shot_review_nodes
+    from worker_bootstrap import _lineage_rows
+    nodes = [node for node in one_shot_review_nodes(route) if node.get("kind") == "review-worker"]
+    if not nodes:
+        return []
+    cap = (route.get("continuation_budget") or {}).get("review_round_cap")
+    if cap is None:
+        cap = max_review_rounds(route["effective_intensity"])
+    later = verified_replacement_history(jobs, owner) - {owner}
+    lineage = _lineage_rows(route, jobs)
+    lists = [assess([(status, meta) for status, meta in lineage.get(node["id"], ())
+                     if meta.get("parent_attempt_id") not in later], cap=cap,
+                    corrected=lambda verdict: parent_corrected(jobs, verdict, owner)) for node in nodes]
+    return [conv for conv in lists if conv.open_list] if any(conv.terminal for conv in lists) else []
 
 
 def reviewer_text(conv: Convergence | None, round_kind: str) -> str:

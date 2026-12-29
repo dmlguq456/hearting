@@ -807,6 +807,18 @@ def _retire_zombie_matches(pid, expected_start):
         return False
 
 
+def _process_born_after(start, moment):
+    """Whether a process with this ``start`` token began after ``moment`` (epoch seconds); None when unknown."""
+    try:
+        born = int(start)  # macOS: whole epoch seconds (process_row)
+        if sys.platform != "darwin":
+            age = time.clock_gettime(time.CLOCK_BOOTTIME) - born / os.sysconf("SC_CLK_TCK")
+            born = time.time() - age
+        return born > float(moment)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
 def _handoff_lifetime_valid(foreground):
     if not isinstance(foreground, dict):
         return False

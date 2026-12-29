@@ -21,7 +21,8 @@ handed on to that has not is its owner here, gets the answer and closes it (``hu
 id closes, every other question and draft stays. A question whose holder ended (ownerless) can
 also be closed by another session or by a person at a shell; who
 closed it stays on its record, and an answer it has not received yet is withdrawn with it. While
-the end cannot be verified the close is refused as that. Nothing closes by itself.
+the end cannot be verified the close is refused as that. Nothing closes by itself. An answer the
+person gave that never reached this session does not hold the close; the output shows it.
 
 ``hearting run questions ask TEXT --choice A --choice B --multi`` lets several be chosen
 (12-11): ``answer ID --choice 1 --choice 3`` sends them, as the panel's popup and Fleet do,
@@ -599,6 +600,8 @@ def _close(args):
     else:
         print("questions: %s %s" % (result["id"], result["state"]) + (
             " (its answer is on the way; its receipt ends it)" if result["state"] == "submitted" else ""))
+        if result.get("undelivered"):
+            print("  " + HWS.ui_translator()("questions.undelivered", answer=", ".join(result["undelivered"])))
     return 0 if result["state"] == "cancelled" else 1
 
 

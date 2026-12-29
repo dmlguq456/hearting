@@ -10,8 +10,10 @@ import tempfile
 import tomllib
 
 
-# `thread-id` leads: Codex clips an overflowing footer from the right, so a
-# narrow pane loses trailing telemetry instead of the identity Fleet reads.
+# `thread-id` leads: a footer wider than its pane wraps over up to three rows
+# (four while a draft leaves the help row free; measured on Codex 0.177.4) and
+# only then ends in `…`; earlier releases clipped the one row. Either way a narrow
+# pane loses trailing telemetry instead of the identity Fleet reads.
 DEFAULT_STATUS_LINE = (
     "thread-id", "thread-title", "git-branch", "context-used", "model-with-reasoning",
     "five-hour-limit", "weekly-limit",
