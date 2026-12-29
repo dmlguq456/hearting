@@ -295,6 +295,12 @@ def _convergence_fields(fields, node_kind, state, *, route, node, jobs, budget):
     text = review_convergence.owner_text(convergence)
     if not text:
         return fields
+    from route_form import one_shot_review_node_ids
+    if convergence.terminal and node.get("id") in one_shot_review_node_ids(route):
+        left = review_convergence.findings_text([convergence]) or "listed in its last report"
+        text += (f" Write the remaining findings ({left}) in your report and end with `verdict: FAIL`. You cannot open "
+                 "this review again yourself: a correction your parent session sends to this work does, and the "
+                 "corrected content is then reviewed again.")
     hint = fields.get("recovery_hint") or ""
     return {**fields, "review_convergence": convergence.stall,
             "recovery_hint": hint if text in hint else text + (" " + hint if hint else "")}
@@ -662,9 +668,9 @@ class RoundBudget:
 
 
 
-def round_budget(route, node, rows, *, revisions=(), source_subject_digest=None):
+def round_budget(route, node, rows, *, revisions=(), source_subject_digest=None, registry=None):
     from route_authority import decide_continuation
-    facts = ({"source_subject_digest": source_subject_digest}
+    facts = ({"source_subject_digest": source_subject_digest, "registry": registry}
              if source_subject_digest is not None else None)
     return decide_continuation(route, action="round", node=node, rows=rows,
                                revisions=revisions, facts=facts).budget

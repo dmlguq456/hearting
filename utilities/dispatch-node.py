@@ -471,7 +471,7 @@ def admit_round(route, node, jobs, *, owner_attempt_id=None, exclude_slug=None, 
       if item.get("node_id")==node["id"]
       and item.get("evidence")=={k:reviewed_input[k] for k in ("path","sha256")})
  budget = REVIEW_ROUND_CAP.round_budget(route, node, classified_rows, revisions=dependency_revisions,
-                                        source_subject_digest=source_subject_digest)
+                                        source_subject_digest=source_subject_digest, registry=jobs)
  def physical_members(meta):
   members = meta.get("logical_round_attempt_ids")
   # Raw registry metadata is strings. Only the ephemeral projection's typed
