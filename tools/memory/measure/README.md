@@ -85,3 +85,94 @@ Notes for comparing:
 - `scope_measure.py count` finds the folders behind `id:` project names only
   under the `--label-root` folders given; without one those records are reported
   as `label_not_checked`.
+
+## Personal examples: evidence and judged outcomes
+
+`examples_measure.py` is a separate, opt-in measure; the existing reach scores
+and runtime are unchanged. It reads inputs in place, does not run `mem`, and
+prints fixed field names and counts only. It never writes a sample or copies a
+transcript. Do not put personal text, record IDs, queries, session identifiers,
+or source paths in the judgment file or a report. Inspect originals privately;
+use the counts, not excerpts, for a shareable report.
+
+```sh
+python3 tools/memory/measure/examples_measure.py inspect \
+  --worker-prompt <kept-first-instruction> --codex-transcript <codex-jsonl>
+python3 tools/memory/measure/examples_measure.py score <judgments-json>
+```
+
+Either inspect input may be omitted. Give an actual kept first instruction, not a
+log of multiple prompts. The first-instruction count looks for the v4.184.29
+example heading and title row **outside** the saved-preference block. It is a
+candidate delivery, not proof that a particular title was relevant, that the
+instruction was delivered, or that a person opened it. Verify the first input's
+provenance and distinguish a quoted block from the runtime's own block. Existing
+`reach_measure.py count` finds registered worker inputs and reports unreadable
+ones, but its preference-block extraction cannot measure these example titles.
+
+The Codex reader counts direct, single `mem examples ... --topic ...` commands
+in `response_item` `function_call` rows for `exec_command`, paired by call ID
+with `function_call_output`. A zero exit and the expected v4.184.29 result
+heading is a candidate title/open success; empty, nonzero, incomplete, unknown
+or unpaired results are separate. These are command events, not distinct people,
+examples, tasks, or applications. Manually check the command's origin, context,
+result and chronology: tests, documents, measurement, quoted shell commands,
+resumes and repeated calls are not independent voluntary use. A result header
+alone is not a relevance or application judgment. Pipelines, scripts, aliases,
+other tool names, asynchronous outputs, truncated logs and unsupported formats
+may be missed. Claude and OpenCode have worker-prompt evidence in the existing
+measure, but their command/result transcripts are not parsed here; no data is
+not a zero rate. Do not infer that this Codex reader covers all Codex tool forms.
+
+For a reproducible sample, define the time window, eligible work and selection
+rule in advance; count unreadable and excluded inputs separately. Sample work
+units, deduplicating retries and resumes, and inspect originals in place. For
+each unit, first establish whether any **visible and relevant** example existed
+at that time. Current database state alone is not historical evidence. `none`
+requires evidence of an empty eligible inventory; `relevant` requires a
+historical, context-and-audience eligible example and a relevance judgment;
+otherwise use `unknown`. A person without an example is not a failure.
+
+Independently compare the task, title and open result with the actual subsequent
+work product or action. `applied` requires a successful relevant opening before
+the result, a specific correspondence to the example in the independently
+observed result, and evidence that the correspondence was prompted by the
+opened example rather than an existing instruction, task text, or coincidental
+behavior. If that causal distinction cannot be supported, leave it at `opened`
+with `insufficient`. A title, an instruction to open, a citation, a test or a
+measurement command alone cannot establish application. A failed or empty open
+is not `opened`. Do not infer non-use from missing records.
+
+Enter one row per selected work unit, using only the closed vocabulary below.
+Keep any private evidence pointers separately, outside reports and repositories,
+under existing local privacy controls; they are not an input to `score`.
+The example is entirely synthetic:
+
+```json
+{"samples": [
+  {"inventory": "none", "reach": "unknown", "source": "none", "coverage": "complete", "use_evidence": "not_assessed"},
+  {"inventory": "relevant", "reach": "title", "source": "automatic_worker", "coverage": "complete", "use_evidence": "insufficient"},
+  {"inventory": "relevant", "reach": "opened", "source": "main_lookup", "coverage": "complete", "use_evidence": "insufficient"},
+  {"inventory": "relevant", "reach": "applied", "source": "worker_lookup", "coverage": "complete", "use_evidence": "corroborated"}
+]}
+```
+
+- `inventory`: `none`, `relevant`, or `unknown` as above.
+- `reach`: highest supported outcome: `not_found`, `title`, `opened`, `applied`,
+  or `unknown`. Only use `not_found` with confirmed relevant historical
+  inventory and complete observation of the eligible work; otherwise use
+  `unknown`. `none` and unknown inventory always have unknown reach.
+- `source`: `automatic_worker`, `main_lookup`, `worker_lookup`, `none`, or
+  `unknown`; for a reached outcome choose the source of that outcome. This is a
+  judgment of origin, not something the transcript parser proves.
+- `coverage`: `complete` or `incomplete` for the observation window. A missing
+  transcript, inaccessible result or unknown window is incomplete.
+- `use_evidence`: `corroborated`, `insufficient`, or `not_assessed`. Only
+  `applied` accepts `corroborated`, and it requires it.
+
+`score` validates the vocabulary and contradictions and prints counts. Its
+`no_samples` status is distinct from samples with unknown evidence; the
+`known_relevant_outcomes` denominator includes only the four judged outcomes,
+not empty inventories or unknowns. Report each category, source, coverage and
+unknown count beside any derived rates. A sampled review is evidence about that
+sample, not an estimate of all work unless its sampling design supports one.
