@@ -676,7 +676,7 @@ def _foreign_named_session(row: dict, holder_key, holder_label, memory, holder_g
     """Whether the record names (in its entities) a known session of another
     repository: a tidy record written from this repository about a foreign
     session's promise is that session's repository's work, not this steward's
-    (12-11: an SR_CorrNet session's unresolved record paired with a hearting
+    (12-11: another project's unresolved record paired with a hearting
     steward's idle target). Unknown or ambiguous names never exclude."""
     collector = _collector()
     rows_of = getattr(collector, "_registry_sessions", None)
