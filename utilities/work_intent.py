@@ -1887,7 +1887,7 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
         lines.append(t("completion.unchanged_failure_continued"))
     if seen:
         lines.append(seen)
-    spec, spec_at = spec_line(route, route_file, publication, [primary], t, again=closed_before), len(lines)
+    spec, spec_at = spec_line(route, route_file, publication, primary, t, again=closed_before), len(lines)
     for state in ("undelivered", "unknown"):
         if (corrections or {}).get(state):
             lines.append(t("completion.corrections_" + state, count=corrections[state]))
@@ -1967,7 +1967,8 @@ _SPEC_TALK = (re.compile(r"spec[-_ ]?significan\w*", re.I), re.compile(
 def _spec_words(texts) -> str:
     """What the worker wrote about the spec, as written: from the start of that sentence, without the label."""
     for pattern in _SPEC_TALK:
-        for line in (line for text in texts for line in text.splitlines() if not line.startswith("#")):
+        for line in (line for text in texts for line in text.splitlines()
+                     if not line.startswith("#") and not any(marker in line for marker in _CARRIER_MARKERS)):
             found = pattern.search(line)
             said = found and line[max(line.rfind(mark, 0, found.start()) for mark in (". ", "| ")) + 1:]
             said = re.sub(r"\*\*|[`|]", "", said or "").strip(" \t->")
@@ -1980,14 +1981,14 @@ def _spec_words(texts) -> str:
 def _published_prds(root, publication) -> str:
     """`memory-system v79 · session-tidy`: each PRD the confirmed shared revision changed, with the version it newly states."""
     from artifact_spec_storage import read_file, read_inventory
-    from spec_merge import _NUMBERED
+    from spec_merge import _number_inventory
     reference, revision = publication["shared_reference_id"], publication["shared_reference_revision_id"]
     order = json.loads((root / "shared/spec" / reference / "reference.json").read_text(encoding="utf-8"))["revisions"]
     prior = order[order.index(revision) - 1] if order.index(revision) else None
     digests = lambda at: {row["path"]: row["sha256"] for row in read_inventory(root, reference, at)["files"]
                           if Path(row["path"]).name == "prd.md" and "_internal" not in row["path"]} if at else {}
-    versions = lambda at, name: {int(found[2]) for line in read_file(root, reference, at, name).data.decode("utf-8").splitlines()
-                                 for found in [_NUMBERED.match(line)] if found and found[1] == "v"}
+    versions = lambda at, name: {number for kind, number in _number_inventory(
+        [name], {name: read_file(root, reference, at, name).data}) if kind == "v"}
     names, (now, before) = [], (digests(revision), digests(prior))
     for name in (name for name in now if now[name] != before.get(name)):
         stated = versions(revision, name) - (versions(prior, name) if name in before else set())
@@ -1995,10 +1996,10 @@ def _published_prds(root, publication) -> str:
     return " · ".join(names)
 
 
-def spec_line(route, route_file, publication, reports, t, *, again=False) -> str:
+def spec_line(route, route_file, publication, report, t, *, again=False) -> str:
     """The one line on finished work and its project's shared spec, or "" (no shared spec, no code change, the spec's
-    own work, or nothing readable): the publication the runtime observed, else the worker's own words in `reports` or
-    their cycle's `pipeline_summary.md`, else `unknown` -- said once, not on a later close of the same route (`again`)."""
+    own work, or nothing readable): the publication the runtime observed, else the worker's own words in the report or
+    its cycle's `pipeline_summary.md`, else `unknown` -- said once, not on a later close of the same route (`again`)."""
     try:
         publication = publication or {}
         root, status, covered = Path(route["artifact_root"]), publication.get("status"), publication.get("coverage")
@@ -2018,11 +2019,11 @@ def spec_line(route, route_file, publication, reports, t, *, again=False) -> str
                 names = ""
             return (t("completion.spec_published") + (" — " + _line(names, 120) if names else "")
                     + (" · " + t("completion.spec_moved", moves=_line(moves, 220)) if moves else ""))
-        if not (changed and reports[0] and any((root / "shared/spec").glob("*/reference.json"))):
+        if not (changed and report and any((root / "shared/spec").glob("*/reference.json"))):
             return ""
-        paths = [Path(report) for report in reports]
-        cycle = next((folder for folder in paths[0].parents if folder.name == "artifacts"), paths[0].parent)
-        said = _spec_words([path.read_text(encoding="utf-8") for path in (*paths, cycle / "pipeline_summary.md") if path.is_file()])
+        cycle = next((folder for folder in Path(report).parents if folder.name == "artifacts"), Path(report).parent)
+        said = _spec_words([path.read_text(encoding="utf-8") for path in (Path(report), cycle / "pipeline_summary.md")
+                            if path.is_file()])
         return t("completion.spec_said", words=said) if said else "" if again else t("completion.spec_unknown")
     except Exception:  # noqa: BLE001 -- the summary is the same without the line
         return ""
