@@ -32,6 +32,13 @@ applies the reservation (`settle`): the seal is the evidence. A reservation
 whose seal does not exist stays in the record, shown as not confirmed, in both
 sessions' lists; it is never removed for that.
 
+Between registered servers (``peer_servers``) the record stays on the requester's server
+alone. Its other session is an endpoint with a ``server`` (:func:`follow` leaves that one to
+its own server), and whether a letter was sealed there is that server's word (:func:`heard`).
+The receiving server has the sealed letters only: a row whose sender has a ``server`` and
+whose seal is a request's. What the asking server last said of the request stands on those
+rows (``asked``), and :func:`load` reads them as a record named ``rq-…@<server>``.
+
 Lock order: the discussion lock precedes the per-request lock and may span delivery.
 Nothing seals or delivers under a per-request lock. A pending or seat lock holder
 only reads request records (they are replaced atomically).
@@ -59,6 +66,8 @@ RETENTION_SECONDS = 14 * 86400  # the obligation retention (peer_obligations)
 DISCUSSION_SECONDS = 30 * 60
 _DISCUSSION_DEADLINE = "discussion-deadline"
 _ID = re.compile(r"rq-[0-9a-f]{6}\Z")
+# A request recorded on another registered server, as this one names it.
+_ID_THERE = re.compile(r"(rq-[0-9a-f]{6})@([A-Za-z0-9][A-Za-z0-9._-]{0,63})\Z")
 _SAFE = re.compile(r"[A-Za-z0-9._-]{1,160}\Z")
 _HARNESSES = ("claude", "codex", "opencode")
 _OPEN_STATES = ("open", "partial")
@@ -302,6 +311,8 @@ def load(request_id):
     """The validated record (also one whose first revision is not confirmed), or None.
 
     Read only: it never settles, so it is safe under a pending or seat lock."""
+    if isinstance(request_id, str) and _ID_THERE.fullmatch(request_id):
+        return _record_there(request_id)
     try:
         record = _read_json(_record_path(request_id))
     except (OSError, ValueError):
@@ -330,7 +341,8 @@ def _event(record, what, **fields):
 # --- index -----------------------------------------------------------------
 
 def _key(endpoint):
-    return "%s:%s" % (endpoint["harness"], endpoint["session_id"])
+    server = endpoint.get("server")
+    return "%s:%s%s" % (endpoint["harness"], endpoint["session_id"], "@" + server if server else "")
 
 
 def _record_ids():
@@ -342,21 +354,32 @@ def _record_ids():
     return {name[:-5] for name in names if name.endswith(".json") and _ID.fullmatch(name[:-5])}
 
 
-def _index_load():
+def _index_data():
     try:
         data = _read_json(index_path(), limit=_MAX_INDEX_BYTES)
     except (OSError, ValueError):
         return {}
-    parties = data.get("parties") if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def _pair(value):
+    return isinstance(value, list) and len(value) == 2 and all(isinstance(k, str) for k in value)
+
+
+def _index_load():
+    parties = _index_data().get("parties")
     if not isinstance(parties, dict):
         return {}
     return {request_id: pair for request_id, pair in parties.items()
-            if isinstance(request_id, str) and _ID.fullmatch(request_id)
-            and isinstance(pair, list) and len(pair) == 2 and all(isinstance(k, str) for k in pair)}
+            if isinstance(request_id, str) and _ID.fullmatch(request_id) and _pair(pair)}
 
 
-def _index_store(parties):
-    _atomic_write(index_path(create=True), {"schema": INDEX_SCHEMA, "parties": parties})
+def _index_store(parties, there=None):
+    """``there`` (:func:`_there_load`) is kept as the file has it unless it is given."""
+    if there is None:
+        there = _there_load()
+    _atomic_write(index_path(create=True), {"schema": INDEX_SCHEMA, "parties": parties,
+                                            **({"there": there} if there is not None else {})})
 
 
 def _index_record(record):
@@ -376,7 +399,7 @@ def _index():
     a window request taking its receiving session (``settle``), rewrites its entry."""
     parties, ids = _index_load(), _record_ids()
     if ids == set(parties):
-        return parties
+        return {**parties, **requests_there()}
     with contextlib.suppress(OSError, ValueError):
         with request_lock("index"):
             parties, ids = _index_load(), _record_ids()
@@ -391,7 +414,7 @@ def _index():
                     changed = True
             if changed:
                 _index_store(parties)
-            return parties
+        return {**parties, **requests_there()}
     # The index could not be locked or written: answer from the records alone.
     for request_id in set(parties) - ids:
         del parties[request_id]
@@ -399,7 +422,240 @@ def _index():
         record = load(request_id)
         if record is not None:
             parties[request_id] = [_key(record["requester"]), _key(record["recipient"])]
-    return parties
+    return {**parties, **requests_there()}
+
+
+# --- requests recorded on another registered server --------------------------
+#
+# The same index file names, for each request whose letters are here, its two sessions and those
+# letters' refs (``there``). It is as much a cache as the rest: without it (an older release wrote
+# the file) the pending rows are read once and it is written again.
+
+def server_of(row):
+    """The registered server that keeps the request of this letter, or ``""``: its record is here,
+    or the row is no letter of the asking side. A report comes to the server that has the record."""
+    seal, sender = (row or {}).get("request"), (row or {}).get("from")
+    server = sender.get("server") if isinstance(sender, dict) else None
+    return server if isinstance(server, str) and valid_seal(seal) and not seal["role"].endswith("report") else ""
+
+
+def _there_load():
+    """``{"rq-…@server": {"parties": [requester key, recipient key], "refs": [...]}}``, or None: not in the file."""
+    there = _index_data().get("there")
+    if not isinstance(there, dict):
+        return None
+    return {name: entry for name, entry in there.items()
+            if isinstance(name, str) and _ID_THERE.fullmatch(name) and isinstance(entry, dict)
+            and _pair(entry.get("parties")) and isinstance(entry.get("refs"), list)}
+
+
+def _there_add(there, row):
+    """Name one letter in ``there``; whether that changed it. The newest request letter says who its two sessions are."""
+    name = "%s@%s" % (row["request"]["id"], server_of(row))
+    entry = there.get(name)
+    if entry is not None and row["ref"] in entry["refs"]:
+        return False
+    parties = [_key(row["from"]), _key(row["to"])]
+    if entry is None:
+        there[name] = {"parties": parties, "refs": [row["ref"]]}
+    else:
+        entry["refs"].append(row["ref"])
+        if row["request"]["role"] == "request":
+            entry["parties"] = parties
+    return True
+
+
+def _there_scan():
+    """Every letter of another server's request among the pending rows, oldest first."""
+    rows = []
+    pending = requests_dir().parent / "pending"
+    with contextlib.suppress(OSError):
+        for entry in os.scandir(pending):
+            if not re.fullmatch(r"[0-9a-f]{32}\.json", entry.name):
+                continue
+            with contextlib.suppress(OSError, ValueError):
+                raw = Path(entry.path).read_bytes()
+                if b'"server"' in raw and REF_SCHEMA.encode() in raw:
+                    row = json.loads(raw)
+                    if server_of(row) and _endpoint(row.get("to")) and _endpoint(row["from"]):
+                        rows.append(row)
+    there = {}
+    for row in sorted(rows, key=lambda row: row.get("created") or 0):
+        _there_add(there, row)
+    return there
+
+
+def _there(*, repair=True):
+    there = _there_load()
+    if there is None:
+        there = _there_scan()
+        if repair:
+            with contextlib.suppress(OSError, ValueError), request_lock("index"):
+                _index_store(_index_load(), there)
+    return there
+
+
+def requests_there(*, repair=True):
+    """``{"rq-…@server": [requester key, recipient key]}`` of the requests whose letters are here.
+    ``repair=False``: a display read that writes nothing."""
+    try:
+        return {name: entry["parties"] for name, entry in _there(repair=repair).items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def note_letter(ref, *, over=(), title="", label="", state="open"):
+    """A letter of another server's request is sealed here: ``(row, letters it found of over)``.
+
+    The row keeps what that server says of the request (``asked``) and the index names it. The
+    letters ``over`` that this one replaces or takes back are marked so: one that was not handed
+    to its session yet is not sent any more (:func:`withdrawn`). Run again it changes nothing."""
+    row = _mark_letter(ref, {"title": clean(title, _TITLE_LIMIT), "label": clean(label, 80), "state": state})
+    if not server_of(row):
+        raise ValueError("request-letter-unknown")
+    with request_lock("index"):
+        there = _there_load()
+        if there is None:
+            there = _there_scan()
+        if _there_add(there, row) or _there_load() is None:
+            _index_store(_index_load(), there)
+    return row, close_letters(over, "cancelled" if row["request"]["role"] == "cancel" else "superseded", like=row)
+
+
+def _mark_letter(ref, asked, *, heard=False):
+    """``heard``: the server said so now, whether or not it is news (:func:`keeps_history` counts from its last word)."""
+    peer_message = _peer_message_module()
+    with peer_message.pending_lock(ref, wait_until=time.monotonic() + _LOCK_WAIT_S / 2):
+        row = peer_message._read_pending(ref)
+        if row and (heard or {key: (row.get("asked") or {}).get(key) for key in asked} != asked):
+            row = dict(row, asked={**(row.get("asked") or {}), **asked, "at": time.time()})
+            peer_message._save_pending(row)
+        return row
+
+
+def close_letters(refs, state, *, like):
+    """Mark the letters ``refs`` of the request that ``like`` is a letter of; the rows that are here."""
+    found = []
+    for ref in refs:
+        with contextlib.suppress(OSError, ValueError):
+            row = _peer_message_module()._read_pending(ref)
+            if row and server_of(row) == server_of(like) and row["request"]["id"] == like["request"]["id"]:
+                found.append(_mark_letter(ref, {"state": state}) or row)
+    return found
+
+
+def _letter_over(row):
+    return (row.get("asked") or {}).get("state") in ("superseded", "cancelled")
+
+
+def _letters(name):
+    """The rows of one request's letters here, oldest first; the ones the seven-day history dropped are left out."""
+    entry = _there(repair=False).get(name)
+    rows = []
+    for ref in (entry or {}).get("refs") or ():
+        with contextlib.suppress(OSError, ValueError):
+            row = _peer_message_module()._read_pending(ref)
+            if row and server_of(row) == _ID_THERE.fullmatch(name)[2]:
+                rows.append(row)
+    return entry, rows
+
+
+def _record_there(name):
+    """What the sealed letters here say of a request on another server, as a record to read, never to write.
+
+    Its state is what that server last said; its reports are there alone."""
+    try:
+        entry, rows = _letters(name)
+    except (OSError, ValueError):
+        return None
+    opened = sorted((row for row in rows if row["request"]["role"] == "request"), key=lambda row: row["request"]["revision"])
+    if not opened:
+        return None
+    newest, server = opened[-1], server_of(opened[-1])
+    asked, sender = newest.get("asked") or {}, newest["from"]
+    state = asked.get("state") if asked.get("state") in _OPEN_STATES + _CLOSED_STATES else "open"
+    harness, _, sid = entry["parties"][1].partition(":")
+    alias = _peer_message_module().peer_alias(harness, sid).strip("[]")
+    updated = max([row["created"] for row in rows] + [(row.get("asked") or {}).get("at") or 0 for row in rows])
+    revisions = []
+    for row in opened:
+        number = row["request"]["revision"]
+        revisions.append({"n": number, "label": (row.get("asked") or {}).get("label") or "", "transfer_ref": row["ref"],
+                          "created": row["created"],
+                          "state": "superseded" if row is not newest else "cancelled" if state == "cancelled" else "current",
+                          "followups": [one["ref"] for one in rows if one["request"]["role"] == "followup"
+                                        and one["request"]["revision"] == number]})
+    return {"schema": SCHEMA, "id": name, "title": asked.get("title") or "", "created": opened[0]["created"], "updated": updated,
+            "requester": {"harness": sender["harness"], "session_id": sender["session_id"], "server": server,
+                          "name": "%s@%s" % (sender.get("tag") or sender.get("name") or sender["session_id"][:8], server)},
+            "recipient": {"harness": harness, "session_id": sid, "name": "" if alias == "?" else alias},
+            "address": "", "state": state, "revisions": revisions, "reports": [], "events": [], "sending": [],
+            "cancel": {"at": asked.get("at"), "reason": "", "notice_ref": None} if state == "cancelled" else None}
+
+
+def received(request_id, me):
+    """The request ``request_id`` (``rq-…``, or ``rq-…@<server>``) as session ``me`` may name it.
+
+    A record of this server is itself. One that is not here, or not ``me``'s, may be another
+    server's whose letter is here: ``me``'s first, else any (its reader is then told it is not
+    the recipient). None: nobody here has heard of it."""
+    record = load_settled(request_id)
+    if record is not None and (record["requester"].get("server") or any(_same(follow(record[side]), me)
+                                                                       for side in ("requester", "recipient"))):
+        return record
+    if isinstance(request_id, str) and _ID.fullmatch(request_id):
+        names = [name for name in requests_there() if name.startswith(request_id + "@")]
+        if not names and record is None:
+            # Its letter may be here with the writer stopped before the index named it.
+            with contextlib.suppress(OSError, ValueError), request_lock("index"):
+                there = _there_scan()
+                names = [name for name in there if name.startswith(request_id + "@")]
+                if names:
+                    _index_store(_index_load(), there)
+        found = [one for one in map(load, names) if one is not None]
+        record = next((one for one in found if _same(current_recipient(one), me)), record or next(iter(found), None))
+    return record
+
+
+def letters_held(record, me):
+    """``({ref: delivery state}, sessions)`` of the letters here of a request on another server.
+
+    ``sessions`` are those ``me`` stands for: the ones the letters were sealed for, and every session its
+    seat went through, since the record there may name any of them. Only the session that holds the
+    request now stands for anybody; an earlier window that reads it again takes nobody's place."""
+    _entry, rows = _letters(record["id"])
+    sessions = []
+    if _same(current_recipient(record), me):
+        sessions = [(row["to"]["harness"], row["to"]["session_id"]) for row in rows]
+        sessions += [(record["recipient"]["harness"], record["recipient"]["session_id"]), *_predecessors(me["harness"], me["session_id"])]
+    return {row["ref"]: row["state"] for row in rows}, [list(one) for one in dict.fromkeys(sessions)]
+
+
+def told(record, state):
+    """The server that keeps ``record`` answered: its newest letter here takes the state it named."""
+    if state in _OPEN_STATES + _CLOSED_STATES and record["revisions"] and (
+            state != record["state"] or state in _OPEN_STATES):  # (a closed one keeps the time it closed)
+        with contextlib.suppress(OSError, ValueError):
+            _mark_letter(record["revisions"][-1]["transfer_ref"], {"state": state}, heard=True)
+
+
+def keeps_history(row, now):
+    """Whether a received letter of a still open request on another server stays past the seven-day history.
+
+    That server asks again or closes within days; one it said nothing about for the retention
+    period of a closed record goes like any other row."""
+    asked = row.get("asked")
+    return (bool(server_of(row)) and isinstance(asked, dict) and asked.get("state") in _OPEN_STATES
+            and type(asked.get("at")) in (int, float) and now - asked["at"] < RETENTION_SECONDS)
+
+
+def _prune_there():
+    """Drop from the index the requests none of whose letters is here any more."""
+    pending = requests_dir().parent / "pending"
+    gone = lambda entry: not any((pending / (str(ref) + ".json")).exists() for ref in entry["refs"])  # noqa: E731
+    if any(gone(entry) for entry in _there().values()):
+        with request_lock("index"):
+            _index_store(_index_load(), {name: entry for name, entry in _there(repair=False).items() if not gone(entry)})
 
 
 # --- identity following (N3) ------------------------------------------------
@@ -409,9 +665,12 @@ def follow(endpoint, *, read_context=None):
 
     Only the lineage Hearting already confirms moves a request. A read that fails
     (unreadable, forked, unresolved) leaves it on the original session: it is
-    neither moved to a guessed session nor treated as lost.
+    neither moved to a guessed session nor treated as lost. A session on another registered
+    server is that server's to follow (it says who took its place: :func:`heard`).
     """
     harness, sid = endpoint["harness"], endpoint["session_id"]
+    if endpoint.get("server"):
+        return {key: endpoint[key] for key in ("harness", "session_id", "server", "name") if key in endpoint}
     try:
         import dispatch_seat_handover as handover
         new_sid, new_harness = handover.session_successor(
@@ -432,7 +691,7 @@ def current_requester(record):
 
 
 def _same(left, right):
-    return (left.get("harness"), left.get("session_id")) == (right.get("harness"), right.get("session_id"))
+    return all((left.get(key) or None) == (right.get(key) or None) for key in ("harness", "session_id", "server"))
 
 
 @contextlib.contextmanager
@@ -477,7 +736,9 @@ def _find_predecessors(harness, sid, read_context):
 def _reservation(record, what, role, revision, number, **fields):
     record["seq"] = int(record.get("seq") or 0) + 1
     entry = {"at": time.time(), **fields, "seq": record["seq"], "what": what, "role": role, "revision": int(revision),
-             "n": int(number), "ref": secrets.token_hex(16)}
+             "n": int(number), "ref": fields.get("ref") or secrets.token_hex(16)}
+    if what != "report" and record["recipient"].get("server"):
+        entry["server"] = record["recipient"]["server"]  # sealed there, not here
     record.setdefault("sending", []).append(entry)
     return entry
 
@@ -499,7 +760,10 @@ def _latest_revision(record):
 def _sealed(request_id, entry):
     """Is the transfer sealed under ``entry`` there? ``True``: it is. ``False``: the
     record is confirmed absent (or is not this seal). ``None``: could not be read
-    (permission, timeout, a damaged file): unknown is never treated as absent."""
+    (permission, timeout, a damaged file): unknown is never treated as absent. A letter to
+    another registered server is there or not by that server's word (:func:`heard`)."""
+    if entry.get("server"):
+        return entry.get("held")
     ref = entry.get("ref")
     if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref):
         return False
@@ -594,6 +858,10 @@ def _settle_locked(record, *, known=None, transfer_ref=None, now=None):
             applied = _apply(record, entry, transfer_ref if mine else None)
             if applied is not None:
                 changed = True
+                if entry.get("server") and not mine:
+                    # Confirmed by the other server's word while its own sender still waits for an
+                    # answer: that command run again is this letter, not a second one (:func:`_again`).
+                    record.setdefault("unheard", []).append(entry)
                 if mine:
                     result = applied
     # A revision reservation below an applied one that has no seal (its writer died, or
@@ -625,10 +893,17 @@ def _settle_locked(record, *, known=None, transfer_ref=None, now=None):
     return changed, result
 
 
-def take_place(seal, ended, supervisor):
+def take_place(seal, ended, supervisor, server=""):
     """The supervisor that received a message of this request for one of its two sessions, ended with no successor, takes
     that session's place in the record: it answers the request, or reads the answer, from then on. Best effort: the
-    receipt already stands."""
+    receipt already stands. ``server`` (:func:`server_of`): its record is there, and the letters here name who has it."""
+    if server:
+        with contextlib.suppress(OSError, ValueError), request_lock("index"):
+            there = _there(repair=False)
+            if entry := there.get("%s@%s" % (seal["id"], server)):
+                entry["parties"][1] = _key(supervisor)
+                _index_store(_index_load(), there)
+        return
     role = "requester" if seal["role"].endswith("report") else "recipient"
     with contextlib.suppress(OSError, ValueError), request_lock(seal["id"]):
         record = _load_for_update(seal["id"])
@@ -723,6 +998,37 @@ def confirm(request_id, reserved_ref, transfer_ref=None):
         return record, applied
 
 
+def heard(request_id, *, held=(), missing=(), sessions=(), who=None, answered=None):
+    """What the other registered server says of this request's letters: the record, settled by it.
+
+    ``held`` it has, ``missing`` it has not: its word is the evidence a seal here would be, so a
+    reservation nobody could confirm is applied or closed by the ordinary rules. ``who`` holds
+    letters sealed for ``sessions`` there: when the recipient is one of them, ``who`` has taken its
+    place by that server's own lineage, and the record names it from now on. ``answered``: the
+    letter whose sender has its answer now."""
+    with request_lock(request_id):
+        record = _load_for_update(request_id)
+        marked = False
+        for entry in _sending(record):
+            if entry.get("server") and (entry["ref"] in held or entry["ref"] in missing):
+                entry["held"], marked = entry["ref"] in held, True
+        changed, _result = _settle_locked(record)
+        if any(entry["ref"] == answered for entry in record.get("unheard") or ()):
+            record["unheard"] = [entry for entry in record["unheard"] if entry["ref"] != answered]
+            marked = True
+        recipient = record["recipient"]
+        if (who is not None and recipient.get("server") and not _same(recipient, who)
+                and [recipient["harness"], recipient["session_id"]] in sessions):
+            record["recipient"] = _identity({**who, "server": recipient["server"]})
+            _event(record, "received-by", session_id=who["session_id"])
+            changed = True
+            with contextlib.suppress(OSError, ValueError):
+                _index_record(record)
+        if changed or marked:
+            _store(record)
+        return record
+
+
 def abort(request_id, reserved_ref):
     """Drop a reservation whose seal failed. A new request with nothing else is removed.
 
@@ -754,8 +1060,9 @@ def abort(request_id, reserved_ref):
 # --- creation and revisions -------------------------------------------------
 
 def open_request(requester, recipient, *, title, address="", label="", discussion=False, deadline=None,
-                 pair=None, parent=None, topic=None, guest=None):
-    """Write a new request with revision 1 reserved: ``(record, reservation)``.
+                 pair=None, parent=None, topic=None, guest=None, digest=None):
+    """Write a new request with revision 1 reserved: ``(record, reservation)``. ``digest``: its
+    text's, by which the same command run again finds it (:func:`unanswered`).
 
     It is listed for both sessions at once (as not confirmed until its seal exists)."""
     if not (_endpoint(requester) and _endpoint(recipient)):
@@ -777,7 +1084,7 @@ def open_request(requester, recipient, *, title, address="", label="", discussio
             record["discussion_deadline"] = now + DISCUSSION_SECONDS
             if deadline is not None:
                 record["discussion_deadline"] = min(deadline, record["discussion_deadline"])
-        entry = _reservation(record, "revision", "request", 1, 1, label=clean(label, 80))
+        entry = _reservation(record, "revision", "request", 1, 1, label=clean(label, 80), **({"digest": digest} if digest else {}))
         if pair:
             peer_id = "rq-" + secrets.token_hex(3)
             if peer_id == request_id or _record_path(peer_id).exists():
@@ -791,6 +1098,40 @@ def open_request(requester, recipient, *, title, address="", label="", discussio
                 _index_record(record)
             return record, entry
     raise ValueError("request-id-exhausted")
+
+
+def unanswered(requester, recipient, *, title, label, digest):
+    """``(record, reservation)`` of this same request to another server when no answer said whether it arrived, else None.
+
+    The command run again is that request, not a new one: its number and its letter's ref stay. The
+    reservation is marked ``again``: a run that reaches nobody says nothing of the one before it."""
+    for record in session_requests(requester["harness"], requester["session_id"])["out"]:
+        if _same(record["recipient"], recipient) and record["title"] == clean(title, _TITLE_LIMIT):
+            entry = _again(record, label, digest)
+            if entry is not None and (entry["what"], entry["n"]) == ("revision", 1):
+                return record, entry
+    return None
+
+
+def _again(record, label, digest):
+    """The letter to another server that this same command sent before and heard no answer to, else None.
+
+    One its server confirmed since is waited for as long as a message is (a day), and no longer than until
+    the asking session takes in a report on it: from then on it knows, and the same words are a new one."""
+    def known(entry):
+        for report in record["reports"]:
+            if report["revision"] == entry["revision"] and report["at"] >= entry["at"]:
+                with contextlib.suppress(OSError, ValueError):
+                    if (_peer_message_module()._read_pending(report["transfer_ref"]) or {}).get("state") == "received":
+                        return True
+        return False
+    waiting = _sending(record) + [entry for entry in record.get("unheard") or ()
+                                  if entry["at"] >= time.time() - 86400 and not known(entry)]
+    for entry in waiting:
+        if entry.get("server") and entry.get("digest") == digest and (
+                label is None and entry["what"] == "followup" or label is not None and clean(label, 80) == entry.get("label", "")):
+            return dict(entry, again=True)
+    return None
 
 
 def _publish_new(path, record):
@@ -819,7 +1160,8 @@ def reserve(requester, recipient, *, title, address="", label=""):
 
 def _identity(endpoint):
     return {"harness": endpoint["harness"], "session_id": endpoint["session_id"],
-            "name": clean(endpoint.get("name") or "", 80)}
+            "name": clean(endpoint.get("name") or "", 80),
+            **({"server": endpoint["server"]} if endpoint.get("server") else {})}
 
 
 def commit_open(request_id, transfer_ref, *, label=None):
@@ -1055,6 +1397,9 @@ def reserve_message(request_id, *, label=None, digest=None, received=None):
             if label is None or label == revision_of(record, 1)["label"]:
                 raise ValueError("discussion-closed")
         discussion = discussion_revision(record, newest) and (label is None or label == newest_label)
+        fields = {"digest": digest} if record["recipient"].get("server") and digest else {}
+        if fields and (entry := _again(record, label, digest)):
+            return record, entry
         if discussion:
             previous = _discussion_followup(record, target)
             if previous and digest and previous.get("discussion_digest") == digest:
@@ -1068,7 +1413,7 @@ def reserve_message(request_id, *, label=None, digest=None, received=None):
             top = max([r["n"] for r in record["revisions"]]
                       + [e["n"] for e in _sending(record, "revision")] + [0])
             entry = _reservation(record, "revision", "request", top + 1, top + 1,
-                                 label=clean(label, 80))
+                                 label=clean(label, 80), **fields)
         elif discussion:
             if previous:
                 raise ValueError("discussion-followup-used")
@@ -1082,7 +1427,7 @@ def reserve_message(request_id, *, label=None, digest=None, received=None):
             serial = (len(target["followups"]) if target else 0) + len(
                 [e for e in _sending(record, "followup") if e.get("revision") == newest]) + 1
             entry = _reservation(record, "followup", "followup", newest, serial,
-                                 label=newest_label)
+                                 label=newest_label, **fields)
         _store(record)
         return record, entry
 
@@ -1127,9 +1472,10 @@ class ReportRecipientChanged(ValueError):
 
 
 def reserve_report(request_id, *, kind, revision, result="", remaining="", artifact="",
-                   reporter=None, digest=None, received=None, at=None):
+                   reporter=None, digest=None, received=None, at=None, ref=None):
     """Reserve one report: ``(record, reservation)``; its number is fixed here. ``at``: when the answer was given, where it was
-    not now (a temporary member's, read after its turn ended).
+    not now (a temporary member's, read after its turn ended). ``ref``: the one another registered server fixed for a report
+    of its session; one that is here already is that report, whatever became of the answer to it.
 
     The report belongs to the revision it answers. A report for a revision that is
     no longer current, or for a request already closed, is `late`: once applied it
@@ -1143,6 +1489,10 @@ def reserve_report(request_id, *, kind, revision, result="", remaining="", artif
         record = _settled_for_update(request_id, now=at)
         if record["state"] == "preparing":
             raise ValueError("request-incomplete")
+        for known in [*record["reports"], *_sending(record, "report")] if ref else ():
+            if ref in (known.get("transfer_ref"), known.get("ref")):
+                role = "late-report" if known.get("late") else "report"
+                return record, dict(known, ref=ref, role=role, reused="transfer_ref" in known)
         target = revision_of(record, revision)
         if target is None:
             raise ValueError("revision-unknown")
@@ -1174,7 +1524,7 @@ def reserve_report(request_id, *, kind, revision, result="", remaining="", artif
                              kind=kind, result=clean(result, _RESULT_LIMIT),
                              remaining=clean(remaining, 400), artifact=clean(artifact, 300),
                              reporter=_identity(reporter) if reporter is not None else None,
-                             late=late, **({"at": at} if at else {}))
+                             late=late, **({"at": at} if at else {}), **({"ref": ref} if ref else {}))
         if discussion:
             entry["discussion_digest"] = digest
         _store(record)
@@ -1211,11 +1561,16 @@ def _cancel_locked(record, reason, now, *, deadline=False):
     _event(record, "cancelled")
 
 
-def set_cancel_notice(request_id, notice_ref, *, failed="", skipped=""):
+def set_cancel_notice(request_id, notice_ref, *, failed="", skipped="", untold=""):
+    """``untold``: the ref of the word to another registered server that it did not answer; the
+    cancel command run again sends that one (``peer_request_cmd``)."""
     with request_lock(request_id):
         record = _load_for_update(request_id)
         if record.get("cancel") is None:
             return record
+        record["cancel"].pop("untold", None)
+        if untold:
+            record["cancel"]["untold"] = untold
         if notice_ref:
             record["cancel"]["notice_ref"] = notice_ref
             record["cancel"].pop("notice_skipped", None)
@@ -1317,9 +1672,11 @@ def withdrawn(row):
 
     Read only (a carrier calls it under its pending lock): a cancelled request,
     a revision marked superseded or cancelled, or a newer applied revision
-    withdraws it."""
+    withdraws it. A letter from another registered server was marked when that server said so."""
     if not isinstance(row, dict) or row.get("state") != "pending":
         return False
+    if (row.get("from") or {}).get("server"):
+        return bool(server_of(row)) and row["request"]["role"] != "cancel" and _letter_over(row)
     for ref in row.get("refs") or ():
         parsed = parse_ref(ref)
         if parsed is None or parsed["role"] not in ("request", "followup", "said"):
@@ -1392,6 +1749,8 @@ def suppress_sender_delay_notice(row, *, overdue=False):
     number, role = seal["revision"], seal["role"]
     if ref_for(seal["id"], number, role) not in row.get("refs", ()):
         return False
+    if server_of(row):
+        return _letter_over(row)
     try:
         record = load(seal["id"])
         if not record:
@@ -1435,6 +1794,8 @@ def current_transfer(row):
     number, role = seal["revision"], seal["role"]
     if ref_for(seal["id"], number, role) not in row.get("refs", ()):
         return False
+    if server_of(row):
+        return not _letter_over(row)  # its record is on that server; the sealed letter is the proof here
     record = load(seal["id"])
     if record is None or _revision_withdrawn(record, seal, require_parent=True):
         return False
@@ -1521,6 +1882,8 @@ def prune(now=None, *, examine=64):
     is cancelled. Returns the removed ids.
     A removed record leaves the index by itself (the index follows the files)."""
     now = time.time() if now is None else now
+    with contextlib.suppress(OSError, ValueError):
+        _prune_there()
     try:
         directory = requests_dir()
         names = sorted(name for name in os.listdir(directory)
@@ -1598,6 +1961,10 @@ def _notice_sender(record):
     recipient = record["recipient"]
     if unbound(record):
         return {"harness": recipient["harness"], "session_id": None, "name": recipient.get("name") or None}
+    if recipient.get("server"):
+        tag = (recipient.get("name") or "").partition("@")[0]
+        return {"harness": recipient["harness"], "session_id": recipient["session_id"], "name": None,
+                "server": recipient["server"], "tag": tag if re.fullmatch(r"[0-9a-f]{2}", tag) else ""}
     return recipient
 
 
@@ -1638,7 +2005,8 @@ def _age_pass(record, now):
             return None
         # A missing seal is an unconfirmed reservation. An unreadable or just
         # published one still needs settlement before the clock may act.
-        if any(_sealed(request_id, entry) is not False for entry in _sending(fresh)):
+        # (A letter another server never confirmed waits for its command to be run again, not for a seal.)
+        if any(not entry.get("server") and _sealed(request_id, entry) is not False for entry in _sending(fresh)):
             return None
         reports, revisions = len(fresh["reports"]), len(fresh["revisions"])
         reask = fresh.get("reask") if isinstance(fresh.get("reask"), dict) else None
@@ -1663,6 +2031,9 @@ def _age_pass(record, now):
         _store(fresh)
     if waiting:
         _age_notice(fresh, reason)
+        if fresh["recipient"].get("server"):
+            import peer_servers
+            peer_servers.take_back_later(_peer_message_module(), fresh, message_refs(fresh))
         return "expired"
     record = fresh
     if unbound(record):
@@ -1672,7 +2043,11 @@ def _age_pass(record, now):
     body = line + "\n\n3일 동안 답이 없어 한 번 되묻습니다. 계속 진행해 주세요."
     refs = [ref_for(record["id"], revision["n"], "followup")] if revision else []
     try:
-        ref = _age_send(body, current_requester(record), current_recipient(record), refs)
+        if record["recipient"].get("server"):
+            import peer_servers
+            ref = peer_servers.send_later(_peer_message_module(), current_requester(record), record["recipient"], body, refs)
+        else:
+            ref = _age_send(body, current_requester(record), current_recipient(record), refs)
     except (OSError, ValueError):
         ref = ""
     if ref:
@@ -1879,6 +2254,16 @@ def delivery_word(row):
     return " · ".join(part for part in (_ui_text(key), hold_words(row)) if part)
 
 
+def _delivery_there(record, revision):
+    """The delivery column of a letter whose row is on another server: held there, or seen (it was answered)."""
+    server = record["recipient"].get("server")
+    if not server:
+        return ""
+    if any(report["revision"] == revision["n"] for report in record["reports"]):
+        return _ui_text("peer.delivery.seen")
+    return _ui_text("peer.delivery.there", server=server)
+
+
 def describe(record, *, rows=None, now=None):
     """Plain summary lines for `show`; ``rows`` maps a transfer ref to its pending row."""
     now = time.time() if now is None else now
@@ -1888,9 +2273,9 @@ def describe(record, *, rows=None, now=None):
     for revision in record["revisions"]:
         line = "revision=%d state=%s label=%s delivery=%s" % (
             revision["n"], revision["state"], revision.get("label", ""),
-            delivery_word(rows.get(revision["transfer_ref"])) or "-")
-        if revision.get("unsealed") and _sealed(record["id"], {
-                "ref": revision["transfer_ref"], "revision": revision["n"], "role": "request"}) is not True:
+            delivery_word(rows.get(revision["transfer_ref"])) or _delivery_there(record, revision) or "-")
+        if revision.get("unsealed") and (record["recipient"].get("server") or _sealed(record["id"], {
+                "ref": revision["transfer_ref"], "revision": revision["n"], "role": "request"}) is not True):
             line += " unconfirmed reason=no-seal"  # closed as superseded; nothing was ever sent
         lines.append(line)
     for report in record["reports"]:

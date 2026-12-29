@@ -4186,9 +4186,8 @@ same text to the same address is that same message: the server that holds it say
 it and takes nothing in twice. When the receiving server cannot open ssh back,
 the send says so. The one-hour and ended-recipient notices go back over one such call, tried
 once, with its outcome in the message row's `sender_notice_receipt`; while that row cannot be
-read, none is sent. Not covered: a request
-or report (`request <address>@<server>` is refused by name), `watch`, and a first input to a
-window with no session yet.
+read, none is sent. A request crosses too (below). Not covered: `watch`, a completion notice, a
+hand-over, and a first input to a window with no session yet.
 
 **Peer requests.** A request for work is `peer-steward.py request <address> --body-file
 <file>` (a new `--rev` label supersedes the revision; `request <rq-id> --cancel` withdraws
@@ -4198,6 +4197,21 @@ cancel notice, the panel request line and `show`, so where the remaining work li
 findable — there is no separate handover state or flag. Its answer is
 `report [<rq-id>] [--partial | --reject <why>] --result <line>`, and
 `show [<rq-id>]` prints the sealed body (no id: this session's open requests).
+
+**A request to a session on another registered server** is the same command:
+`request <address>@<server>`, or an address found on one other server alone, as for `prompt`. Its
+record stays on the asking server only. The receiving server holds the sealed letters, which name
+the asking server and the request's number and revision, and marks on them what that server last
+said (open, partly answered, closed, replaced). There, `report rq-…` and `show rq-…` ask the
+asking server once, which runs them on its record by its own rules; whether this session may
+report is the receiving server's to say, from its letters and its own lineage. A new `--rev`, a
+follow-up and `--cancel` cross as well. The receiving session's lists (`show`, the panel, Fleet,
+the steward check) name such a request `rq-…@<server>` from the letters, without calling anyone.
+A server that does not answer is said with its reason, and nothing repeats by itself: after
+`delivery=unconfirmed` (or `notice=unconfirmed` on a cancel) run the same command again, and it is
+recorded once. `show` then still prints the letter kept here. A server on a release that takes no
+requests answers `hearting-too-old`, and nothing of the request is left on either side.
+`--discussion` and `--route` stay on one server and are refused by name.
 Request lines print these as `hearting run peer-steward …`; where `hearting` is not on
 `PATH`, run `~/.local/bin/hearting run …`.
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes

@@ -765,7 +765,8 @@ def _peer_requests(sessions, records, now=None):
                         observed["rows"][ref] = None
     try:
         peer_request = utility("peer_request")
-        parties, ids = peer_request._index_load(), peer_request._record_ids()
+        there = peer_request.requests_there(repair=False)  # other servers' requests whose letters are here
+        parties, ids = {**peer_request._index_load(), **there}, peer_request._record_ids() | set(there)
     except Exception:  # noqa: BLE001 -- no request store: no request lines
         return observed
     pm = peer_messages._load_peer_message()
