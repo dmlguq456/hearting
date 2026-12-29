@@ -3083,11 +3083,13 @@ class ReviewedWorktreeSettlementTest(unittest.TestCase):
         fixture._closed_owner(self.jobs, self.owner)
         self.meta = exact_attempt_row(self.jobs, self.owner).metadata
 
-    def settle(self, at_claim=lambda: None):
+    def settle(self, at_claim=lambda: None, at_proof=lambda: None, entry=None):
         """One settlement as the runtime runs it. ``at_claim`` runs once the first registry lock of the
-        terminal claim is held, the last moment before that claim. Returns the full reads it took."""
+        terminal claim is held, ``at_proof`` as the proof inside that lock starts. Returns the full reads."""
         from dispatch_completion_join import materialize_after_terminal_close
-        read, lock, reads, claims = self.subject._read_regular, T._jobs_lock, [], []
+        entry = entry or (lambda: materialize_after_terminal_close(self.jobs, self.owner))
+        read, lock, prove = self.subject._read_regular, T._jobs_lock, T.prove_terminal_authority
+        reads, claims, locked = [], [], []
 
         @contextlib.contextmanager
         def claim_lock(jobs):
@@ -3095,7 +3097,16 @@ class ReviewedWorktreeSettlementTest(unittest.TestCase):
                 if not claims:
                     claims.append(1)
                     at_claim()
-                yield held
+                locked.append(1)
+                try:
+                    yield held
+                finally:
+                    locked.pop()
+
+        def proof(request):
+            if locked:
+                at_proof()
+            return prove(request)
 
         def counted(path):
             if path == self.worktree / "engine.py":
@@ -3103,8 +3114,9 @@ class ReviewedWorktreeSettlementTest(unittest.TestCase):
             return read(path)
 
         with mock.patch.object(self.subject, "_read_regular", side_effect=counted), \
-                patch_split(T, "_jobs_lock", side_effect=claim_lock):
-            materialize_after_terminal_close(self.jobs, self.owner)
+                patch_split(T, "_jobs_lock", side_effect=claim_lock), \
+                mock.patch.object(T, "prove_terminal_authority", side_effect=proof):
+            entry()
         self.claims = len(claims)
         return len(reads)
 
@@ -3115,18 +3127,44 @@ class ReviewedWorktreeSettlementTest(unittest.TestCase):
         reads = self.settle()
         self.assertEqual((self.state(), self.claims, reads), ("complete", 1, 1))
 
-    def test_a_file_changed_just_before_the_claim_is_seen_at_the_claim(self):
+    def test_a_delivery_recovery_reads_the_reviewed_worktree_in_full_once(self):
+        from dispatch_completion_join import ensure_completion_record
+        made = []
+        reads = self.settle(entry=lambda: made.append(ensure_completion_record(self.jobs, self.owner, {}, now=0.0)))
+        self.assertEqual((made[0].reason, self.state(), reads), ("created", "complete", 1))
+
+    def test_the_finish_command_reads_the_reviewed_worktree_in_full_once(self):
+        import io
+        import runpy
+        command = [T.__file__, "finish", "--jobs", str(self.jobs), "--attempt", self.owner]
+        printed, read, reads = io.StringIO(), self.subject._read_regular, []
+
+        def counted(path):
+            reads.append(path.name)
+            return read(path)
+
+        with mock.patch.object(sys, "argv", command), contextlib.redirect_stdout(printed), \
+                mock.patch.object(self.subject, "_read_regular", side_effect=counted), \
+                self.assertRaises(SystemExit) as ended:
+            runpy.run_path(T.__file__, run_name="__main__")
+        self.assertEqual((ended.exception.code, json.loads(printed.getvalue())["result"]), (0, "completed"))
+        self.assertEqual((self.state(), reads.count("engine.py")), ("complete", 1))
+
+    def test_a_file_changed_before_the_claim_is_seen_by_the_proof_inside_the_lock(self):
         engine = self.worktree / "engine.py"
-        for change, undo in ((lambda: engine.write_text("value = 'edited'\n", encoding="utf-8"),
-                              lambda: engine.write_text("value = 'reviewed'\n", encoding="utf-8")),
-                             (lambda: (self.worktree / "late.py").write_text("late = 1\n", encoding="utf-8"),
-                              lambda: (self.worktree / "late.py").unlink())):
-            reads = self.settle(at_claim=change)
-            self.assertEqual((self.state(), self.claims), ("pending", 1))
-            self.assertIsNone(T.dispatch_contract.terminal_claim_observation(
-                self.jobs, self.route["route_id"], self.owner), "a changed source is never claimed")
-            self.assertEqual(reads, 2, "the changed tree is read in full again")
-            undo()
+        edit = (lambda: engine.write_text("value = 'edited'\n", encoding="utf-8"),
+                lambda: engine.write_text("value = 'reviewed'\n", encoding="utf-8"))
+        add = (lambda: (self.worktree / "late.py").write_text("late = 1\n", encoding="utf-8"),
+               lambda: (self.worktree / "late.py").unlink())
+        for moment in ("at_claim", "at_proof"):
+            for change, undo in (edit, add):
+                with self.subTest(moment=moment, change=change):
+                    reads = self.settle(**{moment: change})
+                    self.assertEqual((self.state(), self.claims), ("pending", 1))
+                    self.assertIsNone(T.dispatch_contract.terminal_claim_observation(
+                        self.jobs, self.route["route_id"], self.owner), "a changed source is never claimed")
+                    self.assertEqual(reads, 2, "the changed tree is read in full again")
+                undo()
         self.settle()
         self.assertEqual(self.state(), "complete")
 

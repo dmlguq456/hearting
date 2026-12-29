@@ -28,7 +28,7 @@ from route_form import one_shot_review_nodes, serial_attempt_route
 import dispatch_contract
 import dispatch_lock_order
 from dispatch_attempt_policy import verdict_pass
-from review_source_subject import confirm_sources_again, held_gates, held_observations
+from review_source_subject import confirm_sources_again, held_gates, settlement_reads
 
 _TOPOLOGY = None
 
@@ -1847,13 +1847,6 @@ def _unsettled_result(reason, detail=None):
         next_step={"action": choice.next_action, "retry_when": choice.retry_when} if choice.retry_when else None)
 
 
-@contextmanager
-def settlement_reads():
-    """One settlement reads the reviewed worktree and the process table once; the claim looks at both again."""
-    with held_observations(), dispatch_contract.process_table_scan_scope(lazy=True):
-        yield
-
-
 @settlement_reads()
 def settle_terminal_commit(request: TerminalCommitRequest, services: Any = None) -> TerminalCommitResult:
     production_services = services is None
@@ -2921,12 +2914,13 @@ if __name__ == "__main__":
         print(json.dumps(inspect_owner_completion(args.jobs, row.status, row.metadata)))
         raise SystemExit(0)
     dispatch_contract.ensure_global_registry_writable(args.jobs)
-    result = settle_owner_completion(args.jobs, row.status, row.metadata)
-    if result is None:
-        print(json.dumps({"result": "not-applicable", "reason": "no-runtime-owned-successful-workflow"}))
-        raise SystemExit(3)
-    if result.result == "completed":
-        materialize_after_terminal_close(args.jobs, args.attempt)
+    with settlement_reads():
+        result = settle_owner_completion(args.jobs, row.status, row.metadata)
+        if result is None:
+            print(json.dumps({"result": "not-applicable", "reason": "no-runtime-owned-successful-workflow"}))
+            raise SystemExit(3)
+        if result.result == "completed":
+            materialize_after_terminal_close(args.jobs, args.attempt)
     print(json.dumps({"result": result.result, "reason": result.reason, "detail": result.detail,
                       **({"next_step": result.next_step} if result.next_step is not None else {}),
                       **({"shared_publication": result.shared_publication} if result.shared_publication is not None else {})}))

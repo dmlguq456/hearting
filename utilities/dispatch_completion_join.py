@@ -135,6 +135,7 @@ from codex_dispatch_terminal import (  # noqa: E402
     _escape_and_bound,
 )
 from dispatch_degradation import record_degradation  # noqa: E402
+from review_source_subject import settlement_reads  # noqa: E402
 from dispatch_attempt_policy import (  # noqa: E402
     SAME_PROVIDER_REFUSAL, content_refusal, provider_failure_kind, readable_result,
 )
@@ -605,7 +606,7 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str, *,
             from dispatch_owner_input import materialize_unresolved
             materialize_unresolved(jobs, attempt_id)
         if row.metadata.get("workflow_completion") == "runtime-v1":
-            from dispatch_terminal_commit import settle_owner_completion, settlement_reads
+            from dispatch_terminal_commit import settle_owner_completion
             refused = ""
             with settlement_reads():
                 if owner_delivery_admission(jobs, row.status, row.metadata) == "blocked":
@@ -741,6 +742,7 @@ class RecordOutcome(NamedTuple):
     wait: bool
 
 
+@settlement_reads()   # the admission it asks first and the settlement it may start are one
 def ensure_completion_record(jobs: Path, attempt_id: str, memo: dict, *,
                              interval: float = 5.0, now: float | None = None) -> RecordOutcome:
     """The one call a completion carrier makes when it reads the exact record of

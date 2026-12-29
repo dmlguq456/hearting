@@ -6,7 +6,6 @@ publication identity live in a separate immutable binding beside jobs.log.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import contextvars
 import hashlib
@@ -425,35 +424,25 @@ def _read_regular(path: Path) -> tuple[bytes, tuple[int, ...]]:
     return b"".join(chunks), _stat_key(after)
 
 
-def _digest_regular(path: Path) -> tuple[str, tuple[int, ...]]:
-    data, observed = _read_regular(path)
-    return _sha(data), observed
-
-
-def _digest_ahead(path: Path) -> tuple[str | None, tuple[int, ...] | None]:
-    try:
-        return _digest_regular(path)
-    except (OSError, SourceSubjectError):
-        return None, None   # `_snapshot_once` looks at this path itself and names what is wrong
-
-
-# What one settlement holds: ``sources`` (root, scopes) -> (subject, snapshots) of a tree read in
-# full, and ``gates``, the passing `terminal_gate_observation` rows. None outside a settlement.
+# What one settlement holds: ``sources`` (root, scopes) -> (subject, snapshots, trusted) of a tree
+# read in full, and ``gates``, the passing `terminal_gate_observation` rows. None outside one.
 _HELD = contextvars.ContextVar("settlement_held_observations", default=None)
 
 
 @contextlib.contextmanager
-def held_observations():
-    """One settlement reads a source tree in full once and observes a passing gate once.
+def settlement_reads():
+    """One settlement reads the reviewed worktree and the process table once and observes a passing gate once.
 
-    `confirm_sources_again` looks again at the claim; outside this scope every look reads anew.
+    The claim looks at all of it again (`confirm_sources_again`); outside this scope every look reads anew.
     """
     if _HELD.get() is not None:
         yield
         return
+    from dispatch_contract import process_table_scan_scope
     token = _HELD.set({"sources": {}, "gates": {}})
     try:
-        yield
+        with process_table_scan_scope(lazy=True):
+            yield
     finally:
         _HELD.reset(token)
 
@@ -465,16 +454,13 @@ def held_gates() -> dict | None:
 
 
 def confirm_sources_again() -> None:
-    """Drop the held gate rows, and every held tree whose inventory or file stats changed since its read."""
+    """Trust nothing held: the next gate is observed anew, and the `observe` in it looks at the tree's
+    inventory and file stats at that moment and reads the tree in full again when either moved."""
     held = _HELD.get()
-    if held is None:
-        return
-    held["gates"].clear()
-    for key, (_subject, snapshots) in list(held["sources"].items()):
-        try:
-            _fence(snapshots)
-        except (OSError, SourceSubjectError):
-            del held["sources"][key]   # the next `observe` reads the tree in full
+    if held is not None:
+        held["gates"].clear()
+        held["sources"].update({key: (subject, snapshots, False)
+                                for key, (subject, snapshots, _trusted) in held["sources"].items()})
 
 
 def _snapshot_once(root: Path, scopes: tuple[str, ...], snapshots: list,
@@ -491,11 +477,7 @@ def _snapshot_once(root: Path, scopes: tuple[str, ...], snapshots: list,
     source_paths = {relative for relative in paths if _candidate(relative, scopes)}
     manifest: list[dict] = []
     observations: list[tuple[Path, tuple[int, ...] | None]] = []
-    ordered = sorted(source_paths, key=os.fsencode)
-    # Opening one file at a time is most of a read over NFS, so eight are opened together.
-    with ThreadPoolExecutor(8) as readers:
-        ahead = list(readers.map(_digest_ahead, (root / relative for relative in ordered)))
-    for relative, (digest, observed) in zip(ordered, ahead):
+    for relative in sorted(source_paths, key=os.fsencode):
         path = _safe_checkout_path(root, relative)
         index_mode, index_oid = staged.get(relative, (0, ""))
         try:
@@ -525,10 +507,9 @@ def _snapshot_once(root: Path, scopes: tuple[str, ...], snapshots: list,
                              "gitlink_oid": index_oid, "content_sha256": nested_digest})
             observations.append((path, _stat_key(info)))
         elif stat.S_ISREG(info.st_mode):
-            if observed != _stat_key(info):
-                digest, observed = _digest_regular(path)
+            data, observed = _read_regular(path)
             manifest.append({"path": relative, "kind": "file", "mode": mode,
-                             "content_sha256": digest})
+                             "content_sha256": _sha(data)})
             observations.append((path, observed))
         else:
             raise SourceSubjectError("review-source-file-kind-unsupported", relative)
@@ -1030,8 +1011,15 @@ def observe(route: dict, node: dict, *, worktree: str | Path | None = None,
     if not scopes:
         raise SourceSubjectError("review-source-scope-unavailable", str(node.get("id", "")))
     held = (_HELD.get() or {}).get("sources")
-    if held is not None and (root, scopes) in held:
-        return held[root, scopes][0]
+    if held and (root, scopes) in held:
+        subject, snapshots, trusted = held.pop((root, scopes))
+        try:
+            if not trusted:
+                _fence(snapshots)
+            held[root, scopes] = subject, snapshots, True
+            return subject
+        except (OSError, SourceSubjectError):
+            pass   # it moved since: read it in full below
     last_error: SourceSubjectError | None = None
     for attempt in range(3):
         snapshots: list = []
@@ -1043,7 +1031,7 @@ def observe(route: dict, node: dict, *, worktree: str | Path | None = None,
                        "digest": digest, "manifest": manifest,
                        "scope": list(scopes), "provenance": provenance}
             if held is not None:
-                held[root, scopes] = subject, snapshots
+                held[root, scopes] = subject, snapshots, True
             return subject
         except SourceSubjectError as exc:
             last_error = exc

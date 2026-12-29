@@ -1188,6 +1188,19 @@ class SourceSubjectTest(unittest.TestCase):
                 self.assertTrue(changed)
                 self.assertEqual(current["digest"], self.observe()["digest"])
 
+    def test_a_file_behind_a_symlinked_folder_is_refused_before_it_is_read(self):
+        outside = Path(self.temp.name) / "outside"
+        outside.mkdir()
+        (outside / "test_engine.py").write_text("not this checkout's\n", encoding="utf-8")
+        (self.repo / "tests/test_engine.py").unlink()
+        (self.repo / "tests").rmdir()
+        (self.repo / "tests").symlink_to(outside)
+        with mock.patch.object(SUBJECT, "_read_regular", wraps=SUBJECT._read_regular) as read:
+            with self.assertRaises(SUBJECT.SourceSubjectError) as refused:
+                self.observe()
+        self.assertEqual(refused.exception.reason, "review-source-parent-symlink")
+        self.assertNotIn("test_engine.py", [call.args[0].name for call in read.call_args_list])
+
     def test_snapshot_race_stays_unknown_instead_of_publishing_a_mixed_subject(self):
         original_reader = SUBJECT._read_regular
 
