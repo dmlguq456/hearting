@@ -3810,13 +3810,14 @@ def _example_korean_parts(parts, explicit):
     return roots
 
 
-def _example_word_groups(text, *, labels=(), limit=None):
+def _example_word_groups(text, *, labels=(), limit=None, remainder_words=()):
     """Keep one group per spelling, preserving independently written words."""
     import reach
     groups = {}
     quantities = {}
     singles = set()
     korean_compounds = set()
+    korean_surfaces = {}
     separator = re.compile(r"[-‐‑‒–—_/]")
     words = list(_example_words(_example_without_labels(text, labels)))
     explicit = set(_example_explicit_stems(words))
@@ -3831,8 +3832,12 @@ def _example_word_groups(text, *, labels=(), limit=None):
                 key = next(iter(roots))
                 singles.add(key)
             else:
-                key = "".join(parts)
-                korean_compounds.add(key)
+                # Use the same particle- and inflection-normalized spelling
+                # whether the compound is written joined or separated.
+                key = "".join(roots)
+                if word in remainder_words:
+                    korean_compounds.add(key)
+                korean_surfaces.setdefault(key, set()).add("".join(parts))
             terms = set().union(*roots.values())
         else:
             # Keep identifiers whole so embedded numbers cannot match on their own.
@@ -3854,7 +3859,7 @@ def _example_word_groups(text, *, labels=(), limit=None):
     kept = []
     for key, parts in groups.items():
         if key in singles or parts.isdisjoint(singles):
-            alternatives = parts | quantities.get(key, set())
+            alternatives = parts | quantities.get(key, set()) | korean_surfaces.get(key, set())
             kept.append(frozenset((alternatives - singles) | {key}))
         elif key in korean_compounds:
             remaining = {part for part in parts if _example_korean_root(part, explicit) not in singles}
@@ -3937,8 +3942,11 @@ def _example_query_groups(query, labels):
 
 def _example_record_groups(title, aliases, entities, labels):
     # Compounds can share words with aliases and entities. Group the whole record together.
-    text = " ".join([title or "", *_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)])
-    return _example_word_groups(text, labels=labels)
+    auxiliary = [*_normalize_capsule_list(aliases), *_normalize_capsule_list(entities)]
+    extra = " ".join(auxiliary)
+    remainder_words = {word for word, _ in _example_words(_example_without_labels(extra, labels))}
+    text = " ".join([title or "", extra])
+    return _example_word_groups(text, labels=labels, remainder_words=remainder_words)
 
 
 def _example_title_queryable(title, labels, aliases, entities):

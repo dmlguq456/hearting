@@ -437,6 +437,61 @@ class ExampleLookupTest(LegacyExamplesFixture):
                     check(rid, query, True)
             check(rid, '정규화한 정규화할', False)
 
+    def test_korean_compounds_keep_one_slot_and_normalize_particles(self):
+        topics = ('--topic', 'field:code', '--topic', 'unit:dev/backend')
+        body = 'Synthetic equipment maintenance record with independent scheduling details.'
+        route = self.iso.root / 'korean-compound-route.json'
+        route.write_text(json.dumps({'field': 'code', 'nodes': []}))
+        args = SimpleNamespace(worker_type='stage', unit='dev/backend', completion_gate=None,
+                               worktree=str(self.proj), attempt_id='example-compound', artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        def check(rid, query, expected):
+            call = ('examples', query, *topics)
+            self.assertEqual(expected, rid in self.ok(*call).stdout)
+            self.assertEqual(expected, body in self.ok(*call, '--open', rid).stdout)
+            prompt = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=HERE.parents[2])
+            self.assertEqual(expected, rid in prompt)
+            self.assertNotIn(body, prompt)
+        saved = self.ok('add', 'durable', 'personal-example', body + ' schedule',
+                        '--headline', '장비점검 일정', *topics)
+        schedule = json.loads(saved.stdout.removeprefix('[example] '))['id']
+        for query in ('장비-점검의 일정을 확인합니다', '장비-점검 일정을 확인합니다'):
+            with self.subTest(query=query):
+                check(schedule, query, True)
+        for suffix in (' new', ' legacy'):
+            flags = ('--headline', '장비-점검 기록', '--alias', '장비-점검의 경과', *topics)
+            if suffix == ' new':
+                out = self.ok('add', 'durable', 'personal-example', body + suffix, *flags)
+                rid = json.loads(out.stdout.removeprefix('[example] '))['id']
+            else:
+                rid = self.seed(body + suffix, *flags, rtype='personal-example')
+            for query, expected in (('장비-점검을 마친 뒤 장비-점검 결과를 봅니다', False),
+                                    ('장비-점검을 마친 뒤 결과를 봅니다', False),
+                                    ('장비-점검 기록', True)):
+                with self.subTest(suffix=suffix, query=query):
+                    check(rid, query, expected)
+        plain = self.seed(body + ' plain', '--headline', '장비 점검 기록', *topics, rtype='personal-example')
+        for query, expected in (('장비-점검', False), ('장비-점검 장비', False),
+                                ('장비-점검 점검', False), ('장비 점검', True), ('장비-점검 기록', True)):
+            with self.subTest(query=query):
+                check(plain, query, expected)
+        old_repeat = self.seed(body + ' old repeat', '--headline', '장비-점검 장비',
+                               *topics, rtype='personal-example')
+        for query in ('장비-점검 장비', '장비 점검'):
+            with self.subTest(legacy_repeated_title=query):
+                check(old_repeat, query, False)
+        for title in ('장비-점검의 장비-점검', '장비-점검 장비'):
+            with self.subTest(title=title):
+                new_body = body + title
+                result = self.mem('add', 'durable', 'personal-example', new_body, '--headline', title, *topics)
+                self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertEqual([], self.sql('SELECT id FROM records WHERE body=?', (new_body,)))
+        original = self.seed(body + ' spelling', '--headline', '도면 발행',
+                             '--alias', '정규화하는-벡터', *topics, rtype='personal-example')
+        for query in ('정규화하는벡터 발행', '정규화벡터 발행'):
+            with self.subTest(spelling=query):
+                check(original, query, True)
+
     def test_short_hada_forms_do_not_split_unrelated_nouns(self):
         body = 'A synthetic product note with sufficient detail for the isolated example.'
         route = self.iso.root / 'noun-route.json'
