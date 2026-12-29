@@ -5217,6 +5217,36 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(code, 0, accepted)
         self.assertIn("retire=reserved", accepted)
 
+    def test_a_message_read_while_the_successor_was_starting_is_after_a_composed_card(self):
+        # The card's words are settled before the new window opens, though it is written after.
+        old = {"harness": "claude", "session_id": "predecessor"}
+        for transcript in ({"path": "/short/source.jsonl", "status": "available"}, {"path": None, "status": "missing"}):
+            with self.subTest(transcript=transcript["status"]):
+                self.setUp()
+                self.states["w1:p1"] = "working"
+                self._write_source_card("진행 중: 카드", prompt_seq=0)
+                start, texts = self.steward._start_request.side_effect, []
+
+                def starting(args):
+                    text, _ = peer_message.prepare_peer_message(
+                        "report", {"harness": "codex", "session_id": "other"}, old, defer=True)
+                    self.assertEqual(peer_message.receive_peer_message(text, old), 0)
+                    texts.append(text)
+                    return start(args)
+                with mock.patch.object(self.tidy, "_lineage_transcript", return_value=transcript), \
+                     mock.patch.object(self.steward, "_start_request", side_effect=starting), \
+                     mock.patch.object(self.steward, "cmd_prompt", side_effect=self._fake_prompt):
+                    code, lines, stderr = self._run(["handoff", "--from", "w1:p1", "--kind", "codex"])
+                self.assertEqual(code, 0, (lines, stderr))
+                self.assertIn("card=composed", lines[-1])
+                row, = self._pending_handoffs()
+                self.runner.accept_handoff(row["ref"], (self.tidy._pane_seat_of("w1:p2"), "codex", "successor"))
+                accepted = peer_message._read_pending(row["ref"])["acceptance"]
+                folder = self.tidy.handoff_capture_path(self.p_seat, row["handoff"]["capture"])
+                manifest = json.loads((folder / f"manifest-{accepted['captured_update']['digest']}.json").read_text())
+                self.assertEqual([Path(item["path"]).read_text() for item in manifest["inputs"]], texts)
+                self.doCleanups()
+
     def test_stale_card_without_a_transcript_defers_retire_at_acceptance(self):
         self._register_job()
         self._write_source_card("진행 중: 오래된 카드", prompt_seq=0)

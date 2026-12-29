@@ -3750,24 +3750,30 @@ def _discard_idle_handoff_capture(seat: Seat, directory: Path) -> None:
             shutil.rmtree(directory, ignore_errors=True)
 
 
+def _capture_sequence(seat: Seat) -> int:
+    """Up to which input a capture opened now is seeded; a session without a prompt starts at a durable zero."""
+    frontier = _read_prompt_frontier(seat)
+    if frontier is None:
+        _reset_recent_handoff_inputs(seat)
+        harness, sid = session_identity(seat)
+        frontier = {"schema": SCHEMA, "harness": harness, "sid": sid, "seq": 0}
+        atomic_write_json(_prompt_seq_path(seat), frontier)
+    return frontier["seq"]
+
+
 @contextlib.contextmanager
 def handoff_capture_locked(seat: Seat):
     """Begin capture inside the card writer's lock; keep it armed until send seals a ref."""
     directory = _active_handoff_capture(seat)
-    frontier = None
+    sequence = None
     if directory is None:
-        frontier = _read_prompt_frontier(seat)
-        if frontier is None:
-            _reset_recent_handoff_inputs(seat)
-            harness, sid = session_identity(seat)
-            frontier = {"schema": SCHEMA, "harness": harness, "sid": sid, "seq": 0}
-            atomic_write_json(_prompt_seq_path(seat), frontier)
+        sequence = _capture_sequence(seat)
         directory = handoff_capture_path(seat, secrets.token_hex(16))
     lease = ensure_dir(directory / "writers") / (secrets.token_hex(16) + ".lock")
     fd = os.open(lease, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        _start_handoff_capture(seat, directory, frontier["seq"] if frontier is not None else None)
+        _start_handoff_capture(seat, directory, sequence)
     except BaseException:
         os.close(fd)
         lease.unlink(missing_ok=True)
@@ -3828,13 +3834,11 @@ def keep_recent_handoff_inputs(context: dict, ref: str, *, live: bool) -> Option
         seat = seat_from_dict(context["source_seat"])
         with seat_lock(seat_state_key(seat)):
             directory = (_active_handoff_capture(seat) if live else None) or handoff_capture_path(seat, ref)
-            frontier = _read_prompt_frontier(seat)
-            if frontier is None:
-                return None
             if not (directory / "recent-from.json").exists():
+                sequence = _capture_sequence(seat)
                 shutil.rmtree(directory, ignore_errors=True)  # what an interrupted copy left
                 ensure_dir(directory)
-                _start_handoff_capture(seat, directory, frontier["seq"], live=live)
+                _start_handoff_capture(seat, directory, sequence, live=live)
             atomic_write_json(directory / "refs" / (ref + ".json"), ref)
         return directory.name
     return None

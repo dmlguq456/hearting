@@ -1631,6 +1631,8 @@ def _handoff_context_change(row, context, *, peer=None, source_gone=False):
                     or (author.get("harness"), author.get("sid")) != st.session_identity(seat)):
                 raise ValueError("source-card-invalid")
             digest = hashlib.sha256(card["body"].rstrip("\n").encode("utf-8")).hexdigest()
+        if directory is None:  # sent without a capture: what its session still has saved tells
+            directory = st._recent_handoff_inputs(seat)
         return _captured_handoff_context(row, context, seat, frontier, card, digest, peer, directory)
     except (OSError, ValueError, TypeError, KeyError):
         return "handoff-context-unreadable", None
@@ -1818,6 +1820,8 @@ def _carry_named_context(ref, row, context, acceptance, *, steward, source_gone=
     reason, snapshot = _handoff_context_change(row, context, peer=peer, source_gone=source_gone)
     if not snapshot:
         return reason
+    if not context.get("capture"):
+        return "handoff-context-history-pending"  # no originals of its own that a list could name
     if _handoff_window_gone(context["successor"], steward):
         return "handoff-context-transfer-pending"
     directory, digest = snapshot["directory"], snapshot["digest"]
@@ -1939,8 +1943,8 @@ def _settle_handoff_messages(ref, acceptance, predecessor, successor, *, peer, s
 
 
 def _capture_from_saved(ref, context, acceptance, *, live):
-    """A same-seat card sent before its handoff opened a capture: what its session still has saved stands in."""
-    if context.get("same_seat") and not context.get("capture"):
+    """A card whose handoff opened no capture (the last version's same-seat ones): what its session still has saved stands in."""
+    if not context.get("capture") and (live or context.get("same_seat")):
         if kept := st.keep_recent_handoff_inputs(context, ref, live=live):
             acceptance["capture"] = kept
             return dict(context, capture=kept)
@@ -2080,8 +2084,7 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward, replay=Fa
         deferred = _handoff_window_wait(context, steward)
         if carries and not deferred:
             try:
-                if (not context.get("capture")
-                        and _handoff_context_change(row, context)[0] == "handoff-context-history-pending"):
+                if not context.get("capture") and _handoff_context_change(row, context)[0] not in ("", _PERSON_TYPED):
                     context = _capture_from_saved(ref, context, acceptance, live=True)
                 deferred = _carry_named_context(ref, row, context, acceptance, steward=steward)
             except (OSError, ValueError, KeyError, TypeError):
@@ -2357,7 +2360,7 @@ def _deliver_handoff(seat, target, *, caller, sender, relayed_by, steward,
     if not injected:
         source_seat = st.session_seat(seat, sender_harness, sender_sid)
         if not capture_id:
-            # A card that cannot open one still goes: what comes later then keeps the old window open.
+            # A card that cannot open one still goes: what its session has saved stands in at the acceptance.
             with contextlib.suppress(OSError, ValueError, st.StateError), st.session_state_lock(source_seat):
                 if not supplied:
                     card = st.read_latest_card(seat)
@@ -2613,6 +2616,7 @@ def supervised_handoff(source: str, *, kind=None, target=None, name=None, own=Fa
     state, _state_source = steward._effective_retire_state(observed["state"], observed["_identity"])
     cwd = _handoff_source_cwd(steward, p_seat, p_harness, p_sid)
     try:
+        earlier, planned = st.read_latest_card(p_seat), st.now_epoch()
         body, card_status, transcript_status, prompt_seq = _supervised_card_plan(
             p_seat, p_harness, p_sid, state="idle" if own else state)
     except (OSError, ValueError, TypeError):
@@ -2710,12 +2714,11 @@ def supervised_handoff(source: str, *, kind=None, target=None, name=None, own=Fa
         saved = None
         if card_status == "composed":
             try:
-                earlier = st.read_latest_card(p_seat)
                 saved = st.write_session_card(p_seat, p_harness, p_sid, body, cwd=cwd or "",
                                               prompt_seq=prompt_seq, capture=None if same_seat else capture,
                                               # Without the conversation file these are the earlier card's words.
-                                              covers_until=st.card_covers_until(earlier)
-                                              if earlier and transcript_status == "none" else None)
+                                              covers_until=planned if transcript_status == "attached" or not earlier
+                                              else st.card_covers_until(earlier))
             except (OSError, ValueError):
                 return _supervised_line(
                     started=started, pane=successor["pane"],

@@ -285,6 +285,23 @@ class OneCommandTest(OwnSeatBase):
                 self.assertTrue(self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)["settled"])
                 self.doCleanups()
 
+    def test_a_card_that_could_open_no_capture_still_loses_nothing(self):
+        for mid_turn in (False, True):
+            with self.subTest(mid_turn=mid_turn):
+                self.setUp()
+                with mock.patch.object(self.tidy, "handoff_capture_locked", side_effect=OSError("busy")):
+                    self.assertEqual(self.hand_off()[0], 0)
+                text = self.received("report", {"harness": "codex", "session_id": "other"}, mid_turn=mid_turn)
+                _line, row = self.accept()
+                self.assertNotIn("capture", row["handoff"])
+                accepted = row["acceptance"]
+                self.assertEqual(accepted["retire_reason"], "handoff-context-carrying")
+                message = peer_message._read_pending(accepted["captured_update"]["ref"])
+                manifest = re.search(r"\S+/manifest-[0-9a-f]{64}\.json", message["text"])[0]
+                listed = json.loads(Path(manifest).read_text())["inputs"]
+                self.assertEqual([Path(item["path"]).read_text() for item in listed], [text])
+                self.doCleanups()
+
     def test_words_the_newer_card_has_are_not_listed_again_once_it_closed_the_window(self):
         self.assertEqual(self.hand_off()[0], 0)
         self._advance(1)  # the person typed after the first card, so its acceptance leaves the window open

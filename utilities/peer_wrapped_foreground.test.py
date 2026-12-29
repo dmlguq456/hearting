@@ -514,6 +514,65 @@ class WrappedForegroundTest(unittest.TestCase):
                     self.assertEqual(self.actions, [])
                     tidy._stop_handoff_capture(source, directory)  # the next case is another handoff
 
+    def as_the_last_version_left_it(self, row, source):
+        """Accepted, its exit booked and its acceptance over: no capture, no card time, settled at once."""
+        tidy._stop_handoff_capture(source, tidy.handoff_capture_path(source, row["handoff"].pop("capture")))
+        row["handoff"].pop("card_at")
+        row["acceptance"]["settled"] = True
+        transfer = peer.peer_message._transfer_path(row["ref"])
+        sealed = json.loads(transfer.read_text())
+        if "handoff" in sealed:
+            transfer.write_text(json.dumps(dict(sealed, handoff=row["handoff"])))
+        peer.peer_message._save_pending(row)
+        self.store.update(peer._message_obligation_id(row["ref"] + "-accept"), state="complete", result="accepted",
+                          delivery="scheduled", cleanup="complete")
+
+    def runner_started(self):
+        """The first pass of a new runner process over the acceptances that were over already."""
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(sys.modules, {peer.__name__: peer}):
+            for duty in peer._settled_handoff_acceptance_duties(self.store):
+                peer._resume_message_obligation(duty, self.store)
+
+    def test_an_exit_the_last_version_booked_closes_after_what_its_window_got_meanwhile(self):
+        for case in ("nothing", "successor", "successor mid-turn", "others", "others mid-turn"):
+            for restarts in (0, 1, 2):
+                with self.subTest(case=case, restarts=restarts):
+                    self.select("claude")
+                    mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+                    row, source = self.accept_card(f"card {case} {restarts}")
+                    self.as_the_last_version_left_it(row, source)
+                    duty_id, mid_turn = row["acceptance"]["retire_id"], case.endswith("mid-turn")
+                    for _ in range(restarts):
+                        self.runner_started()
+                    if case.startswith("successor"):
+                        self.told_by(source, self.SUCCESSOR, "taken over", mid_turn=mid_turn)
+                    if case.startswith("others"):
+                        text = self.told_by(source, self.THIRD, "please also stop the export", mid_turn=mid_turn)
+                        self.assertIn("retired=false reason=handoff-context-carrying", self.retire(duty_id)[1])
+                        self.assertEqual(self.actions, [])
+                        self.runner_started()
+                        accepted = peer.peer_message._read_pending(row["ref"])["acceptance"]
+                        message = peer.peer_message._read_pending(accepted["captured_update"]["ref"])
+                        manifest = tidy.handoff_capture_path(source, accepted["capture"]) \
+                            / f"manifest-{accepted['captured_update']['digest']}.json"
+                        listed = json.loads(manifest.read_text())["inputs"]
+                        self.assertEqual([Path(item["path"]).read_text() for item in listed], [text])
+                        self.receive_capture(message)
+                    self.assertIn("retired=true reason=normal-exit", self.retire(duty_id)[1])
+                    self.gone = True
+                    self.runner_started()
+                    self.assertTrue(peer.peer_message._read_pending(row["ref"])["acceptance"]["settled"])
+
+    def test_the_person_typing_after_the_last_version_booked_the_exit_still_keeps_the_window_open(self):
+        mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+        row, source = self.accept_card("card")
+        self.as_the_last_version_left_it(row, source)
+        self.record_new_source_input(source)
+        for _ in range(2):
+            self.runner_started()
+            self.assertIn("retired=false reason=handoff-context-new-input", self.retire(row["acceptance"]["retire_id"])[1])
+        self.assertEqual(self.actions, [])
+
     def test_a_same_seat_card_sent_before_captures_uses_what_its_session_still_has(self):
         for words in ([], ["please also stop the export"]):
             with self.subTest(words=words):
@@ -530,7 +589,7 @@ class WrappedForegroundTest(unittest.TestCase):
                 self.told_by(source, self.SUCCESSOR, "taken over")
                 wanted = [self.told_by(source, self.THIRD, text) for text in words]
                 accepted = self.observe_acceptance(row)
-                self.assertEqual(accepted["capture"], row["ref"])
+                self.assertEqual(accepted.get("capture"), row["ref"] if wanted else None)
                 if wanted:
                     row["handoff"]["capture"] = accepted["capture"]
                     self.closes_after_the_list(row, wanted)
