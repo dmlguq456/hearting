@@ -3096,7 +3096,12 @@ the user's words verbatim, 「끝의 모습」, 「전제」 already settled, a 
 does with its value now and at the end, and the day to measure again. That session shows it to
 the user and starts; a simple one-off gets none. Task prompts name its path, and the launch
 card, completion summary, steward check and saved card then show its one line. A card handed on
-after a compaction or handover also shows the user's words from it, verbatim.
+after a compaction or handover also shows the user's words from it, verbatim. One status line
+under its title says `상태: 이룸 YYYY-MM-DD — <what was seen>`, which the user is told too,
+`상태: 쉼 YYYY-MM-DD까지 — <why>`, or `상태: 그만둠 YYYY-MM-DD — <the user's words>`, only when the
+user said to stop (`Status: achieved …`, `resting until …`, `stopped …`). The goal stands until
+that line says achieved or stopped, however long nobody works on it: the panel and the steward
+check then say for how many days it has stood still.
 
 **Optional session shell.** An opt-in PTY attachment supplies a collapsed status
 line, a read-only panel and guarded idle wake. Its exact-session transport and
@@ -3628,11 +3633,20 @@ moves no question by itself: one taken back, and an old window that goes on
 working, leave it where it was asked. The session that holds it is listed as its owner, gets the
 answer once and closes the question as its own; an answer an earlier session already received
 stays there. While an end cannot be told, the answer waits. A session that did not ask receives
-the question's words with the answer, on one line cut at a fixed length. `hearting run questions close <id>` withdraws a question of the session that holds
+the question's words with the answer, on one line cut at a fixed length.
+A question whose asking window is proved closed with nobody its seat went on to stands on every open
+window's panel until the person answers it (12-29, the person: "열려 있는 모든 창에 보이고, 답을 고른 창이 받기"),
+in any project, for the 72 hours before a wait folds. The window whose panel answers it takes it on:
+the first answer is the only one, it goes to that window alone (and on with that window's seat), and it
+arrives with the whole question and its choices, the asking window's number and session and the
+folder it worked in. A window that ends before that answer arrived gives the question back to the
+open windows, with a word that the answer did not arrive; the asking session opened again has its
+question to itself. Fleet's table, every window's own count and `questions answer` are as before.
+`hearting run questions close <id>` withdraws a question of the session that holds
 it; one whose holder is proved ended (ownerless) can also be
 closed by another session or a person at a shell, which stays on its record. An answer still
-on its way to an ownerless question is withdrawn with it and its delivery ended; a received
-one stays. An answer typed into a Claude window without its receipt is looked for in that session's
+on its way to an ownerless question is withdrawn with it and its delivery ended, unless a window that
+took the question on is still open to receive it; a received one stays. An answer typed into a Claude window without its receipt is looked for in that session's
 conversation (12-29): found, it closes the question; proved missing, it goes once more within an
 hour of being given, else the question stands again and says so. The asking session may then close
 it, and is shown the missing answer. While the holder's end cannot be verified, the close is
@@ -4177,9 +4191,8 @@ same text to the same address is that same message: the server that holds it say
 it and takes nothing in twice. When the receiving server cannot open ssh back,
 the send says so. The one-hour and ended-recipient notices go back over one such call, tried
 once, with its outcome in the message row's `sender_notice_receipt`; while that row cannot be
-read, none is sent. Not covered: a request
-or report (`request <address>@<server>` is refused by name), `watch`, and a first input to a
-window with no session yet.
+read, none is sent. A request crosses too (below). Not covered: `watch`, a completion notice, a
+hand-over, and a first input to a window with no session yet.
 
 **Peer requests.** A request for work is `peer-steward.py request <address> --body-file
 <file>` (a new `--rev` label supersedes the revision; `request <rq-id> --cancel` withdraws
@@ -4189,6 +4202,21 @@ cancel notice, the panel request line and `show`, so where the remaining work li
 findable — there is no separate handover state or flag. Its answer is
 `report [<rq-id>] [--partial | --reject <why>] --result <line>`, and
 `show [<rq-id>]` prints the sealed body (no id: this session's open requests).
+
+**A request to a session on another registered server** is the same command:
+`request <address>@<server>`, or an address found on one other server alone, as for `prompt`. Its
+record stays on the asking server only. The receiving server holds the sealed letters, which name
+the asking server and the request's number and revision, and marks on them what that server last
+said (open, partly answered, closed, replaced). There, `report rq-…` and `show rq-…` ask the
+asking server once, which runs them on its record by its own rules; whether this session may
+report is the receiving server's to say, from its letters and its own lineage. A new `--rev`, a
+follow-up and `--cancel` cross as well. The receiving session's lists (`show`, the panel, Fleet,
+the steward check) name such a request `rq-…@<server>` from the letters, without calling anyone.
+A server that does not answer is said with its reason, and nothing repeats by itself: after
+`delivery=unconfirmed` (or `notice=unconfirmed` on a cancel) run the same command again, and it is
+recorded once. `show` then still prints the letter kept here. A server on a release that takes no
+requests answers `hearting-too-old`, and nothing of the request is left on either side.
+`--discussion` and `--route` stay on one server and are refused by name.
 Request lines print these as `hearting run peer-steward …`; where `hearting` is not on
 `PATH`, run `~/.local/bin/hearting run …`.
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes

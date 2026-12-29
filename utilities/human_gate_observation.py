@@ -786,7 +786,7 @@ def _signal_wait(record, holder):
                                                      seat_key=record.get("seat_key")),
             "registered_owner": (dict(zip(("harness", "session_id"), asker)) if holder and holder != asker else None),
             **({} if holder else {"owner_state": "unknown"}),
-            "attribution": "exact", "stale": bool(record.get("stale"))}
+            "attribution": "exact", "stale": bool(record.get("stale")), "window": record.get("window")}
 
 
 def _classify_wait(item, now, liveness):

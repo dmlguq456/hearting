@@ -649,11 +649,11 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   A route stands under the goal its request points at (`goal_line.goal_paths`, the first written) where that is one of this window's, under none where it is not; one that names no goal
   stands under the window's goal where it has one alone, else under none. It is never guessed from
   the turn that started it (measured on the real records: the turn answered for 7 of 110 such routes and was right for 4 at most, and the turns are
-  not kept alike by the three runtimes). A goal leaves the window that set it seven days after the last work launched for it in this folder. A document that is gone or cannot be read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
+  not kept alike by the three runtimes). A goal leaves only by its status line, whatever time passes (12-29, the person: "애초에 목표는 명시적으로 닫는게 아닌이상 닫으면 안되지"; `goal_line.standing`): one that has not moved for two days, one at rest and, for a day, an ended one stand under all the headings and boxes, a row each (`GOAL <its first words>…   5일째 멈춤  [74]`), found in the project's artifact folder. A document that is gone or cannot be read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
   document until it changes, and reads the registry back only to the newest row it knows. A first reading that takes long goes on behind the panel,
   which stands without headings until then.
   Short of rows the headings give way before any box: the empty rows between them and before `SHELL`, the person's words, the end state's second row, then who
-  worked on it; then the boxes' own steps. A window of the routes takes
+  worked on it; then, `SHELL` and `SCHEDULED` having given theirs, the still goals' rows but one that counts them (`멈춘 목표 4 ›`, a press lists them); then the boxes' own steps. A window of the routes takes
   the running ones first, whichever goal they stand under, each goal's lower border counting its own hidden ones. An own goal keeps its one row to
   the last, and one whose running routes no box shows says how many run (`도는 2`). A press on a heading opens it in a
   popup (`GOAL`, no section of the ←→ cycle): the work that finished for it in the last seven days, a row each, and the document whole.
@@ -909,7 +909,13 @@ box's top line the routes popup, the table; a request row the MESSAGES popup, on
   the line leaves the panel. Esc/Ctrl+] closes the view and a press on another panel row switches to that row.
   ↑/↓, PgUp/PgDn and the wheel scroll long text. Other keys have no effect in the view.
   A press on a waiting row opens that question, a press anywhere else on the box the question
-  popup as before (the question it stood on). Eight colors, mono and `NO_COLOR` tell a question to answer here from the
+  popup as before (the question it stood on). 12-29 (the person: "열려 있는 모든 창에 보이고, 답을 고른 창이 받기"): a
+  registered question whose asking window is proved closed, with nobody its seat went on to, stands in this box on every
+  open window's panel, after the window's own: `◑ [42] 닫힘 · <its first line>` (`◑ [42] closed · …`; the number the
+  window had as it asked, `닫힌 창` where none is known). Its popup says over the choices, in the same red and then dim,
+  `물은 창 [42]는 닫혔습니다. 고르신 답은 이 창 [2c]가 받아 이어 갑니다.`, and that window takes the answer (`core/OPERATIONS.md`
+  §5.14 S5). Answered in one window it leaves every other; one that still has it open in the popup reads
+  `이미 다른 곳에서 답하셨습니다` until it is closed, and a question whose own window is open again reads `그 창에서 답`. Eight colors, mono and `NO_COLOR` tell a question to answer here from the
   rest by the box line's weight and by the two words. Nothing else is red but the box's line, the waiting word,
   a wait answered elsewhere's `◑` and the guide line's count (11-15: what waits blinks, above): not an answer on
   its way, not the guide line's words or `질문 변경됨`.

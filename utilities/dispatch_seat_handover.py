@@ -2918,7 +2918,7 @@ def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
                 if parent_completion(name).get("carrier") == record.get("recipient_kind")), None)
             jobs, lineage = session_notice.pending_lineage(record, source_harness, storage_key, jobs)
             # A question's answer stays stored under the session that asked and goes to the one
-            # that holds its seat now.
+            # that holds its seat now, or to the window that took it on once that one closed.
             if "answer_binding" in receipt:
                 answer = receipt["answer_binding"]
                 if (answer["harness"] != source_harness or answer["session_id"] != storage_key
@@ -2926,7 +2926,9 @@ def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
                                        "session_id": storage_key}):
                     return None
                 import human_wait_state
-                return human_wait_state.message_holder(answer, read_context=read_context)
+                taker = session_notice.answer_taker(record)
+                return human_wait_state.message_holder(
+                    dict(zip(("harness", "session_id"), taker)) if taker else answer, read_context=read_context)
             if "resource_run_id" in receipt:
                 return _resource_prompt_recipient(lineage, jobs, source_harness, storage_key, read_context)
             holder = _notice_recipient_binding(lineage, jobs, source_harness, read_context=read_context)
