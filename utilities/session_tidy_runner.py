@@ -1616,9 +1616,9 @@ def _handoff_context_change(row, context, *, peer=None, source_gone=False):
         if type(sealed_seq) is not int or sealed_seq < 0:
             raise ValueError("source-frontier-invalid")
         if not named and frontier["seq"] != sealed_seq:
-            # Only the exact acceptance reply to this card can account for
-            # intervening prompts. Missing history and any other peer work
-            # still leave the card stale.
+            # Only what the successor itself wrote to this window, its exact acceptance reply
+            # included, can account for intervening prompts: there is nothing in it the successor
+            # lacks. Missing history and any other peer work still leave the card stale.
             reply = (row.get("acceptance") or {}).get("reply_ref")
             received = frontier.get("received_inputs")
             human_seq = frontier.get("last_human_seq")
@@ -1626,12 +1626,15 @@ def _handoff_context_change(row, context, *, peer=None, source_gone=False):
                     or type(human_seq) is not int or not 0 <= human_seq <= sealed_seq):
                 return "handoff-context-new-input", None
             predecessor = st.session_identity(seat)
-            reply_seqs = {item["sequence"] for item in received
+            successor = (context["successor"]["harness"], context["successor"]["session_id"])
+            known_seqs = {item["sequence"] for item in received
                           if isinstance(item, dict) and item.get("source") == "peer"
                           and (item.get("harness"), item.get("sid")) == predecessor
-                          and item.get("ref") == reply and type(item.get("sequence")) is int
+                          and (item.get("ref") == reply
+                               or (item.get("sender_harness"), item.get("sender_session_id")) == successor)
+                          and type(item.get("sequence")) is int
                           and sealed_seq < item["sequence"] <= frontier["seq"]}
-            if len(reply_seqs) != frontier["seq"] - sealed_seq:
+            if len(known_seqs) != frontier["seq"] - sealed_seq:
                 return "handoff-context-new-input", None
         digest = row.get("source_sha256")
         try:
