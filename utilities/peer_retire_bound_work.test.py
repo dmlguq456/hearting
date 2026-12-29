@@ -189,6 +189,29 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.assert_refused("pending", [(active, "registered-process-live")],
                             "이 세션이 맡긴 일의 프로세스가 아직 실행 중입니다")
 
+    def test_one_answer_about_a_window_is_one_look(self):
+        # Every row stated the session ledgers twice and walked /proc by itself: 43 rows took 10 s,
+        # several times over before a window closed (12-30).
+        looks = []
+        for total in (3, 9):
+            self.write_rows(*[("done", self.row(f"child-{index}")) for index in range(total)])
+            with patch.object(handover, "_lineage_signature", wraps=handover._lineage_signature) as stated, \
+                    patch.object(processes, "scan_process_table", side_effect=lambda: self.scan) as walked, \
+                    patch.object(dispatch, "resolve_dispatch_state_root", return_value=self.root), \
+                    patch.object(obligations, "execution_attempts_for_processes", return_value=()):
+                def answer():
+                    return steward._pane_readiness(
+                        "fixture", "idle", expected_pane=self.identity["pane"],
+                        expected_sid=self.identity["session_id"], purpose="retire",
+                        target_observation=("idle", self.identity))
+                self.assertEqual(answer().state, "pending")
+                self.assertEqual(walked.call_count, 1)
+                stated.reset_mock()
+                self.assertEqual(answer().state, "pending")
+                self.assertEqual(walked.call_count, 2, "the next answer looks again")
+                looks.append(stated.call_count)
+        self.assertEqual(looks[0], looks[1])
+
     def test_retire_refuses_an_open_route_with_a_quiescent_process(self):
         row = self.row("wait")
         self.write_rows(("open", row))

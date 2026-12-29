@@ -6451,21 +6451,29 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
         )
         execution_ids = peer_obligations.execution_attempts_for_processes(
             info.get("foreground_processes", ()) if isinstance(info, dict) else ())
-        bound, binding_state = (((), "observed") if unbound and not execution_ids else
-                                peer_obligations.bound_work_for_pane(
-                                    pane or "", harness or "", sid or "",
-                                    execution_attempt_ids=execution_ids,
-                                    include_parent=purpose != "input",
-                                    retiring=purpose == "retire",
-                                    read_context=read_context,
-                                    registry_append_only=(registry_append_only or bool(
-                                        read_context and read_context.registry_append_only)),
-                                    authority_out=authority_out,
-                                    selected_rows=(selected_authority.get("rows")
-                                                   if isinstance(selected_authority, dict) else None),
-                                    expected_handover_keys=(selected_authority.get("handover_keys")
-                                                           if isinstance(selected_authority, dict)
-                                                           else None)))
+        bound, binding_state = (), "observed"
+        if not unbound or execution_ids:
+            registry_append_only = registry_append_only or bool(
+                read_context and read_context.registry_append_only)
+            if read_context is None:
+                from peer_read_context import PeerReadContext
+                read_context = PeerReadContext(registry_append_only=registry_append_only)
+            # One answer is one look: every row of it follows its holder through the same lineage
+            # observation and reads the same /proc walk. The next answer looks again.
+            with read_context.pinned_lineage(), _observation_process_scope():
+                bound, binding_state = peer_obligations.bound_work_for_pane(
+                    pane or "", harness or "", sid or "",
+                    execution_attempt_ids=execution_ids,
+                    include_parent=purpose != "input",
+                    retiring=purpose == "retire",
+                    read_context=read_context,
+                    registry_append_only=registry_append_only,
+                    authority_out=authority_out,
+                    selected_rows=(selected_authority.get("rows")
+                                   if isinstance(selected_authority, dict) else None),
+                    expected_handover_keys=(selected_authority.get("handover_keys")
+                                            if isinstance(selected_authority, dict)
+                                            else None))
         return peer_obligations.pane_readiness(
             server=server or _HERDR_SESSION or "default", pane=pane or "",
             harness=harness or "", session_id="" if unbound else sid or "", pid_birth=birth,
