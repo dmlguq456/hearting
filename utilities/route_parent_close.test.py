@@ -802,6 +802,8 @@ class ParentCloseTest(unittest.TestCase):
             for ordinal, (launch, target) in enumerate((("codex", "claude"), ("claude", "codex"))):
                 owner = fixture.row(f"holder-owner-{ordinal}", harness=launch,
                                     capability_mode="debug")
+                if ordinal == 0:
+                    fixture.resource(fixture.process("holder-payload"), f"holder-owner-{ordinal}", run_id)
                 AUTH.record_pin_change(
                     fixture.route, target="owner",
                     pin={"harness": target, "model": None, "effort": None},
@@ -810,30 +812,19 @@ class ParentCloseTest(unittest.TestCase):
                 outcome = CLOSE.close(fixture.route, fixture.path, jobs=fixture.jobs,
                                       summary=work_start.PIN_HANDOFF_SUMMARY)
                 self.assertEqual(outcome["state"], "cancelled", outcome)
-                if ordinal == 0:
-                    self.assertFalse(CLOSE.pin_handoff_holder(
-                        str(fixture.path), fixture.route["route_id"],
-                        fixture.route["route_hash"], node, run_id,
-                        jobs=fixture.jobs)["inherited"],
-                        "a handoff that preserved no such run never moves it")
-                outcome_path = fixture.path.with_suffix(".outcome.json")
-                document = json.loads(outcome_path.read_text())
-                document["resources"] = [{"kind": "resource", "run_id": run_id,
-                                          "state": "working", "preserved": True}]
-                outcome_path.write_text(json.dumps(document))
                 prepared = work_start.pin_handoff_continuation(
                     fixture.route, fixture.path, fixture.jobs, outcome)
                 self.assertTrue(prepared.get("successor_route"), prepared)
                 holder = CLOSE.pin_handoff_holder(
-                    str(fixture.path), fixture.route["route_id"], fixture.route["route_hash"],
+                    str(path), initial["route_id"], initial["route_hash"],
                     node, run_id, jobs=fixture.jobs)
                 self.assertTrue(holder["inherited"], holder)
                 self.assertEqual(holder["route_id"], Path(prepared["successor_route"]).stem)
                 self.assertEqual(holder["origin"], {
-                    "route_file": str(fixture.path),
-                    "route_id": fixture.route["route_id"],
-                    "route_hash": fixture.route["route_hash"]})
-                self.assertEqual(len(holder["chain"]), 1)
+                    "route_file": str(path),
+                    "route_id": initial["route_id"],
+                    "route_hash": initial["route_hash"]})
+                self.assertEqual(len(holder["chain"]), ordinal + 1)
                 self.assertFalse(CLOSE.pin_handoff_holder(
                     str(fixture.path), fixture.route["route_id"], fixture.route["route_hash"],
                     "plan", run_id, jobs=fixture.jobs)["inherited"])
@@ -857,6 +848,320 @@ class ParentCloseTest(unittest.TestCase):
                 node, run_id, jobs=fixture.jobs)["inherited"])
         finally:
             fixture.doCleanups()
+
+    def _lab_stage_pass(self, name, evidence, label):
+        import review_source_subject as SUBJECT
+
+        node = WS.route_node(self.route, name)
+        attempt = self.aid("att-" + label)
+        metadata = dict(attempt_schema_version=2, dispatch_depth=node["dispatch_depth"],
+                        transport="headless", execution_surface="registered-headless",
+                        fallback_hop="same-harness-headless", registered_worker="1",
+                        attempt_id=attempt, route_id=self.route["route_id"],
+                        route_hash=self.route["route_hash"], route_node=name)
+        process = self.process(label)
+        metadata.update(DC.process_launch_identity(process.pid), launch_started="1")
+        process.terminate()
+        process.wait(timeout=5)
+        metadata.update(SUBJECT.seal_attempt(self.jobs, self.route, node, attempt,
+                                             attempt_metadata=metadata))
+        marker = ROUTE._publish_completion_locked(self.route, node, name, evidence, attempt_id=attempt,
+                                                    attempt_metadata=metadata, jobs=self.jobs)
+        metadata.update(note="completed-marker", failure_class="pass")
+        with self.jobs.open("a") as stream:
+            stream.write("\t".join(["2026-12-29T00:00:00Z", "done", str(self.base), str(self.base), attempt,
+                                    ",".join(f"{key}={value}" for key, value in metadata.items())]) + "\n")
+        return marker
+
+    def _start_lab_resource(self, smoke, exit_code):
+        import artifact_producer
+        import dispatch_resource_wait as WAIT
+
+        runner = WAIT.supervisor().runner()
+        owner = self.row("original", harness="claude", capability="autopilot-lab",
+                         capability_mode="setup")
+        release = self.base / "release-payload"
+        starts = self.base / "payload-starts"
+        log = self.artifacts / "payload.log"
+        command = [sys.executable, "-B", "-c",
+                   "from pathlib import Path; import sys,time\n"
+                   "with Path(sys.argv[1]).open('a') as log: log.write('start\\n')\n"
+                   "while not Path(sys.argv[2]).exists(): time.sleep(.01)\n"
+                   "raise SystemExit(int(sys.argv[3]))",
+                   str(starts), str(release), str(exit_code)]
+        registry = self.artifacts / "resource-runs.json"
+        saved_owner = owner["attempt_id"]
+        body = dict(run_id="lab-run", route_id=self.route["route_id"], node="full-run",
+                    cwd=str(self.base), command=command, log=str(log),
+                    sentinel=str(log.with_suffix(".exit")), artifact_root=str(self.artifacts),
+                    parent_attempt_id=saved_owner, status="launching",
+                    owner_wait=dict(parent_attempt_id=saved_owner, session_id="original-thread",
+                                    route_id=self.route["route_id"], route_hash=self.route["route_hash"],
+                                    jobs=str(self.jobs)))
+        args = SimpleNamespace(jobs=str(self.jobs), run_id=body["run_id"], node="full-run",
+                               smoke_attestation=str(smoke), config_manifest=None)
+        watch = self.process("existing-watch")
+        popen = subprocess.Popen
+
+        def keep_payload(argv, **kwargs):
+            child = popen(argv, **kwargs)
+            if argv[:2] == ["/bin/bash", "-p"]:
+                self.processes.append(child)
+            return child
+
+        with mock.patch.object(artifact_producer, "prepare_route_artifact_env",
+                               return_value={"AGENT_ARTIFACT_OUTPUT_DIR": str(self.artifacts)}), \
+                mock.patch.object(runner.gpu_leases, "resource_admission", return_value=(None, None, {})), \
+                mock.patch.object(runner, "start_watch", return_value=(watch, RR.proc_identity(watch.pid))), \
+                mock.patch.object(runner.subprocess, "Popen", side_effect=keep_payload), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout:
+            runner.start_verified(registry, args, self.route, self.path, body)
+        receipt = json.loads(stdout.getvalue().splitlines()[-1])
+        self.assertTrue(receipt["payload_spawned"] and receipt["supervisor_alive"])
+        payload = next(proc for proc in self.processes if proc.pid == receipt["pid"])
+        return registry, body, args, payload, release, starts
+
+    def _pin_lab_owner(self, harness):
+        import route_authority as AUTH
+
+        AUTH.record_pin_change(self.route, target="owner",
+                               pin={"harness": harness, "model": None, "effort": None},
+                               by={"harness": "codex", "session_id": "fixture-parent"},
+                               source="fixture", tuples=[], candidates=[])
+        close = self.close(summary=work_start.PIN_HANDOFF_SUMMARY)
+        handoff = work_start.pin_handoff_continuation(self.route, self.path, self.jobs, close)
+        self.assertEqual(work_start.pin_handoff_continuation(
+            self.route, self.path, self.jobs, close)["successor_route"], handoff["successor_route"])
+        self.path = Path(handoff["successor_route"])
+        self.route = json.loads(self.path.read_text())
+        return handoff
+
+    def _leased_lab_owner(self, label, harness):
+        import dispatch_owner_input as INPUT
+
+        label = "att-" + label
+        process = self.process(label)
+        lease = DC.supervisor_lease_path(self.jobs, self.aid(label))
+        transcript = self.base / "successor-result.jsonl"
+        owner = self.row(label, harness=harness, process=process, capability="autopilot-lab",
+                         capability_mode="setup", owner_harness=harness,
+                         runtime_sandbox="workspace-write", supervisor_lease=DC.SUPERVISOR_LEASE_KIND,
+                         supervisor_lease_file=str(lease), supervisor_lease_nonce="b" * 64,
+                         log_file=str(transcript),
+                         completion_delivery=("app-server-supervised" if harness == "codex"
+                                              else "session-resume-supervised"))
+        owner_attempt = owner["attempt_id"]
+        context = DC.hold_supervisor_lease(self.jobs, owner_attempt, lease)
+        context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        owner_input = INPUT.OwnerInput(self.jobs, owner_attempt, "successor-thread",
+                                       "codex-active-turn" if harness == "codex" else "claude-session-resume",
+                                       lambda _: None)
+        self.addCleanup(owner_input.close)
+        return owner_attempt, process, transcript
+
+    def _finish_lab_owner_report(self, report, owner, process, transcript, harness):
+        handoff = f"artifact: {report}\nverdict: PASS\nblocker: none"
+        events = ([{"type": "result", "subtype": "success", "is_error": False, "result": handoff}]
+                  if harness == "claude" else
+                  [{"type": "item.completed", "item": {"type": "agent_message", "text": handoff}},
+                   {"type": "turn.completed"}])
+        transcript.write_text("".join(json.dumps(event) + "\n" for event in events))
+        process.terminate()
+        process.wait(timeout=5)
+        self.assertEqual(DC.reconcile_attempt_terminal(
+            self.jobs, owner, "completed-supervisor", evidence={"failure_class": "pass"}), "closed")
+
+    def _check_lab_handoff(self, case):
+        import dispatch_resource_wait as WAIT
+        import review_source_subject as SUBJECT
+        import route_authority as AUTH
+        import worker_bootstrap
+
+        self.jobs = self.jobs.with_name("jobs.log")
+        self.jobs.touch()
+        os.environ["AGENT_DISPATCH_JOBS"] = str(self.jobs)
+        self.route = ROUTE.compose_route(capability="autopilot-lab", capability_mode="setup", shape="staged",
+            graph="scaffold,smoke,full-run,run-verify,handoff", slug="preserved-lab-run",
+            cwd=self.base, artifact_root=self.artifacts, spec_read="fixture", unassigned=True,
+            dispatch_evidence=self.route["dispatch_evidence"], parent_harness="codex",
+            work_request={"text": "Verify a synthetic preserved run", "owner_harness": "claude"})
+        self.path = ROUTE.canonical_route_path(self.artifacts, self.route["route_id"])
+        ROUTE.write_once(self.path, self.route)
+        origin = self.route
+        source = self.artifacts / "experiment-scaffold" / "driver.py"
+        config = self.artifacts / "config" / "config.yaml"
+        source.parent.mkdir()
+        config.parent.mkdir()
+        source.write_text("print('A')\n")
+        config.write_text("steps: 1\n")
+        evidence = self.artifacts / "scaffold.json"
+        evidence.write_text('{"verdict":"PASS"}')
+        self._lab_stage_pass("scaffold", evidence, "scaffold")
+
+        def attest(name, flags=("-B",)):
+            report = self.artifacts / "reviews" / name
+            subprocess.run([sys.executable, "-B", str(HERE.parent / "tools/smoke-attestation.py"),
+                            "attest", "--input", str(source.parent), "--input", str(config.parent),
+                            "--cwd", str(self.base), "--output", str(report), "--",
+                            sys.executable, *flags, str(source)], check=True, capture_output=True)
+            return report
+
+        original_smoke = attest("smoke-attestation.json")
+        original_marker = self._lab_stage_pass("smoke", original_smoke, "original-smoke")
+        exit_code = 7 if case == "failed-exit" else 0
+        registry, body, args, payload, release, starts = self._start_lab_resource(original_smoke, exit_code)
+        origin_watch = SUP.armed_dir(SUP.ledger_for(origin, self.jobs)) / "full-run.json"
+        marker_dir = ROUTE.completion_dir(origin["route_id"], jobs=self.jobs)
+        originals = {path: path.read_bytes() for path in (self.path, origin_watch, marker_dir / "smoke.json")}
+
+        unchanged = case == "unchanged"
+        if not unchanged:
+            source.write_text("print('B')\n")
+            if case != "changed":
+                smoke = WS.route_node(origin, "smoke")
+                attempt = self.aid("att-observed-intermediate-input")
+                binding = SUBJECT.seal_attempt(self.jobs, origin, smoke, attempt)
+                self.row("att-observed-intermediate-input", parent="original", status="done",
+                         route_node="smoke", worker_type="review", failure_class="fail", **binding)
+                source.write_text("print('A')\n")
+                self.assertEqual(SUBJECT.observe(origin, smoke)["digest"], original_marker["source_subject"]["digest"])
+        handoff = self._pin_lab_owner("codex")
+        self.assertEqual(self.route["resume_from_node"], "full-run" if unchanged else "smoke")
+        reviewed_before_handoff = case == "second-handoff-after-review"
+        if reviewed_before_handoff:
+            self._lab_stage_pass("smoke", attest("smoke-attestation.r2.json"), "fresh-smoke")
+        twice = case in {"second-handoff", "second-handoff-after-review"}
+        if twice:
+            self.row("middle", harness="codex", capability="autopilot-lab", capability_mode="setup")
+            self._pin_lab_owner("claude")
+            self.assertEqual(self.route["resume_from_node"], "full-run" if reviewed_before_handoff else "smoke")
+        harness = "claude" if twice else "codex"
+        owner, owner_process, transcript = self._leased_lab_owner("successor", harness)
+        controls = SimpleNamespace(thread_id="successor-thread")
+        start = SimpleNamespace(route_file=str(self.path), route_node="run-verify",
+            route_id=self.route["route_id"], route_hash=self.route["route_hash"],
+            jobs=str(self.jobs), parent_attempt_id=owner, dispatch_depth=2,
+            attempt_id=self.aid("att-verify"), parent_slug=owner, parent_harness=harness,
+            parent_transport="headless", parent_sandbox="workspace-write", worktree=str(self.base))
+
+        self.assertEqual(handoff["resources"], [{"kind": "resource", "run_id": "lab-run",
+                                                 "preserved": True, "state": "working"}])
+        found = WAIT.context(start, controls)
+        self.assertEqual([(row["run_id"], row["pid"]) for _, row in found[3]], [("lab-run", payload.pid)])
+        self.assertIn("already has preserved run(s) lab-run", worker_bootstrap.human_run_step(
+            self.route, self.path, WS.route_node(self.route, "full-run"), self.jobs))
+        destination_watch = SUP.armed_dir(found[2]) / "full-run.json"
+        self.assertFalse(destination_watch.exists())
+        if case == "old-epoch":
+            armed, recorded = found[3][0]
+            self.assertTrue(SUP.inherit_resource_watch(self.route, found[2], armed, WAIT.resource_holder(recorded)))
+            self.assertFalse(SUP.recover_resource_watches(self.route, self.jobs))
+
+        def refuse_duplicate(*, controller=False):
+            snapshot = registry.read_bytes()
+            with self.assertRaisesRegex(ValueError, "resource-route-body-conflict"):
+                candidate = dict(body, run_id="accidental-restart", log=str(self.base / "new.log"),
+                                 sentinel=str(self.base / "new.exit"), parent_attempt_id=owner)
+                candidate["owner_wait"] = dict(candidate["owner_wait"], parent_attempt_id=owner,
+                    session_id=controls.thread_id, route_id=self.route["route_id"],
+                    route_hash=self.route["route_hash"])
+                if controller:
+                    candidate["owner_wait"]["launch_scope"] = "codex-owner-controller"
+                WAIT.supervisor().runner().start_verified(registry, SimpleNamespace(
+                    **{**vars(args), "run_id": candidate["run_id"]}), self.route, self.path, candidate)
+            self.assertEqual(registry.read_bytes(), snapshot)
+
+        refuse_duplicate()
+        if harness == "codex":
+            refuse_duplicate(controller=True)
+        if case == "missing-proof":
+            snapshot = registry.read_bytes()
+            registry.write_text('{"runs":{}}')
+            with self.assertRaisesRegex(WAIT.HolderUnobserved, "registry-resource-missing"):
+                WAIT.held_watches(self.route, self.jobs, "full-run")
+            registry.write_bytes(snapshot)
+            saved = origin_watch.read_bytes()
+            origin_watch.unlink()
+            with self.assertRaisesRegex(WAIT.HolderUnobserved, "preserved-watch-unavailable"):
+                WAIT.held_watches(self.route, self.jobs, "full-run")
+            origin_watch.write_bytes(saved)
+
+        def admit():
+            return AUTH.completion_gate(start, "start", HERE.parent, self.jobs, gate=DC.completion_marker_gate)
+
+        # The payload ends before the successor's smoke completes or imports the watch.
+        release.touch()
+        self.assertEqual(payload.wait(timeout=5), exit_code)
+        self.assertEqual(starts.read_text(), "start\n")
+        if not exit_code:
+            refuse_duplicate()
+        if not unchanged and not reviewed_before_handoff:
+            self.assertEqual(admit()[0], "resource-owner-stage-admission-blocked")
+            flags = ("-I",) if case == "changed-command" else ("-B",)
+            refreshed = attest("smoke-attestation.r2.json", flags)
+            marker = self._lab_stage_pass("smoke", refreshed, "fresh-smoke")
+            self.assertNotEqual(refreshed.read_bytes(), original_smoke.read_bytes())
+            self.assertIsNotNone(marker.get("source_subject"))
+            self.assertGreater(marker["source_subject"]["epoch"], original_marker["source_subject"]["epoch"])
+            if case == "missing-proof":
+                original_smoke.rename(original_smoke.with_suffix(".unreadable"))
+            if case == "changed":
+                self.assertEqual(admit()[0], "resource-owner-stage-admission-blocked")
+                source.write_text("print('C')\n")
+                rebuilt = ROUTE.build_continuation_route(self.route, resume_from_node="full-run",
+                    requested_boundary="full-run", reason="inspect current dependencies",
+                    artifact_root=self.artifacts)
+                self.assertEqual(rebuilt["resume_from_node"], "smoke")
+                self.assertNotIn("smoke", [row["node_id"] for row in rebuilt["reused_nodes"]])
+
+        if case in {"changed", "changed-command", "failed-exit", "missing-proof"}:
+            self.assertIsNotNone(admit())
+            self.assertFalse(found[2].claims())
+            self.assertFalse((ROUTE.completion_dir(self.route["route_id"], jobs=self.jobs) / "full-run.json").exists())
+        else:
+            self.assertIsNone(admit())
+            self.assertIsNone(admit())
+            self.assertEqual(destination_watch.read_bytes(), originals[origin_watch])
+            self.assertEqual(len(found[2].claim_history()), 1)
+            self.assertEqual(found[2].state()["nodes"]["full-run"]["evidence"]["owner_attempt_id"], owner)
+            result = self.artifacts / "reviews" / "run-verdict.json"
+            result.write_text('{"verdict":"PASS"}')
+            verified = self._lab_stage_pass("run-verify", result, "verify")
+            terminal = WS.route_node(self.route, "handoff")
+            self.assertFalse(ROUTE.owner_terminal_prerequisites(self.route, terminal, self.jobs))
+            report = self.artifacts / "setup-handoff.json"
+            report.write_text('{"verdict":"PASS"}')
+            self._finish_lab_owner_report(report, owner, owner_process, transcript, harness)
+            gate = ROUTE.terminal_gate_observation(self.route, jobs=self.jobs, exact_terminal=True)["handoff"]
+            self.assertTrue(gate["passed"], gate)
+            self.assertEqual((verified["sequence"], gate["attempt_id"], gate["evidence"]),
+                             (1, owner, str(report)))
+            outcome, created = ROUTE.close_route(self.route, self.path, jobs=self.jobs)
+            self.assertTrue(created and outcome["terminal_gate_proven"], outcome)
+            self.assertEqual(ROUTE.close_route(self.route, self.path, jobs=self.jobs), (outcome, False))
+            if case in {"old-epoch", "second-handoff-after-review"}:
+                directory = ROUTE.completion_dir(self.route["route_id"], jobs=self.jobs)
+                settled = {path: path.read_bytes() for path in directory.glob("*.json")}
+                closed = self.path.with_suffix(".outcome.json").read_bytes()
+                source.write_text("print('C')\n")
+                self.assertIn("full-run", ROUTE.owner_terminal_prerequisites(self.route, terminal, self.jobs))
+                self.assertEqual({path: path.read_bytes() for path in settled}, settled)
+                self.assertEqual(ROUTE.close_route(self.route, self.path, jobs=self.jobs), (outcome, False))
+                self.assertEqual(self.path.with_suffix(".outcome.json").read_bytes(), closed)
+        self.assertEqual(list(json.loads(registry.read_text())["runs"]), ["lab-run"])
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+    def test_pin_handoff_after_smoke_recheck_uses_the_existing_payload(self):
+        for case in ("unchanged", "changed", "changed-command", "old-epoch", "second-handoff",
+                     "second-handoff-after-review", "missing-proof", "failed-exit"):
+            with self.subTest(case=case):
+                fixture = ParentCloseTest()
+                fixture.setUp()
+                try:
+                    fixture._check_lab_handoff(case)
+                finally:
+                    fixture.doCleanups()
 
     def test_owner_pin_handoff_summary_without_recorded_pin_move_is_not_authority(self):
         import artifact_identity

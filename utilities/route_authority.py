@@ -3919,7 +3919,16 @@ def _admit_supervised_owner_resource_start(args, agent_home, jobs):
         if row.get("resource_policy") == "supervised-owner":
             candidates.append((predecessor, armed))
     if not candidates:
-        return False
+        try:
+            candidates = [(dep, armed) for dep in target.get("depends_on") or []
+                          if dep in supervised_resources
+                          for armed, row in OWNER_RESOURCE.held_watches(route, str(jobs), dep)
+                          if row.get("resource_policy") == "supervised-owner"
+                          and route_node in (armed.get("successors") or [])]
+        except OWNER_RESOURCE.HolderUnobserved as error:
+            raise _contract_error("resource-owner-stage-admission-blocked", str(error)) from error
+        if not candidates:
+            return False
     if getattr(args, "dispatch_depth", None) != 2:
         raise _contract_error("resource-owner-start-requires-live-parent", str(route_node))
     from dispatch_contract import (
