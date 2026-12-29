@@ -244,6 +244,23 @@ class AdoptionTest(unittest.TestCase):
                 (self.base / 'compute' / missed / OBS.load_tool('compute-hosts').END_TOLD).unlink()
                 self.assertEqual(reconcile(first)[0], [])
 
+    def test_a_notice_that_cannot_be_read_holds_back_only_its_own_run(self):
+        import dispatch_pending_delivery as pending
+        import session_notice
+        for name in ('a', 'broken', 'z'):
+            run = self.run_folder(name, host='gone', provenance={'session': {'harness': 'claude', 'id': 'sid'}})
+            (run / 'exit_code').write_text('0\n')
+        def kept(session_id, key, jobs=None):
+            if 'broken' in key:
+                raise pending.PendingDeliveryError('delivery-persistence-refused: corrupt-record')
+            return False
+        with self.server('here', ('claude', 'sid')) as compute, \
+             mock.patch.object(session_notice, 'kept', side_effect=kept), \
+             mock.patch.object(compute, '_spawn_completion_watch', return_value=True) as attach:
+            rows = OBS.reconcile()['results']
+        self.assertEqual(sorted(Path(call.args[0]).name for call in attach.call_args_list), ['a', 'z'])
+        self.assertEqual([row['run_id'] for row in rows if 'error' in row], ['broken'])
+
     def _contend(self, *, observer_at=None, work=0.5, delay=0.0, late_row=None, until=600):
         """A supervisor polls every second with the one-minute gate v4.78.2 has, from t=0, and reads
         first; the real observer loop starts at `observer_at` (if any) and spends `delay` seconds on its

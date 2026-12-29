@@ -186,7 +186,8 @@ def reconcile():
                 here = compute.told_from_here(meta)
                 if late and not (here and compute.end_untold(directory, meta)):
                     continue  # told already, or another server's to tell
-            except (OSError, ValueError, TypeError, AttributeError, KeyError, compute.ConfigError) as exc:
+            except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError) as exc:
+                # One run's unreadable record (a notice store refusal is a RuntimeError) stops no other run's watch.
                 results.append({'kind': 'compute', 'run_id': directory.name, 'error': str(exc)})
                 continue
             if not here:
