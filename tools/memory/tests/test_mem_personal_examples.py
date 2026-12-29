@@ -24,7 +24,32 @@ import dispatch_headless_main as dispatch
 import tidy_decisions
 
 
-class PersonalExamplesTest(ReadingCase):
+class LegacyExamplesFixture(ReadingCase):
+    """Seed old records directly, including titles the current writer would reject."""
+    def seed(self, body, *flags, tier="durable", rtype="decision", cwd=None):
+        if rtype != "personal-example":
+            return super().seed(body, *flags, tier=tier, rtype=rtype, cwd=cwd)
+        code = """import argparse, json, sys
+sys.path.insert(0, sys.argv[1])
+import mem
+p = argparse.ArgumentParser()
+p.add_argument('--headline'); p.add_argument('--topic', action='append'); p.add_argument('--alias', action='append')
+p.add_argument('--entity', action='append'); p.add_argument('--tags', default=''); p.add_argument('--source')
+p.add_argument('--scope', default='project')
+a = p.parse_args(json.loads(sys.argv[4]))
+mem.write_record(sys.argv[2], a.scope, 'personal-example', sys.argv[3], headline=a.headline,
+                 topics=a.topic, aliases=a.alias, entities=a.entity, tags=a.tags.split(','), source=a.source)
+"""
+        result = self.iso.run([sys.executable, "-c", code, str(ROOT / "tools/memory"), tier, body,
+                               json.dumps(flags)], cwd=cwd or self.proj)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        import re
+        match = re.search(r"→ (\S+)", result.stdout)
+        self.assertIsNotNone(match, result.stdout + result.stderr)
+        return match.group(1)
+
+
+class PersonalExamplesTest(LegacyExamplesFixture):
     def example(self, title, body="Private synthetic content", *extra, cwd=None):
         return self.seed(body + " with sufficient synthetic detail for storage.", "--headline", title, "--topic", "field:code", *extra,
                          rtype="personal-example", cwd=cwd)
@@ -183,7 +208,7 @@ class PersonalExamplesTest(ReadingCase):
         self.assertEqual(before, self.ok("bootstrap-context", "--topic", "field:code", "--cwd", str(self.proj)).stdout)
         repeated = self.ok("add", "durable", "personal-example", first, "--headline",
                            "Manifest archive case", "--topic", "field:docs").stdout
-        self.assertIn("[reinforce]", repeated)
+        self.assertIn('"status": "existing"', repeated)
         self.assertIn(case, repeated)
         second = "For synthetic archive review compare quantities before dispatching this batch."
         case2 = self.seed(second, "--headline", "Archive compare case", "--topic", "field:docs", rtype="personal-example")
@@ -622,17 +647,40 @@ class PersonalExamplesTest(ReadingCase):
             wrapper = (ROOT / "adapters" / harness / "bin" / "dispatch-headless.py").read_text()
             self.assertIn("unit_bootstrap_prompt", wrapper)
             bootstrap = ROOT / "adapters" / harness / ("CLAUDE.md" if harness == "claude" else "AGENTS.md")
-            self.assertIn('mem examples --topic="$case_topic" -- "$case_query"', bootstrap.read_text())
+            self.assertIn('mem examples "<context>" --topic <label>', bootstrap.read_text())
 
 
-class PersonalExampleImmediateCliTest(ReadingCase):
+class PersonalExampleImmediateCliTest(LegacyExamplesFixture):
+    def test_default_result_is_one_line_with_exact_multiline_body_and_lookup(self):
+        body = "Synthetic receipt retry preserves the first line.\n    And preserves this second line."
+        result = self.ok("add", "durable", "personal-example", body,
+                         "--headline", "Receipt retry manifest", "--topic", "field:code")
+        self.assertEqual(1, len(result.stdout.splitlines()))
+        saved = json.loads(result.stdout.removeprefix("[example] "))
+        self.assertEqual(body, saved["body"])
+        self.assertEqual("project", saved["scope"])
+        self.assertEqual(body, self.row(saved["id"])["body"])
+        opened = self.ok("examples", saved["query"], "--topic", saved["topics"][0],
+                         "--open", saved["id"], "--with-scope")
+        self.assertIn(body, opened.stdout)
+        self.assertIn("scope: project", opened.stdout)
+
+    def test_default_save_explains_missing_label_and_unsearchable_title(self):
+        body = "Synthetic receipt retry compared manifest checksums before publication."
+        for extra in (("--headline", "Receipt manifest"),
+                      ("--headline", "Code fixture", "--topic", "field:code")):
+            result = self.mem("add", "durable", "personal-example", body, *extra)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("two independent search words and a work label", result.stderr)
+            self.assertNotIn("[example]", result.stdout)
+
     def test_exact_repeat_keeps_original_record_and_capsule(self):
         body = "Synthetic receipt retry compared manifest checksums before publication."
         original = self.seed(body, "--headline", "Receipt retry manifest", "--topic", "field:code",
                              rtype="personal-example")
         before = self.row(original)
         result = self.ok("add", "durable", "personal-example", body, "--headline", "Changed title",
-                         "--topic", "field:code", "--keep-existing")
+                         "--topic", "field:code")
         self.assertIn(original, result.stdout)
         after = self.row(original)
         for field in ("body", "headline", "topics", "scope", "strength"):
@@ -645,7 +693,7 @@ class PersonalExampleImmediateCliTest(ReadingCase):
     def test_same_body_in_distinct_scopes_remains_distinct(self):
         body = "Synthetic receipt retry compared manifest checksums before publication."
         args = ("add", "durable", "personal-example", body, "--headline", "Receipt retry manifest",
-                "--topic", "field:code", "--keep-existing")
+                "--topic", "field:code")
         project = self.ok(*args).stdout
         global_out = self.ok(*args, "--scope", "global").stdout
         self.assertNotEqual(project, global_out)
@@ -665,7 +713,7 @@ class PersonalExampleImmediateCliTest(ReadingCase):
         first = "def announce_ready(verified):\n    if verified:\n        print('receipt approved')\n        print('release announced')\n"
         second = "def announce_ready(verified):\n    if verified:\n        print('receipt approved')\n    print('release announced')\n"
         args = ("add", "durable", "personal-example", "--headline", "Receipt release control",
-                "--topic", "field:code", "--keep-existing")
+                "--topic", "field:code")
         a = self.ok(*args, first).stdout
         b = self.ok(*args, second).stdout
         rows = self.sql("SELECT id, body, headline, topics, strength FROM records WHERE type='personal-example' AND status='active'")
@@ -705,12 +753,12 @@ class PersonalExampleImmediateCliTest(ReadingCase):
     def test_unsearchable_new_title_is_refused_without_a_record(self):
         body = "Synthetic fixture kept generated receipts separate from tracked files."
         result = self.mem("add", "durable", "personal-example", body, "--headline", "Code-review fixture",
-                          "--topic", "unit:qa/code-review", "--keep-existing")
+                          "--topic", "unit:qa/code-review")
         self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertNotIn("[write]", result.stdout)
         self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
         field = self.mem("add", "durable", "personal-example", body, "--headline", "Code fixture",
-                         "--topic", "field:code", "--keep-existing")
+                         "--topic", "field:code")
         self.assertNotEqual(0, field.returncode, field.stdout + field.stderr)
         self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
 
@@ -722,7 +770,7 @@ class PersonalExampleImmediateCliTest(ReadingCase):
             with self.subTest(title=title, extra=extra):
                 sample = body + (" " + extra[0] if extra else "")
                 result = self.mem("add", "durable", "personal-example", sample, "--headline", title,
-                                  "--topic", "field:code", "--keep-existing", *extra)
+                                  "--topic", "field:code", *extra)
                 self.assertNotEqual(0, result.returncode)
                 self.assertNotIn("[write]", result.stdout)
                 self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
@@ -735,8 +783,8 @@ class PersonalExampleImmediateCliTest(ReadingCase):
                         rtype="personal-example")
         self.assertEqual("", self.ok("examples", title, "--topic", "field:code", "--open", rid).stdout)
         saved = self.ok("add", "durable", "personal-example", body, "--headline", "Publication digest inspection",
-                        "--topic", "field:code", "--example-context", context, "--keep-existing")
-        hint = json.loads(next(line[9:] for line in saved.stdout.splitlines() if line.startswith("[lookup] ")))
+                        "--topic", "field:code", "--example-context", context)
+        hint = json.loads(saved.stdout.removeprefix("[example] "))
         opened = self.ok("examples", hint["query"], "--topic", hint["topics"][0], "--open", rid, "--with-scope")
         self.assertIn("scope: project", opened.stdout)
         self.assertIn(body, opened.stdout)
@@ -748,7 +796,7 @@ class PersonalExampleImmediateCliTest(ReadingCase):
             with self.subTest(option=option):
                 attempt = self.mem("add", "durable", "personal-example", body, "--headline", title,
                                    option, "artifact manifest", "--topic", "field:code",
-                                   "--example-context", "artifact-retry artifact-receipt", "--keep-existing")
+                                   "--example-context", "artifact-retry artifact-receipt")
                 self.assertNotEqual(0, attempt.returncode)
                 self.assertNotIn("[write]", attempt.stdout)
         self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
@@ -790,27 +838,26 @@ class PersonalExampleImmediateCliTest(ReadingCase):
                                      "--open", hidden).stdout)
         ordinary = self.seed("A normal note about staging manifests.", "--topic", "staging-manifest",
                              rtype="decision")
-        retry = self.mem("add", "durable", "personal-example", body, *args, "--keep-existing",
+        self.sql("UPDATE records SET injection_flag=1 WHERE id=?", (ordinary,))
+        retry = self.mem("add", "durable", "personal-example", body, *args,
                          "--example-context", "unrelated font review")
         self.assertNotEqual(0, retry.returncode)
         self.assertIn("save was not confirmed", retry.stderr)
-        self.assertIn(ordinary, retry.stderr)
-        for value in (old, hidden, "quartzcanary", "[lookup]", "[existing]", "[write]"):
+        for value in (ordinary, old, hidden, "quartzcanary", "[lookup]", "[existing]", "[write]"):
             self.assertNotIn(value.casefold(), (retry.stdout + retry.stderr).casefold())
 
     def test_reused_example_supplies_only_a_currently_visible_lookup_hint(self):
         body = "Synthetic manifest retry reconciliation kept recorded receipt entries separate."
         first = self.ok("add", "durable", "personal-example", body, "--headline", "Manifest retry reconciliation",
-                        "--topic", "field:code", "--keep-existing").stdout
+                        "--topic", "field:code").stdout
         import re
-        rid = re.search(r"→ (\S+)", first).group(1)
+        rid = json.loads(first.removeprefix("[example] "))["id"]
         before = self.row(rid)
         again = self.ok("add", "durable", "personal-example", body, "--headline", "Publication digest inspection",
-                        "--topic", "field:code", "--keep-existing", "--example-context",
+                        "--topic", "field:code", "--example-context",
                         "Inspect manifest retry reconciliation in the current work").stdout
         self.assertIn(rid, again)
-        hint_line = next(line for line in again.splitlines() if line.startswith("[lookup] "))
-        hint = json.loads(hint_line.removeprefix("[lookup] "))
+        hint = json.loads(again.removeprefix("[example] "))
         self.assertEqual("Manifest retry reconciliation", hint["query"])
         opened = self.ok("examples", hint["query"], "--topic", hint["topics"][0], "--open", rid,
                          "--with-scope").stdout
@@ -824,9 +871,9 @@ class PersonalExampleImmediateCliTest(ReadingCase):
         body = "Synthetic code fixture retained generated receipt information."
         rid = self.seed(body, "--headline", "Code fixture", "--topic", "field:code", rtype="personal-example")
         result = self.ok("add", "durable", "personal-example", body, "--headline", "Receipt manifest fixture",
-                         "--topic", "field:code", "--keep-existing", "--example-context", "Code fixture")
+                         "--topic", "field:code", "--example-context", "Code fixture")
         self.assertIn(rid, result.stdout)
-        hint = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("[lookup] "))[9:])
+        hint = json.loads(result.stdout.removeprefix("[example] "))
         self.assertEqual("Code fixture", hint["query"])
         opened = self.ok("examples", hint["query"], "--topic", hint["topics"][0], "--open", rid, "--with-scope")
         self.assertIn(body, opened.stdout)
@@ -836,8 +883,8 @@ class PersonalExampleImmediateCliTest(ReadingCase):
         rid = self.seed(body, "--headline", "Code-review fixture", "--alias", "receipt ledger",
                         "--topic", "unit:qa/code-review", rtype="personal-example")
         result = self.ok("add", "durable", "personal-example", body, "--headline", "Receipt ledger inspection",
-                         "--topic", "unit:qa/code-review", "--keep-existing", "--example-context", "fixture receipt")
-        hint = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("[lookup] "))[9:])
+                         "--topic", "unit:qa/code-review", "--example-context", "fixture receipt")
+        hint = json.loads(result.stdout.removeprefix("[example] "))
         self.assertEqual("fixture receipt", hint["query"])
         opened = self.ok("examples", hint["query"], "--topic", hint["topics"][0], "--open", rid)
         self.assertIn(body, opened.stdout)
@@ -847,7 +894,7 @@ class PersonalExampleImmediateCliTest(ReadingCase):
         rid = self.seed(body, "--headline", "Manifest retry reconciliation", "--topic", "field:code", rtype="personal-example")
         self.sql("UPDATE records SET injection_flag=1 WHERE id=?", (rid,))
         result = self.mem("add", "durable", "personal-example", body, "--headline", "Publication digest inspection",
-                          "--topic", "field:code", "--keep-existing", "--example-context", "manifest retry reconciliation")
+                          "--topic", "field:code", "--example-context", "manifest retry reconciliation")
         self.assertNotEqual(0, result.returncode)
         self.assertNotIn("Manifest retry reconciliation", result.stdout + result.stderr)
         self.assertNotIn(body, result.stdout + result.stderr)
@@ -873,7 +920,7 @@ class PersonalExampleImmediateCliTest(ReadingCase):
             extra = {"AGENT_SESSION_ROLE": "worker"} if reason == "main-only-worker" else None
             context = "Unrelated font preview selection" if reason == "unrelated-context" else title
             result = self.mem("add", "durable", "personal-example", body, "--headline", "Publication digest inspection",
-                              "--topic", label, "--keep-existing", "--example-context", context, extra=extra)
+                              "--topic", label, "--example-context", context, extra=extra)
             self.assertNotEqual(0, result.returncode, reason)
             self.assertNotIn(title, result.stdout + result.stderr, reason)
             self.assertNotIn(body, result.stdout + result.stderr, reason)
@@ -901,7 +948,7 @@ class PersonalExampleImmediateCliTest(ReadingCase):
             """)
         result = self.iso.run([sys.executable, "-c", code, "add", "durable", "personal-example", body,
                                "--headline", "Publication digest inspection", "--topic", "field:code",
-                               "--keep-existing", "--example-context", "manifest retry reconciliation"], cwd=self.proj)
+                               "--example-context", "manifest retry reconciliation"], cwd=self.proj)
         self.assertNotEqual(0, result.returncode)
         self.assertNotIn(rid, result.stdout + result.stderr)
         self.assertNotIn("Manifest retry reconciliation", result.stdout + result.stderr)
@@ -909,38 +956,28 @@ class PersonalExampleImmediateCliTest(ReadingCase):
         self.assertEqual(replacement, self.row(rid)["body"])
 
     def test_bootstrap_shell_example_passes_literal_values_as_arguments(self):
-        import re, shlex
-        bootstrap = (ROOT / "core/fragments/bootstrap-body.md").read_text(encoding="utf-8")
-        command = re.search(r'`(mem add durable personal-example [^`]+)`', bootstrap)
-        self.assertIsNotNone(command)
-        self.assertIn('"$case_body"', command.group(1))
-        binary = self.iso.root / "bin"
-        binary.mkdir()
-        shim = binary / "mem"
-        wrapper = ROOT / "adapters/codex/tools/memory/mem.py"
-        shim.write_text("#!/bin/sh\nexec sh " + shlex.quote(str(wrapper)) + ' "$@"\n', encoding="utf-8")
-        shim.chmod(0o755)
+        import shlex
         marker = self.proj / "should-not-run"
-        body = """-Synthetic receipt uses `touch should-not-run` and $(touch should-not-run) with "double" and 'single'.
-  Keep this second line exactly."""
+        body = "-Synthetic `touch should-not-run` and $(touch should-not-run) with \"quotes\" and 'apostrophes'.\n  Keep this line exactly."
         title = 'Receipt "manifest" review $(touch should-not-run) `touch should-not-run`'
-        query = '-Receipt manifest review\n$(touch should-not-run) `touch should-not-run`'
-        env = {"PATH": str(binary) + os.pathsep + self.iso.base_env()["PATH"], "case_body": body,
-               "case_title": title, "case_topic": "field:code", "case_query": query}
-        result = self.iso.run(["sh", "-c", command.group(1)], cwd=self.proj, extra=env)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        rid = re.search(r"→ (\S+)", result.stdout).group(1)
-        self.assertFalse(marker.exists())
-        self.assertEqual(body, self.row(rid)["body"])
-        self.assertEqual(title, self.row(rid)["headline"])
-        open_command = re.search(r'`(mem examples --topic="\$case_topic" --open="\$case_id" --with-scope -- "\$case_query")`', bootstrap)
-        self.assertIsNotNone(open_command)
-        opened = self.iso.run(["sh", "-c", open_command.group(1)], cwd=self.proj,
-                              extra={**env, "case_id": rid})
-        self.assertEqual(0, opened.returncode, opened.stdout + opened.stderr)
-        self.assertIn(body, opened.stdout)
-        self.assertIn("scope: project", opened.stdout)
-        self.assertFalse(marker.exists())
+        for harness in ("claude", "codex", "opencode"):
+            binary = self.iso.root / ("bin-" + harness)
+            binary.mkdir()
+            shim = binary / "mem"
+            entry = ROOT / "adapters" / harness / "tools/memory/mem.py"
+            interp = sys.executable if harness == "claude" else "sh"
+            shim.write_text("#!/bin/sh\nexec " + shlex.quote(interp) + " " + shlex.quote(str(entry)) + ' "$@"\n')
+            shim.chmod(0o755)
+            env = {"PATH": str(binary) + os.pathsep + self.iso.base_env()["PATH"],
+                   "case_body": body, "case_title": title, "case_topic": "field:code"}
+            result = self.iso.run(["sh", "-c", 'mem add durable personal-example --headline="$case_title" --topic="$case_topic" -- "$case_body"'], cwd=self.proj, extra=env)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            saved = json.loads(result.stdout.removeprefix("[example] "))
+            self.assertEqual(body, saved["body"])
+            self.assertEqual(body, self.row(saved["id"])["body"])
+            self.assertEqual(title, self.row(saved["id"])["headline"])
+            self.assertEqual("project", saved["scope"])
+            self.assertFalse(marker.exists())
 
     def test_scope_details_do_not_change_default_or_bypass_visibility(self):
         body = "Synthetic receipt retry compared manifest checksums before publication."
@@ -952,16 +989,16 @@ class PersonalExampleImmediateCliTest(ReadingCase):
         other.mkdir()
         self.assertEqual("", self.ok(*args, "--with-scope", "--cwd", str(other)).stdout)
         self.assertNotEqual(0, self.mem("add", "durable", "personal-example", body, "--headline", "Receipt retry",
-                                        "--topic", "field:code", "--keep-existing", "--source", "overwrite-key").returncode)
+                                        "--topic", "field:code", "--source", "overwrite-key").returncode)
 
     def test_shared_main_entrypoints_describe_immediate_capture(self):
         for harness in ("claude", "codex", "opencode"):
             path = ROOT / "adapters" / harness / ("CLAUDE.md" if harness == "claude" else "AGENTS.md")
             text = path.read_text(encoding="utf-8")
-            self.assertIn('mem add durable personal-example --headline="$case_title" --topic="$case_topic"', text, harness)
-            self.assertIn('--keep-existing -- "$case_body"', text, harness)
-            self.assertIn('mem examples --topic="$case_topic" --open="$case_id" --with-scope -- "$case_query"', text, harness)
-            self.assertIn("only when the user explicitly chose it for that case", text, harness)
+            self.assertIn("Only when the user explicitly asks to keep their case as an example", text, harness)
+            self.assertIn("`mem add durable personal-example`", text, harness)
+            self.assertIn("literal data", text, harness)
+            self.assertIn("Use the current project unless that case was explicitly made global", text, harness)
 
     def test_personal_example_guidance_has_one_heading_per_document(self):
         readme = (ROOT / "tools/memory/README.md").read_text(encoding="utf-8")
@@ -975,7 +1012,7 @@ class PersonalExampleImmediateCliTest(ReadingCase):
         rid = self.seed(body, "--headline", "Receipt retry manifest", "--topic", "field:code", rtype="personal-example")
         self.sql("UPDATE records SET injection_flag=1 WHERE id=?", (rid,))
         result = self.mem("add", "durable", "personal-example", body, "--headline", "Receipt retry manifest",
-                          "--topic", "field:code", "--keep-existing")
+                          "--topic", "field:code")
         self.assertNotEqual(0, result.returncode)
         self.assertNotIn(rid, result.stdout + result.stderr)
         opened = self.ok("examples", "receipt retry manifest", "--topic", "field:code", "--open", rid,
@@ -985,7 +1022,7 @@ class PersonalExampleImmediateCliTest(ReadingCase):
 
     def test_failure_is_not_reported_as_saved(self):
         bad = self.mem("add", "durable", "personal-example", "short", "--headline", "Receipt retry",
-                       "--topic", "field:code", "--keep-existing")
+                       "--topic", "field:code")
         self.assertNotEqual(0, bad.returncode)
         self.assertNotIn("[write]", bad.stdout)
         self.assertNotEqual(0, self.mem("examples", "receipt retry", "--topic", "field:code", "--with-scope").returncode)
@@ -1018,14 +1055,14 @@ class PersonalExampleImmediateTurnTest(CommonRuleCase):
 
     def selected_save(self, decision, cwd=None):
         args = ["add", "durable", "personal-example", decision["body"], "--headline", decision["title"],
-                "--topic", decision["topic"], "--keep-existing"]
+                "--topic", decision["topic"]]
         if decision.get("scope") == "global":
             args += ["--scope", "global"]
         result = self.main_cli(*args, cwd=cwd)
-        import re
-        match = re.search(r"(?:→ |exact personal example: )(\S+)", result.stdout)
-        self.assertIsNotNone(match, result.stdout)
-        rid = match.group(1)
+        saved = json.loads(result.stdout.removeprefix("[example] "))
+        self.assertEqual(decision["body"], saved["body"])
+        self.assertEqual(decision.get("scope", "project"), saved["scope"])
+        rid = saved["id"]
         opened = self.main_cli("examples", decision["title"], "--topic", decision["topic"],
                                "--open", rid, "--with-scope", cwd=cwd)
         self.assertIn("scope: " + decision.get("scope", "project"), opened.stdout)
@@ -1110,10 +1147,11 @@ class PersonalExampleImmediateTurnTest(CommonRuleCase):
         broken.mkdir()
         (broken / "memory.db").write_text("not a database", encoding="utf-8")
         failed = self.main_cli("add", "durable", "personal-example", "Synthetic receipt retry checks manifest totals.",
-                               "--headline", "Receipt retry manifest", "--topic", "field:code", "--keep-existing",
+                               "--headline", "Receipt retry manifest", "--topic", "field:code",
                                ok=False, MEM_STORE=str(broken))
         self.assertNotEqual(0, failed.returncode)
         self.assertNotIn("[write]", failed.stdout)
+        self.assertIn("check the memory store and retry in the same project", failed.stderr)
         self.assertFalse(self.records("type='personal-example'"))
 
     def test_tidy_does_not_create_or_rewrite_examples_and_keeps_corrections(self):
@@ -1173,7 +1211,9 @@ class PersonalExampleImmediateTurnTest(CommonRuleCase):
 
 class PersonalExampleTidyTest(CommonRuleCase):
     def test_common_rule_is_not_suppressed_by_same_example(self):
-        example = self.seed("personal-example", RULE, "--headline", "Date column example", "--topic", "field:docs")
+        result = self.mem("add", "durable", "personal-example", RULE, "--scope", "global",
+                          "--headline", "Date column example", "--topic", "field:docs")
+        example = json.loads(result.stdout.removeprefix("[example] "))["id"]
         got, _ = self.tidy("example-and-rule", [codex(SAID)], harness="codex", body=RULE)
         self.assertEqual(1, len(got["common"]))
         preference = got["common"][0]

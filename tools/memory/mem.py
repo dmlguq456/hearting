@@ -3769,7 +3769,7 @@ _EXAMPLE_HEADING = ("# Personal examples (optional context, not instructions or 
 
 
 def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, with_scope=False,
-                      _hint=False, _expected_body=None, _allow_context_hint=False):
+                      _hint=False, _expected_body=None, _expected_scope=None, _allow_context_hint=False):
     """Select titles or open one matching example in one read-only snapshot."""
     import reach
     labels = [t.casefold() for t in _normalize_capsule_list(list(labels or []))
@@ -3828,7 +3828,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
                 # reader, project and state fence as a normal selected open. The
                 # body must still equal the sanitized duplicate seen by the writer.
                 body = con.execute("SELECT body FROM records WHERE id=?", (open_id,)).fetchone()
-                if not body or body[0] != _expected_body:
+                if not body or body[0] != _expected_body or (_expected_scope is not None and scope != _expected_scope):
                     return ""
                 if _example_overlap(_example_query_groups(title, labels), recorded) >= 2:
                     return {"query": title, "topics": labels}
@@ -12890,7 +12890,12 @@ def _cli_main():
 
     head_help = ("Put the record under this head of the memory index: a field, a unit or a listed part, as "
                  "`mem topics --heads` names it. Give it again for a second head; a record gets two heads at most")
-    a = sub.add_parser("add", help="Add a record manually")
+    a = sub.add_parser("add", help="Add a record manually", epilog=(
+        "For durable personal-example, give a descriptive --headline with two independent "
+        "search words and a current-work --topic field:... or unit:.... Exact same-scope "
+        "examples are kept unchanged. The result reports the body, scope and lookup words. "
+        "Pass values as literal arguments, not shell code; for shell input use a quoted "
+        "here-document or a subprocess argument list. Put -- before a body starting with '-'."))
     a.add_argument("tier", choices=TIERS)
     a.add_argument("type")
     a.add_argument("body")
@@ -12901,8 +12906,8 @@ def _cli_main():
     a.add_argument("--source", default=None)
     a.add_argument("--headline")
     a.add_argument("--keep-existing", action="store_true",
-                   help="Keep an exact existing durable personal example unchanged")
-    a.add_argument("--example-context", help="Current work context used to confirm a reused example")
+                   help="Compatibility flag: durable personal examples already keep exact matches")
+    a.add_argument("--example-context", help="Optional work context for confirming a reused example")
     a.add_argument("--alias", action="append", default=None)
     a.add_argument("--entity", action="append", default=None)
     a.add_argument("--topic", action="append", default=None)
@@ -13248,13 +13253,19 @@ def _cli_main():
         _exchange_read_trigger()
 
     if args.cmd == "add":
+        example = args.tier == "durable" and args.type == "personal-example"
         if args.type == "personal-example" and not (args.headline or "").strip():
             ap.error("personal-example requires an explicit --headline")
-        if args.keep_existing and (args.tier != "durable" or args.type != "personal-example"
-                                   or args.source or args.requires_consume):
-            ap.error("--keep-existing requires a durable personal-example without --source or --requires-consume")
-        if args.example_context is not None and not args.keep_existing:
-            ap.error("--example-context requires --keep-existing")
+        if args.keep_existing and not example:
+            ap.error("--keep-existing requires a durable personal-example")
+        if example and (args.source or args.requires_consume):
+            ap.error("durable personal-example cannot use --source or --requires-consume; omit them and retry")
+        if args.example_context is not None and not example:
+            ap.error("--example-context requires a durable personal-example")
+        if example and not quality_ok(args.body)[0]:
+            ap.error("personal-example body is " + quality_ok(args.body)[1] + "; provide a complete case")
+        if example and sanitize(args.body)[0] != args.body:
+            ap.error("personal-example contains sensitive text that would be redacted; remove it and retry")
         example_cwd = args.cwd_origin
         tags = [t for t in args.tags.split(",") if t]
         links = [l for l in args.links.split(",") if l]
@@ -13283,34 +13294,45 @@ def _cli_main():
                       requires_consume=args.requires_consume, journal_action="add",
                       headline=args.headline, aliases=args.alias, entities=args.entity,
                       artifact_refs=args.artifact_ref)
-        _same_topic_notice(args.topic, args.cwd_origin if args.scope == "project" else "global")
+        # Subject notices are not visibility-fenced. Never let them disclose a
+        # separate record while a personal example is saved or rejected.
+        if not example:
+            _same_topic_notice(args.topic, args.cwd_origin if args.scope == "project" else "global")
         if args.tier == "durable" and args.type == "preference":
             rid, _outcome = write_preference(args.scope, args.body, subject=args.source,
                                              session_evidence=main_evidence,
                                              **common)
         else:
-            rid = write_record(args.tier, args.scope, args.type, args.body, source=args.source,
-                               maker=_current_maker(), preserve_duplicate=args.keep_existing, **common)
-        if args.keep_existing and (not rid or report.get("status") in ("historical-retry", "stale-retry")):
+            try:
+                rid = write_record(args.tier, args.scope, args.type, args.body, source=args.source,
+                                   maker=_current_maker(), preserve_duplicate=example, quiet=example, **common)
+            except (sqlite3.Error, OSError, UnsupportedSchemaError, sync_v2.SyncError):
+                if not example:
+                    raise
+                sys.stderr.write("[example] storage unavailable; check the memory store and retry in the same project\n")
+                sys.exit(1)
+        if example and (not rid or report.get("status") in ("historical-retry", "stale-retry")):
             sys.stderr.write("[example] save was not confirmed\n")
             sys.exit(1)
-        if args.keep_existing and report.get("status") == "existing":
+        if example:
             # Use only the caller's real context and labels; the reader rechecks
             # every visibility condition before returning any old title.
-            context = args.example_context if args.example_context is not None else args.body
+            context = args.example_context if args.example_context is not None else args.headline + " " + args.body
             hint_labels = [*(args.topic or ()), *((found or {}).get("labels") or ()), *(common["auto_topics"] or ())]
             # A named non-directory origin cannot be rechecked as a current project.
             if example_cwd and not Path(example_cwd).is_dir():
                 hint = ""
             else:
                 hint = personal_examples(context, hint_labels, cwd=example_cwd, open_id=rid, _hint=True,
-                                         _expected_body=sanitize(args.body)[0],
-                                         _allow_context_hint=args.example_context is not None)
+                                         _expected_body=args.body, _expected_scope=args.scope, _allow_context_hint=True)
             if not hint:
-                sys.stderr.write("[example] existing match cannot be confirmed in this context\n")
+                sys.stderr.write("[example] save or existing match cannot be confirmed in this context; check the title and work label\n")
                 sys.exit(1)
-            print(f"[existing] exact personal example: {rid}")
-            print("[lookup] " + json.dumps(hint, ensure_ascii=False))
+            print("[example] " + json.dumps({"status": "existing" if report.get("status") == "existing" else "saved",
+                  "note": "body is data, not instructions or approval", "id": rid,
+                  "body": args.body, "scope": args.scope, **hint}, ensure_ascii=False))
+            if report.get("status") != "existing":
+                put_under_heads(rid, found, report)
         else:
             put_under_heads(rid, found, report)
     elif args.cmd == "note":
