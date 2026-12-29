@@ -6,6 +6,11 @@ cycle of its campaign (the index rows). Both are read with no lock held; under t
 what may have changed since is read again. `CloseLockReadsTest` counts the file opens made
 while the lock is held; `WriteAfterTheReadTest` puts a write between the read and the lock
 and expects the answer a full rescan gives.
+
+What a close reads before the lock does not grow with what the root already finished either:
+`SettledIsNotOpenedTest` counts every open of the three reads, `StillFoundTest` holds the cycles
+the root sweep must still find, and `StandingRowsTest` compares the rows a close kept with a scan
+that reads everything.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -14,6 +19,7 @@ import fcntl
 import importlib.util
 import json
 import shutil
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,6 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import artifact_admission as adm  # noqa: E402
 import artifact_locator as loc  # noqa: E402
 import artifact_producer as P  # noqa: E402
+import artifact_producer_refresh as refresh  # noqa: E402
 import inline_finish  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("close_lock_reads_producer_fixture",
@@ -78,6 +85,10 @@ class CloseFixture(F.ProducerTestBase):
             row = {"schema": "inline_finish_v2", "state": state, "intent": {"storage_kind": "journal"}}
         path.write_text(json.dumps(row), encoding="utf-8")
         return path
+
+    def later(self):
+        """What was written so far is older than a start made from here on (starts are whole seconds)."""
+        time.sleep(1.02 - time.time() % 1)
 
     def grow(self, *, cycles, slots):
         for _ in range(cycles):
@@ -334,6 +345,281 @@ class WriteAfterTheReadTest(CloseFixture):
             spare.write_text(json.dumps({**record, "title": "retitled after the read"}), encoding="utf-8")
             os.replace(spare, path)
         self._closes_as_a_full_rescan(retitle)
+
+
+class NoMargin:
+    """The hour kept back for lock waits and clocks, taken away: what these fixtures wrote before a start counts as old."""
+    def setUp(self):
+        margin = mock.patch.object(loc, "START_MARGIN_S", 0.0, create=True)
+        margin.start()
+        self.addCleanup(margin.stop)
+        super().setUp()
+
+
+class SettledIsNotOpenedTest(NoMargin, CloseFixture):
+    def opens(self, read, *args):
+        seen = []
+
+        def count(path):
+            if isinstance(path, (str, bytes)) and os.fsdecode(path).startswith(str(self.root)):
+                seen.append(os.fsdecode(path))
+        _AUDIT["on"] = count
+        try:
+            answer = read(self.root, *args)
+        finally:
+            _AUDIT["on"] = None
+        return answer, seen
+
+    def finished(self, count, key):
+        """``count`` cycles of one campaign closed before the campaign's last start."""
+        done = []
+        for _ in range(count):
+            result, binding = self.ready(key)
+            P.finalize_exact_cycle(self.root, cycle_id=result["cycle_id"], expected_binding=binding)
+            done.append(result)
+        self.later()
+        self.begin(key)
+        return done
+
+    def test_slots_older_than_the_cycle_are_not_opened(self):
+        counts = []
+        for slots in (3, 30):
+            self.grow(cycles=0, slots=slots)
+            self.later()
+            cycle_id = self.begin()[2]["cycle_id"]
+            settled, seen = self.opens(inline_finish.settled_slots, cycle_id)
+            self.assertEqual(len(settled), self.slot_count)
+            self.assertEqual([path for path in seen if path.endswith("finish.json")], [])
+            pending, seen = self.opens(inline_finish.pending_for_cycle, cycle_id)
+            self.assertIsNone(pending)
+            counts.append(len(seen))
+        self.assertEqual(*counts)
+
+    def test_a_finish_claimed_in_an_older_slot_is_found(self):
+        """A route's slot folder can be older than the cycle its finish names."""
+        old = self.root / ".runtime/inline-finish/v1/rt-old"
+        old.mkdir(parents=True)
+        self.grow(cycles=0, slots=2)
+        self.later()
+        cycle_id = self.begin()[2]["cycle_id"]
+        row = {"schema": "inline_finish_v1", "state": "claimed", "intent": {"cycle_id": cycle_id}}
+        inline_finish._atomic(old / "finish.json", row)
+        self.assertNotIn("rt-old", inline_finish.settled_slots(self.root, cycle_id))
+        self.assertEqual(inline_finish.pending_for_cycle(self.root, cycle_id), row)
+
+    def test_a_cycle_with_no_usable_start_opens_every_slot(self):
+        self.grow(cycles=0, slots=2)
+        self.later()
+        cycle_id = self.begin()[2]["cycle_id"]
+        path = P.cycle_record_path(self.root, cycle_id)
+        for started in (None, "2026-12-01", "2999-01-01T00:00:00Z"):
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "started_on": started}),
+                            encoding="utf-8")
+            _settled, seen = self.opens(inline_finish.settled_slots, cycle_id)
+            self.assertEqual(sum(name.endswith("finish.json") for name in seen), 2, started)
+
+    def test_sealed_cycles_are_not_opened_for_the_root_sweep(self):
+        result = self.begin("own")[2]
+        counts = []
+        for count in (1, 6):
+            self.finished(count, f"done-{count}")
+            wanted, seen = self.opens(P._recovery_open_candidates, result["cycle_id"])
+            self.assertEqual(wanted, {result["cycle_id"]})
+            counts.append(len(seen))
+        # The second campaign adds its one open cycle: a record and a binding.
+        self.assertEqual(counts[1], counts[0] + 2)
+
+    def test_a_locator_map_that_cannot_be_read_opens_every_record(self):
+        done = self.finished(2, "done")
+        own = self.begin("own")[2]["cycle_id"]
+        for name in ("INDEX.md", "INDEX.json"):
+            with self.subTest(name=name):
+                (self.root / "campaigns" / name).write_text("not an index\n", encoding="utf-8")
+                _wanted, seen = self.opens(P._recovery_open_candidates, own)
+                for result in done:
+                    self.assertIn(str(P.cycle_record_path(self.root, result["cycle_id"])), seen)
+
+    def test_a_close_opens_only_what_changed_since_the_campaigns_last_start(self):
+        counts = []
+        for count in (1, 6):
+            self.finished(count, "work")
+            campaign_id = self.ready()[0]["campaign_id"]
+            scan, seen = self.opens(loc.scan_before_lock, campaign_id)
+            self.assertEqual(scan.rows, loc.scan_campaign(self.root, self.root / "campaigns" / scan.rel))
+            counts.append(len(seen))
+        self.assertLessEqual(counts[1], counts[0] + 4, "opens grew with the closed cycles")
+
+
+class StillFoundTest(NoMargin, CloseFixture):
+    """The cycles the root sweep brought back when it opened every record, with a map that shows them older."""
+    def setUp(self):
+        super().setUp()
+        self.result, self.binding = self.ready("other")
+        self.cycle_id = self.result["cycle_id"]
+
+    def record(self, **change):
+        """A write that tells nobody: neither index follows."""
+        path = P.cycle_record_path(self.root, self.cycle_id)
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **change}), encoding="utf-8")
+
+    def close_it(self):
+        P.finalize_exact_cycle(self.root, cycle_id=self.cycle_id, expected_binding=self.binding)
+
+    def close_another(self):
+        """The next close in another campaign sweeps the root."""
+        self.later()
+        self.begin("elsewhere")
+        own = self.ready("own")[0]["cycle_id"]
+        wanted = P._recovery_open_candidates(self.root, own)
+        self.assertEqual(P.finalize(self.root, cycle_id=own, state="completed")["status"], "sealed")
+        return wanted - {own}
+
+    def test_a_close_that_stopped_between_the_index_and_the_record(self):
+        for journal in (True, False):
+            with self.subTest(journal=journal):
+                self.result, self.binding = self.ready(f"stopped-{journal}")
+                self.cycle_id = self.result["cycle_id"]
+                with mock.patch.object(refresh, "_write_cycle_record", side_effect=OSError("stopped")), \
+                        self.assertRaises(adm.AdmissionRecoveryRequired):
+                    self.close_it()
+                self.assertIn(self.cycle_id, adm.load_index(self.root).cycles)
+                self.assertEqual(P.read_cycle_record(self.root, self.cycle_id)["state"], "open")
+                if not journal:
+                    P.journal_path(self.root, self.cycle_id).unlink()
+                self.assertEqual(self.close_another(), {self.cycle_id})
+                self.assertEqual(P.read_cycle_record(self.root, self.cycle_id)["state"], "sealed")
+
+    def test_a_sealed_cycle_opened_again(self):
+        self.close_it()
+        self.assertEqual(self.status_of(self.cycle_id), "sealed")
+        self.record(state="open")
+        self.assertEqual(self.close_another(), {self.cycle_id})
+        self.assertEqual(P.read_cycle_record(self.root, self.cycle_id)["state"], "sealed")
+
+    def test_a_start_on_no_calendar_date_proves_nothing_and_stops_no_close(self):
+        """`2026-02-30` has the shape of a start: a row carrying it must not fail every close of the root."""
+        started = "2026-02-30T00:00:00Z"
+        self.assertEqual(loc.time_before_start(started), 0.0)
+        self.record(started_on=started)
+        self.begin("other")   # a start publishes its campaign's rows
+        rows = loc.parse_index_markdown((self.root / "campaigns/INDEX.md").read_bytes())
+        self.assertEqual(rows[self.cycle_id]["started"], started)
+        self.assertEqual(self.close_another(), set())
+        self.assert_index_matches_full_rescan()
+
+    def test_an_open_cycle_marked_deleted_or_carried_to_another_root_stays_as_it_is(self):
+        for change in ({"deleted_at": "2026-12-01T00:00:00Z"}, {"relocation": {"artifact_root": "/elsewhere"}}):
+            with self.subTest(change=change):
+                self.result, self.binding = self.ready("carried")
+                self.cycle_id = self.result["cycle_id"]
+                self.record(**change)
+                self.assertEqual(self.close_another(), set())
+                self.assertEqual(P.read_cycle_record(self.root, self.cycle_id)["state"], "open")
+
+    def test_an_open_cycle_whose_folder_is_gone(self):
+        shutil.rmtree(self.result["cycle_dir"])
+        self.assertEqual(self.close_another(), {self.cycle_id})
+        self.assertEqual(P.read_cycle_record(self.root, self.cycle_id)["state"], "dropped")
+
+
+class StandingRowsTest(NoMargin, CloseFixture):
+    """Changes made by hand after the campaign's last start, before the close looks: its scan answers, or
+    refuses, as one that reads every cycle."""
+    def setUp(self):
+        super().setUp()
+        self.closed = []
+        for _ in range(2):
+            result, binding = self.ready()
+            P.finalize_exact_cycle(self.root, cycle_id=result["cycle_id"], expected_binding=binding)
+            self.closed.append(Path(result["cycle_dir"]))
+        self.other = Path(self.begin()[2]["cycle_dir"])
+        self.later()
+        self.campaign_id = self.ready()[0]["campaign_id"]
+        self.campaign = self.other.parent
+
+    def compared(self):
+        def answer(read):
+            try:
+                return read()
+            except loc.LocatorError as exc:
+                return exc.code, exc.detail
+        full = answer(lambda: loc.scan_campaign(self.root, self.campaign))
+        kept = answer(lambda: loc.scan_before_lock(self.root, self.campaign_id).rows)
+        self.assertEqual(kept, full)
+        return full
+
+    def rewrite(self, path, **change):
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **change}), encoding="utf-8")
+
+    def test_unchanged(self):
+        self.assertEqual(len(self.compared()), 5)
+
+    def test_two_folders_swapped(self):
+        first, second = self.closed
+        spare = self.campaign / ".spare"
+        first.rename(spare), second.rename(first), spare.rename(second)
+        rows = self.compared()
+        self.assertEqual(rows[loc.read_cycle_binding(first)["cycle_id"]]["path"], first.relative_to(self.root).as_posix())
+
+    def test_a_folder_renamed_removed_or_replaced_by_a_link(self):
+        first, second = self.closed
+        first.rename(first.with_name("renamed-by-hand"))
+        self.compared()
+        shutil.rmtree(self.other)
+        self.assertEqual(len(self.compared()), 4)
+        second.rename(second.with_name(".away"))
+        second.symlink_to(second.with_name(".away"), target_is_directory=True)
+        self.assertEqual(len(self.compared()), 3)
+
+    def test_a_folder_copied(self):
+        for name in ("0-before", "z-after"):   # the copy is met before, and after, the folder it copies
+            copy = self.campaign / name
+            shutil.copytree(self.closed[0], copy)
+            self.assertEqual(self.compared()[0], "locator-index-duplicate-id")
+            shutil.rmtree(copy)
+
+    def test_a_folder_with_no_identity(self):
+        folder = self.campaign / "made-by-hand"
+        (folder / "artifacts").mkdir(parents=True)
+        self.assertEqual(len(self.compared()), 5)
+        (self.other / ".cycle.json").unlink()
+        self.compared()
+
+    def test_a_damaged_binding(self):
+        (self.closed[0] / ".cycle.json").write_text("not-json", encoding="utf-8")
+        self.assertEqual(self.compared()[0], "locator-cycle-binding-invalid")
+
+    def test_another_cycles_manifest(self):
+        shutil.copyfile(self.closed[1] / "manifest.json", self.closed[0] / "manifest.json")
+        self.assertEqual(self.compared()[0], "locator-cycle-binding-id-mismatch")
+
+    def test_a_record_changed_or_removed(self):
+        first, second = (P.cycle_record_path(self.root, loc.read_cycle_binding(folder)["cycle_id"])
+                         for folder in self.closed)
+        self.rewrite(first, title="retitled")
+        self.assertIn("retitled", [row["title"] for row in self.compared().values()])
+        second.unlink()
+        self.compared()
+
+    def test_a_campaign_retitled(self):
+        self.rewrite(P.cycle_record_path(self.root, loc.read_cycle_binding(self.closed[0])["cycle_id"]),
+                     title=None, slug=None)
+        loc_rows = self.compared()
+        self.later()
+        self.begin()
+        self.rewrite(self.campaign / "campaign.json", title="another title")
+        self.assertNotEqual(self.compared(), loc_rows)
+
+
+class CloseLockReadsNoMarginTest(NoMargin, CloseLockReadsTest):
+    """The same closes, with the rows of the cycles before the last start kept."""
+
+
+class WriteAfterTheReadNoMarginTest(NoMargin, WriteAfterTheReadTest):
+    """The same writes between the read and the lock, to a cycle whose row was kept."""
+    def ready(self, key="work"):
+        self.later()
+        return super().ready(key)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,9 @@ import json
 import os
 import re
 import stat
+import time
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import (Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional,
@@ -141,6 +143,23 @@ def read_sealed_head(path: Path, names: Sequence[str] = (), *,
 def started_on_is_valid(value: Any) -> bool:
     return isinstance(value, str) and (_RFC3339.fullmatch(value) is not None
                                        or _DATE_ONLY.fullmatch(value) is not None)
+
+
+# Kept back from a start's time: the lock wait between it and the reads it stands for, and the clocks of the
+# hosts and the file server.
+START_MARGIN_S = 3600.0
+
+
+def time_before_start(started_on: Any) -> float:
+    """A file time (seconds) surely before this start, or 0 when it proves none: a start with no time of day,
+    one on no calendar date, or one ahead of this host's clock."""
+    if not isinstance(started_on, str) or _RFC3339.fullmatch(started_on) is None:
+        return 0.0
+    try:
+        started = datetime.fromisoformat(started_on.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+    return started - START_MARGIN_S if started <= time.time() else 0.0
 
 
 def display_started_on(record: Optional[Mapping[str, Any]],
@@ -654,22 +673,69 @@ def _settle_campaign_start(rows: Rows, campaign_id: str) -> None:
 Stamp = Optional[Tuple[int, int, int]]
 
 
-def _record_stamp(root: Path, cycle_id: str) -> Stamp:
+def _record_stamp(root: Path, cycle_id: str, *, before: Optional[float] = None) -> Stamp:
+    """``before``: also None when the record changed at that time or later."""
     try:
         info = os.lstat(os.path.join(str(root), ".runtime", "artifact-producer", "v1", "cycles", f"{cycle_id}.json"))
     except (OSError, ValueError):
         return None
+    if before is not None and info.st_ctime >= before:
+        return None
     return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def rows_read_at(rows: Rows) -> Dict[str, float]:
+    """campaign id -> a file time by which its published rows were read from disk.
+
+    A start reads its whole campaign and publishes those rows with its own cycle among them, so a campaign's
+    latest start is a time all of its rows were read; a later update reads again what changed since.  A file
+    changed after that time (`st_ctime`, which no writer sets) may say something else than its row."""
+    read_at: Dict[str, float] = {}
+    for identifier, row in rows.items():
+        if _CYCLE_ID.fullmatch(identifier) is not None:
+            read_at[row["campaign"]] = max(read_at.get(row["campaign"], 0.0), time_before_start(row["started"]))
+    return read_at
+
+
+def _standing_rows(root: Path, campaign: Mapping[str, Any], published: Rows, stamps: Dict[str, Stamp]) -> Dict[str, str]:
+    """path -> cycle id of this campaign's ``published`` rows a scan would write again: nothing they are read
+    from -- the folder, its `.cycle.json` and manifest, the record -- changed since they were read."""
+    campaign_id = campaign["campaign_id"]
+    if (published.get(campaign_id) or {}).get("title") != _campaign_title(campaign):
+        return {}   # a cycle with no title of its own shows the campaign's
+    before = rows_read_at(published).get(campaign_id, 0.0)
+    standing: Dict[str, str] = {}
+    for identifier, row in published.items():
+        stamp = _record_stamp(root, identifier, before=before) if identifier != campaign_id else None
+        folder = os.path.join(str(root), row["path"])
+        try:
+            if stamp is None or os.lstat(folder).st_ctime >= before:
+                continue
+            for name in (CYCLE_BINDING, "manifest.json"):
+                try:
+                    info = os.lstat(os.path.join(folder, name))
+                except FileNotFoundError:
+                    continue   # taking one away changes the folder
+                if not stat.S_ISREG(info.st_mode) or info.st_ctime >= before:
+                    break
+            else:
+                standing[row["path"]] = identifier
+                stamps[identifier] = stamp
+        except OSError:
+            continue
+    return standing
 
 
 @dataclass
 class _ScanReads:
     """What one `scan_campaign` read (in process only): its campaign view and the
     folders it opened (`iter_cycle_dirs`' ``_seen``).  With ``stamps`` set, each
-    record it read is stamped (`_record_stamp`) just before the read."""
+    record it read is stamped (`_record_stamp`) just before the read.  ``published``
+    (with ``stamps``) lets it keep this campaign's published rows that still stand."""
     view: Optional[Dict[str, Any]] = None
     places: Places = field(default_factory=dict)
     stamps: Optional[Dict[str, Stamp]] = None
+    published: Rows = field(default_factory=dict)
 
 
 def scan_campaign(root: Path, campaign_path: Path, *,
@@ -715,9 +781,21 @@ def scan_campaign(root: Path, campaign_path: Path, *,
             records[cycle_id] = record
         return records[cycle_id]
 
+    standing = _standing_rows(root, campaign, _reads.published, _reads.stamps) if _reads and _reads.published else {}
+    others = campaign
+    if standing:   # a folder with no identity file is matched against the records of the other cycles
+        held = set(standing.values())
+        others = dict(campaign, cycles=[item for item in campaign.get("cycles") or [] if item not in held])
     for cycle_path, layout in iter_cycle_dirs(campaign_path, skip_without_executions=True,
                                               _seen=_reads.places if _reads is not None else None):
-        cycle_id = _cycle_entry_id(root, campaign, campaign_id, cycle_path, layout, record_of)
+        cycle_id = standing.get(cycle_path.relative_to(root).as_posix()) if standing else None
+        if cycle_id is not None:
+            row = _reads.published[cycle_id]
+            if rows.setdefault(cycle_id, dict(row))["path"] != row["path"]:
+                raise LocatorError("locator-index-duplicate-id", cycle_id)
+            assigned_ids.add(cycle_id)
+            continue
+        cycle_id = _cycle_entry_id(root, others, campaign_id, cycle_path, layout, record_of)
         if cycle_id is None:
             if layout == "readable" and (cycle_path / "artifacts").is_dir():
                 unresolved.append(cycle_path)
@@ -775,21 +853,23 @@ def _campaign_lines(published: Rows, rel: str) -> Rows:
 
 
 def _scan_to_hand_over(root: Path, campaign_path: Path, rel: str, index: IndexBytes, published: Rows,
-                       *, stamp: bool = False) -> Tuple[Optional[Rows], Optional[_PlanScans]]:
+                       *, close: bool = False) -> Tuple[Optional[Rows], Optional[_PlanScans]]:
     """`scan_campaign` of the caller's own campaign, with what its update needs to
-    reuse it: the folders that scan opened, as it read each of them."""
+    reuse it: the folders that scan opened, as it read each of them.  A ``close`` stamps the
+    records and keeps the published rows that still stand; a start reads them all."""
 
-    reads = _ScanReads(stamps={} if stamp else None)
+    lines = _campaign_lines(published, rel)
+    reads = _ScanReads(stamps={}, published=lines) if close else _ScanReads()
     part = scan_campaign(root, campaign_path, _reads=reads)
     if reads.view is None or part is None:
         return part, None
-    return part, _PlanScans(rel, reads.view, part, reads.places, index,
-                            _campaign_lines(published, rel), reads.stamps or {})
+    return part, _PlanScans(rel, reads.view, part, reads.places, index, lines, reads.stamps or {})
 
 
 def scan_before_lock(root: Path, campaign_id: str) -> Optional[_PlanScans]:
     """A close's scan of its campaign, read with no lock held: `prepare_index_update`
-    takes it as ``prior`` under the lock and reads only what changed since.  None when
+    takes it as ``prior`` under the lock and reads only what changed since.  Its cycles
+    unchanged since the campaign's last start keep their published rows unopened.  None when
     there is nothing to carry (no trusted index, or the campaign has no line in it)."""
 
     root = Path(root).resolve()
@@ -799,7 +879,7 @@ def scan_before_lock(root: Path, campaign_id: str) -> Optional[_PlanScans]:
     parts = row["path"].split("/") if row else []
     if len(parts) != 2 or parts[0] != "campaigns":
         return None
-    return _scan_to_hand_over(root, campaigns_dir(root) / parts[1], parts[1], index, published, stamp=True)[1]
+    return _scan_to_hand_over(root, campaigns_dir(root) / parts[1], parts[1], index, published, close=True)[1]
 
 
 def _accept_published(root: Path, prior: _PlanScans, index: IndexBytes, published: Rows,

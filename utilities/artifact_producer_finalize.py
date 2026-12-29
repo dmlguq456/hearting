@@ -1140,17 +1140,32 @@ def _recovery_open_candidates(root: Path, cycle_id: Optional[str] = None) -> set
     (whose locator defects the sweep raises) -- stays the sweep's, resolved there as before.
     Only the map, an `lstat` and the small binding file are read here.  A cycle that turns into
     one after this look is the next sweep's (the sweep is already best effort for every cycle
-    but the one being closed)."""
+    but the one being closed).
+    A record the map shows sealed, and unchanged since the map read it (`rows_read_at`), is not
+    opened.  The map's row follows the record, so one whose close stopped between the admission
+    index and the record still reads open there; a map that cannot be read leaves every record."""
     wanted = {cycle_id} if cycle_id else set()
     root = Path(root)
     try:
-        published = artifact_locator._load_index(root) or {}
+        rows = artifact_locator._load_published_rows(root) or {}
+        published = ({identifier: row["path"] for identifier, row in rows.items()}
+                     or artifact_locator._load_index(root) or {})
     except Exception:  # noqa: BLE001 -- an unreadable map leaves every open cycle to the sweep
-        published = {}
+        rows, published = {}, {}
+    read_at = artifact_locator.rows_read_at(rows)
     target = read_cycle_record(root, cycle_id) if cycle_id else None
     target_campaign = (target or {}).get("campaign_id")
-    for record in list_cycle_records(root):
-        if (record.get("state") != "open" or record.get("deleted_at")
+    names = []
+    with contextlib.suppress(FileNotFoundError), os.scandir(producer_dir(root) / "cycles") as entries:
+        for entry in entries:
+            row = rows.get(entry.name[:-5])
+            if (entry.name.endswith(".json") and not entry.name.startswith(".")
+                    and not (row and row["status"] == "sealed" and artifact_locator._record_stamp(
+                        root, entry.name[:-5], before=read_at.get(row["campaign"], 0.0)))):
+                names.append(entry.name)
+    for name in sorted(names):
+        record = _read_json(producer_dir(root) / "cycles" / name)
+        if (record is None or record.get("state") != "open" or record.get("deleted_at")
                 or (record.get("relocation") or {}).get("artifact_root")):
             continue
         where = published.get(record.get("cycle_id"))
