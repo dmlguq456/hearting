@@ -8946,10 +8946,13 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks)
             # duty for good (12-11: two answers set aside the day before were still open). Its
             # receipt, if it comes, still settles the notice through the transfer's own receive
             # path (`acknowledge_session_notice_delivery`), and the notice record is left as it is.
-            # A ``waiting`` answer's duty goes on (thirty days at most), so that the next pass looks again.
-            current = next(item[0] for item in group if item[0]["id"] == duty_id)
+            # A ``waiting`` answer's duty goes on (thirty days at most), so that the next pass looks again. So does
+            # one that a window took on for a closed one: should that window close too without it, the question goes
+            # back to the open windows (``settle_handed_answer``), and nobody else would look.
+            current, record = next((item[0], item[4]) for item in group if item[0]["id"] == duty_id)
             obs = current.get("observation") or {}
-            ends = (looks.get(duty_id) != "waiting" or peer_obligations.undeliverable_due(current.get("accepted_at")))
+            ends = (looks.get(duty_id) != "waiting" and not session_notice.answer_taker(record)
+                    or peer_obligations.undeliverable_due(current.get("accepted_at")))
             store.update(duty_id, **({"state": "complete", "delivery": "handed-over", "cleanup": "complete"} if ends else {}),
                 observation={**obs, "transfer_handed_over_at": since,
                              "reason": "transfer-awaiting-receipt" if transfers.get(duty_id)
