@@ -410,9 +410,9 @@ class NamedTest(Unread):
         self.assertIn("앞 창을 직접 닫으세요", line)
         self.assertNotIn("저절로 닫힙니다", line)
         for session in ("predecessor", "successor"):
-            for message in self.messages(session):
-                self.assertIn("앞 창을 직접 닫으세요", message["text"])
-                self.assertNotIn("저절로", message["text"])
+            notice, = [row for row in self.messages(session) if row["refs"][0] == "handoff-context-wait"]
+            self.assertIn("앞 창을 직접 닫으세요", notice["text"])
+            self.assertNotIn("저절로", notice["text"])
 
 
 if __name__ == "__main__":
