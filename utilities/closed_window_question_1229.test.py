@@ -470,6 +470,38 @@ class ClosedWindowQuestionTest(unittest.TestCase):
                         self.carry(signal, to=("claude", "C"))
                     self.back_on_the_open_windows(signal, took)
 
+    def test_an_answer_set_aside_unconfirmed_comes_back_once_its_window_closes(self):
+        """The window that took it went on to another prompt before any receipt, then closed without it (12-30)."""
+        import codex_queue_delivery as queue
+        import dispatch_recipient_receipt as receipts
+
+        def evidence(harness, sid, record, storage, **_options):
+            return {"harness": harness, "session_id": sid, "source": receipts.SOURCE_BY_HARNESS[harness],
+                    "bindings": [], "unanswered": [], "passed_at": "", "last_at": ""}
+        for took in HARNESSES:
+            with self.fresh(took=took), \
+                 mock.patch.object(receipts, "conversation_evidence", side_effect=evidence), \
+                 mock.patch.object(queue, "received_texts", return_value=[]), \
+                 mock.patch.object(queue, "take_back", return_value="item"):
+                signal = self.ask()
+                self.over.add("A")
+                self.look_again()
+                self.assertTrue(self.answer(took, "B", signal)["ok"])
+                self.assertEqual(len(self.carry(signal, to=(took, "B"))[0]), 1)
+                prompted = tidy.state_root() / "prompt-seq" / (tidy._native_session_key(took, "B") + ".json")
+                prompted.parent.mkdir(parents=True, exist_ok=True)
+                self.ahead += MINUTE
+                prompted.write_text(json.dumps({"harness": took, "sid": "B", "at": time.time(), "sequence": 9}))
+                self.ahead += MINUTE
+                self.carry(signal, to=(took, "B"))
+                self.look_again()
+                self.assertEqual(self.board("claude", "C"), [], "it may still have it")
+                self.over.add("B")
+                for _pass in range(2):
+                    self.ahead += 2 * MINUTE
+                    self.carry(signal, to=("claude", "C"))
+                self.back_on_the_open_windows(signal, took)
+
     def test_a_codex_window_that_closed_gives_up_what_its_queue_still_held(self):
         import codex_queue_delivery as queue
         for held in (True, False):
