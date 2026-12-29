@@ -459,7 +459,11 @@ def resource_watch_expired(ledger, armed, row):
 
 def recover_resource_watches(route, jobs):
     ledger = ledger_for(route, jobs)
+    # Normal owner start still has earlier work to resume when an inherited
+    # resource sits behind the continuation boundary.
     return [result for armed in read_resource_watches(ledger)
+            if (armed.get("route_id") == route["route_id"]
+                or route.get("resume_from_node") == armed.get("node"))
             if (result := reattach_resource_watch(route, ledger, armed)) is not None]
 
 
@@ -2113,6 +2117,7 @@ def reconcile_resource_artifacts(route, ledger, owner_attempt_id, jobs, *, termi
     """
     import dispatch_resource_wait as OWNER_RESOURCE
     import resource_failure_resolution
+    from dispatch_contract_gates import inherited_resource_prerequisites_current
     compute_observations = compute_observations or {}
     resource_failure_resolution.reconcile(route, ledger,
         terminal_gates if terminal_gates is not None else
@@ -2140,11 +2145,14 @@ def reconcile_resource_artifacts(route, ledger, owner_attempt_id, jobs, *, termi
             except (OSError, ValueError, KeyError, TypeError) as error:
                 raise WS.WorkflowStateError(f"resource-operation-unsettled:{node}:{armed.get('predecessor_id')}") from error
             owner = row.get("owner_wait") or {}
-            if OWNER_RESOURCE.current_responsibility(
+            holder = OWNER_RESOURCE.current_responsibility(
                     row, route=route, owner_attempt_id=owner_attempt_id,
                     session_id=owner.get("session_id"), jobs=str(jobs),
-                    historical=True) is None:
+                    historical=True)
+            if holder is None:
                 raise WS.WorkflowStateError(f"resource-operation-owner-unsettled:{node}:{row.get('run_id')}")
+            if not inherited_resource_prerequisites_current(route, WS.route_node(route, node), row, jobs, holder):
+                raise WS.WorkflowStateError(f"resource-owner-prerequisites-unverified:{node}")
             execution = row.get("execution") if isinstance(row, dict) else None
             if isinstance(execution, dict) and execution.get("kind") == "compute-hosts":
                 if (not isinstance(captured, dict) or captured.get("armed") != armed
@@ -2243,6 +2251,8 @@ def reconcile_resource_artifacts(route, ledger, owner_attempt_id, jobs, *, termi
                     or armed.get("route_hash") != origin.get("route_hash")
                     or armed.get("route_file") != origin.get("route_file")
                     or not OWNER_RESOURCE.resource_binding_matches(armed, row)
+                    or not inherited_resource_prerequisites_current(
+                        route, WS.route_node(route, node), row, jobs, responsibility)
                     or not current_artifacts.get("checked") or current_artifacts.get("missing")):
                 continue
         except (OSError, ValueError, KeyError, TypeError):
@@ -2425,6 +2435,7 @@ def _admit_owner_resource_aggregate(route, ledger, successor, jobs, owner_attemp
     """Check every current operation before the node's one existing successor claim."""
     import dispatch_owner_input as INPUT
     import route_authority as AUTHORITY
+    from dispatch_contract_gates import inherited_resource_prerequisites_current
     expected = {resource_watch_key(row): row for row in initial_watches}
     preobserved = {}
     for armed in initial_watches:
@@ -2547,6 +2558,11 @@ def _admit_owner_resource_aggregate(route, ledger, successor, jobs, owner_attemp
                     or any(_checked_resource_row(w, observed) != resource
                            for w, resource, observed, _output, _artifacts in rows)):
                 raise SupervisorError("resource-evidence-changed")
+            resource_node = WS.route_node(route, node)
+            from dispatch_resource_wait import resource_holder
+            if any(not inherited_resource_prerequisites_current(
+                    route, resource_node, row, jobs, resource_holder(row)) for _, row, *_ in rows):
+                raise SupervisorError("resource-owner-prerequisites-unverified:" + node)
             if stage.get("state") == "STAGE_SUCCEEDED":
                 prior = stage.get("evidence") or {}
                 if prior.get("resource_operations_sha256") != aggregate_sha:
@@ -2577,8 +2593,22 @@ def admit_owner_successor_start(route, successor, jobs, owner_attempt_id, owner_
         raise SupervisorError("resource-successor-route-node-missing")
     import dispatch_owner_input as INPUT
     import dispatch_resource_wait as OWNER_RESOURCE
+    from dispatch_contract_gates import inherited_resource_prerequisites_current
     ledger = ledger_for(route, str(jobs))
     resource_nodes = set(route_node.get("depends_on") or [])
+    for predecessor in resource_nodes:
+        if (WS.route_node(route, predecessor) or {}).get("kind") != "resource-runner":
+            continue
+        try:
+            for armed, row in OWNER_RESOURCE.held_watches(route, str(Path(jobs).resolve()), predecessor):
+                if successor not in (armed.get("successors") or []):
+                    continue
+                holder = OWNER_RESOURCE.resource_holder(row)
+                if not _owner_input_is_current(route, armed, row, owner_attempt_id, owner_session_id):
+                    raise SupervisorError("resource-owner-input-unavailable")
+                inherit_resource_watch(route, ledger, armed, holder)
+        except OWNER_RESOURCE.HolderUnobserved as error:
+            raise SupervisorError(str(error)) from error
     initial_resources = [row for row in read_resource_watches(ledger)
         if row.get("node") in resource_nodes and successor in (row.get("successors") or [])]
     by_node = {}
@@ -2704,6 +2734,9 @@ def admit_owner_successor_start(route, successor, jobs, owner_attempt_id, owner_
                     if not _owner_input_matches_locked(
                             route, armed, row, owner_attempt_id, owner_session_id, value, INPUT):
                         raise SupervisorError("resource-owner-input-unavailable")
+                    if not inherited_resource_prerequisites_current(
+                            route, WS.route_node(route, predecessor), row, jobs, responsibility):
+                        raise SupervisorError("resource-owner-prerequisites-unverified:" + predecessor)
                     if stage.get("state") == "STAGE_SUCCEEDED":
                         if not is_compute:
                             current = resource_evidence(armed)
