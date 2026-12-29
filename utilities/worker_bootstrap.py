@@ -1968,7 +1968,7 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
     node that declares a training output) left, when this route's cycle is bound, its declared smoke attestation
     passes the runner's `verify` with an execution environment, no sealed config may exist — or exactly one sealed
     manifest matches this attestation by the runner's own comparison — and the registry holds no run of this node as
-    the runner matches it; else `("", why)`."""
+    the runner matches it, or only failed ones (then the next `__a<N>` attempt); else `("", why)`."""
     import importlib.util
     from resource_run_registry import route_registry_path
     if not output_dir or not route.get("cwd"):
@@ -2012,7 +2012,15 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
                                                        or row.get("route") == mine))}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "", f"{registry} cannot be read — read its runs of this node there before starting one"
+    failed = ""
     if held:
+        from route_authority import next_resource_attempt
+        attempt = next_resource_attempt(runs, held, run_id)
+        if attempt:
+            run_id = attempt
+            failed = (f"{', '.join(f'run {r}' for r in held)} ended failed and stays as the record; once the cause is "
+                      "fixed, this starts the next attempt within the approved scope, with its own output location; ")
+    if held and not failed:
         return "", (f"this route node already has {', '.join(f'run {r} ({s})' for r, s in held.items())} in "
                     f"{registry} — read it with `{shlex.join([*runner, 'status', '--run-id', next(iter(held))])}`; "
                     "start nothing new")
@@ -2024,11 +2032,11 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
     from resource_progress import OUTPUT_FOLDER_PLACE, declares_training_output
     if declares_training_output(node):
         return (shlex.join([*argv, "--output-dir", OUTPUT_FOLDER_PLACE]) + " -- <approved command>",
-                "replace `<approved command>` with the approved payload command and `<output folder>` with the folder "
-                "that will directly hold its `tensorboard/`, `logs/epochs.jsonl` or `progress.json`; leave "
+                failed + "replace `<approved command>` with the approved payload command and `<output folder>` with "
+                "the folder that will directly hold its `tensorboard/`, `logs/epochs.jsonl` or `progress.json`; leave "
                 "`--output-dir` out when it writes none")
     return (shlex.join(argv) + " -- <approved command>",
-            "replace only `<approved command>` with the approved payload command")
+            failed + "replace only `<approved command>` with the approved payload command")
 
 
 def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
