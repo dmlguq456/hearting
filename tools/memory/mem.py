@@ -3652,19 +3652,35 @@ _EXAMPLE_KO_REPEATS = frozenset("""
     재접속 재접수 재정렬 재정리 재정산 재제출 재조사 재조정 재주문 재처리 재촬영 재출력 재측정 재편집 재평가 재포장 재확인 재훈련
     재가공 재녹화 재렌더링 재변환 재빌드 재생성 재스캔 재인코딩 재저장 재컴파일 재코딩 재포맷
 """.split())
-_EXAMPLE_KO_ACTIONS = frozenset(word[1:] for word in _EXAMPLE_KO_REPEATS)
+# Short 하다 forms are ambiguous with noun endings. This predicate vocabulary
+# is independent of whether a word is known to take the prefix 재-.
+_EXAMPLE_HADA_STEMS = frozenset("""
+    가입 가공 가정 개발 개선 갱신 건축 검색 검사 검수 검증 검토 결제 결정 결합 계산 계획 공연 관찰 관리
+    교정 구분 구매 구성 구축 기록 기동 기획 녹음 녹화 등록 렌더링 다운로드 도입 동기화 로그인
+    발급 발송 발생 발표 발행 방문 배치 배포 백업 번역 변경 변환 보관 보완 보존 복구 복사 비교 빌드
+    분류 분석 분리 분할 사용 생성 생산 설치 설계 설명 설정 선택 수정 수집 수행 수강 수신 스캔
+    시도 시작 시연 시험 실시 실행 신청 심사 압축 업로드 업데이트 연결 열람 완료 요청 요약 운영
+    이용 인쇄 인용 인증 인코딩 입력 작업 작성 저장 전송 전달 접속 접수 정렬 정리 정산 정의 제출 조사 조정
+    조합 주문 처리 촬영 출력 추출 측정 추적 추가 컴파일 코딩 평가 편집 포장 포맷 표시 확인 훈련
+""".split())
+_EXAMPLE_SHORT_ENDINGS = frozenset(("한", "할", "해"))
 
 
-def _example_korean_root(word):
-    if not re.fullmatch(r"[가-힣]+", word):
-        return word
+def _example_explicit_stems(words):
+    """A longer form in this text also identifies actions outside the vocabulary."""
+    for word, _ in words:
+        form = _EXAMPLE_HADA_FORM.fullmatch(word)
+        if form and word[form.end("root"):] not in _EXAMPLE_SHORT_ENDINGS:
+            yield form.group("root")
+
+
+def _example_korean_root(word, explicit=()):
     form = _EXAMPLE_HADA_FORM.fullmatch(word)
     if form:
         root = form.group("root")
-        ending = word[len(root):]
-        # A one-syllable ending can also be the end of an unrelated noun.
-        # Only an already known action supplies evidence for that short form.
-        if ending not in {"한", "할", "해"} or root in _EXAMPLE_KO_ACTIONS or root in _EXAMPLE_KO_REPEATS:
+        ending = word[form.end("root"):]
+        base = root[1:] if root in _EXAMPLE_KO_REPEATS else root
+        if ending not in _EXAMPLE_SHORT_ENDINGS or base in _EXAMPLE_HADA_STEMS or root in explicit:
             word = root
     return word[1:] if word in _EXAMPLE_KO_REPEATS else word
 
@@ -3775,18 +3791,20 @@ def _example_word_groups(text, *, labels=(), limit=None):
     quantities = {}
     singles = set()
     separator = re.compile(r"[-‐‑‒–—_/]")
-    for word, quantity in _example_words(_example_without_labels(text, labels)):
+    words = list(_example_words(_example_without_labels(text, labels)))
+    explicit = set(_example_explicit_stems(words))
+    for word, quantity in words:
         # Filter the original word so numbers embedded in a name never
         # become search terms in their own right. Keep its complete spelling.
         # Normalize before the common token filter drops finite verbs or
         # strips a particle from the end of a complete repeat form.
-        search_word = _example_korean_root(word)
+        search_word = _example_korean_root(word, explicit)
         terms = [term.strip('"') for term in reach.prompt_terms(_this_module(), search_word)]
         if not terms:
             continue
         if re.fullmatch(r"[가-힣]+", word):
             # A particle can also follow the repeat form itself.
-            terms = [_example_korean_root(terms[0])]
+            terms = [_example_korean_root(terms[0], explicit)]
         if separator.search(word):
             whole = terms.pop(0) if separator.search(terms[0]) else word
             key = separator.sub("", whole)

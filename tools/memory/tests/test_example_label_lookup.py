@@ -287,6 +287,44 @@ class ExampleLookupTest(LegacyExamplesFixture):
                     self.assertIn(rid, self.ok('examples', query, *args).stdout)
                     self.assertIn(body, self.ok('examples', query, *args, '--open', rid).stdout)
 
+    def test_short_hada_forms_are_independent_of_the_repeat_prefix(self):
+        route = self.iso.root / 'collect-route.json'
+        route.write_text(json.dumps({'field': 'code', 'nodes': []}))
+        args = SimpleNamespace(worker_type='stage', unit='dev/backend', completion_gate=None,
+                               worktree=str(self.proj), attempt_id='synthetic', artifact_root=None,
+                               route_file=str(route), route_id='example', owner_route_binding=None)
+        topics = ('--topic', 'field:code', '--topic', 'unit:dev/backend')
+
+        def check(rid, text, expected):
+            lookup = ('examples', text, *topics)
+            self.assertEqual(expected, rid in self.ok(*lookup).stdout)
+            self.assertEqual(expected, body in self.ok(*lookup, '--open', rid).stdout)
+            first = worker.unit_bootstrap_prompt(args, text, self.iso.env(), root=HERE.parents[2])
+            self.assertEqual(expected, rid in first)
+            self.assertNotIn(body, first)
+
+        body = 'Synthetic collection process for the local test.'
+        rid = self.seed(body, '--headline', '로그 수집', '--topic', 'field:invented-synthetic',
+                        rtype='personal-example')
+        for text in ('로그 수집', '로그를 수집한 절차를 검토해 주세요', '로그를 수집할 방법을 정해 주세요',
+                     '로그를 수집해 주세요', '로그를 수집하는 방법을 정리해 주세요'):
+            with self.subTest(query=text):
+                check(rid, text, True)
+        check(rid, '로그 보존 정책', False)
+        for stem in ('수집', '분할정렬'):
+            with self.subTest(stem=stem):
+                title = f'{stem}한 {stem}하는'
+                body = 'Synthetic duplicate action fixture for ' + stem
+                self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body, '--headline',
+                                               title, '--topic', 'field:code').returncode)
+                old = self.seed(body + ' legacy', '--headline', title, '--topic', 'field:code',
+                                rtype='personal-example')
+                check(old, title, False)
+        for stem in ('수집', '추출', '입력', '조합', '관찰', '측정', '건축', '공연', '빌드', '접속', '접수'):
+            for ending in ('한', '할', '해'):
+                with self.subTest(stem=stem, ending=ending):
+                    self.assertEqual(mem._example_word_groups(stem), mem._example_word_groups(stem + ending))
+
     def test_short_hada_forms_do_not_split_unrelated_nouns(self):
         body = 'A synthetic product note with sufficient detail for the isolated example.'
         route = self.iso.root / 'noun-route.json'

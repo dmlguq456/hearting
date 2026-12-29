@@ -1292,6 +1292,6 @@ do not count as content words. A compound is one word of evidence; adding a comp
 remove separately written words. Korean particles and common verbal endings can match the same
 work word on either side. A small list of Korean repeat forms maps to their base words
 before counting independent clues. Unlisted nouns keep their initial syllable, even when
-a similar word occurs in the query. The short forms `한`, `할`, and `해` are folded only
-for actions in that list, since they can also end unrelated nouns. This is a bounded
-spelling aid for examples only.
+a similar word occurs in the query. The short forms `한`, `할`, and `해` can also end unrelated
+nouns. They require a known 하다 stem or a longer conjugation of that stem in the same
+text. This check is independent of the repeat prefix and applies only to examples.
