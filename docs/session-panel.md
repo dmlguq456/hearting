@@ -72,8 +72,12 @@ panel, with what was asked after it. What other sessions send never stands there
 Beside the native area, the work tab reads by goal. When the work of this window points at a goal document (`GOAL-*.md`, named by its path in a
 task), that goal is a heading: `GOAL`, green while a route runs under it, then its end state, the number of the supervisor that holds it, and
 the words you gave. A goal is shown in the window that set it and, for a day, in the windows that launched work for it;
-those windows stand on one row under it (`WORKED BY  [83] [5a]`), counted from the launches, so nobody keeps the list. Its routes stand in their usual boxes under it. A route that names no goal goes under the
-window's goal when it has only one, and under `GOAL none` when it has several. Shell commands and schedules keep one box each below the goals, and your discussion one above them. A press on a heading opens the goal document and the work finished for it. A window without a goal
+those windows stand on one row under it (`WORKED BY  [83] [5a]`), counted from the launches, so nobody keeps the list.
+When a window hands its seat on, its goals and its open discussion go on in the window that takes it, under that window's number, and
+leave the earlier one; what the earlier one starts later is its own. A goal's routes stand in their usual boxes under it. A route that names no goal goes under the
+window's goal when it has only one, and under `GOAL none` when it has several. Shell commands and schedules keep one box each below the goals, and your discussion one above them. A press on a heading opens the goal document and the work finished for it.
+A goal stays until its document says it was achieved or stopped (a status line under its title). One that has not moved for two days, one at rest and, for a day,
+an ended one stand last, a row each (`stalled 5d`, `rests to 01-01`, `✓ achieved`, `stopped`); short of rows one row counts them (`Stalled goals 4 ›`). A window without a goal
 looks as it did before.
 
 In the expanded side ROUTE box, the owner's and workers' context values end in
@@ -151,7 +155,8 @@ choice leads with `▶` (the place, as the question being answered and the setti
 | Drag, two presses | In a popup: dragging over its words selects them and letting go copies them to your terminal's clipboard (`copied` stands beside the `✕` a moment). Two presses copy the link or path under them whole, over the rows it was folded onto, else the word; three the line (words that are themselves pressed, a choice's or a row's, only the link). A question's folded lines are copied as they were asked. A press on a choice or a row acts when it is let go, so a drag that starts there picks nothing |
 
 Choices and drafts survive moving between questions. The line
-`✓ answer sent · <choice>` stays while delivery is pending. After receipt or
+`✓ answer sent · <choice>` stays while delivery is pending. If the answer never
+reached that session, the question comes back and says so; choose again. After receipt or
 application it stays only until ten minutes after sending. A press on the line
 opens a read-only view of the question and answer as they were at that moment.
 Use **Esc/Ctrl+]** to close it or click another panel row to switch. **↑/↓**,
@@ -244,6 +249,10 @@ hearting run peer-steward request <session> --body-file <file>   # new request; 
 hearting run peer-steward report [<rq-id>] --partial --result "<line>"   # or --reject "<why>", or a final report without --partial
 hearting run peer-steward show [<rq-id>]                         # the sealed body; no id: this session's open requests
 ```
+
+The other session may be on another registered server: `request 74@server-a …`
+is the same command, its reports come back the same way, and a received one is
+listed as `rq-…@server-b`. A discussion does not cross.
 
 The line that reaches the other conversation names the request; the body
 stays sealed, and the receiving model opens it with `show`. Delivery and work

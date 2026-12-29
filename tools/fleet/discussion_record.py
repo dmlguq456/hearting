@@ -20,7 +20,7 @@ while no round runs wait in the part of the next one (``## 3차 · 아직 열지
 
 A session finds its record by a small pointer in the state folder (``hearting/discussions/<harness>-<session>.json``: the path
 alone), and the record's own ``session:`` line has the last word: a record that another session took over is no longer this
-one's. A record that is missing, broken or not a file gives no box; nothing is guessed in its place.
+one's. A session that took the seat of another on goes on with its record, and neither file is rewritten for that. A record that is missing, broken or not a file gives no box; nothing is guessed in its place.
 """
 from __future__ import annotations
 
@@ -76,15 +76,37 @@ def pointer_path(harness, sid):
     return os.path.join(_state_folder(), "%s-%s.json" % (harness, sid.replace(":", "_")))
 
 
-def pointed(harness, sid):
-    """The record this session's pointer names (whatever stands there), or None."""
-    path = pointer_path(harness, sid)
-    try:
-        value = json.loads(_read(path, 4096)) if path else None
-    except (OSError, ValueError):
-        return None
-    record = value.get("record") if isinstance(value, dict) else None
-    return record if isinstance(record, str) and os.path.isabs(record) else None
+def _seat(harness, sid, seats):
+    """This session, then those whose seat it took on, the nearest first: each with when it handed the seat on (None: it did not)."""
+    me, seats = (harness, sid), seats or {}
+    before = sorted(((left, key) for key, (holder, left) in seats.items() if holder == me), reverse=True)
+    return [(me, seats[me][1] if me in seats else None), *((key, left) for left, key in before)]
+
+
+def _pointer(harness, sid, seats=None):
+    """``(pointer file, the record it names)`` of this window: this session's, else that of the nearest session whose seat it took on
+    (12-29, ``dispatch_seat_handover.seats_moved``'s ``seats``: without them this session's alone). A session that handed its seat on
+    keeps only what it wrote after that, and the one that took it on has only what was written before."""
+    me = (harness, sid)
+    for key, left in _seat(harness, sid, seats):
+        path = pointer_path(*key)
+        try:
+            if path and left is not None and (os.stat(path).st_mtime > left) != (key == me):
+                continue
+            value = json.loads(_read(path, 4096)) if path else None
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            value = None
+        record = value.get("record") if isinstance(value, dict) else None
+        if key == me or isinstance(record, str):
+            return path, record if isinstance(record, str) and os.path.isabs(record) else None
+    return None, None
+
+
+def pointed(harness, sid, seats=None):
+    """The record this window's pointer names (whatever stands there), or None (``seats``: :func:`_pointer`)."""
+    return _pointer(harness, sid, seats)[1]
 
 
 def point(harness, sid, record):
@@ -255,14 +277,15 @@ def _clock(value):
         return None
 
 
-def mine(harness, sid):
-    """This session's record as :func:`load` reads it, None without one (or once another session took it over);
-    :class:`Broken` or ``OSError`` where its pointer names a record that cannot be read."""
-    path = pointed(harness, sid)
+def mine(harness, sid, seats=None):
+    """This window's record as :func:`load` reads it, None without one (or once another session took it over);
+    :class:`Broken` or ``OSError`` where its pointer names a record that cannot be read. With ``seats`` the record of a session whose
+    seat this one took on is this window's as it stands: its ``session:`` line is not rewritten."""
+    path = pointed(harness, sid, seats)
     if path is None:
         return None
     found = load(path)
-    return found if found["session"] == (harness, sid) else None
+    return found if found["session"] in [key for key, _left in _seat(harness, sid, seats)] else None
 
 
 def open_records(root, limit=3):
@@ -782,7 +805,7 @@ def _round_rows(found, opened, waiting, now):
     return _talk("result" if last["result"] else "unsettled" if last["until"] else "round", n=last["n"]), rows
 
 
-def box(harness, sid, now, live=None):
+def box(harness, sid, now, live=None, seats=None):
     """``(entry, watched)``: the work tab's box of this session's discussion, worded from its record alone, or None.
 
     While it is open: the newest decision, what is disputed and what is still open, each with its count and only where there is
@@ -791,10 +814,10 @@ def box(harness, sid, now, live=None):
 
     With rounds (12-22) it says instead where the newest one stands (``rows``, :func:`_round_rows`), and once the topic ended what the
     last round came to stands before the lines above. ``live(path)`` gives the rounds this session's request records tell
-    (``discussion_rounds.live``); ``entry["rounds"]`` are the ids of the discussions this box stands for."""
-    watched = [path for path in (pointer_path(harness, sid), pointed(harness, sid)) if path]
+    (``discussion_rounds.live``); ``entry["rounds"]`` are the ids of the discussions this box stands for. ``seats``: :func:`mine`'s."""
+    watched = [path for path in dict.fromkeys((pointer_path(harness, sid), *_pointer(harness, sid, seats))) if path]
     try:
-        found = mine(harness, sid)
+        found = mine(harness, sid, seats)
         if found is None:
             return None, watched
         done, items = found["state"] == "ended", found["items"]
@@ -830,14 +853,14 @@ def box(harness, sid, now, live=None):
         return None, watched
 
 
-def popup_rows(harness, sid, width, live=None, opened=""):
+def popup_rows(harness, sid, width, live=None, opened="", seats=None):
     """``(rows, hits)`` of the record as the popup reads it, None without one that reads: its place, then the document drawn at
     ``width`` cells. With rounds (12-22, the picked picture 4) they stand first, the newest on top: the person's words and what was said
     by time while a round runs, then what each came to with what was said folded, and last what stands so far. ``opened`` names what is
     unfolded (``1,doc``; ``all``), and a press on a fold (``hits``) is the host's to add or take out."""
     from .explorer import transcript
     try:
-        found = mine(harness, sid)
+        found = mine(harness, sid, seats)
     except (OSError, ValueError):
         return None
     if found is None:

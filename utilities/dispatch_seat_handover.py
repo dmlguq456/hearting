@@ -2230,6 +2230,36 @@ def seat_way(session, harness, *, read_context=None):
     return tuple(way)
 
 
+def seats_moved(read_context=None) -> dict:
+    """``{(harness, sid): ((harness, sid) that holds its seat now, when it handed the seat on)}`` of every session whose
+    seat went on by a confirmed handover, from one observation: whoever took a seat on reads as the window before it.
+
+    One route handed to another window (``source=assign``) moves no seat. A seat that forked, one whose handover cannot be
+    read and a lineage that cannot be read at all are left out: they read as never handed on, and nothing is guessed.
+    ``read_context``: the lineage a caller already observed; without one the published relation rows are read once."""
+    if read_context is None:
+        from peer_read_context import PeerReadContext
+        read_context = PeerReadContext(compact_lineage=True)
+    try:
+        graph = _pass_lineage_graph(read_context, reuse_compact=getattr(read_context, "compact_lineage", False))
+        st, when = _st(), {}
+        for row in (row for rows in graph.ledger_rows.values() for row in rows if row.get("event") in (ROW_EVENT, "succession")):
+            if row.get("source") == "retire" or st.tidy_lineage_edge(row) is not None:
+                # (a legacy row names its origin's id alone; the first row of a move is when it was made)
+                pair = st._handover_origin(row)[1], (row["harness"], row["sid"])
+                when[pair] = min(when.get(pair, math.inf), float(row.get("ts") or 0))
+        onward, moved = dict(graph.seat_edges), {}
+        for origin, holder in onward.items():
+            if origin[0] and origin not in graph.seat_unresolved and (origin[1], holder) in when:
+                left = when[origin[1], holder]
+                while holder in onward:
+                    holder = onward[holder]
+                moved[origin] = holder, left
+        return moved
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+
+
 # Who holds each owner row's job now is a pure function of the row and one lineage graph. A graph
 # is one object for as long as the ledgers keep their incarnation, so the answers are kept on it
 # (this one slot) and a row that did not change, under a lineage that did not change, is not
@@ -2888,7 +2918,7 @@ def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
                 if parent_completion(name).get("carrier") == record.get("recipient_kind")), None)
             jobs, lineage = session_notice.pending_lineage(record, source_harness, storage_key, jobs)
             # A question's answer stays stored under the session that asked and goes to the one
-            # that holds its seat now.
+            # that holds its seat now, or to the window that took it on once that one closed.
             if "answer_binding" in receipt:
                 answer = receipt["answer_binding"]
                 if (answer["harness"] != source_harness or answer["session_id"] != storage_key
@@ -2896,7 +2926,9 @@ def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
                                        "session_id": storage_key}):
                     return None
                 import human_wait_state
-                return human_wait_state.message_holder(answer, read_context=read_context)
+                taker = session_notice.answer_taker(record)
+                return human_wait_state.message_holder(
+                    dict(zip(("harness", "session_id"), taker)) if taker else answer, read_context=read_context)
             if "resource_run_id" in receipt:
                 return _resource_prompt_recipient(lineage, jobs, source_harness, storage_key, read_context)
             holder = _notice_recipient_binding(lineage, jobs, source_harness, read_context=read_context)

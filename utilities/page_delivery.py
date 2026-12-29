@@ -28,6 +28,9 @@ count), files verified on the laptop, or handed over and not yet confirmed.
 ``hearting show --status`` answers the same later. This is output only: no
 step waits on it and nothing refuses work because of it. The server starts
 again at the next ``hearting show`` or ``--status``; no boot unit is installed.
+The output is two blocks: what is not for the person, then at the end the lines
+to give them, which name a received page by its title on Cairn and nothing
+about where its files are (``cairn_register.Turn.person_lines``).
 Each laptop copy also rewrites the laptop folder's one-page list
 (``delivery_index.py``) inside the same ssh calls (made and written again when
 another hand-over wrote it meanwhile); a list that cannot be written is one
@@ -39,9 +42,9 @@ command, in a process of its own that ends with the last of them or once the
 laptop stops answering (``_send_after``); a next hand-over goes on from there.
 One command at a time sends earlier pages (``_late_turn``). With
 ``~/.config/hearting/cairn-register.json`` the hand-over registers the version
-on this host's Cairn server, or hands it to Cairn's shared inbox on a host
-without one, instead of copying it to the laptop, or after copying it there
-when that file says ``"laptop_copy": "keep"`` (``cairn_register.py``); without
+on this host's Cairn server, or on a host without one hands it to Cairn's
+shared inbox or over ssh to the server that has it, instead of copying it to
+the laptop, or after copying it there when that file says ``"laptop_copy": "keep"`` (``cairn_register.py``); without
 that file Cairn has no part here. ``hearting show --earlier`` registers the pages
 handed over before that file was there and sends the laptop what it did not get
 (``--dry-run``: only says what would go).
@@ -858,7 +861,7 @@ def page_artifact(bundle: dict, entry_sha256: str | None = None, host: str = '',
     other facts; it never changes the ID. A record without the fixed ID (lost
     with this command's state folder) gives `artifact_ref` as it reads now.
 
-    `host` is given only for a hand-over through an inbox several hosts share:
+    `host` is given only for a hand-over to a Cairn that several hosts share:
     an ID made from the path alone (`_path_only_id`) then carries the host's
     name, so the same path on two hosts is two artifacts. An ID from the root's
     identity or the producer names the same page on every host and stays.
@@ -2391,6 +2394,10 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
     alone brings files to the laptop: no laptop line or link is given, and the
     registration's state is read from its record (left out while not `registered` yet).
     With the laptop copy kept beside it, both are given, the laptop's first.
+
+    `text` is the block that is not for the person. `link` holds its link and
+    no-link lines, which `cairn.person_lines` gives the person when Cairn does
+    not have the page.
     """
     browser = browser_seen(rows, bundle)
     on, alone = bool(cairn and cairn.on), _cairn_alone(cairn)
@@ -2417,16 +2424,17 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
     }
     lines = [t('show.bundle', name=bundle['name'], id=bundle['id'], files=bundle['files'], size=_size(bundle['bytes']))]
     here = viewer.own_computer() and not on     # with Cairn set up, the lines are the same everywhere
+    links = []
     if here:
-        lines.append('  ' + t('show.link.own', url=report['url']))
-    else:
-        if laptop and laptop.get('url'):
-            lines.append('  ' + t('show.link.laptop', url=laptop['url']))
-        elif not alone:     # with Cairn alone, its own line says how the page reaches the laptop
-            none = 'show.link.none_new' if laptop and current and current.get('url') else 'show.link.none'
-            lines.append('  ' + t(none, reason=_no_link_reason(laptop, t, route)))
-        if server_url:
-            lines.append('  ' + t('show.link.server', url=report['url']))
+        links.append(t('show.link.own', url=report['url']))
+    elif laptop and laptop.get('url'):
+        links.append(t('show.link.laptop', url=laptop['url']))
+    elif not alone:     # with Cairn alone, its own line says how the page reaches the laptop
+        none = 'show.link.none_new' if laptop and current and current.get('url') else 'show.link.none'
+        links.append(t(none, reason=_no_link_reason(laptop, t, route)))
+    lines += ['  ' + text for text in links]
+    if server_url and not here:
+        lines.append('  ' + t('show.link.server', url=report['url']))
     if index and index.get('state') == 'written':
         lines.append('  ' + t('show.link.index', url=index['url']))
     elif index:
@@ -2458,12 +2466,28 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
             lines.append('  ' + t('show.laptop.left_out', count=len(laptop['left_out']), names=names))
         # The new copy has not been checked there: only the copy checked before opens.
         if laptop.get('state') != 'arrived' and current and current.get('url'):
-            lines.append('  ' + t('show.laptop.kept', url=current['url']))
+            links.append(t('show.laptop.kept', url=current['url']))
+            lines.append('  ' + links[-1])
     if on and registered:
         lines += ['  ' + text for text in cairn.page_lines(bundle)]
     lines.append('  ' + t('show.state', state=' · '.join(t('show.state.' + s) for s in report['states'])))
-    report['text'] = lines
+    report['text'], report['link'] = lines, links
     return report
+
+
+def _bare(report: dict) -> dict:
+    """A report without the lines made of it, as `--json` gives it."""
+    return {k: v for k, v in report.items() if k not in ('text', 'link')}
+
+
+def _called(bundle: dict) -> str:
+    """What the person knows a page by: its title (what Cairn would call it), else its name."""
+    return _obj(bundle.get('about')).get('title') or bundle['name']
+
+
+def _for_person(head: str, lines: list[str]) -> list[str]:
+    """The last block of the output: all that is given to the person, under `head`."""
+    return [head] + ['  ' + text for text in lines]
 
 
 def _no_link_reason(laptop: dict | None, t, route: bool = False) -> str:
@@ -2703,13 +2727,13 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
         index = _copy_and_keep(state, laptop, bundle, root, files, t)
     else:
         bundle.pop('laptop', None)
-    # Cairn's inbox is a shared folder that can stall: the page's lines are said before it is touched. So are a kept
+    # A Cairn that is not on this host can stall: the page's lines are said before it is touched. So are a kept
     # laptop copy's, whichever way it registers: a slow or stopped registration never holds its link back.
-    links_first = not as_json and (cairn.inbox is not None or cairn.store is not None and not _cairn_alone(cairn))
+    links_first = not as_json and (cairn.elsewhere is not None or cairn.store is not None and not _cairn_alone(cairn))
     if links_first:
         report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn,
                           registered=False)
-        print('\n'.join(_server_line(server, t) + report['text']), flush=True)
+        print('\n'.join([t('show.person.withheld')] + _server_line(server, t) + report['text']), flush=True)
     cairn.hand_over(bundle, root, files, asked, sys.modules[__name__])
     if not links_first:
         report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn)
@@ -2727,9 +2751,12 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
         except Exception:  # noqa: BLE001 -- earlier pages never fail this hand-over
             return 0, 0
 
+    def person() -> list[str]:
+        return cairn.head_lines() + cairn.person_lines(bundle, report['link'])
+
     if as_json:
         sent, going_on = catch_up()
-        print(json.dumps({'server': server, 'bundle': {k: v for k, v in report.items() if k != 'text'},
+        print(json.dumps({'server': server, 'bundle': _bare(report), 'for_person': person(),
                           'self_check': {'ok': check[0], 'failed': check[1], 'checked': check[2]},
                           'laptop_index': index, 'warnings': warnings,
                           **({'laptop_caught_up': sent} if sent else {}),
@@ -2741,7 +2768,8 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
             for text in cairn.page_lines(bundle):
                 print('  ' + text)
         else:
-            print('\n'.join(_server_line(server, t) + cairn.head_lines() + report['text']), flush=True)
+            print('\n'.join([t('show.person.withheld')] + _server_line(server, t) + cairn.head_lines()
+                            + report['text']), flush=True)
         sys.stdout.flush()      # this page is said before any earlier one is sent
         sent, going_on = catch_up()
         if sent:
@@ -2750,8 +2778,12 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
             print(t('show.going_on', count=going_on))
         for line in warnings:
             print('  ' + t('show.warning', text=line))
-        # Earlier registrations tried after this hand-over: a group of their own at the end, each naming its page.
-        print('\n'.join([t('show.next', id=bundle['id'])] + cairn.tail_lines()))
+        # Earlier registrations tried after this hand-over: a group of their own, each naming its page. What is
+        # for the person comes last, once every answer is here.
+        print('\n'.join(cairn.tail_lines() + _for_person(t('show.next', id=bundle['id']), person())))
+    with contextlib.suppress(OSError):
+        sys.stdout.flush()      # all is said: what follows adds no line and changes no exit code
+    cairn.name_earlier(bundle, sys.modules[__name__])
     return 0 if not check[1] else 1
 
 
@@ -2773,7 +2805,7 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
     cairn = cairn_register.Turn(state, t)
     cairn.sweep()       # what still waits is tried once more first
     if not _registry(state):
-        print(json.dumps({'server': None, 'bundles': [], **cairn.json()}) if as_json
+        print(json.dumps({'server': None, 'bundles': [], 'for_person': [], **cairn.json()}) if as_json
               else '\n'.join(cairn.head_lines() + [t('show.none')] + cairn.tail_lines()))
         return 0
     with _locked(state):
@@ -2781,16 +2813,20 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
     bundles = _handed(state, ref)[:-11:-1]
     rows = read_log(state)
     reports = [describe(b, server['port'], rows, t, cairn=cairn, server_url=True, route=route) for b in bundles]
+    person = cairn.head_lines()
+    for bundle, report in zip(bundles, reports):     # with several pages, a line that names none says whose it is
+        person += cairn.person_lines(bundle, report['link'], listed=True,
+                                     named=_called(bundle) if len(reports) > 1 else '')
     if as_json:
-        print(json.dumps({'server': server, 'bundles': [{k: v for k, v in r.items() if k != 'text'} for r in reports],
+        print(json.dumps({'server': server, 'bundles': [_bare(r) for r in reports], 'for_person': person,
                           **cairn.json()}, ensure_ascii=False, indent=1))
         return 0
-    lines = _server_line(server, t, address=True) + cairn.head_lines()
+    lines = [t('show.person.withheld')] + _server_line(server, t, address=True) + cairn.head_lines()
     for report in reports:
         lines += report['text']
-    if not reports:
-        lines.append(t('show.none'))
-    print('\n'.join(lines + cairn.tail_lines()))       # earlier registrations apart, after the pages
+    lines += cairn.tail_lines()       # earlier registrations apart, after the pages
+    lines += _for_person(t('show.person.head'), person) if reports else [t('show.none')]
+    print('\n'.join(lines))
     return 0
 
 
@@ -2942,14 +2978,17 @@ def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
 def _earlier(ref: str | None, as_json: bool, dry: bool, state: Path, cairn, off: str, t) -> int:
     """`cmd_earlier` past its setting check, with the turn held unless `dry`."""
     listed = [bundle['token'] for bundle in _handed(state, ref)]
-    rows, left = [], 0
+    rows, left, person = [], 0, []
 
     def say(text: str) -> None:
         if not as_json:
             print(text, flush=True)
 
     if listed:
+        say(t('show.person.withheld'))
         say(t('show.earlier.head_dry' if dry else 'show.earlier.head', count=len(listed)))
+        if dry:     # nothing is on Cairn from this run: the person is told that, and the totals
+            person += [t('show.earlier.head_dry', count=len(listed))] + ([off] if off else [])
     if off:
         say(off)
     if not listed:
@@ -2971,11 +3010,15 @@ def _earlier(ref: str | None, as_json: bool, dry: bool, state: Path, cairn, off:
             row['laptop'] = came
         waits = came == 'failed'
         if send and not dry:
-            if cairn.inbox is not None and cairn.inbox.stalled:     # as for what waits: the next command goes on
+            if cairn.elsewhere is not None and cairn.elsewhere.stalled:     # as for what waits: the next command goes on
                 left += 1
                 continue
             send()
             row['result'] = info = cairn.info(bundle) or {}
+            if info.get('state') == 'accepted':
+                person.append(cairn_register.received_line(info, t, None))
+            elif info:
+                person.append(f"{_called(bundle)}: {cairn_register.came_of(info, t) or '?'}")
             placed = cairn.inbox is not None and info.get('reason') in ('inbox-waiting', 'inbox-paused')
             waits = waits or info.get('state') != 'accepted' and not placed
         told = cairn.arrive(bundle, sys.modules[__name__])      # it says the laptop lacks what is there now
@@ -2984,16 +3027,23 @@ def _earlier(ref: str | None, as_json: bool, dry: bool, state: Path, cairn, off:
         left += waits or told in ('waiting', 'refused')
         say('  ' + _earlier_line(bundle, row, t))
     projects = sorted({row['project'] for row in rows}, key=lambda p: (-sum(r['project'] == p for r in rows), p or ''))
+
+    def total(rows):
+        return ' · '.join(f'{_verdict_text(*key, t)} {count}' for key, count in _tally(rows).items())
+
+    ending = []
+    if rows:
+        ending = [t('show.earlier.total', counts=total(rows))] + ([t('show.earlier.left', count=left)] if left else [])
+        person += ending
     if as_json:
         def plain(rows):
             return {reason or verdict: count for (verdict, reason), count in _tally(rows).items()}
         print(json.dumps({'dry_run': dry, 'setting': cairn.setting['state'], 'pages': rows, 'counts': plain(rows), 'left': left,
+                          'for_person': person,
                           'projects': [{'project': p, 'counts': plain([r for r in rows if r['project'] == p])}
                                        for p in projects]}, ensure_ascii=False, indent=1))
     elif rows:
-        def total(rows):
-            return ' · '.join(f'{_verdict_text(*key, t)} {count}' for key, count in _tally(rows).items())
-        say(t('show.earlier.total', counts=total(rows)))
+        say(ending[0])
         owed = [row for row in rows if row.get('laptop') in LAPTOP_MARKS]
         if owed:
             marks = [row['laptop'] for row in owed]
@@ -3006,7 +3056,9 @@ def _earlier(ref: str | None, as_json: bool, dry: bool, state: Path, cairn, off:
             say('  ' + t('show.earlier.project', project=project or t('show.cairn.project.none'), count=len(own),
                          counts=total(own)))
         if left:
-            say(t('show.earlier.left', count=left))
+            say(ending[-1])
+        for text in _for_person(t('show.person.head'), person):
+            say(text)
     return 1 if left else 0
 
 

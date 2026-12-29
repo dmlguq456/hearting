@@ -156,7 +156,8 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // the person reads its receipt in the focused editor; unfocused it is let go, so it is no
   // longer asked for as a retained reference and leaves the panel.
   // (A sent answer's line still standing, 11-16, is not let go.)
-  const settled=item=>item.answerable!==true&&phase(item)!=='sent'&&(['applied','expired','cancelled'].includes(item.request_state)||state(item).state==='applied');
+  // (`left`, 12-29: a closed window's question another window answered, or whose window is open again.)
+  const settled=item=>item.answerable!==true&&phase(item)!=='sent'&&(item.left===true||['applied','expired','cancelled'].includes(item.request_state)||state(item).state==='applied');
   function release(){if(!focused)items=items.filter(item=>!settled(item));}
   function update(rows,guidance,presentation={}) {
     labels=presentation.labels||labels;styles=presentation.styles||styles;help=guidance||help;
@@ -255,7 +256,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     return result;
   }
   function complete(row,values){return row.item.answer_kind==='decision'?!!values[row.question.id]:(row.item.questions||[]).every(q=>values[q.id]);}
-  function references(){return items.map(item=>({id:item.id,revision:item.revision}));}
+  function references(){return items.map(item=>({id:item.id,revision:item.revision,...(item.asker?{asker:item.asker}:{})}));}
   // 11-27 (design 가; reviews of #1908): laid out as the same question without words, the rows the popup could still
   // grow by take the words under the names shown: the highlighted choice's first, then from the top, a cut one ending `…`.
   let pendingWords=null;
@@ -308,7 +309,9 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     // 11-17 (the person: "질문이랑 선지가 잘 구분되게" / "구분선 위에 여백도 하나 두고"): a question with choices
     // ends its words with one empty row and a thin line (the frame's own color, dim where the frame is bright)
     // before its choices; a question answered in words has neither. Short of rows the empty row goes first.
-    const split=status==='open'&&choices(row).length?[[],[{text:'─'.repeat(Math.max(0,columns)),popupLine:true,dim:true}]]:[];
+    // 12-29: a closed window's question says there, between its words and the choices, who asked and which window takes the answer.
+    const note=status==='open'&&view?.note||[],line=[{text:'─'.repeat(Math.max(0,columns)),popupLine:true,dim:true}];
+    const split=status==='open'&&choices(row).length?[[],line,...note,...(note.length?[[]]:[])]:note.length?[[],...note]:[];
     let gap=split;
     const lines=()=>[...body,...gap,...marked,...(view?.source||[])];
     let content=lines();
@@ -324,7 +327,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       // and the key line stay in sight; taller than that, the rows shown follow the place (one unbroken
       // stretch; only the answer's first row leads with `› `, so a missing one says the start is above).
       const words=body.length+(view?.source||[]).length;
-      const room=Math.max(1,Math.max(2,budget)-1-Math.min(words,2)-(words>2?1:0)-(choices(row).length?marked.length+2:0)-1-((local.notice||(changeArmed&&gapArmed))?1:0));
+      const room=Math.max(1,Math.max(2,budget)-1-Math.min(words,2)-(words>2?1:0)-(choices(row).length?marked.length+2:0)-(note.length?note.length+1:0)-1-((local.notice||(changeArmed&&gapArmed))?1:0));
       const size=Math.min(rows.length,room),here=seatOf(row);
       if(answerSeat!==here){answerSeat=here;answerTop=0;}
       if(!live)answerTop=0;else if(home<answerTop)answerTop=home;else if(home>=answerTop+size)answerTop=home-size+1;
@@ -398,7 +401,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     if(status==='open'&&choices(row).length>0){
       const words=[...body,...(view?.source||[])],lessKeys=footer.filter(line=>!keyLines.includes(line));
       if(edit&&!lessKeys.includes(edit))lessKeys.splice(0,lessKeys.length,edit);
-      const configs=[[gap,footer],[gap,lessKeys],[gap.slice(1),lessKeys],[[],lessKeys]];
+      const configs=[[gap,footer],[gap,lessKeys],[gap.slice(1),lessKeys],...(note.length?[[note,lessKeys]]:[]),[[],lessKeys]];
       const fit=configs.find(([g,f])=>limit-1-f.length-g.length-marked.length>=Math.min(words.length,2));
       if(fit){
         const [g,f]=fit,room=limit-1-f.length-g.length-marked.length;
@@ -428,7 +431,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const from=Math.max(0,Math.min(marked.length-size,lit-Math.floor(size/2)));
       return [head,...top,...marked.slice(from,from+size),...(spare>=2?[[span(`+${marked.length-size} · ${text('more_choices','more choices · ↑↓')}`)]]:[]),...f].slice(0,limit);
     }
-    if(content.length>space&&gap.length>1){gap=gap.slice(1);content=lines();}
+    if(content.length>space&&gap.length>1&&!note.length){gap=gap.slice(1);content=lines();}
     if(content.length<=space){scroll=0;return [head,...content,...footer].slice(0,limit);}
     const page=Math.max(1,space-1);
     // The highlighted choice comes onto the page when it changes (↑↓, a number);
@@ -810,7 +813,9 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
           .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu,''))
         .find(line=>/[^ ]/.test(line))||'?';
       // (`route`: the route a `human gate` wait belongs to; the panel's direction box finds its own question by it, 12-16.)
-      return {word:status==='open'?waiting:text(status,status),answerable:active(row),open:key(item),route:item.route_id||'',
+      // (12-29: a closed window's question leads with that window, `◑ [42] closed · <its first line>`.)
+      const word=status!=='open'?text(status,status):view.brief_word?view.brief_word.map(part=>part.text).join(''):waiting;
+      return {word,answerable:active(row),open:key(item),route:item.route_id||'',
         line:view.brief_line||[span(first,'loc_repo')]};
     });
     return {count:listed.length,label:text('questions','QUESTIONS'),waits,answerable:waits.some(w=>w.answerable)};

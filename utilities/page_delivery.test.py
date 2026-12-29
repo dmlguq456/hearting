@@ -517,6 +517,12 @@ class ShowTests(unittest.TestCase):
         self.assertFalse((show / 'bundles.json').exists())
         self.assertFalse((show / 'server.json').exists())
 
+    def blocks(self, out):
+        """(what is not for the person, the lines given to them) of one run's output."""
+        self.assertTrue(out.startswith('Not for the person (for the agent):\n'), out)
+        rest, last = out.split('\nLines for the person', 1)
+        return rest, last.splitlines()[1:]
+
     def test_no_tunnel_says_the_laptop_has_not_received_it(self):
         self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'ssh_port': 2222, 'dir': '~/agent_delivery'})
         done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'down'})
@@ -546,9 +552,11 @@ class ShowTests(unittest.TestCase):
                 status = self.run_show_on(platform, '--status', extra=down)
                 self.assertEqual(status.returncode, 0, status.stderr)
                 for out in (done.stdout, status.stdout):
-                    links = [line for line in out.splitlines() if line.startswith('  Link')]
+                    rest, person = self.blocks(out)
+                    links = [line for line in rest.splitlines() if line.startswith('  Link')]
                     self.assertEqual(len(links), 1, out)
                     self.assertTrue(links[0].startswith(f'  Link: http://localhost:{port}/'), out)
+                    self.assertEqual(person, links)
                     self.assertIn('State: ', out)
                     for absent in ('Laptop', 'laptop', 'server screen', 'No link to open'):
                         self.assertNotIn(absent, out)
@@ -572,7 +580,8 @@ class ShowTests(unittest.TestCase):
                       done.stdout)
         self.assertNotIn('Link (', done.stdout)
         self.assertNotRegex(done.stdout, LOOPBACK)
-        self.assertIn('Give the person the lines above as they are.', done.stdout)
+        self.assertEqual(self.blocks(done.stdout)[1], ['  No link to open on the laptop — there was no way to send it '
+                                                       'to the laptop from this server'])
         status = self.run_show('--status').stdout
         self.assertIn(f'  Opens on the server screen only (not on the laptop): http://localhost:{port}/', status)
         self.assertIn('  No link to open on the laptop — ', status)
@@ -584,9 +593,11 @@ class ShowTests(unittest.TestCase):
         self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
         done = self.run_show(str(self.page))
         self.assertEqual(done.returncode, 0, done.stderr)
-        links = [line for line in done.stdout.splitlines() if line.startswith('  Link')]
+        rest, person = self.blocks(done.stdout)
+        links = [line for line in rest.splitlines() if line.startswith('  Link')]
         self.assertEqual(len(links), 1, done.stdout)
         self.assertTrue(links[0].startswith('  Link (laptop file): file://'), links)
+        self.assertEqual(person, links)             # without Cairn the same link line is what is given
         self.assertNotIn('No link to open', done.stdout)
         self.assertNotRegex(done.stdout, LOOPBACK)
         (self.page / 'style.css').write_text('body { color: red }', encoding='utf-8')
@@ -594,6 +605,12 @@ class ShowTests(unittest.TestCase):
         self.assertIn('  No link to open this version on the laptop — no connection to the laptop\n', done.stdout)
         self.assertIn('Laptop: the last verified copy still opens: file://', done.stdout)
         self.assertNotRegex(done.stdout, LOOPBACK)
+        person = self.blocks(done.stdout)[1]
+        self.assertEqual([line.split(': file://')[0] for line in person],
+                         ['  No link to open this version on the laptop — no connection to the laptop',
+                          '  Laptop: the last verified copy still opens'])
+        listed = self.blocks(self.run_show('--status').stdout)[1]
+        self.assertEqual(listed, person)            # one page listed: no line needs its name
 
     def test_laptop_copy_is_compared_and_leaves_other_folders_alone(self):
         self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'ssh_user': 'someone',

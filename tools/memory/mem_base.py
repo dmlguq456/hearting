@@ -1654,8 +1654,8 @@ def _emit_folder_move(result, json_output):
     elif state == "refused":
         sys.stderr.write(f"[reattribute] refused: {result['reason']} ({result['folder']})\n")
         if result["reason"] == "no-one-line-folder-label":
-            sys.stderr.write("  put one line with a name no other project uses in "
-                             "<folder>/.claude-project-id first\n")
+            sys.stderr.write("  put one line with a name no unrelated project uses in .claude-project-id "
+                             "at the top of the repository first (outside Git, in the project folder)\n")
         for name, reason in result.get("refused", {}).items():
             sys.stderr.write(f"  {name}: {reason}\n")
     else:
@@ -1670,6 +1670,8 @@ def _emit_folder_move(result, json_output):
             print("    if the records belong here, add --from " + item["from"])
         if moves:
             print("  note: " + _FOLDER_MOVE_WARNING)
+        if result.get("copy_warning"):
+            print("  note: " + result["copy_warning"])
         if state == "no-op":
             print("  nothing to move")
         elif state == "planned":

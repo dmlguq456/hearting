@@ -424,7 +424,7 @@ def ssh_prefix(host, options=()):
     return argv
 
 
-def remote(host, script, *, timeout=PROBE_TIMEOUT, input=None, options=()):
+def remote(host, script, *, timeout=PROBE_TIMEOUT, input=None, stdin=None, options=()):
     """Run one shell script on a host and return the completed process.
 
     ssh joins its command arguments and hands the result to a remote shell,
@@ -435,17 +435,19 @@ def remote(host, script, *, timeout=PROBE_TIMEOUT, input=None, options=()):
     One argument holds at most about 128 KiB (the kernel's per-argument
     limit), so anything that grows with the host's state goes on standard
     input instead: pass a short ``script`` that reads it (``python3 -`` or
-    ``bash -s``) and the body as ``input``.
+    ``bash -s``) and the body as ``input``. A body too large to hold in memory
+    comes from an open file or pipe instead: its descriptor as ``stdin``.
     """
     prefix = ssh_prefix(host, options)
     argv = (prefix + [f"bash -lc {shlex.quote(script)}"] if prefix
             else ["bash", "-lc", script])
-    if input is None:
+    if input is None and stdin is None:
         run = lambda: subprocess.run(argv, text=True, capture_output=True, timeout=timeout)  # noqa: E731
     else:
+        body = {"stdin": stdin} if input is None else {"input": input.encode("utf-8", "replace")}
+
         def run():
-            done = subprocess.run(argv, input=input.encode("utf-8", "replace"),
-                                  capture_output=True, timeout=timeout)
+            done = subprocess.run(argv, **body, capture_output=True, timeout=timeout)
             return subprocess.CompletedProcess(
                 argv, done.returncode, done.stdout.decode("utf-8", "replace"),
                 done.stderr.decode("utf-8", "replace"))

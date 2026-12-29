@@ -4,6 +4,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import importlib.util
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,37 @@ from fleet.collectors import codex
 
 # Resolved once: a fixture may narrow PATH while a test runs.
 NODE = shutil.which('node') or 'node'
+
+
+HELP = '  ← for agents · ? for shortcuts'
+
+
+def wrapped(text, width, rows):
+    """``text`` as Codex 0.177.4 wraps a status line: at a blank or after a hyphen, the last row cut with `…`."""
+    lines, row = [], ''
+    for piece in re.findall(r'[^\s-]*-|[^\s-]+\s*|\s+', text):
+        if row and len((row + piece).rstrip()) > width:
+            lines.append(row.rstrip())
+            row = piece.lstrip()
+        else:
+            row += piece
+    lines.append(row.rstrip())
+    return lines if len(lines) <= rows else [*lines[:rows - 1], lines[rows - 1] + '…']
+
+
+def codex_screen(status, width, *, draft='', more=(), notice=False, busy=False, ruled=False):
+    """One whole Codex 0.177.4 screen: a draft takes the help away, and what notices leave free the status line fills.
+
+    ``busy``: under a running turn a draft shows the key that queues it. ``ruled``: a terminal that names no
+    background color gets a line around the composer, not an empty row."""
+    edge = '─' * width if ruled else ''
+    narrow = width < 64
+    last = '  tab to queue message' * busy if draft else '  ← for agents' if narrow else HELP
+    if notice:
+        last += ('⚠ 2 · f2' if narrow and last else '⚠ 2 warnings · f2 to view').rjust(width - 1 - len(last))
+    rows = wrapped(status, width - 2, 3 if last else 4) if status else []
+    return ['• transcript', edge, '› ' + (draft or 'Ask Codex to do anything'), *('  ' + row for row in more), edge,
+            *('  ' + row for row in rows), *([last] if last or len(rows) < 4 else [])]
 
 
 class ResumedSelectionTests(unittest.TestCase):
@@ -224,6 +256,30 @@ class ResumedSelectionTests(unittest.TestCase):
         self.fx.selected = self.resumed
         self.assertIsNone(owner())
 
+    def test_a_narrow_window_answers_as_a_wide_one(self):
+        # The frames are the host's own, from screens as a narrow Codex window draws them.
+        pid, birth = self.fx.binding['native_pid'], self.fx.binding['native_start']
+        line = f'{self.resumed} · {self.resumed} · sample-branch-with-a-long-name-0101 · Context 3% used · sample-model high'
+        menu = ['  Where should the new conversation run?', '  1. Use current Git worktree', '› 2. Create new Git worktree',
+                '                               a separate checkout', '                               elsewhere', '  enter select · esc back']
+        screens = {'wrapped': codex_screen(line, 56), 'wrapped under a draft': codex_screen(line, 56, draft='not sent'),
+                   'unread': codex_screen(line, 56, draft='not sent', more=['second row']),
+                   'no status line': codex_screen('', 56), 'menu': ['', *menu]}
+        frames = dict(zip(screens, FooterReaderParityTests.host_frames(self, list(screens.values()))))
+        resumed, old = self.resumed, self.old
+        for name, native, sid, expected in (
+                ('wrapped', None, resumed, True), ('wrapped', None, old, False), ('wrapped', old, old, False),
+                ('wrapped under a draft', None, resumed, True), ('wrapped under a draft', None, old, False),
+                # Not read: the native's own proof stands, and with none nothing is confirmed.
+                ('unread', resumed, resumed, True), ('unread', old, resumed, False), ('unread', None, resumed, None),
+                ('no status line', resumed, resumed, True), ('no status line', None, resumed, None),
+                # A standing menu refuses whatever the native proves.
+                ('menu', resumed, resumed, False), ('menu', None, resumed, False)):
+            self.fx.selected = native
+            with self.subTest(screen=name, native=native, sid=sid), \
+                    mock.patch.object(shell, 'control', return_value=dict(ok=True, native_frame=frames[name])):
+                self.assertIs(shell._codex_current_root(pid, birth, sid), expected)
+
     def test_existing_unique_native_proof_does_not_require_the_new_optional_surface(self):
         self.fx.selected = self.old
         with mock.patch.object(shell, 'control', return_value=dict(ok=False, reason='unsupported-operation')):
@@ -254,9 +310,10 @@ function context(extra=[]){
  a.equal(seen.ok,true);a.equal(seen.native_frame.revision,9);
  a.deepEqual(Array.from(seen.native_frame.lines),['›',A+' · Context 10% used','? for shortcuts']);
  a.equal(JSON.stringify(seen).includes('PRIVATE HUMAN DRAFT'),false);
- for(const body of ['PRIVATE_CONTINUATION_SENTINEL','Where should the new conversation run?']){
+ // Only a standing menu refuses; a draft's own row is a screen not read. Neither row is returned.
+ for(const [body,refused] of [['PRIVATE_CONTINUATION_SENTINEL',undefined],['Where should the new conversation run?',true]]){
   const hidden=await context([body]).request({op:'native-selection',sid:B});
-  a.equal(hidden.native_frame.invalid,true);a.equal(hidden.native_frame.lines.length,0);
+  a.equal(hidden.native_frame.invalid,refused);a.equal(hidden.native_frame.lines.length,0);
   a.equal(JSON.stringify(hidden).includes(body),false);
  }
  a.equal((await c.request({op:'native-selection',sid:A})).ok,false);
@@ -591,6 +648,114 @@ console.log(JSON.stringify(screens.map(lines=>{
         self.assertEqual(len(screens), 2 * 4 * (7 ** 2 + 7 ** 3 + 7 ** 4))
         self.assertGreater(accepted, len(screens) // 4)
         self.assertEqual(mismatched, [])
+
+
+class WrappedFooterTests(unittest.TestCase):
+    """A status line wider than its window: both readers judge the one line its rows were wrapped from."""
+    T = '0a1b2c3d-1111-7222-8333-444455556666'
+    OTHER = '0a1b2c3d-1111-7222-8333-777788889999'
+    TAIL = 'sample-branch-with-a-long-name-0101 · Context 3% used · sample-model high · weekly 40% left'
+    WIDTHS = range(36, 221)
+
+    def judge(self, screens):
+        """Each screen's one answer, the same from the direct reader and through the host's frame."""
+        screens = [list(lines) for lines in screens]
+        answers = []
+        for lines, frame in zip(screens, FooterReaderParityTests.host_frames(self, screens)):
+            direct = pane_ownership._codex_current_footer(lines)
+            through = ('invalid', '') if frame.get('invalid') else pane_ownership._codex_current_footer(frame['lines'])
+            self.assertEqual(through, direct, lines)
+            self.assertIsNone(re.search('sample|제목|not sent|warning|transcript|weekly', ' '.join(frame['lines'])), lines)
+            answers.append(direct)
+        self.assertEqual(len(answers), len(screens))
+        return answers
+
+    def test_every_width_reads_the_thread_the_footer_shows(self):
+        lines = {'unnamed': f'{self.T} · {self.T} · {self.TAIL}', 'named': f'{self.T} · 꾸며 낸 제목 하나 - 둘 · {self.TAIL}',
+                 'alone': self.T}
+        cases = [(name, width, state, ruled) for name in lines for width in self.WIDTHS for ruled in (False, True)
+                 for state in ({}, {'notice': True}, {'draft': 'not sent'}, {'draft': 'not sent', 'notice': True},
+                               {'draft': 'not sent', 'busy': True}, {'draft': 'not sent', 'busy': True, 'notice': True})]
+        screens = [codex_screen(lines[name], width, ruled=ruled, **state) for name, width, state, ruled in cases]
+        folded = 0
+        for case, screen, answer in zip(cases, screens, self.judge(screens)):
+            name, _width, state, _ruled = case
+            # Under a draft the one-row rule stays: Context, or the thread's id again, has to show.
+            shown = 'draft' not in state or name == 'unnamed' or 'Context 3% used' in ' '.join(map(str.strip, screen))
+            self.assertEqual(answer, ('current', self.T) if shown else ('none', ''), (case, screen))
+            folded += len(screen) > 6
+        self.assertGreater(folded, len(cases) // 3)
+
+    def test_the_former_order_reads_its_trailing_id_over_several_rows(self):
+        line = f'sample title · {self.TAIL} · {self.T}'
+        cut = 0
+        for width, answer in zip(self.WIDTHS, self.judge(codex_screen(line, width) for width in self.WIDTHS)):
+            whole = '…' not in ''.join(wrapped(line, width - 2, 3))
+            cut += not whole
+            with self.subTest(width=width):
+                self.assertEqual(answer, ('current', self.T) if whole else ('none', ''))
+        self.assertGreater(cut, 0)
+
+    def test_another_id_or_a_cut_one_names_no_thread(self):
+        both = f'{self.T} · {self.TAIL} · {self.OTHER}'
+        middle = f'sample title · {self.T} · {self.TAIL}'
+        cut = f'{self.T[:20]}… · {self.TAIL}'
+        headless = f'{self.T[9:]} · {self.TAIL}'
+        for line in (both, middle, cut, headless):
+            for state in ({}, {'draft': 'not sent'}, {'draft': 'not sent', 'notice': True},
+                          {'draft': 'not sent', 'busy': True}):
+                widths = [w for w in self.WIDTHS if '…' not in wrapped(line, w - 2, 3)[-1][-1:]]
+                with self.subTest(line=line, state=state):
+                    self.assertGreater(len(widths), 80)
+                    self.assertEqual(set(self.judge(codex_screen(line, w, **state) for w in widths)), {('none', '')})
+
+    def test_a_row_that_is_no_part_of_the_line_is_not_joined(self):
+        status = [f'  {self.T} · {self.T} ·', '  sample-branch · Context 3% used']
+        conflict = [f'  {self.T} · sample-branch ·', '  Context 3% used ·', f'  {self.OTHER}']
+        prompt = ['› Ask Codex to do anything', '']
+        for name, lines in {
+                'a hint this reader does not know': [*prompt, *status, '  another hint'],
+                'that hint under a line that ends in another id': [*prompt, *conflict, '  another hint'],
+                'that hint under a cut line': [*prompt, *status, '  sample-model…', '  another hint'],
+                'four rows above the help': [*prompt, *status, '  sample-model ·', '  weekly 40% left', HELP],
+                'right under the composer row': [prompt[0], *status, HELP],
+                'rows apart': [*prompt, status[0], '', status[1], HELP]}.items():
+            with self.subTest(name):
+                self.assertEqual(self.judge([lines]), [('none', '')])
+
+    def test_an_id_written_in_a_draft_or_the_transcript_is_no_identity(self):
+        line = f'{self.T} · {self.T} · {self.TAIL}'
+        written = [f'  {self.OTHER} · {self.OTHER} · sample', '  Context 3% used']
+        for ruled in (False, True):
+            for width in (44, 80, 200):
+                for more in (written, ['', *written], ['', *written, '', 'last']):
+                    for status in (line, ''):
+                        for notice in (False, True):
+                            screen = codex_screen(status, width, draft='look at', more=more, notice=notice, ruled=ruled)
+                            with self.subTest(screen=screen):
+                                if status or ruled or notice:
+                                    self.assertEqual(self.judge([screen]), [('none', '')])
+        # On the composer's own row, or in the transcript, it changes nothing about what the footer shows.
+        for screen in (codex_screen(line, 56, draft=self.OTHER), [*written, *codex_screen(line, 56)]):
+            self.assertEqual(self.judge([screen]), [('current', self.T)])
+        self.assertEqual(self.judge([[*written, HELP]]), [('none', '')])
+
+    def test_a_location_menu_refuses_wherever_its_cursor_stands(self):
+        first, second = 'Use current Git worktree', 'Create new Git worktree'
+        for asked in ('new', 'forked'):
+            for detail in ([], ['this repository in another', 'directory']):
+                for at in (1, 2):
+                    option = lambda n, text: f"{'›' if n == at else ' '} {n}. {text}"  # noqa: E731
+                    under = [' ' * 31 + row for row in detail]
+                    screen = [f'  Where should the {asked} conversation run?', '', option(1, first), *under,
+                              option(2, second), *under, '', '  enter select · esc back']
+                    with self.subTest(screen=screen):
+                        self.assertEqual(self.judge([screen]), [('invalid', '')])
+
+    def test_a_window_without_a_status_line_names_no_thread_and_refuses_nothing(self):
+        screens = [codex_screen('', 80, ruled=ruled, **state) for ruled in (False, True)
+                   for state in ({}, {'notice': True}, {'draft': 'not sent'}, {'draft': 'not sent', 'notice': True})]
+        self.assertEqual(set(self.judge(screens)), {('none', '')})
 
 
 if __name__ == '__main__':

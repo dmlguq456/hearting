@@ -17,7 +17,7 @@ import threading
 import fcntl
 import math
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime
 import ipaddress
 import socket
@@ -73,6 +73,12 @@ _SELECTED_ENTRY_KEYS = frozenset(("identity", "selected_id", "draft", "state", "
 # 2026-10-26: elapsed time never answers or closes an unanswered question.
 OLDER_AFTER = 72 * 3600
 OWNER_STATES = ("live", "successor", "none", "unknown")
+# Why a window may not take a closed window's question on: the asking one is open, or its end cannot be told now.
+ASKER_OPEN, ASKER_UNVERIFIED = "question-asker-open", "question-asker-unverified"
+# No record of its answer could be made for the window that took it on: nothing went, and the question stands again.
+ANSWER_NOT_MADE = "answer-not-made"
+# Why Fleet or a plain shell does not answer a closed window's question: neither is a window that could take it.
+ASKER_CLOSED = "question-asker-closed"
 
 
 def ui_translator():
@@ -103,6 +109,14 @@ def wait_fold(since, now, *, owner_state=None):
     except (TypeError, ValueError, OverflowError):
         return None
     return "older" if math.isfinite(age) and age >= OLDER_AFTER else None
+
+
+def open_to_every_window(item, now):
+    """Whether this published wait stands on every open window's panel (12-29, the person: "열려 있는 모든 창에 보이고,
+    답을 고른 창이 받기"): a registered question whose asking window is proved closed with nobody its seat went on to
+    (``ownerless``), until it is as old as any wait that folds."""
+    return (item.get("source") == "S4" and item.get("kind") == "message" and item.get("fold") == "ownerless"
+            and wait_fold(item.get("since"), now) is None)
 
 
 def person_wait(item):
@@ -162,16 +176,34 @@ def _answers_in_transit(selected, observed_at=None):
             and entry.get("action_id") and not entry.get("source_terminal") and marked(entry)}
 
 
+def _entry_taker(entry):
+    """``(harness, session id)`` of the window that took a closed window's question on by answering it
+    (``_submit_message``), or None. It is kept inside the claimed answer, so whoever claims first is the one, an answer
+    given back leaves nobody, and an earlier release still reads the record."""
+    response = entry.get("response") if isinstance(entry, dict) and entry.get("action_id") else None
+    taker = response.get("taker") if isinstance(response, dict) else None
+    if (not isinstance(taker, dict) or taker.get("harness") not in {"claude", "codex", "opencode"}
+            or not _safe_native_ref(taker.get("session_id"))):
+        return None
+    return taker["harness"], taker["session_id"]
+
+
 def _mark_answers(projection, sent, *, private=True):
     """Mark the published waits whose answer is on its way and recount (rule 5, 11-14).
 
     A marked wait stays listed (Fleet shows it as sent, the panel as one dim line), leaves
-    every count and this session's wait index; nothing else in the projection changes.
+    every count and this session's wait index; nothing else in the projection changes. The private
+    view also names the window that took a closed window's question on (``taker``): its panel shows the line.
     """
     items = [row for row in projection.get("items") or () if isinstance(row, dict)]
+    takers = {entry.get("selected_id"): taker for entry in (projection.get("selected_responses") or {}).values()
+              if (taker := _entry_taker(entry))} if private else {}
     for row in items:
+        row.pop("taker", None)
         if row.get("id") in sent:
             row["answer"] = "sent"
+            if row["id"] in takers:
+                row["taker"] = dict(zip(("harness", "session_id"), takers[row["id"]]))
         else:
             row.pop("answer", None)
     counts = wait_counts(items)
@@ -247,6 +279,9 @@ def _session_signal_path(value):
     return _path("S4-session:" + json.dumps(identity, ensure_ascii=False, separators=(",", ":")))
 
 
+# A record's `origin`: its session only wrote this question in a reply (``reply_question``). It is the
+# session's question like any other until the person speaks there or the session registers the matter itself.
+REPLY_ORIGIN = "reply"
 _QUESTIONS_SUFFIX = ".questions.json"
 _TERMINAL_QUESTIONS_KEPT = 32
 
@@ -1012,6 +1047,18 @@ def register_message(harness, session_id, seat, text, *, sequence, choices=(),
         incarnation=incarnation)[0]
 
 
+def _window_number(harness, session_id):
+    """The number this window has as it asks: once it closed, the number is free for another window. None when unknown."""
+    try:
+        root = str(Path(__file__).resolve().parents[1])
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from tools.fleet.session_tags import assigned_tag
+        return assigned_tag(harness, session_id)
+    except Exception:  # noqa: BLE001 -- an unread number never holds a question back
+        return None
+
+
 def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, incarnation=None,
                       origin=None, open_only=False):
     """Register several questions at once on the caller's current prompt: their records, in order.
@@ -1025,7 +1072,9 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
     new record. None new is all, under the seat lock alone; else it is decided again on the rows
     read under the lock that writes them, and the new ones are written in one replacement of the
     session's file, so they appear together. Every new record carries ``origin`` when given
-    (``"native-question-tool"``: an intercepted native question call)."""
+    (``"native-question-tool"``: an intercepted native question call). With ``REPLY_ORIGIN`` nothing is
+    registered (``[]``) on a prompt that already has a question of the session's own; a question the
+    session registers itself is always its own record, and takes back the one a reply had raised for it."""
     import session_tidy as tidy
     if (tidy.is_worker() or os.environ.get("AGENT_SESSION_ROLE", "").lower()
             in {"owner", "worker", "auxiliary", "reviewer"}):
@@ -1044,8 +1093,8 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
         raise ValueError("question-caller-incarnation-invalid")
     now, values = time.time(), []
     for index, (item, detail) in enumerate(zip(items, details)):
-        raw = json.dumps([harness, session_id, seat.key, sequence, detail, incarnation],
-                         ensure_ascii=False, separators=(",", ":"))
+        raw = json.dumps([harness, session_id, seat.key, sequence, detail, incarnation]
+                         + ([origin] if origin == REPLY_ORIGIN else []), ensure_ascii=False, separators=(",", ":"))
         value = {"schema_version": 1, "mode": "message", "source": "S4",
                  "id": "S4:" + hashlib.sha256(raw.encode("utf-8")).hexdigest(),
                  "harness": harness, "session_id": session_id, "seat_key": seat.key,
@@ -1055,14 +1104,24 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
         if origin:
             value["origin"] = origin
         values.append(value)
-    found, added = [], []
+    if number := _window_number(harness, session_id):
+        for value in values:
+            value["window"] = number          # (no part of its id: the same question asked again stays the same)
+    found, added, raised = [], [], []
     order = (lambda row: (row["since"], row["id"])) if open_only else (lambda row: row["since"])
 
     def fresh(read=None):
         rows, state = read or message_questions(harness, session_id, seat.key)
         if state != "ok":
             raise OSError("question-storage-unreadable")
-        del found[:], added[:]
+        del found[:], added[:], raised[:]
+        if origin == REPLY_ORIGIN:
+            if any(row["sequence"] == sequence and row.get("origin") != REPLY_ORIGIN for row in rows.values()):
+                return added
+        else:       # its own registration: one a reply raised is no record of it
+            raised.extend(row for row in rows.values()
+                          if row.get("origin") == REPLY_ORIGIN and row.get("lifecycle") == "open")
+            rows = {key: row for key, row in rows.items() if row.get("origin") != REPLY_ORIGIN}
         for item, value in zip(items, values):
             keys = {_question_key(value), *item.get("same", ())}
             same = rows.get(value["id"])
@@ -1100,6 +1159,12 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
     if added:
         _publish_registered(added)
         _request_producer()
+    if raised:
+        from reply_question import same_matter
+        for row in raised:
+            if any(_question_key(row) == _question_key(own) or same_matter(row, own) for own in found):
+                with suppress(OSError, ValueError, TypeError):      # it stays open beside the registered one
+                    _withdraw_message(row["id"], row, {"actor": "registered"})
     return found
 
 
@@ -1109,6 +1174,9 @@ def close_message(harness, session_id, seat_key, item_id):
     Only that id becomes ``cancelled``, under its seat lock, and a draft of it goes with it. One
     already answered or closed returns that end state; one whose chosen answer is on its way, or
     whose answer record cannot be read, stays for that answer's own receipt (``submitted``).
+    An answer that this session's conversation already holds closes the question as answered; one
+    that never arrived does not hold it, and comes back as ``undelivered`` (its values, a secret
+    one as ``•••``).
     No other question or draft is touched. The caller must hold neither this seat's
     seat lock nor ``_cache_write_lock`` (both are non-reentrant flocks)."""
     import session_tidy as tidy
@@ -1126,24 +1194,52 @@ def close_message(harness, session_id, seat_key, item_id):
         raise ValueError("question-storage-unreadable")
     if item_id not in rows or message_holder(rows[item_id]) not in (None, (harness, session_id)):
         raise ValueError("question-not-in-this-session")
-    return _withdraw_message(item_id, rows[item_id], {"actor": "asker"})
+    missed = _missed_answer(_settle_sent_answer(rows[item_id], (harness, session_id)))
+    result = _withdraw_message(item_id, rows[item_id], {"actor": "asker"})
+    if missed is None or result["state"] != "cancelled":
+        return result
+    values = [str(value) for listed in (missed.get("answers") or {}).values() for value in listed]
+    secret = rows[item_id]["detail"]["questions"][0].get("is_secret")
+    return {**result, "undelivered": ["•••"] if secret else values}
+
+
+def _settle_sent_answer(row, holder):
+    """This question's answer record, after one look for a sent answer whose receipt never came
+    (``peer_obligations.settle_handed_answer``). Best effort: what cannot be told stays as it is."""
+    import dispatch_pending_delivery as pending
+    from peer_obligations import ObligationStore, answer_duty, settle_handed_answer
+    envelope = _message_envelope(row)
+    try:
+        entry = _selected_entry(envelope)
+        if entry and entry.get("state") == "submitted":
+            for root, record in _answer_deliveries(entry.get("message_binding")):
+                store = ObligationStore(root)
+                if record.get("state") == "sent-ambiguous" and (duty := answer_duty(store, record)):
+                    settle_handed_answer(store, duty, record, row["session_id"], holder=holder, resend=False)
+            entry = _selected_entry(envelope)
+        return entry
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, pending.PendingDeliveryError):
+        return None
 
 
 def close_ownerless_message(item_id, closed_by):
     """A session that did not ask, or a person at a shell, withdraws a question: ``{id, state}``, or
     ``None`` when it is another session's.
 
-    The session that holds the question now (``message_holder``) closes it as its own. Anyone closes one
-    nobody can take an answer for: ownerless as the board reads it, its holder proved ended
-    (``_session_liveness_probe``). An unread lineage or an unobserved holder is not ownerless; with
+    The session that holds the question now (``message_holder``; the one that took it on, ``answer_taker``) closes it as
+    its own. Anyone closes one nobody can take an answer for: ownerless as the board reads it, its holder proved ended
+    (``settled_liveness``). An unread lineage or an unobserved holder is not ownerless; with
     nobody proved live that is its own refusal (``question-owner-unverified``), not an answer about
     whose question it is. ``closed_by`` is kept on the question's record."""
     row = _find_message(item_id) if isinstance(item_id, str) else None
     if not row or row.get("mode") != "message":
         return None
-    from human_gate_observation import _session_liveness_probe
-    liveness = _session_liveness_probe()
-    holder = message_holder(row, liveness=liveness)
+    liveness = settled_liveness()
+    try:
+        taker = answer_taker(row)
+    except OSError:
+        taker = None        # (what cannot be read of its answer keeps the question: ``_withdraw_message``)
+    holder = message_holder(dict(zip(("harness", "session_id"), taker)) if taker else row, liveness=liveness)
     if holder and holder == (closed_by.get("harness"), closed_by.get("session_id")):
         return _withdraw_message(item_id, row, closed_by)
     state = liveness(*(holder or (row["harness"], row["session_id"])))
@@ -1155,14 +1251,15 @@ def close_ownerless_message(item_id, closed_by):
     return _withdraw_message(item_id, row, closed_by, ownerless=True)
 
 
-def _withdraw_message(item_id, row, closed_by, *, ownerless=False):
-    """Cancel one open question under its seat lock, unless its answer is already on the way.
+def _withdraw_message(item_id, row, closed_by, *, ownerless=False, seat_locked=False):
+    """Cancel one open question under its seat lock (``seat_locked``: the caller holds it), unless its
+    answer is already on the way.
 
     ``ownerless``: nobody is left to take that answer, so one not yet received goes with its
     question and its delivery is ended. A received one stays for its own receipt."""
     import session_tidy as tidy
     deliveries = []
-    with tidy.seat_lock(row["seat_key"]):
+    with nullcontext() if seat_locked else tidy.seat_lock(row["seat_key"]):
         signal = _read(_signal_path(row))
         if not signal:
             raise ValueError("question-storage-unreadable")
@@ -1209,14 +1306,14 @@ def _answer_deliveries(binding):
 
 
 def _take_back_queued_answer(root, session, delivery_id):
-    """Take the answer out of its Codex thread's queue while it is still unread there. The item is
+    """Take the answer out of its Codex thread's queue while it is still unread there; whether it is out. The item is
     found by its transfer ref, which both the whole body and the file pointer of a long one carry.
     A transfer that also carries another delivery stays: taking it would lose that one."""
     import codex_queue_delivery as queue
     from codex_queue_dispatch import resolve_queue_socket
     from dispatch_recipient_receipt import MARKER_RE
     from peer_obligations import ObligationStore, _delivery_peer_module
-    peer = _delivery_peer_module()
+    peer, out = _delivery_peer_module(), False
     for duty in ObligationStore(root).list(kinds={"run-notice"}):
         ref = (duty.get("observation") or {}).get("transfer_ref")
         if duty["intent"].get("delivery_id") != delivery_id or not ref:
@@ -1226,7 +1323,8 @@ def _take_back_queued_answer(root, session, delivery_id):
             continue
         body = peer.read_peer_payload(ref)["body"] if row.get("body_ref") else row.get("text") or ""
         if not any(named != delivery_id for named, _ in MARKER_RE.findall(body)):
-            queue.take_back(resolve_queue_socket(), session, "ref=" + ref, keeps=lambda _text: False)
+            out = bool(queue.take_back(resolve_queue_socket(), session, "ref=" + ref, keeps=lambda _text: False)) or out
+    return out
 
 
 def _end_answer_deliveries(deliveries):
@@ -1235,12 +1333,14 @@ def _end_answer_deliveries(deliveries):
     also covers a delivery a queue may already hold). Best effort: every first write already refuses
     a question that is no longer open, and a delivery a courier holds right now is refused by it."""
     import dispatch_pending_delivery as pending
+    import session_notice
     for root, record in deliveries:
         binding = record["receipt"]["answer_binding"]
         session, delivery_id = binding["session_id"], record["delivery_id"]
-        if binding["harness"] == "codex":
+        harness, reader = session_notice.answer_taker(record) or (binding["harness"], session)
+        if harness == "codex":
             try:
-                _take_back_queued_answer(root, session, delivery_id)
+                _take_back_queued_answer(root, reader, delivery_id)
             except Exception:  # noqa: BLE001 - a queue that cannot be reached keeps its item
                 pass
         try:
@@ -1277,16 +1377,91 @@ def message_way(question, *, read_context=None):
     return seat_way(question["session_id"], question["harness"], read_context=read_context)
 
 
+def settled_liveness(liveness=None):
+    """``_session_liveness_probe`` where a session an open question's record names as ended (``_keep_ended``) stays
+    ended until it is seen open again (12-30).
+
+    The proof takes a whole census of its moment, and any Claude still starting up leaves that one short: a window
+    closed for good was ``unknown`` again in 22 of 51 looks, and its question left every panel and took no answer.
+    ``seen`` is each session as it was observed this time."""
+    if liveness is None:
+        from human_gate_observation import _session_liveness_probe
+        liveness = _session_liveness_probe()
+    kept = None
+
+    def look(harness, session_id):
+        nonlocal kept
+        state = look.seen[harness, session_id] = liveness(harness, session_id)
+        if state != "unknown":
+            return state
+        if kept is None:
+            kept = {tuple(pair) for signal in read_signals() for pair in signal.get("ended_sessions") or ()}
+        return "ended" if (harness, session_id) in kept else state
+    look.seen = {}
+    return look
+
+
+def _keep_ended(seen):
+    """Name on each open question's record which sessions it belonged to were proved ended (``seen``:
+    ``settled_liveness``), and take off one seen open again. Written only when that changes; one that could not be
+    written is by the next pass that proves it."""
+    import session_tidy as tidy
+    for signal in read_signals():
+        kept = {tuple(pair) for pair in signal.get("ended_sessions") or ()}
+        if (signal.get("mode") != "message"
+                or not kept and seen.get((signal["harness"], signal["session_id"])) != "ended"):
+            continue
+        try:
+            ended = {pair for pair in message_way(signal) or kept
+                     if seen.get(pair) == "ended" or pair in kept and seen.get(pair) != "live"}
+            if ended == kept:
+                continue
+            with tidy.seat_lock(signal["seat_key"], wait=1.0):       # (the pass does not wait for a busy seat)
+                current = _read(_signal_path(signal))
+                if current and current.get("id") == signal["id"] and current.get("lifecycle") == "open":
+                    _write_message({**current, "ended_sessions": sorted(map(list, ended))})
+        except (OSError, ValueError, TypeError, RuntimeError):
+            continue
+
+
 def message_holder(question, *, read_context=None, liveness=None):
     """``(harness, session id)`` this question belongs to now, or None as ``message_way``: the session that asked it
     until that one is proved ended (``dispatch_seat_handover.session_successor``)."""
     from dispatch_seat_handover import session_successor
+    liveness = liveness or settled_liveness()
     try:
         sid, harness = session_successor(question["session_id"], harness=question["harness"], after_end=True,
                                          read_context=read_context, liveness=liveness)
     except OSError:
         return None
     return (harness, sid) if sid else (question["harness"], question["session_id"])
+
+
+def seen_from_no_window(envelope):
+    """``envelope`` as a place that is no window shows it (Fleet, a plain shell). An answer to a closed window's
+    question goes to the window that gave it (``open_to_every_window``), so one given where there is none would
+    reach nobody: the question is not answerable there and stays open for the windows. Any other envelope, and one
+    whose window is not proved closed, is returned as it is."""
+    native = envelope.get("native_ref")
+    if (envelope.get("state") != "open" or not isinstance(native, dict)
+            or native.get("transport") != "hearting-message-answer"):
+        return envelope
+    liveness = settled_liveness()
+    holder = message_holder(envelope, liveness=liveness)
+    if holder is None or liveness(*holder) != "ended":
+        return envelope
+    return {**envelope, "support": {"supported": False, "reason": ASKER_CLOSED}, "reason": ASKER_CLOSED, "actions": []}
+
+
+def answer_taker(question):
+    """The window that took this question on by answering it after the asking window closed (``_entry_taker``), or
+    None. ``question`` as in ``message_way``. OSError while the answer record cannot be read."""
+    entry, known = _selected_lookup({"harness": question["harness"], "session_id": question["session_id"],
+                                     "request_id": question.get("request_id") or question["id"],
+                                     "question_id": "message-response", "turn_id": None})
+    if not known:
+        raise OSError("message-answer-storage-unreadable")
+    return _entry_taker(entry)
 
 
 def signals_with_holders(*, now=None, health=None, liveness=None, signals=None):
@@ -1457,9 +1632,10 @@ def message_answer_body(binding, *, current=False):
     return text
 
 
-def _answer_attachment_current(attachment, envelope):
+def _answer_attachment_current(attachment, envelope, taken_by=None):
     """True / False / None as ``session_shell.answer_attachment_current``: proved
-    current, proved changed, or could not be read this once."""
+    current, proved changed, or could not be read this once. ``taken_by``: the window
+    now taking a closed window's question on, which that question never belonged to."""
     if attachment is None:
         return True  # Ordinary full-SID questions/queue keep their own contract.
     if not isinstance(attachment, dict):
@@ -1467,7 +1643,7 @@ def _answer_attachment_current(attachment, envelope):
     window = (attachment.get("harness"), attachment.get("sid"))
     asker = (envelope.get("harness"), envelope.get("session_id"))
     message = envelope.get("question_id") == "message-response"
-    if window != asker and not (message and window in (message_way(envelope) or ())):
+    if window != asker and not (message and (window == taken_by or window in (message_way(envelope) or ()))):
         return False
     from session_shell import answer_attachment_current
     current = answer_attachment_current(attachment)
@@ -1489,6 +1665,24 @@ def message_answer_submission_current(binding):
     entry = _selected_entry(envelope)
     return bool(entry and entry.get("message_binding") == binding
                 and _answer_attachment_current(entry.get("answer_attachment"), envelope))
+
+
+def answer_on_its_way(binding):
+    """Whether this exact answer is still ``submitted``: sent, and neither received nor given back."""
+    if not message_binding_valid(binding):
+        return False
+    entry = _selected_entry({**{key: binding[key] for key in ("harness", "session_id", "request_id", "question_id")},
+                             "turn_id": None})
+    return bool(entry and entry.get("state") == "submitted" and entry.get("message_binding") == binding)
+
+
+def _missed_answer(entry):
+    """The answer the person's last pick gave when it never reached its session (``NOT_RECEIVED``), else None."""
+    reason = (entry.get("result") or {}).get("reason") if entry else None
+    if not reason or entry.get("state") != "open" or entry.get("action_id"):
+        return None
+    from session_notice import NOT_RECEIVED
+    return (entry.get("response") or {}) if reason == NOT_RECEIVED else None
 
 
 def _settled_waits(value):
@@ -1541,7 +1735,7 @@ def _settle_published_wait(wait_id):
 def _publish_registered(signals):
     publish_registered_waits([
         {"id": signal["id"], "source": "S4", "kind": "message", "since": signal["since"],
-         "attribution": "exact", "stale": False, "owner_state": "live",
+         "attribution": "exact", "stale": False, "owner_state": "live", "window": signal.get("window"),
          "owner": {key: signal[key] for key in ("harness", "session_id", "seat_key")}}
         for signal in signals])
 
@@ -1668,14 +1862,17 @@ def _complete_message_locked(signal, text, actor, *, sequence, action_id=None, v
 
 
 def answer_reached_holder(binding, recipient):
-    """Whether ``recipient`` is a session this answer's question belonged to. An unread lineage is OSError: retried."""
-    taker = (recipient.get("harness"), recipient.get("session_id"))
-    if taker == (binding["harness"], binding["session_id"]):
+    """Whether ``recipient`` is a session this answer's question belonged to, by its seat or by taking it on
+    (``answer_taker``). An unread lineage is OSError: retried."""
+    reached = (recipient.get("harness"), recipient.get("session_id"))
+    if reached == (binding["harness"], binding["session_id"]):
         return True
     way = message_way(binding)
+    if way is not None and reached not in way and (taker := answer_taker(binding)):
+        way = message_way(dict(zip(("harness", "session_id"), taker)))
     if way is None:
         raise OSError("message-answer-storage-unreadable")
-    return taker in way
+    return reached in way
 
 
 def complete_message_answer(receipt, recipient):
@@ -1772,7 +1969,7 @@ def flush_message_decisions():
             _queue_message_decision(signal)
 
 
-def _submit_message(envelope, portable, action_id, *, answer_attachment=None, recorded_by=None):
+def _submit_message(envelope, portable, action_id, *, answer_attachment=None, recorded_by=None, taken_by=None):
     import session_tidy as tidy
     import session_notice as notice
     questions = (envelope.get("detail") or {}).get("questions") if isinstance(envelope.get("detail"), dict) else None
@@ -1783,6 +1980,14 @@ def _submit_message(envelope, portable, action_id, *, answer_attachment=None, re
     error = _message_answer_error(text)
     if error:
         return _selected_invalid_response(envelope, error)
+    if taken_by is not None:
+        # Only a closed window's question is taken on; one opened again meanwhile has its question back.
+        liveness = settled_liveness()
+        holder = message_holder(envelope, liveness=liveness)
+        observed = liveness(*holder) if holder else "unknown"
+        if observed != "ended":
+            return _selected_invalid_response(envelope, ASKER_OPEN if observed == "live" else ASKER_UNVERIFIED)
+        portable = {**portable, "taker": dict(zip(("harness", "session_id"), taken_by))}
     native = envelope["native_ref"]
     with tidy.seat_lock(native["seat_key"]):
         signal = _message_source(envelope)
@@ -1812,7 +2017,10 @@ def _submit_message(envelope, portable, action_id, *, answer_attachment=None, re
     try:
         record = notice.notify(signal["harness"], signal["session_id"],
             key="question-answer:" + signal["id"], subject="Question answer", text=text,
-            required_action="read-question-answer", exact_text=True, answer_binding=binding)
+            required_action="read-question-answer", exact_text=True, answer_binding=binding, taker=taken_by)
+        if record is None and taken_by is not None and _release_unsubmitted_selected_action(
+                envelope, action_id, {"status": "not-sent", "reason": ANSWER_NOT_MADE}):
+            return _selected_invalid_response(envelope, ANSWER_NOT_MADE)    # (`notify` wrote nothing: it cannot go twice)
         state = "submitted" if record else "unknown"
         result = {"status": state, "transport": "queued" if record else "unknown",
                   "progress": "unknown"}
@@ -1968,7 +2176,10 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
 
     A body-display marker at the seat is removed. A message question takes this input only
     when it is the one open question at this seat with no answer on its way; with two or more,
-    a number, a choice's words or a sentence is an ordinary prompt."""
+    a number, a choice's words or a sentence is an ordinary prompt.
+
+    A question only a reply raised (``REPLY_ORIGIN``) counts there too, but takes only input that names
+    one of its choices; otherwise it is withdrawn, for the person has spoken in the window."""
     value = {"seat_key": seat_key, "harness": harness, "session_id": session_id}
     path = _signal_path(value)
     if path is None and _seat_signal_paths(seat_key):
@@ -1991,12 +2202,18 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
         if not opened:
             return opened is not None
         unanswered = [row for row in opened if not message_answer_pending(row)]
-        answer = message_prompt_answer(unanswered[0], answer) if len(unanswered) == 1 else None
+        taker = unanswered[0] if len(unanswered) == 1 else None
+        if taker and taker.get("origin") == REPLY_ORIGIN and not taker["detail"]["questions"][0].get("choices"):
+            taker = None                    # any words would do: they are the person's next request, not its answer
+        answer = message_prompt_answer(taker, answer) if taker else None
+        for row in unanswered:
+            if row.get("origin") == REPLY_ORIGIN and (row is not taker or answer is None):
+                with suppress(OSError, ValueError, TypeError):
+                    _withdraw_message(row["id"], row, {"actor": "direct"}, seat_locked=True)
         if isinstance(answer, list):        # the choices of a several-choice question, typed by number
-            return _complete_message_locked(unanswered[0], " · ".join(answer), "direct", sequence=sequence,
+            return _complete_message_locked(taker, " · ".join(answer), "direct", sequence=sequence,
                                             answer_values=answer, chosen=len(answer))
-        return answer is not None and _complete_message_locked(unanswered[0], answer, "direct",
-                                                               sequence=sequence)
+        return answer is not None and _complete_message_locked(taker, answer, "direct", sequence=sequence)
     except (OSError, ValueError, TypeError):
         return False
 
@@ -2592,6 +2809,8 @@ def _projection_row(item):
         row["route_hash"] = route_hash
     row["owner"] = {"harness": owner.get("harness"), "session_id": owner.get("session_id")}
     row.update(_owner_projection(item))
+    if isinstance(item.get("window"), str) and re.fullmatch(r"[0-9a-f]{2}", item["window"]):
+        row["window"] = item["window"]
     if item.get("source") == "S1":
         for key in ("request_id", "turn_id", "item_id"):
             ref = (_safe_request_id(item.get(key)) if key == "request_id"
@@ -5407,6 +5626,8 @@ def _selected_envelope(base, resolved, *, display_reads=None):
                 envelope["state"] = entry["state"]
             if entry.get("action_id"):
                 envelope["action_id"] = entry["action_id"]
+        if taker := _entry_taker(entry):
+            envelope["taker"] = dict(zip(("harness", "session_id"), taker))
         # What the person sent, for their own panel's one line while it travels (rule 5).
         if envelope["state"] in _ANSWER_IN_TRANSIT and isinstance(entry.get("response"), dict):
             envelope["sent"] = entry["response"]
@@ -5441,9 +5662,16 @@ def _workflow_selected_transport(base, *, display_reads=None):
         entry = _selected_entry(base, display_reads=display_reads)
         if signal.get("completion") and entry and entry.get("action_id"):
             state = entry["state"]
+        detail = signal["detail"]
+        if state == "open" and _missed_answer(entry) is not None:
+            # Over the question's own words, so the panel, Fleet and `questions list` all show why it is back.
+            question = detail["questions"][0]
+            detail = {**detail, "questions": [{**question, "question": ui_translator()(
+                "questions.answer_not_received") + "\n\n" + str(question.get("question") or "")},
+                *detail["questions"][1:]]}
         return {"state": state if current or state != "open" else "unknown", "kind": "question",
                 "request_id": signal["id"], "turn_id": None, "question_id": "message-response",
-                "detail": signal["detail"], "support": current and signal.get("lifecycle") == "open",
+                "detail": detail, "support": current and signal.get("lifecycle") == "open",
                 "result": entry.get("result") if entry else None,
                 "reason": None if current else "message-session-incarnation-unreadable",
                 "native_ref": _message_ref(signal)}
@@ -6297,12 +6525,14 @@ def _codex_submit(envelope, portable, action_id, *, answer_attachment=None):
     return state, response_result
 
 
-def submit_selected_response(ref, response, *, action_id=None, answer_attachment=None, recorded_by=None):
+def submit_selected_response(ref, response, *, action_id=None, answer_attachment=None, recorded_by=None,
+                             taken_by=None):
     """Submit one explicit response to the exact live request; ambiguous delivery never retries.
 
     ``recorded_by`` is the ``(harness, session_id)`` whose own command records this answer, or None
     when unknown or a person picked it (Fleet, the panel). A message question recorded by the session
-    that holds it is not delivered back to that session."""
+    that holds it is not delivered back to that session. ``taken_by`` is the ``(harness, session_id)`` of the
+    window whose panel answers a closed window's question (``open_to_every_window``): that window gets the answer."""
     base, reason = _selected_base(ref)
     if base is None:
         return _selected_fallback(ref if _selected_identity(ref) is not None else None, reason)
@@ -6321,7 +6551,7 @@ def submit_selected_response(ref, response, *, action_id=None, answer_attachment
             or current_identity != identity
             or current.get("native_ref") != ref.get("native_ref")):
         return current
-    if not _answer_attachment_current(answer_attachment, current):
+    if not _answer_attachment_current(answer_attachment, current, taken_by):
         return _selected_invalid_response(current, "current-session-unverified")
     native_ref = current.get("native_ref")
     workflow_owner_request = (
@@ -6375,6 +6605,8 @@ def submit_selected_response(ref, response, *, action_id=None, answer_attachment
         options = {"answer_attachment": answer_attachment} if answer_attachment is not None else {}
         if recorded_by is not None:
             options["recorded_by"] = recorded_by
+        if taken_by is not None:
+            options["taken_by"] = taken_by
         return _submit_message(current, portable, action_id, **options)
     options = {"answer_attachment": answer_attachment} if answer_attachment is not None else {}
     claimed, entry = _claim_selected_action(current, action_id, portable, **options)
@@ -6853,14 +7085,20 @@ def _answer_waits(jobs_paths):
     landed during the read) fails the whole pass with
     `lineage-observation-changed`; observe once more, in place, so registered
     questions do not vanish for a pass. A second such failure, and every other
-    failure, propagates exactly as before."""
+    failure, propagates exactly as before.
+
+    The sessions it proved ended are named on their open questions before the board is published (``_keep_ended``):
+    a question it puts on every open window's panel can then be answered there."""
     import human_gate_observation
+    liveness = settled_liveness()
     try:
-        return human_gate_observation.read_answer_waits(jobs_paths=jobs_paths)
+        result = human_gate_observation.read_answer_waits(jobs_paths=jobs_paths, owner_liveness=liveness)
     except OSError as exc:
         if str(exc) != "lineage-observation-changed":
             raise
-        return human_gate_observation.read_answer_waits(jobs_paths=jobs_paths)
+        result = human_gate_observation.read_answer_waits(jobs_paths=jobs_paths, owner_liveness=liveness)
+    _keep_ended(liveness.seen)
+    return result
 
 
 def _refresh_cache() -> bool:

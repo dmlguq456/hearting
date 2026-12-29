@@ -1764,6 +1764,11 @@ def session_questions(harness, sid, *, view=None, retained=(), elsewhere=None, d
     A question already shown has left the session's waits only when a complete observation
     leaves it out (11-22): with none (missing, past its display time, the producer's failure
     record) and none that lists it at all, it stands as its own request says.
+
+    After its own, a window has every question of a closed one that nobody took on (12-29,
+    ``human_wait_state.open_to_every_window``), each with ``asker``: who asked, by session and number. Once a
+    window answers one, its receipt is that window's alone. ``left`` is a question that is another window's now:
+    the editor keeps it only while the person reads it, and it says so.
     """
     import time
     import human_wait_state
@@ -1773,12 +1778,23 @@ def session_questions(harness, sid, *, view=None, retained=(), elsewhere=None, d
         describe = partial(describe, read_selected=partial(human_wait_state.read_selected_request,
                                                            display_reads=display_reads))
     view = view if isinstance(view, dict) else human_wait_state.cached_view(request=False) or {}
-    observed = view.get("complete") is True
+    observed, me, now = view.get("complete") is True, {"harness": harness, "session_id": sid}, time.time()
     ids = set(view.get("by_session", {}).get((harness, sid), ()))
-    answerable, receipts, current = [], [], set()
+    answerable, shared, receipts, current = [], [], [], set()
     for item in view.get("items", ()):
-        owner = item.get("owner") or {}
-        if ((item.get("id") in ids or item.get("answer") == "sent" and item.get("source") != "S3") and not item.get("stale")
+        owner, taker = item.get("owner") or {}, item.get("taker")
+        if taker or item.get("answer") != "sent" and owner != me and human_wait_state.open_to_every_window(item, now):
+            described = (_closed_window_question(item, item.get("registered_owner") or owner, describe)
+                         if taker in (None, me) else {})
+            listed_as = (shared if described.get("answerable") is True else receipts
+                         if taker == me and described.get("request_state") in _RECEIPT_STATES else None)
+            if listed_as is not None:
+                current.add(item["id"])
+                listed_as.append(described)
+            elif elsewhere is not None and described.get("taker") == me:
+                current.add(item["id"])         # whether its answer went is not known: the window that gave it says so
+                elsewhere.append(described)
+        elif ((item.get("id") in ids or item.get("answer") == "sent" and item.get("source") != "S3") and not item.get("stale")
                 and owner.get("harness") == harness and owner.get("session_id") == sid):
             current.add(item.get("id"))
             described = describe(item, now=time.time())
@@ -1789,20 +1805,22 @@ def session_questions(harness, sid, *, view=None, retained=(), elsewhere=None, d
             elif elsewhere is not None:
                 elsewhere.append(described)
     # Every question by its full id: the count and the popup's `i/N` and Tab reach the last one.
-    result = answerable + receipts
+    result = answerable + shared + receipts
     # A current wait left out above stays out: a retained display reference keeps only a
     # question that has left this session's waits (its receipt), never one judged here.
     known = {item["id"] for item in result} | current
-    listed = {item.get("id") for item in view.get("items", ())}
+    listed = {item.get("id"): item for item in view.get("items", ())}
     for old in list(retained or ()):
         if not isinstance(old, dict) or old.get("id") in known:
             continue
         if not isinstance(old.get("id"), str) or not re.fullmatch(r"S[1-4]:[A-Za-z0-9:_-]{1,256}", old["id"]):
             continue
-        item = {"id": old["id"], "source": old["id"][:2],
-                "owner": {"harness": harness, "session_id": sid}}
-        described = describe(item, now=time.time())
+        asker = _asker(old.get("asker"))
+        item = {"id": old["id"], "source": old["id"][:2], "owner": dict(me)}
+        described = _closed_window_question(item, asker, describe) if asker else describe(item, now=time.time())
         if described.get("revision") == old.get("revision"):
+            if asker and described.get("taker") != me and not _left_this_panel(described, listed.get(old["id"]), observed):
+                continue
             if (described.get("answerable") is True and not observed and old["id"] not in listed
                     and (described.get("request_state") or "open") == "open"):
                 # No observation says it left, and none lists it (as `stale`, say): it stands as its own request says (11-22).
@@ -1817,6 +1835,43 @@ def session_questions(harness, sid, *, view=None, retained=(), elsewhere=None, d
             result.append(described)
             known.add(described["id"])
     return result
+
+
+def _asker(value):
+    """The closed window a displayed question names (``asker``), as the panel's host gives it back, or None."""
+    if (not isinstance(value, dict) or value.get("harness") not in HARNESSES
+            or not isinstance(value.get("session_id"), str) or not _SID.fullmatch(value["session_id"])):
+        return None
+    number = value.get("window")
+    return {"harness": value["harness"], "session_id": value["session_id"],
+            **({"window": number} if isinstance(number, str) and re.fullmatch(r"[0-9a-f]{2}", number) else {})}
+
+
+def _closed_window_question(item, asker, describe):
+    """One question of a closed window as this window's panel shows it: read where it was asked, with who asked."""
+    import time
+    owner = {key: asker.get(key) for key in ("harness", "session_id")}
+    described = describe({**item, "owner": owner}, now=time.time())
+    number = item.get("window") or asker.get("window")
+    return {**described, "asker": {**owner, **({"window": number} if number else {})}}
+
+
+def _left_this_panel(described, row, observed):
+    """Mark (``left``) a closed window's question this panel showed and that is not one to answer here any more: answered
+    elsewhere, or its window's again. False when nothing is to be said of it: it is as old as any wait that folds.
+    ``row``: what the shared view lists of it. While nothing observes the waits, an open one stays as it stood."""
+    if described.get("request_state") in _RECEIPT_STATES:
+        described.update(answerable=False, reason="answered-elsewhere")
+        described.pop("request_state")
+    elif described.get("answerable") is True:
+        if row is None and not observed:
+            return True
+        if row is not None and row.get("fold"):
+            return False
+        if row is not None:
+            described.update(answerable=False, reason="asking-window-open")
+    described["left"] = True
+    return True
 
 
 def _footer_path(cwd):
@@ -2212,7 +2267,7 @@ def block_labels(editor: int) -> dict:
     from fleet.config import ui_text
     # Spec E9 rule 54: the five `answer_*` words say where a wait not answerable here is answered.
     states = ("open", "submitted", "received", "applied", "expired", "cancelled", "unknown",
-              "answer_below", "answer_there", "answer_parent", "answer_sending", "answer_closed")
+              "answer_below", "answer_there", "answer_parent", "answer_sending", "answer_closed", "answer_elsewhere")
     labels = {key: ui_text("fleet.session_block." + key) for key in (
         *states, "choose", "choose_write", "writing", "writing_choices", "secret_writing_choices", "send", "navigate", "navigate_write",
         "text", "changed", "complete", "busy", "action_pending", "empty", "full", "more", "more_choose", "more_down",
@@ -2270,8 +2325,9 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
                 or human_wait_state.late_route_view(display_reads=display_reads) or {})
         board = session_questions(harness, sid, view=view, retained=retained_questions, elsewhere=elsewhere,
                                   display_reads=display_reads)
-        request_views, request_paths = _request_views(harness, read_sid, time.time(), request_errors,
-                                                      read_context=display_reads.lineage)
+        with _seat_lineage(display_reads.lineage) as relations:
+            request_views, request_paths = _request_views(harness, read_sid, time.time(), request_errors, read_context=relations)
+            seats = _seats_moved(relations)
     if side and expanded:
         human_wait_state.note_resources_wanted()
     try:
@@ -2359,7 +2415,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     watched.extend(work_paths)
     watched.extend(memory_paths)
     human_line = last_input(display, time.time())
-    lines = block_lines(values, columns=columns, rows=rows, questions=board, route=_plain(route),
+    lines = block_lines(values, columns=columns, rows=rows, questions=board, here=tag, route=_plain(route),
                         received=peers, human=human_line,
                         work=(str(open_count(work)) + " open · " + _plain(work[0].get("headline"))) if work else "")
     prefix, tail = block_sections(values, columns=columns, route=_plain(route), received=peers,
@@ -2368,10 +2424,11 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # 11-15: a question reads whole in the popup at its own width; the panel draws each
     # question's summary at the panel's width inside its frame.
     editor = popup_columns or max(20, columns - 4)
-    question_presentations(board, editor, native_wait=values.get("native_wait"), brief_columns=columns - 4)
+    question_presentations(board, editor, native_wait=values.get("native_wait"), brief_columns=columns - 4, here=tag)
     for item in board:
         for question in item.get("questions") or ():
-            question["display"] = {key: ([styled(line) for line in value] if key not in ("head", "brief_line") else styled(value))
+            question["display"] = {key: ([styled(line) for line in value]
+                                         if key not in ("head", "brief_line", "brief_word") else styled(value))
                                    for key, value in question["display"].items()}
     labels = block_labels(editor)
     if pane_binding:
@@ -2514,7 +2571,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # 12-22: this session's discussion with the person, a box among the work tab's direction checks, and the record its press opens.
     # (a discussion that is a round of it stands in that box alone: `topic` on its request row, and no box of its own in the requests tab)
     from fleet.discussion_record import box as talk_box, with_talk
-    talk, talk_paths = talk_box(harness, read_sid, time.time(), _topic_rounds(request_views, panel["discussions"]))
+    talk, talk_paths = talk_box(harness, read_sid, time.time(), _topic_rounds(request_views, panel["discussions"]), seats)
     watched[:0] = talk_paths        # (first: the host watches the first 64)
     if talk and talk.get("rounds"):
         panel["discussions"] = [row for row in panel["discussions"] if row["id"] not in talk["rounds"]]
@@ -2522,7 +2579,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     if talk:
         panel["directions"] = with_talk(panel["directions"], talk)
         panel["directions_open"] += not talk["done"]
-    if goals := _panel_goals(harness, read_sid, panel, view, values.get("cwd")):
+    if goals := _panel_goals(harness, read_sid, panel, view, values.get("cwd"), seats):
         panel["goals"] = goals
     # 12-27 (the person: what I said last is hard to find among what other sessions send): their last words here, under NOW.
     said, said_paths = _last_said(harness, read_sid, lambda *key: display_reads.read(
@@ -2613,16 +2670,40 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
             "panel": panel, "help": ui_text("fleet.session_block.editor_help")}
 
 
-def _panel_goals(harness, sid, panel, view, cwd):
+@contextlib.contextmanager
+def _seat_lineage(context):
+    """The one lineage observation the request views and the seats that went on are read from: ``context``'s where it has one, else the
+    published relation rows, as the request views alone read them."""
+    try:
+        from peer_request import _request_lineage
+    except Exception:  # noqa: BLE001 -- a display read never stops the panel
+        yield context
+        return
+    with _request_lineage(context) as relations:
+        yield relations
+
+
+def _seats_moved(context):
+    """Whose seat went on to whom (``dispatch_seat_handover.seats_moved``); {} where it cannot be read."""
+    try:
+        from dispatch_seat_handover import seats_moved
+        return seats_moved(context)
+    except Exception:  # noqa: BLE001 -- the window is then drawn as one that took no seat on
+        return {}
+
+
+def _panel_goals(harness, sid, panel, view, cwd, seats=None):
     """The work tab's headings (``goal_line.panel_goals``) from what this projection read, or None."""
     try:
         import goal_line
-        from fleet.session_tags import assigned_tags
+        from fleet.session_tags import tag_holders
         root = goal_line.folder_root(cwd) if cwd else ""
         if root is None:
             return None
+        holders = tag_holders()
+        tags = {holder[:2]: tag for tag, holder in holders.items()}
         return goal_line.panel_goals(
-            harness, sid, root, panel, tag_of=assigned_tags(),
+            harness, sid, root, panel, tag_of=lambda *session: tags.get(session), seats=seats, holders=holders,
             sessions=[tuple(key.split("\0", 1)) for key in view.get("session_doers") or () if "\0" in key])
     except Exception:  # noqa: BLE001 -- the headings are an aid: what the tab lists stands without them
         return None
@@ -3091,11 +3172,19 @@ def _steward_waiting(harness, sid, choices):
 
 
 def _block_answer(binding, request):
-    """An explicit person action, using questions answer's existing exact request path."""
+    """An explicit person action, using questions answer's existing exact request path. A closed window's question
+    answered here is taken on by this window (``human_wait_state.open_to_every_window``)."""
     import contextlib
     import io
+    import time
+    import human_wait_state
     import questions
     from types import SimpleNamespace
+
+    def word(name):
+        registry_root()
+        from fleet.config import ui_text
+        return {"ok": False, "reason": ui_text("fleet.session_block." + name)}
     if binding.get("harness") == "codex" and not answer_attachment_current(binding):
         return {"ok": False, "reason": "current-session-unverified"}
     expected = {"harness": binding["harness"], "session_id": binding["sid"]}
@@ -3107,14 +3196,19 @@ def _block_answer(binding, request):
         return {"ok": False, "reason": "question-changed"}
     board = questions.load_board(wait=0, wanted=wanted)
     item, error = questions._find(board or {}, wanted)
+    owner = {key: ((item or {}).get("owner") or {}).get(key) for key in expected}
+    asked = (human_wait_state._find_message(wanted) or {}) if error and wanted.startswith("S4:") else {}
+    elsewhere = bool(asked) and {key: asked[key] for key in expected} != expected
     if error and not (board or {}).get("complete"):
         # The question stands while the waits are not observed (11-22); it is sent once they are.
-        registry_root()
-        from fleet.config import ui_text
-        return {"ok": False, "reason": ui_text("fleet.session_block.waits_unread")}
-    if error or (item.get("owner") or {}).get("harness") != expected["harness"] or (
-            item.get("owner") or {}).get("session_id") != expected["session_id"] or item.get("stale"):
-        return {"ok": False, "reason": "question-changed"}
+        return word("asker_unread" if elsewhere else "waits_unread")
+    taken_by = None
+    if not error and owner != expected and (item.get("answer") == "sent"
+                                            or human_wait_state.open_to_every_window(item, time.time())):
+        taken_by, expected = (expected["harness"], expected["session_id"]), owner
+    if error or owner != expected or item.get("stale") and taken_by is None:
+        return (word("answer_elsewhere") if elsewhere and asked.get("lifecycle") == "answered"
+                else {"ok": False, "reason": "question-changed"})
     answers = request.get("answers")
     decision = request.get("decision")
     # Keep one command implementation for CLI, Fleet and block. No shell text,
@@ -3122,7 +3216,7 @@ def _block_answer(binding, request):
     out = io.StringIO()
     args = SimpleNamespace(id=wanted, choice=[], text=None, text_file=None,
                            decision=decision, answers_file=None, json=True,
-                           expected_revision=revision, expected_owner=dict(expected))
+                           expected_revision=revision, expected_owner=dict(expected), taken_by=taken_by)
     if binding["harness"] == "codex":
         args.answer_attachment = dict(binding)
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -3133,7 +3227,15 @@ def _block_answer(binding, request):
     try:
         result = json.loads(out.getvalue())
     except ValueError:
-        return {"ok": False, "reason": _plain(out.getvalue()) or "answer-unavailable"}
+        result = {"reason": _plain(out.getvalue()) or "answer-unavailable"}
+    if taken_by is not None and code != 0:
+        seen = human_wait_state.read_selected_request({"id": wanted, **expected})
+        if seen.get("state") in _RECEIPT_STATES:            # another window's answer came first
+            return word("answer_elsewhere")
+        refused = {human_wait_state.ASKER_OPEN: "asker_open", human_wait_state.ASKER_UNVERIFIED: "asker_unread",
+                   human_wait_state.ANSWER_NOT_MADE: "answer_not_made"}
+        if result.get("reason") in refused:
+            return word(refused[result["reason"]])
     return {"ok": code == 0, **result}
 
 
@@ -3735,13 +3837,15 @@ def _panel_popup(binding, request):
         read_sid = _panel_read_target(harness, sid, binding["native_pid"], binding["native_start"])[0]
         # (12-22: with rounds, what the request records of this session tell of them now; `open` names what is unfolded)
         opened, live = request.get("open"), None
-        if discussion_record.pointed(harness, read_sid):
+        from peer_read_context import PeerReadContext
+        seats = _seats_moved(PeerReadContext(compact_lineage=True))
+        if discussion_record.pointed(harness, read_sid, seats):
             import time
             from fleet.session_panel import discussion_rows
             from fleet.session_tags import assigned_tag
             views = _request_views(harness, read_sid, time.time())[0]
             live = _topic_rounds(views, discussion_rows(views, time.time(), assigned_tag, own=(harness, read_sid)))
-        drawn = discussion_record.popup_rows(harness, read_sid, columns, live, opened if isinstance(opened, str) and len(opened) <= 64 else "")
+        drawn = discussion_record.popup_rows(harness, read_sid, columns, live, opened if isinstance(opened, str) and len(opened) <= 64 else "", seats)
         if drawn is None:
             return {"ok": False, "reason": "no-discussion"}
         return _drawn_answer(drawn[0], colors, no_color, kind=kind, page=False, hits=drawn[1])

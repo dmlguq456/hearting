@@ -1512,8 +1512,7 @@ def _notice_text(root: Path, record: dict, cache: dict | None = None) -> str:
     receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
     if "answer_binding" in receipt:
         from session_notice import QUESTION_KEY, consumer_text
-        asked = record.get(QUESTION_KEY)
-        return (f"Question the session before you asked the person: {asked}\n" if asked else "") + consumer_text(receipt)
+        return record.get(QUESTION_KEY, "") + consumer_text(receipt)
     original = render_text(receipt)
     refreshed = _refreshed_notice_text(root, record, {} if cache is None else cache)
     if refreshed is None or refreshed == receipt.get("text"):
@@ -1780,6 +1779,48 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             f"- {line}" for _delivery_id, line in sorted(lines))
                       + "".join("\n" + follow for follow in followups))
     return "\n\n".join(blocks)
+
+
+def split_carried(batches: list[tuple[Path, list[dict]]], text: str) -> tuple[list, set[int], str]:
+    """Split claimed batches against ``text``, the input that opened this turn.
+
+    A record whose exact receipt line ``text`` carries, as a Hearting delivery, is already in front
+    of the model. Returns ``(fresh, carried, missing)``: the batches still to render, ``id()`` of each
+    carried record, and the block heading and follow-up lines of the carried ones that ``text``
+    lacks. A carried record's own line, summary and receipt marker are never among them.
+    """
+    from dispatch_recipient_receipt import delivered_in
+    from dispatch_registry_cache import registry_read_scope
+
+    have, lang = set(text.splitlines()), notice_text.language()
+    fresh: list[tuple[Path, list[dict]]] = []
+    carried: set[int] = set()
+    said: list[str] = []
+    with registry_read_scope():
+        for root, records in batches:
+            rest = []
+            for record in records:
+                try:
+                    held = bool(delivered_in([text], record, record.get(STORAGE_KEY)))
+                except (KeyError, TypeError, ValueError, pending_delivery.PendingDeliveryError):
+                    held = False
+                if not held:
+                    rest.append(record)
+                    continue
+                carried.add(id(record))
+                if is_human_gate_record(record):
+                    said.append(notice_text.text("notice.header.gate", GATE_DELIVERY_HEADER, lang))
+                elif (record.get("receipt") or {}).get("kind") == "notice":
+                    said += [notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang),
+                             _supervised_line(record, lang)]
+                else:
+                    said += [notice_text.text("notice.header.completion", COMPLETION_DELIVERY_HEADER, lang),
+                             _supervised_line(record, lang), _followup(root, record, lang=lang)]
+            if rest:
+                fresh.append((root, rest))
+    missing = dict.fromkeys(line for part in said for line in part.splitlines()
+                            if line.strip() and line not in have)
+    return fresh, carried, "\n".join(missing)
 
 
 def _answer_line(body: str, t) -> str:

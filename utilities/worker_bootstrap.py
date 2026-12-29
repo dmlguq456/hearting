@@ -545,6 +545,7 @@ def runtime_dir_candidate(artifact_root, environ=None, *, repository_kind=None, 
 
 
 RAW_DATA_ROOT_KEY = "raw_data_root"
+RAW_DATA_DIRS_MADE: set[str] = set()  # project folders this launch process made; its attempt row says so
 
 
 def raw_data_root_setting(environ=None) -> str:
@@ -635,8 +636,10 @@ def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_
         def overlaps(left: Path, right: Path) -> bool:
             return left == right or left.is_relative_to(right) or right.is_relative_to(left)
 
-        # The same fence as a runtime override: never home, the project or the source.
-        if (candidate == Path("/") or any(overlaps(candidate, home) for home in homes)
+        # Never home, a folder holding it or a hidden path below it (`.config`, `.local`, ...), project or source.
+        if (candidate == Path("/") or root in homes or any(
+                home.is_relative_to(candidate) or candidate.is_relative_to(home)
+                and any(part.startswith(".") for part in candidate.relative_to(home).parts) for home in homes)
                 or overlaps(candidate, project) or overlaps(candidate, source)
                 or "releases" in candidate.parts or ".harness" in candidate.parts):
             return fallback, "overlap"
@@ -656,7 +659,10 @@ def prepare_raw_data_dir(candidate: str, runtime_dir: str) -> str:
         return runtime_dir or ""
     try:
         path = Path(candidate)
+        existed = path.is_dir()
         path.mkdir(exist_ok=True)  # the root itself is never created here
+        if not existed and not set(candidate) & set(",\t\r\n"):  # a registry row cannot hold these
+            RAW_DATA_DIRS_MADE.add(str(path))
         if path.is_symlink() or not path.is_dir():
             return runtime_dir or ""
         return str(path)
@@ -753,16 +759,21 @@ def artifact_context_prompt(environ) -> str:
     # reads (§47 D-138); without a root it is the same path below the runtime dir, so no two cycles share one.
     folder = cycle_raw_data_dir(raw or runtime, environ.get("AGENT_ARTIFACT_ROOT", ""),
                                 values["AGENT_ARTIFACT_CYCLE_DIR"] or Path(output).parent)
+    # What this stage throws away stays off the shared runtime dir; the shell must stand outside it to remove it.
+    keep = "external checkouts kept for later work"
+    scratch = ("a repository copy or test folder only this stage uses in `mktemp -d`, removed by the same command, "
+               "pass or fail (if several commands share it, enter it only as `(cd … && …)` and remove it in the "
+               "last one)")
     if not runtime:
         runtime_line = ""
     elif not separate:
         # No separate raw place: say so, with the launcher's reason when it gave one.
         source = environ.get("AGENT_RAW_DATA_SOURCE", "")
         why = f"no raw_data_dir: {source}" if source else "no raw_data_dir"
-        place = (f"external checkouts under runtime_dir; raw results under {folder} (this cycle's folder); "
+        place = (f"{keep} under runtime_dir; {scratch}; raw results under {folder} (this cycle's folder); "
                  f"checkpoints under {runtime}/experiments/<slug>/runs/<run>/ckpt/ ({why}; the close lists no raw "
                  "files here, so write their paths in run.json)" if folder
-                 else f"external checkouts, checkpoints, raw results under runtime_dir ({why})")
+                 else f"{keep}, checkpoints, raw results under runtime_dir ({why}); {scratch}")
         runtime_line = (f"- runtime_dir: {runtime}\n"
                         f"- Put environments, caches, {place}; keep reports and provenance in artifacts.\n")
     else:
@@ -770,7 +781,7 @@ def artifact_context_prompt(environ) -> str:
                  f"{raw}/experiments/<slug>/runs/<run>/ckpt/" if folder
                  else f"checkpoints and raw results under raw_data_dir ({raw})")
         runtime_line = (f"- runtime_dir: {runtime}\n"
-                        "- Put environments, caches, external checkouts under runtime_dir; "
+                        f"- Put environments, caches, {keep} under runtime_dir; {scratch}; "
                         f"{place}; reports and summaries in artifacts.\n")
     return (f"- artifact_cycle_id: {values['AGENT_ARTIFACT_CYCLE_ID']}\n"
             f"- artifact_output_dir: {output}\n"
@@ -1111,7 +1122,7 @@ def owner_correction_prompt(args, *, caller=None) -> str:
     from dispatch_completion_join import JoinContractError, exact_attempt_row
     from dispatch_owner_input import child_correction_text
     from dispatch_replacement import _directory, launch_input
-    from owner_route_binding import CURRENT_ROUTE_STATUSES, resolve_owner_route_lifecycle
+    from owner_route_binding import CURRENT_ROUTE_STATUSES, NODE_BOUND_ROUTE_STATUS, current_owner_route
 
     jobs = getattr(args, "jobs_path", None) or getattr(args, "jobs", None)
     attempt = caller or getattr(args, "parent_attempt_id", None)
@@ -1124,8 +1135,9 @@ def owner_correction_prompt(args, *, caller=None) -> str:
         if (owner.status not in {"open", "running"} or meta.get("launch_started") != "1"
                 or (meta.get("worker_type"), meta.get("dispatch_depth")) != ("owner", "1")):
             return ""
-        binding, status = resolve_owner_route_lifecycle(jobs, owner_attempt_id=attempt)
-        if not binding or status not in CURRENT_ROUTE_STATUSES:
+        # A solo owner has no binding record: its row names the route (`current_owner_route`).
+        binding, status = current_owner_route(jobs, owner_attempt_id=attempt)
+        if not binding or status not in CURRENT_ROUTE_STATUSES | {NODE_BOUND_ROUTE_STATUS}:
             return ""
         if caller:
             from dispatch_contract import _parent_liveness_evidence
@@ -2100,6 +2112,21 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
             failed + "replace only `<approved command>` with the approved payload command")
 
 
+def file_wait_step(route, route_file, node) -> str:
+    """One line before the stage that needs files another run may still be making; "" for any other stage."""
+    from resource_file_wait import offered
+    if not offered(route, node):
+        return ""
+    command = shlex.join(["python3", entrypoint(_REPO_ROOT, "utilities/resource-runner.py"), "await-files",
+                          "--route", str(route_file), "--node", str(node["id"])])
+    hold = (f"do not start {node['id']} or any worker for it" if _dispatchable_stage(node)
+            else "do not end the work or watch for it yourself")
+    return (f"Before {node['id']}: if a file it needs (a checkpoint, its `.sha256`) is not out yet, {hold}. Run `{command} --producer <run id> <file>` once and end the turn "
+            "with `runtime_wait: registered-children`; the runtime wakes you when they are out. Replace `<file>` with "
+            "every file needed together and `<run id>` with the run that makes them; leave `--producer` out when "
+            "you do not know it.")
+
+
 def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
     """One line for a step the owner runs itself (a resource start, a stage it closes): its exact command when this
     route's own context fixes every argument, else what is missing; "" for any other node and a GPU-free host node.
@@ -2216,7 +2243,7 @@ def stage_spec_transaction_prompt(args, route) -> str:
             + _spec_transaction_prompt(route, args.route_file, node["id"], worktree) + "\n")
 
 
-def one_shot_start_prompt(route, output_dir) -> str:
+def one_shot_start_prompt(route, output_dir, route_file) -> str:
     """For an owner that makes the work itself: it has nothing to start, and what the runtime-command limit does
     not cover. ``""`` for any other owner. A light owner that read only the limit looked for a start command in
     its route record, found none and ended BLOCKED without doing the work."""
@@ -2224,11 +2251,12 @@ def one_shot_start_prompt(route, output_dir) -> str:
         return ""
     place = (f"The artifact cycle is already open: artifacts go under `{str(output_dir).rstrip('/')}/` "
              "(artifact_output_dir above), and you begin no cycle. " if output_dir else "")
+    waits = [step for node in route.get("nodes") or () if (step := file_wait_step(route, route_file, node))]
     return ("Your work on this route has already started and this session does it: there is no start command for it, "
             f"and a route record that lists no steps or commands is complete as it is. {place}Runtime commands are "
             "Hearting's own, for registering, recording and launching work; one your owner rules above spell out "
             "counts as printed. Reading, editing, drawing and checking your work are not runtime commands: run what "
-            "the work needs.\n\n")
+            "the work needs.\n\n" + "".join(step + "\n\n" for step in waits))
 
 
 def owner_route_steps_prompt(args, environ) -> str:
@@ -2257,7 +2285,7 @@ def owner_route_steps_prompt(args, environ) -> str:
                 output_dir = resolve_node_scope(route, None, environ, route_file=route_file).output_dir
             except Exception:  # an advisory line never blocks the prompt; unbound is stated, not guessed
                 output_dir = None
-        start = one_shot_start_prompt(route, output_dir)
+        start = one_shot_start_prompt(route, output_dir, route_file)
         if not stages and not transactions:
             return start + maker
         if one_shot_review_route(route):
@@ -2306,7 +2334,12 @@ def owner_route_steps_prompt(args, environ) -> str:
                      "Other stages have their own printed completion command below.")
     lines.append(f"Outputs under {str(output_dir).rstrip('/')}/:" if output_dir else
                  "Outputs (cycle unbound; names are relative to the cycle output directory the runtime binds):")
+    waited = set()
     for number, node in enumerate(order, 1):
+        wait_step = file_wait_step(route, route_file, node)
+        if wait_step and node.get("parallel_group", node["id"]) not in waited:
+            waited.add(node.get("parallel_group", node["id"]))
+            lines.append(wait_step)
         after = [d for d in node.get("depends_on") or [] if d in by_id]
         tags = (" after " + ", ".join(after) if after else "")
         tags += f" (parallel group {node['parallel_group']})" if node.get("parallel_group") else ""
@@ -2376,6 +2409,34 @@ def node_inputs_prompt(route, node_id, output_dir) -> str:
             if isinstance(name, str) and name in produced and "*" not in name
             and not artifact_context.is_semantic_output(name)]
     return ("Inputs from this cycle: " + ", ".join(rows) + "\n") if rows else ""
+
+
+def inherited_run_inputs_prompt(args, route) -> str:
+    """One line for the review of a run its route inherited: the inputs that changed after the run started.
+
+    "" for every other stage, for a run this route started itself, and when nothing changed."""
+    nodes = {n.get("id"): n for n in _route_nodes(route)}
+    node = nodes.get(getattr(args, "route_node", None)) or {}
+    if node.get("kind") != "review-worker" or not str(route.get("reason") or "").startswith("owner-pin-handoff:"):
+        return ""
+    judged = {dep for dep in node.get("depends_on") or [] if (nodes.get(dep) or {}).get("kind") == "resource-runner"}
+    judged |= {row["node_id"] for row in node.get("reused_dependencies") or [] if row.get("resource_execution_identity")}
+    if not judged:
+        return ""
+    found = []
+    try:
+        from capability_route_continuation import _continuation_source_jobs
+        from dispatch_contract_gates import handed_over_runs, launch_input_changes
+        jobs = str(Path(getattr(args, "jobs_path", None) or _continuation_source_jobs(route)).resolve())
+        for _, _, row in handed_over_runs(route, jobs, judged):
+            if (row.get("launch_request") or {}).get("smoke_attestation"):
+                found += [f"{row['run_id']}: `{path}` start sha256 {bound}, now {now}, "
+                          + (f"start-time copy `{copy}`" if copy else "no start-time copy found")
+                          for path, bound, now, copy in launch_input_changes(row)]
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+        found.append(f"the comparison with its start could not be read ({error})")
+    return ("Inputs changed since the inherited run started (judge that run with these differences in view; "
+            "they are neither a pass nor a failure): " + "; ".join(found) + "\n") if found else ""
 
 
 _PLAN_NOT_READ = object()
@@ -3155,6 +3216,7 @@ def assignment_prompt(args, task: str, environ) -> str:
                 f"{plan_leg}"
                 f"{node_scope_prompt(scope, route, route_file)}{reopened_output_prompt(args, route, scope)}"
                 f"{node_inputs_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
+                f"{inherited_run_inputs_prompt(args, route)}"
                 f"{handed_over_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
                 f"{input_sources_prompt(route, getattr(args, 'route_node', None))}"
                 f"{stage_spec_transaction_prompt(args, route)}\n"

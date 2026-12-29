@@ -60,7 +60,7 @@ class Catalog(unittest.TestCase):
             **{"notice.servers." + reason.replace("-", "_"): english for reason, english in peer_servers._WORDS.items()},
         }
         sources = [HERE / name for name in ("dispatch_session_sweep.py", "dispatch_supervision.py",
-                                         "peer-message.py", "peer-steward.py", "peer_servers.py",
+                                         "peer-message.py", "peer-steward.py", "peer_servers.py", "peer_request_cmd.py",
                                          "workflow-supervisor.py")]
         sources.append(ROOT / "hooks/dispatch-owner-rewake.py")
         for path in sources:

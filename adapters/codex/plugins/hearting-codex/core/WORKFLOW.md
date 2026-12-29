@@ -1278,7 +1278,9 @@ completion it also writes `completion-summary.md`, once, beside the owner
 envelope: the intent (§0.4) with any task-bound quotation and, when there is room, the requested
 done line right under it, the result (one leg of a plan says a later leg remains; an unmet item
 reads as failed or unfinished, an unconfirmed one as some done-when items unconfirmed; the last leg
-names how many requested results the plan left outside it), one cost line (time from the route's first
+names how many requested results the plan left outside it), for code work in a project with a shared spec one
+line on that spec (updated or on hold, from its publication; else the worker's own words about it, unjudged; else
+not confirmed, on the route's first close only), one cost line (time from the route's first
 registered attempt to the seal, and the session tokens its owner, workers and
 retries wrote into their own attempt logs, summed; a session that wrote none is
 counted as `unknown`, and one whose started turn or step left no count makes
@@ -1288,7 +1290,8 @@ changed, what was checked, what stayed
 unverified or remains (led by the plan's `later` results, on every leg's summary, and the unmet or unconfirmed `done_when` items read from the items files of the owner report and the verification stage (`qa/test`), where an item the file leaves out or marks `unknown`, or a malformed file, is unconfirmed), for committed code whether an independent review is still called for (passed inside the
 work; not run, up to 50 product lines made on the deep or top tier's own model; otherwise none yet, with the count; after a
 review that passed on the same branch, only the lines changed since it), the
-command that gives this same work a fix, nodes closed without an independent review, and the
+command that gives this same work a fix, nodes closed without an independent review, stages of a
+handed-over run that the record passed at its start stood in for, and the
 artifact path, in the shared UI-text catalog's language (English by default,
 Korean when declared). Section meaning, rather than ordinal numbers, capability
 or filename, determines its summary field. Mixed or unknown headings stay

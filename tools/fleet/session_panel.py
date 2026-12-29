@@ -582,7 +582,8 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None, past=False):
                 continue
         age = when_text(closed_at, now) if past else _request_age(now - (record.get("updated") or now))
         other = record.get("recipient" if side == "out" else "requester") or {}
-        tag = tag_of(other.get("harness"), other.get("session_id"))
+        # (A session on another registered server has its own server's number, `74@server-b`; this one's say nothing of it.)
+        tag = other.get("name") if other.get("server") else tag_of(other.get("harness"), other.get("session_id"))
         who = "[" + str(tag).strip("[]") + "]" if tag else str(other.get("name") or "")
         # The other session as a route's doer reads (`[6c] claude`; 12-01: the panel draws the harness alone, the
         # model and effort stay in the paint): only while it has its Fleet number; its model and effort only
@@ -590,7 +591,7 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None, past=False):
         doer = {}
         if tag and other.get("harness") in ("claude", "codex", "opencode"):
             known = None
-            if doer_of is not None:
+            if doer_of is not None and not other.get("server"):
                 try:
                     known = doer_of(other.get("harness"), other.get("session_id"))
                 except Exception:  # noqa: BLE001 - a display value never costs the row
@@ -2033,6 +2034,8 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         "tab_work", "tab_requests", "tab_records",
         # 12-24: the work tab's headings (what is under no goal, 12-26 the windows that launched work for one in the last day; 12-27 the SAID popup).
         "goal_none", "goal_running", "goal_worked", "said_title", "said_answer",
+        # 12-29: where a goal nobody works on stands, and the one row that counts them.
+        "goal_stalled", "goal_resting", "goal_achieved", "goal_stopped", "goal_folded",
         # 12-07: the steward popup's keys, lines and reasons (its title and buttons are fixed words, as a section's name).
         "popup_steward", "steward_none", "steward_turn_on", "steward_saving", "steward_turning_off", "steward_failed",
         *("steward_" + why for why in ("limited", "target_gone", "not_on", "not_watched", "not_released", "not_off",

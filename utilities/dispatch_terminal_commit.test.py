@@ -3775,6 +3775,32 @@ class LegItemsInSealedSummaryTest(unittest.TestCase):
                 self.assertIn("결과: 완료", text)
                 self.assertNotIn("미충족", text)
 
+    def test_the_sealed_summary_says_how_code_work_stands_to_the_shared_spec(self):
+        Path(self.request.route_file).with_name("route.outcome.json").write_text(json.dumps({"head_commit": "b" * 40}))
+        def seal(name, report="## 바뀐 것\n- 화면\n", publication=None):
+            if report:
+                self.report.write_text(report, encoding="utf-8")
+            slot = self.root / "slots" / name                         # one route's closes lie side by side
+            slot.mkdir(parents=True)
+            T._seal_completion_summary(self.request, self.route, report and self.report, slot, publication=publication)
+            return (slot / "completion-summary.md").read_text(encoding="utf-8")
+        reference = self.root / "shared/spec/ref_1/reference.json"
+        reference.parent.mkdir(parents=True)
+        reference.write_text("{}")
+        self.assertIn("명세: 확인 안 됨", seal("first"))
+        self.assertNotIn("명세:", seal("second"))                       # said once for this route
+        self.assertIn("명세: 안 바꿈 — 작업자의 말: 「결함 수정」", seal("third", "- spec-significance: 결함 수정\n"))
+        # A report that names a carrier marker in that line still has its sealed summary read back whole.
+        import work_intent
+        with mock.patch.object(T, "terminal_slot", return_value=self.root / "slots/marker"):
+            text = seal("marker", "- spec-significance: PRD uses HEARTING_RECEIPT_V1 as a wire format.\nPRD는 고치지 않았다.\n")
+            Path(self.request.route_file).write_text(json.dumps(self.route), encoding="utf-8")
+            self.assertEqual(work_intent.sealed_summary({"route_file": self.request.route_file}, "att-owner"), text.strip())
+        self.assertIn("명세: 안 바꿈 — 작업자의 말: 「PRD는 고치지 않았다.」", text)
+        # A close without a report keeps its summary, and still names a publication that did not happen.
+        self.assertIn("명세: 보류 — 게시 안 됨: x", seal("fourth", None, {"status": "pending", "detail": "x"}))
+        self.assertNotIn("명세:", seal("fifth", None))
+
     def test_an_unreadable_items_reading_leaves_the_summary_unchanged_and_never_fails_the_commit(self):
         self.slot = self.root / "broken"
         self.slot.mkdir()

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -148,6 +149,14 @@ class WrappedForegroundTest(unittest.TestCase):
             self.gone = True
         return True
 
+    def install_an_update(self):
+        """A release was installed: another host draws the window, around the same agent, shell and session."""
+        child = subprocess.Popen([sys.executable, "-c", "import sys;sys.stdin.buffer.read()"], stdin=subprocess.PIPE)
+        self.children.append(child)
+        host = session_shell.process(child.pid)
+        session_shell.binding_path(self.harness, self.host["pid"]).unlink()
+        self.publish(self.harness, incarnation="b" * 32, host_pid=host["pid"], host_start=host["start"])
+
     def retire(self, request=None, *, target=None):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             rc = peer.cmd_retire(SimpleNamespace(target=target or self.pane, _resume_request_id=request))
@@ -209,6 +218,50 @@ class WrappedForegroundTest(unittest.TestCase):
                 self.assertEqual(found, successor)
                 self.assertEqual(self.actions, [])
 
+    def test_a_window_waiting_to_close_still_closes_after_an_update(self):
+        # 12-29: a release was installed while an old window waited to close; its new host read as another window for good.
+        for harness in ("claude", "codex"):
+            with self.subTest(harness=harness):
+                self.select(harness)
+                self.screen_reason = "draft"
+                _rc, output = self.retire()
+                self.assertIn("reason=draft", output)
+                self.install_an_update()
+                self.screen_reason = None
+                duty, = self.store.list()
+                _rc, output = self.retire(duty["id"])
+                self.assertIn("retired=true reason=normal-exit", output)
+                self.assertEqual(self.actions[-1], ("close", self.pane))
+
+    def test_another_session_in_the_window_after_an_update_is_not_closed(self):
+        self.select("claude")
+        self.screen_reason = "draft"
+        self.retire()
+        self.install_an_update()
+        self.screen_reason = None
+        duty, = self.store.list()
+        booked = duty["intent"]["identity"]["foreground"]
+        moved = {**booked, "attachment": {**booked["attachment"], "sid": "another-session"}}
+        with mock.patch.object(peer, "_retire_foreground", return_value=moved):
+            _rc, output = self.retire(duty["id"])
+        self.assertIn("reason=foreground-changed", output)
+        self.assertEqual(self.actions, [])
+
+    def test_a_receiver_accepts_after_an_update(self):
+        for harness in ("claude", "codex"):
+            with self.subTest(harness=harness):
+                self.select(harness)
+                foreground = peer._retire_foreground(self.pane, harness, strict=False)
+                successor = peer._retire_request_identity(self.ident, foreground)
+                self.install_an_update()
+                row = {"to": {"harness": harness, "session_id": self.sid}}
+                seat = tidy.Seat("pane", "fixture-seat", self.pane, harness, "")
+                with mock.patch.object(tidy_runner, "_handoff_context",
+                        return_value=({}, {}, successor, {}, {})):
+                    _context, found = tidy_runner.validate_handoff_receiver(
+                        row, (seat, harness, self.sid), steward=peer)
+                self.assertEqual(found, successor)
+
     def test_current_sid_change_after_booking_prevents_exit(self):
         for harness in ("claude", "codex"):
             with self.subTest(harness=harness):
@@ -259,7 +312,7 @@ class WrappedForegroundTest(unittest.TestCase):
         messages = peer.peer_message
         source = tidy.session_seat(tidy._pane_seat_of(self.pane), "claude", self.sid)
         with contextlib.ExitStack() as scope:
-            card = tidy.write_session_card(source, "claude", self.sid, body, capture=scope if named else None)
+            card = tidy.write_session_card(source, "claude", self.sid, body, capture=scope)
             foreground = peer._retire_foreground(self.pane, "claude", strict=False)
             predecessor = peer._retire_request_identity(self.ident, foreground)
             successor = {"harness": "codex", "session_id": "next-session", "pane": "w2:pNext",
@@ -269,13 +322,12 @@ class WrappedForegroundTest(unittest.TestCase):
             text, ref = messages.prepare_peer_message(card["body"], predecessor, successor, defer=True,
                 handoff={"target": self.pane, "predecessor": predecessor,
                          "successor": dict(successor, foreground=next_foreground),
-                         "same_seat": not named,
-                         **({"capture": card["_handoff_capture"]} if named else {}),
+                         "same_seat": not named, "capture": card["_handoff_capture"],
+                         "card_at": tidy.card_covers_until(card),
                          "requester": {key: successor[key] for key in ("harness", "session_id", "pane", "server")},
                          "source_seat": dict(source.as_dict(), session={"harness": "claude", "sid": self.sid}),
                          "prompt_seq": card["prompt_seq"]})
-            if named:
-                tidy.retain_handoff_capture(source, card["_handoff_capture"], ref)
+            tidy.retain_handoff_capture(source, card["_handoff_capture"], ref)
         messages.receive_peer_message(text, successor)
         with mock.patch.object(peer, "_prompt_current_candidate", return_value=(
                  {"_pane_info": {}, "_identity": successor, "session_id": "next-session"}, None)), \
@@ -312,6 +364,236 @@ class WrappedForegroundTest(unittest.TestCase):
         self.assertEqual(self.actions, [("send-text", "/exit"), ("send-keys", "enter"), ("close", self.pane)])
         duty, = self.store.list(kinds={"retire"}, states={"pending", "complete"})
         self.assertEqual((duty["id"], duty["state"], duty["result"]), (duty_id, "complete", "normal-exit"))
+
+    def told_by(self, source, sender, words, *, mid_turn=False):
+        """A message of another session's after this window's card: its prompt, or read between two of its tools."""
+        messages = peer.peer_message
+        text, _ref = messages.prepare_peer_message(words, sender, {"harness": "claude", "session_id": self.sid}, defer=True)
+        messages.receive_peer_message(text, {"harness": "claude", "session_id": self.sid})
+        if not mid_turn:
+            self.prompt_from_peer(source, text)
+        return text
+
+    def prompt_from_peer(self, source, text):
+        now = tidy.now_epoch()
+        seq = tidy.bump_prompt_seq(source, "claude", self.sid, now)
+        origin = peer.peer_message.prompt_origin(text, "claude", self.sid)
+        self.assertTrue(tidy.record_prompt_origin(source, "claude", self.sid, seq, origin))
+        tidy.mark_prompt_source(source, "claude", self.sid, seq, "peer")
+        tidy.record_prompt_display(source, "claude", self.sid, seq, text, now)
+
+    def test_what_the_successor_wrote_to_the_old_window_does_not_keep_it_open(self):
+        # 12-29: a successor answered "taken over" beside the reply its acceptance sends; the old window never closed.
+        row, source = self.accept_card("card before exit")
+        successor = {"harness": "codex", "session_id": "next-session"}
+        self.told_by(source, successor, "taken over")
+        reply = peer.peer_message._read_pending(row["acceptance"]["reply_ref"])
+        peer.peer_message.receive_peer_message(reply["text"], row["from"])
+        self.prompt_from_peer(source, reply["text"])
+        self.told_by(source, successor, "which branch was it?")
+        _rc, output = self.retire(row["acceptance"]["retire_id"])
+        self.assertIn("retired=true reason=normal-exit", output)
+
+    def test_an_update_after_the_card_does_not_keep_the_old_window_open(self):
+        row, _source = self.accept_card("card before exit")
+        self.install_an_update()
+        _rc, output = self.retire(row["acceptance"]["retire_id"])
+        self.assertIn("retired=true reason=normal-exit", output)
+
+    SUCCESSOR = {"harness": "codex", "session_id": "next-session"}
+    THIRD = {"harness": "codex", "session_id": "third-session"}
+
+    def closes_after_the_list(self, row, wanted):
+        """The successor gets exactly the ``wanted`` originals; the old window closes once it has them, not before."""
+        duty_id = row["acceptance"]["retire_id"]
+        self.assertIn("retired=false reason=handoff-context-carrying", self.retire(duty_id)[1])
+        self.assertEqual(self.actions, [])
+        accepted = self.observe_acceptance(row)
+        self.assertEqual((accepted["retire_reason"], accepted["settled"]), ("handoff-context-carrying", False))
+        update = accepted["captured_update"]
+        message = peer.peer_message._read_pending(update["ref"])
+        self.assertEqual(message["to"]["session_id"], "next-session")
+        directory = tidy.handoff_capture_path(tidy.seat_from_dict(row["handoff"]["source_seat"]), row["handoff"]["capture"])
+        listed = json.loads((directory / f"manifest-{update['digest']}.json").read_text())["inputs"]
+        self.assertEqual([Path(item["path"]).read_text() for item in listed], wanted)
+        self.receive_capture(message)
+        self.assertNotIn("retire_reason", self.observe_acceptance(row))
+        return duty_id
+
+    def closed(self, row, duty_id):
+        self.assertIn("retired=true reason=normal-exit", self.retire(duty_id)[1])
+        self.assertEqual(self.actions.count(("close", self.pane)), 1)
+        self.gone = True
+        self.assertTrue(self.observe_acceptance(row)["settled"])
+
+    def test_what_other_sessions_wrote_after_the_card_goes_to_the_successor_and_the_old_window_closes(self):
+        # As prompts of its own, and read between two tools: neither handoff may lose one or stay open for it.
+        for named in (False, True):
+            for mid_turn in (False, True):
+                with self.subTest(named=named, mid_turn=mid_turn):
+                    self.select("claude")
+                    mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+                    row, source = self.accept_card(f"card {named} {mid_turn}", named=named)
+                    before = tidy.read_prompt_seq(source)
+                    self.told_by(source, self.SUCCESSOR, "taken over", mid_turn=mid_turn)
+                    same_id = {"harness": "claude", "session_id": "next-session"}  # another harness: not the successor
+                    wanted = [self.told_by(source, sender, words + "\nits second line", mid_turn=mid_turn)
+                              for sender, words in ((self.THIRD, "please also stop the export"), (same_id, "done here"))]
+                    self.assertEqual(tidy.read_prompt_seq(source), before + (0 if mid_turn else 3))
+                    self.closed(row, self.closes_after_the_list(row, wanted))
+
+    def test_a_message_that_arrives_just_before_the_exit_gets_a_list_of_its_own(self):
+        for named in (False, True):
+            with self.subTest(named=named):
+                self.select("claude")
+                mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+                row, source = self.accept_card(f"card {named}", named=named)
+                first = self.told_by(source, self.THIRD, "first")
+                duty_id = self.closes_after_the_list(row, [first])
+                late = []
+
+                def arrives():
+                    self.before_ready = lambda: None
+                    late.append(self.told_by(source, self.THIRD, "second", mid_turn=True))
+                self.before_ready = arrives
+                self.assertIn("retired=false reason=handoff-context-carrying", self.retire(duty_id)[1])
+                self.assertEqual(self.actions, [])
+                self.closed(row, self.closes_after_the_list(row, [first, *late]))
+
+    def test_more_messages_than_the_recent_ones_kept_all_go_on_in_the_order_they_came(self):
+        mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+        row, source = self.accept_card("card of a session that leads many")
+        note = "<task-notification><summary>notice</summary>its details</task-notification>"
+        wanted = []
+        for number in range(12):
+            wanted.append(self.told_by(source, self.THIRD, f"report {number}", mid_turn=number % 3 != 0))
+            if number % 4 == 0:
+                self.prompt_hook(source, note)
+                wanted.append(note)
+        self.closed(row, self.closes_after_the_list(row, wanted))
+
+    def test_a_message_the_card_already_knew_is_not_listed(self):
+        source = tidy.session_seat(tidy._pane_seat_of(self.pane), "claude", self.sid)
+        self.told_by(source, self.THIRD, "known", mid_turn=True)
+        row, _source = self.accept_card("card written after it")
+        self.assertIn("retired=true reason=normal-exit", self.retire(row["acceptance"]["retire_id"])[1])
+
+    def test_a_runtime_notice_read_between_two_tools_goes_on_too(self):
+        mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+        row, _source = self.accept_card("card")
+        notice = "[notice] the export route finished"
+        tidy.keep_received_original("claude", self.sid, notice, {"kind": "runtime-completion", "transfer_ref": "a" * 32},
+                                    tidy.now_epoch(), read_payload=lambda _ref: None)
+        self.closed(row, self.closes_after_the_list(row, [notice]))
+
+    def test_an_original_that_could_not_be_saved_or_is_gone_keeps_the_old_window_open_and_says_so(self):
+        for named in (False, True):
+            for lost, reason in (("unsaved", "handoff-context-input-unobserved"),
+                                 ("deleted", "handoff-context-history-pending"),
+                                 ("changed", "handoff-context-original-changed")):
+                with self.subTest(named=named, lost=lost):
+                    self.select("claude")
+                    mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+                    row, source = self.accept_card(f"card {named} {lost}", named=named)
+                    with (mock.patch.object(tidy, "_publish_handoff_original", side_effect=OSError("disk full"))
+                          if lost == "unsaved" else contextlib.nullcontext()):
+                        self.told_by(source, self.THIRD, f"words {named} {lost}", mid_turn=True)
+                    directory = tidy.handoff_capture_path(source, row["handoff"]["capture"])
+                    original = next((path for path in directory.glob("received-*.txt")
+                                     if f"words {named} {lost}" in path.read_text()), None)
+                    self.assertEqual(original is None, lost == "unsaved")
+                    if lost == "deleted":
+                        original.unlink()
+                    elif lost == "changed":
+                        original.write_text("other words")
+                    current = self.observe_acceptance(row)
+                    self.assertEqual(current.get("retire_reason"), reason, current)
+                    self.assertEqual((current["retire_reason"], set(current["context_wait"][reason])),
+                                     (reason, {"source", "successor"}))
+                    self.assertIn(f"retired=false reason={reason}", self.retire(row["acceptance"]["retire_id"])[1])
+                    self.assertEqual(self.actions, [])
+                    tidy._stop_handoff_capture(source, directory)  # the next case is another handoff
+
+    def as_the_last_version_left_it(self, row, source):
+        """Accepted, its exit booked and its acceptance over: no capture, no card time, settled at once."""
+        tidy._stop_handoff_capture(source, tidy.handoff_capture_path(source, row["handoff"].pop("capture")))
+        row["handoff"].pop("card_at")
+        row["acceptance"]["settled"] = True
+        transfer = peer.peer_message._transfer_path(row["ref"])
+        sealed = json.loads(transfer.read_text())
+        if "handoff" in sealed:
+            transfer.write_text(json.dumps(dict(sealed, handoff=row["handoff"])))
+        peer.peer_message._save_pending(row)
+        self.store.update(peer._message_obligation_id(row["ref"] + "-accept"), state="complete", result="accepted",
+                          delivery="scheduled", cleanup="complete")
+
+    def runner_started(self):
+        """The first pass of a new runner process over the acceptances that were over already."""
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(sys.modules, {peer.__name__: peer}):
+            for duty in peer._settled_handoff_acceptance_duties(self.store):
+                peer._resume_message_obligation(duty, self.store)
+
+    def test_an_exit_the_last_version_booked_closes_after_what_its_window_got_meanwhile(self):
+        for case in ("nothing", "successor", "successor mid-turn", "others", "others mid-turn"):
+            for restarts in (0, 1, 2):
+                with self.subTest(case=case, restarts=restarts):
+                    self.select("claude")
+                    mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+                    row, source = self.accept_card(f"card {case} {restarts}")
+                    self.as_the_last_version_left_it(row, source)
+                    duty_id, mid_turn = row["acceptance"]["retire_id"], case.endswith("mid-turn")
+                    for _ in range(restarts):
+                        self.runner_started()
+                    if case.startswith("successor"):
+                        self.told_by(source, self.SUCCESSOR, "taken over", mid_turn=mid_turn)
+                    if case.startswith("others"):
+                        text = self.told_by(source, self.THIRD, "please also stop the export", mid_turn=mid_turn)
+                        self.assertIn("retired=false reason=handoff-context-carrying", self.retire(duty_id)[1])
+                        self.assertEqual(self.actions, [])
+                        self.runner_started()
+                        accepted = peer.peer_message._read_pending(row["ref"])["acceptance"]
+                        message = peer.peer_message._read_pending(accepted["captured_update"]["ref"])
+                        manifest = tidy.handoff_capture_path(source, accepted["capture"]) \
+                            / f"manifest-{accepted['captured_update']['digest']}.json"
+                        listed = json.loads(manifest.read_text())["inputs"]
+                        self.assertEqual([Path(item["path"]).read_text() for item in listed], [text])
+                        self.receive_capture(message)
+                    self.assertIn("retired=true reason=normal-exit", self.retire(duty_id)[1])
+                    self.gone = True
+                    self.runner_started()
+                    self.assertTrue(peer.peer_message._read_pending(row["ref"])["acceptance"]["settled"])
+
+    def test_the_person_typing_after_the_last_version_booked_the_exit_still_keeps_the_window_open(self):
+        mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+        row, source = self.accept_card("card")
+        self.as_the_last_version_left_it(row, source)
+        self.record_new_source_input(source)
+        for _ in range(2):
+            self.runner_started()
+            self.assertIn("retired=false reason=handoff-context-new-input", self.retire(row["acceptance"]["retire_id"])[1])
+        self.assertEqual(self.actions, [])
+
+    def test_a_same_seat_card_sent_before_captures_uses_what_its_session_still_has(self):
+        for words in ([], ["please also stop the export"]):
+            with self.subTest(words=words):
+                self.select("claude")
+                mock.patch.object(peer, "_schedule_message_obligation", REAL_SCHEDULE_MESSAGE).start()
+                row, source = self.accept_card(f"card of the last version {len(words)}")
+                tidy._stop_handoff_capture(source, tidy.handoff_capture_path(source, row["handoff"].pop("capture")))
+                row["handoff"].pop("card_at")
+                transfer = peer.peer_message._transfer_path(row["ref"])
+                sealed = json.loads(transfer.read_text())
+                if "handoff" in sealed:
+                    transfer.write_text(json.dumps(dict(sealed, handoff=row["handoff"])))
+                peer.peer_message._save_pending(row)
+                self.told_by(source, self.SUCCESSOR, "taken over")
+                wanted = [self.told_by(source, self.THIRD, text) for text in words]
+                accepted = self.observe_acceptance(row)
+                self.assertEqual(accepted.get("capture"), row["ref"] if wanted else None)
+                if wanted:
+                    row["handoff"]["capture"] = accepted["capture"]
+                    self.closes_after_the_list(row, wanted)
+                self.assertIn("retired=true reason=normal-exit", self.retire(row["acceptance"]["retire_id"])[1])
 
     def test_new_source_input_after_acceptance_requires_a_current_card_before_exit(self):
         row, source = self.accept_card("first card")
@@ -848,7 +1130,7 @@ class WrappedForegroundTest(unittest.TestCase):
                 self.assertEqual(seen[:2], ["", ""])
                 host.assert_not_called()
                 self.assertEqual(self.actions, [])
-                self.assertIn("retired=false reason=handoff-context-new-card", output)
+                self.assertIn("retired=false reason=handoff-context-carrying", output)
 
     def test_both_exit_transports_hold_the_existing_card_writer_lock(self):
         for wrapped in (True, False):

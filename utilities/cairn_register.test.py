@@ -23,12 +23,15 @@ its own case.
 """
 import contextlib
 import hashlib
+import io
 import json
 import re
 import signal
+import shlex
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -147,11 +150,23 @@ def stored():
         if not seen:
             reply(4, ok=False, status='rejected', reason='registration-not-found')
         reply(0, ok=True, status='stored', registration_id=rid, sequence=seen['sequence'])
+    if args[1] == 'origin':     # a repository is added to a receipt that has only a project's name, and never replaced
+        if not seen:
+            reply(4, ok=False, status='rejected', reason='registration-not-found')
+        if list(req['origin']) != ['repository_id']:
+            reply(4, ok=False, status='rejected', reason='request-origin')
+        same = seen['repository'] == req['origin']['repository_id']
+        if not same and (seen['repository'] or not seen['project'].startswith('proj_')):
+            reply(4, ok=False, status='rejected', reason='origin-conflict')
+        seen['repository'] = req['origin']['repository_id']
+        json.dump(db, open(db_path, 'w'))
+        reply(0, ok=True, status='duplicate' if same else 'stored', registration_id=rid, sequence=seen['sequence'])
     if seen and seen['sha'] != sha:
         reply(4, ok=False, status='rejected', registration_id=rid, reason='the same registration with other content')
     if seen:
         reply(0, ok=True, status='duplicate', registration_id=rid, sequence=seen['sequence'])
-    db['seen'][rid] = {'sha': sha, 'sequence': db['next']}
+    db['seen'][rid] = {'sha': sha, 'sequence': db['next'], 'project': (req.get('project') or {}).get('id', ''),
+                       'repository': (req.get('origin') or {}).get('repository_id')}
     db['next'] += 1
     os.makedirs(root, exist_ok=True)
     json.dump(db, open(db_path, 'w'))
@@ -326,6 +341,13 @@ class CairnRegisterTests(unittest.TestCase):
         """The real command, started and left running (its output is read with `communicate`)."""
         return subprocess.Popen([sys.executable, '-c', LAUNCH, str(HERE), '8', '20', disk, *args], cwd=self.base,
                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def blocks(self, out: str) -> tuple[list[str], list[str]]:
+        """(the lines not for the person, the lines given to them) of one run's output."""
+        lines = out.splitlines()
+        self.assertIn(lines[0], ('Not for the person (for the agent):', '사용자에게 건네지 않는 줄 (에이전트 확인용):'), out)
+        at = next(i for i, x in enumerate(lines) if x.startswith(('Lines for the person', '사용자에게 건넬 줄')))
+        return lines[:at], lines[at + 1:]
 
     def json_show(self, page=None, *args, **kw) -> dict:
         done = self.run_show(str((page or self.page_dir) / 'index.html'), '--json', *args, **kw)
@@ -682,13 +704,15 @@ class FlowTests(CairnRegisterTests):
         again = self.show_page()
         bundle = self.bundle()
         self.assertEqual(again.stdout.splitlines(), [
+            'Not for the person (for the agent):',
             f"{bundle['name']} [{bundle['id']}]: 4 files, {D._size(bundle['bytes'])}",
             "  Server self-check: 4/4 files served (the command's own requests, not the person's)",
             '  Browser: no request from the person yet',
             f"  Already received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence {record['sequence']})",
             '  State: handed over, not yet confirmed',
-            f"Give the person the lines above as they are. `hearting show --status {bundle['id']}` later says "
-            'whether their browser opened the page.',
+            'Lines for the person — pass on only what follows, as is (`hearting show --status '
+            f"{bundle['id']}` later says whether their browser opened the page):",
+            '  “실용신안 명세서 v1” (v1) in Cairn artifacts',
         ])
         self.assertEqual(self.rec()['tries'], 1)
         if not self.real:
@@ -884,7 +908,9 @@ class WaitingTests(CairnRegisterTests):
         own = '  Received by the Cairn server — Another page · v1 (sequence 1)'
         earlier = f'  {self.page_name()} · v1 — received (sequence 2)'      # apart, named, after the page's block
         self.assertLess(lines.index(own), lines.index('1 Cairn registration that was waiting from before:'))
-        self.assertEqual(lines[-1], earlier)
+        rest, person = self.blocks(done.stdout)
+        self.assertEqual(rest[-1], earlier)
+        self.assertEqual(person, ['  “Another page” (v1) in Cairn artifacts, under ‘건넨 것’ (handed over)'])
         self.assertEqual(json.loads(self.record_file(rid).read_text())['state'], 'accepted')
         self.assertEqual(self.pending(), [])
 
@@ -990,7 +1016,7 @@ class StateTests(CairnRegisterTests):
         self.set_modes('stored')
         status = self.run_show('--status')
         self.assertEqual(status.returncode, 0)
-        self.assertEqual(status.stdout.splitlines()[-1], '1 Cairn record or waiting copy could not be read or written '
+        self.assertEqual(self.blocks(status.stdout)[0][-1], '1 Cairn record or waiting copy could not be read or written '
                          'now; left as it is and read again at the next `hearting show`')     # its own line, no group
         self.assertNotIn('waiting from before', status.stdout)
         self.assertIn('Cairn registration waiting — the registration record could not be read or written', status.stdout)
@@ -1104,8 +1130,8 @@ class StateTests(CairnRegisterTests):
                          ('2026-12-16T05:46:40.000Z', '2026-12-16T05:46:40.001Z'))
         self.assertEqual(calls[2]['revision'], calls[0]['revision'])
         self.assertIn('  Received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 1)', done.stdout.splitlines())
-        self.assertEqual(done.stdout.splitlines()[-2:], ['1 Cairn registration that was waiting from before:',
-                                                         f'  {self.page_name()} · v1 — received (sequence 2)'])
+        self.assertEqual(self.blocks(done.stdout)[0][-2:], ['1 Cairn registration that was waiting from before:',
+                                                            f'  {self.page_name()} · v1 — received (sequence 2)'])
 
     def test_received_stays_received_and_refused_stays_until_handed_over_again(self):
         self.set_cairn()
@@ -2008,10 +2034,10 @@ class EarlierRegistrationTests(CairnRegisterTests):
     DETAIL = '열람에 필요한 파일 ‘figures/x.png’을 추가하거나 참조 경로를 고쳐 주세요.'
 
     def block(self, out: str) -> list[str]:
-        """The page's own block: from its head to the 'give the links' line."""
+        """The page's own block: its head and the indented lines under it."""
         lines = out.splitlines()
-        start = next(i for i, x in enumerate(lines) if x and not x.startswith((' ', 'Preview', '미리보기')))
-        end = next(i for i, x in enumerate(lines) if x.startswith(('Give the person', '위 줄을')))
+        start = next(i for i, x in enumerate(lines) if re.match(r'\S.* \[\w{8}\]: ', x))
+        end = next((i for i in range(start + 1, len(lines)) if not lines[i].startswith('  ')), len(lines))
         return lines[start:end]
 
     def test_another_pages_refusal_comes_after_the_links_naming_that_page(self):
@@ -2023,7 +2049,7 @@ class EarlierRegistrationTests(CairnRegisterTests):
         done = self.show_page()
         own = self.block(done.stdout)
         self.assertEqual([x for x in own if 'Cairn' in x], ['  Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)'])
-        self.assertEqual(done.stdout.splitlines()[-2:], [
+        self.assertEqual(self.blocks(done.stdout)[0][-2:], [
             '1 Cairn registration that was waiting from before:',
             f'  {self.page_name(other)} · v1 — refused: {self.DETAIL} Fix that page, then hand it over again to register '
             'it (reading-file-unavailable)'])
@@ -2033,7 +2059,7 @@ class EarlierRegistrationTests(CairnRegisterTests):
         third = self.make_page(self.reports / 'research' / 'third', 'Third page', 't')
         self.show_page(third)
         self.set_modes('stored')
-        ko = self.run_show('--status', extra={'FLEET_NOW_LANG': 'ko'}).stdout.splitlines()
+        ko = self.blocks(self.run_show('--status', extra={'FLEET_NOW_LANG': 'ko'}).stdout)[0]
         self.assertEqual(ko[-2:], ['앞서 대기하던 케언 등록 1건:', f'  {self.page_name(third)} · v1 — 접수됨(순번 2)'])
         self.assertIn(f'  케언 등록 거절(v1) — {self.DETAIL} 고친 뒤 이 페이지를 다시 건네면 등록됩니다 (reading-file-unavailable)',
                       ko[:-2])
@@ -2060,10 +2086,11 @@ class EarlierRegistrationTests(CairnRegisterTests):
         self.set_modes('stored error')
         done = self.show_page().stdout
         self.assertIn('  Received by the Cairn server — 실용신안 명세서 v4 · v4 (sequence 2)', self.block(done))
-        self.assertEqual(done.splitlines()[-2:], [
+        rest = self.blocks(done)[0]
+        self.assertEqual(rest[-2:], [
             '1 Cairn registration that was waiting from before:',
             f'  {name} · v3 — still waiting: the registration command failed. Tried again at the next `hearting show`'])
-        self.assertNotIn('this page', '\n'.join(done.splitlines()[-2:]))
+        self.assertNotIn('this page', '\n'.join(rest[-2:]))
 
     def test_two_pages_shown_alike_are_told_apart_by_their_versions(self):
         turn = C.Turn(self.show_state(), D._translator())
@@ -2280,7 +2307,9 @@ class PointerSideNoteTests(CairnRegisterTests):
                     pointer.chmod(0)
                     self.addCleanup(lambda p=pointer: p.exists() and p.chmod(0o600))
                 status = self.run_show('--status', str(page / 'index.html')).stdout
-                self.assertEqual(self.own_lines(status), [])        # as with no pointer: nothing promised
+                rest, person = self.blocks(status)
+                self.assertEqual(self.own_lines('\n'.join(rest)), [])      # as with no pointer: nothing promised
+                self.assertEqual(person, ['  No Cairn registration is recorded for it'])
                 for words in ('Tried again', 'Hand this page over again', 'hand it over again', 'deferred'):
                     self.assertNotIn(words, status)
                 self.make_page(page, f'Page {case} two', 'two')
@@ -2324,6 +2353,154 @@ class PointerSideNoteTests(CairnRegisterTests):
         self.assertNotIn('not noted here', status)
 
 
+class PersonLinesTests(CairnRegisterTests):
+    """The last block is all the person is given: a received page's title as Cairn shows it, else why not and its link."""
+
+    LAPTOP = {'ssh_host': 'laptop', 'dir': '~/agent_delivery'}
+
+    def setUp(self):
+        super().setUp()
+        self.set_show(laptop=self.LAPTOP)
+        self.set_cairn(laptop_copy='keep')      # a laptop link and a list exist, and are still not the person's
+
+    def page(self, title: str, folder: str = 'zz-folder') -> Path:
+        return self.make_page(self.reports / 'research' / folder / title.lower(), title, title)
+
+    def person(self, *args, **kw) -> list[str]:
+        done = self.run_show(*args, **kw)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return self.blocks(done.stdout)[1]
+
+    def no_place_of_files(self, lines: list[str]):
+        said = '\n'.join(lines)
+        for word in ('file://', 'http://', 'https://', '/', str(self.base), 'zz-folder', 'agent_delivery', 'Link', '링크'):
+            self.assertNotIn(word, said)
+
+    def test_a_received_page_is_given_by_its_title_alone(self):
+        for lang, lines in (('en', ('“{}” (v1) in Cairn artifacts, under ‘건넨 것’ (handed over)',
+                                    '“{}” (v1) in Cairn artifacts, under ‘지금 볼 것’ (to look at now)',
+                                    '“{}” (v1) in Cairn artifacts')),
+                            ('ko', ('케언 산출물의 ‘건넨 것’에 있는 「{}」 (v1)', '케언 산출물의 ‘지금 볼 것’에 있는 「{}」 (v1)',
+                                    '케언 산출물에 있는 「{}」 (v1)'))):
+            handed, now, there = (lambda title, form=form: ['  ' + form.format(title)] for form in lines)
+            said = {'extra': {'FLEET_NOW_LANG': lang}}
+            # A new result with no word of why stands under its day; a request or a reason puts it on top.
+            for case, flags, form in (('Plain', (), handed), ('Asked', ('--ask', 'review'), now),
+                                      ('Reasoned', ('--reason', 'look at table 2'), now)):
+                with self.subTest(lang=lang, case=case):
+                    title = f'{case}-{lang}'
+                    path = str(self.page(title) / 'index.html')
+                    done = self.run_show(path, *flags, **said)
+                    rest, person = self.blocks(done.stdout)
+                    self.assertEqual(person, form(title))
+                    self.no_place_of_files(person)
+                    self.assertTrue(any('file://' in line for line in rest), done.stdout)     # the agent still sees it
+                    again = self.person(path, *flags, **said)
+                    status = self.person('--status', path, **said)
+                    self.assertEqual((again, status), (there(title), there(title)))
+                    data = json.loads(self.run_show(path, *flags, '--json', **said).stdout)
+                    self.assertEqual(data['for_person'], [line.strip() for line in there(title)])
+                    self.assertNotIn('link', data['bundle'])
+                    self.no_place_of_files(data['for_person'])
+
+    def test_a_page_cairn_does_not_have_is_given_the_reason_and_its_link(self):
+        for number, (modes, words) in enumerate((('error', 'Cairn registration waiting (v1)'),
+                                                 ('rejected-plain', 'Cairn registration refused (v1)'))):
+            with self.subTest(words):
+                self.set_modes(modes)
+                why, link = self.person(str(self.page(f'Kept-{number}') / 'index.html'))
+                self.assertTrue(why.startswith('  ' + words), why)
+                self.assertTrue(link.startswith('  Link (laptop file): file://'), link)
+        self.set_modes('error')
+        self.set_cairn()        # Cairn alone brings files: there is no link to give
+        [why] = self.person(str(self.page('Alone') / 'index.html'))
+        self.assertTrue(why.startswith('  Cairn registration waiting (v1)'), why)
+        self.set_cairn(json.dumps({'schema_version': 1, 'cli_path': self.cli, 'laptop_copy': 'keep'}))
+        why, link = self.person(str(self.page('Unusable') / 'index.html'))
+        self.assertIn('Cairn setting error — "server_root" is missing', why)
+        self.assertTrue(link.startswith('  Link (laptop file): file://'), link)
+        (self.config / 'hearting' / 'cairn-register.json').unlink()      # no Cairn here: the link line, as before
+        done = self.run_show(str(self.page('Without') / 'index.html'))
+        rest, person = self.blocks(done.stdout)
+        self.assertEqual(person, [line for line in rest if line.startswith('  Link')])
+        self.assertEqual(len(person), 1, done.stdout)
+
+    def test_what_changes_what_the_person_sees_stays_in_their_lines(self):
+        path = str(self.page('Kept') / 'index.html')
+        self.person(path)
+        [line] = self.person(path, '--reason', 'look again')
+        self.assertEqual(line, '  “Kept” (v1) in Cairn artifacts · not taken in (reason): the request first sent stands')
+        setting = self.config / 'hearting' / 'cairn-register.json'
+        text = setting.read_text()
+        setting.unlink()
+        self.person(path)           # handed over where nothing registers it
+        setting.write_text(text)
+        line, stale = self.person('--status', path)
+        self.assertTrue(line.startswith('  “Kept” (v1) in Cairn artifacts'), line)
+        self.assertTrue(stale.startswith("  The page's last hand-over is not noted here"), stale)
+
+    def test_status_of_several_pages_names_the_page_wherever_a_line_does_not(self):
+        received, waiting = self.page('Received'), self.page('Waiting')
+        self.person(str(received / 'index.html'))
+        self.set_modes('error')
+        self.person(str(waiting / 'index.html'))
+        name = 'Waiting'     # its title: several pages can share the name `index`
+        done = self.run_show('--status')
+        why, link, line = self.blocks(done.stdout)[1]
+        self.assertTrue(why.startswith(f'  {name}: Cairn registration waiting (v1)'), why)
+        self.assertTrue(link.startswith(f'  {name}: Link (laptop file): file://'), link)
+        self.assertEqual(line, '  “Received” (v1) in Cairn artifacts')
+        data = json.loads(self.run_show('--status', '--json').stdout)
+        self.assertEqual(data['for_person'], [x.strip() for x in (why, link, line)])
+
+    def test_the_section_follows_the_day_it_was_handed(self):
+        path = self.page('Late')
+        self.person(str(path / 'index.html'), '--ask', 'approve')
+        with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state)}):
+            turn = C.Turn(self.show_state())
+            record = self.rec(path)
+            info = {'artifact_id': record['artifact_id'], 'registration_id': record['registration_id']}
+            self.assertEqual(turn._section(info), 'now')
+            later = C._now_ms() + 3 * 86_400_000
+            with mock.patch.object(C, '_now_ms', return_value=later):
+                self.assertEqual(turn._section(info), 'handed')
+
+    def test_a_version_asked_about_again_names_no_section(self):
+        path = str(self.page('Twice') / 'index.html')
+        self.assertEqual(self.person(path, '--ask', 'review'),
+                         ['  “Twice” (v1) in Cairn artifacts, under ‘지금 볼 것’ (to look at now)'])
+        # Another request about the same version: the person may have checked it off in Cairn since.
+        self.assertEqual(self.person(path, '--ask', 'approve'), ['  “Twice” (v1) in Cairn artifacts'])
+
+    def test_a_markdown_page_is_named_by_its_own_title(self):
+        folder = self.reports / 'research' / 'zz-folder' / 'notes'
+        folder.mkdir(parents=True)
+        note = folder / 'plan.md'
+        note.write_text('```\n# not this\n```\n\n# 케언을 하팅의 plugin으로\n', encoding='utf-8')
+        said = '  “케언을 하팅의 plugin으로” (v1) in Cairn artifacts, under ‘건넨 것’ (handed over)'
+        self.assertEqual(self.person(str(note), '--name', 'cairn-as-plugin'), [said])
+        self.assertEqual(self.rec_of(str(note))['title'], '케언을 하팅의 plugin으로')
+        only = self.reports / 'research' / 'zz-folder' / 'folder-of-notes'
+        only.mkdir()
+        (only / 'first.md').write_text('---\ntitle: "From the block"\n---\n# A heading\n', encoding='utf-8')
+        [line] = self.person(str(only))
+        self.assertTrue(line.startswith('  “From the block” (v1) '), line)
+
+    def test_a_markdown_page_received_under_its_name_is_not_said_to_have_changed(self):
+        folder = self.reports / 'research' / 'zz-folder' / 'old'
+        folder.mkdir(parents=True)
+        (folder / 'old.md').write_text('# Its own title\n', encoding='utf-8')
+        before = 'py:C.index_page.is_markdown = lambda path: False'        # as before titles were read from Markdown
+        self.person(str(folder / 'old.md'), '--name', 'old-name', disk=before)
+        done = self.run_show(str(folder / 'old.md'), '--name', 'old-name')
+        self.assertNotIn('not taken in', done.stdout)
+        self.assertEqual(self.blocks(done.stdout)[1], ['  “old-name” (v1) in Cairn artifacts'])
+
+    def rec_of(self, page: str) -> dict:
+        data = json.loads(self.run_show(page, '--json').stdout)
+        return json.loads(self.record_file(data['bundle']['cairn']['registration_id']).read_text())
+
+
 class EarlierGroupTests(CairnRegisterTests):
     """The group says only what came of earlier registrations, in their own words; the rest stands apart."""
 
@@ -2353,7 +2530,7 @@ class EarlierGroupTests(CairnRegisterTests):
         path.chmod(0)
         self.addCleanup(path.chmod, 0o600)
         self.set_modes('stored')
-        lines = self.show_page().stdout.splitlines()
+        lines = self.blocks(self.show_page().stdout)[0]
         self.assertEqual(lines[-3:], ['1 Cairn registration that was waiting from before:',
                                       f'  {self.page_name(waiting)} · v1 — received (sequence 2)',
                                       '1 Cairn record or waiting copy could not be read or written now; left as it is '
@@ -2496,6 +2673,14 @@ class InboxTests(CairnRegisterTests):
         self.host, self.state, self.config = host, self.base / f'state-{host}', self.base / f'config-{host}'
         self.env.update(XDG_STATE_HOME=str(self.state), XDG_CONFIG_HOME=str(self.config))
         self.set_inbox()
+
+    def test_the_person_is_given_the_title_once_cairn_answered(self):
+        path = str(self.page_dir / 'index.html')
+        [why] = self.blocks(self.show_page().stdout)[1]
+        self.assertTrue(why.startswith('  Cairn registration waiting (v1) — it is in the Cairn inbox'), why)
+        self.cairn.take()
+        self.assertEqual(self.blocks(self.run_show('--status', path).stdout)[1],
+                         ['  “실용신안 명세서 v1” (v1) in Cairn artifacts'])
 
     # -- placing --------------------------------------------------------
     def test_a_page_is_placed_whole_waits_and_is_received_by_cairns_answer(self):
@@ -3074,7 +3259,9 @@ class InboxTests(CairnRegisterTests):
         rest, err = done.communicate(timeout=60)
         self.assertEqual(done.returncode, 0, err)
         self.assertLess(time.monotonic() - waited, 12)
-        self.assertEqual(rest.count('Cairn registration waiting (v1)'), 1)
+        after, person = self.blocks(''.join(first) + rest)
+        for block in (after, person):       # said in the page's lines, and why it is not there to the person
+            self.assertEqual(sum('Cairn registration waiting (v1)' in x for x in block), 1, rest)
         self.assertEqual((''.join(first) + rest).count('  State: '), 1)
         self.assertNotRegex(''.join(first) + rest, r'localhost|127\.0\.0\.1')
         self.assertNotIn('\n\n', ''.join(first) + rest)
@@ -3323,6 +3510,20 @@ class InboxTests(CairnRegisterTests):
         self.look_again()
         return {**request, 'answer': self.rec(page)}
 
+    def test_no_repository_is_told_through_an_inbox(self):
+        project = LaterRepository.root(self, 'late')
+        first = LaterRepository.page(self, project, 'first')
+        self.show_page(first)
+        self.cairn.take()
+        LaterRepository.number(self, project, LaterRepository.ONE)
+        for name in ('second', 'third'):
+            self.show_page(LaterRepository.page(self, project, name))
+            self.cairn.take()
+        self.show_page(LaterRepository.page(self, project, 'third'))
+        self.assertEqual((self.rec(first)['state'], [k for k in self.rec(first) if k.startswith('origin_')]),
+                         ('accepted', []))
+        self.assertFalse((self.show_state() / 'cairn' / 'origin').exists())
+
     def test_two_hosts_handing_one_page_are_two_registrations_of_one_artifact(self):
         first, second = self.hand_over_from('host-a'), self.hand_over_from('host-c')
         self.assertNotEqual(first['registration_id'], second['registration_id'])
@@ -3352,6 +3553,511 @@ class InboxTests(CairnRegisterTests):
                 here = 'show_' + hashlib.sha256(key.encode()).hexdigest()[:32]
                 self.assertEqual(D.artifact_ref(str(page), 'index.html')['artifact_id'], here)     # as before
                 self.assertEqual(len({*ids, here}), 3)
+
+
+# The line to the other servers. `way` beside the test's folders says how it is now; each server is a home of its own.
+SERVER_SSH = r"""#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+base, argv = os.environ['SERVERS'], sys.argv[1:]
+way = open(base + '/way').read().split() if os.path.exists(base + '/way') else ['open']
+with open(base + '/ssh.log', 'a') as log:
+    log.write(json.dumps({'argv': argv, 'way': way[0], 'env': sorted(os.environ), 't': time.time()}) + '\n')
+name = argv[-2].split('@')[-1].split('.')[0]
+if name == 'laptop':
+    if way[0] == 'no-laptop':
+        sys.exit(255)
+    os.environ['HOME'] = os.environ['FAKE_LAPTOP_HOME']
+    os.execvp('sh', ['sh', '-c', argv[-1]])
+said = {'off': 'ssh: connect to host %s port 22: Connection timed out\n', 'key': 'Host key verification failed.\n%.0s',
+        'closed': 'u@%s: Permission denied (publickey).\n'}.get(way[0])
+if said:
+    sys.stderr.write(said % name); sys.exit(255)
+if way[0] == 'stuck':       # the line is up, and the command there neither reads nor answers
+    time.sleep(60)
+home = os.path.join(base, name)
+env = {'HOME': home, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'SERVERS': base, 'HEARTING_TEST_ISOLATED': '1',
+       'CAIRN_WORK_HOME_ALLOW_SYNTHETIC': '1'}
+call = subprocess.Popen(['sh', '-c', argv[-1]], env=env, stdin=subprocess.PIPE, start_new_session=True,
+                        stdout=subprocess.DEVNULL if way[0] in ('cut', 'half') else None)
+if way[0] == 'slow':        # what the line carries takes this many seconds more
+    time.sleep(float(way[1]))
+left = int(way[1]) if way[0] in ('half', 'still') else None
+try:
+    while chunk := os.read(0, 1 << 16 if left is None else min(left, 1 << 16)):
+        call.stdin.write(chunk)
+        if way[0] == 'thin':        # so many bytes a second, and never a pause
+            time.sleep(len(chunk) / int(way[1]))
+        if left is not None:
+            left -= len(chunk)
+            if not left:
+                break
+    if way[0] != 'still':   # the line is up and carries nothing more
+        call.stdin.close()
+except OSError:
+    pass
+code = call.wait()
+if way[0] in ('cut', 'half'):       # broken off: before the answer, or in the middle of the copy
+    sys.stderr.write('client_loop: send disconnect: Broken pipe\r\n'); sys.exit(255)
+sys.exit(code)
+"""
+# `hearting run <utility> <argument>` on a server; `hearting-is` in its home makes it an older one.
+SERVER_HEARTING = r"""#!/bin/sh
+was=$(cat "$HOME/hearting-is" 2>/dev/null)
+[ "$was" = silent ] && exit 0
+[ "$was" = odd ] && { echo 'hearting-cairn-answer: {"reason": []}'; exit 0; }
+[ "$was" = hasty ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.IDLE_SECONDS = 1; C.main(['$3'])"
+[ "$was" = before-origin ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.COMMANDS.pop(C.ORIGIN_SCHEMA); C.ORIGIN_SCHEMA = None; C.main(['$3'])"
+[ "$was" = without ] && { echo "harness: no utility named $2 under /srv/hearting/utilities" >&2; exit 2; }
+exec "@PYTHON@" "@HERE@/$2.py" "$3"
+"""
+
+
+class ServerSide(CairnRegisterTests):
+    """Two servers' homes and the ssh line between them: this host, and one with its own Cairn."""
+
+    THERE = 'main-a'
+
+    def setUp(self):
+        super().setUp()
+        (self.bin / 'ssh').write_text(SERVER_SSH)
+        self.env.update(SERVERS=str(self.base))
+        self.env.pop('COMPUTE_HOSTS_CONFIG', None)
+        self.there = self.make_server(self.THERE)
+        self.set_there()
+        self.set_server()
+
+    # -- fixtures -------------------------------------------------------
+    def make_server(self, name: str) -> Path:
+        home = self.base / name
+        for program, text in (('hearting', SERVER_HEARTING), ('node', FAKE_NODE)):
+            path = home / '.local' / 'bin' / program
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text.replace('@PYTHON@', sys.executable).replace('@HERE@', str(HERE)))
+            path.chmod(0o755)
+        self.inventory(home / '.config', name)
+        return home
+
+    def inventory(self, config: Path, own: str):
+        """The registered servers, the same list on each; `own` is where it is read."""
+        (config / 'hearting').mkdir(parents=True, exist_ok=True)
+        (config / 'hearting' / 'compute-hosts.yaml').write_text('schema_version: 1\nrun_root: /tmp/runs\nhosts:\n' + ''.join(
+            f'  {name}:\n    ssh_host: {"local" if name == own else name + ".test"}\n    ssh_user: u\n'
+            for name in ('gpu-b', self.THERE, 'third-c')))
+
+    def set_there(self, text=None):
+        """The other server's own setting: its own Cairn unless `text` says something else."""
+        root = self.there / 'cairn-server'
+        root.mkdir(exist_ok=True)
+        (self.there / '.config' / 'hearting' / 'cairn-register.json').write_text(text or json.dumps(
+            {'schema_version': 1, 'cli_path': self.cli, 'server_root': str(root)}))
+
+    def set_server(self, **values):
+        self.inventory(self.config, 'gpu-b')
+        self.set_cairn(json.dumps({'schema_version': 1, 'cairn_server': self.THERE, 'synthetic': True, **values}))
+
+    def way(self, *way):
+        (self.base / 'way').write_text(' '.join(way))
+
+    def set_modes(self, modes: str):
+        (self.there / '.local' / 'modes').write_text(modes)
+
+    def record_file(self, rid: str, server_root=None) -> Path:
+        return next((self.show_state() / 'cairn' / 'records').glob(f'*/{C.server_key(self.THERE)}/{rid}.json'))
+
+    def pending_folder(self, rid: str, server_root=None) -> Path:
+        return self.show_state() / 'cairn' / 'pending' / C.server_key(self.THERE) / rid
+
+    def calls_there(self, home=None) -> list[dict]:
+        log = (home or self.there) / '.local' / 'node.log'
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def ssh_calls(self) -> list:
+        return [json.loads(line) for line in super().ssh_calls()]
+
+    def left_there(self) -> list:
+        """What an arrival left behind on the other server."""
+        return [str(p) for p in (self.there / '.local' / 'state').rglob('*') if not p.is_dir() or p.name.startswith('.')]
+
+    def until(self, done, seconds=20):
+        end = time.monotonic() + seconds
+        while not done():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.05)
+
+
+class ServerTests(ServerSide):
+    """A host with neither a Cairn nor its shared folder: another registered server's Cairn takes the copy over ssh."""
+
+    # -- going over -----------------------------------------------------
+    def pages(self) -> dict:
+        """A page's folder, one PDF, and a folder without HTML; the last two outside any artifact root."""
+        plain = self.work / 'downloads'
+        (plain / 'app' / 'docs').mkdir(parents=True)
+        (plain / 'report.pdf').write_bytes(b'%PDF-1.7\x00\xff')
+        (plain / 'app' / '데모.apk').write_bytes(bytes(range(256)) * 9000)
+        (plain / 'app' / 'docs' / 'readme.txt').write_text('Installation notes')
+        return {'page': self.page_dir / 'index.html', 'pdf': plain / 'report.pdf', 'folder': plain / 'app'}
+
+    def test_the_person_is_given_the_title_of_what_the_other_servers_cairn_received(self):
+        self.assertEqual(self.blocks(self.show_page().stdout)[1],
+                         ['  “실용신안 명세서 v1” (v1) in Cairn artifacts, under ‘건넨 것’ (handed over)'])
+
+    def test_what_is_handed_here_is_registered_there_as_if_it_was_handed_there(self):
+        pages = self.pages()
+        for sequence, (what, path) in enumerate(pages.items(), 1):
+            out = self.run_show(str(path), '--ask', 'review', '--summary', 'one line').stdout
+            self.assertRegex(out, rf'Received by the Cairn server — .* · v1 \(sequence {sequence}\)', what)
+        self.assertEqual((self.calls(), len(self.ssh_calls()), self.left_there()), ([], 3, []))
+        self.assertEqual(self.pending(), [])
+        for call in self.ssh_calls():       # no name or word of what goes is on the command line
+            self.assertEqual(call['argv'][-1], 'bash -lc ' + shlex.quote(C.ARRIVE_COMMAND))
+            self.assertFalse([word for word in call['argv'] if re.search('report|데모|index|hreg_|show_', word)])
+        # The same three handed over on a host with its own Cairn: what its registration command got.
+        self.set_cairn()
+        self.env['XDG_STATE_HOME'] = str(self.base / 'state-direct')
+        for path in pages.values():
+            self.assertEqual(self.run_show(str(path), '--ask', 'review', '--summary', 'one line').returncode, 0)
+        for (what, _), over, direct in zip(pages.items(), self.calls_there(), self.calls(), strict=True):
+            self.assertEqual(over['files'], direct['files'], what)
+            self.assertEqual(over['argv'][:4], [self.cli, 'register', '--root', str(self.there / 'cairn-server')])
+            got, want = json.loads(over['request']), json.loads(direct['request'])
+            # What tells hosts of one Cairn apart, as through an inbox, and the times.
+            self.assertEqual(got['revision'].pop('label'), want['revision'].pop('label') + ' · gpu-b')
+            self.assertNotEqual(got.pop('registration_id'), want.pop('registration_id'))
+            for request in (got, want):
+                for part, key in (('revision', 'created_at'), ('handed', 'at')):
+                    self.assertIsNotNone(C._ms(request[part].pop(key)))
+            if what != 'page':              # an ID made from a path alone
+                self.assertNotEqual(got['artifact'].pop('id'), want['artifact'].pop('id'))
+                self.assertNotEqual(got['attention'].pop('id'), want['attention'].pop('id'))
+            self.assertEqual(got, want, what)
+
+    def test_the_command_there_gets_the_kept_request_word_for_word(self):
+        self.show_page()
+        [call] = self.calls_there()
+        record = self.rec()
+        self.assertEqual((call['request'], record['state'], record['status'], record['sequence']),
+                         (record['request'], 'accepted', 'stored', 1))
+        self.assertEqual(self.json_show()['bundle']['cairn']['again'], True)       # handed again: nothing goes
+        self.assertIn('Already received by the Cairn server', self.show_page().stdout)
+        self.assertEqual((len(self.calls_there()), len(self.ssh_calls())), (1, 1))
+
+    def test_an_answer_that_never_came_back_is_a_duplicate_the_next_time(self):
+        self.way('cut')
+        out = self.show_page().stdout
+        self.assertIn('Cairn registration waiting (v1) — the server with Cairn: the connection broke off. '
+                      'Tried again at the next `hearting show`', out)
+        self.assertEqual((self.rec()['state'], len(self.pending()), len(self.calls_there())), ('pending', 1, 1))
+        self.way('open')
+        self.assertIn('(sequence 1)', self.run_show('--status').stdout)
+        record = self.rec()
+        self.assertEqual((record['state'], record['status'], record['sequence']), ('accepted', 'duplicate', 1))
+        first, second = self.calls_there()
+        self.assertEqual((first['request'], first['files']), (second['request'], second['files']))
+        self.assertEqual((self.pending(), self.left_there()), ([], []))
+        self.assertEqual(json.loads((self.there / 'cairn-server' / 'db.json').read_text())['next'], 2)
+
+    def test_a_copy_cut_in_the_middle_leaves_nothing_there_and_goes_whole_the_next_time(self):
+        (self.page_dir / 'figures' / 'bg.png').write_bytes(os.urandom(3 << 20))
+        self.way('half', str(1 << 20))
+        self.show_page()
+        self.assertEqual((self.rec()['reason'], self.calls_there(), self.left_there()), ('connection-lost', [], []))
+        self.way('open')
+        self.show_page()
+        self.assertEqual((self.rec()['state'], self.rec()['status'], len(self.calls_there())), ('accepted', 'stored', 1))
+
+    def test_each_way_it_does_not_go_has_its_own_line_and_the_next_command_sends_it(self):
+        own = (self.there / '.config' / 'hearting' / 'cairn-register.json').read_text()
+        hearting, moved = self.there / '.local' / 'bin' / 'hearting', self.there / '.local' / 'bin' / 'hearting-away'
+        was = self.there / 'hearting-is'
+        too_old = 'its Hearting is from before it took pages of other servers'
+        no_cairn = 'its own `cairn-register.json` does not name a Cairn on it'
+        cases = (
+            ('server-unreachable', 'that server is off or cannot be reached', lambda: self.way('off')),
+            ('ssh-host-key-unknown', 'its ssh host key is not known', lambda: self.way('key')),
+            ('ssh-not-open', 'ssh to it is not open', lambda: self.way('closed')),
+            ('hearting-too-old', too_old, lambda: was.write_text('silent')),
+            ('hearting-too-old', too_old, lambda: was.write_text('without')),
+            ('no-hearting-there', 'Hearting is not installed there', lambda: hearting.rename(moved)),
+            ('server-answer-unreadable', 'its answer could not be read', lambda: was.write_text('odd')),
+            ('server-no-cairn', no_cairn, lambda: (self.there / '.config/hearting/cairn-register.json').unlink()),
+            ('server-no-cairn', no_cairn, lambda: self.set_there('{')),
+            ('server-no-cairn', no_cairn, lambda: self.set_there(json.dumps(    # it is never sent on to a third
+                {'schema_version': 1, 'cairn_server': 'third-c'}))),
+        )
+        first = True
+        for reason, words, spoil in cases:
+            with self.subTest(reason=reason):
+                spoil()
+                done = self.run_show(*((str(self.page_dir / 'index.html'),) if first else ('--status',)))
+                first = False
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn('Cairn registration waiting (v1) — the server with Cairn: ' + words, done.stdout)
+                record = self.rec()
+                self.assertEqual((record['state'], record['reason'], len(self.pending())), ('pending', reason, 1))
+                self.assertEqual((self.calls_there(), self.left_there()), ([], []))
+            self.way('open')
+            was.unlink(missing_ok=True)
+            if moved.exists():
+                moved.rename(hearting)
+            self.set_there(own)
+        self.assertEqual({call['argv'][-2] for call in self.ssh_calls()}, {'u@main-a.test'})
+        self.assertIn('Received by the Cairn server', self.run_show('--status').stdout)
+        self.assertEqual((self.rec()['status'], len(self.calls_there())), ('stored', 1))
+
+    def test_cairns_own_answers_mean_there_what_they_mean_here(self):
+        for mode, state, reason, words in (
+                ('usage', 'fix', '--root needs an existing folder', '--root needs an existing folder'),
+                ('rejected-detail', 'fix', 'reading-file-unavailable', '‘figures/x.png’'),
+                ('busy', 'pending', 'busy', 'the Cairn server is busy'),
+                ('error', 'pending', 'error', 'the registration command failed'),
+                ('other-id', 'pending', 'mismatch', 'the answer named another registration'),
+                ('silent', 'pending', 'unreadable', 'the answer could not be read')):
+            with self.subTest(mode=mode):
+                self.set_modes(mode)
+                out = self.show_page().stdout
+                record = self.rec()
+                self.assertEqual((record['state'], record['reason'], record.get('code')), (
+                    state, reason, {'usage': 2, 'rejected-detail': 4, 'busy': 75, 'error': 1}.get(mode)))
+                self.assertIn(words, out)
+                self.assertEqual((len(self.pending()), self.left_there()), (1, []))
+        self.set_modes('stored')
+        self.assertIn('(sequence 1)', self.show_page().stdout)
+
+    def test_a_server_that_does_not_answer_is_asked_once_by_a_command(self):
+        self.way('off')
+        pages = [self.make_page(self.reports / 'research' / name, name, name) for name in ('one', 'two', 'three')]
+        for asked, page in enumerate(pages, 1):
+            self.show_page(page)
+            self.assertEqual(len(self.ssh_calls()), asked)
+        self.run_show('--status')
+        self.assertEqual(len(self.ssh_calls()), 4)
+        self.way('open')
+        out = self.run_show('--status').stdout
+        self.assertEqual((out.count('Received by the Cairn server'), self.pending()), (3, []))
+
+    # -- a line slower than the command -----------------------------------
+    def test_a_copy_the_command_cannot_wait_for_goes_on_and_is_received_once(self):
+        self.way('slow', '6')
+        started = time.monotonic()
+        done = self.run_show(str(self.page_dir / 'index.html'), limit=1, extra={tag: 'x' for tag in D.WORKER_TAGS})
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIn('Cairn registration waiting (v1) — being sent to the server with Cairn: it goes on in the background',
+                      done.stdout)
+        self.assertNotIn('Tried again', done.stdout)
+        # Another command meanwhile neither sends it beside the first nor takes its state back.
+        status = self.run_show('--status')
+        self.assertIn('being sent to the server with Cairn', status.stdout)
+        self.assertEqual((self.rec()['reason'], len(self.pending()), len(self.ssh_calls())), ('server-sending', 1, 1))
+        self.until(lambda: self.rec()['state'] == 'accepted')
+        self.assertIn('(sequence 1)', self.run_show('--status').stdout)
+        [call] = self.ssh_calls()
+        self.assertEqual((set(call['env']) & set(D.WORKER_TAGS), 'HS_TEST_MARKER' in call['env']), (set(), True))
+        self.assertEqual((len(self.calls_there()), self.pending(), self.left_there()), (1, [], []))
+
+    def sender_with(self, **limits) -> str:
+        """The code that gives the process sending a copy these limits (one it does not have changes nothing)."""
+        run = f'import sys; sys.path.insert(0, {str(HERE)!r}); import cairn_register as C; ' \
+              + ''.join(f'C.{name} = {value}; ' for name, value in limits.items()) + 'sys.exit(C.main(sys.argv[1:]))'
+        return ('py:real = C.subprocess.Popen\nC.subprocess.Popen = lambda argv, **how: real('
+                f"[argv[0], '-c', {run!r}, *argv[2:]] if '__send' in argv else argv, **how)")
+
+    def test_a_copy_goes_through_at_once_however_long_it_takes_while_bytes_go(self):
+        (self.page_dir / 'figures' / 'bg.png').write_bytes(os.urandom(6 << 20))
+        self.way('thin', str(1 << 20))
+        started = time.monotonic()
+        self.show_page(limit=0.5, disk=self.sender_with(SENDING_SECONDS=3, STILL_SECONDS=5))
+        self.until(lambda: self.rec().get('reason') != 'server-sending', 40)
+        took, record = time.monotonic() - started, self.rec()
+        self.assertEqual((record['state'], record.get('status'), len(self.ssh_calls()), len(self.calls_there())),
+                         ('accepted', 'stored', 1, 1))
+        self.assertGreater(took, 5)     # longer than either limit
+
+    def test_a_copy_that_stands_still_ends_waits_and_lets_go_of_the_lock(self):
+        (self.page_dir / 'figures' / 'bg.png').write_bytes(os.urandom(4 << 20))
+        for way, there, reason in ((('still', str(1 << 20)), 'hasty', 'server-refused-copy'),    # nothing more comes there
+                                   (('stuck',), '', 'server-no-answer')):                         # nothing is taken there
+            with self.subTest(way=way):
+                self.way(*way)
+                (self.there / 'hearting-is').write_text(there)
+                self.show_page(disk=self.sender_with(STILL_SECONDS=2 if way[0] == 'stuck' else 60), limit=20)
+                record = self.rec()
+                self.assertEqual((record['state'], record['reason'], len(self.pending())), ('pending', reason, 1))
+                self.assertEqual((self.calls_there(), self.left_there()), ([], []))
+                store = C.Store(self.show_state(), host='gpu-b', server=self.THERE)
+                with store.hold(record['artifact_id'], record['registration_id']) as held:
+                    self.assertTrue(held)
+        self.way('open')
+        (self.there / 'hearting-is').unlink()
+        self.assertIn('(sequence 1)', self.run_show('--status').stdout)
+
+    def test_a_command_starts_no_second_copy_while_one_takes_the_line(self):
+        first, second = (self.make_page(self.reports / 'research' / name, name, name) for name in ('first', 'second'))
+        self.way('off')
+        self.show_page(first)
+        self.show_page(second)
+        self.way('slow', '3')
+        self.assertEqual(self.show_page(limit=0.5).returncode, 0)
+        self.assertEqual(len(self.ssh_calls()), 3)      # the two that found it off, and this page's own
+        self.until(lambda: self.rec()['state'] == 'accepted')
+        self.way('open')
+        self.assertEqual(self.run_show('--status').stdout.count('Received by the Cairn server'), 3)
+
+    def test_a_sender_that_died_leaves_it_to_the_next_command(self):
+        die = "import subprocess\nreal = subprocess.Popen\n" \
+              "C.subprocess.Popen = lambda argv, **how: real(['false'] if '__send' in argv else argv, **how)"
+        self.assertIn('waiting (v1) — the registration command failed', self.show_page(disk='py:' + die).stdout)
+        self.assertEqual(self.ssh_calls(), [])
+        self.assertIn('(sequence 1)', self.run_show('--status').stdout)
+
+    # -- what stays here, and what else the setting says ------------------
+    def test_a_file_under_a_blocked_folder_stays_here(self):
+        self.set_server(blocked_folders=[str(self.reports)])
+        self.assertIn('Not registered on Cairn (v1) — a file of it is under a folder this server\'s setting does not send from',
+                      self.show_page().stdout)
+        other = self.make_page(self.work / 'plain', 'Elsewhere', 'x')
+        self.assertIn('Received by the Cairn server', self.show_page(other, cwd=self.work).stdout)
+        self.assertEqual(len(self.ssh_calls()), 1)
+
+    def test_with_the_laptop_copy_kept_the_arrival_is_told_there(self):
+        self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
+        self.set_server(laptop_copy='keep')
+        self.way('no-laptop')
+        self.assertIn('Received by the Cairn server', self.show_page().stdout)
+        self.way('open')
+        self.show_page()
+        register, arrival = self.calls_there()
+        self.assertEqual((json.loads(register['request'])['handed']['laptop']['state'], arrival['argv'][1]),
+                         ('missing', 'arrival'))
+        notice = json.loads(arrival['request'])
+        self.assertEqual((notice['registration_id'], notice['laptop']['state'], arrival['files']),
+                         (self.pointer()['registration_id'], 'arrived', {}))
+        self.assertIn('arrival_told', self.rec())
+        self.assertEqual(self.left_there(), [])
+
+    def test_the_setting_names_another_registered_server_and_nothing_beside_it(self):
+        def problem(**values):
+            self.set_server(**values)
+            with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}):
+                os.environ.pop('COMPUTE_HOSTS_CONFIG', None)
+                return C.load(), C.validate_user_config()
+        got, row = problem(blocked_folders=['/home/x'], laptop_copy='keep')
+        self.assertEqual({k: got[k] for k in ('state', 'cairn_server', 'host', 'blocked_folders', 'laptop_copy', 'synthetic')},
+                         {'state': 'valid', 'cairn_server': 'main-a', 'host': 'gpu-b', 'blocked_folders': ['/home/x'],
+                          'laptop_copy': 'keep', 'synthetic': True})
+        self.assertEqual((row['status'], row['detail']), (
+            'valid', "registers over ssh on main-a's Cairn as gpu-b; blocked folders: /home/x; laptop copy over ssh kept; "
+                     'synthetic requests'))
+        for values, want in (({'cairn_server': 'gpu-b'}, 'cairn-server'), ({'cairn_server': 'nowhere'}, 'cairn-server'),
+                             ({'cairn_server': ''}, 'missing'), ({'cairn_server': 7}, 'missing'),
+                             ({'cli_path': self.cli, 'server_root': '/s'}, 'both'), ({'server_root': '/s'}, 'both'),
+                             ({'inbox_path': '/x', 'host': 'gpu-b'}, 'both'), ({'host': 'gpu-b'}, 'both'),
+                             ({'blocked_folders': ['x']}, 'blocked'), ({'synthetic': 1}, 'synthetic'),
+                             ({'laptop_copy': 'yes'}, 'laptop-copy')):
+            got, row = problem(**values)
+            self.assertEqual((got['state'], got.get('problem'), row['status']), ('invalid', want, 'invalid'), values)
+            for lang in ('en', 'ko'):
+                with mock.patch.dict(os.environ, {'FLEET_NOW_LANG': lang}):
+                    self.assertNotIn('show.cairn', C.setting_line(got, D._translator()))
+        (self.config / 'hearting' / 'compute-hosts.yaml').unlink()
+        self.set_cairn(json.dumps({'schema_version': 1, 'cairn_server': self.THERE}))
+        self.assertIn('Cairn setting error — "cairn_server" must be the name of another server', self.show_page().stdout)
+        self.assertEqual(self.ssh_calls(), [])
+
+
+class ArrivalTests(ServerSide):
+    """`__arrive` itself: only one whole copy, as its own manifest says it is, reaches Cairn, and nothing stays."""
+
+    def tar(self, *members, request=None, rows=None) -> bytes:
+        """A copy as one tar: its request, its manifest (`rows`: name to bytes), then `members` as given."""
+        rows = {'index.html': b'<h1>x</h1>'} if rows is None else rows
+        request = request or {'schema': C.SCHEMA, 'registration_id': 'hreg_x', 'reading': {'root': 'reading'}}
+        listed = [{'path': path, 'sha256': hashlib.sha256(body).hexdigest(), 'bytes': len(body)} if isinstance(body, bytes)
+                  else {'path': path, 'sha256': '0' * 64, 'bytes': body} for path, body in rows.items()]
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode='w', format=tarfile.PAX_FORMAT) as archive:
+            for name, body, *kind in ((C.REQUEST, json.dumps(request).encode()),
+                                      (C.MANIFEST, json.dumps({'files': listed}).encode()), *members):
+                info = tarfile.TarInfo(name)
+                if kind:
+                    info.type, info.linkname = kind[0], body
+                    archive.addfile(info)
+                else:
+                    info.size = len(body)
+                    archive.addfile(info, io.BytesIO(body))
+        return out.getvalue()
+
+    def environment(self) -> dict:
+        return {'HOME': str(self.there), 'PATH': f"{self.there / '.local' / 'bin'}:/usr/bin:/bin",
+                'HEARTING_TEST_ISOLATED': '1', 'LANG': 'C.UTF-8'}
+
+    def arrive(self, body: bytes) -> dict:
+        done = subprocess.run([sys.executable, str(HERE / 'cairn_register.py'), '__arrive'], input=body,
+                              env=self.environment(), capture_output=True, timeout=30)
+        self.assertEqual((done.returncode, done.stderr), (0, b''))
+        [line] = done.stdout.decode().splitlines()
+        return json.loads(line.removeprefix(C.ANSWER))
+
+    def test_only_a_whole_copy_as_its_manifest_says_is_taken(self):
+        page = ('reading/index.html', b'<h1>x</h1>')
+        secret = self.base / 'secret'
+        secret.write_text('not to be read')
+        refused = {
+            'a symbolic link': self.tar(('reading/index.html', str(secret), tarfile.SYMTYPE)),
+            'a hard link': self.tar(('reading/index.html', C.REQUEST, tarfile.LNKTYPE)),
+            'a device': self.tar(('reading/index.html', '', tarfile.CHRTYPE)),
+            'a folder link before its file': self.tar(('reading/a', str(self.base), tarfile.SYMTYPE), ('reading/a/x', b'x'),
+                                                      rows={'a/x': b'x'}),
+            'a path going up': self.tar(('reading/../../../out', b'x'), rows={'../../../out': b'x'}),
+            'an absolute path': self.tar((str(self.base / 'out'), b'x'), rows={str(self.base / 'out'): b'x'}),
+            'a file beside reading': self.tar(('index.html', b'<h1>x</h1>')),
+            'a file the manifest does not have': self.tar(page, ('reading/more.txt', b'x')),
+            'the same file twice': self.tar(page, page),
+            'other bytes of the same size': self.tar(('reading/index.html', b'<h1>y</h1>')),
+            'another size': self.tar(('reading/index.html', b'<h1>xx</h1>')),
+            'a missing file': self.tar(page, rows={'index.html': page[1], 'gone.txt': b'x'}),
+            'more than a bundle may hold': self.tar(page, rows={'index.html': page[1], 'big.bin': C.MAX_BYTES}),
+            'a size below nothing': self.tar(page, rows={'index.html': page[1], 'odd.bin': -1}),
+            'a request of another kind': self.tar(page, request={'schema': 'x/v1', 'registration_id': 'hreg_x'}),
+            'cut in a file': self.tar(page)[:-10240 - 500], 'no tar at all': b'hello', 'nothing': b'',
+        }
+        for what, body in refused.items():
+            with self.subTest(what):
+                self.assertEqual(self.arrive(body), {'reason': 'server-refused-copy'})
+                self.assertEqual((self.calls_there(), self.left_there()), ([], []))
+        self.assertFalse((self.base / 'out').exists() or (self.there / 'out').exists())
+        answer = self.arrive(self.tar(page))
+        self.assertEqual((answer['exit'], answer['reply']['status'], answer['reply']['registration_id']), (0, 'stored', 'hreg_x'))
+        self.assertEqual(self.calls_there()[0]['files'], {'index.html': hashlib.sha256(page[1]).hexdigest()})
+        self.assertEqual(self.left_there(), [])
+
+    def test_a_connection_that_ends_or_stands_still_leaves_nothing(self):
+        body = self.tar(('reading/index.html', bytes(1 << 20)), rows={'index.html': bytes(1 << 20)})
+        lane = self.there / '.local' / 'state' / 'hearting' / 'show' / 'cairn' / 'pending'
+        still = f'import sys; sys.path.insert(0, {str(HERE)!r}); import cairn_register as C; C.IDLE_SECONDS = 1; C.arrive()'
+        for how in (signal.SIGHUP, signal.SIGTERM, None):
+            with self.subTest(how=how):
+                command = [sys.executable, str(HERE / 'cairn_register.py'), '__arrive'] if how else [sys.executable, '-c', still]
+                with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.environment()) as call:
+                    call.stdin.write(body[:len(body) // 2])
+                    call.stdin.flush()
+                    self.until(lambda: any(lane.glob('*/.tmp-arrive-*/reading/index.html')))
+                    if how:
+                        call.send_signal(how)
+                    self.assertIn(b'server-refused-copy', call.stdout.read())
+                self.assertEqual((self.calls_there(), self.left_there()), ([], []))
+
+    def test_what_a_killed_arrival_left_is_tidied_and_never_counted(self):
+        left = Path(C.Store(self.there / '.local/state/hearting/show', str(self.there / 'cairn-server')).pending)
+        for name, age in (('.tmp-arrive-old', C.HALF_MADE_SECONDS + 60), ('.tmp-arrive-new', 0)):
+            (left / name / 'reading').mkdir(parents=True)
+            os.utime(left / name, (time.time() - age,) * 2)
+        with mock.patch.dict(os.environ, self.environment()):
+            os.environ.pop('XDG_STATE_HOME', None)
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            self.assertFalse(C.waiting_here())
+            C.Turn(C.show_state()).sweep()
+        self.assertEqual([p.name for p in left.iterdir()], ['.tmp-arrive-new'])
 
 
 class DirectWayUnchangedTests(CairnRegisterTests):
@@ -3453,12 +4159,12 @@ class LaptopCopyKeptTests(CairnRegisterTests):
         calls = len(self.ssh_calls())
         kept = self.show_page().stdout
         self.assertEqual(len(self.ssh_calls()) - calls, each)
-        self.assertEqual(self.without_cairn(kept), plain.splitlines())
+        self.assertEqual(self.without_cairn('\n'.join(self.blocks(kept)[0])), self.blocks(plain)[0])
         self.assertIn(self.first_line(), kept)
         self.answer()
         self.run_show('--status')       # an inbox's answer is read here, in a group of its own after the page
         kept_status = self.run_show('--status').stdout
-        self.assertEqual(self.without_cairn(kept_status), plain_status.splitlines())
+        self.assertEqual(self.without_cairn('\n'.join(self.blocks(kept_status)[0])), self.blocks(plain_status)[0])
         self.assertIn(self.RECEIVED, kept_status)
         # Without the line, Cairn alone brings files: nothing of the laptop is said or sent.
         self.set_way()
@@ -3523,7 +4229,8 @@ class LaptopCopyKeptTests(CairnRegisterTests):
                 page = self.make_page(self.reports / 'research' / f'page-{number}', f'Page {number}', 'x')
                 out = self.show_page(page).stdout
                 self.assertIn(f'Cairn setting error — {words}', out)
-                self.assertEqual(sum('Cairn' in line for line in out.splitlines()), 1, out)
+                for block in self.blocks(out):      # once in the page's lines and once to the person
+                    self.assertEqual(sum('Cairn' in line for line in block), 1, out)
                 self.assertIn(f'({path}). Nothing is registered', out)
                 self.assertIn('  Link (laptop file): file://', out)
                 self.assertIn('  List (laptop): file://', out)
@@ -4157,6 +4864,378 @@ class LateArrivalTests(CairnRegisterTests):
         self.assertIn('Not on the laptop: 2 (2 registered on Cairn): not sent 2', done.stdout)
 
 
+class LaterRepository:
+    """Pages handed over before their folder had a repository ID: Cairn is told it once the folder has one."""
+
+    ONE, TWO = 'repo_' + '1' * 32, 'repo_' + '2' * 32
+    # Busy, and a Cairn from before the command: how often it is asked. The limit is one a busy Cairn's tries fit in.
+    TROUBLE = (('busy', 9.0, 3), ('usage', 9.0, 1))
+
+    def root(self, *parts) -> Path:
+        """A project's folder with an artifact root that has no identity yet."""
+        project = self.work.joinpath(*parts)
+        (project / '.agent_reports').mkdir(parents=True)
+        return project
+
+    def number(self, project: Path, repository: str):
+        identity = project / '.agent_reports' / '.runtime' / 'artifact-admission' / 'v1' / 'root-identity.json'
+        identity.parent.mkdir(parents=True, exist_ok=True)
+        identity.write_text(json.dumps({
+            'schema_version': 1, 'artifact_root_id': 'root_' + repository[5:], 'repository_id': repository,
+            'issued_at': '2026-12-29T00:00:00Z', 'producer_contract_version': '1'}))
+
+    def page(self, project: Path, name: str, body='x') -> Path:
+        return self.make_page(project / '.agent_reports' / 'research' / name, name, body)
+
+    def hand(self, page: Path, **kw) -> str:
+        """The page handed over and received: the registration's ID."""
+        self.assertIn('eceived by the Cairn server', self.show_page(page, **kw).stdout)
+        return self.pointer(page)['registration_id']
+
+    def cairn_calls(self) -> list[dict]:
+        return self.calls()
+
+    def told(self) -> list[tuple]:
+        """What Cairn was told with `origin`: (registration, repository) of each call."""
+        out = []
+        for call in self.cairn_calls():
+            if call['argv'][1] == 'origin':
+                notice = json.loads(call['request'])
+                self.assertEqual((notice.pop('schema'), sorted(notice), call['files']),
+                                 ('cairn.registration-origin/v1', ['origin', 'registration_id'], {}))
+                self.assertEqual(list(notice['origin']), ['repository_id'])
+                out.append((notice['registration_id'], notice['origin']['repository_id']))
+        return out
+
+    def note(self, rid: str) -> dict:
+        return json.loads(self.record_file(rid).read_text())
+
+    def edit(self, rid: str, change):
+        """A record as this command's earlier release left it."""
+        record = self.note(rid)
+        change(record)
+        self.record_file(rid).write_text(json.dumps(record))
+
+    def test_pages_from_before_the_folder_had_an_id_are_named_once(self):
+        project = self.root('late')
+        first, second = (self.page(project, name) for name in ('first', 'second'))
+        earlier = [self.hand(first), self.hand(second)]
+        before = {rid: self.note(rid) for rid in earlier}
+        for record in before.values():
+            request = json.loads(record['request'])
+            self.assertEqual((request['project']['id'], 'repository_id' in request.get('origin', {})),
+                             ('proj_' + C._h('project:late'), False))
+        self.hand(self.page(project, 'third'))
+        self.assertEqual(self.told(), [])           # no ID yet, so nothing to say
+        earlier.append(self.pointer(project / '.agent_reports' / 'research' / 'third')['registration_id'])
+        self.number(project, self.ONE)
+        fourth = self.page(project, 'fourth')
+        out = self.show_page(fourth).stdout
+        self.assertEqual(sorted(self.told()), sorted((rid, self.ONE) for rid in earlier))
+        for rid, record in before.items():          # nothing else of the record moved
+            now = self.note(rid)
+            self.assertRegex(now.pop('origin_told'), r'^\d{4}-\d\d-\d\dT')
+            self.assertEqual(now, record)
+        self.assertFalse(list((self.show_state() / 'cairn' / 'origin').iterdir()))
+        fifth = self.show_page(self.page(project, 'fifth')).stdout
+        self.assertEqual(len(out.splitlines()), len(fifth.splitlines()), out)       # nothing of it is printed
+        self.hand(fourth)
+        self.assertEqual(len(self.told()), 3)
+
+    def test_the_same_page_again_and_pages_from_a_temporary_folder_are_named(self):
+        project, scratch = self.root('late'), BoundaryTests.scratch_folder(self)
+        draft, other = self.make_page(scratch / 'draft', 'Draft', '1'), self.make_page(scratch / 'other', 'Other', '1')
+        below = self.page(project, 'below')
+        earlier = [self.hand(draft, cwd=project), self.hand(other, cwd=project), self.hand(below)]
+        self.assertEqual({json.loads(self.note(rid)['request'])['project']['id'] for rid in earlier},
+                         {'proj_' + C._h('project:late')})
+        shutil.rmtree(other)                        # gone since: the project it was called from still says its ID
+        self.number(project, self.ONE)
+        self.make_page(draft, 'Draft', '2')
+        self.hand(draft, cwd=project)
+        self.assertEqual(sorted(self.told()), sorted((rid, self.ONE) for rid in earlier))
+
+    def test_another_folder_of_the_same_name_is_never_named(self):
+        one, two, none = (self.root(parent, 'same') for parent in ('a', 'b', 'c'))
+        scratch = BoundaryTests.scratch_folder(self)
+        mine, *others = [self.hand(self.page(project, 'note', project.parent.name)) for project in (one, two, none)]
+        draft = self.make_page(scratch / 'draft', 'Draft', '1')
+        from_one = self.hand(draft, cwd=one)
+        others += [self.hand(self.make_page(scratch / parent, 'Draft', parent), cwd=project)
+                   for parent, project in (('b', two), ('c', none))]
+        nowhere = self.hand(self.make_page(scratch / 'nowhere', 'Nowhere', '1'), cwd=scratch)
+        self.number(one, self.ONE)
+        self.number(two, self.TWO)
+        self.make_page(draft, 'Draft', '2')
+        self.hand(draft, cwd=two)                   # the same page, now called from the other folder of that name
+        self.assertEqual(sorted(self.told()), sorted((rid, self.TWO) for rid in (others[0], others[2])))
+        self.hand(self.page(one, 'next'))
+        self.assertEqual(sorted(self.told()[2:]), sorted((rid, self.ONE) for rid in (mine, from_one)))
+        for rid in (others[1], others[3], nowhere):
+            self.assertNotIn('origin_told', self.note(rid))
+
+    def test_a_record_from_before_its_folder_was_kept_is_left_alone(self):
+        one, two, scratch = self.root('a', 'same'), self.root('b', 'same'), BoundaryTests.scratch_folder(self)
+        draft = self.make_page(scratch / 'draft', 'Draft', '1')
+        rid = self.hand(draft, cwd=one)
+        # Handed again unchanged from another project of that name: the same registration, and the pages list and the
+        # page's pointer both name this hand-over now.
+        self.assertEqual((self.hand(draft, cwd=two), self.bundle(draft)['caller']['project']), (rid, str(two)))
+        old = [rid, self.hand(self.page(two, 'below')), self.hand(self.make_page(scratch / 'b', 'B', '1'), cwd=two)]
+        for each in old:
+            self.edit(each, lambda record: (record.pop('folder', None), record.pop('place', None)))
+        self.number(two, self.ONE)
+        self.hand(self.page(two, 'next'))
+        self.assertEqual(self.told(), [])
+
+    def test_the_first_folder_of_a_registration_handed_again_elsewhere_counts(self):
+        one, two, scratch = self.root('a', 'same'), self.root('b', 'same'), BoundaryTests.scratch_folder(self)
+        draft = self.make_page(scratch / 'draft', 'Draft', '1')
+        rid = self.hand(draft, cwd=one)
+        self.assertEqual(self.hand(draft, cwd=two), rid)
+        self.number(two, self.TWO)
+        self.hand(self.page(two, 'next'))
+        self.assertEqual(self.told(), [])
+        self.number(one, self.ONE)
+        self.hand(self.page(one, 'next'))
+        self.assertEqual(self.told(), [(rid, self.ONE)])
+
+    def test_another_repository_in_the_folders_place_is_never_named(self):
+        for how in ('another folder', 'a link'):
+            with self.subTest(how):
+                parent, scratch = how.replace(' ', '-'), BoundaryTests.scratch_folder(self)
+                project, other = self.root(parent, 'here'), self.root(parent, 'other')
+                earlier = [self.hand(self.page(project, 'first', how)),
+                           self.hand(self.make_page(scratch / 'draft', 'Draft', how), cwd=project)]
+                away = project.rename(project.with_name('away'))        # kept, so its inode is not given again
+                if how == 'a link':
+                    project.symlink_to(other)
+                else:
+                    self.root(parent, 'here')
+                self.number(project, self.TWO)
+                before = len(self.told())
+                self.hand(self.page(project, 'next'))
+                self.hand(self.make_page(scratch / 'more', 'More', how), cwd=project)
+                self.assertEqual(self.told()[before:], [])
+                # Back in its place, with an ID of its own: the very folder it was.
+                project.rename(project.with_name('gone')) if how == 'another folder' else project.unlink()
+                away.rename(project)
+                self.number(project, self.ONE)
+                self.hand(self.page(project, 'last'))
+                self.assertEqual(sorted(self.told()[before:]), sorted((rid, self.ONE) for rid in earlier))
+
+    def test_another_artifact_root_in_the_same_project_is_never_named(self):
+        project = self.root('late')
+        self.hand(self.page(project, 'first'))
+        (project / '.agent_reports').rename(project / 'reports-before')
+        self.number(project, self.ONE)
+        self.hand(self.page(project, 'next'))
+        self.assertEqual(self.told(), [])
+
+    def test_a_project_whose_artifact_root_comes_with_the_id_is_named(self):
+        project, scratch = self.work / 'bare', BoundaryTests.scratch_folder(self)
+        (project / '.git').mkdir(parents=True)
+        rid = self.hand(self.make_page(scratch / 'draft', 'Draft', '1'), cwd=project)
+        self.assertFalse((project / '.agent_reports').exists())
+        self.number(project, self.ONE)
+        self.hand(self.page(project, 'next'))
+        self.assertEqual(self.told(), [(rid, self.ONE)])
+
+    def test_a_folder_that_does_not_answer_ends_within_the_limit(self):
+        project, other = self.root('stuck'), self.root('other')
+        earlier = [self.hand(self.page(project, name)) for name in ('first', 'second')]
+        self.number(project, self.ONE)
+        self.number(other, self.ONE)                # two artifact roots of one repository
+        identity = project / '.agent_reports' / '.runtime' / 'artifact-admission' / 'v1' / 'root-identity.json'
+        identity.unlink()
+        os.mkfifo(identity)                         # reading it never ends
+        start = time.monotonic()
+        self.assertIn('Received by the Cairn server', self.show_page(
+            self.page(other, 'page'), disk='py:C.Turn.name_earlier.__defaults__ = (2.0,)', timeout=20).stdout)
+        self.assertGreater(time.monotonic() - start, 2.0)
+        self.assertEqual(self.told(), [])
+        identity.unlink()
+        self.number(project, self.ONE)
+        self.hand(self.page(other, 'next'))
+        self.assertEqual(sorted(self.told()), sorted((rid, self.ONE) for rid in earlier))
+
+    def test_a_cairn_that_does_not_take_it_now_is_told_at_the_next_hand_over(self):
+        project = self.root('late')
+        earlier = [self.hand(self.page(project, name)) for name in ('first', 'second')]
+        self.number(project, self.ONE)
+        for number, (mode, limit, calls) in enumerate(self.TROUBLE):        # this page is received all the same
+            with self.subTest(mode):
+                self.set_modes(f'stored {mode}')
+                before = len(self.told())
+                self.hand(self.page(project, f'page-{number}'),
+                          disk=f'py:C.Turn.name_earlier.__defaults__ = ({limit},)')
+                self.assertEqual(len(self.told()) - before, calls)
+                self.assertFalse([rid for rid in earlier if {'origin_told', 'origin_refused'} & set(self.note(rid))])
+        self.set_modes('stored')
+        before = len(self.told())
+        self.hand(self.page(project, 'last'))
+        self.assertEqual(sorted(self.told()[before:]), sorted((rid, self.ONE) for rid in earlier))
+
+    def test_a_refusal_is_final_and_trouble_with_one_does_not_stop_the_others(self):
+        project = self.root('late')
+        earlier = {self.hand(self.page(project, name)) for name in ('first', 'second', 'third')}
+        self.number(project, self.ONE)
+        self.set_modes('stored rejected error stored')
+        self.hand(self.page(project, 'page'))
+        refused, failed, told = [rid for rid, _ in self.told()]
+        self.assertEqual({refused, failed, told}, earlier)
+        self.assertEqual([[key for key in self.note(rid) if key.startswith('origin_')] for rid in (refused, failed, told)],
+                         [['origin_refused'], [], ['origin_told']])
+        self.hand(self.page(project, 'next'))
+        self.assertEqual([rid for rid, _ in self.told()[3:]], [failed])
+
+    def test_a_folder_replaced_while_it_is_read_names_nothing(self):
+        project, other, stranger = self.root('late'), self.root('other'), self.root('stranger')
+        self.hand(self.page(project, 'first'))
+        self.number(other, self.ONE)
+        self.number(stranger, self.ONE)
+        self.hand(self.page(other, 'page'), disk=f"""py:import artifact_identity
+real = artifact_identity.read_root_identity
+def moved(root, *args, **kw):
+    if str(root).startswith({str(project)!r}) and not os.path.exists({str(project) + '-away'!r}):
+        touch('moved')
+        os.rename({str(project)!r}, {str(project) + '-away'!r})
+        os.rename({str(stranger)!r}, {str(project)!r})
+    return real(root, *args, **kw)
+artifact_identity.read_root_identity = moved""")
+        self.assertTrue((self.base / 'flags' / 'moved').exists())
+        self.assertEqual(self.told(), [])
+
+    def test_a_record_made_anew_of_another_folder_is_not_named_by_the_one_read(self):
+        project, other = self.root('late'), self.root('other')
+        rid = self.hand(self.page(project, 'first'))
+        self.number(project, self.ONE)
+        self.number(other, self.ONE)
+        self.hand(self.page(other, 'page'), disk=f"""py:import json
+read = C._number_now
+def anew(folder, show):
+    out = read(folder, show)
+    path = {str(self.record_file(rid))!r}
+    record = json.load(open(path))
+    record['folder']['inode'] += 1
+    json.dump(record, open(path, 'w'))
+    touch('anew')
+    return out
+C._number_now = anew""")
+        self.assertTrue((self.base / 'flags' / 'anew').exists())
+        self.assertEqual(self.told(), [])
+
+
+class LaterRepositoryTests(LaterRepository, CairnRegisterTests):
+    """With this host's own Cairn."""
+
+    TROUBLE = (*LaterRepository.TROUBLE, ('hang', 3.0, 1))
+
+    def setUp(self):
+        super().setUp()
+        self.set_cairn()
+
+    def test_what_cairn_did_not_receive_yet_is_named_once_received(self):
+        project = self.root('late')
+        self.set_modes('error')
+        waiting = self.page(project, 'waiting')
+        self.assertIn('Cairn registration waiting (v1)', self.show_page(waiting).stdout)
+        rid = self.pointer(waiting)['registration_id']
+        self.number(project, self.ONE)
+        self.show_page(self.page(project, 'page'))      # Cairn takes nothing: nothing more is asked of it
+        self.assertEqual(self.told(), [])
+        self.set_modes('stored')
+        self.hand(self.page(project, 'next'))           # received by this very command, before
+        self.assertEqual(self.told(), [(rid, self.ONE)])
+
+    def test_the_time_added_is_limited_and_the_rest_goes_later(self):
+        project = self.root('late')
+        earlier = {self.hand(self.page(project, name)) for name in ('first', 'second')}
+        self.number(project, self.ONE)
+        self.set_modes('stored slow')                   # each answer takes 1.5 seconds
+        self.hand(self.page(project, 'page'), disk='py:C.Turn.name_earlier.__defaults__ = (2.5,)')
+        self.assertEqual(len(self.told()), 1)
+        self.set_modes('stored')
+        self.hand(self.page(project, 'next'))
+        self.assertEqual({rid for rid, _ in self.told()}, earlier)
+        self.assertEqual(len(self.told()), 2)
+
+    def test_one_another_command_holds_is_left_and_no_note_on_a_record_is_lost(self):
+        self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
+        self.set_cairn(laptop_copy='keep')
+        project = self.root('late')
+        (self.bin / 'ssh').write_text('#!/bin/sh\nexit 255\n')
+        rid = self.hand(self.page(project, 'first'))
+        self.number(project, self.ONE)
+        lock = self.record_file(rid).parent / f'.{rid}.lock'
+        with open(lock, 'w') as handle:
+            C.fcntl.flock(handle, C.fcntl.LOCK_EX)
+            self.hand(self.page(project, 'second'))
+        self.assertEqual(self.told(), [])
+        (self.bin / 'ssh').write_text(FAKE_SSH)
+        self.hand(self.page(project, 'third'))          # the laptop gets the first one now, and Cairn hears both
+        self.assertEqual(self.told(), [(rid, self.ONE)])
+        self.assertTrue({'arrival_told', 'origin_told'} <= set(self.note(rid)))
+
+    def test_an_id_on_every_request_reads_no_folder(self):
+        reads = "py:C._number_now = lambda *a: touch('read')\nC.Turn._name = lambda *a: touch('named')"
+        for name in ('first', 'second'):
+            self.hand(self.make_page(self.reports / 'research' / name, name, name), disk=reads)
+        self.assertEqual((self.told(), list((self.base / 'flags').iterdir())), ([], []))
+
+
+class LaterRepositoryOverSshTests(LaterRepository, ServerSide):
+    """With another server's Cairn: the same words, through one ssh call each."""
+
+    def cairn_calls(self) -> list[dict]:
+        return self.calls_there()
+
+    def tearDown(self):
+        self.assertEqual(self.left_there(), [])
+
+    def test_an_answer_that_never_came_back_is_a_duplicate_the_next_time(self):
+        project = self.root('late')
+        rid = self.hand(self.page(project, 'first'))
+        self.number(project, self.ONE)
+        self.hand(self.page(project, 'page'), disk=(
+            "py:was = C.Turn.name_earlier\n"
+            "def cut(*args):\n"
+            "    open(os.path.join(os.environ['SERVERS'], 'way'), 'w').write('cut')\n"
+            "    was(*args)\n"
+            "C.Turn.name_earlier = cut"))
+        self.assertEqual((self.told(), 'origin_told' in self.note(rid)), ([(rid, self.ONE)], False))
+        self.way('open')
+        self.hand(self.page(project, 'next'))
+        self.assertEqual((self.told(), 'origin_told' in self.note(rid)), ([(rid, self.ONE)] * 2, True))
+
+    def test_a_server_from_before_this_command_keeps_it_waiting(self):
+        project = self.root('late')
+        earlier = {self.hand(self.page(project, name)) for name in ('first', 'second')}
+        self.number(project, self.ONE)
+        (self.there / 'hearting-is').write_text('before-origin')
+        before = len(self.ssh_calls())
+        self.hand(self.page(project, 'page'))
+        self.assertEqual((len(self.ssh_calls()) - before, self.told()), (2, []))       # the page, then one question
+        (self.there / 'hearting-is').unlink()
+        self.hand(self.page(project, 'next'))
+        self.assertEqual({rid for rid, _ in self.told()}, earlier)
+
+    def test_an_id_read_below_a_blocked_folder_never_goes(self):
+        project, other = self.root('company', 'late'), self.root('late')
+        scratch = BoundaryTests.scratch_folder(self)
+        earlier = [self.hand(self.page(project, 'first')),
+                   self.hand(self.make_page(scratch / 'draft', 'Draft', '1'), cwd=project)]
+        for root in (project, other):               # two artifact roots of one repository, one of them blocked now
+            self.number(root, self.ONE)
+        self.set_server(blocked_folders=[str(project)])
+        self.assertIn('Not registered on Cairn', self.show_page(self.page(project, 'second')).stdout)
+        self.hand(self.page(other, 'page'))
+        self.assertEqual(self.told(), [])
+        self.set_server(blocked_folders=[str(self.work / 'elsewhere')])
+        self.hand(self.page(other, 'next'))
+        self.assertEqual(sorted(self.told()), sorted((rid, self.ONE) for rid in earlier))
+
+
 class RequestFieldTests(CairnRegisterTests):
     """What was done and where the page is from: beside the request's words, in no ID."""
 
@@ -4664,10 +5743,11 @@ class PastHandOverTests(PastRecords):
         self.every_kind()
         done = self.run_show('--earlier', '--dry-run', extra={'FLEET_NOW_LANG': 'ko', 'TZ': 'Asia/Seoul'})
         self.assertEqual((done.returncode, done.stderr), (0, ''))
-        lines = done.stdout.splitlines()
-        self.assertEqual(lines[0], '지난 전달 8건 — 예행: 아무것도 보내거나 쓰지 않음')
-        self.assertRegex(lines[1], r'^이 서버는 등록이 꺼져 있음')
-        rows = {re.sub(r' \[\w{8}\]', '', line.strip()) for line in lines[2:]}
+        lines, person = self.blocks(done.stdout)
+        self.assertEqual(lines[1], '지난 전달 8건 — 예행: 아무것도 보내거나 쓰지 않음')
+        self.assertRegex(lines[2], r'^이 서버는 등록이 꺼져 있음')
+        self.assertEqual(person, ['  ' + lines[1], '  ' + lines[2], '  ' + next(x for x in lines if x.startswith('합계'))])
+        rows = {re.sub(r' \[\w{8}\]', '', line.strip()) for line in lines[3:]}
         for row in ('2026-12-14 06:54 cycle · proj — 보냄', '2026-12-14 07:54 unhashed · proj — 보냄(지문 없음)',
                     '2026-12-14 08:54 edited · proj — 보냄(원본이 바뀜)',
                     '2026-12-14 09:54 resized · proj — 보냄(원본이 바뀜) · 지문 없음',
@@ -4684,7 +5764,10 @@ class PastHandOverTests(PastRecords):
         self.set_cairn()
         done = self.run_show('--earlier')
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertTrue(done.stdout.startswith('8 earlier hand-overs\n'))
+        self.assertTrue(done.stdout.startswith('Not for the person (for the agent):\n8 earlier hand-overs\n'))
+        person = self.blocks(done.stdout)[1]
+        self.assertEqual(sum(x.endswith(' in Cairn artifacts') for x in person), 6, person)
+        self.assertTrue(person[-1].startswith('  Total: '), person)
         self.assertRegex(done.stdout, r'cycle \[\w{8}\] · proj — sent: v1, received \(sequence 1\)')
         self.assertRegex(done.stdout, r'resized \[\w{8}\] · proj — sent \(the source changed\) · no hash: v1, received \(sequence 4\)')
         self.assertNotIn('dry run', done.stdout)

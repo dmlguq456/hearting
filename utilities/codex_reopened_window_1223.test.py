@@ -222,7 +222,8 @@ class ReopenedSave(ReopenedSeat):
         frames = json.loads(subprocess.run(
             ["node", "-e", FRAMES, str(ROOT / "utilities/session-shell/host.cjs"), json.dumps(SCREENS)],
             capture_output=True, text=True, timeout=30, check=True).stdout)
-        self.assertEqual({name: frame.get("invalid") for name, frame in frames.items()}, dict.fromkeys(SCREENS, True))
+        self.assertEqual({name: (frame.get("invalid"), frame["lines"]) for name, frame in frames.items()},
+                         dict.fromkeys(SCREENS, (None, [])))
         cases = {"quiet window": {}, "app-server does not answer": {"shown": None},
                  "nothing can be read": {"shown": None, "footer": None},
                  **{name: {"frame": frame} for name, frame in frames.items()}}

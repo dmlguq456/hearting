@@ -786,7 +786,7 @@ def _signal_wait(record, holder):
                                                      seat_key=record.get("seat_key")),
             "registered_owner": (dict(zip(("harness", "session_id"), asker)) if holder and holder != asker else None),
             **({} if holder else {"owner_state": "unknown"}),
-            "attribution": "exact", "stale": bool(record.get("stale"))}
+            "attribution": "exact", "stale": bool(record.get("stale")), "window": record.get("window")}
 
 
 def _classify_wait(item, now, liveness):
@@ -807,9 +807,9 @@ def _classify_wait(item, now, liveness):
 
 def reobserve_message_waits(signals, *, now, owner_liveness=None):
     """Apply the collection's wait judgment to exact sources from an expired board."""
-    from human_wait_state import signals_with_holders
+    from human_wait_state import settled_liveness, signals_with_holders
 
-    liveness = owner_liveness or _session_liveness_probe()
+    liveness = owner_liveness or settled_liveness()
     items = []
     for record, holder in signals_with_holders(signals=signals, liveness=liveness):
         if holder is None:  # An unreadable lineage supplies no current row in a partial publication.
@@ -877,7 +877,7 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
     import human_wait_state
 
     instant = _time() if now is None else float(now)
-    liveness = owner_liveness or _session_liveness_probe()
+    liveness = owner_liveness or human_wait_state.settled_liveness()
     health = []
     items = []
     by_session = defaultdict(list)

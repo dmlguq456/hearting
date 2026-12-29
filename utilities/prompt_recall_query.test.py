@@ -313,7 +313,7 @@ class SearchTextTest(unittest.TestCase):
         return [word for word in recall.search_text(said).split() if any(c.isalnum() for c in word)]
 
     def test_a_folder_keeps_its_name_when_the_sentence_goes_on_after_its_slash(self):
-        for said, words in (("/srv/data/SR_CorrNet/를 확인해", ["SR_CorrNet", "를", "확인해"]),
+        for said, words in (("/srv/data/Speech_Model/를 확인해", ["Speech_Model", "를", "확인해"]),
                             ("~/.config/hearting/에는 쓰지 마", ["hearting", "에는", "쓰지", "마"]),
                             ("~/프로젝트/회의록 봐줘", ["프로젝트", "회의록", "봐줘"]),
                             ("/srv/data/runs/log.txt를 확인해", ["log.txt를", "확인해"])):

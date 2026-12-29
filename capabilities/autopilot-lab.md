@@ -186,6 +186,20 @@ approved resource in `full-run`. After the owner finishes the approved scope,
 its existing `start` of `run-verify` passes through the shared admission gate,
 which rechecks the live owner, exact resource result, pending corrections, and
 declared outputs before completing the stage and claiming `run-verify` once.
+A run handed to a new owner, before or after `full-run` was settled, is
+reviewed on the `smoke` its launch already passed: once it has ended
+successfully, inputs changed since then do not call for a new `smoke`. They are
+facts for the reviewer, whose assignment names each
+changed input, its digest at the start and now, and a start-time copy when one
+exists. A changed or missing start-bound record is refused by name, and a
+`smoke` finished after the handover, whatever its verdict, is still compared
+with the run.
+The new owner's `handoff` closes on the same record. A `smoke` that owner never
+ran is not missing once `full-run` is settled and an independent `run-verify`
+passed that run in this route, provided the `smoke` the run was started after
+had been completed. No `smoke` completion is written for it: the completion
+summary says in one line that the record passed at the start stood in. Until
+then the handoff's refusal names what is still missing.
 There is no separate close command or proof input. Only `handoff` is terminal.
 `handoff`'s gate is satisfied by *recording the successor* — a
 registered evaluation route or attempt, or an explicit human gate — so a run that
@@ -232,11 +246,22 @@ A graph ending at training without a completion callback cannot advance evaluati
 For `eval`, `eval-run` is likewise a supervised detached run whose termination
 advances `metrics`, and `sync` is the terminal node.
 
+When another run is still making a file the smoke stage needs (a checkpoint and
+its `.sha256`), no smoke worker starts yet. The owner runs the `await-files` line
+its Route steps print right before that stage, once, and ends the turn. An owner
+that makes the whole evaluation alone (`one-shot`) is told the same line. The
+owner's own supervisor reads the files and wakes the same owner when all are
+out (present, not empty, unchanged between two looks), when the run named by
+`--producer` ends without them, or at the limit. The wait holds no GPU, needs no
+attestation or sealed config, and completes no stage: the smoke, config and GPU
+rules follow as before.
+
 Release activation attaches checks to existing runs without restarting them;
 `hearting run resource-observers` repeats this operation. That observer renews its claim
 on a run every 20 seconds, ahead of a supervisor's minute, so the installed release judges
-and notifies even for a route sealed on an older one; judging and metric reads stay once a
-minute and a run's last look is judged in full. If one turn plus its 20-second sleep passes
+and notifies even for a route sealed on an older one; judging and metric reads stay together
+once a minute, for a run with source bindings too, a changed status is judged and read at once,
+and a run's last look is judged in full. If one turn plus its 20-second sleep passes
 a minute, the older release may read once and the next turn takes the run back. An
 unconfirmed notice returns no sooner than a minute later, except for a new event or a final
 look. A run that declares source bindings may still be judged by that older release. For scoring alongside

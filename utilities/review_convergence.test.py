@@ -22,6 +22,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -449,6 +450,82 @@ class RevertToJudgedContent(Base):
                 self.assertEqual((back.allowed, back.reason, back.next_action),
                                  (False, "review-subject-unchanged", "correct-and-restart"))
                 self.assertEqual(back.budget.review_convergence.state, "progressing")
+
+
+class ParentCorrectionTest(Base):
+    """An ended list opens again on a parent's correction for a solo review only; every other judgment is the same
+    whether or not one exists. (The evidence behind the answer: `review_convergence_reopen.test.py`.)"""
+
+    def histories(self):
+        """(name, leg, source after it): one lineage of each kind the rules above tell apart."""
+        first = Lineage(self.root, "first")
+        first.blocked("f1", "s1", findings=[("F1", "first"), ("F2", "first")])
+        progress = Lineage(self.root, "progress")
+        progress.blocked("p1", "s1", findings=[("F1", "first"), ("F2", "first")])
+        progress.blocked("p2", "s2", prior={progress.qid("p1", "F1"): "closed", progress.qid("p1", "F2"): "open"})
+        stalled = Lineage(self.root, "stalled")
+        stalled.blocked("t1", "s1", findings=[("F1", "first")])
+        stalled.blocked("t2", "s2", prior={stalled.qid("t1", "F1"): "open"})
+        passed = Lineage(self.root, "passed")
+        passed.blocked("q1", "s1", findings=[("F1", "first")])
+        passed.passed("q2", "s2")
+        ended = Lineage(self.root, "ended")
+        ended.blocked("e1", "s1", findings=[("F1", "first"), ("F2", "first")])
+        ended.blocked("e2", "s2", prior={ended.qid("e1", "F1"): "open", ended.qid("e1", "F2"): "open"})
+        ended.blocked("e3", "s3", prior={ended.qid("e1", "F1"): "open", ended.qid("e1", "F2"): "closed"})
+        return {"first": first, "progress": progress, "stalled": stalled, "passed": passed, "ended": ended}
+
+    def judge(self, route, leg, digest, answer, action="round"):
+        with mock.patch("dispatch_replacement.parent_corrected", side_effect=answer) as asked:
+            node = route["nodes"][0]
+            got = AUTH.decide_continuation(route, action=action, node=node, rows=list(leg.rows),
+                                           facts={"source_subject_digest": digest, "registry": self.root / "jobs.log"})
+        return got, asked.call_count
+
+    def test_only_an_ended_solo_list_asks_for_a_correction_and_changes_with_it(self):
+        for route in (solo_route(), team_route()):
+            for name, leg in self.histories().items():
+                for digest in ("s1", "s2", "s3", "s4"):
+                    with self.subTest(route=route["route_id"], history=name, digest=digest):
+                        without = decide(route, route["nodes"][0]["id"], leg.rows, digest)
+                        got, asked = self.judge(route, leg, digest, lambda *_: True)
+                        if (route["route_id"], name) == ("rt-solo", "ended"):
+                            self.assertEqual(asked, 1)
+                            self.assertFalse(without.allowed)
+                            self.assertEqual(got.budget.state, "admit" if digest == "s4" else "review-correction-required")
+                            self.assertEqual(self.judge(route, leg, digest, lambda *_: False)[0], without)
+                        else:
+                            self.assertEqual((asked, got), (0, without))
+
+    def test_a_team_owner_still_closes_its_ended_list_and_a_solo_owner_never_does(self):
+        leg = self.histories()["ended"]
+        closed, asked = self.judge(team_route(), leg, "s3", lambda *_: True, action="owner-closure")
+        self.assertEqual((closed.allowed, closed.budget.state, asked), (True, "exhausted", 0))
+        self.assertEqual(self.judge(solo_route(), leg, "s3", lambda *_: True, action="owner-closure")[0].reason,
+                         "owner-closure-review-of-own-work")
+
+    def test_a_finding_that_came_back_twice_does_not_end_the_new_episode_at_once(self):
+        leg = Lineage(self.root, "twice")
+        leg.blocked("w1", "s1", findings=[("F1", "first")])
+        leg.passed("w2", "s2")
+        leg.blocked("w3", "s3", prior={leg.qid("w1", "F1"): "regressed"})
+        leg.passed("w4", "s4")
+        leg.blocked("w5", "s5", prior={leg.qid("w1", "F1"): "regressed"})
+        self.assertFalse(self.judge(solo_route(), leg, "s6", lambda *_: False)[0].allowed)
+        opened = self.judge(solo_route(), leg, "s6", lambda *_: True)[0]
+        self.assertEqual((opened.allowed, [item[0] for item in opened.budget.review_convergence.open_findings]),
+                         (True, [leg.qid("w1", "F1")]))
+
+    def test_the_refused_start_tells_a_solo_owner_who_can_open_it(self):
+        leg = self.histories()["ended"]
+        for route, told in ((solo_route(), True), (team_route(), False)):
+            node = route["nodes"][0]
+            ended = decide(route, node["id"], leg.rows, "s4")
+            hint = CAP.recovery_fields("review-worker", ended.budget.state, route=route, node=node,
+                                       jobs=self.root / "jobs.log", budget=ended.budget)["recovery_hint"]
+            self.assertTrue(hint.startswith("Review convergence ended ("))
+            self.assertEqual((f"Write the remaining findings (`{leg.qid('e1', 'F1')}`) in your report" in hint,
+                              "a correction your parent session sends to this work does" in hint), (told, told))
 
 
 class MixedGroupNotice(unittest.TestCase):

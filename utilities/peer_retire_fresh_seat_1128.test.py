@@ -302,7 +302,9 @@ class PendingWaitLineTest(SeatBase):
                 self.assertIn("pending=true", line)
                 detail = line.split(" detail=", 1)
                 self.assertEqual(len(detail), 2, line)
-                self.assertEqual(detail[1], peer._retire_wait_detail(reason))
+                # A window whose process was never read is read again; the line says so.
+                self.assertEqual(detail[1], peer._retire_wait_detail(
+                    "foreground-unread" if reason == "foreground-unverified" else reason))
                 self.assertTrue(detail[1].strip())
 
     def test_release_lines_name_the_cause_family(self):

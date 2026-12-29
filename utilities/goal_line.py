@@ -8,9 +8,13 @@ option or label names it, and anything missing or unreadable shows nothing.
 ``card_words`` gives a handed-on card the person's own words the same way: the document's
 「사용자 말씀」 section or, without one, the latest prompts the session's timeline knows to
 be the person's.
+
+A goal stands until its own status line says it was achieved or stopped (:func:`standing`): one nobody works on
+is found in the project's artifact folder (:func:`_project_goals`) and says for how many days it has stood still.
 """
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
@@ -19,7 +23,7 @@ import sys
 import threading
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -32,6 +36,8 @@ WORDS_BYTES = 2_000              # the person's words under a card's goal line, 
 RECENT_WORDS = 3
 CARD_GOALS = 1                  # a saved card carries the latest one: it is injected within 2,400 bytes
 MAX_ROUTES = 30                 # the launches looked back over, newest first
+ENDED = ("achieved", "stopped") # what a goal's status line closes it with; nothing else, and no time that passes, does (12-29)
+STALL_SECONDS = 2 * 86400       # a goal that has not moved for this long stands still
 _MAX_BYTES = 64 * 1024
 _CHUNK = 4 * 1024 * 1024
 # A path as written in prose: ends at the first space, quote, bracket or separator.
@@ -40,6 +46,11 @@ _NOT_DOING = re.compile(r"^\s*(?:[-*]\s+)?\**(?:안 할 것|하지 않을 것|no
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _OWNER = re.compile(r"(?:감독|supervisor|steward)\s*\[([0-9a-z]{1,8})\]", re.I)
+# The one status line, between the title and the first section: how it ended and that day, or the day it rests until. Any other
+# wording (a day it should be done by, a stop with no reason) is no status: a goal never ends by a line that cannot be read.
+_STATUS = re.compile(r"(?:[-*]\s+)?(?:상태|status)\s*[:：]\s*(?:(?P<achieved>이룸|achieved)|(?P<stopped>그만둠|stopped)"
+                     r"|(?P<resting>쉼(?=\s+\S+?\s*까지)|resting\s+until))\s+(?P<day>\d{4}-\d{2}-\d{2})(?(resting)(?:\s*까지)?)"
+                     r"(?(stopped)\s*[—–-]+\s*[^\s—–-].*|\s*(?:[—–-].*)?)", re.I)
 _WORDS_HEADING = re.compile(r"사용자\s*(?:말씀|원문)|(?:the\s+)?(?:user|person)['’]?s?['’]?\s+(?:own\s+)?words", re.I)
 # What ``work_intent.prompt_excerpt`` lets through although it is not, or may not be, the person's:
 # a tag, a command with a plugin name, a line opening with a session, request or alarm label (`[d7] …`;
@@ -119,13 +130,24 @@ def _first_quote(block: str) -> str:
     return block
 
 
+def _status(text: str) -> tuple[str, str] | None:
+    """``("achieved" | "stopped" | "resting", day)`` of a goal document's status line, None for any other line."""
+    found = _STATUS.fullmatch(_plain(text))
+    try:
+        return found and (next(name for name in ("achieved", "stopped", "resting") if found[name]),
+                          date.fromisoformat(found["day"]).isoformat())
+    except ValueError:                          # a day the calendar does not have
+        return None
+
+
 def read_goal(path) -> dict | None:
-    """``{"end", "premise", "said", "owner", "date", "path"}`` of one goal document, or None.
+    """``{"end", "premise", "said", "owner", "date", "path", "state", "day", "changed"}`` of one goal document, or None.
 
     ``end`` is the first sentence under 「끝의 모습」, else the ``# 목표 — `` title; ``premise``
     is the first line under 「전제」 and ``said`` the first quotation under 「사용자 말씀」 (empty
     without one); ``owner`` is the supervisor's number the title names (「감독 [74]」), or empty;
-    ``date`` is the day the file changed.
+    ``date`` is the day the file changed and ``changed`` when; ``state`` is what the status line between the title and
+    the first section says, "doing" without one that can be read, and ``day`` the day written there.
     """
     try:
         with open(path, "rb") as handle:
@@ -133,15 +155,18 @@ def read_goal(path) -> dict | None:
         changed = os.stat(path).st_mtime
     except (OSError, ValueError):
         return None
-    title, owner, sections, current = "", "", {}, None
+    title, owner, sections, current, status, on_top = "", "", {}, None, None, False
     for line in text.splitlines():
         heading = _HEADING.match(line)
         if heading is None:
             if current is not None:
                 sections[current].append(line)
+            elif on_top and not status:
+                status = _status(line)
             continue
         level, name = len(heading[1]), _plain(heading[2])
-        if level == 1 and not title:
+        on_top = level == 1 and not title
+        if on_top:
             owner = (_OWNER.search(name) or ("", ""))[1]
             title = re.sub(r"^(?:목표|goal)\s*[—–:\-]\s*", "", name, flags=re.I)
             title = re.sub(r"\s*\([^()]*\d{4}-\d{2}-\d{2}[^()]*\)\s*$", "", title)     # when and who set it
@@ -158,7 +183,24 @@ def read_goal(path) -> dict | None:
         return None
     return {"end": end, "premise": _first_block(sections.get("premise", [])),
             "said": _first_quote(_first_block(sections.get("said", []))), "owner": owner,
-            "date": datetime.fromtimestamp(changed).strftime("%m-%d"), "path": str(path)}
+            "date": datetime.fromtimestamp(changed).strftime("%m-%d"), "path": str(path),
+            "state": status[0] if status else "doing", "day": status[1] if status else "", "changed": changed}
+
+
+def standing(goal: dict, launched: str = "", running: bool = False, now=None) -> dict:
+    """``{"state", "days"[, "day"]}``: where a goal stands and how many days ago it last moved.
+
+    It moved when its document changed or when work for it was last launched (``launched``, a registry time), whichever
+    is later. One not ended nor at rest that has not moved for ``STALL_SECONDS`` is "stalled", unless work for it runs now.
+    A rest holds through the day it names (``day``; of an ended one, the day it ended)."""
+    now = time.time() if now is None else now
+    still = now - max(goal["changed"], _seconds(launched) if launched else 0)
+    state, day = goal["state"], goal["day"]
+    if state == "resting" and day < date.fromtimestamp(now).isoformat():
+        state, day = "doing", ""
+    if state == "doing" and still >= STALL_SECONDS and not running:
+        state = "stalled"
+    return {"state": state, "days": max(0, int(still // 86400)), **({"day": day} if day else {})}
 
 
 def task_goals(text, artifact_root=None) -> list[dict]:
@@ -179,10 +221,13 @@ def _cut(text: str, room: int) -> str:
     return text if len(text) <= room else text[:room - 1].rstrip() + "…"
 
 
-def line(goal: dict, artifact_root, t) -> str:
+def line(goal: dict, artifact_root, t, others: int = 0) -> str:
     """``목표: … · 전제: … (목표 글 MM-DD 고침 · <path>)`` in ``MAX_LINE`` characters: the premise is
-    shortened first, then the end state; the date and the path stay whole. ``t`` is a UI-text translator."""
+    shortened first, then the end state; the date and the path stay whole. ``t`` is a UI-text translator.
+    ``others``: how many more goals are open, said before the path (``그 밖에 열린 목표 6``, a saved card)."""
     path = shown_path(goal["path"], artifact_root)
+    if others:
+        path = t("goal.line_others", n=others) + " · " + path
 
     def make(end, premise):
         key = "goal.line_premise" if premise else "goal.line"
@@ -199,10 +244,24 @@ def line(goal: dict, artifact_root, t) -> str:
     return make(_cut(end, max(MAX_LINE - len(make("x", "")) + 1, 20)), "")
 
 
+def still_line(goal: dict, stands: dict, nobody: bool, artifact_root, t) -> str:
+    """``멈춘 목표: … · N일째 멈춤 (<path>)``, or ``쉬는 목표: … · <day>까지 쉼 (<path>)``, in ``MAX_LINE`` characters, the end state
+    shortened; ``nobody``: no window is known to have it."""
+    key = "goal.resting" if stands["state"] == "resting" else "goal.stalled_unknown" if nobody else "goal.stalled"
+
+    def make(end):
+        return t(key, end=end, days=stands["days"], day=stands.get("day", ""), path=shown_path(goal["path"], artifact_root))
+    return make(_cut(goal["end"].rstrip(), max(MAX_LINE - len(make("")), 20)))
+
+
 # A line `line` wrote, in either catalog language: its own wording about the file's date and the path
 # of a goal document at the end. A person's `목표: … · <path>)` line has neither and is not one.
-_WRITTEN = re.compile(r"(?:목표: .* \(목표 글 \d\d-\d\d 고침|Goal: .* \(goal file changed \d\d-\d\d) · "
+_WRITTEN = re.compile(r"(?:목표: .* \(목표 글 \d\d-\d\d 고침(?: · 그 밖에 열린 목표 \d+)?"
+                      r"|Goal: .* \(goal file changed \d\d-\d\d(?: · other open goals \d+)?) · "
                       r"(?P<path>(?:[^()]*/)?(?P<name>GOAL-[^/()]*\.md))\)")
+
+
+_OTHERS = re.compile(r" · (?:그 밖에 열린 목표|other open goals) \d+(?= · [^·]*$)")
 
 
 def written_name(text: str) -> str:
@@ -355,8 +414,71 @@ def _rows_naming(jobs: Path, needles: list[bytes]):
                 yield block[start:stop]
 
 
-def launched_routes(session_ids, jobs=None):
-    """Route files of the work these sessions launched themselves, most recently touched first."""
+def _stamp(at: float) -> str:
+    """A time as the registry's rows begin with it, to the second."""
+    return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _seconds(stamp: str) -> float:
+    return datetime.fromisoformat(stamp + "+00:00").timestamp()
+
+
+# Whose a launch and a goal are once a seat went on (12-29): the window that took it on reads as the one before it, and what the
+# earlier one did after that is its own. The panel's headings, the cards and the steward check all judge by these two.
+
+def _moved(seats=None) -> dict:
+    """``{session id: (who holds its seat now, when it handed it on)}`` of ``dispatch_seat_handover.seats_moved``."""
+    if seats is None:
+        from dispatch_seat_handover import seats_moved
+        seats = seats_moved()
+    return {key[1]: value for key, value in seats.items()}
+
+
+def _now_of(moved: dict, sid: str, at: str) -> str:
+    """The session a launch counts for: who holds the seat now, where it was launched before the seat went on."""
+    holder, left = moved.get(sid, (None, 0))
+    return holder[1] if holder and at <= _stamp(left) else sid
+
+
+def _began(harness: str, sid: str) -> str:
+    """When this conversation began: the first line of its timeline, which is only added to; "" where it has none. (Both times in the
+    number table are written anew when a window comes back after its row was dropped: Claude's ``startedAt`` is its process's.)"""
+    if (harness, sid) not in _begun:
+        try:
+            _fleet_on_path()
+            from fleet import titles
+            with open(titles.timeline_path(sid, harness=harness), "rb") as handle:
+                _begun[harness, sid] = _stamp(json.loads(handle.readline(titles.TIMELINE_LINE_MAX))["at"])
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            return ""
+    return _begun[harness, sid]
+
+
+_begun: dict[tuple[str, str], str] = {}
+
+
+def _set_by(owner: str, launches, holders: dict, moved: dict) -> list[str]:
+    """The sessions whose own a goal is whose title names the number ``owner``, the first to launch work for it first; [] where
+    nobody known set it. ``launches``: the ``(time, session id)`` known of work for it.
+
+    The window with that number, where its seat launched work for the goal or it had the number before anybody did (a supervisor may
+    leave all the work to others). Else the goal went with the seats that worked on it. Where none went on, the number may have come
+    back with its window: it did where the conversation there had begun before that work, else it is another window's by now."""
+    first, back = min((at for at, _sid in launches), default=""), []
+    if owner in holders:
+        harness, sid, since = holders[owner]
+        seat = _now_of(moved, sid, first)           # (its window may still be open under its number after it handed the seat on)
+        if since is None or not first or _stamp(since) < first or any(_now_of(moved, who, at) == seat for at, who in launches):
+            return [seat]
+        line = [sid, *(who for who, (holder, _left) in moved.items() if holder[1] == sid)]      # (a ``/clear`` keeps the number)
+        back = [sid] if any("" < _began(harness, who) <= first for who in line) else []
+    went = dict.fromkeys(now for at, who in sorted(launches) if (now := _now_of(moved, who, at)) != who)
+    return [*went] or back
+
+
+def launched_routes(session_ids, jobs=None, until=None):
+    """``(route file, launcher, time)`` of the work these sessions launched themselves, most recently touched first; of one in
+    ``until`` only what it launched up to that time."""
     import dispatch_registry_cache
     ids = {str(item) for item in session_ids if item}
     if not ids:
@@ -372,47 +494,57 @@ def launched_routes(session_ids, jobs=None):
         if len(fields) < 6:
             continue
         meta = dict(dispatch_registry_cache._parse_completion(fields[5]))
-        if meta.get("parent_sid") not in ids or meta.get("dispatch_depth") != "1":
+        sid, at = meta.get("parent_sid"), fields[0][:19]
+        if sid not in ids or meta.get("dispatch_depth") != "1" or until and at > until.get(sid, at):
             continue
         route_file = meta.get("route_file")
         if route_file and route_file not in seen:
             seen.add(route_file)
-            yield route_file
+            yield route_file, sid, at
             if len(seen) >= MAX_ROUTES:
                 return
 
 
-def _stands(path, root, owner: str, sid: str) -> bool:
+def _stands(path, root, owner: str, sid: str, launches=(), moved=None) -> bool:
     """Whether a goal document is this window's: one in the project's artifact folder ``root``, else one whose
-    title names the window's number. Another project's goal that the window's work only read is not."""
+    title names the window's number, or that of a window whose seat it took on (:func:`_set_by`). Another project's goal
+    that the window's work only read is not."""
     if root and os.path.realpath(path).startswith(os.path.realpath(root) + os.sep):
         return True
+    if not owner:
+        return False
     _fleet_on_path()
-    from fleet.session_tags import assigned_tags
-    tag_of = assigned_tags()
-    return bool(owner) and any(tag_of(harness, sid) == owner for harness in ("claude", "codex", "opencode"))
+    from fleet.session_tags import tag_holders
+    holders = tag_holders()
+    return (owner in holders and holders[owner][1] == sid
+            or sid in _set_by(owner, launches, holders, _moved() if moved is None else moved))
 
 
 def own_lines(lines: list[str], sid: str, cwd: str) -> list[str]:
-    """The goal lines an earlier save wrote that are still this window's. A relative path was written from inside
+    """The goal lines an earlier save wrote that are still this window's and have not ended. A relative path was written from inside
     its work's artifact folder; a whole one is judged like a fresh find, against the folder of the card's ``cwd``."""
     _fleet_on_path()
     from fleet.collectors.project_status import artifact_root
     root = artifact_root(cwd) if cwd else None
     def own(text):
         path = _WRITTEN.fullmatch(text)["path"]
-        return not os.path.isabs(path) or _stands(path, root, (read_goal(path) or {}).get("owner", ""), sid)
-    return [text for text in lines if own(text)]
+        goal = read_goal(os.path.join(root or "", path)) or {}
+        return goal.get("state") not in ENDED and (not os.path.isabs(path) or _stands(path, root, goal.get("owner", ""), sid))
+    return [_OTHERS.sub("", text) for text in lines if own(text)]          # (how many more are open was counted then)
 
 
 def recent_goals(session_ids, *, jobs=None) -> list[tuple[dict, str]]:
     """``(goal, artifact_root)`` of at most two of this window's (the first session's) goal documents that the
-    sessions' recent work pointed at, most recently used first; empty when there is none or nothing can be read."""
+    sessions' recent work pointed at, most recently used first; empty when there is none or nothing can be read.
+    What the windows before it launched until they handed the seat on is this window's work too. One whose status
+    line says it ended is passed over."""
     session_ids = [str(item) for item in session_ids if item]
     found: dict[str, tuple[dict, str]] = {}
     try:
         import work_intent
-        for route_file in launched_routes(session_ids, jobs):
+        moved, launches = _moved() if session_ids else {}, {}
+        until = {sid: _stamp(left) for sid, (holder, left) in moved.items() if holder[1] == session_ids[0]}
+        for route_file, launcher, at in launched_routes([*session_ids, *until], jobs, until):
             try:
                 with open(route_file, encoding="utf-8") as handle:
                     route = json.load(handle)
@@ -422,8 +554,9 @@ def recent_goals(session_ids, *, jobs=None) -> list[tuple[dict, str]]:
                 continue
             for path in goal_paths(text, root):
                 key = os.path.realpath(path)
+                launches.setdefault(key, []).append((at, launcher))
                 goal = None if key in found else read_goal(path)
-                if goal and _stands(key, root, goal["owner"], session_ids[0]):
+                if goal and goal["state"] not in ENDED and _stands(key, root, goal["owner"], session_ids[0], launches[key], moved):
                     found[key] = (goal, root)
                     if len(found) == MAX_GOALS:
                         return list(found.values())
@@ -447,9 +580,10 @@ _LOOK_WAIT = 0.05               # and holds the panel this long at most
 _POPUP_READ_SECONDS = 6
 _RETRY_SECONDS = 300
 _LAUNCH = re.compile(r"(?:^|,)(parent_sid|route_file|artifact_root|main_runtime_harness)=([^,\n]*)")
-_launches: dict[str, dict] = {}
-# ("route", file) -> its goal document's path or ""; ("goal", path) ->
-# (its stat, what `read_goal` gave); ("real", root) -> its real path; ("root", folder) -> its artifact root.
+_launches: dict[tuple, dict] = {}
+# ("route", file) -> the goal documents its request points at; ("goal", path) ->
+# (its stat, what `read_goal` gave); ("real", root) -> its real path; ("root", folder) -> its artifact root;
+# ("project", root, registry) -> `_project_goals`.
 # Each with the time it is due to be looked at again.
 _reads: dict[tuple, tuple] = {}
 _asked: deque = deque()
@@ -485,30 +619,34 @@ def _launch_rows(jobs, since: str, chunk: int):
                 return
 
 
-def week_launches(jobs=None, now=None) -> dict[str, dict]:
-    """``route file -> {"at", "sid", "harness", "root"}`` of the work every window launched in the last seven days. The
-    registry is read back only as far as the newest row known, and not at all while it stands unchanged."""
+def week_launches(jobs=None, now=None, *, whole=False) -> dict[str, dict]:
+    """``route file -> {"at", "sid", "harness", "root", "by"}`` of the work every window launched in the last seven days: its latest
+    launch, and in ``by`` when each session that launched it did so first. The registry is read back only as far as the newest row
+    known, and not at all while it stands unchanged. ``whole``: all it holds, not the last seven days alone."""
     jobs, now = _jobs_file(jobs), time.time() if now is None else now
-    day = lambda at: datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")  # noqa: E731
-    known = _launches.setdefault(jobs, {"sign": None, "newest": "", "rows": {}})
+    known = _launches.setdefault((jobs, whole), {"sign": None, "newest": "", "rows": {}})
     try:
         info = os.stat(jobs)
     except OSError:
         return known["rows"]
-    sign, since = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns), day(now - WINDOW_SECONDS)
+    sign, since = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns), "" if whole else _stamp(now - WINDOW_SECONDS)
     if sign != known["sign"]:
         # (rows stand in the order they were added, give or take the hour a slow writer holds one)
         newest = known["newest"]
-        back = max(since, day(datetime.fromisoformat(newest + "+00:00").timestamp() - 3600)) if newest else since
+        back = max(since, _stamp(_seconds(newest) - 3600)) if newest else since
         try:
             for row in _launch_rows(jobs, back, _TAIL if newest else _CHUNK):
                 fields = row.decode("utf-8", "replace").split("\t")
                 meta = dict(_LAUNCH.findall(fields[5])) if len(fields) > 5 else {}
                 name, at = meta.get("route_file"), fields[0][:19]
-                if name and meta.get("parent_sid") and at > known["rows"].get(name, {"at": ""})["at"]:
-                    known["rows"][name] = {"at": at, "sid": meta["parent_sid"], "root": meta.get("artifact_root", ""),
-                                           "harness": meta.get("main_runtime_harness", "")}
+                if not name or not meta.get("parent_sid"):
+                    continue
+                row = known["rows"].get(name, {"at": "", "by": {}})
+                if at > row["at"]:
+                    row = known["rows"][name] = {"at": at, "sid": meta["parent_sid"], "root": meta.get("artifact_root", ""),
+                                                 "harness": meta.get("main_runtime_harness", ""), "by": row["by"]}
                     known["newest"] = max(known["newest"], at)
+                row["by"][meta["parent_sid"]] = min(at, row["by"].get(meta["parent_sid"], at))
         except (OSError, ValueError):
             return known["rows"]
         known["sign"] = sign
@@ -517,13 +655,16 @@ def week_launches(jobs=None, now=None) -> dict[str, dict]:
     return known["rows"]
 
 
-def _read_route(route_file: str) -> str:
-    """The goal document a route's request points at first, or ""."""
+def _read_route(route_file: str) -> tuple[str, ...]:
+    """The goal documents a route's request points at, the one it stands under first."""
     import work_intent
     with open(route_file, encoding="utf-8") as handle:
-        route = json.load(handle)
+        text = handle.read()
+    if "GOAL-" not in text:                                                # (most of them, and all of a project's are read once)
+        return ()
+    route = json.loads(text)
     paths = goal_paths(work_intent.original_work_request(route["work_request"]["text"]), route.get("artifact_root"))
-    return os.path.realpath(paths[0]) if paths else ""
+    return tuple(map(os.path.realpath, paths))
 
 
 def _look(path: str) -> tuple:
@@ -550,22 +691,32 @@ def _load(key: tuple) -> tuple:
         from fleet.collectors import project_status
         root = project_status.artifact_root(name)
         return (os.path.realpath(root) if root else ""), time.time() + _RETRY_SECONDS
-    path = _read_route(name)
-    if path and ("goal", path) not in _reads:                              # (its document with it, so that a drawing has both)
-        _reads["goal", path] = _load(("goal", path))
-    return path, never
+    if kind == "project":
+        return _project_goals(name, key[2]), time.time() + _RETRY_SECONDS
+    paths = _read_route(name)
+    for path in paths[:1]:                                                 # (its document with it, so that a drawing has both)
+        if ("goal", path) not in _reads:
+            _reads["goal", path] = _load(("goal", path))
+    return paths, never
 
 
-def _reader() -> None:
+def _read(key: tuple) -> None:
+    """Read one of these now, in this thread."""
+    try:
+        _reads[key] = _load(key)
+    except Exception:  # noqa: BLE001 -- what cannot be read is no goal, and is asked again after a while
+        nothing = {"goal": (None, None), "route": (), "project": None}.get(key[0], "")
+        _reads[key] = (_held(key, nothing), time.time() + _RETRY_SECONDS)
+
+
+def _reader(asked: deque = _asked) -> None:
     while True:
         try:
-            key = _asked.popleft()
+            key = asked.popleft()
         except IndexError:
             return
         try:
-            _reads[key] = _load(key)
-        except Exception:  # noqa: BLE001 -- what cannot be read is no goal, and is asked again after a while
-            _reads[key] = (_held(key, (None, None) if key[0] == "goal" else ""), time.time() + _RETRY_SECONDS)
+            _read(key)
         finally:
             _asking.discard(key)
 
@@ -601,9 +752,120 @@ def _goal_id(path: str) -> str:
     return hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
-def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=None, now=None):
-    """What the work tab's headings read, ``{"mine": [...]}`` (None where this window has no goal), and each route and
+# A goal nobody works on any more is no route's to find, so the project's own folder names them all (12-29). That takes the
+# registry whole and each of the project's route files once: a reader thread's work for the panel, the steward check's own.
+
+def _project_goals(root: str, jobs, own=()) -> dict[str, dict]:
+    """``{path: {"goal", "rows", "last", "running"}}`` of every goal document in a project's artifact folder (its real path):
+    ``rows`` the launches (:func:`week_launches`) that stand under it, ``last`` when work that points at it was last launched
+    and ``running`` whether such work runs now. Work launched from another project's folder counts where a session of ``own`` did it."""
+    found = {}
+    for path in glob.glob(os.path.join(glob.escape(root), "research", "*", "inputs", "GOAL-*.md")):
+        path = os.path.realpath(path)
+        _read(("goal", path))
+        if goal := _held(("goal", path), (None, None))[1]:
+            found[path] = {"goal": goal, "rows": [], "last": "", "running": False}
+    if not found:
+        return found
+    launched = dict(week_launches(jobs, whole=True))
+    others = {row["root"] for row in launched.values()} - {root, ""}
+    _learn([("real", name) for name in others], _FIRST_READ_SECONDS)           # (another project's may stand on a drive that hangs)
+    names = [name for name, row in launched.items()
+             if root in (row["root"], _held(("real", row["root"]), "")) or not row["by"].keys().isdisjoint(own)]
+    # Never read, or not readable a while ago: eight at a time, apart from what a drawing asks for. (A thousand files the drive has to
+    # fetch took one reader twenty seconds and more, eight of them three to five.)
+    now = time.time()
+    unread = deque(("route", name) for name in names if _reads.get(("route", name), (None, 0))[1] <= now)
+    readers = [threading.Thread(target=_reader, args=(unread,), daemon=True) for _ in range(min(8, len(unread)))]
+    for reader in readers:
+        reader.start()
+    for reader in readers:
+        reader.join()
+    running = _running(jobs)
+    for name in names:
+        for at, path in enumerate(_held(("route", name), ())):
+            if entry := found.get(path):
+                entry["last"] = max(entry["last"], launched[name]["at"])
+                entry["running"] |= name in running
+                entry["rows"] += [launched[name]] if at == 0 else []
+    return found
+
+
+def _running(jobs) -> set[str]:
+    """The route files whose own work runs now: an open row of the registry whose process lives. A row whose process
+    ended unseen can stand open for weeks."""
+    import dispatch_contract_process as processes
+    import dispatch_registry_cache
+    found = set()
+    for row in _rows_naming(Path(jobs), [b"\topen\t", b"\trunning\t"]):
+        fields = row.decode("utf-8", "replace").split("\t")
+        if len(fields) > 5 and fields[1] in ("open", "running"):
+            meta = dict(dispatch_registry_cache._parse_completion(fields[5]))
+            if meta.get("dispatch_depth") == "1" and any(processes.process_identity_is_live(known.pid, known.expected_start)
+                                                         for known in processes.authoritative_process_identities(meta)):
+                found.add(meta.get("route_file", ""))
+    return found
+
+
+def _work_for(entry: dict) -> list[tuple[str, str]]:
+    """The ``(time, session id)`` known of work for a goal of the project, for :func:`_set_by`. Where no work was ever launched the
+    document's last change stands for it, so that a number given anew after it brings nobody the goal."""
+    return [(at, who) for row in entry["rows"] for who, at in row["by"].items()] or [(_stamp(entry["goal"]["changed"]), "")]
+
+
+def open_goals(session_ids, root, *, jobs=None, now=None) -> list[tuple[dict, dict, bool, bool]]:
+    """``(goal, where it stands, own, nobody)`` of the goals of the project ``root`` that have not ended, the one that moved last first:
+    every one that is this window's (``own``: the first session's, or of the sessions its role came from), and of the others the ones
+    that stand still with no window known to have them now (``nobody``), which every steward of the project is to see.
+
+    Whose a goal is goes as on the panel: the window's that set it, and one whose title names no number the windows' that launched
+    work for it; such a one that nobody launched work for in the last seven days has no window known."""
+    _fleet_on_path()
+    from fleet.session_tags import tag_holders
+    now, root = time.time() if now is None else now, os.path.realpath(root)
+    holders, moved, since, found = tag_holders(), _moved(), _stamp(now - WINDOW_SECONDS), []
+    here = {holder[1] for holder in holders.values()} | set(session_ids)
+    sids = {*session_ids, *(sid for sid, (holder, _left) in moved.items() if holder[1] in session_ids)}
+    for entry in _project_goals(root, _jobs_file(jobs), sids).values():
+        goal, stands = entry["goal"], standing(entry["goal"], entry["last"], entry["running"], now)
+        if stands["state"] in ENDED:
+            continue
+        if goal["owner"]:
+            whose = lately = set(_set_by(goal["owner"], _work_for(entry), holders, moved))
+        else:
+            launched = [(row["at"], _now_of(moved, row["sid"], row["at"])) for row in entry["rows"]]
+            whose, lately = {who for _at, who in launched}, {who for at, who in launched if at >= since}
+        own = not whose.isdisjoint(session_ids)
+        # (with no number table to read, who has a number and which window is there cannot be told: nothing is guessed)
+        nobody = stands["state"] == "stalled" and (lately.isdisjoint(here) if holders else not lately and not goal["owner"])
+        if own or nobody:
+            found.append((goal, stands, own, nobody))
+    return sorted(found, key=lambda item: (item[1]["days"], -item[0]["changed"], item[0]["path"]))
+
+
+def card_line(sid: str, cwd: str, t) -> tuple[str, str]:
+    """``(document's name, its line)`` of the one goal a saved card carries, ("", "") without one: the latest open one this session's
+    work pointed at, else the one of its own that moved last. The line counts this window's other open goals of the project."""
+    _fleet_on_path()
+    from fleet.collectors.project_status import artifact_root
+    recent, root = recent_goals([sid])[:CARD_GOALS], artifact_root(cwd) if cwd else None
+    own = [goal for goal, _stands_at, mine, _nobody in open_goals([sid], root) if mine] if root else []
+    goal, base = recent[0] if recent else (own[0], root) if own else (None, None)
+    if goal is None:
+        return "", ""
+    others = sum(os.path.realpath(other["path"]) != os.path.realpath(goal["path"]) for other in own)
+    return os.path.basename(goal["path"]), line(goal, base, t, others)
+
+
+def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=None, now=None, seats=None, holders=None):
+    """What the work tab's headings read, ``{"mine": [...], "still": [...]}`` (None where this window has no goal), and each route and
     direction check of ``panel`` marked with its heading (``goal``).
+
+    ``mine`` are the goals being worked on, a heading each; ``still`` the ones that stand still, rest or ended, a row each at the
+    bottom. Each says where it stands (:func:`standing`: ``state``, ``days``, ``day``). No time that passes takes a goal away
+    (12-29, the person: "애초에 목표는 명시적으로 닫는게 아닌이상 닫으면 안되지"): only its status line ends it, and then it is there on
+    the day that line names and the next. The goals no work of the last seven days points at come from the project's folder, once a
+    reader thread has read it.
 
     A goal is the window's that set it (the number its title names) and, while they work on it, of the windows that
     launched work for it: in the last day (``WORKED_SECONDS``), or still listed here. Nobody declares it (12-26, the person:
@@ -611,7 +873,11 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
     work for it was launched, never guessed onto one window. A route stands under the goal its request points at where that is
     this window's; one that names none under the window's one goal where it has one alone; else under none. ``worked`` on a
     heading: the known windows (``sessions``) that launched work for it in the last day, the latest first, the one that set it
-    left out (its number stands on the heading). ``tag_of(harness, sid)`` is a session's number."""
+    left out (its number stands on the heading). ``tag_of(harness, sid)`` is a session's number.
+
+    A window that took a seat on is the window before it (12-29): what that one launched until then is its own, the goal its number
+    set too (:func:`_set_by`), and the heading's number is the one the window has now. ``seats``: ``seats_moved``'s, none where nothing
+    was handed on; ``holders``: who holds each number and since when (``session_tags.tag_holders``), else this window alone its own."""
     now, jobs = time.time() if now is None else now, _jobs_file(jobs)
     launched = week_launches(jobs, now)
     # (this window's own folder first and alone: another project's may stand on a drive that hangs)
@@ -619,7 +885,10 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
     whole = _learn([("real", own)] if own else [], _FIRST_READ_SECONDS)
     _learn([("real", row["root"]) for row in launched.values() if row["root"]], _FIRST_READ_SECONDS)
     root = _held(("real", own), "")
-    near = {name: row for name, row in launched.items() if row["sid"] == sid or root and _held(("real", row["root"]), "") == root}
+    moved = _moved(seats or {})
+    now_of = {name: _now_of(moved, row["sid"], row["at"]) for name, row in launched.items()}
+    near = {name: row for name, row in launched.items()
+            if sid in (row["sid"], now_of[name]) or root and _held(("real", row["root"]), "") == root}
     files = {os.path.basename(name)[:-5]: name for name in launched}
     file_of = lambda rid: files.get(rid) or (os.path.join(root, ".runtime", "routes", rid + ".json") if root else "")  # noqa: E731
     routes = [row for row in panel.get("routes") or () if row.get("id")]
@@ -633,48 +902,80 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
     elif window not in _complete:
         return None                 # the first reading is under way: the tab stands as it does without goals
 
-    paths = {_held(key, "") for key in names} - {""}
+    if root:
+        _learn([("project", root, jobs)], _LOOK_WAIT)
+    project = root and _held(("project", root, jobs), None) or {}
+    paths = {path for key in names for path in _held(key, ())[:1]}.union(project)
     _learn([("goal", path) for path in paths], _FIRST_READ_SECONDS)
     documents = {path: _held(("goal", path), (None, None))[1] for path in paths}        # (one look at each a drawing)
     goal_at = documents.get
 
     def goal_of(route_file):
-        path = _held(("route", route_file), "")
+        path = next(iter(_held(("route", route_file), ())), "")
         return path if path and goal_at(path) else ""
 
     marks = [(row, goal_of(file_of(row["id"]))) for row in [*routes, *checks]]
-    stamp, day = (datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") for at in (now, now - WORKED_SECONDS))
+    stamp, day = _stamp(now), _stamp(now - WORKED_SECONDS)
     listed = {path for _row, path in marks if path}
-    used, here, worked = dict.fromkeys(listed, stamp), set(listed), {}
+    used, here, worked, launches, pointed = dict.fromkeys(listed, stamp), set(listed), {}, {}, {}
     for name, row in near.items():
+        for path in _held(("route", name), ()):
+            pointed[path] = max(pointed.get(path, ""), row["at"])
         if path := goal_of(name):
             used[path] = max(used.get(path, ""), row["at"])
-            here |= {path} if row["sid"] == sid else set()
+            here |= {path} if now_of[name] == sid else set()
+            launches.setdefault(path, []).extend((at, who) for who, at in row["by"].items())
             if row["at"] >= day:
                 times = worked.setdefault(path, {})
-                times[row["sid"]] = max(times.get(row["sid"], ""), row["at"])
+                times[now_of[name]] = max(times.get(now_of[name], ""), row["at"])
     tag_of = tag_of or (lambda _harness, _sid: None)
     me = str(tag_of(harness, sid) or "")
 
-    def set_here(path):
-        owner = goal_at(path)["owner"]
-        return owner == me if owner else path in here
+    holders = {me: (harness, sid, None)} if holders is None else holders
+    harness_of = {holder[1]: holder[0] for holder, _left in moved.values()}
+    set_by = {path: _set_by(goal_at(path)["owner"], launches.get(path, ()), holders, moved) for path in used if goal_at(path)["owner"]}
+    set_here = lambda path: sid in set_by[path] if path in set_by else path in here  # noqa: E731
     mine = {path: at for path, at in used.items() if path in listed or sid in worked.get(path, ()) or set_here(path)}
+    for path, entry in project.items():
+        goal = goal_at(path)
+        if path in mine or not goal:
+            continue
+        if goal["owner"]:
+            set_by[path] = _set_by(goal["owner"], _work_for(entry), holders, moved)
+        if sid in (set_by[path] if goal["owner"] else {_now_of(moved, row["sid"], row["at"]) for row in entry["rows"]}):
+            mine[path] = ""
+    yesterday = (date.fromtimestamp(now) - timedelta(days=1)).isoformat()
+    ended = {path for path in mine if goal_at(path)["state"] in ENDED}
+    mine = {path: at for path, at in mine.items() if path not in ended or goal_at(path)["day"] >= yesterday}
     if not mine:
         return None
-    alone = next(iter(mine)) if len(mine) == 1 else ""
-    live = set()
+    # (a route that names no goal: the window's one goal of the last seven days, else its one goal)
+    alone = [path for path in mine if mine[path] and path not in ended] or [path for path in mine if path not in ended]
+    # (standing under it is no work for it: only a route that points at a goal keeps it from standing still)
+    alone, live, at_work = alone[0] if len(alone) == 1 else "", set(), set()
     for row, path in marks:
         stands = path if path in mine else "" if path else alone
         if stands:
             row["goal"] = _goal_id(stands)
             if row.get("kind") in ("working", "blocked"):
                 live.add(stands)
+                at_work |= {path} & {stands}
+    where, last = {}, {}
+    for path in mine:
+        entry = project.get(path) or {"last": "", "running": False}
+        last[path] = max(entry["last"], pointed.get(path, ""))
+        where[path] = standing(goal_at(path), last[path], entry["running"] or path in at_work, now)
     keys = {str(tag_of(*session)): "hb_" + session[0] for session in sessions}
     known = lambda tag: {"tag": tag, "key": keys.get(tag, "hb_other"), **({"me": True} if tag == me else {})}  # noqa: E731
 
+    def number(path):
+        """The number of the window that has the goal as its own, "" where its title names none."""
+        owner, own_to = goal_at(path)["owner"], set_by.get(path, ())
+        who = sid if sid in own_to else next(iter(own_to), "")
+        return str(tag_of(harness_of[who], who) or owner) if who in harness_of else owner
+
     def worked_on(path):
-        owner, times = goal_at(path)["owner"], worked.get(path, {})
+        owner, times = number(path), worked.get(path, {})
         found = sorted((session for session in dict.fromkeys(sessions) if session[1] in times),
                        key=lambda session: times[session[1]], reverse=True)
         tags = dict.fromkeys(str(tag_of(*session) or "") for session in found)
@@ -684,10 +985,15 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
     def heading(path):
         goal = goal_at(path)
         return {"id": _goal_id(path), "path": path, "end": goal["end"][:400], "said": goal["said"][:400],
-                **({"own": known(goal["owner"])} if goal["owner"] else {}), **worked_on(path)}
-    # The ones with something running first, then the ones used last.
-    return {"mine": [heading(path) for path in sorted(mine, key=lambda path: (
-        path not in live, [-ord(char) for char in mine[path]] or [0], path))]}
+                **({"own": known(number(path))} if goal["owner"] else {}), **worked_on(path), **where[path]}
+    # The ones with something running first, then the ones used last (one no recent work points at: when it moved last). Of the
+    # still ones the ones at rest, then the ones that stopped, the latest first, then the ended.
+    used_at = lambda path: mine[path] or max(last[path], _stamp(goal_at(path)["changed"]))  # noqa: E731
+    going = sorted((path for path in mine if where[path]["state"] == "doing"), key=lambda path: (
+        path not in live, [-ord(char) for char in used_at(path)], path))
+    still = sorted((path for path in mine if where[path]["state"] != "doing"), key=lambda path: (
+        ("resting", "stalled", *ENDED).index(where[path]["state"]), where[path]["days"], path))
+    return {"mine": [heading(path) for path in going], "still": [heading(path) for path in still]}
 
 
 def _asked_for(route_file: str) -> str:
@@ -723,7 +1029,7 @@ def popup_rows(path, width, *, jobs=None, most=12):
         for row in _launch_rows(jobs, since, _CHUNK):
             fields = row.decode("utf-8", "replace").split("\t")
             name = dict(_LAUNCH.findall(fields[5])).get("route_file") if len(fields) > 5 else None
-            if not name or name in seen or _held(("route", name), "") != path:
+            if not name or name in seen or _held(("route", name), ())[:1] != (path,):
                 continue
             seen.add(name)
             if fields[1] == "done":

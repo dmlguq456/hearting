@@ -17,6 +17,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ OPENCODE_MARKER_LINE_RE = re.compile(
     r"(?m)^HEARTING_RECEIPT_V1 (delivery-[A-Za-z0-9._-]{1,128}) ([0-9a-f]{64})$"
 )
 MAX_CLAUDE_TRANSCRIPT_BYTES = 4 * 1024 * 1024
+MAX_CLAUDE_TRANSCRIPT_WINDOWS = 8   # how many of those a reading ``since`` a moment takes at most
 CLAUDE_STOP_FEEDBACK_PREFIX = "Stop hook feedback:"
 # A Stop-hook notification block where a text begins (``match`` at a position), and the
 # reminder Claude Code puts the hook's output in, right after it. Claude Code's block holds
@@ -421,8 +423,54 @@ def claude_prompt_bindings(prompt: Any, session_id: str = "") -> list[tuple[str,
     return _markers([_typed_copy(prompt)])
 
 
+def utc_stamp(at: float) -> str:
+    """``at`` (``time.time()``) as a transcript writes its times, so that the two compare as text."""
+    return datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _transcript_events(raw: bytes) -> list[dict]:
+    events = []
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _claude_evidence_since(handle, size: int, session_id: str, since: float) -> dict[str, Any] | None:
+    """``claude_feedback_evidence`` of the rows from ``since`` on, however far back that is.
+
+    It reads on until a later turn has passed (``passed_at``) or the file ends; ``last_at`` is the newest row's
+    time. ``None`` when neither comes within the bound: what was not read to there tells nothing."""
+    stamp, low, high = utc_stamp(since), 0, size
+    while high - low > MAX_CLAUDE_TRANSCRIPT_BYTES // 4:
+        middle = (low + high) // 2
+        handle.seek(middle)
+        handle.readline()  # discard a possibly partial row
+        at = ""
+        while not at and (line := handle.readline()):
+            at = str(next((event.get("timestamp") for event in _transcript_events(line)), None) or "")
+        low, high = (middle, high) if at and at < stamp else (low, middle)
+    handle.seek(low)
+    if low:
+        handle.readline()
+    events: list[dict] = []
+    for _window in range(MAX_CLAUDE_TRANSCRIPT_WINDOWS):
+        raw = handle.read(MAX_CLAUDE_TRANSCRIPT_BYTES)
+        raw += handle.readline()
+        events += _transcript_events(raw)
+        evidence = claude_feedback_evidence(events, session_id)
+        if evidence is None or evidence["passed_at"] > stamp or len(raw) < MAX_CLAUDE_TRANSCRIPT_BYTES:
+            return evidence and {**evidence, "last_at": max(
+                (str(event.get("timestamp") or "") for event in events), default="")}
+    return None
+
+
 def claude_transcript_evidence(*, transcript_path: str | Path, session_id: str,
-                               runtime_home: str) -> dict[str, Any] | None:
+                               runtime_home: str, since: float | None = None) -> dict[str, Any] | None:
     """Read only the verified Claude session transcript's bounded tail.
 
     The path is the one Claude Code gave the hook; the session's current working
@@ -431,7 +479,8 @@ def claude_transcript_evidence(*, transcript_path: str | Path, session_id: str,
     ``<session_id>.jsonl`` under ``<runtime_home>/projects`` once symlinks resolve.
     Only actual user feedback events are eligible. A missing, foreign, partial,
     or unreadable transcript returns unknown (``None``), which leaves normal
-    delivery fallback intact.
+    delivery fallback intact. ``since`` reads from that moment on instead of the
+    tail (``_claude_evidence_since``), so that a receipt's absence means something.
     """
     try:
         if (not isinstance(session_id, str) or not session_id
@@ -446,19 +495,13 @@ def claude_transcript_evidence(*, transcript_path: str | Path, session_id: str,
             return None
         size = supplied.stat().st_size
         with supplied.open("rb") as handle:
+            if since is not None:
+                return _claude_evidence_since(handle, size, session_id, since)
             if size > MAX_CLAUDE_TRANSCRIPT_BYTES:
                 handle.seek(size - MAX_CLAUDE_TRANSCRIPT_BYTES)
                 handle.readline()  # discard a possibly partial first event
             raw = handle.read(MAX_CLAUDE_TRANSCRIPT_BYTES + 1)
-        events = []
-        for line in raw.splitlines():
-            try:
-                event = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if isinstance(event, dict):
-                events.append(event)
-        return claude_feedback_evidence(events, session_id)
+        return claude_feedback_evidence(_transcript_events(raw), session_id)
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
 
@@ -487,8 +530,9 @@ def _opencode_user_texts(session_id: str) -> tuple[list[str], list[str]] | None:
 
 
 def conversation_evidence(harness: str, session_id: str, record: dict, storage_recipient: str, *,
-                          cwd: str = "") -> dict[str, Any] | None:
+                          cwd: str = "", since: float | None = None) -> dict[str, Any] | None:
     """What a session's own stored conversation says of ``record``; ``None`` when it cannot be read.
+    ``since``: a Claude transcript is read from that moment on, not its tail alone.
 
     ``cwd`` is the folder its registry row names; the transcript stays in the folder the session
     started in, so a route launched from a worktree is looked up by the session id instead."""
@@ -501,7 +545,7 @@ def conversation_evidence(harness: str, session_id: str, record: dict, storage_r
             from tidy_transcripts import locate_transcript
             transcript = locate_transcript("claude", session_id)
         return None if transcript is None else claude_transcript_evidence(
-            transcript_path=transcript, session_id=session_id, runtime_home=runtime_home)
+            transcript_path=transcript, session_id=session_id, runtime_home=runtime_home, since=since)
     texts = _opencode_user_texts(session_id) if harness == "opencode" else None
     return None if texts is None else {
         "harness": harness, "session_id": session_id, "source": SOURCE_BY_HARNESS[harness],

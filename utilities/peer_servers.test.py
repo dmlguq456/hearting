@@ -299,12 +299,12 @@ class PeerServersTest(unittest.TestCase):
         sent = self.prompt("[2b]@elsewhere")
         self.assertIn("reason=server-not-registered", sent.stdout)
 
-    def test_a_request_to_another_server_is_refused_by_name(self):
+    def test_a_request_to_another_server_goes_as_a_request_and_never_as_a_message(self):
         asked = self.run_on("node-b", "claude:" + ALICE, "request", "2b@node-c", "--body-stdin", text="Do it")
-        self.assertEqual((asked.returncode, asked.stdout), (
-            5, "request=- delivery=refused reason=request-to-another-server-unsupported server=node-c "
-               "hint=send-a-message-with-prompt\n"))
-        self.assertEqual(self.kept("node-b") + self.calls(), [])
+        self.assertEqual(asked.returncode, 0, asked.stderr)
+        self.assertRegex(asked.stdout, r"^request=rq-[0-9a-f]{6} delivery=queued-not-delivered to=\[2b\] .*server=node-c\n$")
+        got, = self.take("node-c", "claude:" + BOB)          # (its whole way: peer_servers_request.test.py)
+        self.assertTrue(got["text"].startswith("[요청 " + asked.stdout[8:17] + "] [74@node-b] → [2b] │ Do it │ "))
 
     def test_a_server_that_does_not_answer_says_why_and_nothing_counts_as_sent(self):
         for way, reason in (("off", "server-unreachable"), ("refused", "server-unreachable"),

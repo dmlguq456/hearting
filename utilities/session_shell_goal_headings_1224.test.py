@@ -11,7 +11,9 @@ drawn, "2번 처럼 상자는 넣어야하고, 다만 헤더에 goal이라는 �
 * with no goal anywhere the panel is the same bytes as without the value;
 * short of rows: the gaps, the words, the second rows, who worked on them, then the boxes' own ladder; every own goal keeps its row and every
   running route is on screen or counted; at every width nothing passes the frame;
-* a press on a heading opens that goal's popup, a press in a box what it opened before.
+* a press on a heading opens that goal's popup, a press in a box what it opened before;
+* 12-29 (the person: "애초에 목표는 명시적으로 닫는게 아닌이상 닫으면 안되지"): the goals that stand still, rest or ended stand last, a row each, and
+  short of rows as one that counts them, which never goes.
 """
 import os
 import sys
@@ -30,7 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RENDERER = ROOT / "utilities/session-shell/panel-view.cjs"
-STYLES = {"dim": {"dim": True}, "lvl_g": {"foreground": 150}, "loc_repo": {"foreground": 253}, "hb_claude": {"foreground": 209}}
+STYLES = {"dim": {"dim": True}, "lvl_g": {"foreground": 150}, "lvl_y": {"foreground": 186}, "loc_repo": {"foreground": 253}, "hb_claude": {"foreground": 209}}
 
 SCRIPT = r"""
 const pv=require(process.argv[1]),P=text=>({text});
@@ -55,6 +57,13 @@ END = "Everything the window does stands under the goal the person gave it"
 WORKED = [{"tag": "e9", "key": "hb_claude", "me": True}, {"tag": "5a", "key": "hb_opencode"}]
 A = {"id": "a", "end": END, "said": "Put the goal on the panel", "own": {"tag": "74", "key": "hb_claude"}, "worked": WORKED}
 B = {"id": "b", "end": "Memory reaches", "said": "Check the memory", "own": {"tag": "cf", "key": "hb_claude"}}
+
+
+STILL = [{"id": "s0", "end": "The model bed waits for its login to come back", "own": {"tag": "74", "key": "hb_claude"}, "state": "resting", "days": 0, "day": "2027-01-01"},
+         {"id": "s1", "end": "Short", "own": {"tag": "cf", "key": "hb_claude"}, "state": "stalled", "days": 2},
+         {"id": "s2", "end": "Another server carries on when this one dies", "state": "stalled", "days": 5},
+         {"id": "s3", "end": "Pages reach the laptop", "own": {"tag": "74", "key": "hb_claude"}, "state": "achieved", "days": 0, "day": "2026-12-29"},
+         {"id": "s4", "end": "Not any more", "own": {"tag": "74", "key": "hb_claude"}, "state": "stopped", "days": 0, "day": "2026-12-29"}]
 
 
 def render(*cases):
@@ -93,7 +102,8 @@ HOST_SCRIPT = r"""
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),pv=require(process.argv[2]);
 const src=fs.readFileSync(process.argv[1],'utf8'),cut=(a,b)=>{const at=src.indexOf(a);assert(at>=0,a);return src.slice(at,src.indexOf(b,at));};
 const asked=[];
-const c={panelModel:{goals:{mine:[{id:'a',end:'First',path:'/r/GOAL-A.md'},{id:'c',end:'Other',path:'/r/GOAL-C.md'}]}},panelView:pv,cellWidth:undefined,
+const c={panelModel:{goals:{mine:[{id:'a',end:'First',path:'/r/GOAL-A.md'},{id:'c',end:'Other',path:'/r/GOAL-C.md'}],
+  still:[{id:'s',end:'Long ago',path:'/r/GOAL-S.md',state:'stalled',days:5,own:{tag:'74'}},{id:'d',end:'Done',path:'/r/GOAL-D.md',state:'achieved',days:0}]}},panelView:pv,cellWidth:undefined,
   cols:120,rows:40,epoch:0,empty:false,actionLines:[],table:null,settings:null,selection:1,expanded:true,block:{focused:false,leave(){}},statusPopup:null,
   statusGeneration:0,HELD_READ_AGE:60,height:()=>0,setImmediate,Date,process,popupKeys:{},resetTableInput(){},heldStop(){},rankedRoutes:()=>[],routeFirst:()=>null,
   queueDisplay(){},blockAction(){},followOpen(){},askFleet(){},askDoc(){},label:(k,f)=>f,listedTitle:()=>'',
@@ -101,9 +111,10 @@ const c={panelModel:{goals:{mine:[{id:'a',end:'First',path:'/r/GOAL-A.md'},{id:'
 vm.createContext(c);
 vm.runInContext('let tableAsking=false,tableAgain=false,boardMeasure=null;'+cut('const SECTIONS=','const headed=')+cut('const headed=','\n')
   +'\nfunction tableKind(k){return k==="ROUTE"?"route":"table";}\n'+cut('function askTable(){','// What the status popup has read')
-  +cut('function openPopup(','// What a routes popup shows')+cut('function tableTitle(','function tableRows(')
+  +cut('function openPopup(','// What a routes popup shows')+cut('function tableTitle(','// A list screen\'s rows for')
+  +cut('function popupTarget(','// 12-26: dragging over')
   +'function press(action){'+cut("  if(action.startsWith('popup:')&&!settings){",'  queueDisplay();\n}')+'}'
-  +'Object.assign(this,{press,openPopup,title:()=>tableTitle(table.kind).map(p=>p.text).join(""),at:()=>table});',c);
+  +'Object.assign(this,{press,openPopup,tableRows,popupTarget,title:()=>tableTitle(table.kind).map(p=>p.text).join(""),at:()=>table});',c);
 (async()=>{
   const settle=()=>new Promise(done=>setImmediate(done));
   c.press('popup:GOAL:a');await settle();
@@ -113,6 +124,17 @@ vm.runInContext('let tableAsking=false,tableAgain=false,boardMeasure=null;'+cut(
   assert.equal(c.title(),'GOAL Other');
   c.openPopup('GOAL');await settle();assert.equal(c.title(),'GOAL Other','its own name on the bottom line keeps it');
   assert.deepEqual(asked,[['popup','goal','/r/GOAL-A.md'],['popup','goal','/r/GOAL-C.md'],['popup','goal','/r/GOAL-C.md']]);
+  // The still goals' one row: a list of them from the panel's own values, nothing read; a press on one opens it.
+  c.press('popup:GOAL:still');await settle();
+  assert.equal(c.title(),'GOAL Stalled goals 2');assert.equal(asked.length,3);
+  const drawn=c.tableRows(60).map(r=>r.map(p=>p.text).join(''));
+  assert.match(drawn[0],/^GOAL Long ago +5일째 멈춤 {2}\[74\]$/);assert.match(drawn[1],/^GOAL Done +✓ 이룸 {6}$/);
+  assert.deepEqual(c.at().hits.map(h=>[h.row,...h.action]),[[0,'goal','s'],[1,'goal','d']]);
+  c.panelModel.routes=[{id:'rt-0',goal:'s'}];                       // one with a box of its own keeps its row in the panel: not listed, not counted
+  assert.equal(c.title(),'GOAL Stalled goals 1');assert.deepEqual([c.tableRows(60).length,c.at().hits[0].action[1]],[1,'d']);
+  c.panelModel.routes=[];c.tableRows(60);
+  c.popupTarget({tableHits:c.at().hits},null,1,3)();await settle();
+  assert.equal(c.title(),'GOAL Done');assert.deepEqual(asked.at(-1),['popup','goal','/r/GOAL-D.md']);
   console.log('ok');
 })();
 """
@@ -241,6 +263,68 @@ class HeadingTests(unittest.TestCase):
         # A window of the routes takes the running ones first, whichever goal they stand under.
         low = next(view for view in render(*[{**many, "height": height} for height in range(60, 15, -1)]) if "↓" in "\n".join(tab(view)))
         self.assertTrue(all(title in "\n".join(tab(low)) for title in ("Route 0", "Route 4", "Route 5")), tab(low))
+
+    def test_the_still_goals_stand_last_a_row_each(self):
+        view = render({**FULL, "goals": {"mine": [A, B], "still": STILL}, "height": 100})[0]
+        body = tab(view)
+        self.assertEqual(outline(view)[6:], [
+            "GOAL 없음", "1 DISPATCH", "",
+            "GOAL The model bed waits for i… 01-01까지 쉼  [74]", "GOAL Short                        2일째 멈춤  [cf]",
+            "GOAL Another server carries on…   5일째 멈춤", "GOAL Pages reach the laptop           ✓ 이룸  [74]",
+            "GOAL Not any more                     그만둠  [74]", "", "3 SHELL", "1 SCHEDULED"])
+        at = body.index(next(row for row in body if "01-01까지" in row))
+        parts = {word: next(p for row in view["parts"] for p in row if word in p["text"]) for word in ("5일째", "01-01까지", "✓ 이룸", "그만둠", "Another server")}
+        look = {word: (p.get("foreground"), bool(p.get("dim"))) for word, p in parts.items()}
+        self.assertEqual(look, {"5일째": (179, False), "01-01까지": (None, True), "✓ 이룸": (150, False), "그만둠": (None, True), "Another server": (250, False)})
+        press = {hit["row"]: hit["action"] for hit in view["hits"]}
+        rows = [i for i, row in enumerate(view["rows"]) if any(word in row for word in ("까지 쉼", "멈춤", "✓ 이룸", "그만둠"))]
+        self.assertEqual([press[i] for i in rows], ["popup:GOAL:" + goal["id"] for goal in STILL])
+        self.assertGreater(at, 0)
+        # The headings and boxes above them are the ones without them.
+        plain = tab(render({**FULL, "height": 100})[0])
+        self.assertEqual(body[:at - 1], plain[:at - 1])
+
+    def test_a_window_whose_goals_all_stand_still_shows_them(self):
+        self.assertEqual(outline(render({"goals": {"mine": [], "still": STILL[1:2]}})[0]), ["GOAL Short                        2일째 멈춤  [cf]"])
+        both = outline(render({"routes": [{}, {"goal": "s2", "kind": "dead", "state": "dead"}], "goals": {"mine": [], "still": STILL}, "height": 80})[0])
+        self.assertEqual(both[:5], ["GOAL 없음", "1 DISPATCH", "", "GOAL Another server carries on…   5일째 멈춤", "1 DISPATCH"])    # a box of its own: over the rest
+        self.assertEqual(sum("멈춤" in name or "쉼" in name for name in both), 3)
+
+    def test_short_of_rows_the_still_goals_fold_into_one_row_that_stays(self):
+        given, seen = {**FULL, "goals": {"mine": [A, B], "still": STILL}}, []
+        for height, view in zip(range(90, 13, -1), render(*[{**given, "height": height} for height in range(90, 13, -1)])):
+            body, text = tab(view), "\n".join(tab(view))
+            whole = sum(word in text for word in ("01-01까지 쉼", "2일째 멈춤", "5일째 멈춤", "✓ 이룸", "그만둠"))
+            folded = "멈춘 목표 5 ›" in body
+            self.assertEqual((whole, folded), (0, True) if folded else (5, False), (height, body))
+            state = ("「" in text, "the goal the person" in text, "일한 창" in text, "Timer" in text, "make x1" in text, whole == 5)
+            if not seen or seen[-1] != state:
+                seen.append(state)
+            if folded:
+                at = next(i for i, row in enumerate(view["rows"]) if "멈춘 목표 5 ›" in row)
+                self.assertEqual({hit["action"] for hit in view["hits"] if hit["row"] == at}, {"popup:GOAL:still"})
+            self.assertIn("GOAL Everything", text, height)
+        # Last of all but the boxes: while they stand folded, a goal being worked on has given up the rows of its heading but the first.
+        self.assertEqual(seen[:4], [tuple(i >= gone for i in range(6)) for gone in range(4)])
+        self.assertTrue(any(not state[-1] for state in seen))
+        self.assertFalse(any(any(state[:3]) and not state[-1] for state in seen), seen)
+
+    def test_a_route_under_an_ended_goal_is_drawn_or_counted(self):
+        given = {"routes": [{"goal": "a"}, {"goal": "s3"}], "goals": {"mine": [A], "still": STILL}}
+        for height, view in zip(range(60, 15, -1), render(*[{**given, "height": height} for height in range(60, 15, -1)])):
+            text = "\n".join(tab(view))
+            row = next(row for row in tab(view) if "✓ 이룸" in row)
+            self.assertTrue("Route 1" in text or "도는 1" in row or "↓" in text, (height, text))
+            self.assertTrue("Route 0" in text or "도는 1" in text, (height, text))
+
+    def test_a_still_goal_fits_every_width(self):
+        cases = [{**FULL, "width": width, "height": height, "goals": {"mine": [A], "still": [*STILL, {**STILL[2], "id": "s9", "end": "기억이 실제로 닿게 되는 끝의 모습" * 4}]}}
+                 for width in range(20, 92, 3) for height in (16, 30, 70)]
+        for case, view in zip(cases, render(*cases)):
+            self.assertEqual({*view["widths"]}, {case["width"]}, (case["width"], case["height"]))
+            self.assertEqual(len(view["rows"]), case["height"])
+        narrow = tab(render({"goals": {"mine": [], "still": STILL}, "width": 24})[0])               # no room for both: the goal is named
+        self.assertEqual(narrow[1:3], ["GOAL Short", "GOAL Another server…"])
 
     def test_a_route_no_box_shows_is_counted_at_every_height(self):
         """Every route is on the screen by its title or counted: `도는 N` or `↓N` at its goal's heading, `GOAL 없음` too, or a box's border."""

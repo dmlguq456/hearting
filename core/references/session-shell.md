@@ -239,7 +239,10 @@ client socket. Its PID/birth and exact wrapped PTY checks still apply. After
 native footer judgment may select one of those roots from two unchanged raw
 PTY viewport observations, joined to that same live TUI's fresh native origin.
 The host frame and that judgment accept the same footer forms, including
-Codex 0.163's status line with no help row. The frame keeps every whole or
+Codex 0.163's status line with no help row and the rows Codex 0.177 wraps a
+status line over in a narrow window, joined back into one row. The frame marks
+only a standing location menu as refused; any other screen it cannot read goes
+back empty and leaves the answer to the native proof. It keeps every whole or
 clipped thread-id of an accepted row in place and drops nothing, so whether ids
 repeat or conflict is decided once, by that judgment. Two conditions now admit
 a root that was refused before, both only when the exact process-native proof
@@ -635,14 +638,22 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   유동적이고 바뀔수 있는데 팀이라는 개념을 패널에 기록해두는것이 좋은건지 모르곘는데?", then 「일한 창을 세어 보이기」: the team a supervisor used to record was, that
   same day, five windows where three had worked), so a window comes and goes by itself; what a window did for a goal without launching work is not counted. A window
   that received a request naming the goal, or shares its folder, does not have it, and nothing lists the goals of other windows.
+  A window that took a seat on is read as the window before it (12-29, the person: "인계를 해도 패널에 뜨는건 다 안넘어온 느낌인데?"): what the
+  earlier one launched until it handed the seat on counts for the one that holds the seat now (`dispatch_seat_handover.seats_moved`, from the
+  lineage the panel already read), and so does the goal its number set. The title keeps its number (`감독 [98]`); the heading shows the number of the window
+  that has the goal now, and the earlier window has neither, but for a route of it still in its boxes. What it launches later is its own. A number that
+  another window was given since does not bring it the goal: the number counts for a window whose seat launched work for the goal or that had the number
+  before anybody did; else the goal stands where the seats that worked on it went, and where none went on it is nobody's, unless the
+  conversation with the number had begun before that work (a window that came back; the first line of its timeline tells). One route handed over (`source=assign`) takes no goal along,
+  and a seat that forked or cannot be read is not handed on. The goal line of a saved card and of the steward check goes by the same rule.
   A route stands under the goal its request points at (`goal_line.goal_paths`, the first written) where that is one of this window's, under none where it is not; one that names no goal
   stands under the window's goal where it has one alone, else under none. It is never guessed from
   the turn that started it (measured on the real records: the turn answered for 7 of 110 such routes and was right for 4 at most, and the turns are
-  not kept alike by the three runtimes). A goal leaves the window that set it seven days after the last work launched for it in this folder. A document that is gone or cannot be read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
+  not kept alike by the three runtimes). A goal leaves only by its status line, whatever time passes (12-29, the person: "애초에 목표는 명시적으로 닫는게 아닌이상 닫으면 안되지"; `goal_line.standing`): one that has not moved for two days, one at rest and, for a day, an ended one stand under all the headings and boxes, a row each (`GOAL <its first words>…   5일째 멈춤  [74]`), found in the project's artifact folder. A document that is gone or cannot be read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
   document until it changes, and reads the registry back only to the newest row it knows. A first reading that takes long goes on behind the panel,
   which stands without headings until then.
   Short of rows the headings give way before any box: the empty rows between them and before `SHELL`, the person's words, the end state's second row, then who
-  worked on it; then the boxes' own steps. A window of the routes takes
+  worked on it; then, `SHELL` and `SCHEDULED` having given theirs, the still goals' rows but one that counts them (`멈춘 목표 4 ›`, a press lists them); then the boxes' own steps. A window of the routes takes
   the running ones first, whichever goal they stand under, each goal's lower border counting its own hidden ones. An own goal keeps its one row to
   the last, and one whose running routes no box shows says how many run (`도는 2`). A press on a heading opens it in a
   popup (`GOAL`, no section of the ←→ cycle): the work that finished for it in the last seven days, a row each, and the document whole.
@@ -681,7 +692,9 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   each only where the record has one. `⇄N` counts it while it is open. Once ended: `✓ <title>`, `끝`, the same lines and `로드맵: …`, for an
   hour. The box takes no answer; a press opens the record in a popup (`DISCUSSION`, no section of the ←→ cycle; read when it opens and again
   when the record changes). Every word is the record's own (`fleet.discussion_record`, read only): the session finds its record by a pointer
-  in the state folder (`hearting/discussions/`), and a record that is missing, broken, not a file or another session's draws no box. Short of
+  in the state folder (`hearting/discussions/`), and a record that is missing, broken, not a file or another session's draws no box. A window that
+  took a seat on (12-29) goes on with the discussion of the window before it, the box, the popup and every `discuss` command: without a pointer of
+  its own it follows the nearest earlier one's written before the hand-over; neither the pointer nor the record's `session:` line is rewritten. Short of
   rows `열린 것` goes first, then `이견`, then the boxes from the last.
   **A topic with rounds** (12-22, the person: "토론을 계속 하나로 이어가는 기능을 만들자", then 「대화창에서만」 on the pictures): the same box
   says where the newest discussion between sessions of that topic stands. While it runs: `2차 · 도는 중` on the top line, `[83] ─ [c2]`, the
@@ -896,7 +909,13 @@ box's top line the routes popup, the table; a request row the MESSAGES popup, on
   the line leaves the panel. Esc/Ctrl+] closes the view and a press on another panel row switches to that row.
   ↑/↓, PgUp/PgDn and the wheel scroll long text. Other keys have no effect in the view.
   A press on a waiting row opens that question, a press anywhere else on the box the question
-  popup as before (the question it stood on). Eight colors, mono and `NO_COLOR` tell a question to answer here from the
+  popup as before (the question it stood on). 12-29 (the person: "열려 있는 모든 창에 보이고, 답을 고른 창이 받기"): a
+  registered question whose asking window is proved closed, with nobody its seat went on to, stands in this box on every
+  open window's panel, after the window's own: `◑ [42] 닫힘 · <its first line>` (`◑ [42] closed · …`; the number the
+  window had as it asked, `닫힌 창` where none is known). Its popup says over the choices, in the same red and then dim,
+  `물은 창 [42]는 닫혔습니다. 고르신 답은 이 창 [2c]가 받아 이어 갑니다.`, and that window takes the answer (`core/OPERATIONS.md`
+  §5.14 S5). Answered in one window it leaves every other; one that still has it open in the popup reads
+  `이미 다른 곳에서 답하셨습니다` until it is closed, and a question whose own window is open again reads `그 창에서 답`. Eight colors, mono and `NO_COLOR` tell a question to answer here from the
   rest by the box line's weight and by the two words. Nothing else is red but the box's line, the waiting word,
   a wait answered elsewhere's `◑` and the guide line's count (11-15: what waits blinks, above): not an answer on
   its way, not the guide line's words or `질문 변경됨`.
@@ -1653,7 +1672,10 @@ in plain text, a secret `•••`; 11-28: a press on it opens that question to
 `Ctrl+]` no longer stands on it, and every count above leaves it out (Fleet lists
 it as sent). The line stays while delivery is pending (`submitted`). Once received or applied it
 stays only until ten minutes after sending (`SENT_KEEP_MS` in `block-input.cjs`) and leaves on the
-next update or paint. A failed delivery brings the question back with its existing word. Until its session takes
+next update or paint. A failed delivery brings the question back with its existing word. An answer its session
+proves never to have received (`core/OPERATIONS.md` S5) brings it back too, with one line over its words saying so
+(`The answer you chose did not reach that session. Please choose again.`,
+`고르신 답이 그 창에 닿지 않았습니다. 다시 골라 주세요.`), here, in Fleet and in `questions list`. Until its session takes
 it, the line says so: `✓ answer sent · <what was sent> · awaiting delivery`, and,
 when its session rests (Fleet's idle, unused or stale) and only the person can let it in,
 why: a window whose shell runs an older release than its launch path names

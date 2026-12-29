@@ -97,6 +97,7 @@ class MessageQuestionFixture:
 
     display = False   # True: the receiver has shown it reads the short forms, the producer's line is sealed
     shell = True      # False: the session has no shell host, so its rows wait for its own callbacks
+    screen = {"state": "idle", "empty": True}   # what that host reads of its window
 
     def prepare(self, signal):
         """The existing courier's real claim, body rendering, sealing and pending path."""
@@ -184,7 +185,7 @@ class MessageQuestionFixture:
 
         def control(current, operation, **fields):
             if operation == "status":
-                return {"ok": True, "state": "idle", "empty": True, "focused": False, "epoch": 1}
+                return {"ok": True, **self.screen, "focused": False, "epoch": 1}
             if operation != "inject":
                 return {"ok": False, "reason": "unsupported-operation", "not_started": True}
             row, claim = self.peer._read_pending(fields.get("ref")), fields.get("claim") or {}

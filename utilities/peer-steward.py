@@ -93,7 +93,7 @@ from peer_steward_base import (  # noqa: F401
     _PROMPT_BARE_TAG_ADDRESS, _prompt_collapse_rows, _prompt_fleet_tag, _PROMPT_HARNESSES,
     _prompt_inventory_fields, _prompt_inventory_panes, _prompt_listed_session_id,
     _prompt_message_kind, _PROMPT_TAG_ADDRESS, _retained_tui_selection, _RETIRE_ACTIONS,
-    _retire_background_dialog_lines, _retire_booked_foreground, _retire_predecessor,
+    _process_born_after, _retire_background_dialog_lines, _retire_booked_foreground, _retire_predecessor,
     _retire_process_record, _RETIRE_SECONDS, _retire_shell_returned, _retire_subject_state,
     _retire_zombie_matches, _screen_lines, _seat_successor_lock, _seat_successor_path,
     _session_registry, _source_before_acceptance, _start_request_key, _start_stderr_code,
@@ -274,23 +274,23 @@ def _slug_name_target(target):
     return slug if slug != target else None
 
 
-def _resolve_address_name(target, server=None, **options):
+def _resolve_address_name(target, server=None, *, started=None, **options):
     """`peer_address.resolve`, with one slug retry for a display name.
 
     A session started under a Korean or spaced display name is registered in
     herdr under its slug; the registry may carry either spelling, so a miss
-    on the display name retries the slug the same way herdr lookups do.
-    ``options`` are `peer_address.resolve`'s (``unselected``, ``started``)."""
+    on the display name retries the slug the same way herdr lookups do. The
+    caller's own starts (``started``) are asked once neither spelling is found.
+    ``options`` are `peer_address.resolve`'s (``unselected``)."""
     import peer_address
-    identity, reason = peer_address.resolve(target, server=server, **options)
-    if identity is None:
-        slug = _slug_name_target(target)
-        if slug:
-            retried, retry_reason = peer_address.resolve(slug, server=server, **options)
-            if retried is not None:
-                return retried, None
-            reason = retry_reason or reason
-    return identity, reason
+    slug = _slug_name_target(target)
+    if slug:
+        identity, reason = peer_address.resolve(target, server=server, **options)
+        if identity is None and reason != "target-name-ambiguous":
+            identity, reason = peer_address.resolve(slug, server=server, **options)
+        if reason != "target-name-not-found" or not started:
+            return identity, reason
+    return peer_address.resolve(target, server=server, started=started, **options)
 
 
 def _resolve_target(target):
@@ -2657,6 +2657,20 @@ def _retire_foreground(pane, harness, *, strict=True, info=None):
             "shell_start": shell_start}
 
 
+def _same_window(left, right):
+    """Whether two readings of a pane's foreground are one agent in one shell, on one session.
+
+    The host that draws the window is not compared: installing a release replaces it and leaves the
+    agent running, so what was booked or sealed before the update is still about this window."""
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return left == right
+
+    def lasting(seen):
+        return (*(seen.get(key) for key in ("pid", "start", "shell_pid", "shell_start", "session_id")),
+                (seen.get("attachment") or {}).get("sid"))
+    return lasting(left) == lasting(right)
+
+
 _UNSELECTED_SEAT = "-"
 
 
@@ -2810,6 +2824,79 @@ def _retire_request_identity(ident, foreground):
              "harness": ident["harness"], "session_id": ident["session_id"],
              "name": ident["name"], "foreground": foreground}
     return exact
+
+
+def _read_window_identity(ident, *, info=None):
+    """The identity a handoff or a retire books for the window ``ident`` names, as it reads now.
+
+    ``foreground`` is None when that window's process could not be proved."""
+    return _retire_request_identity(
+        ident, _retire_foreground(ident["pane"], ident["harness"], strict=False, info=info))
+
+
+def _window_listed(pane, server):
+    """Whether its own server lists ``pane`` now; None unless that whole list was read."""
+    if terminal_surface.is_tmux_pane(pane):
+        tmux = _tmux_surface(pane)
+        return tmux.listed(pane) if tmux is not None else None
+    import peer_address
+    if _PEER_NAMESPACE and peer_address.herdr_namespace(
+            _herdr_env_for_server(server), server) != os.path.realpath(_PEER_NAMESPACE):
+        return None  # the list this process reads is another Herdr's
+    census = herdr_observation.pane_census(session=server)
+    if herdr_observation.confirms_absence(census, pane, endpoint=server):
+        return False
+    return True if census is not None and any(row.get("pane_id") == pane for row in census.panes) else None
+
+
+def _reread_window(identity, since):
+    """Look again at a window that was booked at ``since`` without its process: ``(state, exact)``.
+
+    ``same``: the booked session is in it, in a process that was already there at ``since``;
+    ``exact`` is the identity the booking would have read. ``gone``: a whole window list lacks it,
+    the agent in it started later, or only its shell is left and the session is proven ended.
+    ``unknown``: anything else, such as an unread list or another conversation in the old process."""
+    global _HERDR_SESSION
+    pane, harness, sid = (identity.get(key) for key in ("pane", "harness", "session_id"))
+    if not isinstance(pane, str) or pane in {"", "-"}:
+        return "unknown", None
+    server = identity.get("server") or "default"
+    old_server = _HERDR_SESSION
+    _HERDR_SESSION = None if server == "default" else server
+    try:
+        listed = _window_listed(pane, server)
+        if not listed:
+            return ("unknown" if listed is None else "gone"), None
+        observed = _retire_target(pane)
+        state, now, _code, unavailable = observed
+        named = peer_message.usable_session_id(sid)
+        if state == "agent-not-found":
+            return ("gone" if named and _session_ended(harness, sid) else "unknown"), None
+        if unavailable or now.get("pane") != pane:
+            return "unknown", None
+        held = _retire_foreground(pane, now["harness"], strict=False)
+        later = _process_born_after(held["start"], since) if _handoff_lifetime_valid(held) else None
+        if later:
+            return "gone", None
+        if later is None or now["harness"] != harness:
+            return "unknown", None
+        info = None
+        if named:
+            current, _reason = _prompt_current_candidate(
+                pane, expected_harness=harness, expected_sid=sid, require_process_session=True,
+                target_observation=observed)
+            if current is None or current["_native_session_id"] != sid:
+                return "unknown", None
+            now, info = dict(current["_identity"], session_id=sid), current["_pane_info"]
+        elif now["session_id"] != sid:
+            return "unknown", None
+        exact = _read_window_identity(now, info=info)
+        found = exact["foreground"]
+        if not _handoff_lifetime_valid(found) or (found["pid"], found["start"]) != (held["pid"], held["start"]):
+            return "unknown", None
+        return "same", exact
+    finally:
+        _HERDR_SESSION = old_server
 
 
 def _complete_gone_retire(store, duty):
@@ -3061,29 +3148,59 @@ def _unbound_retire_requester_matches(duty, requester):
             and saved.get("pane") in (None, "", "-", requester.get("pane")))
 
 
-def _settle_closed_unbound_retire(store, duty, requester):
-    if not _unbound_retire_requester_matches(duty, requester):
-        return False
-    already = duty.get("state") == "cancelled" and duty.get("result") == "target-closed-unproven"
-    if not already:
-        identity = (duty.get("intent") or {}).get("identity") or {}
-        pane, server = identity.get("pane"), identity.get("server")
-        if not pane or terminal_surface.is_tmux_pane(pane) or server != requester.get("server"):
-            return False
-        census = herdr_observation.pane_census(session=server)
-        if not herdr_observation.confirms_absence(census, pane, endpoint=server):
-            return False
-        settled = store.update(duty["id"], state="cancelled", result="target-closed-unproven",
+def _reread_unbound_retire(store, duty, requester=None):
+    """Look again at the window of an unsent retire booked without its process; the duty as it now stands.
+
+    The process found there is what the request then closes. A window that is gone settles it
+    (``cancelled``) without claiming a normal exit. ``requester`` is the session asking in a command,
+    which looks only for its own request; the runner looks for every one it keeps."""
+    duty = store.get(duty["id"]) or duty
+    identity = (duty.get("intent") or {}).get("identity") or {}
+    if requester is not None and (not _unbound_retire_requester_matches(duty, requester)
+                                  or identity.get("server") != requester.get("server")):
+        return duty
+    if duty.get("state") != "cancelled":
+        if (_retire_booked_foreground(duty) is not None
+                or (duty.get("observation") or {}).get("phase", "waiting") != "waiting"):
+            return duty
+        pane = identity.get("pane")
+        state, exact = _reread_window(identity, duty.get("accepted_at"))
+        if state == "same":
+            with _retire_source_lock(identity):
+                return _bind_unbound_retire(store, duty, exact)
+        if state != "gone":
+            return duty
+        duty = store.update(duty["id"], state="cancelled", result="target-closed-unproven",
             delivery="not-required", cleanup="complete", expected_phases={"waiting"},
             observation={"phase": "cancelled", "reason": "target-closed-unproven"})
-        if settled.get("state") != "cancelled" or settled.get("result") != "target-closed-unproven":
-            return False
+        if duty.get("result") != "target-closed-unproven":
+            return duty
         _record(to_harness=identity.get("harness"), to_name=identity.get("name"), kind="notice",
                 to_session_id=identity.get("session_id"), to_pane=pane,
                 summary_text="[retire] request settled; native exit unproven",
                 receipt="target-closed-unproven", status="failed")
+    elif duty.get("result") != "target-closed-unproven":
+        return duty
     print(f"retired=false reason=target-closed-unproven request_id={duty['id']}")
-    return True
+    return duty
+
+
+def _bind_unbound_retire(store, duty, exact):
+    """Give ``duty`` the process in ``exact``, unless another open request already closes that one."""
+    foreground = exact.get("foreground")
+    if (_retire_booked_foreground(duty) is not None or not _handoff_lifetime_valid(foreground)
+            or any(row["id"] != duty["id"] and _same_retire_source(row["intent"]["identity"], exact)
+                   and _same_window(row["intent"]["identity"].get("foreground"), foreground)
+                   for row in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"}))):
+        return duty
+    return store.bind_retire_lifetime(duty["id"], foreground) or duty
+
+
+def _booked_unbound(duty):
+    """Whether this retire was booked without its window's process, found since or not: its id says so."""
+    intent = duty["intent"]
+    return duty["id"] == peer_obligations.stable_duty_id(
+        "retire", {**intent["identity"], "foreground": None}, intent.get("retry_of") or intent.get("target"))
 
 
 def _retire_source_lock(identity, *, wait=None):
@@ -3143,7 +3260,7 @@ def _handoff_retire_deferral(duty):
         context, predecessor, successor, requester, _target = runner._handoff_context(row, peer=peer_message)
         if ((row.get("acceptance") or {}).get("read_and_accepted") is not True
                 or not _same_retire_source(predecessor, intent["identity"])
-                or predecessor.get("foreground") != intent["identity"].get("foreground")
+                or not _same_window(predecessor.get("foreground"), intent["identity"].get("foreground"))
                 or not _retire_requester_matches(duty, requester)):
             return "handoff-context-unreadable"
         if _heir_ended(successor):
@@ -3167,6 +3284,7 @@ def _bind_existing_handoff_retire(store, exact, requester, ref, *, replace=False
     duty = _matching_handoff_retire(store, exact, requester)
     if not duty or not ref or duty.get("state") == "complete":
         return duty
+    duty = _bind_unbound_retire(store, duty, exact)
     previous_ref = duty["intent"].get("handoff_ref")
     if previous_ref and (previous_ref == ref or not replace or not _handoff_retire_deferral(duty)):
         return duty
@@ -3193,7 +3311,9 @@ def _retire_request(target, exact, *, requester=None, handoff_ref=None):
     retry_of = None
     # Cancellation is history, not an outstanding exit claim. Derive the next
     # id from that history so repeated requests still converge on one duty.
-    while duty is not None and duty.get("state") == "cancelled":
+    # An id without a process names no lifetime either: a finished one is history as well.
+    while duty is not None and (duty.get("state") == "cancelled"
+                                or duty.get("state") == "complete" and exact.get("foreground") is None):
         retry_of = duty_id
         duty_id = peer_obligations.stable_duty_id("retire", exact, retry_of)
         duty = store.get(duty_id)
@@ -3203,16 +3323,22 @@ def _retire_request(target, exact, *, requester=None, handoff_ref=None):
             requester = {"session_id": own_sid, "harness": own_harness,
                          "pane": _caller_pane(), "server": _HERDR_SESSION or "default"}
             # The same accepted handoff may have been booked using a pane
-            # address while this ordinary retry used its display name.
-            handoffs = [row for row in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"})
-                        if row["intent"].get("handoff_ref")
-                        and _same_retire_source(row["intent"]["identity"], exact)
-                        and row["intent"]["identity"].get("foreground") == exact.get("foreground")
-                        and _retire_requester_matches(row, requester)]
-            if handoffs:
-                if len(handoffs) != 1:
-                    raise ValueError("handoff-retire-requester-conflict")
-                return store, handoffs[0]
+            # address while this ordinary retry used its display name; a request
+            # booked before its window's process could be read has another id too.
+            booked = [row for row in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"})
+                      if _same_retire_source(row["intent"]["identity"], exact)
+                      and (row["intent"].get("handoff_ref") or _booked_unbound(row))
+                      and ((held := _retire_booked_foreground(row)) is None
+                           or _same_window(held, exact.get("foreground")))
+                      and _retire_requester_matches(row, requester)]
+            if len([row for row in booked if row["intent"].get("handoff_ref")
+                    and _retire_booked_foreground(row) is not None]) > 1:
+                raise ValueError("handoff-retire-requester-conflict")
+            if booked:
+                # Several can wait unread under different addresses: one closes the window, the rest settle on it.
+                chosen = min(booked, key=lambda row: (_retire_booked_foreground(row) is None,
+                                                      not row["intent"].get("handoff_ref"), row["id"]))
+                return store, _bind_unbound_retire(store, chosen, exact)
         intent = {"target": target, "requester": requester}
         if handoff_ref:
             intent["handoff_ref"] = handoff_ref
@@ -3484,9 +3610,11 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
         return
     if duty.get("state") == "cancelled":
         return
-    if (phase == "waiting" and _settle_closed_unbound_retire(
-            store, duty, (duty.get("intent") or {}).get("requester") or {})):
-        return
+    if phase == "waiting" and _retire_booked_foreground(duty) is None:
+        duty = _reread_unbound_retire(store, duty)
+        if duty.get("state") == "cancelled":
+            return
+        ident = dict(duty["intent"]["identity"])
     if phase == "shell-returned":
         foreground = observation.get("foreground") or {}
         if foreground:
@@ -3583,15 +3711,16 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
         _HERDR_SESSION = old_server
 
 
-# Waits only a new handoff from the retiring session can end: its input frontier and
-# card only move forward from the accepted ones, so no later look clears them.
-_CARD_STALE_WAITS = ("handoff-context-new-input", "handoff-context-new-card")
+# The wait only a new handoff from the retiring session can end: the person typed in a same-seat
+# handoff's old window after its card, and no later look takes that back.
+_CARD_STALE_WAITS = ("handoff-context-new-input",)
 
 # What releases a pending retire, by the family of its reason (`retire.wait.*`).
 _RETIRE_WAITS = {
     "draft": "draft", "draft-unknown": "draft-unknown",
     "form-open": "form", "native-trust-wait": "form",
     "foreground-unverified": "foreground", "pane-identity-unverified": "foreground",
+    "foreground-unread": "unread",
     "foreground-changed": "changed", "target-changed": "changed", "shell-changed": "changed",
     "screen-unavailable": "screen", "shell-screen-large": "screen", "shell-editor-open": "screen",
     "shell-no-answer": "screen", "shell-host-outdated": "screen",
@@ -3680,6 +3809,8 @@ def _finish_retire(store, duty, target, ident, reason, retired=False, handover=N
             status="sent" if retired else "unknown" if pending else "failed")
     work_reasons = {work_reason for _, _, work_reason in blockers}
     wait_reason = next(iter(work_reasons)) if len(work_reasons) == 1 else reason
+    if reason == "foreground-unverified" and duty and _retire_booked_foreground(duty) is None:
+        wait_reason = "foreground-unread"  # the runner reads that window again on every pass
     print(f"retired={str(retired).lower()} reason={reason} agent={ident['harness']} "
           f"name={ident['name']} pane={ident['pane']}{tail}"
           + (f" pending=true request_id={duty_id}" if pending and duty_id else "")
@@ -3742,7 +3873,8 @@ def cmd_retire(args):
                 return 0
             if _retire_subject_state(saved) == "gone" and _complete_gone_retire(store, saved):
                 return 0
-            if _settle_closed_unbound_retire(store, saved, current_requester):
+            settled = _reread_unbound_retire(store, saved, current_requester)
+            if settled.get("state") == "cancelled" and settled.get("result") == "target-closed-unproven":
                 return 0
         return finish(reason or "pane-unverified")
     pane, harness = ident["pane"], ident["harness"]
@@ -3763,8 +3895,7 @@ def cmd_retire(args):
     if duty is None:
         if getattr(args, "_resume_request_id", None):
             return finish("retire-obligation-missing", pending=True)
-        foreground = _retire_foreground(pane, harness, strict=False)
-        exact = _retire_request_identity(ident, foreground)
+        exact = _read_window_identity(ident)
         with _retire_source_lock(exact):
             store, duty = _retire_request(target, exact)
         duty_id = duty["id"]
@@ -3812,7 +3943,7 @@ def cmd_retire(args):
     identity = _retire_foreground(pane, harness)
     if identity is None:
         return finish("foreground-unverified", pending=True)
-    if identity != booked_foreground:
+    if not _same_window(identity, booked_foreground):
         return finish("foreground-changed", pending=True)
     seat = _retire_seat(identity)
     seen = {}  # the seat's screen epoch: the last look before the first key compares it
@@ -8499,28 +8630,6 @@ def _resume_session_notice_obligations(duties, store, *, read_context=None,
         human_wait_state.flush_message_decisions()
 
 
-# A shell window's own hand-over receipts: an older row that predates ``handed_over_at`` was
-# written to that window right after it was made, so its ``created`` stands for the hand-over.
-_SHELL_HANDOVER_RECEIPTS = frozenset(("claude-pty-prompt-submitted", "session-shell-inflight"))
-
-
-def _handed_over_at(harness, message, observation):
-    """When this transfer was handed to the recipient's native I/O (``time.time()``), else None.
-
-    The row's own ``handed_over_at``; for an older row, its ``created`` only for a Claude or
-    OpenCode shell receipt; for a transfer that cannot be read, the moment kept on its duty when
-    it was first set aside. Unknown is None: nothing is set aside on a guess."""
-    if message:
-        stamped = message.get("handed_over_at")
-        if type(stamped) in (int, float):
-            return stamped
-        if harness in {"claude", "opencode"} and message.get("receipt") in _SHELL_HANDOVER_RECEIPTS:
-            return message.get("created")
-        return None
-    kept = (observation or {}).get("transfer_handed_over_at")
-    return kept if type(kept) in (int, float) else None
-
-
 def _codex_queue_holds(harness, sid, ref, message):
     """Whether a Codex transfer still sits in that thread's native queue (unknown: it does).
 
@@ -8576,6 +8685,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
     root = store.root.parent.parent.resolve()
     jobs = root / "jobs.log"
     candidates = []
+    looks = {}   # duty id -> what a look for an answer already typed into its window found (`again`, `waiting`)
     read_context = read_context or PeerReadContext(registry_append_only=True)
     with read_context.pinned_lineage():
         for duty in duties:
@@ -8598,6 +8708,8 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                         message = peer_message._read_pending(ref, roots=[root], state_root=root) if ref else None
                         if message and message.get("state") == "received":
                             peer_obligations.acknowledge_session_notice_delivery(message, roots=[root])
+                        else:
+                            peer_obligations.close_received_answer(store, duty, record)
                         continue
                     # An answer that ended without arriving, here or by an older release's
                     # courier, is the person's to give again before its duty retires.
@@ -8634,7 +8746,15 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                         skip_unchanged=True)
                     continue
                 harness, recipient_sid = pair
-                if (harness != "codex" and record.get("claim_authority") in pending.CLAIM_AUTHORITIES
+                look = (peer_obligations.settle_handed_answer(
+                            store, duty, record, storage_sid, holder=pair,
+                            lifetime=functools.partial(_pass_lifetime, read_context=read_context))
+                        if "answer_binding" in (record.get("receipt") or {}) else "")
+                if look == "closed":
+                    continue
+                if look:
+                    looks[duty["id"]] = look
+                elif (harness != "codex" and record.get("claim_authority") in pending.CLAIM_AUTHORITIES
                         and _has_completion(root, storage_sid, None, record, source_jobs, harness, recipient_sid)):
                     continue   # In that conversation already: the model's reply closes it, and the rest go on.
                 import session_resume
@@ -8770,12 +8890,12 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
             selection["last_group"] = group_key
         # Held until it sends, so a try that fails outright also yields its place.
         held[group_key] = _members(group_key)
-        if _send_notice_group(store, root, jobs, group_key, groups[group_key], read_context):
+        if _send_notice_group(store, root, jobs, group_key, groups[group_key], read_context, looks):
             held.pop(group_key, None)
             return
 
 
-def _send_notice_group(store, root, jobs, group_key, group, read_context):
+def _send_notice_group(store, root, jobs, group_key, group, read_context, looks):
     """Try one recipient's group; True once a transfer was prepared or handed to its courier."""
     import dispatch_pending_delivery as pending
     from dispatch_notice_state import keep_claim
@@ -8797,11 +8917,14 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
     # aside, still never resent, and the rest go on (12-11: two Fleet answers waited a day unclaimed
     # behind an earlier answer whose pasted transfer never confirmed). A Codex item still in its
     # native queue (held behind an interrupted turn) is still on its way, whatever ran since.
+    # A person's answer typed into a Claude window is looked for in that conversation first
+    # (``settle_handed_answer``): one that never arrived goes ``again``, once, like a first delivery,
+    # and one not told yet (``waiting``) steps aside the same way but keeps its duty.
     transfers, awaiting = {}, {}
     for item in group:
         obs = item[0].get("observation") or {}
         ref = obs.get("transfer_ref")
-        if not ref:
+        if not ref or looks.get(item[0]["id"]) == "again":
             continue
         # One read per prepared transfer and pass: the loop below uses the same reading.
         message = transfers[item[0]["id"]] = peer_message._read_pending(ref, roots=[root], state_root=root)
@@ -8810,7 +8933,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
             break   # the loop below settles it first
         if message and state not in {"queued", "unverified"}:
             continue
-        since = _handed_over_at(harness, message, obs)
+        since = peer_obligations.handed_over_at(harness, message, obs)
         if (not _prompted_since(harness, recipient_sid, since)
                 or _codex_queue_holds(harness, recipient_sid, ref, message)):
             awaiting = {}
@@ -8823,13 +8946,18 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
             # duty for good (12-11: two answers set aside the day before were still open). Its
             # receipt, if it comes, still settles the notice through the transfer's own receive
             # path (`acknowledge_session_notice_delivery`), and the notice record is left as it is.
-            current = next(item[0] for item in group if item[0]["id"] == duty_id)
+            # A ``waiting`` answer's duty goes on (thirty days at most), so that the next pass looks again. So does
+            # one that a window took on for a closed one: should that window close too without it, the question goes
+            # back to the open windows (``settle_handed_answer``), and nobody else would look.
+            current, record = next((item[0], item[4]) for item in group if item[0]["id"] == duty_id)
             obs = current.get("observation") or {}
-            store.update(duty_id, state="complete", delivery="handed-over", cleanup="complete",
+            ends = (looks.get(duty_id) != "waiting" and not session_notice.answer_taker(record)
+                    or peer_obligations.undeliverable_due(current.get("accepted_at")))
+            store.update(duty_id, **({"state": "complete", "delivery": "handed-over", "cleanup": "complete"} if ends else {}),
                 observation={**obs, "transfer_handed_over_at": since,
                              "reason": "transfer-awaiting-receipt" if transfers.get(duty_id)
                              else "transfer-unavailable"},
-                expected_phases={obs.get("phase", "waiting")})
+                expected_phases={obs.get("phase", "waiting")}, skip_unchanged=True)
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
             pass
     batch = [item for item in group if item[0]["id"] not in awaiting][:NOTICE_BATCH_LIMIT]
@@ -8864,6 +8992,9 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
     for item in batch:
         obs = item[0].get("observation") or {}
         ref = obs.get("transfer_ref")
+        if looks.get(item[0]["id"]) == "again":
+            unread.add((item[2], item[4]["delivery_id"]))   # its conversation shows it never arrived
+            continue
         if ref:
             # The scan above stops early (a receipt, a transfer that still holds); one it never
             # reached is read here, as before.
@@ -9011,8 +9142,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                         if pending.read_submission_fence(root, storage_sid, fresh["delivery_id"],
                                 expected_identity=pending.submission_fence_identity(fresh, item_sid)) is not None:
                             return
-                        # Only a verified still-pending transfer, or one an earlier holder
-                        # took and never answered, explains a sent-ambiguous preparation;
+                        # Only a verified still-pending transfer, one an earlier holder took and
+                        # never answered, or a missed answer explains a sent-ambiguous preparation;
                         # native ambiguity stays held, and the rest of the batch goes.
                         resend = prior or (storage_sid, fresh["delivery_id"]) in unread
                         if fresh.get("state") not in pending.OPEN_STATES or (
@@ -9099,7 +9230,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
         def bind_transfer(ref):
             prepared.append(ref)
             for item_duty, storage_sid, delivery_id, _owner, _stored, _view in claimed:
-                previous = item_duty.get("observation") or {}
+                previous = {key: value for key, value in (item_duty.get("observation") or {}).items()
+                            if key != "transfer_handed_over_at"}   # an earlier transfer's moment
                 bindings = {**(previous.get("transfer_bindings") or {}), ref: producer}
                 store.update(item_duty["id"], observation={**previous, "transfer_ref": ref,
                     "transfer_bindings": bindings,
@@ -9109,6 +9241,9 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as body_file:
             body_file.write(body)
             body_file.flush()
+            # One going again names the transfer that was missed: a new one, not that one asked for again.
+            refs += ["missed-transfer:" + entry[0]["observation"]["transfer_ref"] for entry in claimed
+                     if looks.get(entry[0]["id"]) == "again"]
             ref_args = [arg for ref in dict.fromkeys(refs) for arg in ("--ref", ref)]
             args = build_parser().parse_args(["prompt", target, "--body-file", body_file.name,
                                                *ref_args])
@@ -10732,7 +10867,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         # answer names that one: the sender's next letter then goes to the same session.
         taker = peer_message._seat_recipient(
             {"state": "pending", "from": sender_row, "created": time.time(), "handoff": handoff,
-             "producer_binding": producer_binding}, identity, None, None)
+             "producer_binding": producer_binding, "original_target": args.target}, identity, None, None)
         if taker is not identity:
             identity, t_harness, t_sid = taker, taker["harness"], taker["session_id"]
             args = argparse.Namespace(**{**vars(args), "target": f"{t_harness}:{t_sid}"})

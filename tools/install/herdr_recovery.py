@@ -8,7 +8,7 @@ Two stores with distinct roles:
   facts) and is enough to rebuild the layout and the mapping without reaching the
   source host or the restricted store;
 * the **generation bundle** lives in a restricted backup root. It keeps Herdr's saved
-  `session.json` as captured and the original native conversation files, so a full
+  `session.json` as captured and the original native conversations (in pieces), so a full
   conversation resume is possible.
 
 Restore never writes into a live Herdr state. It stages a fresh, previously absent
@@ -45,8 +45,9 @@ import sys
 import tarfile
 import tempfile
 
-BUNDLE_SCHEMA = "hearting.herdr-recovery-bundle/v2"
-BUNDLE_SCHEMA_V1 = "hearting.herdr-recovery-bundle/v1"      # read only: no dispatch state in it
+BUNDLE_SCHEMA = "hearting.herdr-recovery-bundle/v3"
+BUNDLE_SCHEMA_V2 = "hearting.herdr-recovery-bundle/v2"      # read only: a conversation is one file
+BUNDLE_SCHEMA_V1 = "hearting.herdr-recovery-bundle/v1"      # read only: ... and no dispatch state in it
 RECORD_SCHEMA = "hearting.herdr-recovery-record/v1"
 RECORD_TYPE = "herdr-recovery-record"
 STATE_VERSIONS = (3,)           # Herdr 0.6.6 `session.json` schema, proven by a real capture
@@ -64,6 +65,9 @@ FETCH_TIMEOUT_SECONDS = 90
 CADENCE_FILE = "cadence.json"
 SOCKET_PATH_LIMIT = 100
 STATE_PACK_LIMIT = 32                     # more packs than this are merged into one (the largest stays)
+# A growing conversation costs half a piece per save on average, and every piece costs a link in every generation: on a
+# store 0.4 ms away 4 and 8 MiB take about as long, and 8 MiB leaves half as many files.
+PIECE_BYTES = 8 * 1024 * 1024
 
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -705,57 +709,82 @@ def _find_files(runtime: str, root: Path, native_id: str) -> list[Path]:
     return found
 
 
-def _copy_validated(src: Path, dest: Path, runtime: str, native_id: str, retries=3) -> dict:
-    try:
-        return _copy_validated_once(src, dest, runtime, native_id, retries)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            # destructive-ok: reason=remove this call's own partial payload copy after a failed capture; boundary=the single `dest` file under the caller's `.stage-<hex>` directory, created exclusively ("xb") by this call
-            dest.unlink()
-        raise
+class _Pieces:
+    """A conversation written as files of ``PIECE_BYTES``: ``<member>.000000``, ``<member>.000001``, ...
+
+    It only grows at its end, so a full piece stays as it is. A piece whose bytes the previous generation holds at the
+    same place (``held``) is hard-linked; the last one and new ones are written."""
+
+    def __init__(self, stage: Path, member: str, held):
+        self.stage, self.member, self.held = stage, member, held
+        self.files, self.size, self.digest, self.last = [], 0, hashlib.sha256(), bytearray()
+
+    def write(self, data: bytes) -> None:
+        self.size += len(data)
+        self.digest.update(data)
+        rest = memoryview(data)
+        while rest:
+            room = PIECE_BYTES - len(self.last)
+            self.last += rest[:room]
+            rest = rest[room:]
+            if len(self.last) == PIECE_BYTES:
+                self.close()
+
+    def close(self) -> None:
+        """Store the piece in hand, if any."""
+        if not self.last:
+            return
+        number, digest = len(self.files), _sha(self.last)
+        item = {"path": f"{self.member}.{number:06d}", "size": len(self.last), "sha256": digest}
+        self.files.append(item)
+        known = self.held["files"][number] if self.held and number < len(self.held["files"]) else None
+        if not (known and (known["size"], known["sha256"]) == (item["size"], digest)
+                and _link(self.held["folder"] / known["path"], self.stage / item["path"])):
+            _write_private(self.stage / item["path"], self.last)
+        self.last = bytearray()
 
 
-def _copy_validated_once(src: Path, dest: Path, runtime: str, native_id: str, retries: int) -> dict:
-    """Copy the conversation up to its last complete line, one chunk at a time.
+def _copy_validated(src: Path, stage: Path, member: str, runtime: str, native_id: str, held=None,
+                    retries=3) -> tuple[dict, list[dict]]:
+    """Save the conversation up to its last complete line, one chunk at a time; returns its size and digest and its files.
 
     A conversation is append-only and usually being written: what was there when the copy began is copied, a
     line still being written is left for the next generation, and growth during the copy is not a failure."""
     for _ in range(retries):
         fd, before = _open_regular(src)
-        validator, digest, size, carry, left = _Jsonl(native_id, runtime), hashlib.sha256(), 0, b"", before.st_size
+        validator, pieces, carry, left = _Jsonl(native_id, runtime), _Pieces(stage, member, held), b"", before.st_size
         try:
-            with open(dest, "xb") as out, os.fdopen(os.dup(fd), "rb") as handle:
-                os.chmod(dest, 0o600)
-
-                def keep(data: bytes) -> None:
-                    nonlocal size
-                    size += len(data)
-                    digest.update(data)
-                    out.write(data)
-
-                while left:
-                    chunk = handle.read(min(1 << 20, left))
-                    if not chunk:
-                        break
-                    left -= len(chunk)
-                    *lines, carry = (carry + chunk).split(b"\n")
-                    for line in lines:
-                        validator.line(line)
-                        keep(line + b"\n")
+            try:
+                with os.fdopen(os.dup(fd), "rb") as handle:
+                    while left and (chunk := handle.read(min(1 << 20, left))):
+                        left -= len(chunk)
+                        whole, newline, carry = (carry + chunk).rpartition(b"\n")
+                        if newline:
+                            for line in whole.split(b"\n"):
+                                validator.line(line)
+                            pieces.write(whole + newline)
                 if carry and _is_json(carry):    # a finished file may lack its last newline
                     validator.line(carry)
-                    keep(carry)
-                out.flush()
-                os.fsync(out.fileno())
-            after = os.fstat(fd)
-        finally:
-            os.close(fd)
-        if not left and after.st_size >= before.st_size:
-            validator.finish()
-            return {"size": size, "sha256": digest.hexdigest()}
-        # destructive-ok: reason=discard this attempt's partial copy of a file that shrank before retrying; boundary=the single `dest` file under the caller's `.stage-<hex>` directory, created exclusively ("xb") by this call
-        dest.unlink()
+                    pieces.write(carry)
+                pieces.close()
+                after = os.fstat(fd)
+            finally:
+                os.close(fd)
+            if not left and after.st_size >= before.st_size:
+                validator.finish()
+                return {"size": pieces.size, "sha256": pieces.digest.hexdigest()}, pieces.files
+        except BaseException:
+            _drop_files(stage, pieces.files)
+            raise
+        _drop_files(stage, pieces.files)         # it shrank: once more from the start
     raise RecoveryError("payload-unstable", "the conversation shrank while copying")
+
+
+def _drop_files(stage: Path, files: list[dict]) -> None:
+    for item in files:
+        with contextlib.suppress(OSError):
+            # destructive-ok: reason=remove this capture's own files of a conversation it did not finish; boundary=files this call created or linked under the caller's `.stage-<hex>` directory, never the previous generation's name of a linked one
+            (stage / item["path"]).unlink()
 
 
 def _opencode_command(binary: str, env, verb: str, *options) -> list[str]:
@@ -794,24 +823,58 @@ def _export_opencode(binary: str, native_id: str, env) -> bytes:
     return data
 
 
-def _link_held(held, size: int, sha256, dest: Path) -> bool:
-    """Hard-link the previous generation's copy when it is these very bytes; ``sha256()`` hashes the local ones.
-
-    The digest in the previous manifest was counted while that copy was written and stands for it: reading the
-    store back is what a slow store cannot afford on every save."""
-    if not held or held[1]["size"] != size or held[1]["sha256"] != sha256():
-        return False
+def _link(held: Path, dest: Path) -> bool:
     try:
-        os.link(held[0], dest)
+        os.link(held, dest)
     except OSError:                       # a store without hard links gets a new copy
         return False
     return True
 
 
-def capture_payload(entry: dict, index: int, stage: Path, env, held=None) -> dict:
-    """Capture one conversation into ``stage``; raises RecoveryError(code) when it cannot.
+def _link_held(held, size: int, sha256, stage: Path, member: str) -> list[dict] | None:
+    """Hard-link every file of the previous generation's copy when it is these very bytes; ``sha256()`` hashes the local
+    ones. Returns the files under their new names, or None.
 
-    ``held`` is ``(path, payload)`` of the same conversation in the previous generation: an unchanged one is
+    The digests in the previous manifest were counted while those files were written and stand for them: reading the
+    store back is what a slow store cannot afford on every save."""
+    if not held or held["payload"]["size"] != size or held["payload"]["sha256"] != sha256():
+        return None
+    files = [{**item, "path": member + item["path"][len(held["payload"]["member"]):]} for item in held["files"]]
+    for old, new in zip(held["files"], files):
+        if not _link(held["folder"] / old["path"], stage / new["path"]):
+            _drop_files(stage, files)
+            return None
+    return files
+
+
+def _held_conversations(previous, ns: Path) -> dict:
+    """``{(runtime, native ID): {folder, payload, files}}`` of the previous generation, for the next one to build on.
+
+    An older generation holds a Claude or Codex conversation in one file; it is written once more, in pieces."""
+    if not previous:
+        return {}
+    name, doc = previous
+    members = {m["path"]: {key: m[key] for key in ("path", "size", "sha256")} for m in doc["members"]}
+    return {(e["runtime"], e["native_id"]): {"folder": ns / name, "payload": e["payload"],
+                                             "files": _payload_files(members, e["payload"])}
+            for e in doc["mapping"] if e.get("payload") and (doc["schema"] == BUNDLE_SCHEMA or e["runtime"] == "opencode")}
+
+
+def _payload_files(members: dict, payload: dict) -> list[dict]:
+    """The files that hold one conversation, in order: its pieces, or the one file of an OpenCode export and of an older
+    generation. ``members`` is the manifest's inventory by path."""
+    name, files = payload["member"], []
+    if name in members:
+        return [members[name]]
+    while item := members.get(f"{name}.{len(files):06d}"):
+        files.append(item)
+    return files
+
+
+def capture_payload(entry: dict, index: int, stage: Path, env, held=None) -> tuple[dict, list[dict]]:
+    """Capture one conversation into ``stage``; returns ``(payload, its files)`` or raises RecoveryError(code).
+
+    ``held`` is the same conversation in the previous generation (`_held_conversations`): what did not change is
     linked, neither written again nor read from the store."""
     runtime, native = entry["runtime"], entry["native_id"]
     if runtime == "opencode":
@@ -821,9 +884,11 @@ def capture_payload(entry: dict, index: int, stage: Path, env, held=None) -> dic
         member = f"conversations/{index:03d}-opencode.json"
         data = _export_opencode(binary, native, env)
         info = {"size": len(data), "sha256": _sha(data)}
-        if not _link_held(held, info["size"], lambda: info["sha256"], stage / member):
+        files = _link_held(held, info["size"], lambda: info["sha256"], stage, member)
+        if files is None:
             _write_private(stage / member, data)
-        return {"member": member, "relpath": f"{native}.json", **info}
+            files = [{"path": member, **info}]
+        return {"member": member, "relpath": f"{native}.json", **info}, files
     root = native_roots(env)[runtime]
     candidates = _find_files(runtime, root, native)
     if not candidates:
@@ -833,11 +898,12 @@ def capture_payload(entry: dict, index: int, stage: Path, env, held=None) -> dic
     member, source = f"conversations/{index:03d}-{runtime}.jsonl", candidates[0]
     fd, st = _open_regular(source)
     os.close(fd)
-    if _link_held(held, st.st_size, lambda: _file_sha(source), stage / member):
-        info = {key: held[1][key] for key in ("size", "sha256")}
+    files = _link_held(held, st.st_size, lambda: _file_sha(source), stage, member)
+    if files is None:
+        info, files = _copy_validated(source, stage, member, runtime, native, held)
     else:
-        info = _copy_validated(source, stage / member, runtime, native)
-    return {"member": member, "relpath": source.relative_to(root).as_posix(), **info}
+        info = {key: held["payload"][key] for key in ("size", "sha256")}
+    return {"member": member, "relpath": source.relative_to(root).as_posix(), **info}, files
 
 
 # ---------------------------------------------------------------- dispatch state
@@ -910,7 +976,7 @@ def _held_packs(previous, ns: Path, stage: Path) -> tuple[dict, dict]:
     it holds none. Only the index is read from the store.
 
     A pack is dropped, and what is still current in it packed again, once less than half of it is current."""
-    if not previous or previous[1]["schema"] != BUNDLE_SCHEMA or previous[1]["workflow_state"]["status"] != "captured":
+    if not previous or _workflow(previous[1])["status"] != "captured":
         return {}, {}
     folder = ns / previous[0]
     try:
@@ -1147,13 +1213,12 @@ def _list_members(root: Path) -> dict[str, tuple[int, str]]:
     found = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         for name in [*dirnames, *filenames]:
-            full = Path(dirpath) / name
-            st = os.lstat(full)
-            if stat.S_ISLNK(st.st_mode) or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
-                raise RecoveryError("bundle-unsafe", f"{full.relative_to(root)}: link or special file")
-        for name in filenames:
-            full = Path(dirpath) / name
-            found[full.relative_to(root).as_posix()] = (os.lstat(full).st_size, "")
+            full = os.path.join(dirpath, name)
+            st, rel = os.lstat(full), full[len(str(root)) + 1:]
+            if stat.S_ISREG(st.st_mode):
+                found[rel] = (st.st_size, "")
+            elif not stat.S_ISDIR(st.st_mode):
+                raise RecoveryError("bundle-unsafe", f"{rel}: link or special file")
     return found
 
 
@@ -1167,7 +1232,7 @@ def _file_sha(path: Path) -> str:
 
 
 def _validate_manifest(doc) -> None:
-    if not isinstance(doc, dict) or doc.get("schema") not in (BUNDLE_SCHEMA, BUNDLE_SCHEMA_V1):
+    if not isinstance(doc, dict) or doc.get("schema") not in (BUNDLE_SCHEMA, BUNDLE_SCHEMA_V2, BUNDLE_SCHEMA_V1):
         raise RecoveryError("unsupported-schema", "bundle manifest schema (update Hearting on this host)")
     required = {"schema", "generation", "captured_at", "saved_at", "producer", "source", "state", "mapping",
                 "members", "complete", "workflow_state", "omissions", "dropped_fields"}
@@ -1181,8 +1246,10 @@ def _validate_manifest(doc) -> None:
     members = doc["members"]
     if not isinstance(members, list) or not members:
         raise RecoveryError("manifest-invalid", "members")
-    names, allowed = set(), r"herdr/session\.json|conversations/\d{3}-(claude|codex|opencode)\.jsonl?"
-    if doc["schema"] == BUNDLE_SCHEMA:
+    names, allowed = set(), r"herdr/session\.json|conversations/\d{3}-"
+    allowed += (r"((claude|codex)\.jsonl\.\d{6}|opencode\.json)" if doc["schema"] == BUNDLE_SCHEMA else
+                r"(claude|codex|opencode)\.jsonl?")
+    if doc["schema"] != BUNDLE_SCHEMA_V1:
         allowed += "|" + STATE_MEMBER_RE
     for item in members:
         if (not isinstance(item, dict) or set(item) != {"path", "size", "sha256", "role"}
@@ -1204,32 +1271,34 @@ def _validate_manifest(doc) -> None:
             isinstance(workflow.get(key), int) for key in ("files", "bytes", "written_bytes"))):
         raise RecoveryError("manifest-invalid", "dispatch state facts")
     by_path = {m["path"]: m for m in members}
-    referenced = [e["payload"]["member"] for e in doc["mapping"] if e.get("payload")]
+    payloads = [e["payload"] for e in doc["mapping"] if e.get("payload")]
+    held = [_payload_files(by_path, p) for p in payloads if isinstance(p["member"], str)]
+    referenced = [item["path"] for files in held for item in files]
     if len(referenced) != len(set(referenced)) or set(referenced) != {n for n in names if n.startswith("conversations/")}:
         raise RecoveryError("manifest-invalid", "conversation members and mapping payloads differ")
-    for entry in doc["mapping"]:
-        payload = entry.get("payload")
-        if payload:
-            item = by_path.get(payload["member"])
-            if not item or item["size"] != payload["size"] or item["sha256"] != payload["sha256"]:
-                raise RecoveryError("manifest-invalid", "payload differs from its inventory entry")
+    if len(held) != len(payloads) or any(
+            not files or sum(item["size"] for item in files) != p["size"]
+            or len(files) == 1 and files[0]["sha256"] != p["sha256"] for p, files in zip(payloads, held)):
+        raise RecoveryError("manifest-invalid", "payload differs from its inventory entry")
 
 
 def _workflow(doc: dict) -> dict:
     """The manifest's word on the dispatch state; a v1 generation never held any."""
     value = doc.get("workflow_state")
-    if doc.get("schema") != BUNDLE_SCHEMA:
+    if doc.get("schema") == BUNDLE_SCHEMA_V1:
         return {"status": "not-captured", "reason": "older-generation"}
     if not isinstance(value, dict):
         raise RecoveryError("manifest-invalid", "workflow_state")
     return value
 
 
-def verify_bundle(path: Path, *, full=True) -> tuple[dict, str]:
+def verify_bundle(path: Path, *, full=True, damaged: dict | None = None) -> tuple[dict, str]:
     """Verify one generation directory. Returns ``(manifest, manifest sha256)`` or raises.
 
     ``full`` reads every file back and compares its digest: for a person's `check --bundle` and for a restore.
-    Scheduled work passes ``full=False`` (manifest, inventory and sizes), because reading the store can be slow."""
+    Scheduled work passes ``full=False`` (manifest, inventory and sizes), because reading the store can be slow.
+    With ``damaged`` a conversation whose files are missing or changed does not refuse the generation: what is wrong is
+    put there as ``{payload member: RecoveryError}``, and the other conversations stay usable."""
     try:
         st = os.lstat(path)
     except OSError as exc:
@@ -1247,33 +1316,49 @@ def verify_bundle(path: Path, *, full=True) -> tuple[dict, str]:
     on_disk = _list_members(path)
     on_disk.pop("manifest.json", None)
     wanted = {m["path"]: m for m in doc["members"]}
-    if set(on_disk) != set(wanted):
+    if set(on_disk) - set(wanted):
         raise RecoveryError("bundle-inconsistent", "files differ from the manifest inventory")
+    payload_of = {item["path"]: e["payload"]["member"] for e in doc["mapping"] if e.get("payload")
+                  for item in _payload_files(wanted, e["payload"])}
     for rel, item in wanted.items():
-        if on_disk[rel][0] != item["size"]:
-            raise RecoveryError("bundle-corrupt", f"{rel}: size differs")
-        if full and _file_sha(path / rel) != item["sha256"]:
-            raise RecoveryError("bundle-corrupt", f"{rel}: digest differs")
+        if damaged and payload_of.get(rel) in damaged:
+            continue                      # one reason for each conversation is enough
+        try:
+            if rel not in on_disk:
+                raise RecoveryError("bundle-inconsistent", f"{rel}: missing")
+            if on_disk[rel][0] != item["size"]:
+                raise RecoveryError("bundle-corrupt", f"{rel}: size differs")
+            if full and _file_sha(path / rel) != item["sha256"]:
+                raise RecoveryError("bundle-corrupt", f"{rel}: digest differs")
+        except (OSError, RecoveryError) as exc:
+            if damaged is None or rel not in payload_of:
+                raise
+            damaged[payload_of[rel]] = exc if isinstance(exc, RecoveryError) else RecoveryError(
+                "file-unreadable", f"{rel}: {exc.strerror}")
     return doc, _sha(raw)
 
 
-def list_generations(ns: Path) -> list[tuple[str, dict]]:
-    """Final-named generation directories with a parsable manifest, newest first (quick verify)."""
-    out = []
+def _said_damaged(mapping: list[dict], damaged: dict) -> list[str]:
+    """One line for each damaged conversation: its pane, runtime and ID, and what is wrong with which file."""
+    return [f"{e['workspace']}/{e['tab']}/{e['pane']} {e['runtime']} {e['native_id']}: {damaged[e['payload']['member']].detail}"
+            for e in mapping if e.get("payload") and e["payload"]["member"] in damaged]
+
+
+def list_generations(ns: Path):
+    """Final-named generation directories with a parsable manifest, newest first (a name begins with its capture time).
+
+    Each is verified (quick) when it is asked for: a tick needs only the newest one, every minute."""
+    names = []
     with contextlib.suppress(OSError):
-        for entry in os.scandir(ns):
-            if GEN_RE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-                try:
-                    out.append((entry.name, verify_bundle(Path(entry.path), full=False)[0]))
-                except RecoveryError:
-                    continue
-    out.sort(key=lambda item: (item[1]["captured_at"], item[0]), reverse=True)
-    return out
+        names = [e.name for e in os.scandir(ns) if GEN_RE.fullmatch(e.name) and e.is_dir(follow_symlinks=False)]
+    for name in sorted(names, reverse=True):
+        with contextlib.suppress(OSError, RecoveryError):
+            yield name, verify_bundle(ns / name, full=False)[0]
 
 
 def _prune(ns: Path, keep_recent, keep_daily) -> list[str]:
-    gens = list_generations(ns)
-    if not gens or (keep_recent is None and keep_daily is None):
+    gens = [] if keep_recent is None and keep_daily is None else list(list_generations(ns))
+    if not gens:
         return []
     keep = {gens[0][0]}
     keep.update(name for name, _ in gens[:max(keep_recent or 0, 0)])
@@ -1459,8 +1544,7 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
     with _namespace_lock(ns):
         for leftover in (*ns.glob(".stage-*"), *ns.glob(".trash-*"), *ns.glob(".cadence-*")):
             _safe_unlink_tree(leftover)           # we hold the lock: any earlier stage is a crashed run
-        gens = list_generations(ns)
-        previous = (gens[0][0], gens[0][1]) if gens else None
+        previous = next(list_generations(ns), None)
         cs = _cadence_load(ns)
         raw, st = read_stable(src_json, STATE_MAX_BYTES)
         try:
@@ -1602,8 +1686,7 @@ def _light_record(ns, cs, latest, state, mapping_now, digest, saved_at, source, 
 
 def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when, layout_only, previous, left):
     raw = None
-    held = {(e["runtime"], e["native_id"]): (ns / previous[0] / e["payload"]["member"], e["payload"])
-            for e in previous[1]["mapping"] if e.get("payload")} if previous else {}
+    held = _held_conversations(previous, ns)
     for _ in range(3):
         raw, st = read_stable(src_json, STATE_MAX_BYTES)
         try:
@@ -1625,15 +1708,14 @@ def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when
                 omissions.append({"pane": entry["pane"], "reason": entry["reason"]})
                 continue
             try:
-                payload = capture_payload(entry, index, stage, env, held.get((entry["runtime"], entry["native_id"])))
+                payload, files = capture_payload(entry, index, stage, env, held.get((entry["runtime"], entry["native_id"])))
             except RecoveryError as exc:
                 entry["reason"] = exc.code if exc.code.startswith("payload-") else "payload-unreadable"
                 omissions.append({"pane": entry["pane"], "reason": entry["reason"]})
                 continue
             entry.update(status="resume-eligible", payload=payload)
             entry.pop("reason", None)
-            members.append({"path": payload["member"], "size": payload["size"], "sha256": payload["sha256"],
-                            "role": f"conversation-{entry['runtime']}"})
+            members += [{**item, "role": f"conversation-{entry['runtime']}"} for item in files]
         again, _ = read_stable(src_json, STATE_MAX_BYTES)
         if again == raw:
             break
@@ -1858,7 +1940,10 @@ def discover(env, mem_cli=None, *, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, back
 # ---------------------------------------------------------------- check
 
 def check_bundle(path, env, *, require_complete=False) -> dict:
-    doc, digest = verify_bundle(Path(path), full=True)
+    damaged: dict = {}
+    doc, digest = verify_bundle(Path(path), full=True, damaged=damaged)
+    if damaged:
+        raise RecoveryError(next(iter(damaged.values())).code, "; ".join(_said_damaged(doc["mapping"], damaged)))
     return {"status": _classify(doc), "exit": 1 if require_complete and not doc["complete"] else 0,
             "generation": doc["generation"], "backup_path": str(path), "manifest_sha256": digest,
             "summary": summarize(doc), "findings": _compat(doc["state"], doc["mapping"], env, _workflow(doc)),
@@ -1914,11 +1999,11 @@ def check_latest(*, session=None, backup_root=None, max_age_minutes=DEFAULT_MAX_
     if not ns.is_dir():
         return {"status": "no-verified-generation", "exit": 1, "backup_path": str(ns),
                 "detail": "no snapshot has been taken for this host and endpoint"}
-    generations = list_generations(ns)
-    if not generations:
+    newest = next(list_generations(ns), None)
+    if newest is None:
         return {"status": "no-verified-generation", "exit": 1, "backup_path": str(ns),
                 "detail": "no generation verifies"}
-    name, doc = generations[0]
+    name, doc = newest
     digest = verify_bundle(ns / name, full=False)[1]
     when = _now(now)
     cs = _cadence_load(ns)
@@ -2000,8 +2085,9 @@ def _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=False):
     """Unified restore source: ``{state, mapping, origin, bundle_dir, unavailable_reason, ...}``."""
     if bundle:
         _assert_trusted_location(Path(bundle))
-        doc, digest = verify_bundle(Path(bundle), full=True)
-        return {"origin": "bundle", "doc": doc, "state": doc["state"], "mapping": doc["mapping"],
+        damaged: dict = {}
+        doc, digest = verify_bundle(Path(bundle), full=True, damaged=damaged)
+        return {"origin": "bundle", "doc": doc, "state": doc["state"], **_usable(doc["mapping"], doc, damaged),
                 "bundle_dir": Path(bundle), "reason": None, "generation": doc["generation"],
                 "backup_path": str(bundle), "source": f"{doc['producer']['identity']}/{doc['source']['endpoint']}",
                 "workflow": _workflow(doc)}
@@ -2022,24 +2108,37 @@ def _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=False):
             candidates.append(doc)
     doc = max(candidates, key=lambda d: (d["captured_at"], d["generation"]))
     bundle_dir, reason, workflow = None, None, {"status": "not-captured", "reason": "bundle-unavailable"}
+    held = {"mapping": doc["mapping"], "members": {}, "damaged": []}
     state = wanted[0]["pointer"]
     if state["status"] == "bundle-reachable":
         root = resolve_backup_root(backup_root, env)
         try:
-            manifest, digest = verify_bundle(root / doc["pointer"]["store"], full=True)
+            damaged = {}
+            manifest, digest = verify_bundle(root / doc["pointer"]["store"], full=True, damaged=damaged)
             if digest == doc["pointer"]["manifest_sha256"]:
                 bundle_dir, workflow = root / doc["pointer"]["store"], _workflow(manifest)
-                doc = {**doc, "mapping": _join_payloads(doc["mapping"], manifest["mapping"])}
+                held = _usable(_join_payloads(doc["mapping"], manifest["mapping"]), manifest, damaged)
             else:
                 reason = "bundle-mismatch"
         except RecoveryError as exc:
             reason = exc.code
     else:
         reason = state.get("reason") or state["status"]
-    return {"origin": "record", "doc": doc, "state": doc["state"], "mapping": doc["mapping"],
+    return {"origin": "record", "doc": doc, "state": doc["state"], **held,
             "bundle_dir": bundle_dir, "reason": reason, "generation": doc["generation"],
             "backup_path": str(bundle_dir) if bundle_dir else None, "source": doc["source"], "workflow": workflow,
             "fetch": found.get("fetch")}
+
+
+def _usable(mapping: list[dict], manifest: dict, damaged: dict) -> dict:
+    """The mapping without the payloads whose files are damaged, the words for those, and the generation's inventory."""
+    kept = []
+    for entry in mapping:
+        if entry.get("payload") and entry["payload"]["member"] in damaged:
+            entry = {**entry, "status": "mapping-only", "reason": "payload-damaged"}
+            entry.pop("payload")
+        kept.append(entry)
+    return {"mapping": kept, "damaged": _said_damaged(mapping, damaged), "members": {m["path"]: m for m in manifest["members"]}}
 
 
 def _join_payloads(record_mapping: list[dict], bundle_mapping: list[dict]) -> list[dict]:
@@ -2118,6 +2217,7 @@ def _plan(view, env, enable) -> dict:
             item["reopen"] = {"claude": f"claude --resume {e['native_id']}", "codex": f"codex resume {e['native_id']}",
                               "opencode": f"opencode -s {e['native_id']}"}.get(e["runtime"])
         panes.append(item)
+    findings += [{"code": "conversation-damaged", "detail": said} for said in view["damaged"]]
     if view["origin"] == "record" and view["bundle_dir"] is None:
         findings.append({"code": "conversation-unavailable", "detail": view["reason"] or "bundle not reachable"})
     return {"panes": panes, "findings": findings}
@@ -2153,8 +2253,11 @@ def _stage(into: Path, view, plan, env, enable, result) -> None:
                     continue
                 dest = work / "native" / e["runtime"] / p["relpath"]
                 dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                shutil.copyfile(view["bundle_dir"] / p["member"], dest)
-                os.chmod(dest, 0o600)
+                with open(dest, "xb") as out:
+                    os.chmod(dest, 0o600)
+                    for item in _payload_files(view["members"], p):
+                        with open(view["bundle_dir"] / item["path"], "rb") as part:
+                            shutil.copyfileobj(part, out, 1 << 20)
                 if _file_sha(dest) != p["sha256"]:
                     raise RecoveryError("restore-self-check-failed", "staged payload digest differs")
                 staged.append({"entry": e, "path": dest})

@@ -97,8 +97,9 @@ def _settled_handoff_acceptance_duties(store):
             context, predecessor, _successor, _requester, target = \
                 tidy_runner._handoff_context(row, peer=peer_message)
             retired_identity = ((retire or {}).get("intent") or {}).get("identity") or {}
+            # Not only a settled one: replaying a row the last version settled at its acceptance opens it
+            # again until the old window ends, and this runner may have started in between.
             if (acceptance.get("read_and_accepted") is not True
-                    or acceptance.get("settled") is not True
                     or not isinstance(retire, dict)
                     or (retire.get("intent") or {}).get("kind") != "retire"
                     or retire.get("state") in {"cancelled", "failed"}
@@ -326,6 +327,8 @@ def _discover_session_notice_duties(store, *, read_context=None):
                         # Its fresh authority/read/write check did not hand this
                         # recoverable notice to a duty. Keep the same waiting owner.
                         observed = False
+                    elif "answer_binding" in receipt:
+                        peer_obligations.reopen_set_aside_answer(store, record)
                 except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                     observed = False
     return observed
@@ -698,7 +701,14 @@ def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None
         if (not isinstance(received, (int, float)) or isinstance(received, bool)
                 or received > cutoff):
             continue
+        if row.get("asked"):
+            from peer_request import keeps_history
+            if keeps_history(row, now):
+                continue  # an open request of another server: this letter is all this one has of it
         context = row.get("handoff") or {}
+        if context:
+            from session_tidy_runner import handoff_as_read
+            context = handoff_as_read(row)
         if isinstance(context, dict) and context.get("capture"):
             from session_tidy import StateError, retire_handoff_capture
             accepted = row.get("acceptance") or {}

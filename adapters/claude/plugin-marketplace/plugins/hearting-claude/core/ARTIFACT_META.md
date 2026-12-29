@@ -636,7 +636,8 @@ are not rewritten. Markdown is rendered at its original URL with a raw view.
 `hearting show <page|file|folder> [--name <english-name>]` hands a page or file
 to the person the same way from every runtime. It checks the bundle, registers
 it with the person's preview server, fetches the served files, copies the bundle
-to the laptop when configured, and prints:
+to the laptop when configured, and prints two blocks. The first is headed as not
+for the person:
 
 - `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived, or one
   line saying there is no link to open on the laptop and why (with Cairn set up,
@@ -646,6 +647,16 @@ to the laptop when configured, and prints:
 - the server's self-check, the last browser request, the laptop arrival, and
   one state: request from the person confirmed, arrival on the laptop
   confirmed, or handed over and not yet confirmed.
+
+The last block, printed once every answer is here, is all the person is given
+(`--json`: `for_person`). A page Cairn has received is one line: its title and
+version as Cairn shows them, and nothing about where its files are. One just
+received says where Cairn's 산출물 screen puts it: 지금 볼 것 when the person
+was asked something or given a reason and it was handed today or yesterday, else
+건넨 것. One received before, and `--status`, name no section. Changes this call
+could not make and a note that the line is from an earlier hand-over stay with
+it. A page Cairn does not have is the reason and then the link or no-link line;
+without a Cairn setting it is that line alone.
 
 When Hearting runs on the person's own computer (macOS or Windows) there is no
 laptop to copy to: the preview server's `http://localhost:<port>/...` address is
@@ -828,7 +839,9 @@ current version, so an older waiting version sent later never replaces it); the
 project (the artifact root's repository ID and the project name); a
 provisional work, marked so in its title, since Hearting names no work of its
 own (the campaign, with an ID from the project and the campaign, or the
-project's one unsorted work); the page title; `--kind` (a document by
+project's one unsorted work); the page title (an HTML page's `<title>`; a
+Markdown file's `title` in its leading metadata block, else its first `# `
+heading outside code blocks; else the bundle's name); `--kind` (a document by
 default); and what the person is asked, `--ask review|select|approve` (a new
 result by default) with `--reason` (a default line per kind otherwise;
 `attention.stated` says whether the line sent is the given one);
@@ -839,7 +852,14 @@ goes in. A page whose path names no artifact root (a temporary folder, a raw-dat
 folder, any folder outside one) goes under the project it was called from (above)
 when that project's artifact root has an identity: its repository ID, also in
 `origin`, and its name. Otherwise the project is named and identified as before
-(by the page's path; a temporary folder by the calling project's name). Through
+(by the page's path; a temporary folder by the calling project's name). A record
+made without a repository ID keeps the folder it was looked for in, by real path
+and inode: the artifact root the page is under, else the calling project. Once
+that folder has an ID, the next hand-over that carries it tells Cairn the same
+ID for the registration (`origin`, contract `cairn.registration-origin/v1`, once
+each and within ten seconds in all, after the output). Another folder in its
+place, or a record from before the folder was kept, is left alone, and an inbox
+is told nothing. Through
 an inbox with `blocked_folders`, a page made in a temporary folder goes only when
 this very call was made in a known project outside every blocked folder (and
 outside the temporary folders); otherwise it stays here and the line says why.
@@ -879,7 +899,7 @@ earlier hand-over ending late never replaces a later one's, by the page's
 strictly rising `order`) and says so when the page's last hand-over is not
 noted there (the line is then from the hand-over before it). That pointer is a side note, never a condition of registering:
 one that cannot be read counts as none (overwritten by the next hand-over, and
-`--status` shows nothing for the page meanwhile), and one that cannot be
+`--status` shows no registration for the page meanwhile), and one that cannot be
 written (or whose lock cannot be had) does not stop the registration.
 When another command holds the registration, the line says so and points to
 `--status` for the result, promising no retry. Before the first call the
@@ -904,9 +924,11 @@ within a time limit (no daemon, no polling; without a setting the worker's
 turn is one file check). The same (artifact, version, attention) handed again
 keeps its first request (once received, nothing is called), and the line and
 `--json` (`not_taken`) name this call's reason, kind or title it does not
-carry; another `--ask` is another request. What earlier registrations tried
+carry (a Markdown title is read from the version itself, so it is never named
+here); another `--ask` is another request. What earlier registrations tried
 again come to (received, refused, still waiting, not registered) is one group
-after everything else, headed "earlier Cairn registrations", each line naming
+after the pages' lines and before the lines for the person, headed "earlier
+Cairn registrations", each line naming
 its page as its block is headed (`name [id]`, or the title for one recorded
 before) and its version; "this page" is said only in the page's own lines, and
 `--json` (`cairn.retried`) gives each one's `page` and `label`. Records or
@@ -928,7 +950,7 @@ the server is not arrived on the laptop. Without the file nothing above
 changes; a file that cannot be used is one setting-error line, nothing is
 registered or guessed, no laptop copy is made and what waits is left as it is.
 **Keeping the laptop copy beside it**: `"laptop_copy": "keep"` in the same file,
-on a host with a Cairn server or with the inbox below, leaves the laptop copy
+on a host with a Cairn server or with either way below, leaves the laptop copy
 and its one-page list exactly as they are without the file, and each hand-over
 is registered besides. The page is copied first and its link lines are printed
 before Cairn is called, so a registration on this host's own Cairn carries what
@@ -967,7 +989,9 @@ became of its source, and a waiting one goes as its first request, word for
 word. `--dry-run` says what each page would come to, with totals and each
 project's, and sends and writes nothing; it also works where the setting is
 missing, and says so. Without `--dry-run` such a host sends nothing and says why
-in one line. The laptop, its list and `bundles.json` are not touched. The exit
+in one line. The last block, for the person, names each page the run registered
+by its title, says what came of the others it sent, and ends with the totals
+(after `--dry-run`, only that it was one, and the totals). The laptop, its list and `bundles.json` are not touched. The exit
 code is 1 while something that should go has not gone.
 **On a host without a Cairn server** the same file names a shared folder
 instead, Cairn's inbox: `{"schema_version": 1, "inbox_path": "<absolute
@@ -1000,8 +1024,8 @@ folder; otherwise nothing is placed and the line says why. What was placed befor
 not taken back and not placed again: its answer is still read, and its line
 says the folder was blocked afterwards. A copy or a hard link of a blocked file
 is not recognised. `hearting show` prints the page's lines before it touches the
-inbox. One command waits ten seconds in all for the shared folder, whatever it
-does there (`--json`, `--status`, the refresh worker and `harness config
+inbox (its lines for the person follow the inbox). One command waits ten seconds
+in all for the shared folder, whatever it does there (`--json`, `--status`, the refresh worker and `harness config
 status` too); then the registration waits, the line says the shared folder does
 not answer, and the next command tries again. When the time runs out while a
 bundle is being written and the folder answered within the last quarter of that
@@ -1013,12 +1037,43 @@ ends it keeps the registration's lock, so no command places the same one beside
 it, and what is visible in the inbox is only ever a whole bundle. Both files are another program's: read up to a limit, no
 link followed, absolute paths left out of what is shown. Only Cairn clears the
 inbox; Hearting removes only a dot folder it could not finish. Since several
-hosts share one Cairn, through an inbox only, the host's name is part of the
+hosts share one Cairn, through an inbox and over ssh (below) only, the host's name is part of the
 registration ID, of the version label in the request (`v2 · <host>`; the
 record and the output keep `v2`), and of an artifact ID made from a path alone
 (a page outside every artifact root, or below one without an identity); a page
 below a root with an identity, or listed by the producer, is one artifact on
 every host.
+**On a host with neither a Cairn server nor its shared folder** the file names
+another registered server that has one: `{"schema_version": 1, "cairn_server":
+"<its name in compute-hosts.yaml>"}`, with `blocked_folders`, `laptop_copy` and
+`synthetic` as above (any key of the other two ways beside it is a setting
+error). Everything above holds except the call: the waiting copy (request,
+manifest, `reading/`) goes as one tar on the standard input of one ssh call,
+with the ssh options and the failure names of messages between servers
+(`peer_servers.py`), and no file name or content on a command line. The
+receiving Hearting (`cairn_register __arrive`, hidden) takes it only when its own
+setting names a Cairn on that very host, so nothing is ever sent on to a third
+server. It unpacks into a folder of its own, refuses a link, an absolute path,
+`..`, a file the manifest does not name or names with other bytes, a missing
+one, and more than a bundle may hold, runs the same `register` command as a
+hand-over there, answers with that command's exit code and line, and removes the
+folder however it ends (what a killed one left goes after a day, like any
+half-made copy). The sender judges the answer as its own command's, so a copy
+whose answer was lost is sent again and is a `duplicate`. The line says why one
+waits: the server does not answer, ssh to it is not open, its Hearting is from
+before it took copies, it has no Cairn setting of its own; after such an answer
+the command sends nothing more to it. The call runs in a process of its own
+that holds the registration's lock and writes the result in the record. The
+command waits for it as long as for its own Cairn (30 seconds) and then says
+the page is being sent in the background; the process goes on as long as bytes
+go, without a time limit, and ends with that one copy, so a large file on a slow
+line is never cut off and begun again. Only a call that stands still is ended: a
+connection that died within about a minute, a copy of which nothing more
+arrives after two minutes, a command there that neither reads nor answers after
+ten. The next `hearting show`, `--status` or refresh worker sends it again.
+With `"laptop_copy": "keep"` a late arrival on the laptop (`arrival`) is told
+the same way, and so is a repository ID known later (`origin`). The host's name
+in the IDs and the label is this server's name in `compute-hosts.yaml`.
 `harness config status` reads the file beside `show.json`. An OpenCode v1
 worker sees its own masked XDG folders, not this setting, so a page it hands
 over is not registered.

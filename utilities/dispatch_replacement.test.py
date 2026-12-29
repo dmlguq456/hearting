@@ -5085,7 +5085,8 @@ class ReplacementTest(unittest.TestCase):
             with self.assertRaises(D.DispatchContractError) as refused:
                 R.admission(self.jobs, lines, successor)
         self.assertEqual((refused.exception.reason, refused.exception.detail),
-                         ('replacement-input-tuple-mismatch', 'execution_access'))
+                         ('replacement-input-tuple-mismatch',
+                          'compared with the original owner att-source: execution_access'))
 
     def test_the_access_in_force_is_prepared_from_the_route_s_record(self):
         import execution_access as EA
@@ -5858,7 +5859,7 @@ class ReplacementTest(unittest.TestCase):
         with self.assertRaises(D.DispatchContractError) as reentry:
             R._reseal_allowed(jobs, attempt, sealed, new, lines=[])
         self.assertEqual(reentry.exception.reason, 'replacement-input-tuple-mismatch')
-        self.assertIn('axis=read', reentry.exception.detail)
+        self.assertIn("compared with this attempt's earlier preparation: axis=read", reentry.exception.detail)
         self.assertIn('child_spawned=0', reentry.exception.detail)
         self.assertEqual(sealed.read_bytes(), before_bytes)
 
