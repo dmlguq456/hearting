@@ -1214,6 +1214,43 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
             self.adapter_prompts(route, path, node="test", parent=c2_id), ["kept"]),
             [{"id": "kept", "text": kept}])
 
+    def test_the_review_of_a_solo_owner_gets_the_corrections_its_owner_got(self):
+        """A solo owner's row names its route itself (`route_*`, node `one-shot`): no `owner_route_*`, no attachment."""
+        from dispatch_owner_input import OwnerInput, _digest, initialize_owner_input
+        from dispatch_replacement import _correction_context
+        route, path = self.admitted(shape="solo", intensity="standard", slug="solo-review-correction",
+                                    work_request={"text": "Write the OLD wording.", "owner_harness": None})
+        row = {"attached": True, "route_id": route["route_id"], "route_hash": route["route_hash"],
+               "route_file": path, "route_node": "one-shot"}
+        first = unique_attempt_id("att-solo-first")
+        self.seed_correction_owner(route, path, first, **row)
+        initialize_owner_input(self.jobs, first, "codex-active-turn")
+        review = lambda owner: self.adapter_prompts(route, path, node="impl-review", parent=owner)  # noqa: E731
+        self.assert_corrections(review(first), [])
+        # While it runs: what its parent sent reaches the review it starts; another sender's text does not.
+        self.submit_correction(first, "new-wording", "Write the NEW wording instead.")
+        self.submit_correction(first, "stranger", "Keep the old one.", sender="another-session")
+        owner = OwnerInput(self.jobs, first, "fixture-thread", "codex-active-turn", lambda _: None)
+        owner.prepare("Task")
+        owner.started("fixture-turn")
+        owner.completed("fixture-turn")
+        prompts = review(first)
+        self.assert_corrections(prompts, ["new-wording"])
+        for harness in ADAPTERS:
+            self.assertLess(prompts[harness].index("Write the OLD wording."),
+                            prompts[harness].index("Write the NEW wording instead."))
+        # After it ended and `correct` started the next owner: that owner's sealed list.
+        self.jobs.write_text(self.jobs.read_text().replace("\topen\t", "\tdone\t", 1).replace(
+            "launch_started=1", "launch_started=1,note=dead-worker-blocked,failure_class=blocked", 1))
+        answer = "The NEW wording is the standard to judge by."
+        self.assertTrue(self.submit_correction(first, "judge-by", answer)["retained"])
+        after = SimpleNamespace(attempt_id=unique_attempt_id("att-solo-after"), child_correction_refs=[])
+        _correction_context(self.jobs, first, {"corrections": [{"id": "judge-by", "digest": _digest(answer)}]},
+                            after.child_correction_refs)
+        self.seal_correction_owner(route, path, after, replacement_original_attempt_id=first, **row)
+        self.assert_corrections(review(after.attempt_id), ["judge-by"])
+        self.assert_corrections(review(first), [])   # an ended owner starts no review
+
     def test_resumed_turn_two_replacement_children_get_the_follow_up_request(self):
         import unit_continue as uc
         solo, solo_path = self.admitted(shape="solo", intensity="quick", slug="lineage-follow-up")
