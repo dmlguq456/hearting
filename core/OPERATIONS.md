@@ -3633,7 +3633,10 @@ hour of being given, else the question stands again and says so. The asking sess
 it, and is shown the missing answer. While the holder's end cannot be verified, the close is
 refused as exactly that.
 Nothing closes by itself.
-Ordinary message questions are registered by `hearting run questions ask`; their
+Ordinary message questions are registered by `hearting run questions ask`. A question a person's
+session only wrote in its last reply is registered for it after the turn, in the reply's own words
+(12-29, `utilities/reply_question.py`), and leaves when the person speaks in that window or the
+session registers the same matter; every other rule below is the same. Their
 private S4 source is stored under the exact harness and session that asked, even when several
 sessions share one project or pane seat. Replacing a question affects only that
 session. A registered question takes words beside its choices (11-22): the person may pick a

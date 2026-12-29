@@ -232,9 +232,35 @@ def _proven_seat(harness: str, sid: str, fields):
     return seat if seat.key and (seat.pane or seat.native) else None
 
 
+def _child_session(harness: str, payload: dict, sid: str, transcript: str) -> bool:
+    """A native subagent's session: its reply goes to the agent that started it, not to a person."""
+    if payload.get("agent_id"):
+        return True
+    try:
+        if harness == "codex" and transcript:
+            with open(transcript, encoding="utf-8") as handle:
+                meta = json.loads(handle.readline(1 << 20)).get("payload") or {}
+            source = meta.get("source")
+            return meta.get("thread_source") == "subagent" or isinstance(source, dict) and "subagent" in source
+        if harness == "opencode":
+            import tidy_transcripts
+            database = Path(tidy_transcripts.opencode_db_path())
+            con = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.2)
+            try:
+                row = con.execute("SELECT parent_id FROM session WHERE id=?", (sid,)).fetchone()
+            finally:
+                con.close()
+            return bool(row and row[0])
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
+        pass
+    return False
+
+
 def observe_payload(harness: str, payload: dict, *, now: float | None = None,
-                    lock_wait: float | None = None) -> str:
-    """Accept one actual Stop/session.idle payload; unknown usage never books a clear."""
+                    lock_wait: float | None = None, turn: dict | None = None) -> str:
+    """Accept one actual Stop/session.idle payload; unknown usage never books a clear.
+
+    ``turn`` receives what the ended turn of a person's session was (its seat, prompt and last reply)."""
     if harness not in ("claude", "codex", "opencode") or not isinstance(payload, dict):
         return "booking=skipped reason=invalid-payload"
     if harness == "claude" and payload.get("hook_event_name") not in (None, "Stop"):
@@ -272,9 +298,11 @@ def observe_payload(harness: str, payload: dict, *, now: float | None = None,
         expected_sequence = payload.get("_answer_wait_prompt_seq",
                                        os.environ.get("HEARTING_ANSWER_WAIT_PROMPT_SEQ", current_sequence))
         expected_sequence = int(expected_sequence)
+        reply = last_reply(harness, payload, sid)
+        if turn is not None and not _child_session(harness, payload, sid, transcript):
+            turn.update(sid=sid, seat=seat, reply=reply, sequence=expected_sequence, cwd=cwd)
         signal = human_wait_state.signal_value(
-            harness, sid, seat.key, last_reply(harness, payload, sid),
-            sequence=expected_sequence, now=now)
+            harness, sid, seat.key, reply, sequence=expected_sequence, now=now)
         if signal is not None:
             registered = False
             fallback = False
@@ -401,9 +429,17 @@ def main(argv=None) -> int:
     if args.detach:
         launch_observer(args.harness, payload)
         return 0
-    result = observe_payload(args.harness, payload, lock_wait=0.05)
+    turn: dict = {}
+    result = observe_payload(args.harness, payload, lock_wait=0.05, turn=turn)
     if result:
         print(result)
+    if turn:
+        try:
+            # Last, for it may wait for a light model: a question this reply only wrote goes to the panel.
+            import reply_question
+            reply_question.raise_from_reply(args.harness, **turn)
+        except Exception:  # noqa: BLE001 - optional; the reply simply stays a reply
+            pass
     return 0
 
 

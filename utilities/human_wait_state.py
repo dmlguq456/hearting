@@ -17,7 +17,7 @@ import threading
 import fcntl
 import math
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime
 import ipaddress
 import socket
@@ -247,6 +247,9 @@ def _session_signal_path(value):
     return _path("S4-session:" + json.dumps(identity, ensure_ascii=False, separators=(",", ":")))
 
 
+# A record's `origin`: its session only wrote this question in a reply (``reply_question``). It is the
+# session's question like any other until the person speaks there or the session registers the matter itself.
+REPLY_ORIGIN = "reply"
 _QUESTIONS_SUFFIX = ".questions.json"
 _TERMINAL_QUESTIONS_KEPT = 32
 
@@ -1025,7 +1028,9 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
     new record. None new is all, under the seat lock alone; else it is decided again on the rows
     read under the lock that writes them, and the new ones are written in one replacement of the
     session's file, so they appear together. Every new record carries ``origin`` when given
-    (``"native-question-tool"``: an intercepted native question call)."""
+    (``"native-question-tool"``: an intercepted native question call). With ``REPLY_ORIGIN`` nothing is
+    registered (``[]``) on a prompt that already has a question of the session's own; a question the
+    session registers itself is always its own record, and takes back the one a reply had raised for it."""
     import session_tidy as tidy
     if (tidy.is_worker() or os.environ.get("AGENT_SESSION_ROLE", "").lower()
             in {"owner", "worker", "auxiliary", "reviewer"}):
@@ -1044,8 +1049,8 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
         raise ValueError("question-caller-incarnation-invalid")
     now, values = time.time(), []
     for index, (item, detail) in enumerate(zip(items, details)):
-        raw = json.dumps([harness, session_id, seat.key, sequence, detail, incarnation],
-                         ensure_ascii=False, separators=(",", ":"))
+        raw = json.dumps([harness, session_id, seat.key, sequence, detail, incarnation]
+                         + ([origin] if origin == REPLY_ORIGIN else []), ensure_ascii=False, separators=(",", ":"))
         value = {"schema_version": 1, "mode": "message", "source": "S4",
                  "id": "S4:" + hashlib.sha256(raw.encode("utf-8")).hexdigest(),
                  "harness": harness, "session_id": session_id, "seat_key": seat.key,
@@ -1055,14 +1060,21 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
         if origin:
             value["origin"] = origin
         values.append(value)
-    found, added = [], []
+    found, added, raised = [], [], []
     order = (lambda row: (row["since"], row["id"])) if open_only else (lambda row: row["since"])
 
     def fresh(read=None):
         rows, state = read or message_questions(harness, session_id, seat.key)
         if state != "ok":
             raise OSError("question-storage-unreadable")
-        del found[:], added[:]
+        del found[:], added[:], raised[:]
+        if origin == REPLY_ORIGIN:
+            if any(row["sequence"] == sequence and row.get("origin") != REPLY_ORIGIN for row in rows.values()):
+                return added
+        else:       # its own registration: one a reply raised is no record of it
+            raised.extend(row for row in rows.values()
+                          if row.get("origin") == REPLY_ORIGIN and row.get("lifecycle") == "open")
+            rows = {key: row for key, row in rows.items() if row.get("origin") != REPLY_ORIGIN}
         for item, value in zip(items, values):
             keys = {_question_key(value), *item.get("same", ())}
             same = rows.get(value["id"])
@@ -1100,6 +1112,12 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
     if added:
         _publish_registered(added)
         _request_producer()
+    if raised:
+        from reply_question import same_matter
+        for row in raised:
+            if any(_question_key(row) == _question_key(own) or same_matter(row, own) for own in found):
+                with suppress(OSError, ValueError, TypeError):      # it stays open beside the registered one
+                    _withdraw_message(row["id"], row, {"actor": "registered"})
     return found
 
 
@@ -1183,14 +1201,15 @@ def close_ownerless_message(item_id, closed_by):
     return _withdraw_message(item_id, row, closed_by, ownerless=True)
 
 
-def _withdraw_message(item_id, row, closed_by, *, ownerless=False):
-    """Cancel one open question under its seat lock, unless its answer is already on the way.
+def _withdraw_message(item_id, row, closed_by, *, ownerless=False, seat_locked=False):
+    """Cancel one open question under its seat lock (``seat_locked``: the caller holds it), unless its
+    answer is already on the way.
 
     ``ownerless``: nobody is left to take that answer, so one not yet received goes with its
     question and its delivery is ended. A received one stays for its own receipt."""
     import session_tidy as tidy
     deliveries = []
-    with tidy.seat_lock(row["seat_key"]):
+    with nullcontext() if seat_locked else tidy.seat_lock(row["seat_key"]):
         signal = _read(_signal_path(row))
         if not signal:
             raise ValueError("question-storage-unreadable")
@@ -2014,7 +2033,11 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
 
     A body-display marker at the seat is removed. A message question takes this input only
     when it is the one open question at this seat with no answer on its way; with two or more,
-    a number, a choice's words or a sentence is an ordinary prompt."""
+    a number, a choice's words or a sentence is an ordinary prompt.
+
+    A question only a reply raised (``REPLY_ORIGIN``) does not count there: it takes the input that
+    names one of its choices, and is otherwise withdrawn, for the person has spoken in the window.
+    Input that could name a choice of two questions answers neither."""
     value = {"seat_key": seat_key, "harness": harness, "session_id": session_id}
     path = _signal_path(value)
     if path is None and _seat_signal_paths(seat_key):
@@ -2037,12 +2060,22 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
         if not opened:
             return opened is not None
         unanswered = [row for row in opened if not message_answer_pending(row)]
-        answer = message_prompt_answer(unanswered[0], answer) if len(unanswered) == 1 else None
+        raised = [row for row in unanswered if row.get("origin") == REPLY_ORIGIN]
+        own = [row for row in unanswered if row.get("origin") != REPLY_ORIGIN]
+        named = lambda row: bool(row["detail"]["questions"][0].get("choices"))  # noqa: E731
+        taken = [(row, given) for row in [*filter(named, raised), *(own if len(own) == 1 else ())]
+                 if (given := message_prompt_answer(row, answer)) is not None]
+        if len(taken) > 1:                  # one that takes any words gives way to a choice by name
+            taken = [(row, given) for row, given in taken if named(row)]
+        taker, answer = taken[0] if len(taken) == 1 else (None, None)
+        for row in raised:
+            if row is not taker:
+                with suppress(OSError, ValueError, TypeError):
+                    _withdraw_message(row["id"], row, {"actor": "direct"}, seat_locked=True)
         if isinstance(answer, list):        # the choices of a several-choice question, typed by number
-            return _complete_message_locked(unanswered[0], " · ".join(answer), "direct", sequence=sequence,
+            return _complete_message_locked(taker, " · ".join(answer), "direct", sequence=sequence,
                                             answer_values=answer, chosen=len(answer))
-        return answer is not None and _complete_message_locked(unanswered[0], answer, "direct",
-                                                               sequence=sequence)
+        return answer is not None and _complete_message_locked(taker, answer, "direct", sequence=sequence)
     except (OSError, ValueError, TypeError):
         return False
 
