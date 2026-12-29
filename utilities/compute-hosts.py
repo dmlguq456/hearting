@@ -4156,6 +4156,7 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
     run_dir = Path(args.run_dir)
     exit_path = run_dir / "exit_code"
     last_observation = None
+    watched = False
     next_session_probe = 0.0
     next_host_look = 0.0
     while True:
@@ -4191,9 +4192,10 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
         except (OSError, ValueError, TypeError):
             pass
         sleep(COMPLETION_POLL_SECONDS)
-    if last_observation is None:   # nobody watched it end: it ended when its exit code was written
+        watched = True
+    if not watched:   # it had ended before the first look: when its exit code was written
         with contextlib.suppress(OSError):
-            ended = exit_path.stat().st_mtime
+            ended = min(now(), exit_path.stat().st_mtime)
             now = lambda: ended
     try:
         return _report_run_end(run_dir, code, last_observation, now)
