@@ -28,6 +28,7 @@ from route_form import one_shot_review_nodes, serial_attempt_route
 import dispatch_contract
 import dispatch_lock_order
 from dispatch_attempt_policy import verdict_pass
+from review_source_subject import confirm_sources_again, held_gates, held_observations
 
 _TOPOLOGY = None
 
@@ -119,6 +120,7 @@ class TerminalProof:
     status: str
     reason: Optional[str] = None
     detail: Optional[str] = None
+    gates: Optional[Mapping[str, Any]] = None   # the terminal gate rows this proof was judged on
 
 
 @dataclass(frozen=True)
@@ -1669,12 +1671,12 @@ def prove_terminal_authority(request: TerminalCommitRequest) -> TerminalProof:
                 return _proof_failure("active-review-lease")
         # Non-producer routes explicitly carry the absence as a proof detail.
         else:
-            return TerminalProof("proved", None, "producer-binding:not-applicable")
+            return TerminalProof("proved", None, "producer-binding:not-applicable", gates)
     except TerminalCommitError as exc:
         return _proof_failure(exc.code, exc.detail)
     except (OSError, UnicodeError, ValueError, KeyError, TypeError):
         return _proof_failure("route-identity-unverified")
-    return TerminalProof("proved", None)
+    return TerminalProof("proved", gates=gates)
 
 
 # A settled transaction (the envelope is sealed) is replayed from what it recorded
@@ -1835,7 +1837,7 @@ def _reverify_forward_recovery(
     proof_claim = claim.get("proof") if isinstance(claim.get("proof"), Mapping) else {}
     if proof_claim.get("terminal_commit_id") != recomputed:
         return _proof_failure("transaction-conflict", "terminal-claim-identity-mismatch")
-    return TerminalProof("proved", None, "forward-recovery-replay")
+    return TerminalProof("proved", None, "forward-recovery-replay", gates)
 
 
 def _unsettled_result(reason, detail=None):
@@ -1845,6 +1847,14 @@ def _unsettled_result(reason, detail=None):
         next_step={"action": choice.next_action, "retry_when": choice.retry_when} if choice.retry_when else None)
 
 
+@contextmanager
+def settlement_reads():
+    """One settlement reads the reviewed worktree and the process table once; the claim looks at both again."""
+    with held_observations(), dispatch_contract.process_table_scan_scope(lazy=True):
+        yield
+
+
+@settlement_reads()
 def settle_terminal_commit(request: TerminalCommitRequest, services: Any = None) -> TerminalCommitResult:
     production_services = services is None
     services = services if services is not None else TerminalCommitServices()
@@ -1876,11 +1886,7 @@ def settle_terminal_commit(request: TerminalCommitRequest, services: Any = None)
     refusal_record = None
     try:
         route = json.loads(Path(request.route_file).read_text(encoding="utf-8"))
-        route_module = _route_module()
-        gates = route_module.terminal_gate_observation(route, jobs=request.jobs, exact_terminal=True)
-        settled = existing_state_value is not None and existing_state_value.get("state") == "owner-envelope-sealed"
-        if settled:
-            gates = _settled_gate_rows(route_module, route, request, gates)
+        gates = proof.gates
         markers = list(gates.values())
         terminal_nodes = tuple((route.get("workflow_contract") or {}).get("terminal_nodes") or ())
         marker_digest = terminal_marker_digest(markers)
@@ -1925,16 +1931,15 @@ def settle_terminal_commit(request: TerminalCommitRequest, services: Any = None)
         # start/retry/marker writers, which perform the matching claim-absent
         # check in their jobs-lock critical section.  No producer lock is held
         # here, preserving node -> jobs -> producer lock order.
-        with _jobs_lock(request.jobs) as jobs_lock:
+        with _jobs_lock(request.jobs) as jobs_lock, \
+                dispatch_contract.process_table_scan_scope(fresh=True):
+            confirm_sources_again()
             fresh = (_reverify_forward_recovery(request, existing_state_value)
                      if existing_state_value is not None and existing_state_value.get("state") != "claimed"
                      else prove_terminal_authority(request))
             if fresh.status != "proved":
                 raise TerminalCommitError(fresh.reason or "transaction-conflict", fresh.detail or "claim-proof-changed")
-            fresh_gates = route_module.terminal_gate_observation(route, jobs=request.jobs, exact_terminal=True)
-            if settled:
-                fresh_gates = _settled_gate_rows(route_module, route, request, fresh_gates)
-            if terminal_marker_digest(list(fresh_gates.values())) != marker_digest:
+            if terminal_marker_digest(list(fresh.gates.values())) != marker_digest:
                 raise TerminalCommitError("transaction-conflict", "claim-markers-changed")
             if pending_primary is not None:
                 existing_claim = dispatch_contract.terminal_claim_observation(
@@ -2801,6 +2806,7 @@ def _parent_has_notice_carrier(metadata) -> bool:
             and metadata.get("parent_completion_delivery") in pending_delivery.RECIPIENT_KINDS)
 
 
+@settlement_reads()
 def settle_owner_completion(jobs, status, metadata) -> TerminalCommitResult | None:
     """Runtime-owned, retryable workflow/route/cycle closure after exact PASS.
 
@@ -2842,6 +2848,7 @@ def settle_owner_completion(jobs, status, metadata) -> TerminalCommitResult | No
                                                          terminal_gates=gates,
                                                          compute_observations=compute_observations)
                 ledger.completion_paths(workflow.route_terminal_nodes(route), gates)
+            held_gates().clear()   # the reconcile above may have changed what they judged
             result = settle_terminal_commit(request)
         if result.result == "completed":
             # The terminal transaction fences late starts and proves every

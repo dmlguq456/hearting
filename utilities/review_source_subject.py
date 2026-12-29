@@ -6,6 +6,9 @@ publication identity live in a separate immutable binding beside jobs.log.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import contextvars
 import hashlib
 import json
 import os
@@ -422,11 +425,63 @@ def _read_regular(path: Path) -> tuple[bytes, tuple[int, ...]]:
     return b"".join(chunks), _stat_key(after)
 
 
-def _snapshot_once(root: Path, scopes: tuple[str, ...], *, depth: int = 0,
-                   _snapshots: list | None = None) -> tuple[list[dict], dict]:
+def _digest_regular(path: Path) -> tuple[str, tuple[int, ...]]:
+    data, observed = _read_regular(path)
+    return _sha(data), observed
+
+
+def _digest_ahead(path: Path) -> tuple[str | None, tuple[int, ...] | None]:
+    try:
+        return _digest_regular(path)
+    except (OSError, SourceSubjectError):
+        return None, None   # `_snapshot_once` looks at this path itself and names what is wrong
+
+
+# What one settlement holds: ``sources`` (root, scopes) -> (subject, snapshots) of a tree read in
+# full, and ``gates``, the passing `terminal_gate_observation` rows. None outside a settlement.
+_HELD = contextvars.ContextVar("settlement_held_observations", default=None)
+
+
+@contextlib.contextmanager
+def held_observations():
+    """One settlement reads a source tree in full once and observes a passing gate once.
+
+    `confirm_sources_again` looks again at the claim; outside this scope every look reads anew.
+    """
+    if _HELD.get() is not None:
+        yield
+        return
+    token = _HELD.set({"sources": {}, "gates": {}})
+    try:
+        yield
+    finally:
+        _HELD.reset(token)
+
+
+def held_gates() -> dict | None:
+    """The gate rows this settlement holds; its owner clears them after it changes what they judge."""
+    held = _HELD.get()
+    return None if held is None else held["gates"]
+
+
+def confirm_sources_again() -> None:
+    """Drop the held gate rows, and every held tree whose inventory or file stats changed since its read."""
+    held = _HELD.get()
+    if held is None:
+        return
+    held["gates"].clear()
+    for key, (_subject, snapshots) in list(held["sources"].items()):
+        try:
+            _fence(snapshots)
+        except (OSError, SourceSubjectError):
+            del held["sources"][key]   # the next `observe` reads the tree in full
+
+
+def _snapshot_once(root: Path, scopes: tuple[str, ...], snapshots: list,
+                   *, depth: int = 0) -> tuple[list[dict], dict]:
+    """One read of the tree; the caller fences the collected ``snapshots`` before it trusts them."""
     if depth > 8:
         raise SourceSubjectError("review-source-submodule-depth")
-    snapshots = [] if _snapshots is None else _snapshots
     try:
         head_before = _git(root, "rev-parse", "--verify", "HEAD").decode().strip()
         staged, paths = _index_entries(root)
@@ -436,7 +491,11 @@ def _snapshot_once(root: Path, scopes: tuple[str, ...], *, depth: int = 0,
     source_paths = {relative for relative in paths if _candidate(relative, scopes)}
     manifest: list[dict] = []
     observations: list[tuple[Path, tuple[int, ...] | None]] = []
-    for relative in sorted(source_paths, key=os.fsencode):
+    ordered = sorted(source_paths, key=os.fsencode)
+    # Opening one file at a time is most of a read over NFS, so eight are opened together.
+    with ThreadPoolExecutor(8) as readers:
+        ahead = list(readers.map(_digest_ahead, (root / relative for relative in ordered)))
+    for relative, (digest, observed) in zip(ordered, ahead):
         path = _safe_checkout_path(root, relative)
         index_mode, index_oid = staged.get(relative, (0, ""))
         try:
@@ -460,23 +519,26 @@ def _snapshot_once(root: Path, scopes: tuple[str, ...], *, depth: int = 0,
             if not stat.S_ISDIR(info.st_mode) or not (path / ".git").exists():
                 raise SourceSubjectError("review-source-submodule-unreadable", relative)
             nested, provenance = _snapshot_once(
-                path, ("source/**",), depth=depth + 1, _snapshots=snapshots)
+                path, ("source/**",), snapshots, depth=depth + 1)
             nested_digest = _sha(_canonical(nested))
             manifest.append({"path": relative, "kind": "gitlink", "mode": mode,
                              "gitlink_oid": index_oid, "content_sha256": nested_digest})
             observations.append((path, _stat_key(info)))
         elif stat.S_ISREG(info.st_mode):
-            data, observed = _read_regular(path)
+            if observed != _stat_key(info):
+                digest, observed = _digest_regular(path)
             manifest.append({"path": relative, "kind": "file", "mode": mode,
-                             "content_sha256": _sha(data)})
+                             "content_sha256": digest})
             observations.append((path, observed))
         else:
             raise SourceSubjectError("review-source-file-kind-unsupported", relative)
     snapshots.append((root, scopes, head_before, index_before, source_paths, observations))
     provenance = {"head": head_before, "index_tree": index_before,
                   "source_paths_sha256": _sha(_canonical(sorted(source_paths, key=os.fsencode)))}
-    if _snapshots is not None:
-        return manifest, provenance
+    return manifest, provenance
+
+
+def _fence(snapshots: list) -> None:
     # Fence every repository after the entire tree is captured. A parent
     # directory stat cannot detect edits to an existing submodule file.
     # Reuse the inventories instead of adding global status walks that also
@@ -498,7 +560,6 @@ def _snapshot_once(root: Path, scopes: tuple[str, ...], *, depth: int = 0,
                 actual = None
             if actual != expected:
                 raise SourceSubjectError("review-source-file-changed", str(path))
-    return manifest, provenance
 
 
 def _read_absolute_regular(path: Path) -> tuple[bytes, tuple[int, ...]]:
@@ -968,14 +1029,22 @@ def observe(route: dict, node: dict, *, worktree: str | Path | None = None,
     scopes = source_scopes(route, node)
     if not scopes:
         raise SourceSubjectError("review-source-scope-unavailable", str(node.get("id", "")))
+    held = (_HELD.get() or {}).get("sources")
+    if held is not None and (root, scopes) in held:
+        return held[root, scopes][0]
     last_error: SourceSubjectError | None = None
     for attempt in range(3):
+        snapshots: list = []
         try:
-            manifest, provenance = _snapshot_once(root, scopes)
+            manifest, provenance = _snapshot_once(root, scopes, snapshots)
+            _fence(snapshots)
             digest = _sha(_canonical({"schema_version": SCHEMA_VERSION, "manifest": manifest}))
-            return {"schema_version": SCHEMA_VERSION, "family": "source",
-                    "digest": digest, "manifest": manifest,
-                    "scope": list(scopes), "provenance": provenance}
+            subject = {"schema_version": SCHEMA_VERSION, "family": "source",
+                       "digest": digest, "manifest": manifest,
+                       "scope": list(scopes), "provenance": provenance}
+            if held is not None:
+                held[root, scopes] = subject, snapshots
+            return subject
         except SourceSubjectError as exc:
             last_error = exc
             if exc.reason not in {"review-source-file-changed", "review-source-snapshot-raced"}:
@@ -1350,6 +1419,8 @@ def source_epoch(route: dict, node: dict, digest: str, completion_dir: str | Pat
             latest_digest, latest_epoch = digest_value, epoch
     else:
       for line in lines:
+        if not any(route_id in line for route_id in route_by_id):
+            continue
         fields = line.split("\t")
         if len(fields) != 6:
             continue
@@ -1685,6 +1756,8 @@ def marker_currency(route: dict, node: dict, marker: dict, completion_dir: str |
         try:
             lines = jobs_path.read_text(encoding="utf-8", errors="replace").splitlines()
             for line in [*moved_rows(jobs_path, lines, [route.get("route_id")]), *lines]:
+                if str(attempt_id or "") not in line:
+                    continue
                 fields = line.split("\t")
                 if len(fields) != 6:
                     continue
