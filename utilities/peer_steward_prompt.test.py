@@ -3583,7 +3583,7 @@ for line in sys.stdin:
                 (address, self.sid, dict(overrides={"HEARTING_RESOURCE_REGISTRY": str(copied)})),
                 ("claude:" + other, other, {}),
                 (address, self.sid, dict(overrides={"CLAUDE_CODE_SESSION_ID": successor})),
-                (address, self.sid, dict(options=("--no-trailer",))),
+                (address, self.sid, dict(options=("--ref", "fixture-ref"))),
             ]
             for i, (target, expected, values) in enumerate(options):
                 with self.subTest(values=values, target=target):
@@ -5483,12 +5483,21 @@ class PromptDraftGuardTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(store.get(duty["id"])["state"], "pending")
 
     def test_no_trailer_and_no_verify_arguments_cannot_reinstate_screen_transport(self):
+        # `--no-trailer` came from typing into the pane. No receiver takes such a row, so the
+        # sender was told the runtime delivers it and the message stayed pending for good.
         parser = peer_steward.build_parser()
-        with self.assertRaises(SystemExit):
-            parser.parse_args(["prompt", "child", "body", "--no-verify"])
+        for flag in ("--no-verify", "--no-trailer"):
+            with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit):
+                parser.parse_args(["prompt", "child", "body", flag])
+            self.assertIn(flag, err.getvalue())
         self.assertEqual(self.prompt("ordinary native body"), 0)
         row = peer_steward.peer_message._read_pending(self._all_records()[-1]["transfer_ref"])
-        self.assertEqual(row["state"], "pending")
+        self.assertEqual((row["state"], row["no_trailer"]), ("pending", False))
+        peer_steward.peer_message.emit_peer_context(
+            {"harness": self.harness, "session_id": self.sid}, "UserPromptSubmit",
+            stream=io.StringIO(), native_delivery=True)
+        self.assertEqual(peer_steward.peer_message._read_pending(row["ref"])["state"], "received")
 
 
 class F100cStewardModeTest(_TmpRootMixin, unittest.TestCase):
