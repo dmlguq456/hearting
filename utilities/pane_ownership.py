@@ -51,6 +51,13 @@ _CODEX_STATUS_ONLY_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} · (?:[^·]* · )*Context \d{1,3}% used(?: ·|$)")
 # A thread-id the TUI clipped at the right edge of the status line.
 _CLIPPED_THREAD_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f-]{0,27}…")
+# The line Codex draws under the composer when the terminal names no background
+# color. It starts at the screen's left edge; a draft's own rows are indented.
+_CODEX_COMPOSER_LINE_RE = re.compile(r"─+")
+# What stands in the help row's place while a draft does: the queue key of a running turn, the notices.
+_CODEX_DRAFT_ROW_RE = re.compile(r"(?:" + _CODEX_KEY_LABEL + r" to queue message)?\s*"
+                                 r"(?:⚠ \d+(?: warnings?)? · " + _CODEX_KEY_LABEL + r"(?: to view)?)?")
+_CODEX_MENU_OPTION_RE = re.compile(r"›\s*\d+\.\s")
 _WORKER_ENV = ("AGENT_DISPATCH_CHILD", "AGENT_DISPATCH_DEPTH", "OPENCODE_DISPATCH_SLUG",
                "FLEET_TITLE_REFRESH", "MEM_DISTILL")
 
@@ -70,8 +77,60 @@ def _codex_status_only(row):
                 and fields[0].startswith(repeated[:-1]))
 
 
+def _joined(rows):
+    """The one line these rows were wrapped from: a break after a hyphen dropped no blank."""
+    return "".join(row if row.endswith("-") else row + " " for row in rows).rstrip()
+
+
+def _codex_footer_rows(below, blank):
+    """``(status line, help row or "")`` of the rows under the composer, else None.
+
+    ``blank`` is how many empty rows end the screen. Codex 0.177 wraps a status line
+    wider than its window, at a blank or after a hyphen (so inside a thread-id too),
+    over up to three rows with one more for the help. While a draft stands, that last
+    row holds the queue key or notices, or nothing, or a fourth row of the status line.
+    Wrapped rows are joined only in that exact layout, one block right under the
+    composer's end: a draft's own row or an unknown last row is no part of it.
+    """
+    line = max((i for i, row in enumerate(below)
+                if _CODEX_COMPOSER_LINE_RE.fullmatch(row.rstrip())), default=-1)
+    if any(row.strip() for row in below[:max(line, 0)]):
+        return None
+    under = [row.strip() for row in below[line + 1:]]
+    tail = [row for row in under if row]
+    if not tail:
+        return None
+    if len(tail) == 1:
+        return tail[0], ""
+    last = tail[-1]
+    helped = (any(token in "".join(last.lower().split()) for token in _CODEX_FOOTER_HINT)
+              or _CODEX_COMPACT_FOOTER_HINT_RE.match(last))
+    if helped and len(tail) == 2:
+        return tail[0], last
+    first = under.index(tail[0])
+    if under[first:first + len(tail)] != tail or (line < 0 and not first):
+        return None
+    if helped or _CODEX_DRAFT_ROW_RE.fullmatch(last):
+        tail.pop()
+    elif not blank and len(tail) == 4:
+        # The fourth row can also be a hint this reader does not know, under a whole line.
+        fields = _joined(tail[:3]).split("·")
+        if tail[2].endswith("…") or (_THREAD_ID_RE.fullmatch(fields[-1].strip())
+                                     and fields[-1].strip() != fields[0].strip()):
+            return None
+        return _joined(tail), ""
+    elif blank != 1:
+        return None
+    return (_joined(tail), last if helped else "") if len(tail) <= 3 else None
+
+
 def _codex_current_footer(lines):
-    """Classify only a complete, visible native Codex current footer field."""
+    """Classify only a complete, visible native Codex current footer field.
+
+    ``current`` names the thread the footer shows, ``invalid`` is a standing
+    conversation-location menu, and ``none`` is a screen that names no thread: it
+    refuses nothing, so an independent process-native proof decides there.
+    """
     if not isinstance(lines, (list, tuple)):
         return "none", ""
     cleaned = [_ANSI_ESCAPE_RE.sub("", line).replace("\r", "").replace("\u00a0", " ")
@@ -82,25 +141,19 @@ def _codex_current_footer(lines):
                    if cleaned[i].lstrip().startswith("›")), None)
     if prompt is None:
         return "none", ""
-    tail = [line.strip() for line in cleaned[prompt + 1:] if line.strip()]
-    flat = "".join("".join(tail).split()).lower()
+    # The menu's own cursor is the same mark: on its last option only that row names the menu.
+    option = _CODEX_MENU_OPTION_RE.match(cleaned[prompt].lstrip())
+    flat = "".join("".join(cleaned[prompt if option else prompt + 1:]).split()).lower()
     if any(token in flat for token in _CODEX_LOCATION_MENU):
         return "invalid", ""
-    hint_row = "".join(tail[-1].lower().split()) if tail else ""
-    if len(tail) == 1 and _codex_status_only(tail[0]):
-        # Codex 0.163 draws a configured status line with no help row under an
-        # idle composer: the composer is followed only by that status line,
-        # whose first field is the whole thread-id and which carries Context.
-        tail = [tail[0], ""]
-    elif not any(token in hint_row for token in _CODEX_FOOTER_HINT):
-        # The compact hint counts only in the exact status/help-row layout.
-        if len(tail) != 2 or not _CODEX_COMPACT_FOOTER_HINT_RE.match(tail[-1]):
-            return "none", ""
-    if len(tail) != 2:
-        return "invalid", ""
-    fields = tail[0].split("·")
+    status, hint = _codex_footer_rows(cleaned[prompt + 1:], len(lines) - len(cleaned)) or ("", "")
+    # With no help row the composer may hold a draft: only a status line whose first
+    # field is the whole thread-id and which carries Context (or that id again) counts.
+    if not status or not hint and not _codex_status_only(status):
+        return "none", ""
+    fields = status.split("·")
     first_field, last_field = fields[0].strip(), fields[-1].strip()
-    # Hearting puts thread-id first so a narrow pane clips telemetry, not the
+    # Hearting puts thread-id first so a narrow pane loses telemetry, not the
     # UUID; installs not yet refreshed still show it last.
     first = _THREAD_ID_RE.fullmatch(first_field)
     last = _THREAD_ID_RE.fullmatch(last_field)
@@ -122,7 +175,7 @@ def _codex_current_footer(lines):
 
 
 class _CodexFooterThreads(set):
-    """Set-compatible footer result that preserves malformed-visible evidence."""
+    """Set-compatible footer result that preserves a standing location menu."""
 
     def __init__(self, values=(), *, state="none"):
         super().__init__(values)

@@ -42,6 +42,13 @@ blocked keeps its answer and says so. `hearting show` prints the links before
 it touches the inbox, and no command waits for the shared folder longer than
 INBOX_SECONDS in all.
 
+On a host with neither, the same file names another registered server whose own
+setting names its Cairn: `{"schema_version": 1, "cairn_server": "<name in
+compute-hosts.yaml>"}`, with `blocked_folders` as for the inbox. The waiting
+copy goes to that server's Hearting (`arrive`) in one ssh call (`CairnServer`),
+which runs the command above there and gives its answer back. The host's name is
+in the same IDs and label as through an inbox, for the same reason.
+
 What goes: the files the entry page reaches through its references, plus files
 named by reached scripts in a folder hand-over. Without an HTML entry in the
 folder, the whole file bundle goes. Files left out are counted in the output,
@@ -160,13 +167,16 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_nofollow as nofollow  # noqa: E402
 import delivery_index as index_page  # noqa: E402
+from detached_lifetime import bind as end_with_test  # noqa: E402
 from node_lookup import find_node  # noqa: E402
 
 SCHEMA = 'cairn.instant-registration/v1'
@@ -199,11 +209,27 @@ MAX_INBOX_FILE = 256 << 10                  # inbox.json or a result, written by
 MAX_LABEL = 60                              # Cairn's limit for a version label
 INBOX_SECONDS = 10.0                        # one command's whole wait for the shared folder, everything it does there
 RESULT_LATE_SECONDS = 120.0                 # a shared folder may show a result this much later than it was written
+# Cairn on another registered server (`CairnServer`): the waiting copy as a tar on standard input, one answer line back.
+ARRIVE_COMMAND = 'PATH="$HOME/.local/bin:$PATH"; export PATH; exec hearting run cairn_register __arrive'
+ANSWER = 'hearting-cairn-answer: '
+IDLE_SECONDS = 120                          # the receiving server gives up a copy when nothing more comes for this long
+# A copy's call has no limit of its own while bytes go. It ends once ssh took none and no answer came for this long: the
+# command there stands still behind a live connection. ssh holds about 2 MB on the way, so its tail needs only 4 KB/s.
+STILL_SECONDS = 600
+KEEP_ALIVE = ('-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4')    # a line that died ends the call
+MAX_LISTS = 64 << 20                        # an arriving request or manifest; more is not read
+# Why a call to that server came to nothing, by `peer_servers`' names and words.
+CALL_REASONS = frozenset({'server-unreachable', 'server-no-answer', 'connection-lost', 'ssh-not-open',
+                          'ssh-host-key-unknown', 'no-hearting-there', 'server-answer-unreadable'})
+# With one of these the server takes nothing now: this command sends it no more.
+AWAY_REASONS = CALL_REASONS | {'hearting-too-old', 'server-no-cairn'}
+GOING_ON = ('inbox-placing', 'server-sending')      # it goes on in the background: no "tried again"
 # Reasons a registration waits, is refused or is not made; each has a line in the catalog.
 WAIT_REASONS = frozenset({'waiting', 'busy', 'error', 'launch', 'timeout', 'unreadable', 'mismatch', 'held',
                           'deferred-record', 'deferred-copy', 'deferred-lock', 'deferred-error',
                           'inbox-waiting', 'inbox-missing', 'inbox-other', 'inbox-unreadable', 'inbox-paused',
-                          'inbox-no-plain', 'inbox-write', 'inbox-stalled', 'inbox-placing', 'inbox-unread'})
+                          'inbox-no-plain', 'inbox-write', 'inbox-stalled', 'inbox-placing', 'inbox-unread',
+                          'server-sending', 'server-refused-copy'}) | AWAY_REASONS
 # A refusal keeps Cairn's own code in `reason`; these two words name exit 2 and 4 when it gives none
 # (and were the `reason` of a refusal recorded before).
 FIX_REASONS = frozenset({'usage', 'rejected'})
@@ -285,23 +311,31 @@ def load(path: Path | None = None) -> dict:
     version = data.get('schema_version') if isinstance(data, dict) else None
     if not isinstance(data, dict) or version != 1 or isinstance(version, bool):
         return bad('schema')
-    inbox = any(key in data for key in INBOX_KEYS)
-    if inbox and ('cli_path' in data or 'server_root' in data):
+    server = 'cairn_server' in data
+    inbox = any(key in data for key in INBOX_KEYS[:2 if server else 3])     # `blocked_folders` goes with either
+    if server + inbox + ('cli_path' in data or 'server_root' in data) > 1:
         return bad('both')
-    for key in ('inbox_path',) if inbox else ('cli_path', 'server_root'):
+    for key in ('cairn_server',) if server else ('inbox_path',) if inbox else ('cli_path', 'server_root'):
         value = data.get(key)
         if not isinstance(value, str) or not value.strip():
             return bad('missing', key)
-        if not _absolute(value):
+        if not server and not _absolute(value):
             return bad('relative', key)
     synthetic = data.get('synthetic', False)
-    if inbox:
-        host, blocked = data.get('host'), data.get('blocked_folders', [])
-        if not isinstance(host, str) or not HOST_RE.fullmatch(host):
+    if server or inbox:
+        if server:
+            own, others = _peer_servers().servers()
+            if data['cairn_server'] not in others:
+                return bad('cairn-server', 'cairn_server')
+            way = {'cairn_server': data['cairn_server'], 'host': _own_name(own)}
+        else:
+            way = {'inbox_path': data['inbox_path'], 'host': data.get('host')}
+        blocked = data.get('blocked_folders', [])
+        if not isinstance(way['host'], str) or not HOST_RE.fullmatch(way['host']):
             return bad('host', 'host')
         if not isinstance(blocked, list) or not all(isinstance(f, str) and _absolute(f) for f in blocked):
             return bad('blocked', 'blocked_folders')
-        way = {'inbox_path': data['inbox_path'], 'host': host, 'blocked_folders': blocked}
+        way['blocked_folders'] = blocked
     elif not os.path.isfile(data['cli_path']):
         return bad('cli-missing', 'cli_path')
     else:
@@ -311,6 +345,16 @@ def load(path: Path | None = None) -> dict:
     if 'laptop_copy' in data and 'laptop_copy' not in out:
         return bad('laptop-copy', 'laptop_copy')
     return {**out, 'state': 'valid', **way, 'synthetic': synthetic}
+
+
+def _peer_servers():
+    import peer_servers         # only a host whose setting names another server needs it
+    return peer_servers
+
+
+def _own_name(own: str) -> str:
+    """This host's name in IDs and labels: its name among the registered servers, else the system's."""
+    return re.sub(r'[^a-z0-9-]+', '-', (own or os.uname().nodename).lower())[:40]
 
 
 def _absolute(value: str) -> bool:
@@ -323,8 +367,9 @@ PROBLEMS_EN = {
     'relative': '"{key}" must be an absolute path', 'cli-missing': '"cli_path" is not a file',
     'synthetic': '"synthetic" must be true or false',
     'laptop-copy': '"laptop_copy" must be "keep" (or left out)',
-    'both': 'names both a Cairn server on this host ("cli_path", "server_root") and an inbox ("inbox_path", "host", '
-            '"blocked_folders"); keep one',
+    'both': 'names more than one way: a Cairn server on this host ("cli_path", "server_root"), an inbox ("inbox_path", '
+            '"host") or another server ("cairn_server"), or has "blocked_folders" with the first; keep one',
+    'cairn-server': '"cairn_server" must be the name of another server in compute-hosts.yaml',
     'host': '"host" must be 1 to 40 of a-z, 0-9 and "-"', 'blocked': '"blocked_folders" must be a list of absolute paths',
 }
 
@@ -341,7 +386,10 @@ def validate_user_config() -> dict:
                 'detail': PROBLEMS_EN[setting['problem']].format(key=setting['key']) + '; fix or remove it'
                 + ('; laptop copy over ssh kept' if keep else '')}
     copy = 'laptop copy over ssh kept' if keep else 'no laptop copy over ssh'
-    if 'inbox_path' in setting:
+    if 'cairn_server' in setting:
+        detail = (f"registers over ssh on {setting['cairn_server']}'s Cairn as {setting['host']}; blocked folders: "
+                  f"{', '.join(setting['blocked_folders']) or 'none'}; {copy}")
+    elif 'inbox_path' in setting:
         look = Inbox(setting).look()
         now = 'not usable now: ' + look['problem'] if 'problem' in look else \
             'an inbox now' + (f"; paused: {look['paused']}" if 'paused' in look else '')
@@ -374,12 +422,17 @@ def inbox_key(host: str) -> str:
     return 'inbox_' + _h('inbox\n' + host, 16)
 
 
+def server_key(name: str) -> str:
+    """The same for another server's Cairn: by that server's name."""
+    return 'server_' + _h('cairn-server\n' + name, 16)
+
+
 def artifact_key(artifact_id: str) -> str:
     return 'art_' + _h('artifact\n' + artifact_id, 24)
 
 
 def registration_id(artifact_id: str, version_id: str, attention: str, host: str = '') -> str:
-    """One per (artifact, version, attention), and per host through an inbox: never per attempt.
+    """One per (artifact, version, attention), and per host on a Cairn elsewhere (`host`): never per attempt.
 
     Two hosts' requests for the same page differ in words (label, first-seen
     time), so under one ID Cairn would refuse the second as a conflict.
@@ -388,7 +441,7 @@ def registration_id(artifact_id: str, version_id: str, attention: str, host: str
 
 
 def sent_label(label: str, host: str = '') -> str:
-    """The version label in the request: each host counts its own, so through an inbox it names the host.
+    """The version label in the request: each host counts its own, so on a Cairn elsewhere it names the host.
 
     The record and everything shown here keep the bare label.
     """
@@ -620,11 +673,11 @@ class Store:
     never counts for another, and only this root's waiting copies are sent.
     """
 
-    def __init__(self, state: Path, server_root: str = '', host: str = '', dry: bool = False):
+    def __init__(self, state: Path, server_root: str = '', host: str = '', dry: bool = False, server: str = ''):
         self.base = Path(state) / 'cairn'
-        self.host = host                                # through an inbox: this host's name, else empty
+        self.host = host                                # for a Cairn elsewhere: this host's name, else empty
         self.dry = dry                                  # records are only read: one made again is not written
-        self.key = inbox_key(host) if host else root_key(server_root)
+        self.key = server_key(server) if server else inbox_key(host) if host else root_key(server_root)
         self.records = self.base / 'records'
         self.pending = self.base / 'pending' / self.key
         self.pages = self.base / 'pages'
@@ -1005,7 +1058,7 @@ def call_environment(environ=None) -> dict[str, str]:
             if key in PASSED_ENV or key.startswith('LC_') or key == SYNTHETIC_ENV}
 
 
-def _run_once(setting: dict, request: Path, rid: str, timeout: float, command: str = 'register') -> dict:
+def _run_once(setting: dict, request: Path, rid: str, timeout: float, command: str = 'register', judge=judge) -> dict:
     """One run. Its output goes to files, so a child it leaves holding them never stretches the limit."""
     deadline = time.monotonic() + timeout
     env = call_environment()
@@ -1030,12 +1083,12 @@ def _run_once(setting: dict, request: Path, rid: str, timeout: float, command: s
         return judge(code, out.read(MAX_REPLY + 1), rid)
 
 
-def call(setting: dict, request: Path, rid: str, timeout: float, command: str = 'register') -> dict:
+def call(setting: dict, request: Path, rid: str, timeout: float, command: str = 'register', judge=judge) -> dict:
     """The command once, and `busy` up to twice more within `timeout`."""
     deadline = time.monotonic() + timeout
     pauses = list(BUSY_PAUSES)
     while True:
-        result = _run_once(setting, request, rid, deadline - time.monotonic(), command)
+        result = _run_once(setting, request, rid, deadline - time.monotonic(), command, judge)
         if result.get('reason') != 'busy' or not pauses or deadline - time.monotonic() < pauses[0] + 0.5:
             return result
         time.sleep(pauses.pop(0))
@@ -1051,6 +1104,16 @@ PATH_RE = re.compile(r'(?:file:/+|(?<![\w.~/:\-])/+|(?<=:)/(?!/))[^\s\'"‘’�
 def _without_paths(text: str) -> str:
     """Another program's words for a person: an absolute path keeps only its last name."""
     return PATH_RE.sub(lambda match: '…/' + match.group().rstrip('/').rsplit('/', 1)[-1], text)
+
+
+def _judge_told(code: int, reply, rid: str) -> dict:
+    """`judge` for an answer that came from another host: its absolute paths are left out."""
+    if not isinstance(reply, dict):
+        return judge(code, b'', rid)
+    said = {key: _without_paths(value) if isinstance(value, str) else value for key, value in reply.items()
+            if key in ('ok', 'status', 'registration_id', 'sequence', 'reason', 'detail')
+            and isinstance(value, (str, int))}
+    return judge(code, json.dumps(said).encode('ascii'), rid)
 
 
 def _open_mode(fd: int, mode: int) -> None:
@@ -1161,7 +1224,72 @@ def _apart(work, seconds: float, keep: tuple = (), linger: bool = False):
     return value
 
 
-class Inbox:
+class Elsewhere:
+    """A Cairn that is not on this host (`Inbox`, `CairnServer`): what may not leave for it, and whether it answers.
+
+    `left` is what this command still waits for shared folders; at nothing it
+    sends no more to that Cairn (`stalled`), and what waits is for the next one.
+    """
+
+    def __init__(self, setting: dict):
+        self.host, self.blocked_folders = setting['host'], setting['blocked_folders']
+        self.left = INBOX_SECONDS
+
+    @property
+    def stalled(self) -> bool:
+        return self.left <= 0
+
+    def _touch(self, work, **how):
+        """`work()` on a shared folder, within what is left of this command's wait for it."""
+        if self.stalled:
+            raise _Stalled
+        started = time.monotonic()
+        try:
+            return _apart(work, self.left, **how)
+        except _Stalled:
+            self.left = 0.0
+            raise
+        finally:
+            self.left = max(0.0, self.left - (time.monotonic() - started))
+
+    def blocked(self, record: dict) -> str | None:
+        """Why the version may not leave this host: a file's real path is under a folder the setting blocks.
+
+        A file is one of the version's, or a metadata file its request has words
+        from (`metas`: the real paths as they were read). A record made again
+        from its waiting copy does not say where its files are from: with
+        folders to block it goes only once handed over again. The same holds for
+        an artifact ID when it is not known which file gave it (`named_by`). A
+        page in a temporary folder does not say what it was made from: it goes
+        only when it was called from a known project (`place`), whose folders
+        are among `metas`.
+        `inbox-stalled` when a shared folder does not let it be told now; then
+        this command places nothing either.
+        """
+        if not self.blocked_folders:
+            return None
+        if not record.get('source') or not isinstance(record.get('metas'), list):
+            return 'no-record'
+        if not isinstance(record.get('named_by'), list):
+            return 'unknown-id'
+        try:
+            wall = self._touch(lambda: self._under_a_wall(record))
+        except _Stalled:
+            return 'inbox-stalled'
+        page = os.path.join(record['source'], json.loads(record['request'])['reading']['entry'])
+        return wall or ('unknown-caller' if index_page.is_scratch(page) and not record.get('place') else None)
+
+    def _under_a_wall(self, record: dict) -> str | None:
+        walls = [os.path.realpath(folder) for folder in self.blocked_folders]
+        reading = json.loads(record['request'])['reading']
+        for real in (*record['metas'], *(os.path.realpath(os.path.join(record['source'], rel))
+                                         for rel in (reading['entry'], *reading['include']))):
+            if any(os.path.commonpath((real, wall)) == wall for wall in walls):
+                return 'blocked-folder'
+        return None
+
+
+class Inbox(Elsewhere):
     """The shared folder where a host without a Cairn server hands its waiting copies to one that has it.
 
     <inbox>/inbox.json                              Cairn's: that this is an inbox, what it takes, why answers are late
@@ -1186,28 +1314,10 @@ class Inbox:
     """
 
     def __init__(self, setting: dict):
-        self.path, self.host = setting['inbox_path'], setting['host']
-        self.blocked_folders = setting['blocked_folders']
-        self.left = INBOX_SECONDS
+        super().__init__(setting)
+        self.path = setting['inbox_path']
         self._look: dict | None = None
         self._heard = memoryview(mmap.mmap(-1, 8)).cast('d')       # last answer while placing; the child writes it
-
-    @property
-    def stalled(self) -> bool:
-        return self.left <= 0
-
-    def _touch(self, work, **how):
-        """`work()` on a shared folder, within what is left of this command's wait for it."""
-        if self.stalled:
-            raise _Stalled
-        started = time.monotonic()
-        try:
-            return _apart(work, self.left, **how)
-        except _Stalled:
-            self.left = 0.0
-            raise
-        finally:
-            self.left = max(0.0, self.left - (time.monotonic() - started))
 
     @contextlib.contextmanager
     def _folder(self, *parts: str, make: bool = False):
@@ -1302,47 +1412,8 @@ class Inbox:
         code, reply = data.get('exit'), data.get('reply')
         if not isinstance(code, int) or isinstance(code, bool) or code not in (0, 2, 4) or not isinstance(reply, dict):
             return None
-        said = {key: _without_paths(value) if isinstance(value, str) else value for key, value in reply.items()
-                if key in ('ok', 'status', 'registration_id', 'sequence', 'reason', 'detail')
-                and isinstance(value, (str, int))}
-        answer = judge(code, json.dumps(said).encode('ascii'), rid)
+        answer = _judge_told(code, reply, rid)
         return answer if answer['state'] != 'pending' else None
-
-    def blocked(self, record: dict) -> str | None:
-        """Why the version may not leave this host: a file's real path is under a folder the setting blocks.
-
-        A file is one of the version's, or a metadata file its request has words
-        from (`metas`: the real paths as they were read). A record made again
-        from its waiting copy does not say where its files are from: with
-        folders to block it goes only once handed over again. The same holds for
-        an artifact ID when it is not known which file gave it (`named_by`). A
-        page in a temporary folder does not say what it was made from: it goes
-        only when it was called from a known project (`place`), whose folders
-        are among `metas`.
-        `inbox-stalled` when a shared folder does not let it be told now; then
-        this command places nothing either.
-        """
-        if not self.blocked_folders:
-            return None
-        if not record.get('source') or not isinstance(record.get('metas'), list):
-            return 'no-record'
-        if not isinstance(record.get('named_by'), list):
-            return 'unknown-id'
-        try:
-            wall = self._touch(lambda: self._under_a_wall(record))
-        except _Stalled:
-            return 'inbox-stalled'
-        page = os.path.join(record['source'], json.loads(record['request'])['reading']['entry'])
-        return wall or ('unknown-caller' if index_page.is_scratch(page) and not record.get('place') else None)
-
-    def _under_a_wall(self, record: dict) -> str | None:
-        walls = [os.path.realpath(folder) for folder in self.blocked_folders]
-        reading = json.loads(record['request'])['reading']
-        for real in (*record['metas'], *(os.path.realpath(os.path.join(record['source'], rel))
-                                         for rel in (reading['entry'], *reading['include']))):
-            if any(os.path.commonpath((real, wall)) == wall for wall in walls):
-                return 'blocked-folder'
-        return None
 
     def waiting(self, record: dict) -> dict:
         """Why a registration waits now: what is wrong with the inbox, or that Cairn has not answered."""
@@ -1469,6 +1540,75 @@ class Inbox:
             os.close(top)
 
 
+class CairnServer(Elsewhere):
+    """Another registered server whose own Cairn takes this host's waiting copies: one ssh call each.
+
+    The copy goes on standard input as it waits here (request, manifest,
+    `reading/`), never a name or word of it on a command line, and that
+    server's `arrive` answers with what the registration command said there. A
+    call that came to nothing leaves nothing there; the copy waits here, and
+    sent again Cairn answers `duplicate` when the first one had arrived. After a
+    call that says the server takes nothing now, this command makes no other.
+    """
+
+    def __init__(self, setting: dict):
+        super().__init__(setting)
+        self.name = setting['cairn_server']
+
+    def ask(self, files: dict[str, Path], rid: str, seconds: float | None, moved=lambda: None) -> dict:
+        """Hand `files` (their names there, in order) to the server and judge its answer like the command's.
+
+        `seconds` limits the whole call (None: no limit); `moved` is called for each piece ssh took.
+        """
+        peers = _peer_servers()
+        reader, writer = os.pipe()
+        packer = threading.Thread(target=_pack, args=(writer, files, moved), daemon=True)
+        packer.start()
+        try:
+            done = peers._hosts_module().remote(peers.servers()[1][self.name], ARRIVE_COMMAND, timeout=seconds, stdin=reader,
+                                                options=(*peers.SSH_OPTIONS, *KEEP_ALIVE))
+        except OSError:         # no ssh program here
+            return {'state': 'pending', 'reason': 'server-unreachable'}
+        finally:
+            os.close(reader)    # a packer still writing ends
+            packer.join()
+        said = next((line for line in reversed(done.stdout.splitlines()) if line.startswith(ANSWER)), None)
+        if said is None:
+            # A Hearting from before this took copies has no such part: nothing said, or no such utility.
+            old = done.returncode == 0 or 'no utility named' in done.stderr
+            return {'state': 'pending', 'reason': 'hearting-too-old' if old else peers._why(done)}
+        answer = _reply(said[len(ANSWER):].encode('utf-8')) or {}
+        if type(answer.get('exit')) is int:
+            return _judge_told(answer['exit'], answer.get('reply'), rid)
+        reason = answer.get('reason')
+        known = isinstance(reason, str) and reason in WAIT_REASONS
+        return {'state': 'pending', 'reason': reason if known else 'server-answer-unreadable'}
+
+
+class _Outgoing:
+    """The pipe to ssh, which tells `moved` of each piece it took."""
+
+    def __init__(self, stream, moved):
+        self.stream, self.moved = stream, moved
+
+    def write(self, piece: bytes) -> None:
+        self.stream.write(piece)
+        self.moved()
+
+
+def _pack(pipe: int, files: dict[str, Path], moved) -> None:
+    """The files as one tar into `pipe`, a piece at a time; the reader going away ends it."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})     # `send_on`'s is for its main thread, which waits for ssh
+    with contextlib.suppress(OSError), os.fdopen(pipe, 'wb') as stream, \
+            tarfile.open(fileobj=_Outgoing(stream, moved), mode='w|', bufsize=1 << 20, copybufsize=1 << 20,
+                         format=tarfile.PAX_FORMAT) as archive:
+        for name, path in files.items():
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as handle:
+                info = tarfile.TarInfo(name)
+                info.size = os.fstat(handle.fileno()).st_size
+                archive.addfile(info, handle)
+
+
 @contextlib.contextmanager
 def _below(top: int, parts: tuple):
     fd = nofollow.open_relative(top, parts)
@@ -1557,8 +1697,10 @@ class Turn:
         self.on = self.setting['state'] != 'absent'      # set up, even when unusable
         self.keep = 'laptop_copy' in self.setting        # the laptop copy over ssh goes on beside it
         self.inbox = Inbox(self.setting) if 'inbox_path' in self.setting else None
-        self.store = Store(state, self.setting.get('server_root', ''), self.setting.get('host', ''), dry) \
-            if self.setting['state'] == 'valid' else None
+        self.server = CairnServer(self.setting) if 'cairn_server' in self.setting else None
+        self.elsewhere = self.inbox or self.server       # None: this host's own Cairn, or no usable setting
+        self.store = Store(state, self.setting.get('server_root', ''), self.setting.get('host', ''), dry,
+                           self.setting.get('cairn_server', '')) if self.setting['state'] == 'valid' else None
 
     # -- this hand-over ------------------------------------------------
 
@@ -1606,8 +1748,8 @@ class Turn:
             return {'reason': plan}
         record = self.store.read(plan['artifact']['id'], plan['rid']) if self.store is not None else None
         out = {'version_id': plan['content']['version_id'], 'registered': bool(record and record['state'] == 'accepted')}
-        if self.inbox is not None and not out['registered']:
-            reason = self.inbox.blocked(self._record(plan, bundle, 'v0', _utc(), {}))
+        if self.elsewhere is not None and not out['registered']:
+            reason = self.elsewhere.blocked(self._record(plan, bundle, 'v0', _utc(), {}))
             out.update({'reason': reason} if reason in UNSENT_REASONS else {})
         return out
 
@@ -1690,7 +1832,8 @@ class Turn:
                 'at': _utc(int(laptop['t'] * 1000)),
                 **({'source_changed': True} if self._sent_changed(record, bundle, show) else {})}}))
             try:
-                result = call(self.setting, request, rid, seconds, 'arrival')
+                result = call(self.setting, request, rid, seconds, 'arrival') if self.server is None else \
+                    self.server.ask({REQUEST: request}, rid, seconds)
             finally:
                 with contextlib.suppress(OSError):
                     request.unlink()
@@ -1735,26 +1878,26 @@ class Turn:
             facts['skipped_files'] = sorted(rel for rel in skipped if '\\' not in rel)
         sums = {row['path']: row['sha256'] for row in content['files']}
         about, read = bundle.get('about') if isinstance(bundle.get('about'), dict) else {}, None
-        if self.inbox is not None:      # read again, noting each file that gives the request its words (`Inbox.blocked`)
+        if self.elsewhere is not None:      # read again, noting each file that gives the request its words (`blocked`)
             about, read = {}, []
             with contextlib.suppress(Exception):
                 about = index_page.about(source, entry, read, caller=bundle.get('caller'), summary=asked.get('summary'))
         # The page's ID fixed at its first hand-over (one place decides it for every way a page goes), and the
         # producer's ID once it is known: carried by a new request only, never mixed into any ID.
-        named = None if self.inbox is None else []
+        named = None if self.elsewhere is None else []
         artifact = show.page_artifact(bundle, sums.get(entry), host, named)
         artifact_id, producer = artifact['artifact_id'], _clip(artifact.get('producer_artifact_id'), 200)
         named_by = None
-        if self.inbox is not None:
+        if self.elsewhere is not None:
             # The ID never changes. One read from a file goes with that file noted: read now, or as an earlier record
-            # of it says; `named_by` stays None when neither tells (`Inbox.blocked`). A producer's ID that only rides
+            # of it says; `named_by` stays None when neither tells (`Elsewhere.blocked`). A producer's ID that only rides
             # along is left out instead.
             listed, named_by = artifact.get('listed'), []
             if artifact_id == listed:
                 named_by = sorted(set(named))
             elif not re.fullmatch(r'show_[0-9a-f]{32}', artifact_id):
                 named_by = self.store.named_by(artifact_id)
-            if self.inbox.blocked_folders and producer not in (listed, artifact_id):
+            if self.elsewhere.blocked_folders and producer not in (listed, artifact_id):
                 producer = None
             read += named + (named_by or [])
         page = {k: v for k, v in (('name', _clip(bundle.get('name'), 120)), ('id', _clip(bundle.get('id'), 32))) if v}
@@ -1824,8 +1967,8 @@ class Turn:
                 raise Deferred('lock', store.records / artifact_key(artifact_id) / '.lock')
             record = store.read(artifact_id, rid)
             # A request Cairn does not hold and that has words from a blocked folder is made anew, from the files there now.
-            anew = record is not None and self.inbox is not None and record['state'] != 'accepted' \
-                and not record.get('placed') and self.inbox.blocked(record) in UNSENT_REASONS
+            anew = record is not None and self.elsewhere is not None and record['state'] != 'accepted' \
+                and not record.get('placed') and self.elsewhere.blocked(record) in UNSENT_REASONS
             if record is None or anew:
                 record = store.write(self._record(plan, bundle, *store.label_for(artifact_id, version_id), past),
                                      fresh=not anew, wait=HOLD_SECONDS)
@@ -1866,12 +2009,12 @@ class Turn:
                 return self._outcome(record, again=True)
             if source is None and record['state'] not in ('pending', 'fixing'):
                 return None         # refused or no longer sendable: only handing it over again moves it
-            if self.inbox is not None:
-                answer = self.inbox.result(record)
-                if answer is not None:
-                    return self._settle(record, answer)
+            answer = self.inbox.result(record) if self.inbox is not None else None
+            if answer is not None:
+                return self._settle(record, answer)
+            if self.elsewhere is not None:
                 now = record if source is None else {**record, 'source': str(source[0])}    # where its files are from
-                reason = self.inbox.blocked(now)
+                reason = self.elsewhere.blocked(now)
                 if reason in UNSENT_REASONS:
                     if _placed(record):     # there already: its answer is still read, and it never goes again
                         return self._settle(record, self.inbox.waiting(record))
@@ -1893,8 +2036,47 @@ class Turn:
                 record = store.write({**record, 'state': 'pending', 'reason': 'waiting'})
                 if record['state'] != 'pending':
                     return outcome(record, again=True)
+            if self.server is not None:
+                return self._send_over(record, timeout, held)
             return self._settle(record, self.inbox.send(record, store, held)
                                 if self.inbox is not None else call(self.setting, store.copy(rid) / REQUEST, rid, timeout))
+
+    def _send_over(self, record: dict, timeout: float, held: tuple) -> dict:
+        """Send the copy to the server with Cairn in a process of its own, waited for at most `timeout`.
+
+        That process (`send_on`) makes the one ssh call and settles the record.
+        A copy the line does not carry in this command's time is not cut off
+        and begun again each time: the process goes on with it after the
+        command, as long as bytes go (`send_on`), holding the registration's
+        lock, so nothing sends the same one beside it. It ends with that one copy.
+        """
+        from page_delivery import server_environment    # without what marks a worker's own processes: it outlives one
+        store = self.store
+        if self.server.stalled:
+            return self._settle(record, {'state': 'pending', 'reason': 'waiting'})
+        record = store.write({**{k: v for k, v in record.items() if k not in ANSWER_KEYS}, 'reason': 'server-sending'})
+        if record['state'] != 'pending':
+            return self._outcome(record, again=True)
+        lock = fcntl.fcntl(held[0], fcntl.F_DUPFD_CLOEXEC, 3)       # the same lock, clear of the child's own stdio
+        try:
+            with open(store.base.parent / 'server.log', 'ab') as log:
+                child = subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), '__send', str(lock), str(store.base.parent),
+                     record['artifact_id'], record['registration_id']], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                    cwd=str(store.base), env=server_environment(), start_new_session=True, pass_fds=(lock,))
+        except OSError:
+            return self._settle(record, {'state': 'pending', 'reason': 'launch'})
+        finally:
+            os.close(lock)
+        end_with_test(child)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=timeout)
+        record = store.read(record['artifact_id'], record['registration_id']) or record
+        if child.returncode is not None and record.get('reason') == 'server-sending':     # it ended without a word
+            return self._settle(record, {'state': 'pending', 'reason': 'error'})
+        if record.get('reason') in AWAY_REASONS or record.get('reason') == 'server-sending':
+            self.server.left = 0.0      # it takes nothing now, or the line is taken: the rest waits for the next command
+        return self._outcome(record)
 
     def _settle(self, record: dict, result: dict) -> dict:
         """Write what one try came to and show the record that stands (its registration is held)."""
@@ -1913,7 +2095,7 @@ class Turn:
     def _outcome(self, record: dict, **extra) -> dict:
         """`outcome`, saying of what went through an inbox that a folder of it was blocked only afterwards."""
         with contextlib.suppress(Exception):        # a word beside the state, never a reason not to show it
-            if self.inbox is not None and _left(record) and self.inbox.blocked(record) == 'blocked-folder':
+            if self.elsewhere is not None and _left(record) and self.elsewhere.blocked(record) == 'blocked-folder':
                 extra['blocked_since'] = True
         return outcome(record, **extra)
 
@@ -1996,7 +2178,7 @@ class Turn:
         deadline = time.monotonic() + seconds
         for _, artifact_id, rid in sorted(waiting):
             left = deadline - time.monotonic()
-            if left < 3 or (self.inbox is not None and self.inbox.stalled):
+            if left < 3 or (self.elsewhere is not None and self.elsewhere.stalled):
                 break           # the rest waits for the next command
             try:
                 result = self._attempt(artifact_id, rid, min(CALL_SECONDS, left))
@@ -2234,6 +2416,8 @@ def _why(info: dict, t) -> str:
     reason = info.get('reason')
     if reason == 'inbox-paused':
         return t('show.cairn.why.inbox-paused', detail=info.get('detail') or '?')
+    if reason in CALL_REASONS:      # the words messages between servers already have
+        return t('show.cairn.why.server', why=t('notice.servers.' + reason.replace('-', '_')))
     return t('show.cairn.why.' + (reason if reason in WAIT_REASONS else 'waiting'))
 
 
@@ -2262,7 +2446,7 @@ def line(info: dict, t) -> str | None:
     elif state in ('pending', 'fixing') and reason == 'held':
         # Another command holds it: what that command meets (maybe a refusal) decides, so no "tried again".
         text = t('show.cairn.held', which=which)
-    elif state in ('pending', 'fixing') and reason == 'inbox-placing':      # it goes on: no "tried again"
+    elif state in ('pending', 'fixing') and reason in GOING_ON:
         text = t('show.cairn.placing', which=which, reason=_why(info, t))
     elif state in ('pending', 'fixing', 'deferred'):
         why = _why(info, t)
@@ -2298,7 +2482,7 @@ def came_of(info: dict, t) -> str | None:
     elif state == 'unsent':
         what = t('show.cairn.earlier.unsent', reason=t('show.cairn.why.' + (
             reason if reason in UNSENT_REASONS else 'unreadable-source')))
-    elif state in ('pending', 'fixing') and reason == 'inbox-placing':
+    elif state in ('pending', 'fixing') and reason in GOING_ON:
         what = t('show.cairn.earlier.placing', reason=_why(info, t))
     elif state in ('pending', 'fixing', 'deferred'):
         what = t('show.cairn.earlier.pending', reason=_why(info, t))
@@ -2325,3 +2509,154 @@ def setting_line(setting: dict, t) -> str | None:
 def retry_waiting() -> None:
     """The entrance refresh worker's turn: what waits, tried once more in this environment's own state folder."""
     Turn(show_state()).sweep()
+
+
+# ---------------------------------------------------------------- hidden parts
+
+def send_on(lock: int, state: Path, artifact_id: str, rid: str) -> int:
+    """What `Turn._send_over` started: one waiting copy to the server with Cairn, and what it came to in the record.
+
+    It has the registration's lock from the command (`lock`), and lets go of it by ending. The copy takes the time the
+    line needs. Standing still ends it: a dead line by KEEP_ALIVE, no more bytes there by that server's IDLE_SECONDS, a
+    command there that neither reads nor answers by STILL_SECONDS here.
+    """
+    def stands_still(*_):
+        raise subprocess.TimeoutExpired('ssh', STILL_SECONDS)      # ssh ends as at a time limit (`remote`)
+
+    os.set_inheritable(lock, False)
+    turn = Turn(state)
+    store = turn.store
+    store._held[(store.key, rid)] = (lock,)
+    record, copy = store.read(artifact_id, rid), store.copy(rid)
+    rows = json.loads(_read_bytes(copy / MANIFEST))['files']
+    files = {name: copy / name for name in (REQUEST, MANIFEST, *(f"{READING}/{row['path']}" for row in rows))}
+    signal.signal(signal.SIGALRM, stands_still)
+    signal.alarm(STILL_SECONDS)
+    result = turn.server.ask(files, rid, None, lambda: signal.alarm(STILL_SECONDS))
+    signal.alarm(0)
+    turn._settle(record, result)
+    return 0
+
+
+class _Refused(ValueError):
+    """What arrived is not one whole copy as its own manifest says it is."""
+
+
+class _CutOff(Exception):
+    """Nothing more came for IDLE_SECONDS, or the connection ended."""
+
+
+class _Incoming:
+    """Standard input, no read of which waits longer than IDLE_SECONDS for something to come."""
+
+    def read(self, size: int) -> bytes:
+        signal.alarm(IDLE_SECONDS)
+        try:
+            return os.read(0, size)
+        finally:
+            signal.alarm(0)
+
+
+def _unpack(stream, folder: Path) -> dict:
+    """An arriving copy written below `folder`, never one byte its manifest does not name; its request.
+
+    The request comes first, then the manifest, then the files. Raises on a
+    link or anything else that is no regular file, a path that leaves
+    `reading/`, a file the manifest does not have or has with other bytes, one
+    that is missing, and more than MAX_BYTES. A notice (`arrival`) is its request alone.
+    """
+    with tarfile.open(fileobj=stream, mode='r|', bufsize=1 << 20) as archive:
+        def listed(name: str) -> dict:
+            member = archive.next()
+            if member is None or member.name != name or not member.isreg() or member.size > MAX_LISTS:
+                raise _Refused(name)
+            text = archive.extractfile(member).read().decode('utf-8')
+            _write_private(folder / name, text)
+            return json.loads(text)
+
+        request = listed(REQUEST)
+        rows = {} if request['schema'] == ARRIVAL_SCHEMA else \
+            {f"{READING}/{row['path']}": row for row in listed(MANIFEST)['files']}
+        if any({'', '.', '..'} & set(name.split('/')) for name in rows) \
+                or any(type(row['bytes']) is not int or row['bytes'] < 0 for row in rows.values()) \
+                or sum(row['bytes'] for row in rows.values()) > MAX_BYTES:
+            raise _Refused(MANIFEST)
+        while (member := archive.next()) is not None:
+            row = rows.pop(member.name, None)
+            if row is None or not member.isreg() or member.size != row['bytes']:
+                raise _Refused(member.name)
+            target = folder / member.name
+            _mkdirs(target.parent)
+            source, digest = archive.extractfile(member), hashlib.sha256()
+            with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), 'wb') as out:
+                for chunk in iter(lambda: source.read(1 << 20), b''):
+                    digest.update(chunk)
+                    out.write(chunk)
+            if digest.hexdigest() != row['sha256']:
+                raise _Refused(member.name)
+        if rows:
+            raise _Refused('missing')
+    return request
+
+
+def arrive() -> int:
+    """`cairn_register __arrive`: another server's waiting copy, registered on this host's own Cairn.
+
+    Only a host whose setting names its own Cairn takes one; it is never sent
+    on to a third. The copy is unpacked beside this host's waiting ones, under
+    a name nothing there counts, given to the same `call` a hand-over here
+    makes, and removed however this ends (what a killed one left goes with the
+    half-made copies, `Turn._tidy`). The last line printed is the answer: the
+    command's exit code and reply, or why it was not called.
+    """
+    ends = (signal.SIGHUP, signal.SIGTERM)
+
+    def let_finish():
+        for number in ends:     # a handler, not SIG_IGN: the command started here would inherit that
+            signal.signal(number, lambda *_: None)
+
+    def cut_off(*_):
+        let_finish()        # once is enough: what follows removes the copy
+        raise _CutOff
+
+    for number in (signal.SIGALRM, *ends):
+        signal.signal(number, cut_off)
+    setting, said, folder = load(), [], None
+
+    def hear(code: int, stdout: bytes, rid: str) -> dict:
+        said[:] = code, _reply(stdout)
+        return judge(code, stdout, rid)
+
+    if setting['state'] != 'valid' or 'cli_path' not in setting:
+        answer = {'reason': 'server-no-cairn'}
+    else:
+        try:
+            folder = Store(show_state(), setting['server_root']).pending / f'.tmp-arrive-{secrets.token_hex(8)}'
+            _mkdirs(folder)
+            request = _unpack(_Incoming(), folder)
+            let_finish()        # the command has its own limit
+            command = {SCHEMA: 'register', ARRIVAL_SCHEMA: 'arrival'}[request['schema']]
+            result = call(setting, folder / REQUEST, request['registration_id'], CALL_SECONDS, command, hear)
+            answer = {'reason': result['reason']} if result.get('reason') in ('launch', 'timeout') else \
+                {'exit': said[0], 'reply': said[1]}
+        except (_CutOff, tarfile.TarError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            answer = {'reason': 'server-refused-copy'}
+        finally:
+            if folder is not None:
+                shutil.rmtree(folder, ignore_errors=True)
+    with contextlib.suppress(OSError):      # the caller may be gone: the next time it asks, Cairn says `duplicate`
+        print(ANSWER + json.dumps(answer), flush=True)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if argv == ['__arrive']:
+        return arrive()
+    if argv[:1] == ['__send'] and len(argv) == 5:
+        return send_on(int(argv[1]), Path(argv[2]), argv[3], argv[4])
+    print('cairn_register: a part of `hearting show`; it has no command of its own', file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))

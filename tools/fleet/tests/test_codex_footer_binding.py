@@ -247,6 +247,29 @@ class CodexFooterBindingTest(unittest.TestCase):
         self.assertEqual(pane_ownership.current_codex_thread(
             pane, pid, executable="/fake/herdr"), THREAD_A)
 
+    def test_a_footer_wrapped_over_rows_is_the_footer_a_wide_pane_shows(self):
+        # Codex 0.177 wraps the status line instead of clipping it, inside a UUID too.
+        pid, pane = 42502, "wN:pwrap"
+        self.add_frontend(pid, pane, THREAD_A)
+
+        def current(*rows):
+            self.screens[pane] = ["\r\n".join(["transcript", *rows])] * 2
+            return pane_ownership.current_codex_thread(pane, pid, executable="/fake/herdr")
+
+        def footer(thread, *draft):
+            return ["─" * 44, "› Ask Codex to do anything", *draft, "─" * 44, "  " + thread + " · " + thread[:14],
+                    "  " + thread[14:] + " · sample-branch ·", "  Context 3% used · sample-model…", "  ← for agents"]
+
+        menu = ["  Where should the new conversation run?", "  1. Use current Git worktree",
+                "› 2. Create new Git worktree", "     a separate checkout", "     elsewhere", "  enter select · esc back"]
+        self.native[pid] = ""                                 # only the footer can name it
+        self.assertEqual(current(*footer(THREAD_A)), THREAD_A)
+        self.native[pid] = THREAD_A
+        self.assertEqual(current(*footer(THREAD_B)), THREAD_B)
+        # A screen that is not read leaves the native's own proof; a standing menu refuses it.
+        self.assertEqual(current(*footer(THREAD_B, "  a draft's second row")), THREAD_A)
+        self.assertEqual(current(*menu), "")
+
     def test_current_thread_from_normal_callback_drives_the_deferred_report(self):
         for index, (source, thread_id) in enumerate((("startup", THREAD_A),
                                                       ("resume", THREAD_B),

@@ -1973,32 +1973,64 @@ def unit_leg_reason_line(metadata) -> str:
     return f"Reason: {reason}"
 
 
+def _owner_result_line(row: ChildRow, jobs) -> str:
+    from dispatch_replacement import _blocked_handoff
+    log = row.metadata.get("log_file")
+    path = _blocked_handoff(row.raw.split("\t"), row.metadata)
+    if not path and log and log != "-" and os.path.isfile(log):
+        path = log
+    return (f"Read the owner's result at {path}." if path else
+            "Inspect the owner's result with this command.\n"
+            + completion_harvest_command(row.attempt_id, "inspect-done-failure", jobs=str(jobs)))
+
+
 def blocked_owner_followup(row: ChildRow | None, *, jobs, agent_home=ROOT, ignore_answer=False) -> str:
     """Give an unanswered BLOCKED owner outside a parked gate its existing answer handle."""
-    from dispatch_replacement import _blocked_handoff, _retained_corrections
+    from dispatch_replacement import _retained_corrections
     from parent_next_directive import correction_command
     if (row is None or row.status != "done" or row.metadata.get("worker_type") != "owner"
             or row.metadata.get("note") != "dead-worker-blocked"
             or (not ignore_answer and _retained_corrections(jobs, row.attempt_id))):
         return ""
-    log = row.metadata.get("log_file")
-    path = _blocked_handoff(row.raw.split("\t"), row.metadata)
-    if not path and log and log != "-" and os.path.isfile(log):
-        path = log
-    where = (f"Read the owner's result at {path}." if path else
-             "Inspect the owner's result with this command.\n"
-             + completion_harvest_command(row.attempt_id, "inspect-done-failure", jobs=str(jobs)))
-    return (f"Owner {row.attempt_id} ended BLOCKED. {where}\n"
+    return (f"Owner {row.attempt_id} ended BLOCKED. {_owner_result_line(row, jobs)}\n"
             "Get the person's answer, put it in a file, and run correction_command.\n"
             f"{correction_command(row.attempt_id, jobs, agent_home=agent_home)} --message-file <answer file>")
+
+
+def ended_review_followup(row: ChildRow | None, route, *, jobs, resume, agent_home=ROOT, ignore_answer=False) -> str:
+    """The next step of a solo owner that ended FAIL or BLOCKED on a review that admits no further check:
+    the findings left open, and the correction that gets their fix reviewed again. "" for any other end."""
+    from dispatch_attempt_policy import readable_result
+    from dispatch_replacement import _retained_corrections
+    from parent_next_directive import correction_command
+    import review_convergence
+    verdict = readable_result(row.metadata) if row is not None and row.status == "done" else ""
+    if (not verdict or row.metadata.get("worker_type") != "owner"
+            or (not ignore_answer and _retained_corrections(jobs, row.attempt_id))):
+        return ""
+    try:
+        left = review_convergence.ended_for_owner(route, jobs, row.attempt_id)
+    except (OSError, ValueError, KeyError, TypeError):  # an unreadable lineage claims nothing about the review
+        return ""
+    if not left:
+        return ""
+    findings = review_convergence.findings_text(left)
+    return (f"Owner {row.attempt_id} ended {verdict}: its independent review still blocks and admits no further "
+            f"check of the owner's own corrections. {_owner_result_line(row, jobs)}\n"
+            + (f"Findings still open: {findings}.\n" if findings else "")
+            + "Put how to fix them in a file and run correction_command: the corrected content then gets its "
+            "independent review again.\n"
+            f"{correction_command(row.attempt_id, jobs, agent_home=agent_home)} --message-file <fix file>"
+            + ("\nTo accept the result as it is or stop the work instead, run this handle; its receipt names the "
+               f"command:\n{resume}" if verdict == "FAIL" else ""))
 
 
 # Current body first. The remaining variants are only for exact delivery matching.
 # ``legacy_refusal_tail`` reproduces the body main delivered before the refused-review tail
 # changed: the provider line is present, but the tail is the pre-refusal wording. The network
-# cause line is newer still, so that older body has none.
+# cause line and the ended review's own next step are newer still, so that older body has neither.
 COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_answer": True},
-                             {"legacy_refusal_tail": True})
+                             {"legacy_refusal_tail": True}, {"ignore_answer": True, "legacy_refusal_tail": True})
 
 
 def completion_match_followups(receipt: dict, *, jobs: str, current: str | None = None) -> tuple[str, ...]:
@@ -2109,7 +2141,9 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
                             f"Owner {child['attempt_id']} paused at human gate {parked['gate']} "
                             f"({parked['status']}); this is not a failure. The start handle below returns "
                             "the exact release command, or starts the continuation once the gate is released.")
-                    elif not legacy and (blocked := blocked_owner_followup(row, jobs=jobs, ignore_answer=ignore_answer)):
+                    elif not legacy and (blocked := not legacy_refusal_tail and ended_review_followup(
+                            row, route, jobs=jobs, resume=work_commands[child["attempt_id"]], ignore_answer=ignore_answer)
+                            or blocked_owner_followup(row, jobs=jobs, ignore_answer=ignore_answer)):
                         blocked_notes[work_commands[child["attempt_id"]]] = blocked
             except (OSError, ValueError, KeyError, JoinContractError):
                 continue  # Legacy/corrupt context retains the exact inspection surface below.

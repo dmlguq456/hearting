@@ -39,9 +39,9 @@ command, in a process of its own that ends with the last of them or once the
 laptop stops answering (``_send_after``); a next hand-over goes on from there.
 One command at a time sends earlier pages (``_late_turn``). With
 ``~/.config/hearting/cairn-register.json`` the hand-over registers the version
-on this host's Cairn server, or hands it to Cairn's shared inbox on a host
-without one, instead of copying it to the laptop, or after copying it there
-when that file says ``"laptop_copy": "keep"`` (``cairn_register.py``); without
+on this host's Cairn server, or on a host without one hands it to Cairn's
+shared inbox or over ssh to the server that has it, instead of copying it to
+the laptop, or after copying it there when that file says ``"laptop_copy": "keep"`` (``cairn_register.py``); without
 that file Cairn has no part here. ``hearting show --earlier`` registers the pages
 handed over before that file was there and sends the laptop what it did not get
 (``--dry-run``: only says what would go).
@@ -858,7 +858,7 @@ def page_artifact(bundle: dict, entry_sha256: str | None = None, host: str = '',
     other facts; it never changes the ID. A record without the fixed ID (lost
     with this command's state folder) gives `artifact_ref` as it reads now.
 
-    `host` is given only for a hand-over through an inbox several hosts share:
+    `host` is given only for a hand-over to a Cairn that several hosts share:
     an ID made from the path alone (`_path_only_id`) then carries the host's
     name, so the same path on two hosts is two artifacts. An ID from the root's
     identity or the producer names the same page on every host and stays.
@@ -2703,9 +2703,9 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
         index = _copy_and_keep(state, laptop, bundle, root, files, t)
     else:
         bundle.pop('laptop', None)
-    # Cairn's inbox is a shared folder that can stall: the page's lines are said before it is touched. So are a kept
+    # A Cairn that is not on this host can stall: the page's lines are said before it is touched. So are a kept
     # laptop copy's, whichever way it registers: a slow or stopped registration never holds its link back.
-    links_first = not as_json and (cairn.inbox is not None or cairn.store is not None and not _cairn_alone(cairn))
+    links_first = not as_json and (cairn.elsewhere is not None or cairn.store is not None and not _cairn_alone(cairn))
     if links_first:
         report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn,
                           registered=False)
@@ -2971,7 +2971,7 @@ def _earlier(ref: str | None, as_json: bool, dry: bool, state: Path, cairn, off:
             row['laptop'] = came
         waits = came == 'failed'
         if send and not dry:
-            if cairn.inbox is not None and cairn.inbox.stalled:     # as for what waits: the next command goes on
+            if cairn.elsewhere is not None and cairn.elsewhere.stalled:     # as for what waits: the next command goes on
                 left += 1
                 continue
             send()

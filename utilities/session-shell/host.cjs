@@ -467,15 +467,20 @@ function nativeSelectionFrame() {
   const lines=Array.from({length:terminal.rows},(_,i)=>
     terminal.buffer.active.getLine(terminal.buffer.active.viewportY+i)?.translateToString(true)||'');
   while(lines.length&&!lines[lines.length-1].trim())lines.pop();
+  const blank=terminal.rows-lines.length;
   const prompt=lines.findLastIndex(line=>line.trimStart().startsWith('›'));
-  const tail=prompt<0?[]:lines.slice(prompt+1).map(line=>line.trim()).filter(Boolean);
   const frame={revision:screenRevision,epoch,lines:[]};
-  // Refuse interstitial body without returning it. Keep the strict parser's
-  // location-menu veto even when a menu happens to occupy only two rows.
-  const flat=tail.join('').replace(/\s/g,'').toLowerCase();
+  if(prompt<0)return frame;
+  // `invalid` is a standing location menu alone; a screen that is no footer this reader knows goes
+  // back with no lines (nothing read, so nothing refused). Its rows are never returned. The menu's own
+  // cursor is the composer's mark: on its last option only that row names the menu.
+  const option=/^›\s*\d+\.\s/.test(lines[prompt].trimStart());
+  const flat=lines.slice(option?prompt:prompt+1).join('').replace(/\s/g,'').toLowerCase();
   const menu=['whereshouldthenewconversationrun','whereshouldtheforkedconversationrun',
     'usecurrentgitworktree','keepusingthecurrentworkingdirectory','createnewgitworktree'];
-  if(tail.length>2||flat.length>16384||menu.some(word=>flat.includes(word)))return {...frame,invalid:true};
+  if(menu.some(word=>flat.includes(word)))return {...frame,invalid:true};
+  const shown=codexFooterRows(lines.slice(prompt+1),blank);
+  if(!shown||flat.length>16384)return frame;
   // Codex 0.163 draws a configured status line with no help row under an idle
   // composer. Accept exactly the row pane_ownership._codex_status_only accepts
   // (whole thread-id first, then Context or the repeated unnamed-thread title;
@@ -495,15 +500,37 @@ function nativeSelectionFrame() {
   const evidence=row=>row.replace(/(Context[ \u00a0]\p{Nd}{1,3}%[ \u00a0]used)|[^\s·]+/gu,(word,context)=>
     context||/^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f][0-9a-f-]{0,35}…)$/.test(word)?word:'?')
     .replace(/\?(?:[^\S·]+\?)+/g,'?');
-  if(tail.length===1&&statusOnly(tail[0]))return {...frame,lines:['›',evidence(tail[0])]};
-  const hint=tail[tail.length-1]||'';
-  const compact=/^(?:(?:ctrl|shift|alt)\+|[⌃⇧⌥⌘^])*(?:[←→↑↓]|f\d{1,2}|enter|space|tab|esc|pgup|pgdn|home|end|[a-z0-9])(?: (?:(?:ctrl|shift|alt)\+|[⌃⇧⌥⌘^])*(?:[←→↑↓]|f\d{1,2}|enter|space|tab|esc|pgup|pgdn|home|end|[a-z0-9]))? for agents(?![0-9A-Za-z])/.exec(hint);
-  const help=hint.toLowerCase().replace(/\s/g,'').includes('?forshortcuts')?'? for shortcuts':compact?.[0];
-  if(!help)return frame;
-  if(tail.length!==2)return {...frame,invalid:true};
+  if(!shown.help)return statusOnly(shown.status)?{...frame,lines:['›',evidence(shown.status)]}:frame;
   // Only identity-shaped words leave the native viewport. Titles, telemetry
   // and even footer-shaped draft text never travel in this read-only response.
-  return {...frame,lines:['›',evidence(tail[0]),help]};
+  return {...frame,lines:['›',evidence(shown.status),shown.help]};
+}
+// The rows under the composer, judged as pane_ownership._codex_footer_rows judges them: Codex 0.177
+// wraps a status line wider than its window, at a blank or after a hyphen, over up to three rows with
+// one more for the help (while a draft stands: its queue key or notices, nothing, or a fourth status row).
+function codexFooterRows(below,blank){
+  const line=below.findLastIndex(row=>/^─+$/.test(row.trimEnd()));
+  if(below.slice(0,Math.max(line,0)).some(row=>row.trim()))return null;
+  const under=below.slice(line+1).map(row=>row.trim()),tail=under.filter(Boolean);
+  // A break after a hyphen dropped no blank.
+  const joined=rows=>rows.reduce((whole,row)=>whole+(whole.endsWith('-')?'':' ')+row);
+  if(!tail.length)return null;
+  if(tail.length===1)return {status:tail[0],help:''};
+  const key='(?:(?:ctrl|shift|alt)\\+|[⌃⇧⌥⌘^])*(?:[←→↑↓]|f\\d{1,2}|enter|space|tab|esc|pgup|pgdn|home|end|[a-z0-9])';
+  const last=tail[tail.length-1];
+  const help=last.toLowerCase().replace(/\s/g,'').includes('?forshortcuts')?'? for shortcuts'
+    :new RegExp('^'+key+'(?: '+key+')? for agents(?![0-9A-Za-z])').exec(last)?.[0]||'';
+  if(help&&tail.length===2)return {status:tail[0],help};
+  const first=under.indexOf(tail[0]);
+  if(tail.some((row,i)=>under[first+i]!==row)||line<0&&!first)return null;
+  if(help||new RegExp('^(?:'+key+' to queue message)?\\s*(?:⚠ \\d+(?: warnings?)? · '+key+'(?: to view)?)?$').test(last))tail.pop();
+  else if(!blank&&tail.length===4){
+    // The fourth row can also be a hint this reader does not know, under a whole line.
+    const fields=joined(tail.slice(0,3)).split('·').map(value=>value.trim()),end=fields[fields.length-1];
+    if(tail[2].endsWith('…')||/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(end)&&end!==fields[0])return null;
+    return {status:joined(tail),help};
+  }else if(blank!==1)return null;
+  return tail.length>3?null:{status:joined(tail),help};
 }
 let checkingNativeSelection=false,nativeSelectionRevision=-1;
 function observeNativeSelection() {

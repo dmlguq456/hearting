@@ -23,12 +23,15 @@ its own case.
 """
 import contextlib
 import hashlib
+import io
 import json
 import re
 import signal
+import shlex
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -3352,6 +3355,506 @@ class InboxTests(CairnRegisterTests):
                 here = 'show_' + hashlib.sha256(key.encode()).hexdigest()[:32]
                 self.assertEqual(D.artifact_ref(str(page), 'index.html')['artifact_id'], here)     # as before
                 self.assertEqual(len({*ids, here}), 3)
+
+
+# The line to the other servers. `way` beside the test's folders says how it is now; each server is a home of its own.
+SERVER_SSH = r"""#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+base, argv = os.environ['SERVERS'], sys.argv[1:]
+way = open(base + '/way').read().split() if os.path.exists(base + '/way') else ['open']
+with open(base + '/ssh.log', 'a') as log:
+    log.write(json.dumps({'argv': argv, 'way': way[0], 'env': sorted(os.environ), 't': time.time()}) + '\n')
+name = argv[-2].split('@')[-1].split('.')[0]
+if name == 'laptop':
+    if way[0] == 'no-laptop':
+        sys.exit(255)
+    os.environ['HOME'] = os.environ['FAKE_LAPTOP_HOME']
+    os.execvp('sh', ['sh', '-c', argv[-1]])
+said = {'off': 'ssh: connect to host %s port 22: Connection timed out\n', 'key': 'Host key verification failed.\n%.0s',
+        'closed': 'u@%s: Permission denied (publickey).\n'}.get(way[0])
+if said:
+    sys.stderr.write(said % name); sys.exit(255)
+if way[0] == 'stuck':       # the line is up, and the command there neither reads nor answers
+    time.sleep(60)
+home = os.path.join(base, name)
+env = {'HOME': home, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'SERVERS': base, 'HEARTING_TEST_ISOLATED': '1',
+       'CAIRN_WORK_HOME_ALLOW_SYNTHETIC': '1'}
+call = subprocess.Popen(['sh', '-c', argv[-1]], env=env, stdin=subprocess.PIPE, start_new_session=True,
+                        stdout=subprocess.DEVNULL if way[0] in ('cut', 'half') else None)
+if way[0] == 'slow':        # what the line carries takes this many seconds more
+    time.sleep(float(way[1]))
+left = int(way[1]) if way[0] in ('half', 'still') else None
+try:
+    while chunk := os.read(0, 1 << 16 if left is None else min(left, 1 << 16)):
+        call.stdin.write(chunk)
+        if way[0] == 'thin':        # so many bytes a second, and never a pause
+            time.sleep(len(chunk) / int(way[1]))
+        if left is not None:
+            left -= len(chunk)
+            if not left:
+                break
+    if way[0] != 'still':   # the line is up and carries nothing more
+        call.stdin.close()
+except OSError:
+    pass
+code = call.wait()
+if way[0] in ('cut', 'half'):       # broken off: before the answer, or in the middle of the copy
+    sys.stderr.write('client_loop: send disconnect: Broken pipe\r\n'); sys.exit(255)
+sys.exit(code)
+"""
+# `hearting run <utility> <argument>` on a server; `hearting-is` in its home makes it an older one.
+SERVER_HEARTING = r"""#!/bin/sh
+was=$(cat "$HOME/hearting-is" 2>/dev/null)
+[ "$was" = silent ] && exit 0
+[ "$was" = odd ] && { echo 'hearting-cairn-answer: {"reason": []}'; exit 0; }
+[ "$was" = hasty ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.IDLE_SECONDS = 1; C.main(['$3'])"
+[ "$was" = without ] && { echo "harness: no utility named $2 under /srv/hearting/utilities" >&2; exit 2; }
+exec "@PYTHON@" "@HERE@/$2.py" "$3"
+"""
+
+
+class ServerSide(CairnRegisterTests):
+    """Two servers' homes and the ssh line between them: this host, and one with its own Cairn."""
+
+    THERE = 'main-a'
+
+    def setUp(self):
+        super().setUp()
+        (self.bin / 'ssh').write_text(SERVER_SSH)
+        self.env.update(SERVERS=str(self.base))
+        self.env.pop('COMPUTE_HOSTS_CONFIG', None)
+        self.there = self.make_server(self.THERE)
+        self.set_there()
+        self.set_server()
+
+    # -- fixtures -------------------------------------------------------
+    def make_server(self, name: str) -> Path:
+        home = self.base / name
+        for program, text in (('hearting', SERVER_HEARTING), ('node', FAKE_NODE)):
+            path = home / '.local' / 'bin' / program
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text.replace('@PYTHON@', sys.executable).replace('@HERE@', str(HERE)))
+            path.chmod(0o755)
+        self.inventory(home / '.config', name)
+        return home
+
+    def inventory(self, config: Path, own: str):
+        """The registered servers, the same list on each; `own` is where it is read."""
+        (config / 'hearting').mkdir(parents=True, exist_ok=True)
+        (config / 'hearting' / 'compute-hosts.yaml').write_text('schema_version: 1\nrun_root: /tmp/runs\nhosts:\n' + ''.join(
+            f'  {name}:\n    ssh_host: {"local" if name == own else name + ".test"}\n    ssh_user: u\n'
+            for name in ('gpu-b', self.THERE, 'third-c')))
+
+    def set_there(self, text=None):
+        """The other server's own setting: its own Cairn unless `text` says something else."""
+        root = self.there / 'cairn-server'
+        root.mkdir(exist_ok=True)
+        (self.there / '.config' / 'hearting' / 'cairn-register.json').write_text(text or json.dumps(
+            {'schema_version': 1, 'cli_path': self.cli, 'server_root': str(root)}))
+
+    def set_server(self, **values):
+        self.inventory(self.config, 'gpu-b')
+        self.set_cairn(json.dumps({'schema_version': 1, 'cairn_server': self.THERE, 'synthetic': True, **values}))
+
+    def way(self, *way):
+        (self.base / 'way').write_text(' '.join(way))
+
+    def set_modes(self, modes: str):
+        (self.there / '.local' / 'modes').write_text(modes)
+
+    def record_file(self, rid: str, server_root=None) -> Path:
+        return next((self.show_state() / 'cairn' / 'records').glob(f'*/{C.server_key(self.THERE)}/{rid}.json'))
+
+    def pending_folder(self, rid: str, server_root=None) -> Path:
+        return self.show_state() / 'cairn' / 'pending' / C.server_key(self.THERE) / rid
+
+    def calls_there(self, home=None) -> list[dict]:
+        log = (home or self.there) / '.local' / 'node.log'
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def ssh_calls(self) -> list:
+        return [json.loads(line) for line in super().ssh_calls()]
+
+    def left_there(self) -> list:
+        """What an arrival left behind on the other server."""
+        return [str(p) for p in (self.there / '.local' / 'state').rglob('*') if not p.is_dir() or p.name.startswith('.')]
+
+    def until(self, done, seconds=20):
+        end = time.monotonic() + seconds
+        while not done():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.05)
+
+
+class ServerTests(ServerSide):
+    """A host with neither a Cairn nor its shared folder: another registered server's Cairn takes the copy over ssh."""
+
+    # -- going over -----------------------------------------------------
+    def pages(self) -> dict:
+        """A page's folder, one PDF, and a folder without HTML; the last two outside any artifact root."""
+        plain = self.work / 'downloads'
+        (plain / 'app' / 'docs').mkdir(parents=True)
+        (plain / 'report.pdf').write_bytes(b'%PDF-1.7\x00\xff')
+        (plain / 'app' / '데모.apk').write_bytes(bytes(range(256)) * 9000)
+        (plain / 'app' / 'docs' / 'readme.txt').write_text('Installation notes')
+        return {'page': self.page_dir / 'index.html', 'pdf': plain / 'report.pdf', 'folder': plain / 'app'}
+
+    def test_what_is_handed_here_is_registered_there_as_if_it_was_handed_there(self):
+        pages = self.pages()
+        for sequence, (what, path) in enumerate(pages.items(), 1):
+            out = self.run_show(str(path), '--ask', 'review', '--summary', 'one line').stdout
+            self.assertRegex(out, rf'Received by the Cairn server — .* · v1 \(sequence {sequence}\)', what)
+        self.assertEqual((self.calls(), len(self.ssh_calls()), self.left_there()), ([], 3, []))
+        self.assertEqual(self.pending(), [])
+        for call in self.ssh_calls():       # no name or word of what goes is on the command line
+            self.assertEqual(call['argv'][-1], 'bash -lc ' + shlex.quote(C.ARRIVE_COMMAND))
+            self.assertFalse([word for word in call['argv'] if re.search('report|데모|index|hreg_|show_', word)])
+        # The same three handed over on a host with its own Cairn: what its registration command got.
+        self.set_cairn()
+        self.env['XDG_STATE_HOME'] = str(self.base / 'state-direct')
+        for path in pages.values():
+            self.assertEqual(self.run_show(str(path), '--ask', 'review', '--summary', 'one line').returncode, 0)
+        for (what, _), over, direct in zip(pages.items(), self.calls_there(), self.calls(), strict=True):
+            self.assertEqual(over['files'], direct['files'], what)
+            self.assertEqual(over['argv'][:4], [self.cli, 'register', '--root', str(self.there / 'cairn-server')])
+            got, want = json.loads(over['request']), json.loads(direct['request'])
+            # What tells hosts of one Cairn apart, as through an inbox, and the times.
+            self.assertEqual(got['revision'].pop('label'), want['revision'].pop('label') + ' · gpu-b')
+            self.assertNotEqual(got.pop('registration_id'), want.pop('registration_id'))
+            for request in (got, want):
+                for part, key in (('revision', 'created_at'), ('handed', 'at')):
+                    self.assertIsNotNone(C._ms(request[part].pop(key)))
+            if what != 'page':              # an ID made from a path alone
+                self.assertNotEqual(got['artifact'].pop('id'), want['artifact'].pop('id'))
+                self.assertNotEqual(got['attention'].pop('id'), want['attention'].pop('id'))
+            self.assertEqual(got, want, what)
+
+    def test_the_command_there_gets_the_kept_request_word_for_word(self):
+        self.show_page()
+        [call] = self.calls_there()
+        record = self.rec()
+        self.assertEqual((call['request'], record['state'], record['status'], record['sequence']),
+                         (record['request'], 'accepted', 'stored', 1))
+        self.assertEqual(self.json_show()['bundle']['cairn']['again'], True)       # handed again: nothing goes
+        self.assertIn('Already received by the Cairn server', self.show_page().stdout)
+        self.assertEqual((len(self.calls_there()), len(self.ssh_calls())), (1, 1))
+
+    def test_an_answer_that_never_came_back_is_a_duplicate_the_next_time(self):
+        self.way('cut')
+        out = self.show_page().stdout
+        self.assertIn('Cairn registration waiting (v1) — the server with Cairn: the connection broke off. '
+                      'Tried again at the next `hearting show`', out)
+        self.assertEqual((self.rec()['state'], len(self.pending()), len(self.calls_there())), ('pending', 1, 1))
+        self.way('open')
+        self.assertIn('(sequence 1)', self.run_show('--status').stdout)
+        record = self.rec()
+        self.assertEqual((record['state'], record['status'], record['sequence']), ('accepted', 'duplicate', 1))
+        first, second = self.calls_there()
+        self.assertEqual((first['request'], first['files']), (second['request'], second['files']))
+        self.assertEqual((self.pending(), self.left_there()), ([], []))
+        self.assertEqual(json.loads((self.there / 'cairn-server' / 'db.json').read_text())['next'], 2)
+
+    def test_a_copy_cut_in_the_middle_leaves_nothing_there_and_goes_whole_the_next_time(self):
+        (self.page_dir / 'figures' / 'bg.png').write_bytes(os.urandom(3 << 20))
+        self.way('half', str(1 << 20))
+        self.show_page()
+        self.assertEqual((self.rec()['reason'], self.calls_there(), self.left_there()), ('connection-lost', [], []))
+        self.way('open')
+        self.show_page()
+        self.assertEqual((self.rec()['state'], self.rec()['status'], len(self.calls_there())), ('accepted', 'stored', 1))
+
+    def test_each_way_it_does_not_go_has_its_own_line_and_the_next_command_sends_it(self):
+        own = (self.there / '.config' / 'hearting' / 'cairn-register.json').read_text()
+        hearting, moved = self.there / '.local' / 'bin' / 'hearting', self.there / '.local' / 'bin' / 'hearting-away'
+        was = self.there / 'hearting-is'
+        too_old = 'its Hearting is from before it took pages of other servers'
+        no_cairn = 'its own `cairn-register.json` does not name a Cairn on it'
+        cases = (
+            ('server-unreachable', 'that server is off or cannot be reached', lambda: self.way('off')),
+            ('ssh-host-key-unknown', 'its ssh host key is not known', lambda: self.way('key')),
+            ('ssh-not-open', 'ssh to it is not open', lambda: self.way('closed')),
+            ('hearting-too-old', too_old, lambda: was.write_text('silent')),
+            ('hearting-too-old', too_old, lambda: was.write_text('without')),
+            ('no-hearting-there', 'Hearting is not installed there', lambda: hearting.rename(moved)),
+            ('server-answer-unreadable', 'its answer could not be read', lambda: was.write_text('odd')),
+            ('server-no-cairn', no_cairn, lambda: (self.there / '.config/hearting/cairn-register.json').unlink()),
+            ('server-no-cairn', no_cairn, lambda: self.set_there('{')),
+            ('server-no-cairn', no_cairn, lambda: self.set_there(json.dumps(    # it is never sent on to a third
+                {'schema_version': 1, 'cairn_server': 'third-c'}))),
+        )
+        first = True
+        for reason, words, spoil in cases:
+            with self.subTest(reason=reason):
+                spoil()
+                done = self.run_show(*((str(self.page_dir / 'index.html'),) if first else ('--status',)))
+                first = False
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn('Cairn registration waiting (v1) — the server with Cairn: ' + words, done.stdout)
+                record = self.rec()
+                self.assertEqual((record['state'], record['reason'], len(self.pending())), ('pending', reason, 1))
+                self.assertEqual((self.calls_there(), self.left_there()), ([], []))
+            self.way('open')
+            was.unlink(missing_ok=True)
+            if moved.exists():
+                moved.rename(hearting)
+            self.set_there(own)
+        self.assertEqual({call['argv'][-2] for call in self.ssh_calls()}, {'u@main-a.test'})
+        self.assertIn('Received by the Cairn server', self.run_show('--status').stdout)
+        self.assertEqual((self.rec()['status'], len(self.calls_there())), ('stored', 1))
+
+    def test_cairns_own_answers_mean_there_what_they_mean_here(self):
+        for mode, state, reason, words in (
+                ('usage', 'fix', '--root needs an existing folder', '--root needs an existing folder'),
+                ('rejected-detail', 'fix', 'reading-file-unavailable', '‘figures/x.png’'),
+                ('busy', 'pending', 'busy', 'the Cairn server is busy'),
+                ('error', 'pending', 'error', 'the registration command failed'),
+                ('other-id', 'pending', 'mismatch', 'the answer named another registration'),
+                ('silent', 'pending', 'unreadable', 'the answer could not be read')):
+            with self.subTest(mode=mode):
+                self.set_modes(mode)
+                out = self.show_page().stdout
+                record = self.rec()
+                self.assertEqual((record['state'], record['reason'], record.get('code')), (
+                    state, reason, {'usage': 2, 'rejected-detail': 4, 'busy': 75, 'error': 1}.get(mode)))
+                self.assertIn(words, out)
+                self.assertEqual((len(self.pending()), self.left_there()), (1, []))
+        self.set_modes('stored')
+        self.assertIn('(sequence 1)', self.show_page().stdout)
+
+    def test_a_server_that_does_not_answer_is_asked_once_by_a_command(self):
+        self.way('off')
+        pages = [self.make_page(self.reports / 'research' / name, name, name) for name in ('one', 'two', 'three')]
+        for asked, page in enumerate(pages, 1):
+            self.show_page(page)
+            self.assertEqual(len(self.ssh_calls()), asked)
+        self.run_show('--status')
+        self.assertEqual(len(self.ssh_calls()), 4)
+        self.way('open')
+        out = self.run_show('--status').stdout
+        self.assertEqual((out.count('Received by the Cairn server'), self.pending()), (3, []))
+
+    # -- a line slower than the command -----------------------------------
+    def test_a_copy_the_command_cannot_wait_for_goes_on_and_is_received_once(self):
+        self.way('slow', '6')
+        started = time.monotonic()
+        done = self.run_show(str(self.page_dir / 'index.html'), limit=1, extra={tag: 'x' for tag in D.WORKER_TAGS})
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIn('Cairn registration waiting (v1) — being sent to the server with Cairn: it goes on in the background',
+                      done.stdout)
+        self.assertNotIn('Tried again', done.stdout)
+        # Another command meanwhile neither sends it beside the first nor takes its state back.
+        status = self.run_show('--status')
+        self.assertIn('being sent to the server with Cairn', status.stdout)
+        self.assertEqual((self.rec()['reason'], len(self.pending()), len(self.ssh_calls())), ('server-sending', 1, 1))
+        self.until(lambda: self.rec()['state'] == 'accepted')
+        self.assertIn('(sequence 1)', self.run_show('--status').stdout)
+        [call] = self.ssh_calls()
+        self.assertEqual((set(call['env']) & set(D.WORKER_TAGS), 'HS_TEST_MARKER' in call['env']), (set(), True))
+        self.assertEqual((len(self.calls_there()), self.pending(), self.left_there()), (1, [], []))
+
+    def sender_with(self, **limits) -> str:
+        """The code that gives the process sending a copy these limits (one it does not have changes nothing)."""
+        run = f'import sys; sys.path.insert(0, {str(HERE)!r}); import cairn_register as C; ' \
+              + ''.join(f'C.{name} = {value}; ' for name, value in limits.items()) + 'sys.exit(C.main(sys.argv[1:]))'
+        return ('py:real = C.subprocess.Popen\nC.subprocess.Popen = lambda argv, **how: real('
+                f"[argv[0], '-c', {run!r}, *argv[2:]] if '__send' in argv else argv, **how)")
+
+    def test_a_copy_goes_through_at_once_however_long_it_takes_while_bytes_go(self):
+        (self.page_dir / 'figures' / 'bg.png').write_bytes(os.urandom(6 << 20))
+        self.way('thin', str(1 << 20))
+        started = time.monotonic()
+        self.show_page(limit=0.5, disk=self.sender_with(SENDING_SECONDS=3, STILL_SECONDS=5))
+        self.until(lambda: self.rec().get('reason') != 'server-sending', 40)
+        took, record = time.monotonic() - started, self.rec()
+        self.assertEqual((record['state'], record.get('status'), len(self.ssh_calls()), len(self.calls_there())),
+                         ('accepted', 'stored', 1, 1))
+        self.assertGreater(took, 5)     # longer than either limit
+
+    def test_a_copy_that_stands_still_ends_waits_and_lets_go_of_the_lock(self):
+        (self.page_dir / 'figures' / 'bg.png').write_bytes(os.urandom(4 << 20))
+        for way, there, reason in ((('still', str(1 << 20)), 'hasty', 'server-refused-copy'),    # nothing more comes there
+                                   (('stuck',), '', 'server-no-answer')):                         # nothing is taken there
+            with self.subTest(way=way):
+                self.way(*way)
+                (self.there / 'hearting-is').write_text(there)
+                self.show_page(disk=self.sender_with(STILL_SECONDS=2 if way[0] == 'stuck' else 60), limit=20)
+                record = self.rec()
+                self.assertEqual((record['state'], record['reason'], len(self.pending())), ('pending', reason, 1))
+                self.assertEqual((self.calls_there(), self.left_there()), ([], []))
+                store = C.Store(self.show_state(), host='gpu-b', server=self.THERE)
+                with store.hold(record['artifact_id'], record['registration_id']) as held:
+                    self.assertTrue(held)
+        self.way('open')
+        (self.there / 'hearting-is').unlink()
+        self.assertIn('(sequence 1)', self.run_show('--status').stdout)
+
+    def test_a_command_starts_no_second_copy_while_one_takes_the_line(self):
+        first, second = (self.make_page(self.reports / 'research' / name, name, name) for name in ('first', 'second'))
+        self.way('off')
+        self.show_page(first)
+        self.show_page(second)
+        self.way('slow', '3')
+        self.assertEqual(self.show_page(limit=0.5).returncode, 0)
+        self.assertEqual(len(self.ssh_calls()), 3)      # the two that found it off, and this page's own
+        self.until(lambda: self.rec()['state'] == 'accepted')
+        self.way('open')
+        self.assertEqual(self.run_show('--status').stdout.count('Received by the Cairn server'), 3)
+
+    def test_a_sender_that_died_leaves_it_to_the_next_command(self):
+        die = "import subprocess\nreal = subprocess.Popen\n" \
+              "C.subprocess.Popen = lambda argv, **how: real(['false'] if '__send' in argv else argv, **how)"
+        self.assertIn('waiting (v1) — the registration command failed', self.show_page(disk='py:' + die).stdout)
+        self.assertEqual(self.ssh_calls(), [])
+        self.assertIn('(sequence 1)', self.run_show('--status').stdout)
+
+    # -- what stays here, and what else the setting says ------------------
+    def test_a_file_under_a_blocked_folder_stays_here(self):
+        self.set_server(blocked_folders=[str(self.reports)])
+        self.assertIn('Not registered on Cairn (v1) — a file of it is under a folder this server\'s setting does not send from',
+                      self.show_page().stdout)
+        other = self.make_page(self.work / 'plain', 'Elsewhere', 'x')
+        self.assertIn('Received by the Cairn server', self.show_page(other, cwd=self.work).stdout)
+        self.assertEqual(len(self.ssh_calls()), 1)
+
+    def test_with_the_laptop_copy_kept_the_arrival_is_told_there(self):
+        self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
+        self.set_server(laptop_copy='keep')
+        self.way('no-laptop')
+        self.assertIn('Received by the Cairn server', self.show_page().stdout)
+        self.way('open')
+        self.show_page()
+        register, arrival = self.calls_there()
+        self.assertEqual((json.loads(register['request'])['handed']['laptop']['state'], arrival['argv'][1]),
+                         ('missing', 'arrival'))
+        notice = json.loads(arrival['request'])
+        self.assertEqual((notice['registration_id'], notice['laptop']['state'], arrival['files']),
+                         (self.pointer()['registration_id'], 'arrived', {}))
+        self.assertIn('arrival_told', self.rec())
+        self.assertEqual(self.left_there(), [])
+
+    def test_the_setting_names_another_registered_server_and_nothing_beside_it(self):
+        def problem(**values):
+            self.set_server(**values)
+            with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}):
+                os.environ.pop('COMPUTE_HOSTS_CONFIG', None)
+                return C.load(), C.validate_user_config()
+        got, row = problem(blocked_folders=['/home/x'], laptop_copy='keep')
+        self.assertEqual({k: got[k] for k in ('state', 'cairn_server', 'host', 'blocked_folders', 'laptop_copy', 'synthetic')},
+                         {'state': 'valid', 'cairn_server': 'main-a', 'host': 'gpu-b', 'blocked_folders': ['/home/x'],
+                          'laptop_copy': 'keep', 'synthetic': True})
+        self.assertEqual((row['status'], row['detail']), (
+            'valid', "registers over ssh on main-a's Cairn as gpu-b; blocked folders: /home/x; laptop copy over ssh kept; "
+                     'synthetic requests'))
+        for values, want in (({'cairn_server': 'gpu-b'}, 'cairn-server'), ({'cairn_server': 'nowhere'}, 'cairn-server'),
+                             ({'cairn_server': ''}, 'missing'), ({'cairn_server': 7}, 'missing'),
+                             ({'cli_path': self.cli, 'server_root': '/s'}, 'both'), ({'server_root': '/s'}, 'both'),
+                             ({'inbox_path': '/x', 'host': 'gpu-b'}, 'both'), ({'host': 'gpu-b'}, 'both'),
+                             ({'blocked_folders': ['x']}, 'blocked'), ({'synthetic': 1}, 'synthetic'),
+                             ({'laptop_copy': 'yes'}, 'laptop-copy')):
+            got, row = problem(**values)
+            self.assertEqual((got['state'], got.get('problem'), row['status']), ('invalid', want, 'invalid'), values)
+            for lang in ('en', 'ko'):
+                with mock.patch.dict(os.environ, {'FLEET_NOW_LANG': lang}):
+                    self.assertNotIn('show.cairn', C.setting_line(got, D._translator()))
+        (self.config / 'hearting' / 'compute-hosts.yaml').unlink()
+        self.set_cairn(json.dumps({'schema_version': 1, 'cairn_server': self.THERE}))
+        self.assertIn('Cairn setting error — "cairn_server" must be the name of another server', self.show_page().stdout)
+        self.assertEqual(self.ssh_calls(), [])
+
+
+class ArrivalTests(ServerSide):
+    """`__arrive` itself: only one whole copy, as its own manifest says it is, reaches Cairn, and nothing stays."""
+
+    def tar(self, *members, request=None, rows=None) -> bytes:
+        """A copy as one tar: its request, its manifest (`rows`: name to bytes), then `members` as given."""
+        rows = {'index.html': b'<h1>x</h1>'} if rows is None else rows
+        request = request or {'schema': C.SCHEMA, 'registration_id': 'hreg_x', 'reading': {'root': 'reading'}}
+        listed = [{'path': path, 'sha256': hashlib.sha256(body).hexdigest(), 'bytes': len(body)} if isinstance(body, bytes)
+                  else {'path': path, 'sha256': '0' * 64, 'bytes': body} for path, body in rows.items()]
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode='w', format=tarfile.PAX_FORMAT) as archive:
+            for name, body, *kind in ((C.REQUEST, json.dumps(request).encode()),
+                                      (C.MANIFEST, json.dumps({'files': listed}).encode()), *members):
+                info = tarfile.TarInfo(name)
+                if kind:
+                    info.type, info.linkname = kind[0], body
+                    archive.addfile(info)
+                else:
+                    info.size = len(body)
+                    archive.addfile(info, io.BytesIO(body))
+        return out.getvalue()
+
+    def environment(self) -> dict:
+        return {'HOME': str(self.there), 'PATH': f"{self.there / '.local' / 'bin'}:/usr/bin:/bin",
+                'HEARTING_TEST_ISOLATED': '1', 'LANG': 'C.UTF-8'}
+
+    def arrive(self, body: bytes) -> dict:
+        done = subprocess.run([sys.executable, str(HERE / 'cairn_register.py'), '__arrive'], input=body,
+                              env=self.environment(), capture_output=True, timeout=30)
+        self.assertEqual((done.returncode, done.stderr), (0, b''))
+        [line] = done.stdout.decode().splitlines()
+        return json.loads(line.removeprefix(C.ANSWER))
+
+    def test_only_a_whole_copy_as_its_manifest_says_is_taken(self):
+        page = ('reading/index.html', b'<h1>x</h1>')
+        secret = self.base / 'secret'
+        secret.write_text('not to be read')
+        refused = {
+            'a symbolic link': self.tar(('reading/index.html', str(secret), tarfile.SYMTYPE)),
+            'a hard link': self.tar(('reading/index.html', C.REQUEST, tarfile.LNKTYPE)),
+            'a device': self.tar(('reading/index.html', '', tarfile.CHRTYPE)),
+            'a folder link before its file': self.tar(('reading/a', str(self.base), tarfile.SYMTYPE), ('reading/a/x', b'x'),
+                                                      rows={'a/x': b'x'}),
+            'a path going up': self.tar(('reading/../../../out', b'x'), rows={'../../../out': b'x'}),
+            'an absolute path': self.tar((str(self.base / 'out'), b'x'), rows={str(self.base / 'out'): b'x'}),
+            'a file beside reading': self.tar(('index.html', b'<h1>x</h1>')),
+            'a file the manifest does not have': self.tar(page, ('reading/more.txt', b'x')),
+            'the same file twice': self.tar(page, page),
+            'other bytes of the same size': self.tar(('reading/index.html', b'<h1>y</h1>')),
+            'another size': self.tar(('reading/index.html', b'<h1>xx</h1>')),
+            'a missing file': self.tar(page, rows={'index.html': page[1], 'gone.txt': b'x'}),
+            'more than a bundle may hold': self.tar(page, rows={'index.html': page[1], 'big.bin': C.MAX_BYTES}),
+            'a size below nothing': self.tar(page, rows={'index.html': page[1], 'odd.bin': -1}),
+            'a request of another kind': self.tar(page, request={'schema': 'x/v1', 'registration_id': 'hreg_x'}),
+            'cut in a file': self.tar(page)[:-10240 - 500], 'no tar at all': b'hello', 'nothing': b'',
+        }
+        for what, body in refused.items():
+            with self.subTest(what):
+                self.assertEqual(self.arrive(body), {'reason': 'server-refused-copy'})
+                self.assertEqual((self.calls_there(), self.left_there()), ([], []))
+        self.assertFalse((self.base / 'out').exists() or (self.there / 'out').exists())
+        answer = self.arrive(self.tar(page))
+        self.assertEqual((answer['exit'], answer['reply']['status'], answer['reply']['registration_id']), (0, 'stored', 'hreg_x'))
+        self.assertEqual(self.calls_there()[0]['files'], {'index.html': hashlib.sha256(page[1]).hexdigest()})
+        self.assertEqual(self.left_there(), [])
+
+    def test_a_connection_that_ends_or_stands_still_leaves_nothing(self):
+        body = self.tar(('reading/index.html', bytes(1 << 20)), rows={'index.html': bytes(1 << 20)})
+        lane = self.there / '.local' / 'state' / 'hearting' / 'show' / 'cairn' / 'pending'
+        still = f'import sys; sys.path.insert(0, {str(HERE)!r}); import cairn_register as C; C.IDLE_SECONDS = 1; C.arrive()'
+        for how in (signal.SIGHUP, signal.SIGTERM, None):
+            with self.subTest(how=how):
+                command = [sys.executable, str(HERE / 'cairn_register.py'), '__arrive'] if how else [sys.executable, '-c', still]
+                with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.environment()) as call:
+                    call.stdin.write(body[:len(body) // 2])
+                    call.stdin.flush()
+                    self.until(lambda: any(lane.glob('*/.tmp-arrive-*/reading/index.html')))
+                    if how:
+                        call.send_signal(how)
+                    self.assertIn(b'server-refused-copy', call.stdout.read())
+                self.assertEqual((self.calls_there(), self.left_there()), ([], []))
+
+    def test_what_a_killed_arrival_left_is_tidied_and_never_counted(self):
+        left = Path(C.Store(self.there / '.local/state/hearting/show', str(self.there / 'cairn-server')).pending)
+        for name, age in (('.tmp-arrive-old', C.HALF_MADE_SECONDS + 60), ('.tmp-arrive-new', 0)):
+            (left / name / 'reading').mkdir(parents=True)
+            os.utime(left / name, (time.time() - age,) * 2)
+        with mock.patch.dict(os.environ, self.environment()):
+            os.environ.pop('XDG_STATE_HOME', None)
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            self.assertFalse(C.waiting_here())
+            C.Turn(C.show_state()).sweep()
+        self.assertEqual([p.name for p in left.iterdir()], ['.tmp-arrive-new'])
 
 
 class DirectWayUnchangedTests(CairnRegisterTests):

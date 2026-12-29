@@ -1111,7 +1111,13 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         if (node.get("kind") == "review-worker" and source_aware and not _is_deploy_review(route, node)
                 and not _ROUND.is_deterministic_check(node)):
             import review_convergence as _CONVERGENCE
-            convergence = _CONVERGENCE.assess(rows, cap=cap, worker_type=worker_type)
+            corrected = None
+            if review_cell and facts.get("registry") is not None:
+                # A solo owner cannot close its own review, so its parent's correction is what
+                # opens an ended list again (one new episode for each).
+                from dispatch_replacement import parent_corrected
+                corrected = lambda verdict: parent_corrected(facts["registry"], verdict)  # noqa: E731
+            convergence = _CONVERGENCE.assess(rows, cap=cap, worker_type=worker_type, corrected=corrected)
         if convergence is not None and state not in {"blocked-live", "blocked-unsettled", "verdictless-bound"}:
             latest_digest = next(((meta.get("_review_subject_digest") or meta.get("review_subject_digest"))
                                   for status, meta in reversed(rows)
@@ -1973,6 +1979,101 @@ def _frame_peer_recovery_harness(candidate, history, route):
         return False
 
 
+def _moved_reads(history, names):
+    """`execution_access.read_roots_now` for one sealed launch input, with the context it ran in.
+
+    The launcher has already checked the present request against its own full context; here
+    the context only has to tell where this work could write and what counts as sensitive."""
+    import execution_access as EA
+    context = EA.AccessContext.build(
+        worktree=history["worktree"], artifact_root=history["worktree"],
+        dispatch_state_root=Path(history["jobs"]).parent,
+        agent_home=history.get("launch_home") or Path(__file__).resolve().parents[1])
+    route_id = history.get("route_id") or history.get("owner_route_id") or ""
+    return context, EA.read_roots_now(
+        names, context=context, jobs=history["jobs"], route_id=route_id,
+        attempt_ids=(history.get("attempt_id"),),
+        writable=((history.get("applied_permissions") or {}).get("execution_access") or {}).get("writable_roots") or ())
+
+
+def _sealed_permissions_now(history):
+    """``(applied_permissions, why not)`` of a sealed input, its moved read roots named where they
+    lead now, so that it compares with a launch computed today.
+
+    Only the read grant is renamed: the access record's read roots and request digest, and the
+    rules OpenCode writes for exactly those roots. A writable root keeps its sealed text. When
+    the move is not acceptable the sealed values stay as they were, and differ as they did."""
+    applied = history.get("applied_permissions") or {}
+    access = applied.get("execution_access")
+    names = access.get("read_roots") if isinstance(access, dict) else None
+    if not isinstance(names, list) or all(isinstance(name, str) and os.path.realpath(name) == name for name in names):
+        return applied, ""
+    import execution_access as EA
+    try:
+        context, places = _moved_reads(history, names)
+        request = EA.load_request(access["source_path"], context=context)
+        if not EA.recorded_before_move(request, access["request_sha256"], places):
+            return applied, "the request itself changed"
+    except (EA.ExecutionAccessError, OSError, ValueError, KeyError, TypeError) as exc:
+        return applied, getattr(exc, "detail", "") or f"{type(exc).__name__}: {exc}"
+
+    def renamed(roots):
+        return sorted({places.get(root, root) for root in roots})
+
+    access = {**access, "read_roots": renamed(names), "request_sha256": request.request_sha256}
+    if isinstance(access.get("unwritable_read_roots"), list):
+        access["unwritable_read_roots"] = renamed(access["unwritable_read_roots"])
+    forms = {}
+    for name, place in places.items():
+        for old, new in ((name, place), (os.path.relpath(name, history["worktree"]),
+                                         os.path.relpath(place, history["worktree"]))):
+            forms.update({old: new, old + "/**": new + "/**"})
+
+    def rule(value):
+        if isinstance(value, str):
+            return forms.get(value, value)
+        if isinstance(value, list):
+            return [rule(item) for item in value]
+        if isinstance(value, dict):
+            result = {}
+            for key, item in value.items():
+                result.pop(rule(key), None)
+                result[rule(key)] = rule(item)
+            return result
+        return value
+
+    return {**applied, "execution_access": access, **{
+        key: rule(applied[key]) for key in ("opencode_permission", "opencode_selected_agent_permission")
+        if key in applied}}, ""
+
+
+def _handed_request_stands(access, now, history) -> bool:
+    """Whether the request handed to this recovery is the one read as ``now``, or was it before
+    its read roots moved."""
+    if now == access["request_sha256"]:
+        return True
+    import execution_access as EA
+    try:
+        context, places = _moved_reads(history, EA.request_read_names(access["request_path"]))
+        request = EA.load_request(access["request_path"], context=context)
+        return (request.request_sha256 == now
+                and EA.recorded_before_move(request, access["request_sha256"], places))
+    except (EA.ExecutionAccessError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _moved_root_note(history) -> str:
+    """The recorded roots of a sealed input that lead elsewhere now, and why a read root was not
+    followed; "" while none moved, so an ordinary refusal reads as it always has."""
+    access = (history.get("applied_permissions") or {}).get("execution_access") or {}
+    moved = [f"{key}:{name}->{os.path.realpath(name)}" for key in ("read_roots", "writable_roots")
+             for name in access.get(key) or () if isinstance(name, str) and os.path.realpath(name) != name]
+    if not moved:
+        return ""
+    why = _sealed_permissions_now(history)[1]
+    return " moved=" + ";".join(moved) + (f" not_followed={why!r}" if why else "")
+
+
 _GRANT_FIELD_WORDS = ("read_roots", "read_enforcement", "network", "writable_roots",
                       "file_enforcement", "runtime_sandbox", "execution_access")
 
@@ -2021,7 +2122,8 @@ def permission_mismatch_detail(previous, current):
         axis = "adapter-permission"
     evidence = _historical_permission_evidence(previous)
     return (f"axis={axis} field={labels or 'applied_permissions'} "
-            f"predecessor={before!r} candidate={after!r} {evidence} child_spawned=0")
+            f"predecessor={before!r} candidate={after!r}{_moved_root_note(previous)} "
+            f"{evidence} child_spawned=0")
 
 
 def _historical_permission_evidence(previous):
@@ -2254,8 +2356,8 @@ def require_recovery_work(candidate, history, *, route=None, worker_type=None,
         # to be absent from one side of the equality comparison.
         require_recovery_grant_addresses(candidate, history, route=route, access=access)
     if access:
-        if (granted.get("execution_access") or {}).get("request_sha256") != access["request_sha256"]:
-            raise _contract_error("replacement-input-tuple-mismatch", "execution_access")
+        if not _handed_request_stands(access, (granted.get("execution_access") or {}).get("request_sha256"), history):
+            raise _contract_error("replacement-input-tuple-mismatch", "execution_access" + _moved_root_note(history))
         granted, sealed = _without_recovery_access(granted), _without_recovery_access(sealed)
     added = set()
     if drift:
@@ -2392,7 +2494,7 @@ def require_recovery_grant_addresses(candidate, history, *, route, access=None):
     """
     import execution_access as EA
     applied = candidate.get("applied_permissions") or {}
-    old_permissions = history.get("applied_permissions") or {}
+    old_permissions = _sealed_permissions_now(history)[0]
     original = old_permissions.get("execution_access") or {}
     network_allowed = (original.get("network") in {"enforced", "granted-unenforced"}
                        or old_permissions.get("nested_headless_network") is True)
@@ -2442,8 +2544,9 @@ def require_recovery_grant_addresses(candidate, history, *, route, access=None):
             writes.append(raw); reads.append(raw)
         if access:
             request = EA.load_request(Path(access["request_path"]), context=context)
-            if request.request_sha256 != access["request_sha256"]:
-                raise _contract_error("replacement-input-tuple-mismatch", "execution_access")
+            if not _handed_request_stands(access, request.request_sha256, history):
+                raise _contract_error("replacement-input-tuple-mismatch",
+                                      "execution_access" + _moved_root_note(history))
             writes.extend(request.writable_roots); reads.extend(request.read_roots)
             network_allowed = request.network_required
     writes = [Path(value).resolve(strict=False) for value in writes if value]
@@ -2461,7 +2564,7 @@ def require_recovery_grant_addresses(candidate, history, *, route, access=None):
     grant = applied.get("execution_access") or {}
     if (not access and original.get("request_sha256")
             and grant.get("request_sha256") != original["request_sha256"]):
-        raise _contract_error("replacement-input-tuple-mismatch", "execution_access")
+        raise _contract_error("replacement-input-tuple-mismatch", "execution_access" + _moved_root_note(history))
     if (grant.get("network") in {"enforced", "granted-unenforced"}
             or applied.get("nested_headless_network") is True) and not network_allowed:
         raise _contract_error("replacement-input-tuple-mismatch", "execution_access")
@@ -3002,7 +3105,7 @@ def _legacy_selected_nonfile_grants_bounded(old_applied, new_applied) -> bool:
 
 def _granted_permission_pair(previous, current) -> tuple[dict, dict]:
     """Compare effective grants, collapsing only a proven nested Codex sandbox layer."""
-    old_applied = previous.get("applied_permissions") or {}
+    old_applied = _sealed_permissions_now(previous)[0]
     new_applied = current.get("applied_permissions") or {}
     old = granted_permissions(old_applied, previous.get("launch_home"), previous.get("worktree"))
     new = granted_permissions(new_applied, current.get("launch_home"), current.get("worktree"))
