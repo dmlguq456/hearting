@@ -1612,16 +1612,27 @@ def _verified_summary(lines, t):
     return _joined([summary, *prose], MAX_CHECKS_CHARS)
 
 
-def _review_degraded(route_file) -> list[str]:
+def _route_outcome(route_file) -> dict:
     if not route_file:
-        return []
+        return {}
     path = Path(route_file)
     try:
         outcome = json.loads(path.with_name(path.stem + ".outcome.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
-        return []
-    nodes = outcome.get("review_independence_degraded") if isinstance(outcome, dict) else None
+        return {}
+    return outcome if isinstance(outcome, dict) else {}
+
+
+def _review_degraded(outcome) -> list[str]:
+    nodes = outcome.get("review_independence_degraded")
     return [str(node) for node in nodes] if isinstance(nodes, list) else []
+
+
+def _start_recorded(outcome) -> list[str]:
+    """The stages this close took from the record a handed-over run was started on (`start_record_at_close`)."""
+    gates = outcome.get("terminal_gates")
+    rows = [row.get("start_recorded") for row in gates.values() if isinstance(row, dict)] if isinstance(gates, dict) else []
+    return list(dict.fromkeys(str(node) for nodes in rows if isinstance(nodes, list) for node in nodes))
 
 
 _NONE_ITEMS = {"없음", "해당 없음", "없습니다", "none", "n/a", "not applicable"}
@@ -1899,7 +1910,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
             lines.append(t("completion.corrections_" + state, count=corrections[state]))
     if cost is not None:
         lines.append(cost_line(cost, t))
-    degraded = _review_degraded(route_file)
+    outcome = _route_outcome(route_file)
+    degraded, start_recorded = _review_degraded(outcome), _start_recorded(outcome)
     runtime_rest = _runtime_remaining(route, t, leg_items)
     if sections.get("changed"):
         lines.append(t("completion.changed", items=_joined(sections["changed"])))
@@ -1918,6 +1930,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     next_at = len(lines)
     if degraded:
         lines.append(t("completion.degraded", nodes=", ".join(degraded)))
+    if start_recorded:
+        lines.append(t("completion.start_recorded", nodes=", ".join(start_recorded)))
     if same_model:
         lines.append(t("completion.review_same_model", items=", ".join(
             t({"same-model-selected": "completion.review_same_model_selected",

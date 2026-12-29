@@ -194,6 +194,12 @@ changed input, its digest at the start and now, and a start-time copy when one
 exists. A changed or missing start-bound record is refused by name, and a
 `smoke` finished after the handover, whatever its verdict, is still compared
 with the run.
+The new owner's `handoff` closes on the same record. A `smoke` that owner never
+ran is not missing once the run's launch names the record a completed `smoke`
+left, `full-run` is settled, and an independent `run-verify` passed that run in
+this route. No `smoke` completion is written for it: the completion summary
+says in one line that the record passed at the start stood in. Until then the
+handoff's refusal names what is still missing.
 There is no separate close command or proof input. Only `handoff` is terminal.
 `handoff`'s gate is satisfied by *recording the successor* — a
 registered evaluation route or attempt, or an explicit human gate — so a run that
