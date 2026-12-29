@@ -2465,6 +2465,13 @@ class PersonLinesTests(CairnRegisterTests):
             with mock.patch.object(C, '_now_ms', return_value=later):
                 self.assertEqual(turn._section(info), 'handed')
 
+    def test_a_version_asked_about_again_names_no_section(self):
+        path = str(self.page('Twice') / 'index.html')
+        self.assertEqual(self.person(path, '--ask', 'review'),
+                         ['  “Twice” (v1) in Cairn artifacts, under ‘지금 볼 것’ (to look at now)'])
+        # Another request about the same version: the person may have checked it off in Cairn since.
+        self.assertEqual(self.person(path, '--ask', 'approve'), ['  “Twice” (v1) in Cairn artifacts'])
+
     def test_a_markdown_page_is_named_by_its_own_title(self):
         folder = self.reports / 'research' / 'zz-folder' / 'notes'
         folder.mkdir(parents=True)
