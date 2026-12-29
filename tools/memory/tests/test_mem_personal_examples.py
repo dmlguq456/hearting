@@ -741,6 +741,44 @@ class PersonalExampleImmediateCliTest(ReadingCase):
         self.assertIn("scope: project", opened.stdout)
         self.assertIn(body, opened.stdout)
 
+    def test_bare_field_cannot_supply_the_second_match_after_indexing(self):
+        title = "artifact-retry artifact-receipt code"
+        body = "A synthetic release retry reconciled the local receipt list."
+        for option in ("--alias", "--entity"):
+            with self.subTest(option=option):
+                attempt = self.mem("add", "durable", "personal-example", body, "--headline", title,
+                                   option, "artifact manifest", "--topic", "field:code",
+                                   "--example-context", "artifact-retry artifact-receipt", "--keep-existing")
+                self.assertNotEqual(0, attempt.returncode)
+                self.assertNotIn("[write]", attempt.stdout)
+        self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
+        # Only the opt-in writer requires the descriptive title. Legacy reads still work.
+        rid = self.seed(body, "--headline", title, "--alias", "artifact manifest",
+                        "--topic", "field:code", rtype="personal-example")
+        self.assertIn(body, self.ok("examples", title, "--topic", "field:code", "--open", rid).stdout)
+        self.assertEqual("", self.ok("examples", "artifact-retry artifact-receipt",
+                                     "--topic", "field:code", "--open", rid).stdout)
+
+    def test_ordinary_retry_never_names_a_personal_successor(self):
+        body = "Publish the synthetic manifest after verification."
+        first = self.seed(body, "--topic", "field:code", rtype="decision")
+        middle = self.seed("Publish the verified synthetic manifest with the receipts.", rtype="decision")
+        hidden = self.seed("Quartzcanary retained the prior inspection report.",
+                           "--headline", "Receipt manifest inspection", "--topic", "field:code",
+                           "--tags=reach:search-only:done", rtype="personal-example")
+        self.ok("supersede", first, "--by", middle)
+        self.assertIn(middle, self.ok("add", "durable", "decision", body, "--topic", "field:code").stderr)
+        self.ok("supersede", middle, "--by", hidden)
+        self.assertEqual("", self.ok("examples", "Receipt manifest inspection", "--topic", "field:code",
+                                     "--open", hidden).stdout)
+        for original in (first, middle):
+            with self.subTest(original=original):
+                retry = self.ok("add", "durable", "decision", self.row(original)["body"])
+                self.assertIn("already superseded", retry.stderr)
+                for rid in (first, middle, hidden, "quartzcanary"):
+                    self.assertNotIn(rid.casefold(), (retry.stdout + retry.stderr).casefold())
+                self.assertEqual("superseded", self.row(original)["status"])
+
     def test_historical_example_retry_does_not_identify_a_hidden_successor(self):
         body = "Synthetic deployment sample retained the staging receipt."
         args = ("--headline", "Staging receipt manifest", "--topic", "field:code", "--topic", "staging-manifest")

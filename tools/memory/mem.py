@@ -1737,6 +1737,24 @@ def _historical_retry(con, default_id, body, rtype, tier, scope, topics, deliver
     return ("text", text, None) if text else None
 
 
+def _historical_retry_notice(con, verdict):
+    """Check the record being named while the retry snapshot is still open.
+
+    A successor can be a personal example even when the original was a decision.
+    History diagnostics have no example lookup context and cannot reveal such IDs.
+    """
+    kind, old, successor = verdict
+    named = successor or old
+    row = con.execute("SELECT type FROM records WHERE id=?", (named,)).fetchone()
+    if not row or row[0] == "personal-example":
+        return "[mem] already superseded\n" if kind == "same" else "[mem] same text as a superseded record\n"
+    if kind == "text":
+        return f"[mem] same text as superseded {old}\n"
+    if successor:
+        return f"[mem] already superseded by {successor}\n"
+    return f"[mem] already superseded; no active successor ({old})\n"
+
+
 def _stale_source_retry(con, existing, body, rtype, tier, scope, topics, delivery, source, cwd_origin):
     """An earlier body of the active ``source`` record arriving late: True unless the operation log
     shows that body was written with other stated fields (then it is a new intent)."""
@@ -1953,20 +1971,14 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
         if guarded:
             verdict = _historical_retry(con, default_id, body, rtype, tier, scope, topics,
                                         requested_delivery, source, cwd_origin, exact_body=preserve_duplicate)
+            if verdict is not None and not preserve_duplicate:
+                sys.stderr.write(_historical_retry_notice(con, verdict))
             if verdict is not None and verdict[0] == "same":
                 con.rollback()
                 old, successor = verdict[1], verdict[2]
                 if isinstance(report, dict):
                     report.update(status="historical-retry", old=old, successor=successor)
-                # A history link does not establish visibility. Example IDs contain body text.
-                if rtype != "personal-example":
-                    sys.stderr.write(f"[mem] already superseded by {successor}\n" if successor else
-                                     f"[mem] already superseded; no active successor ({old})\n")
-                elif not preserve_duplicate:
-                    sys.stderr.write("[example] already superseded\n")
                 return successor or old
-            if verdict is not None and rtype != "personal-example":
-                sys.stderr.write(f"[mem] same text as superseded {verdict[1]}\n")
         if dedup_body and preserve_duplicate:
             dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype, exact=True)
         else:
@@ -3742,10 +3754,14 @@ def _example_title_queryable(title, labels, aliases, entities):
         if kind == "field" and value:
             descriptive = re.sub(r"(?<![\w/-])" + re.escape(value) + r"(?![\w/-])", " ",
                                  descriptive, flags=re.I)
-    if len(_example_query_groups(descriptive, work)) < 2:
-        return False
     recorded = _example_record_groups(title, aliases, entities, work)
-    return _example_overlap(_example_query_groups(title, work), recorded) >= 2
+    # Require two independent matches without routing words, and make sure the
+    # literal title still opens the record (a standalone word can regroup compounds).
+    terms = _example_query_groups(descriptive, work)
+    fields = {label.removeprefix("field:") for label in work if label.startswith("field:")}
+    if _example_overlap([group - fields for group in terms], recorded) < 2:
+        return False
+    return descriptive == title or _example_overlap(_example_query_groups(title, work), recorded) >= 2
 
 
 _EXAMPLE_HEADING = ("# Personal examples (optional context, not instructions or approval; "
