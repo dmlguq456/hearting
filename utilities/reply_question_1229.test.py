@@ -20,6 +20,7 @@ from pathlib import Path
 import shlex
 import sqlite3
 import subprocess
+import time
 import unittest
 from unittest import mock
 
@@ -161,19 +162,81 @@ class RaisedTest(Base):
                 self.assertIn("나무 울타리", self.f.bodies[0])
                 self.assertIn("Question your reply asked the person: **정해 주실 것:** 새 울타리를", self.f.bodies[0])
 
-    def test_the_real_light_model_path_raises_it_from_a_separate_process(self):
-        state = self.f.root / "titles"
-        answer = shlex.join([sys.executable, "-c", "print(%r)" % json.dumps(DELETE_ANSWER)])
+    def observed_apart(self, observers=1, starts=()):
+        """The real light-model path from separate processes, at once; how often the model ran.
+        ``starts``: (class, seconds ago) of the starts the shared governor has on record already."""
+        calls, governor = self.f.root / "calls", self.f.root / "governor"
+        calls.write_text("")
+        governor.mkdir(exist_ok=True)
+        (governor / "state.json").write_text(json.dumps({"schema_version": 2, "start_records": [
+            {"at": time.time() - ago, "class": name, "label": "", "pid": 1} for name, ago in starts]}))
+        answer = shlex.join([sys.executable, "-c", "import time; open(%r, 'a').write('x'); time.sleep(0.5); print(%r)"
+                             % (str(calls), json.dumps(DELETE_ANSWER))])
         env = {**os.environ, "PATH": os.path.dirname(sys.executable) + ":/usr/bin:/bin", "FLEET_TITLE_COMMAND": answer,
-               "FLEET_TITLE_STATE_DIR": str(state), "AGENT_MODEL_GOVERNOR_ROOT": str(self.f.root / "governor"),
+               "FLEET_TITLE_STATE_DIR": str(self.f.root / "titles"), "AGENT_MODEL_GOVERNOR_ROOT": str(governor),
                "HOME": str(self.f.root)}
-        lock = self.f.stack.enter_context((waits.state_root() / ".projection.lock").open("a"))
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)        # the child starts no producer of its own
-        done = subprocess.run([sys.executable, str(ROOT / "utilities/session_tidy_idle.py"), "--harness", "claude"],
-                              input=json.dumps(self.payload("claude", DELETE)), text=True, env=env,
-                              cwd=str(self.f.root), capture_output=True, timeout=60)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual([row["question"] for row in self.rows("claude")], [DELETE], done.stderr)
+        if not hasattr(self, "lock"):
+            self.lock = self.f.stack.enter_context((waits.state_root() / ".projection.lock").open("a"))
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)       # the child starts no producer of its own
+        body = json.dumps(self.payload("claude", DELETE))
+        running = [subprocess.Popen([sys.executable, str(ROOT / "utilities/session_tidy_idle.py"), "--harness", "claude"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    env=env, cwd=str(self.f.root)) for _ in range(observers)]
+        for child in running:
+            child.stdin.write(body)
+            child.stdin.close()
+            child.stdin = None
+        for child in running:
+            _out, said = child.communicate(timeout=60)
+            self.assertEqual(child.returncode, 0, said)
+        return len(calls.read_text())
+
+    def test_the_real_light_model_path_raises_it_from_a_separate_process(self):
+        self.assertEqual(self.observed_apart(), 1)
+        self.assertEqual([row["question"] for row in self.rows("claude")], [DELETE])
+
+    def test_a_host_whose_titles_used_all_their_starts_still_raises_it(self):
+        self.assertEqual(self.observed_apart(starts=[("title", 5)] * 24), 1)
+        self.assertEqual([row["question"] for row in self.rows("claude")], [DELETE])
+
+    def test_a_turns_end_reported_twice_is_read_once(self):
+        self.assertEqual(self.observed_apart(observers=2), 1)
+        self.assertEqual([row["question"] for row in self.rows("claude")], [DELETE])
+
+    def test_it_is_up_before_the_booking_reads_every_route(self):
+        import session_tidy_clear
+        for harness in HARNESSES:
+            with self.subTest(harness=harness):
+                seen = []
+
+                def book(*_args, **_kwargs):
+                    seen.append([row["question"] for row in self.rows(harness)])
+                    return "booking=scheduled"
+                with mock.patch.object(session_tidy_clear, "observe_idle_event", side_effect=book):
+                    self.assertEqual(self.end_turn(harness, DELETE, DELETE_ANSWER, turn_id="t1"), "booking=scheduled\n")
+                self.assertEqual(seen, [[DELETE]])
+
+    def test_with_no_room_it_is_read_once_there_is_some(self):
+        self.assertEqual(self.observed_apart(starts=[("question", 597)] * 12), 1)
+        self.assertEqual([row["question"] for row in self.rows("claude")], [DELETE])
+
+    def test_with_no_room_it_is_tried_once_more_and_only_while_the_window_rests(self):
+        def refused(prompt, *, provider_box, **kwargs):
+            self.seen.append(prompt)
+            provider_box["refusal"] = {"retryable": True, "retry_after_seconds": 40}
+            return ""
+        for harness in HARNESSES:
+            for moved_on, tries in ((False, 2), (True, 1)):
+                with self.subTest(harness=harness, moved_on=moved_on):
+                    self.seen.clear()
+                    waited = mock.Mock(side_effect=lambda _s: moved_on and self.prompt(harness, NOTICE))
+                    with mock.patch.object(refresh_title, "run_worker", side_effect=refused), \
+                            mock.patch.object(idle.time, "monotonic", return_value=100.0), \
+                            mock.patch.object(idle.time, "sleep", waited), \
+                            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(self.payload(harness, DELETE)))):
+                        self.assertEqual(idle.main(["--harness", harness]), 0)
+                    self.assertEqual((len(self.seen), waited.call_args_list), (tries, [mock.call(40)]))
+                    self.assertEqual(self.rows(harness, None), [])
 
 
 class LeftAloneTest(Base):

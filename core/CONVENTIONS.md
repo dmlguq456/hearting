@@ -699,10 +699,13 @@ or audio dumps) belongs in `raw_data_dir` (`AGENT_RAW_DATA_DIR`), outside the
 cycle: `<raw_data_root>/<project>/`, from the one top-level line
 `raw_data_root: <absolute path>` in the user's `compute-hosts.yaml`, where
 `<project>` names the directory holding the resolved artifact root. Without a
-visible, writable root outside home, project and source, it is the runtime
+visible, writable root clear of project and source — not home itself or a folder
+holding it; below home, with no dot folder on the way — it is the runtime
 location itself, so checkpoint paths stay unchanged. Below it, checkpoints use
 `experiments/<slug>/runs/<run>/ckpt/` and cycle data `campaigns/<campaign>/<cycle>/<path below artifacts>`; launches create
-and grant only the project folder. A route node's declared output stays at its
+and grant only the project folder; one a launch
+made is removed when that attempt closes, if still empty and no open attempt of
+the project remains. A route node's declared output stays at its
 declared path. Keep reports, tables, figures, summary numbers, configs and
 provenance in artifacts; records point to raw files with their path below
 `raw_data_root`, SHA256 and byte size: the hash is the identity, the path only

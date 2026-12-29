@@ -1672,19 +1672,32 @@ class StartBudgetClassPoolTest(unittest.TestCase):
     def test_each_background_class_has_its_own_pool(self):
         self.assertEqual(
             GOVERNOR.CLASS_START_BUDGETS,
-            {"dispatch": 40, "title": 24, "loop": 4},
+            {"dispatch": 40, "title": 24, "question": 12, "loop": 4},
         )
         with self._uncapped(), tempfile.TemporaryDirectory() as temp_dir:
-            for worker_class in ("loop",):
+            for worker_class in ("loop", "question"):
                 for _ in range(GOVERNOR.CLASS_START_BUDGETS[worker_class]):
                     token = GOVERNOR.acquire(temp_dir, worker_class)
                     GOVERNOR.release(temp_dir, token)
                 with self.assertRaisesRegex(ValueError, "start budget"):
                     GOVERNOR.acquire(temp_dir, worker_class)
-            # Exhausting loop leaves title and dispatch untouched.
+            # Exhausting loop and question leaves title and dispatch untouched.
             for worker_class in ("title", "dispatch"):
                 token = GOVERNOR.acquire(temp_dir, worker_class)
                 GOVERNOR.release(temp_dir, token)
+
+    def test_a_start_asked_for_once_is_refused_while_one_is_on_record(self):
+        long = "panel-question-" + "a" * 200
+        with self._uncapped(), tempfile.TemporaryDirectory() as temp_dir:
+            for label in ("one", long):
+                GOVERNOR.release(temp_dir, GOVERNOR.acquire(temp_dir, "question", label=label, once=True))
+                with self.assertRaisesRegex(ValueError, "already started") as refused:
+                    GOVERNOR.acquire(temp_dir, "question", label=label, once=True)
+                self.assertFalse(hasattr(refused.exception, "refusal"))     # nothing to wait for
+            for more in ({"worker_class": "title", "label": "one", "once": True},
+                         {"worker_class": "question", "label": "two", "once": True},
+                         {"worker_class": "question", "label": "one"}):
+                GOVERNOR.release(temp_dir, GOVERNOR.acquire(temp_dir, **more))
 
     def test_start_budget_env_per_class_and_legacy_dispatch_env(self):
         self.assertEqual(GOVERNOR.start_budget("title"), 24)

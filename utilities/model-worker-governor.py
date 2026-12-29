@@ -121,9 +121,9 @@ def _local_return_proof(root: str | Path, token: str, lease: dict[str, Any]) -> 
 # holds 3-5 dispatch slots; the former cap of 5 made two concurrent standard+
 # cycles structurally impossible and starved the title/loop classes whenever
 # dispatch filled the shared global cap.
-CLASS_LIMITS = {"dispatch": 24, "title": 4, "loop": 2}
+CLASS_LIMITS = {"dispatch": 24, "title": 4, "question": 2, "loop": 2}
 START_WINDOW_SECONDS = 600
-DEFAULT_TOTAL_LIMIT = 30
+DEFAULT_TOTAL_LIMIT = 32
 DEFAULT_START_BUDGET = 40
 # Separate rolling start budgets per class (per START_WINDOW_SECONDS). A cheap
 # background call (title refresh, a loop tick) used to spend the same rolling
@@ -133,7 +133,10 @@ DEFAULT_START_BUDGET = 40
 # CLASS_START_BUDGETS["dispatch"] -- it is the same pool under its old name.
 # Text-only title calls retain a bounded rolling pool after their bootstrap
 # reduction; periodic consumers leave four starts for first/final summaries.
-CLASS_START_BUDGETS = {"dispatch": DEFAULT_START_BUDGET, "title": 24, "loop": 4}
+# `question` reads a finished turn's reply for a question it only wrote (`reply_question.py`).
+# On a busy host the titles had used all 24, and the person's question never came up (12-30);
+# twelve days of real turns needed at most 10 in ten minutes, two at a time.
+CLASS_START_BUDGETS = {"dispatch": DEFAULT_START_BUDGET, "title": 24, "question": 12, "loop": 4}
 # Eight is the same "recent tail" size `status` already uses for
 # `identity_diagnostics` -- enough for an operator to see the last few
 # starts of a class without the receipt growing unbounded.
@@ -716,7 +719,12 @@ def acquire(
     total: int | None = None,
     budget: int | None = None,
     label: str = "",
+    once: bool = False,
 ) -> str:
+    """Admit one worker of this class and return its lease token.
+
+    `once`: refused when a start of this class with this label is already on record in the window,
+    for a caller that two processes may run for the same thing."""
     total, _ = _limits(total, None)
     budget = start_budget(worker_class, budget)
     pid = os.getpid() if pid is None else pid
@@ -729,6 +737,9 @@ def acquire(
     def operation(data: dict[str, Any], now: float) -> str:
         if process_starttime(pid) != starttime:
             raise ValueError("requesting process identity changed")
+        if once and any(record["class"] == worker_class and record["label"] == (label or "")[:START_LABEL_MAX]
+                        for record in data["start_records"]):
+            raise ValueError("model-worker already started for this label")
         _assert_available(root, data, worker_class, total, budget, now=now)
         token = _new_token(data)
         data["leases"][token] = {
