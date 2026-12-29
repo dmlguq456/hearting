@@ -2215,15 +2215,17 @@ def _answering_provider(commands, index):
 
 
 def run_worker(prompt, model=None, timeout=WORKER_TIMEOUT, capacity_held=False, label="",
-               provider_box=None, priority=False, command_options=None):
+               provider_box=None, priority=False, command_options=None, worker_class="title", once=False):
     """Run the title-provider cascade with no shell; all failures degrade to ``''``.
 
     `capacity_held` leaves the title's own per-minute starts to the caller; the shared
     governor still admits every call. `command_options` reach `provider_command`.
+    `worker_class` is the governor share the call is counted in, `once` its one start per label.
 
     When `provider_box` (a dict) is given, the answering provider name is
     recorded under `"provider"` (None when none answered) so the caller can
-    attribute the sidecar source without recomputing the cascade order.
+    attribute the sidecar source without recomputing the cascade order. A start the
+    governor refused leaves its own account of it under `"refusal"`.
     """
     if refresh_disabled():
         return ""
@@ -2275,8 +2277,8 @@ def run_worker(prompt, model=None, timeout=WORKER_TIMEOUT, capacity_held=False, 
         governor_root = (Path(explicit_root).expanduser().resolve(strict=False) if explicit_root
                          else stable_state_root(env) / "model-worker-governor")
         governor_token = governor_module.acquire(
-            governor_root, "title", label=label,
-            budget=governor_module.title_start_budget(priority=priority))
+            governor_root, worker_class, label=label, once=once,
+            budget=governor_module.title_start_budget(priority=priority) if worker_class == "title" else None)
         text, index = run_provider_cascade(commands, timeout=timeout, env=env)
         if provider_box is not None:
             provider_box["provider"] = _answering_provider(commands, index)
@@ -2286,6 +2288,7 @@ def run_worker(prompt, model=None, timeout=WORKER_TIMEOUT, capacity_held=False, 
     except Exception as exc:
         if provider_box is not None:
             provider_box["error"] = (type(exc).__name__ + ": " + str(exc)).replace("\n", " ")[:180]
+            provider_box["refusal"] = getattr(exc, "refusal", None)
         return ""
     finally:
         if governor_token and governor_module:
