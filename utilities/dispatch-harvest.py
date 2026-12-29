@@ -69,7 +69,6 @@ class Surface(NamedTuple):
 
     adapter: str
     runtime_surface: str
-    cleanup_command: str
     resolve_agent_home: Callable[[], Path]
     default_jobs: Callable[[Path], Path]
 
@@ -81,7 +80,6 @@ def resolve_agent_home() -> Path:
 SHARED = Surface(
     adapter="shared",
     runtime_surface="dispatch-harvest",
-    cleanup_command="python3 utilities/worktree-cleanup.py --check --worktree <path>",
     resolve_agent_home=resolve_agent_home,
     default_jobs=lambda agent_home: resolve_dispatch_state_root(agent_home) / "jobs.log",
 )
@@ -104,9 +102,7 @@ def emit_header(args: argparse.Namespace, jobs: Path, matched: int, marked_done:
     print(f"reconciled={getattr(args, 'reconciled', 0)}")
     print(f"failure_detail={int(args.failure_detail)}")
     print("merge_action=unsupported")
-    print("cleanup_action=guarded-separate-step")
-    print(f"cleanup_command={surface.cleanup_command}")
-    print("note=registry-only; merge remains main/orchestrator; apply cleanup only after merge, integrated verification, and push")
+    print("note=registry-only; merge remains main/orchestrator")
 
 
 def matches(args: argparse.Namespace, fields: list[str]) -> bool:

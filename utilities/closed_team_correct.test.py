@@ -446,6 +446,7 @@ class ClosedTeamCorrectTest(unittest.TestCase):
         self.repo.rename(self.base / "moved")
         code, receipt = self.correct()
         self.assertEqual((code, receipt["reason"]), (69, f"worktree-missing:{self.repo}"))
+        self.assertIn("as new work", receipt["next_step"])   # no retry that cannot succeed
         (self.base / "moved").rename(self.repo)
         (R.completion_dir(self.route["route_id"], jobs=self.jobs) / "plan.json").write_text("{}")
         code, receipt = self.correct()

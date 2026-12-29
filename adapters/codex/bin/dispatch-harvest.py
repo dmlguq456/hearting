@@ -40,7 +40,6 @@ def default_runtime_jobs(environ: dict[str, str] | os._Environ[str]) -> Path:
 CODEX = SHARED.Surface(
     adapter="codex",
     runtime_surface="codex-dispatch-harvest",
-    cleanup_command="adapters/codex/bin/preflight.sh worktree-cleanup --check --worktree <path>",
     resolve_agent_home=resolve_agent_home,
     default_jobs=lambda _agent_home: default_runtime_jobs(os.environ),
 )
