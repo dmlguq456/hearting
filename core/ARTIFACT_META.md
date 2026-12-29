@@ -1041,13 +1041,15 @@ before it took copies, it has no Cairn setting of its own; after such an answer
 the command sends nothing more to it. The call runs in a process of its own
 that holds the registration's lock and writes the result in the record. The
 command waits for it as long as for its own Cairn (30 seconds) and then says
-the page is being sent in the background; the process goes on for up to an hour
-(a gigabyte at 0.3 MB/s) and ends with that one copy, so a large file on a slow
-line is never cut off by a command's time and begun again. A connection that
-died ends it within about a minute, and the next `hearting show`, `--status` or
-refresh worker sends it again. With `"laptop_copy": "keep"` a late arrival on
-the laptop (`arrival`) is told the same way. The host's name in the IDs and the
-label is this server's name in `compute-hosts.yaml`.
+the page is being sent in the background; the process goes on as long as bytes
+go, without a time limit, and ends with that one copy, so a large file on a slow
+line is never cut off and begun again. Only a call that stands still is ended: a
+connection that died within about a minute, a copy of which nothing more
+arrives after two minutes, a command there that neither reads nor answers after
+ten. The next `hearting show`, `--status` or refresh worker sends it again.
+With `"laptop_copy": "keep"` a late arrival on the laptop (`arrival`) is told
+the same way. The host's name in the IDs and the label is this server's name in
+`compute-hosts.yaml`.
 `harness config status` reads the file beside `show.json`. An OpenCode v1
 worker sees its own masked XDG folders, not this setting, so a page it hands
 over is not registered.

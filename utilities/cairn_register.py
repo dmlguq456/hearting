@@ -212,8 +212,10 @@ RESULT_LATE_SECONDS = 120.0                 # a shared folder may show a result 
 # Cairn on another registered server (`CairnServer`): the waiting copy as a tar on standard input, one answer line back.
 ARRIVE_COMMAND = 'PATH="$HOME/.local/bin:$PATH"; export PATH; exec hearting run cairn_register __arrive'
 ANSWER = 'hearting-cairn-answer: '
-SENDING_SECONDS = 3600.0                    # one copy's whole ssh call; a gigabyte (MAX_BYTES) fits at 0.3 MB/s
 IDLE_SECONDS = 120                          # the receiving server gives up a copy when nothing more comes for this long
+# A copy's call has no limit of its own while bytes go. It ends once ssh took none and no answer came for this long: the
+# command there stands still behind a live connection. ssh holds about 2 MB on the way, so its tail needs only 4 KB/s.
+STILL_SECONDS = 600
 KEEP_ALIVE = ('-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4')    # a line that died ends the call
 MAX_LISTS = 64 << 20                        # an arriving request or manifest; more is not read
 # Why a call to that server came to nothing, by `peer_servers`' names and words.
@@ -1539,7 +1541,7 @@ class Inbox(Elsewhere):
 
 
 class CairnServer(Elsewhere):
-    """Another registered server whose own Cairn takes this host's waiting copies: one bounded ssh call each.
+    """Another registered server whose own Cairn takes this host's waiting copies: one ssh call each.
 
     The copy goes on standard input as it waits here (request, manifest,
     `reading/`), never a name or word of it on a command line, and that
@@ -1553,11 +1555,14 @@ class CairnServer(Elsewhere):
         super().__init__(setting)
         self.name = setting['cairn_server']
 
-    def ask(self, files: dict[str, Path], rid: str, seconds: float) -> dict:
-        """Hand `files` (their names there, in order) to the server and judge its answer like the command's."""
+    def ask(self, files: dict[str, Path], rid: str, seconds: float | None, moved=lambda: None) -> dict:
+        """Hand `files` (their names there, in order) to the server and judge its answer like the command's.
+
+        `seconds` limits the whole call (None: no limit); `moved` is called for each piece ssh took.
+        """
         peers = _peer_servers()
         reader, writer = os.pipe()
-        packer = threading.Thread(target=_pack, args=(writer, files), daemon=True)
+        packer = threading.Thread(target=_pack, args=(writer, files, moved), daemon=True)
         packer.start()
         try:
             done = peers._hosts_module().remote(peers.servers()[1][self.name], ARRIVE_COMMAND, timeout=seconds, stdin=reader,
@@ -1576,13 +1581,26 @@ class CairnServer(Elsewhere):
         if type(answer.get('exit')) is int:
             return _judge_told(answer['exit'], answer.get('reply'), rid)
         reason = answer.get('reason')
-        return {'state': 'pending', 'reason': reason if reason in WAIT_REASONS else 'server-answer-unreadable'}
+        known = isinstance(reason, str) and reason in WAIT_REASONS
+        return {'state': 'pending', 'reason': reason if known else 'server-answer-unreadable'}
 
 
-def _pack(pipe: int, files: dict[str, Path]) -> None:
+class _Outgoing:
+    """The pipe to ssh, which tells `moved` of each piece it took."""
+
+    def __init__(self, stream, moved):
+        self.stream, self.moved = stream, moved
+
+    def write(self, piece: bytes) -> None:
+        self.stream.write(piece)
+        self.moved()
+
+
+def _pack(pipe: int, files: dict[str, Path], moved) -> None:
     """The files as one tar into `pipe`, a piece at a time; the reader going away ends it."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})     # `send_on`'s is for its main thread, which waits for ssh
     with contextlib.suppress(OSError), os.fdopen(pipe, 'wb') as stream, \
-            tarfile.open(fileobj=stream, mode='w|', bufsize=1 << 20, copybufsize=1 << 20,
+            tarfile.open(fileobj=_Outgoing(stream, moved), mode='w|', bufsize=1 << 20, copybufsize=1 << 20,
                          format=tarfile.PAX_FORMAT) as archive:
         for name, path in files.items():
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as handle:
@@ -2029,8 +2047,8 @@ class Turn:
         That process (`send_on`) makes the one ssh call and settles the record.
         A copy the line does not carry in this command's time is not cut off
         and begun again each time: the process goes on with it after the
-        command, up to SENDING_SECONDS, holding the registration's lock, so
-        nothing sends the same one beside it. It ends with that one copy.
+        command, as long as bytes go (`send_on`), holding the registration's
+        lock, so nothing sends the same one beside it. It ends with that one copy.
         """
         from page_delivery import server_environment    # without what marks a worker's own processes: it outlives one
         store = self.store
@@ -2498,8 +2516,13 @@ def retry_waiting() -> None:
 def send_on(lock: int, state: Path, artifact_id: str, rid: str) -> int:
     """What `Turn._send_over` started: one waiting copy to the server with Cairn, and what it came to in the record.
 
-    It has the registration's lock from the command (`lock`), and lets go of it by ending.
+    It has the registration's lock from the command (`lock`), and lets go of it by ending. The copy takes the time the
+    line needs. Standing still ends it: a dead line by KEEP_ALIVE, no more bytes there by that server's IDLE_SECONDS, a
+    command there that neither reads nor answers by STILL_SECONDS here.
     """
+    def stands_still(*_):
+        raise subprocess.TimeoutExpired('ssh', STILL_SECONDS)      # ssh ends as at a time limit (`remote`)
+
     os.set_inheritable(lock, False)
     turn = Turn(state)
     store = turn.store
@@ -2507,7 +2530,11 @@ def send_on(lock: int, state: Path, artifact_id: str, rid: str) -> int:
     record, copy = store.read(artifact_id, rid), store.copy(rid)
     rows = json.loads(_read_bytes(copy / MANIFEST))['files']
     files = {name: copy / name for name in (REQUEST, MANIFEST, *(f"{READING}/{row['path']}" for row in rows))}
-    turn._settle(record, turn.server.ask(files, rid, SENDING_SECONDS))
+    signal.signal(signal.SIGALRM, stands_still)
+    signal.alarm(STILL_SECONDS)
+    result = turn.server.ask(files, rid, None, lambda: signal.alarm(STILL_SECONDS))
+    signal.alarm(0)
+    turn._settle(record, result)
     return 0
 
 

@@ -3374,6 +3374,8 @@ said = {'off': 'ssh: connect to host %s port 22: Connection timed out\n', 'key':
         'closed': 'u@%s: Permission denied (publickey).\n'}.get(way[0])
 if said:
     sys.stderr.write(said % name); sys.exit(255)
+if way[0] == 'stuck':       # the line is up, and the command there neither reads nor answers
+    time.sleep(60)
 home = os.path.join(base, name)
 env = {'HOME': home, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'SERVERS': base, 'HEARTING_TEST_ISOLATED': '1',
        'CAIRN_WORK_HOME_ALLOW_SYNTHETIC': '1'}
@@ -3381,15 +3383,18 @@ call = subprocess.Popen(['sh', '-c', argv[-1]], env=env, stdin=subprocess.PIPE, 
                         stdout=subprocess.DEVNULL if way[0] in ('cut', 'half') else None)
 if way[0] == 'slow':        # what the line carries takes this many seconds more
     time.sleep(float(way[1]))
-left = int(way[1]) if way[0] == 'half' else None
+left = int(way[1]) if way[0] in ('half', 'still') else None
 try:
     while chunk := os.read(0, 1 << 16 if left is None else min(left, 1 << 16)):
         call.stdin.write(chunk)
+        if way[0] == 'thin':        # so many bytes a second, and never a pause
+            time.sleep(len(chunk) / int(way[1]))
         if left is not None:
             left -= len(chunk)
             if not left:
                 break
-    call.stdin.close()
+    if way[0] != 'still':   # the line is up and carries nothing more
+        call.stdin.close()
 except OSError:
     pass
 code = call.wait()
@@ -3401,6 +3406,8 @@ sys.exit(code)
 SERVER_HEARTING = r"""#!/bin/sh
 was=$(cat "$HOME/hearting-is" 2>/dev/null)
 [ "$was" = silent ] && exit 0
+[ "$was" = odd ] && { echo 'hearting-cairn-answer: {"reason": []}'; exit 0; }
+[ "$was" = hasty ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.IDLE_SECONDS = 1; C.main(['$3'])"
 [ "$was" = without ] && { echo "harness: no utility named $2 under /srv/hearting/utilities" >&2; exit 2; }
 exec "@PYTHON@" "@HERE@/$2.py" "$3"
 """
@@ -3569,6 +3576,7 @@ class ServerTests(ServerSide):
             ('hearting-too-old', too_old, lambda: was.write_text('silent')),
             ('hearting-too-old', too_old, lambda: was.write_text('without')),
             ('no-hearting-there', 'Hearting is not installed there', lambda: hearting.rename(moved)),
+            ('server-answer-unreadable', 'its answer could not be read', lambda: was.write_text('odd')),
             ('server-no-cairn', no_cairn, lambda: (self.there / '.config/hearting/cairn-register.json').unlink()),
             ('server-no-cairn', no_cairn, lambda: self.set_there('{')),
             ('server-no-cairn', no_cairn, lambda: self.set_there(json.dumps(    # it is never sent on to a third
@@ -3643,6 +3651,42 @@ class ServerTests(ServerSide):
         [call] = self.ssh_calls()
         self.assertEqual((set(call['env']) & set(D.WORKER_TAGS), 'HS_TEST_MARKER' in call['env']), (set(), True))
         self.assertEqual((len(self.calls_there()), self.pending(), self.left_there()), (1, [], []))
+
+    def sender_with(self, **limits) -> str:
+        """The code that gives the process sending a copy these limits (one it does not have changes nothing)."""
+        run = f'import sys; sys.path.insert(0, {str(HERE)!r}); import cairn_register as C; ' \
+              + ''.join(f'C.{name} = {value}; ' for name, value in limits.items()) + 'sys.exit(C.main(sys.argv[1:]))'
+        return ('py:real = C.subprocess.Popen\nC.subprocess.Popen = lambda argv, **how: real('
+                f"[argv[0], '-c', {run!r}, *argv[2:]] if '__send' in argv else argv, **how)")
+
+    def test_a_copy_goes_through_at_once_however_long_it_takes_while_bytes_go(self):
+        (self.page_dir / 'figures' / 'bg.png').write_bytes(os.urandom(6 << 20))
+        self.way('thin', str(1 << 20))
+        started = time.monotonic()
+        self.show_page(limit=0.5, disk=self.sender_with(SENDING_SECONDS=3, STILL_SECONDS=5))
+        self.until(lambda: self.rec().get('reason') != 'server-sending', 40)
+        took, record = time.monotonic() - started, self.rec()
+        self.assertEqual((record['state'], record.get('status'), len(self.ssh_calls()), len(self.calls_there())),
+                         ('accepted', 'stored', 1, 1))
+        self.assertGreater(took, 5)     # longer than either limit
+
+    def test_a_copy_that_stands_still_ends_waits_and_lets_go_of_the_lock(self):
+        (self.page_dir / 'figures' / 'bg.png').write_bytes(os.urandom(4 << 20))
+        for way, there, reason in ((('still', str(1 << 20)), 'hasty', 'server-refused-copy'),    # nothing more comes there
+                                   (('stuck',), '', 'server-no-answer')):                         # nothing is taken there
+            with self.subTest(way=way):
+                self.way(*way)
+                (self.there / 'hearting-is').write_text(there)
+                self.show_page(disk=self.sender_with(STILL_SECONDS=2 if way[0] == 'stuck' else 60), limit=20)
+                record = self.rec()
+                self.assertEqual((record['state'], record['reason'], len(self.pending())), ('pending', reason, 1))
+                self.assertEqual((self.calls_there(), self.left_there()), ([], []))
+                store = C.Store(self.show_state(), host='gpu-b', server=self.THERE)
+                with store.hold(record['artifact_id'], record['registration_id']) as held:
+                    self.assertTrue(held)
+        self.way('open')
+        (self.there / 'hearting-is').unlink()
+        self.assertIn('(sequence 1)', self.run_show('--status').stdout)
 
     def test_a_command_starts_no_second_copy_while_one_takes_the_line(self):
         first, second = (self.make_page(self.reports / 'research' / name, name, name) for name in ('first', 'second'))
