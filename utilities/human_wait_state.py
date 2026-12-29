@@ -1228,14 +1228,13 @@ def close_ownerless_message(item_id, closed_by):
 
     The session that holds the question now (``message_holder``; the one that took it on, ``answer_taker``) closes it as
     its own. Anyone closes one nobody can take an answer for: ownerless as the board reads it, its holder proved ended
-    (``_session_liveness_probe``). An unread lineage or an unobserved holder is not ownerless; with
+    (``settled_liveness``). An unread lineage or an unobserved holder is not ownerless; with
     nobody proved live that is its own refusal (``question-owner-unverified``), not an answer about
     whose question it is. ``closed_by`` is kept on the question's record."""
     row = _find_message(item_id) if isinstance(item_id, str) else None
     if not row or row.get("mode") != "message":
         return None
-    from human_gate_observation import _session_liveness_probe
-    liveness = _session_liveness_probe()
+    liveness = settled_liveness()
     try:
         taker = answer_taker(row)
     except OSError:
@@ -1378,10 +1377,58 @@ def message_way(question, *, read_context=None):
     return seat_way(question["session_id"], question["harness"], read_context=read_context)
 
 
+def settled_liveness(liveness=None):
+    """``_session_liveness_probe`` where a session an open question's record names as ended (``_keep_ended``) stays
+    ended until it is seen open again (12-30).
+
+    The proof takes a whole census of its moment, and any Claude still starting up leaves that one short: a window
+    closed for good was ``unknown`` again in 22 of 51 looks, and its question left every panel and took no answer.
+    ``seen`` is each session as it was observed this time."""
+    if liveness is None:
+        from human_gate_observation import _session_liveness_probe
+        liveness = _session_liveness_probe()
+    kept = None
+
+    def look(harness, session_id):
+        nonlocal kept
+        state = look.seen[harness, session_id] = liveness(harness, session_id)
+        if state != "unknown":
+            return state
+        if kept is None:
+            kept = {tuple(pair) for signal in read_signals() for pair in signal.get("ended_sessions") or ()}
+        return "ended" if (harness, session_id) in kept else state
+    look.seen = {}
+    return look
+
+
+def _keep_ended(seen):
+    """Name on each open question's record which sessions it belonged to were proved ended (``seen``:
+    ``settled_liveness``), and take off one seen open again. Written only when that changes; one that could not be
+    written is by the next pass that proves it."""
+    import session_tidy as tidy
+    for signal in read_signals():
+        kept = {tuple(pair) for pair in signal.get("ended_sessions") or ()}
+        if (signal.get("mode") != "message"
+                or not kept and seen.get((signal["harness"], signal["session_id"])) != "ended"):
+            continue
+        try:
+            ended = {pair for pair in message_way(signal) or kept
+                     if seen.get(pair) == "ended" or pair in kept and seen.get(pair) != "live"}
+            if ended == kept:
+                continue
+            with tidy.seat_lock(signal["seat_key"], wait=1.0):       # (the pass does not wait for a busy seat)
+                current = _read(_signal_path(signal))
+                if current and current.get("id") == signal["id"] and current.get("lifecycle") == "open":
+                    _write_message({**current, "ended_sessions": sorted(map(list, ended))})
+        except (OSError, ValueError, TypeError, RuntimeError):
+            continue
+
+
 def message_holder(question, *, read_context=None, liveness=None):
     """``(harness, session id)`` this question belongs to now, or None as ``message_way``: the session that asked it
     until that one is proved ended (``dispatch_seat_handover.session_successor``)."""
     from dispatch_seat_handover import session_successor
+    liveness = liveness or settled_liveness()
     try:
         sid, harness = session_successor(question["session_id"], harness=question["harness"], after_end=True,
                                          read_context=read_context, liveness=liveness)
@@ -1399,8 +1446,7 @@ def seen_from_no_window(envelope):
     if (envelope.get("state") != "open" or not isinstance(native, dict)
             or native.get("transport") != "hearting-message-answer"):
         return envelope
-    from human_gate_observation import _session_liveness_probe
-    liveness = _session_liveness_probe()
+    liveness = settled_liveness()
     holder = message_holder(envelope, liveness=liveness)
     if holder is None or liveness(*holder) != "ended":
         return envelope
@@ -1936,8 +1982,7 @@ def _submit_message(envelope, portable, action_id, *, answer_attachment=None, re
         return _selected_invalid_response(envelope, error)
     if taken_by is not None:
         # Only a closed window's question is taken on; one opened again meanwhile has its question back.
-        from human_gate_observation import _session_liveness_probe
-        liveness = _session_liveness_probe()
+        liveness = settled_liveness()
         holder = message_holder(envelope, liveness=liveness)
         observed = liveness(*holder) if holder else "unknown"
         if observed != "ended":
@@ -7040,14 +7085,20 @@ def _answer_waits(jobs_paths):
     landed during the read) fails the whole pass with
     `lineage-observation-changed`; observe once more, in place, so registered
     questions do not vanish for a pass. A second such failure, and every other
-    failure, propagates exactly as before."""
+    failure, propagates exactly as before.
+
+    The sessions it proved ended are named on their open questions before the board is published (``_keep_ended``):
+    a question it puts on every open window's panel can then be answered there."""
     import human_gate_observation
+    liveness = settled_liveness()
     try:
-        return human_gate_observation.read_answer_waits(jobs_paths=jobs_paths)
+        result = human_gate_observation.read_answer_waits(jobs_paths=jobs_paths, owner_liveness=liveness)
     except OSError as exc:
         if str(exc) != "lineage-observation-changed":
             raise
-        return human_gate_observation.read_answer_waits(jobs_paths=jobs_paths)
+        result = human_gate_observation.read_answer_waits(jobs_paths=jobs_paths, owner_liveness=liveness)
+    _keep_ended(liveness.seen)
+    return result
 
 
 def _refresh_cache() -> bool:

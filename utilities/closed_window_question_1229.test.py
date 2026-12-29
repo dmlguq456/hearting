@@ -529,6 +529,47 @@ class ClosedWindowQuestionTest(unittest.TestCase):
             self.f.consume(signal, sent["text"])
             self.assertEqual(self.source(signal)["lifecycle"], "answered")
 
+    def test_an_end_once_told_stays_told_until_the_window_is_open_again(self):
+        """12-30, v4.187.0 in real windows: another Claude starting up left the next census short, the end was not told
+        any more, and the question took no answer and left every panel."""
+        for asked, took in zip(HARNESSES, ("codex", "opencode", "claude")):
+            with self.fresh(asked=asked, took=took):
+                signal = self.ask(asked)
+                self.over.add("A")
+                self.look_again()
+                self.unsure.add("A")
+                (row,) = self.board(took, "B")
+                for _pass in range(2):
+                    self.look_again()
+                    self.assertEqual((self.shown(took, "B"), self.shown("claude", "C")), ([signal["id"]],) * 2)
+                self.assertEqual(self.board(took, "B")[0]["revision"], row["revision"], "the same question as shown")
+                self.assertTrue(self.answer(took, "B", signal)["ok"])
+                self.look_again()
+                calls, sent = self.carry(signal, to=(took, "B"))
+                self.assertEqual((len(calls), self.transfers()), (1, [(took, "B")]))
+                self.f.consume(dict(signal, harness=took), sent["text"], sid="B")
+                self.assertEqual(self.source(signal)["completion"]["answer"], CHOICES[0])
+        with self.fresh(case="open again"):
+            signal = self.ask()
+            self.over.add("A")
+            self.look_again()
+            self.over.clear()
+            self.look_again()
+            self.unsure.add("A")
+            self.look_again()
+            self.assertEqual((self.shown("claude", "A"), self.board("codex", "B")), ([signal["id"]], []))
+        with self.fresh(case="its seat went on"):
+            signal = self.ask()
+            handover.record_retire_handover("A", "claude", "S", "codex", jobs=self.f.jobs,
+                successor_seat=tidy.Seat("pane", "seat-of-S", "fixture:S"))
+            self.over.add("A")
+            self.look_again()
+            self.unsure.add("A")
+            self.look_again()
+            self.assertEqual((self.shown("codex", "S"), self.board("claude", "A")), ([signal["id"]], []))
+            self.assertTrue(self.answer("codex", "S", signal)["ok"])
+            self.assertEqual((len(self.carry(signal, to=("codex", "S"))[0]), self.transfers()), (1, [("codex", "S")]))
+
     def test_an_answer_already_given_stays_with_the_window_that_gave_it(self):
         with self.fresh():
             signal = self.ask()
