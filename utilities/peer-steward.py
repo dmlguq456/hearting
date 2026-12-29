@@ -8426,8 +8426,12 @@ def _runner_duties(store, duties=None):
 
 
 def _reconcile_external_obligations(store, *, service_current=None, snapshot=None,
-                                    settlement_context=None, handled=frozenset()):
-    """Reconnect independent recovery owners from the existing lifecycle callback."""
+                                    settlement_context=None, handled=frozenset(),
+                                    between_steps=None):
+    """Reconnect independent recovery owners from the existing lifecycle callback.
+
+    ``between_steps`` runs after each step and between the slices of the owner
+    settlement (see ``ensure_observers``)."""
     watches = None if snapshot is None else snapshot.get("watches")
     try:
         if snapshot is None:
@@ -8445,6 +8449,8 @@ def _reconcile_external_obligations(store, *, service_current=None, snapshot=Non
                 _ensure_watch_observers(service_current=service_current, entries=watches)
         except Exception:
             pass
+        if between_steps is not None:
+            between_steps()
     for duty in store.list(states={"complete"}, kinds={"retire"},
                            cached_terminal=True):
         if duty.get("id") in handled:
@@ -8453,6 +8459,8 @@ def _reconcile_external_obligations(store, *, service_current=None, snapshot=Non
             _resume_retire_obligation(duty, store)
         except Exception:
             pass
+        if between_steps is not None:
+            between_steps()
     try:
         needs_batch = snapshot is not None or bool(service_current) or dispatch_batch_obligations.has_unowned_work()
     except Exception:
@@ -8465,7 +8473,8 @@ def _reconcile_external_obligations(store, *, service_current=None, snapshot=Non
                 dispatch_batch_obligations.ensure_observers(
                     service_current=service_current,
                     observer_snapshot=snapshot.get("batches"),
-                    settlement_context=settlement_context)
+                    settlement_context=settlement_context,
+                    between_steps=between_steps)
         except Exception:
             pass
 
@@ -9890,6 +9899,39 @@ def cmd_obligation_runner(args):
         except Exception:
             pass
 
+    def new_notice_courier(handled, generation):
+        """A call that hands over the notices accepted since ``generation`` was read.
+
+        ``handled`` are the ids the caller runs itself; the ones handed over join them."""
+        def deliver_new_notices():
+            # One local stat per old duty: a notice accepted while old duties
+            # (role checks, batch proofs on shared artifact roots) run goes to
+            # its courier now, not after the rest of this pass.
+            nonlocal generation
+            current = _active_index_generation(store)
+            if current is None or current == generation:
+                return
+            generation = current
+            try:
+                store.end_read_pass()
+                try:
+                    fresh = [duty for duty in store.list(
+                                 kinds={"session-notice", "run-notice"}, fast_active_only=True)
+                             if duty["id"] not in handled]
+                finally:
+                    store.begin_read_pass()
+                if not fresh:
+                    return
+                handled.update(duty["id"] for duty in fresh)
+                _reconcile_obligations(
+                    store, fresh, read_context=PeerReadContext(registry_append_only=True),
+                    retry_state=duty_retry_state, notice_selection=notice_selection,
+                    runner_incarnation=runner_incarnation)
+            except Exception:  # noqa: BLE001 - the next pass reads everything again
+                pass
+
+        return deliver_new_notices
+
     def answer_wake(passed, since):
         """Run what a wake can be about, so that the rest it interrupted can go on.
 
@@ -9897,11 +9939,14 @@ def cmd_obligation_runner(args):
         store.begin_read_pass()
         try:
             read_context = PeerReadContext(registry_append_only=True)
+            generation = _active_index_generation(store)
             woken = _woken_duties(store, passed, since, read_context)
             if woken:
                 _reconcile_obligations(
                     store, woken, read_context=read_context, retry_state=duty_retry_state,
-                    notice_selection=notice_selection, runner_incarnation=runner_incarnation)
+                    notice_selection=notice_selection, runner_incarnation=runner_incarnation,
+                    between_duties=new_notice_courier(
+                        {duty["id"] for duty in woken}, generation))
         except Exception:  # noqa: BLE001 - the next pass reads everything again
             pass
         finally:
@@ -9933,6 +9978,8 @@ def cmd_obligation_runner(args):
         # work its own read pass before any cold/legacy discovery or role scan;
         # a fast-only snapshot must never suppress the later full recovery read.
         store.begin_read_pass()
+        # Read before any listing of this pass: a notice accepted after one is new.
+        generation = _active_index_generation(store)
         try:
             accepted_notices = store.list(
                 kinds={"session-notice", "run-notice"}, fast_active_only=True)
@@ -9944,17 +9991,19 @@ def cmd_obligation_runner(args):
                     runner_incarnation=runner_incarnation)
         finally:
             store.end_read_pass()
-        accepted_notice_ids = {duty["id"] for duty in accepted_notices}
+        passed = {duty["id"] for duty in accepted_notices}
+        deliver_new_notices = new_notice_courier(passed, generation)
         if recover_steward_roles:
             try:
                 _steward_check_module().reconcile_all(store)
             except Exception:
                 pass
             recover_steward_roles = False
+            deliver_new_notices()
         store.begin_read_pass()
         read_context = PeerReadContext(registry_append_only=True)
         notice_discovery_observed = _discover_session_notice_duties(store, read_context=read_context)
-        duties = [duty for duty in store.list() if duty["id"] not in accepted_notice_ids]
+        duties = [duty for duty in store.list() if duty["id"] not in passed]
         if (terminal_handoff_scan
                 and any((duty.get("intent") or {}).get("kind") == "retire"
                          for duty in duties)):
@@ -9965,34 +10014,8 @@ def cmd_obligation_runner(args):
             if replay_key not in _HANDOFF_ACCEPTANCE_REPLAYED:
                 duties.append(duty)
         duties = _runner_duties(store, duties)
-        passed = accepted_notice_ids | {duty["id"] for duty in duties}
+        passed.update(duty["id"] for duty in duties)
         observation_context = ObservationContext()
-        handled_notice_ids = set(accepted_notice_ids)
-        active_generation = [_active_index_generation(store)]
-
-        def deliver_new_notices():
-            # One local stat per old duty: a notice accepted while old duties
-            # (role checks, batch proofs on shared artifact roots) run goes to
-            # its courier now, not after the rest of this pass.
-            current = _active_index_generation(store)
-            if current is None or current == active_generation[0]:
-                return
-            active_generation[0] = current
-            store.end_read_pass()
-            try:
-                fresh = [duty for duty in store.list(
-                             kinds={"session-notice", "run-notice"}, fast_active_only=True)
-                         if duty["id"] not in handled_notice_ids]
-            finally:
-                store.begin_read_pass()
-            if not fresh:
-                return
-            handled_notice_ids.update(duty["id"] for duty in fresh)
-            _reconcile_obligations(
-                store, fresh, read_context=PeerReadContext(registry_append_only=True),
-                retry_state=duty_retry_state, notice_selection=notice_selection,
-                runner_incarnation=runner_incarnation)
-
         # One lineage observation serves every duty of this pass (each registered duty otherwise
         # re-stats every seat ledger). A seat handed over meanwhile is seen by the next pass; the
         # checks right before a send read lineage without this context.
@@ -10015,12 +10038,16 @@ def cmd_obligation_runner(args):
                 # fresh context under the same lock.
                 settlement_context = _runner_settlement_context(store)
                 start_readiness_worker()
+        # The steps that end a pass take seconds; a notice accepted meanwhile goes to
+        # its courier between them (and between the slices of the owner settlement).
         external_snapshot = _external_obligation_snapshot()
+        deliver_new_notices()
         with _shared_revision_pass():
             _reconcile_external_obligations(
                 store, service_current=service_current, snapshot=external_snapshot,
                 settlement_context=settlement_context,
-                handled=ran_retires)
+                handled=ran_retires, between_steps=deliver_new_notices)
+        deliver_new_notices()
         _release_freed_memory(min_interval=0.0)
         with contextlib.suppress(Exception):
             settlement_context.checkpoint_settled_proofs(min_interval=0.0)
@@ -10028,7 +10055,9 @@ def cmd_obligation_runner(args):
             store.prune_terminal_obligations(time_budget=0.1)
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
             pass
+        deliver_new_notices()
         publish_watches(external_snapshot)
+        deliver_new_notices()
         # Global cleanup and derived-observation publishing run on every pass
         # after its delivery work. Each duty keeps its own due check and the
         # shared maintenance budget, so a quiet pass costs only a small state
@@ -10037,6 +10066,7 @@ def cmd_obligation_runner(args):
             _runner_maintenance_pass(store)
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
             pass
+        deliver_new_notices()
         current_duties = store.list()
         external_signature = _external_obligation_signature(external_snapshot)
         owner_scan = getattr(settlement_context, "owner_scan_unfinished", None)

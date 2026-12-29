@@ -2564,6 +2564,153 @@ class ObligationStoreTest(unittest.TestCase):
         self.assertEqual(order, ["steward-check-0", "notice-check", "steward-check-1",
                                  "notice-check", "steward-check-2", "notice-check"])
 
+    def _runner_pass_with_notices(self, plant, *, woken=()):
+        """One real runner pass over ten finished owners; what it did, in order.
+
+        A notice is accepted by another process while each step named in ``plant`` runs.
+        ``woken`` are duties another process adds, with a wake, once the pass rests.
+        The proofs cost 0.6 s of a fake clock, so a slice of the settlement holds two and
+        the pass's five seconds nine. Reading, sending and native steps are replaced."""
+        from types import SimpleNamespace
+        import dispatch_registry_cache
+        import dispatch_supervision
+        from dispatch_terminal_commit import CompletionState
+
+        class PassEnded(Exception):
+            pass
+
+        recent = time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime(time.time() - 86400))
+        self.jobs.write_text("".join(
+            f"{recent}\tdone\t/repo\t/wt\towner\t" + ",".join((
+                "attempt_schema_version=2", "dispatch_depth=1", "worker_type=owner",
+                "launch_started=1", "supervisor_lease=flock-v1",
+                "supervisor_lease_file=/fixture/owner.lease", "log_file=/fixture/owner.log",
+                f"attempt_id=att-{number}", "workflow_completion=runtime-v1",
+                "note=completed-supervisor")) + "\n" for number in range(10)), encoding="utf-8")
+        dispatch_registry_cache.clear_cache()
+        self.addCleanup(dispatch_registry_cache.clear_cache)
+        evidence = self.root / "terminal-evidence.json"
+        evidence.write_text("sealed", encoding="utf-8")
+        now, events = [0.0], []
+
+        def step(name, result=None):
+            events.append(name)
+            if name in plant:
+                plant.remove(name)
+                obligations.ObligationStore(self.root).create(
+                    "notice-during-" + name, "run-notice", {"key": name}, {"ref": name})
+            return result
+
+        def prove(_jobs, _status, metadata):
+            now[0] += 0.6
+            return step(metadata["attempt_id"], CompletionState("complete"))
+
+        def hand_over(duties, store, **_kwargs):
+            for duty in duties:
+                events.append(duty["id"])
+                store.update(duty["id"], state="complete")
+
+        def settlement_context(_store):
+            context = batch_obligations.OwnerSettlementReadContext()
+            context._dependency_watcher_fallback = True
+            context._clock = lambda: now[0]
+            context.limit_owner_scan(batch_obligations.RUNNER_OWNER_SCAN_BUDGET_S)
+            return context
+
+        store = obligations.ObligationStore(self.root)
+        store.create("old-duty", "steward-check", {"key": "old"}, {})
+        real_duties = peer_steward._runner_duties
+        checker = mock.Mock()
+        checker.advance.side_effect = lambda duty, _store, **_k: step(duty["id"])
+        checker.reconcile_all.side_effect = lambda *_a: step("steward-roles")
+        wakes = [woken] if woken else []
+
+        def rest(fds, *_args):
+            if not wakes:
+                raise PassEnded
+            for duty_id in wakes.pop():
+                store.create(duty_id, "steward-check", {"key": duty_id}, {})
+            return fds, [], []
+
+        snapshot = {"watch_root": self.root, "watches": (), "jobs_stamps": {},
+                    "batches": {"signature": ()}}
+        with (store.root / obligations.RUNNER_LOCK_NAME).open("w") as lock, \
+                contextlib.ExitStack() as stack:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for patch in (
+                mock.patch.object(peer_steward, "_runner_readiness_loop"),
+                mock.patch.object(peer_steward, "_runner_settlement_context",
+                                  side_effect=settlement_context),
+                mock.patch.object(peer_steward, "_steward_check_module", return_value=checker),
+                mock.patch.object(peer_steward, "_steward_relation_pass",
+                                  side_effect=contextlib.nullcontext),
+                mock.patch.object(peer_steward, "_round_end_observation", return_value=None),
+                mock.patch.object(peer_steward, "_discover_session_notice_duties",
+                                  return_value=True),
+                mock.patch.object(peer_steward, "_runner_duties", side_effect=lambda *a: (
+                    step("selected"), real_duties(*a))[1]),
+                mock.patch.object(peer_steward, "_publish_run_states"),
+                mock.patch.object(peer_steward, "_resume_session_notice_obligations",
+                                  side_effect=hand_over),
+                mock.patch.object(peer_steward, "_external_obligation_snapshot",
+                                  side_effect=lambda: step("external-snapshot", snapshot)),
+                mock.patch.object(peer_steward, "_watch_reconciliation_needed",
+                                  return_value=False),
+                mock.patch.object(peer_steward, "_publish_watch_readiness",
+                                  side_effect=lambda *a, **k: step("publish-watches")),
+                mock.patch.object(peer_steward, "_runner_maintenance_pass",
+                                  side_effect=lambda *_a: step("maintenance")),
+                mock.patch.object(peer_steward, "_runner_readiness_fds", return_value=[]),
+                mock.patch.object(peer_steward, "_pass_native_sessions", return_value=()),
+                mock.patch.object(peer_steward, "_watch_root", return_value=self.root),
+                # The runner opens its wake input only as the process it is started as.
+                mock.patch.object(peer_steward, "__name__", "__main__"),
+                mock.patch.object(peer_steward.select, "select", side_effect=rest),
+                mock.patch.object(batch_obligations, "_jobs_paths", return_value=[self.jobs]),
+                mock.patch.object(batch_obligations, "_owner_settlement_dependency_paths",
+                                  return_value=(evidence,)),
+                mock.patch.object(dispatch_supervision, "update_open_attempt_stall_observations",
+                                  side_effect=lambda *_a: step("stall")),
+                mock.patch("dispatch_terminal_commit.owner_completion_state", side_effect=prove),
+                mock.patch("dispatch_completion_join.materialize_after_terminal_close"),
+                split_patch("dispatch_contract.supervisor_lease_is_held", return_value=False),
+            ):
+                stack.enter_context(patch)
+            with self.assertRaises(PassEnded):
+                peer_steward.cmd_obligation_runner(SimpleNamespace(
+                    state_root=self.root, lock_fd=lock.fileno(), service_current=None))
+        return events
+
+    def test_a_notice_accepted_during_the_settlement_goes_before_its_next_slice(self):
+        """An answer a person just gave waited for the whole five seconds of proofs."""
+        events = self._runner_pass_with_notices({"att-2"})
+        owners = [event for event in events if event.startswith("att-")]
+        self.assertEqual(owners, [f"att-{number}" for number in range(9)],
+                         "the pass proves what its budget admits, each owner once")
+        self.assertEqual(events[events.index("att-2"):][:4],
+                         ["att-2", "att-3", "notice-during-att-2", "att-4"])
+
+    def test_a_notice_accepted_during_a_step_of_the_pass_goes_before_the_next_step(self):
+        steps = ["steward-roles", "old-duty", "external-snapshot", "stall", "publish-watches",
+                 "maintenance"]
+        events = self._runner_pass_with_notices(set(steps))
+        for name in steps:
+            with self.subTest(step=name):
+                self.assertEqual(events[events.index(name) + 1:][:1], ["notice-during-" + name])
+                self.assertEqual(events.count("notice-during-" + name), 1)
+
+    def test_a_notice_accepted_while_a_wake_is_answered_goes_before_its_next_duty(self):
+        woken = ("woken-1", "woken-2")
+        events = self._runner_pass_with_notices(set(woken), woken=woken)
+        for name in woken:
+            self.assertEqual(events[events.index(name) + 1:][:1], ["notice-during-" + name])
+
+    def test_a_notice_accepted_while_a_pass_selects_its_duties_goes_in_that_pass(self):
+        """It is in no list of the pass, and nothing after it need change the active index."""
+        events = self._runner_pass_with_notices({"selected"})
+        self.assertEqual(events[:4], ["steward-roles", "selected", "old-duty",
+                                      "notice-during-selected"])
+
     def test_gone_recipient_terminal_backlog_does_not_starve_a_fresh_notice(self):
         """2026-11-11: terminal notices for gone sessions held a question answer forever.
 

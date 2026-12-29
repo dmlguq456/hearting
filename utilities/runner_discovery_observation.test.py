@@ -105,7 +105,7 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
         prepared_messages = []
         # A notice accepted between duties is handed over in the same pass on a
         # fresh read pass of its own (never the running pass's snapshot).
-        mid_pass_refreshes, reconcile_depth = [], [0]
+        mid_pass_refreshes = []
         watch_calls, batch_calls, external_passes, read_contexts = [], [], [], []
         started = threading.Event()
         real_read, real_stat, real_lstat, real_iterdir = tidy.read_bytes, Path.stat, Path.lstat, Path.iterdir
@@ -172,7 +172,8 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
             real_begin(current)
             if threading.current_thread() is main_thread:
                 ordinary_passes.append(current._active_list_context)
-                if reconcile_depth[0]:
+                # A notice handover, between two duties or two steps of the pass's end.
+                if sys._getframe(1).f_code.co_name == "deliver_new_notices":
                     mid_pass_refreshes.append(current._active_list_context)
 
         def discover(current, **kwargs):
@@ -209,11 +210,7 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
 
         def reconcile(current, duties, **kwargs):
             read_contexts.append(kwargs["read_context"])
-            reconcile_depth[0] += 1
-            try:
-                return real_reconcile(current, duties, **kwargs)
-            finally:
-                reconcile_depth[0] -= 1
+            return real_reconcile(current, duties, **kwargs)
 
         def snapshot():
             self.assertTrue(started.wait(3), "existing readiness worker started")
