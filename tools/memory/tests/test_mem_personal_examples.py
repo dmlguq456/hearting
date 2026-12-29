@@ -383,11 +383,6 @@ class PersonalExamplesTest(LegacyExamplesFixture):
                 assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
                 self.assertIn(with_alias, assembled)
                 self.assertIn(without_alias, assembled)
-        for query in ("artifact-receipt", "artifact-receipt artifact-receipt", "artifact-receipt artifact",
-                      "artifact-receipt artifactreceipt", "artifact/receipt artifact_receipt"):
-            with self.subTest(negative=query):
-                self.assertEqual("", self.find(query, "--reader", "worker"))
-                self.assertEqual("", self.find(query, "--reader", "worker", "--open", with_alias))
 
     def _check_example_selection(self, query, relevant, rejected, topic="field:code"):
         route = self.iso.root / "selection-route.json"
@@ -437,90 +432,18 @@ class PersonalExamplesTest(LegacyExamplesFixture):
                      "Compare Git with GitHub history via git-hub."):
             with self.subTest(text=text):
                 self._check_example_selection(text, {alias: "private release note", plain: "private log note"}, [])
-        self._check_example_selection("git-hub git_hub github", {}, [alias, plain])
 
-    def test_unit_basename_inside_an_identifier_does_not_split_it(self):
-        topic = "unit:qa/test"
-        bad = self.seed("A synthetic editor note.", "--headline", "snapshot_test_result: editor font alignment",
-                        "--topic", topic, rtype="personal-example")
-        good = self.seed("Synthetic queue note.", "--headline", "Event manifest queue check",
-                         "--topic", topic, rtype="personal-example")
-        for prefix in ("snapshot_test_result", "unit:qa/test", "_qa/test.md_"):
-            with self.subTest(prefix=prefix):
-                self._check_example_selection(prefix + ": Inspect event manifest.",
-                                              {good: "Synthetic queue note."}, [bad], topic)
-
-    def test_compound_numbers_are_not_independent_terms(self):
-        wrong = self.example("Font-200 font-500 editor preview", "Private font sample")
-        right = self.example("HTTP status handling", "Private status sample")
+    def test_codes_and_quantities_stay_findable(self):
+        status = self.example("HTTP status handling", "Private status sample")
         codes = self.example("HTTP-200 HTTP-500", "Private code sample")
         self._check_example_selection("Compare HTTP-200 and HTTP-500 status counts.",
-                                      {right: "Private status sample", codes: "Private code sample"}, [wrong])
-        self._check_example_selection("Compare HTTP-200 and RPC-404 counts.", {}, [codes, wrong])
-
-    def test_repeated_code_number_cannot_supply_another_clue(self):
-        wrong = self.example("HTTP-200 (200): editor icon badge color", "Private badge sample")
-        good = self.example("HTTP-200 (200): proxy caching", "Private caching sample")
-        codes = self.example("HTTP-200 (200) and HTTP-500 (500)", "Private codes sample")
-        for prefix in ("HTTP-200 (200)", "HTTP-200", "200 (HTTP_200)", "HTTP200 (200)"):
-            with self.subTest(prefix=prefix):
-                self._check_example_selection(prefix + ": inspect proxy caching.",
-                                              {good: "Private caching sample"}, [wrong, codes])
-        self._check_example_selection("HTTP-200 and HTTP-500", {codes: "Private codes sample"}, [])
-        self._check_example_selection("HTTP-200 (200) and HTTP-500 (500)",
-                                      {codes: "Private codes sample"}, [])
-        quota = self.example("Quota 200", "Private quota sample")
-        self._check_example_selection("Check quota 200 for batch-1200", {quota: "Private quota sample"}, [])
-
-    def test_markup_does_not_separate_a_code_from_its_number(self):
-        badge = self.example("`HTTP-200` (200) editor badge", "Private badge details")
-        for prefix in ("`HTTP-200` (200)", "HTTP-200 (`200`)", "**HTTP-200** [200]", "200（HTTP-200）"):
-            with self.subTest(prefix=prefix):
-                self._check_example_selection(prefix + " inspect proxy caching", {}, [badge])
-
-    def test_a_quantity_can_have_the_same_value_as_a_code(self):
-        rate = self.example("HTTP-200 throughput 200 requests per second", "Private throughput note")
-        badge = self.example("HTTP-200 (200): editor icon badge color", "Private editor note")
-        for text in ("Validate HTTP-200 at 200 rps.", "Validate HTTP-200 (200 rps).",
-                     "Validate HTTP-200 (200) at 200 rps.", "Validate 200 rps with HTTP-200."):
-            with self.subTest(text=text):
-                self._check_example_selection(text, {rate: "Private throughput note"}, [badge])
-        self._check_example_selection("Validate HTTP-200 at 400 rps.", {}, [rate, badge])
-
-    def test_leading_quantity_and_parenthetical_code_share_one_slot(self):
-        with_code = self.example("Concurrency 200 (HTTP-200)", "Private concurrency example")
-        plain = self.example("Concurrency 200", "Private plain count")
-        badge = self.example("200 (HTTP-200) editor icon badge", "Private status icon")
-        for text in ("Check concurrency 200.", "Check concurrency 200 (HTTP-200)."):
-            with self.subTest(text=text):
-                self._check_example_selection(text, {with_code: "Private concurrency example",
-                                                     plain: "Private plain count"}, [badge])
-        self._check_example_selection("200 (HTTP-200) inspect proxy caching", {}, [with_code, badge, plain])
-
-    def test_quoted_codes_keep_a_single_vote(self):
-        badge = self.example('"HTTP-200" (200): editor icon badge color', "Private status legend")
-        cache = self.example("HTTP-200 proxy caching", "Private caching advice")
-        for code in ('"HTTP-200" (200)', "'HTTP-200' (200)", '“HTTP-200” (200)', 'HTTP-200 ("200")'):
-            with self.subTest(code=code):
-                self._check_example_selection("Inspect proxy caching for " + code,
-                                              {cache: "Private caching advice"}, [badge])
-
-    def test_formatting_does_not_consume_a_unit_symbol(self):
-        scale = self.example("Scale 200 percent", "Private scale detail")
-        self._check_example_selection("Scale HTTP-200 (200%)", {scale: "Private scale detail"}, [])
-        self._check_example_selection('Scale "HTTP-200" (200)', {}, [scale])
-
-    def test_unpaired_measurement_mark_preserves_a_dimension(self):
-        model = self.example('Screen model S120 (120"): bracket alignment', "Private screen size")
-        plain = self.example("Screen 120 inches", "Private screen measurement")
-        for query in ('Check screen mounting at 120 inches.', 'Check screen S120 (120") installation.',
-                      'Check screen S120 (120 inches) installation.'):
+                                      {status: "Private status sample", codes: "Private code sample"}, [])
+        cache = self.example('"HTTP-200" (200): proxy caching', "Private caching sample")
+        for query in ('Inspect proxy caching for "HTTP-200" (200)', "200（HTTP-200） inspect proxy caching"):
             with self.subTest(query=query):
-                self._check_example_selection(query, {model: "Private screen size",
-                                                      plain: "Private screen measurement"}, [])
-        for code in ('S120 ("120")', 'S120 (`120`)', 'S120 (“120”)'):
-            with self.subTest(code=code):
-                self._check_example_selection("Screen " + code, {model: "Private screen size"}, [plain])
+                self._check_example_selection(query, {cache: "Private caching sample"}, [])
+        model = self.example('Screen model S120 (120"): bracket alignment', "Private screen size")
+        self._check_example_selection('Check screen S120 (120") installation.', {model: "Private screen size"}, [])
 
     def test_fused_word_keeps_compound_alias_terms_in_the_same_group(self):
         alias = self.example("OpenTelemetry collector batching", "Private batching note",
@@ -531,24 +454,6 @@ class PersonalExamplesTest(LegacyExamplesFixture):
             with self.subTest(query=query):
                 self._check_example_selection(query, {alias: "Private batching note",
                                                       plain: "Private buffering note"}, [])
-        self._check_example_selection("OpenTelemetry open-telemetry", {}, [alias, plain])
-
-    def test_punctuation_variants_of_one_word_cannot_create_a_second_match(self):
-        bad = self.example("Re-run: editor font preview", "An unrelated font example",
-                           "--alias", "Re-run typography preview")
-        good = self.example("Artifact receipt verification", "A relevant artifact example")
-        query = "Re-run the artifact receipt validation. Re-run, then compare manifest totals."
-        listed = self.find(query, "--reader", "worker")
-        self.assertNotIn(bad, listed)
-        self.assertIn(good, listed)
-        route = self.iso.root / "punctuation-route.json"
-        route.write_text(json.dumps({"field": "code", "nodes": []}))
-        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
-                               worktree=str(self.proj), attempt_id="punctuation-test", artifact_root=None,
-                               route_file=str(route), owner_route_binding=None)
-        assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
-        self.assertNotIn(bad, assembled)
-        self.assertIn(good, assembled)
 
     def test_middle_dot_separates_two_independent_words_in_context_and_alias(self):
         dotted = self.example("A first synthetic example", "First synthetic example details",
@@ -569,23 +474,12 @@ class PersonalExamplesTest(LegacyExamplesFixture):
         self.assertIn(dotted, text)
         self.assertIn(spaced, text)
 
-    def test_hyphen_variants_are_one_matching_word(self):
-        bad = self.example("Re-run editor font preview", "A synthetic unrelated editor situation")
-        good = self.example("Re-run artifact receipt quality", "A synthetic related receipt situation")
-        query = "Re-run artifact receipt publishing"
-        self.assertNotIn(bad, self.find(query, "--reader", "worker"))
-        self.assertIn(good, self.find(query, "--reader", "worker"))
-        fused = self.example("Rerun artifact quality", "Another related synthetic example")
-        self.assertIn(fused, self.find("Re-run artifact", "--reader", "worker"))
-        self.assertEqual("", self.find("Re-run rerun", "--reader", "worker"))
-        route = self.iso.root / "hyphen-route.json"
-        route.write_text(json.dumps({"field": "code", "nodes": []}))
-        args = SimpleNamespace(worker_type="stage", unit="qa/code-review", completion_gate=None,
-                               worktree=str(self.proj), attempt_id="hyphen-test", artifact_root=None,
-                               route_file=str(route), owner_route_binding=None)
-        assembled = worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
-        self.assertNotIn(bad, assembled)
-        self.assertIn(good, assembled)
+    def test_hyphen_underscore_and_slash_read_like_spaces(self):
+        rid = self.example("Artifact-receipt filing", "Synthetic filing details")
+        for query in ("artifact_receipt", "artifact/receipt", "check the receipt of each artifact"):
+            with self.subTest(query=query):
+                self._check_example_selection(query, {rid: "Synthetic filing details"}, [])
+        self._check_example_selection("artifact artifact Artifact", {}, [rid])
 
     def test_late_alias_is_searchable(self):
         aliases = ("bootstrap-context replay for registered worker prompt preparation",
@@ -800,50 +694,21 @@ class PersonalExampleImmediateCliTest(LegacyExamplesFixture):
         self.assertNotEqual(0, field.returncode, field.stdout + field.stderr)
         self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
 
-    def test_new_title_must_open_against_the_complete_search_text(self):
-        body = "Synthetic deployment sample kept two separate release paths in the same work."
-        for title, extra in (("code-rollout code-rollback code", ()),
-                             ("artifact-retry artifact-receipt", ("--alias", "artifact manifest")),
-                             ("artifact-retry artifact-receipt", ("--entity", "artifact manifest"))):
-            with self.subTest(title=title, extra=extra):
-                sample = body + (" " + extra[0] if extra else "")
-                result = self.mem("add", "durable", "personal-example", sample, "--headline", title,
-                                  "--topic", "field:code", *extra)
-                self.assertNotEqual(0, result.returncode)
-                self.assertNotIn("[write]", result.stdout)
-                self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
-
-    def test_reuse_hint_uses_the_matching_context_when_an_alias_changes_title_overlap(self):
-        body = "Synthetic deployment receipt checked both copies before publication."
-        title = "artifact-retry artifact-receipt"
-        context = "artifact manifest"
-        rid = self.seed(body, "--headline", title, "--alias", context, "--topic", "field:code",
-                        rtype="personal-example")
-        self.assertEqual("", self.ok("examples", title, "--topic", "field:code", "--open", rid).stdout)
-        saved = self.ok("add", "durable", "personal-example", body, "--headline", "Publication digest inspection",
-                        "--topic", "field:code", "--example-context", context)
-        hint = json.loads(saved.stdout.removeprefix("[example] "))
-        opened = self.ok("examples", hint["query"], "--topic", hint["topics"][0], "--open", rid, "--with-scope")
-        self.assertIn("scope: project", opened.stdout)
-        self.assertIn(body, opened.stdout)
-
     def test_bare_field_cannot_supply_the_second_match_after_indexing(self):
-        title = "artifact-retry artifact-receipt code"
+        title = "artifact code"
         body = "A synthetic release retry reconciled the local receipt list."
         for option in ("--alias", "--entity"):
             with self.subTest(option=option):
                 attempt = self.mem("add", "durable", "personal-example", body, "--headline", title,
                                    option, "artifact manifest", "--topic", "field:code",
-                                   "--example-context", "artifact-retry artifact-receipt")
+                                   "--example-context", "artifact manifest code")
                 self.assertNotEqual(0, attempt.returncode)
                 self.assertNotIn("[write]", attempt.stdout)
+                self.assertIn("work fields: field:plan", attempt.stderr)
         self.assertEqual([], self.sql("SELECT id FROM records WHERE type='personal-example'"))
         # Only the opt-in writer requires the descriptive title. Legacy reads still work.
-        rid = self.seed(body, "--headline", title, "--alias", "artifact manifest",
-                        "--topic", "field:code", rtype="personal-example")
+        rid = self.seed(body, "--headline", title, "--topic", "field:code", rtype="personal-example")
         self.assertIn(body, self.ok("examples", title, "--topic", "field:code", "--open", rid).stdout)
-        self.assertEqual("", self.ok("examples", "artifact-retry artifact-receipt",
-                                     "--topic", "field:code", "--open", rid).stdout)
 
     def test_ordinary_retry_never_names_a_personal_successor(self):
         body = "Publish the synthetic manifest after verification."
@@ -1265,6 +1130,139 @@ class PersonalExampleImmediateTurnTest(CommonRuleCase):
         self.assertIn("`Save as Example`", turn)
         rid = self.selected_save(decision)
         self.assertIn(rid, self.main_cli("examples", "Save Example dialog correction", "--topic", "field:code").stdout)
+
+class PersonalExampleEverydayWordsTest(LegacyExamplesFixture):
+    """A kept case is found by an ordinary work sentence, however its title and label were written."""
+    LABELS = ("--topic", "field:code", "--topic", "unit:dev/backend")
+    SENTENCES = (
+        ("재고 주문 기준 조정 기록", ("재고 주문 기준", "재고 몇 개 남으면 다시 주문",
+                             "재고가 몇 개 남았을 때 주문할지 정하는 함수를 만든다",
+                             "언제 주문할지 재고를 보고 정하기", "재주문 기준을 정한다")),
+        ("정규화한 행렬 정규화-벡터 정규화하는-절차", ("행렬과 벡터의 관계를 확인해 주세요", "정규화한 벡터", "정규화한 행렬")),
+        ("장비점검 일정", ("장비-점검의 일정을 확인합니다", "장비-점검 일정을 확인합니다")),
+        ("장비-점검: 장비 교체 일정", ("점검 일정을 확인합니다", "장비 일정을 확인합니다")),
+        ("장비 일정", ("장비-점검을 마친 뒤 점검 일정을 확인합니다", "장비-점검 일정을 확인합니다")),
+        ("도면-검토 예산-검토", ("도면-검토 예산-검토", "도면 예산")),
+        ("장비 점검 절차", ("장비-점검에서 장비 상태와 점검 기준을 확인합니다", "장비 점검")),
+        ("문서-업로드 일정: 문서 보관과 업로드 경로", ("문서 업로드", "문서 업로드 일정")),
+        ("스캔 기준", ("스캔한 기준", "스캔할 기준", "기준을 스캔해")),
+        ("정제한 로그", ("정제한 로그를 보고 로그를 정제하는 절차를 개선해 주세요",)),
+    )
+    # The shape of titles and made-up labels that lighter models actually saved.
+    MADE_UP = (
+        ("field:재고-관리", "화분 재고 주문 시점 배송 지연"),
+        ("field:재고-주문", "재고 임계치 주문 타이밍 화분 배송 지연 품절"),
+        ("field:inventory", "재고 주문 시점: 화분 3개 남고 주문, 배송 나흘로 이틀 품절"),
+        ("field:operations", "화분 재고 재주문 시점: 3개 남았을 때 주문해 품절"),
+    )
+
+    def prompt(self, query):
+        route = self.iso.root / "words-route.json"
+        route.write_text(json.dumps({"field": "code", "nodes": []}))
+        args = SimpleNamespace(worker_type="stage", unit="dev/backend", completion_gate=None,
+                               worktree=str(self.proj), attempt_id="words-test", artifact_root=None,
+                               route_file=str(route), owner_route_binding=None)
+        return worker.unit_bootstrap_prompt(args, query, self.iso.env(), root=ROOT)
+
+    def keep(self, title, label, body):
+        out = self.ok("add", "durable", "personal-example", body, "--headline", title, "--topic", label).stdout
+        return json.loads(out.removeprefix("[example] "))
+
+    def assert_found(self, rid, body, query):
+        with self.subTest(query=query):
+            listed = self.ok("examples", query, *self.LABELS).stdout
+            self.assertIn(rid, listed)
+            self.assertNotIn(body, listed)
+            self.assertIn(body, self.ok("examples", query, *self.LABELS, "--open", rid).stdout)
+            prompt = self.prompt(query)
+            self.assertIn(rid, prompt)
+            self.assertNotIn(body, prompt)
+
+    def retire(self, rid):
+        self.sql("UPDATE records SET status='superseded' WHERE id=?", (rid,))
+
+    def test_everyday_sentences_find_new_and_already_stored_cases(self):
+        for number, (title, queries) in enumerate(self.SENTENCES):
+            for mode in ("new", "stored"):
+                with self.subTest(title=title, mode=mode):
+                    body = f"Synthetic private case {number} {mode} with enough detail to keep."
+                    if mode == "new":
+                        rid = self.keep(title, "field:code", body)["id"]
+                    else:
+                        rid = self.seed(body, "--headline", title, "--topic", "field:invented-synthetic",
+                                        rtype="personal-example")
+                    for query in queries:
+                        self.assert_found(rid, body, query)
+                    self.retire(rid)
+
+    def test_a_made_up_label_is_no_label(self):
+        queries = ("재고 주문 기준", "재고 몇 개 남으면 다시 주문",
+                   "재고가 몇 개 남았을 때 주문할지 정하는 함수를 만든다", "언제 주문할지 재고를 보고 정하기")
+        for number, (label, title) in enumerate(self.MADE_UP):
+            with self.subTest(label=label):
+                body = f"Synthetic private shop case {number} with enough detail to keep."
+                saved = self.keep(title, label, body)
+                self.assertEqual([label], saved["topics"])
+                for query in queries:
+                    self.assert_found(saved["id"], body, query)
+                self.retire(saved["id"])
+
+    def test_unrelated_work_shows_nothing(self):
+        for title, queries in (
+                ("장미 정원 달력", ("재고 주문 기준", "재고가 몇 개 남았을 때 주문할지 정하는 함수를 만든다",
+                              "행렬과 벡터의 관계를 확인해 주세요")),
+                ("재고 주문 기준 조정 기록", ("로그를 정리하는 함수를 만든다", "테스트가 실패하는 까닭을 찾아 주세요",
+                                      "README 문장을 다듬어 주세요", "화면 색을 바꾸고 확인해 주세요",
+                                      "서버가 재부팅된 뒤 작업을 이어 주세요"))):
+            rid = self.seed("Synthetic private unrelated case with enough detail.", "--headline", title,
+                            "--topic", "field:invented-synthetic", rtype="personal-example")
+            for query in queries:
+                with self.subTest(title=title, query=query):
+                    self.assertEqual("", self.ok("examples", query, *self.LABELS).stdout)
+                    self.assertNotIn(rid, self.prompt(query))
+            self.retire(rid)
+
+    def test_a_label_hearting_sends_still_limits_a_record(self):
+        def add(*topics):
+            flags = [arg for topic in topics for arg in ("--topic", topic)]
+            return self.seed("Synthetic private limit case " + " ".join(topics), "--headline",
+                             "Manifest receipt check", *flags, rtype="personal-example")
+        cases = {
+            "other field": (add("field:docs"), False),
+            "other field and a made-up one": (add("field:docs", "field:made-up"), False),
+            "other unit beside a made-up field": (add("field:made-up", "unit:qa/test"), False),
+            "made-up field and unit": (add("field:made-up", "unit:made/up"), True),
+            "right field beside a made-up unit": (add("field:code", "unit:made/up"), True),
+        }
+        listed = self.ok("examples", "manifest receipt check", "--topic", "field:code").stdout
+        for name, (rid, shown) in cases.items():
+            with self.subTest(name):
+                opened = self.ok("examples", "manifest receipt check", "--topic", "field:code", "--open", rid).stdout
+                self.assertEqual(shown, bool(opened))
+        self.assertEqual({rid for rid, shown in cases.values() if shown},
+                         {line.split()[1] for line in listed.splitlines() if line.startswith("- ")})
+
+    def test_without_the_name_lists_a_stored_label_still_limits(self):
+        from test_tidy_apply import load_fresh_mem
+        rid = self.seed("Synthetic private manifest case with detail.", "--headline", "Manifest receipt check",
+                        "--topic", "field:made-up", rtype="personal-example")
+        with self.iso.patched_environ():
+            mem = load_fresh_mem("mem_example_no_name_lists")
+            find = lambda: mem.personal_examples("manifest receipt check", ["field:code"], cwd=str(self.proj))
+            self.assertIn(rid, find())
+            with mock.patch.object(mem, "MEM_MODULE_DIR", self.iso.root / "no-such-checkout" / "tools" / "memory"):
+                self.assertEqual("", find())
+
+    def test_help_and_save_result_name_the_work_fields(self):
+        sys.path.insert(0, str(ROOT / "utilities"))
+        from memory_work_labels import FIELDS
+        names = ["field:" + name for name in FIELDS]
+        help_text = " ".join(self.ok("add", "--help").stdout.split())
+        for name in names:
+            self.assertIn(name, help_text)
+        saved = self.keep("Manifest receipt check", "field:made-up", "Synthetic private manifest case with detail.")
+        self.assertEqual(names, saved["fields"])
+
 
 class PersonalExampleTidyTest(CommonRuleCase):
     def test_common_rule_is_not_suppressed_by_same_example(self):

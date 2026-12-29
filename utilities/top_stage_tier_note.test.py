@@ -941,6 +941,11 @@ class WhereThePersonReads(unittest.TestCase):
                       {**named, "entry_execution_scope": "report"}):
             self.assertEqual(P.lowered_review_notes(route, rows=rows), [])
             self.assertNotIn("tier_notes", self.status(route, rows))
+        # A code review started on its own (`--unit qa/code-review`) reads the same; another unit has no producer.
+        for unit, expected in (("qa/code-review", [{**note, "node": "unit"}]), ("qa/root-cause", [])):
+            alone = {**self.route, "capability": "unit", "explicit_profiles": {"unit": "deep"}, "nodes": [
+                {**stage("unit", profile="deep", kind="map-worker"), "unit": unit, "dispatch_depth": 1}]}
+            self.assertEqual(P.lowered_review_notes(alone, rows=[{**turned, "route_node": "unit"}]), expected)
         self.assertEqual(self.status(named, rows)["tier_notes"], [note])
         self.assertIn("tier       impl-review selected deep, ran claude balanced (off its producer's or paired review's model)\n",
                       self.status(named, rows, as_json=False))

@@ -269,6 +269,16 @@ def _store_bytes_once(path, encoded):
         raise ValueError(f"frame-input-conflict: preserve {path}; use the existing gate revision path for changes")
 
 
+def _summary_of(path, route_id, nodes):
+    """Whether the round's summary is already recorded for these frames of this route, wherever their markers were."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    import frame_interview as FI
+    kept = FI.load_json_file(path)
+    frames = kept.get("frames") if kept.get("route_id") == route_id else None
+    return isinstance(frames, list) and [f.get("node") for f in frames if isinstance(f, dict)] == nodes
+
+
 def _frame_decision_result(decision, question, question_path, answer_path):
     result = {"state": "released" if decision == "proceed" else "cancelled" if decision == "stop" else "needs-revision",
               "decision": decision, "interview_file": str(question_path),
@@ -512,9 +522,13 @@ def frame_interview_step(route, path, jobs, *, interview=None, answers=None,
             _store_once(question_path, question)
         if response is not None:
             _store_once(answer_path, response)
-    _store_once(directory / "frame-summary.json", {"route_id": route["route_id"], "frames": [
+    summary_path, frames = directory / "frame-summary.json", [
         {"node": node["id"], "marker": str(Path(jobs).parent / "completion" / route["route_id"] / (node["id"] + ".json"))}
-        for node in route["nodes"] if node.get("worker_type") == "frame"]})
+        for node in route["nodes"] if node.get("worker_type") == "frame"]
+    # The markers name the state folder of the host that asked. A route recovered elsewhere has another
+    # one, and the summary written with the question stands.
+    if not _summary_of(summary_path, route["route_id"], [frame["node"] for frame in frames]):
+        _store_once(summary_path, {"route_id": route["route_id"], "frames": frames})
     if response is not None:
         with contextlib.suppress(OSError):
             (directory / FI.NATIVE_PARTIAL_NAME).unlink()      # answered: no unfinished native reply remains

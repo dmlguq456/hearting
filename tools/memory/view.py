@@ -124,7 +124,7 @@ def _of(mem, con, project) -> tuple:
     shown, values = _shown_sql(mem, con)
     if project is None:
         return f"{_OF_EVERY_PROJECT} AND {shown}", values
-    return f"{_OF_A_PROJECT} AND r.cwd_origin=? AND {shown}", [project, *values]
+    return f"{_OF_A_PROJECT} AND r.{mem._NAMES_SQL} AND {shown}", [mem._names_json(project, con), *values]
 
 
 def shown_ids(mem, con, project) -> set:
@@ -187,14 +187,24 @@ def record_answer(mem, con, project, rid):
 
 def projects_answer(mem, con) -> dict:
     shown, values = _shown_sql(mem, con)
-    everywhere, projects = 0, []
+    everywhere, held, projects = 0, {}, []
     for scope, key, count in con.execute(
             f"SELECT r.scope, CASE r.scope WHEN 'project' THEN r.cwd_origin END, COUNT(*) FROM records r "
             f"WHERE ({_OF_EVERY_PROJECT} OR {_OF_A_PROJECT}) AND {shown} GROUP BY 1, 2", values):
         if scope == "global":
             everywhere = count
         else:
-            projects.append({"project_key": key, "total": count})
+            held[key] = count
+    # A project that had other names before counts what is stored under them too, as ``list`` answers for it, and a
+    # name another project reads is no entry of its own. Of names that read each other the latest to be linked is.
+    links = mem.former_names(con)
+    latest = {key: at for at, key in enumerate(links)}
+    names = {key: mem.project_names(key, con) for key in {*held, *links}}
+    for key, its in names.items():
+        total = sum(held.get(name, 0) for name in its)
+        if total and not any(key in names[other] and (other not in its or latest[other] > latest[key])
+                             for other in links if other != key):
+            projects.append({"project_key": key, "total": total})
     projects.sort(key=lambda entry: (-entry["total"], entry["project_key"]))
     return {"global_total": everywhere, "projects": projects}
 

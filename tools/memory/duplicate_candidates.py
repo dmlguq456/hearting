@@ -60,6 +60,7 @@ def exclusion_case(mem, con, alias="r", *, allow_superseded=False):
               else f"WHEN {alias}.status IS NOT 'active' THEN 'superseded'")
     return f"""CASE
             WHEN {alias}.tier NOT IN ('working','durable') THEN 'other-tier'
+            WHEN {alias}.type='{mem.NAMES_TYPE}' AND {alias}.source IS '{mem.NAMES_SOURCE}' THEN 'project-names'
             {status}
             WHEN {alias}.delivery_state='pending' THEN 'pending'
             WHEN COALESCE({alias}.delivery_state,'ordinary') NOT IN ('ordinary','consumed') THEN 'other-state'
@@ -71,7 +72,7 @@ def exclusion_case(mem, con, alias="r", *, allow_superseded=False):
 
 
 def load(mem, db_file, project, *, authorizer=None):
-    """Return ``(records, excluded)`` from one read-only snapshot of ``project``."""
+    """Return ``(records, excluded)`` from one read-only snapshot of ``project``, under every name it reads."""
     uri = Path(db_file).resolve(strict=True).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as con:
         con.row_factory = sqlite3.Row
@@ -80,12 +81,13 @@ def load(mem, db_file, project, *, authorizer=None):
         con.execute("PRAGMA query_only=ON")
         con.execute("BEGIN")
         reason = exclusion_case(mem, con)
+        names = mem._names_json(project, con)
         records, excluded = {}, Counter()
         for row in con.execute(
                 f"""SELECT r.id,r.tier,r.type,r.source,r.headline,r.body,r.entities,
                            r.artifact_refs, {reason} AS excluded
-                    FROM records r WHERE r.scope='project' AND r.cwd_origin=? ORDER BY r.id""",
-                (mem.today(), project)):
+                    FROM records r WHERE r.scope='project' AND r.{mem._NAMES_SQL} ORDER BY r.id""",
+                (mem.today(), names)):
             if row["excluded"]:
                 excluded[row["excluded"]] += 1
                 continue
@@ -98,8 +100,8 @@ def load(mem, db_file, project, *, authorizer=None):
             records[item["id"]] = item
         # The topic index is the current membership; the JSON column can lag it.
         for rid, topic in con.execute(
-                """SELECT t.record_id,t.topic FROM record_topics t JOIN records r ON r.id=t.record_id
-                   WHERE r.scope='project' AND r.cwd_origin=?""", (project,)):
+                f"""SELECT t.record_id,t.topic FROM record_topics t JOIN records r ON r.id=t.record_id
+                   WHERE r.scope='project' AND r.{mem._NAMES_SQL}""", (names,)):
             if rid in records:
                 records[rid]["topics"].add(topic)
     for item in records.values():

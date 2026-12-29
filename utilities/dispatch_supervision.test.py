@@ -378,8 +378,12 @@ class ResponsibilityTest(unittest.TestCase):
                 sealed = {"schema": SCHEMA, "attempt_id": ATT_OWNER, "jobs": str(self.jobs),
                           "resolved": {"parent_transport": transport, "parent_sandbox": sandbox}}
                 sealed_input.write_text(json.dumps(sealed), encoding="utf-8")
-                self.jobs.write_text(row(ATT_OWNER, status="done", capability="unit",
-                                         replacement_input_digest=_digest(sealed)), encoding="utf-8")
+                # Both rows have the same length. Written over the first within one clock tick the
+                # second would look unchanged, so it goes in as a new file, as the registry does it.
+                replacement = self.jobs.with_name("jobs.next")
+                replacement.write_text(row(ATT_OWNER, status="done", capability="unit",
+                                           replacement_input_digest=_digest(sealed)), encoding="utf-8")
+                os.replace(replacement, self.jobs)
                 arm = mock.Mock(return_value={"state": "armed"})
                 with mock.patch("dispatch_replacement._route",
                                 return_value=(route_file, {"route_id": "rt-unit"})):

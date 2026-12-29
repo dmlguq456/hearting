@@ -67,6 +67,12 @@ def manual(body, source="s1"):
 exec(patch)
 mem.main()
 """
+# An undo of an earlier release that stopped with the new record down and the old one not back yet; and one that
+# stops right after the write that does both.
+HALF_UNDONE = ("real = tidy_apply._takedown\ndef wrap(*a, **k):\n    real(*a[:5])\n    os._exit(75)\n"
+               "tidy_apply._takedown = wrap\n")
+JUST_UNDONE = ("real = tidy_apply._takedown\ndef wrap(*a, **k):\n    assert real(*a, **k)[0]\n    os._exit(75)\n"
+               "tidy_apply._takedown = wrap\n")
 
 
 class PreferenceWriteTest(unittest.TestCase):
@@ -981,8 +987,10 @@ mem.write_preference = interleave
         (rid,) = self.tidy([self.pref_action(source_key="s1", new_ref="p"),
                             {"kind": "supersede", "old_id": lesson, "new_ref": "p"}], "b1",
                            convo(("user", SAID, T1)))["added"]
-        stop = "mem.activate = lambda rid, **kw: os._exit(74)\n"
-        self.assertEqual(self.patched(stop, "tidy-undo", "b1").returncode, 74)
+        # Killed while the old record comes back, an undo has changed nothing: one of the two texts is always in use.
+        self.assertEqual(self.patched("mem.activate = lambda rid, **kw: os._exit(74)\n", "tidy-undo", "b1").returncode, 74)
+        self.assertEqual((self.record(rid)[0], self.record(lesson)[0]), ("active", "superseded"))
+        self.assertEqual(self.patched(HALF_UNDONE, "tidy-undo", "b1").returncode, 75)
         self.assertEqual((self.record(rid)[0], self.record(lesson)[0]), ("superseded", "superseded"))
         self.add("--source", "s1", "--tags", "preference-origin:direct", "--headline", "Written again", scope="project")
         again = self.record(rid)
@@ -1001,7 +1009,7 @@ mem.write_preference = interleave
         (two,) = self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="s2", new_ref="q")] + [
             {"kind": "supersede", "old_id": old, "new_ref": "q"} for old in lessons], "b2",
             convo(("user", SAID_LAST, T1)))["added"]
-        self.assertEqual(self.patched(stop, "tidy-undo", "b2").returncode, 74)
+        self.assertEqual(self.patched(HALF_UNDONE, "tidy-undo", "b2").returncode, 75)
         self.assertEqual(self.mem("tidy-undo", "b2").returncode, 0)
         self.assertEqual([self.record(old)[0] for old in lessons], ["active", "active"])
         self.assertEqual(self.record(two)[0], "superseded")
@@ -1031,9 +1039,8 @@ mem.write_preference = interleave
         self.mem("add", "durable", "decision", "Tables always start with a heading row.", "--scope", "project")
         lesson = self.id_of("Tables always start with a heading row.")
         batch = [self.pref_action(source_key="s1", new_ref="p"), {"kind": "supersede", "old_id": lesson, "new_ref": "p"}]
-        after_activate = "real = mem.activate\ndef wrap(rid, **kw):\n    real(rid, **kw)\n    os._exit(75)\nmem.activate = wrap\n"
         (rid,) = self.tidy(batch, "b1", convo(("user", SAID, T1)))["added"]
-        self.assertEqual(self.patched(after_activate, "tidy-undo", "b1").returncode, 75)
+        self.assertEqual(self.patched(JUST_UNDONE, "tidy-undo", "b1").returncode, 75)
         self.assertEqual((self.record(lesson)[0], self.record(rid)[0]), ("active", "superseded"))  # already back
         retry = self.mem("tidy-undo", "b1")
         self.assertIn(lesson, retry.stdout)                                     # says it found it as before
@@ -1046,7 +1053,7 @@ mem.write_preference = interleave
         (rid2,) = self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="s2", new_ref="q"),
                              {"kind": "supersede", "old_id": other, "new_ref": "q"}], "b2",
                             convo(("user", SAID_LAST, T1)))["added"]
-        self.assertEqual(self.patched(after_activate, "tidy-undo", "b2").returncode, 75)
+        self.assertEqual(self.patched(JUST_UNDONE, "tidy-undo", "b2").returncode, 75)
         self.mem("reinforce", other)                                            # the same words said again
         for _ in range(2):
             self.assertEqual(self.mem("tidy-undo", "b2", ok=False).returncode, 1)
@@ -1116,8 +1123,7 @@ mem.write_preference = interleave
                            {"kind": "supersede", "old_id": rid, "new_ref": "x"}]
                 self.assertEqual(self.patched(day, *self.tidy_files(actions, batch, convo(("user", SAID, T1)))).returncode, 0)
                 if timing != "before-undo":
-                    self.assertEqual(self.patched("mem.activate=lambda *a, **kw: os._exit(75)\n",
-                                                  "tidy-undo", batch).returncode, 75)
+                    self.assertEqual(self.patched(HALF_UNDONE, "tidy-undo", batch).returncode, 75)
                 if timing == "during-retry":
                     interpose = ("activate=mem.activate\ndef run(rid, **kw):\n"
                                  "    mem.today=lambda:'2026-12-09'\n"
@@ -1140,7 +1146,6 @@ mem.write_preference = interleave
         stop_strength = ("real = tidy_apply._restore_strength\n"
                          "def wrap(*a, **k):\n    assert real(*a, **k)\n    os._exit(75)\n"
                          "tidy_apply._restore_strength = wrap\n")
-        stop_activate = "real = mem.activate\ndef wrap(rid, **kw):\n    assert real(rid, **kw)\n    os._exit(75)\nmem.activate = wrap\n"
         for later in ("none", "touch", "links"):
             body = f"Keep the {later} dataset revision beside every chart."
             self.patched(day(1), *self.tidy_files([{"kind": "add", "type": "lesson", "tier": "durable", "body": body,
@@ -1172,7 +1177,7 @@ mem.write_preference = interleave
                                                  source_key="new-" + later, new_ref="p"),
                                 {"kind": "supersede", "old_id": old, "new_ref": "p"}], "s-" + later,
                                convo(("user", SAID, T1)))["added"]
-            self.assertEqual(self.patched(stop_activate, "tidy-undo", "s-" + later).returncode, 75)
+            self.assertEqual(self.patched(JUST_UNDONE, "tidy-undo", "s-" + later).returncode, 75)
             self.assertEqual(self.full_row(old)[0], original)                   # already back as before
             if later == "pending":
                 self.mem("add", "durable", "lesson", body, "--scope", "project", "--source", "old-" + later,
@@ -1217,8 +1222,7 @@ mem.write_preference = interleave
         self.tidy([self.pref_action(body="Rule: dates go in the first column of every chart table.", source_key="rs",
                                     new_ref="p"), {"kind": "supersede", "old_id": old, "new_ref": "p"}], "s2",
                   convo(("user", SAID, T1)))
-        after_activate = "real = mem.activate\ndef wrap(rid, **kw):\n    assert real(rid, **kw)\n    os._exit(75)\nmem.activate = wrap\n"
-        self.assertEqual(self.patched(after_activate, "tidy-undo", "s2").returncode, 75)
+        self.assertEqual(self.patched(JUST_UNDONE, "tidy-undo", "s2").returncode, 75)
         restored = self.full_row(old)
         self.mem("add", "durable", "lesson", lesson, "--scope", "project", "--source", "resaved")
         self.assertEqual(self.full_row(old)[0], restored[0])                    # same state, a new operation

@@ -296,6 +296,36 @@ class ProjectMemoryReadTest(_TmpStoreCase):
         self.assertNotIn("not read", repr(database))
         self.assertEqual(db.read_bytes(), before)
 
+    def test_a_project_shows_what_it_stored_under_a_former_name(self):
+        old, new = "git:github.com/team/before", "git:github.com/team/after"
+        work = {"type": "decision", "updated": "2026-11-02"}
+        self._make_db([
+            {"id": "kept", "cwd_origin": old, "headline": "kept under the former name", **work},
+            {"id": "todo", "cwd_origin": old, "headline": "[backlog] still open", "tags": '["backlog"]', **work, "type": "task"},
+            {"id": "own", "cwd_origin": new, "headline": "written since", **work},
+            {"id": "other", "cwd_origin": "git:github.com/team/other", "headline": "not read here", **work},
+            {"id": "names", "cwd_origin": new, "type": "convention", "source": "project-names", "updated": "2026-11-02",
+             "tags": '["reach:search-only:project-names"]', "body": "Former names\n- " + old, "headline": "Names"}])
+        for data in (memcol._read_project_memory("2026-11-02"), memcol._read_project_memory("2026-11-02", repo="after")):
+            entry = data["by_repo"]["after"]
+            self.assertEqual({row["id"] for row in entry["decisions"]}, {"kept", "own"})
+            self.assertEqual([(row["id"], row["cwd_origin"]) for row in entry["open"]], [("todo", new)])
+        self.assertEqual({row["id"] for row in memcol._read_project_memory("2026-11-02")["by_repo"]["before"]["decisions"]},
+                         {"kept"})
+        self.assertEqual({row["id"] for row in memcol.newest_records("after", 9)[0]}, {"kept", "todo", "own"})
+        self.assertEqual({row["id"] for row in memcol.newest_records("before", 9)[0]}, {"kept", "todo"})
+        # Only the owner changed: both addresses are one name on the screen, and each decision counts once.
+        old, new = "git:github.com/aaa/hall", "git:github.com/bbb/hall"
+        (self.store / "memory.db").unlink()
+        self._make_db([{"id": "d%d" % n, "cwd_origin": old if n < 2 else new, "headline": "decision %d" % n, **work}
+                       for n in range(3)] + [
+            {"id": "todo", "cwd_origin": old, "headline": "[backlog] still open", "tags": '["backlog"]', **work, "type": "task"},
+            {"id": "names", "cwd_origin": new, "type": "convention", "source": "project-names", "updated": "2026-11-02",
+             "tags": '["reach:search-only:project-names"]', "body": "Former names\n- " + old, "headline": "Names"}])
+        entry = memcol._read_project_memory("2026-11-02", repo="hall")["by_repo"]["hall"]
+        self.assertEqual((entry["decisions_today"], len(entry["decisions"])), (3, 3))
+        self.assertEqual([row["cwd_origin"] for row in entry["open"]], [new])
+
     def test_open_candidates_carry_markers_tags_and_route_links(self):
         self._make_db([
             {"id": "ob", "cwd_origin": "git:github.com/team/repo", "type": "unresolved-obligation",
