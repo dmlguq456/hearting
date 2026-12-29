@@ -545,6 +545,25 @@ class RequestLineagePassTest(IndexTestCase):
     full and follows each request's recipient. Each follow built the lineage graph again (on the
     account's state: 50 open rows x every session ledger, 3.1 s past the plugin's 1.5 s bound)."""
 
+    def test_a_scan_of_its_own_observes_the_ledgers_as_often_for_twelve_rows_as_for_three(self):
+        # A caller that brings no pass (a window's letters before it closes, a repeated send): each
+        # open request row stated every ledger again, 88 times and 2 s on the account's state (12-30).
+        import dispatch_seat_handover as handover
+        counts, opened = [], 0
+        for total in (3, 12):
+            for index in range(opened, total):
+                peer_message.prepare_peer_message(
+                    f"open request {index}", self.sender,
+                    {"harness": "claude", "session_id": f"request-recipient-{index}"},
+                    defer=True, refs=[f"peer-request:rq-{index:06x}:1:request"])
+            opened = total
+            list(peer_message._pending_rows())      # settles the caches a first scan fills
+            with mock.patch.object(handover, "_lineage_signature",
+                                   wraps=handover._lineage_signature) as observed:
+                self.assertEqual(len(list(peer_message._pending_rows())), total)
+            counts.append(observed.call_count)
+        self.assertEqual(counts[0], counts[1])
+
     def test_a_fresh_sessions_list_builds_the_lineage_graph_once(self):
         import dispatch_seat_handover as handover
         import peer_request
