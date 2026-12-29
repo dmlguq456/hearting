@@ -704,7 +704,8 @@ holding it; below home, with no dot folder on the way — it is the runtime
 location itself, so checkpoint paths stay unchanged. Below it, checkpoints use
 `experiments/<slug>/runs/<run>/ckpt/` and cycle data `campaigns/<campaign>/<cycle>/<path below artifacts>`; launches create
 and grant only the project folder; one a launch
-made is removed when that attempt closes, if still empty and no open attempt of
+made is removed when that attempt closes, if it holds at most the empty dot
+folders a sandbox leaves and no open attempt of
 the project remains. A route node's declared output stays at its
 declared path. Keep reports, tables, figures, summary numbers, configs and
 provenance in artifacts; records point to raw files with their path below

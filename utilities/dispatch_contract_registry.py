@@ -132,7 +132,10 @@ def drop_made_raw_data_dir(closed: dict[str, str], lines: list[str]) -> None:
                 root = parse_registry_metadata(fields[5]).get("artifact_root", "")
                 if root and Path(os.path.realpath(root)).parent.name == Path(made).name:
                     return
-        os.rmdir(made)
+        left = os.listdir(made)
+        if all(name.startswith(".") for name in left):  # a sandbox leaves empty `.git`, `.codex`, ... where it may write
+            for path in (*(os.path.join(made, name) for name in left), made):
+                os.rmdir(path)
 
 
 def _atomic_registry_replace(jobs: Path, lines: list[str]) -> None:
