@@ -194,6 +194,12 @@ changed input, its digest at the start and now, and a start-time copy when one
 exists. A changed or missing start-bound record is refused by name, and a
 `smoke` finished after the handover, whatever its verdict, is still compared
 with the run.
+The new owner's `handoff` closes on the same record. A `smoke` that owner never
+ran is not missing once `full-run` is settled and an independent `run-verify`
+passed that run in this route, provided the `smoke` the run was started after
+had been completed. No `smoke` completion is written for it: the completion
+summary says in one line that the record passed at the start stood in. Until
+then the handoff's refusal names what is still missing.
 There is no separate close command or proof input. Only `handoff` is terminal.
 `handoff`'s gate is satisfied by *recording the successor* — a
 registered evaluation route or attempt, or an explicit human gate — so a run that
@@ -239,6 +245,16 @@ A graph ending at training without a completion callback cannot advance evaluati
 
 For `eval`, `eval-run` is likewise a supervised detached run whose termination
 advances `metrics`, and `sync` is the terminal node.
+
+When another run is still making a file the smoke stage needs (a checkpoint and
+its `.sha256`), no smoke worker starts yet. The owner runs the `await-files` line
+its Route steps print right before that stage, once, and ends the turn. An owner
+that makes the whole evaluation alone (`one-shot`) is told the same line. The
+owner's own supervisor reads the files and wakes the same owner when all are
+out (present, not empty, unchanged between two looks), when the run named by
+`--producer` ends without them, or at the limit. The wait holds no GPU, needs no
+attestation or sealed config, and completes no stage: the smoke, config and GPU
+rules follow as before.
 
 Release activation attaches checks to existing runs without restarting them;
 `hearting run resource-observers` repeats this operation. That observer renews its claim

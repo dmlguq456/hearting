@@ -35,9 +35,9 @@ primary; no separate path input is needed.
 
 Adapters may expose this capability through native commands, skill files, prompt instructions, or explicit wrappers. The adapter must report unsupported runtime mechanics instead of silently treating another runtime's native file format as portable.
 
-Put pytest basetemp and tool scratch data under the supplied `runtime_dir` or
-system temporary storage. Keep test reports and compact evidence in the declared
-artifact outputs.
+Put repository copies, pytest basetemp and tool scratch data in a `mktemp -d`
+folder removed by the same command. Keep test reports and compact evidence in the
+declared artifact outputs.
 
 ## Assurance Contract
 

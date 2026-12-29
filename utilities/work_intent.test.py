@@ -1249,6 +1249,19 @@ class CompletionSummaryLanguageTest(unittest.TestCase):
         runtime_lines = lines[:3] + lines[6:7] + [lines[7].split(str(self.report))[0]]   # not the report's own words
         self.assertIsNone(re.search(r"[\uac00-\ud7a3]", "\n".join(runtime_lines)))
 
+    def test_a_stage_the_start_record_stood_in_for_is_one_line(self):
+        outcome = self.root / "rt-5555555555555555.outcome.json"
+        for language, line in ((None, "Stood in for by the record the earlier run passed at its start, not run again: smoke"),
+                               ("ko", "앞 실행이 시작할 때 통과한 기록으로 대신한 단계(새로 돌리지 않음): smoke")):
+            with self.subTest(language=language):
+                outcome.write_text(json.dumps({"terminal_gates": {"handoff": {"passed": True, "start_recorded": ["smoke"]}}}))
+                lines = self.summary(language, route_file=self.route_file).splitlines()
+                self.assertEqual(lines.count(line), 1, lines)
+                for gates in (None, [], {"handoff": None}, {"handoff": {"passed": True}}, {"handoff": {"start_recorded": "smoke"}}):
+                    outcome.write_text(json.dumps({"terminal_gates": gates}))
+                    plain = self.summary(language, route_file=self.route_file).splitlines()
+                    self.assertEqual(plain, [row for row in lines if row != line])
+
     def test_same_model_review_wording_names_the_checked_candidates(self):
         same_model = [("impl-review", "gpt-6-luna", "same-model"),
                       ("impl-review-alternative", "fable", "same-model-selected"),

@@ -2808,7 +2808,7 @@ def _put_goal_lines(body: str, sid: str, carried: list[str], cwd: str) -> str:
 
 def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
                now: Optional[float] = None, prompt_seq: Optional[int] = None,
-               handoff_prompt_seq: Optional[int] = None,
+               handoff_prompt_seq: Optional[int] = None, covers_until: Optional[float] = None,
                origin: Optional[str] = None, compact_context: Optional[dict] = None) -> dict:
     """Write this author's newest card (caller holds the shared seat lock)."""
     seat = session_seat(seat, harness, sid)
@@ -2861,6 +2861,8 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
         card["prompt_seq"] = int(prompt_seq)    # lets enqueue notice a prompt typed after the card
     if handoff_prompt_seq is not None:
         card["handoff_prompt_seq"] = handoff_prompt_seq
+    if covers_until is not None:
+        card["covers_until"] = covers_until
     if previous and isinstance(previous.get("memory_refs"), dict):
         card["memory_refs"] = previous["memory_refs"]   # layer B outlives the card: only its revision moves it
     if compact is None:
@@ -3281,12 +3283,17 @@ def bump_prompt_seq(seat: Seat, harness: str, sid: str, now: float, *,
         if handoff_capture is _HANDOFF_CAPTURE_UNREAD or handoff_capture is None:
             handoff_capture = _active_handoff_capture(seat)
         if handoff_capture is not None:
-            try:
-                publish_handoff_file(handoff_capture / "input-unobserved", b"input-number-unavailable\n")
-            except (OSError, ValueError, StateError):
-                _stop_handoff_capture(seat, handoff_capture)
+            _mark_handoff_input_lost(seat, handoff_capture)
         raise
     return seq
+
+
+def _mark_handoff_input_lost(seat: Seat, directory: Path) -> None:
+    """An input of this seat has no record: no handoff of this capture may close its window."""
+    try:
+        publish_handoff_file(directory / "input-unobserved", b"input-number-unavailable\n")
+    except (OSError, ValueError, StateError):
+        _stop_handoff_capture(seat, directory)
 
 
 def last_human_prompt_seq(seat: Seat) -> int:
@@ -3504,6 +3511,11 @@ def _received_peers_path(seat: Seat) -> Path:
     return state_root() / "peer-received" / _prompt_seq_path(seat).name
 
 
+def _received_lock(seat: Seat):
+    """Serialize what one session receives (its display lines and their originals)."""
+    return seat_lock("peer-received-" + _received_peers_path(seat).stem, wait=2.0)
+
+
 def _received_peer_valid(row, harness: str, sid: str) -> bool:
     return (isinstance(row, dict) and row.get("source") == "peer"
             and row.get("harness") == harness and row.get("sid") == sid
@@ -3560,7 +3572,7 @@ def record_received_peer(harness: str, sid: str, text: str, origin: dict, now: O
            "sender_harness": origin["sender_harness"],
            "sender_session_id": origin["sender_session_id"][:160]}
     ensure_dir(path.parent)
-    with seat_lock("peer-received-" + path.stem, wait=2.0):
+    with _received_lock(seat):
         rows = read_received_peers(seat, harness, sid)
         if any(item.get("ref") == ref for item in rows):
             return False
@@ -3572,6 +3584,7 @@ def record_received_peer(harness: str, sid: str, text: str, origin: dict, now: O
 _HANDOFF_INPUT_BYTES = 64 * 1024 * 1024
 _RECENT_HANDOFF_INPUTS = 8
 _HANDOFF_INPUT_NAME = re.compile(r"([1-9][0-9]*)\.(?:json|txt|payload\.txt)")
+_HANDOFF_RECEIVED_NAME = re.compile(r"received-[0-9a-f]{32}\.(?:json|txt|payload\.txt)")
 
 
 def handoff_capture_path(seat: Seat, capture: str) -> Path:
@@ -3610,15 +3623,75 @@ def _recent_handoff_floor(sequence: int) -> int:
 
 
 def _seed_handoff_capture(seat: Seat, directory: Path, sequence: int) -> None:
-    floor = _recent_handoff_floor(sequence)
+    floor, received_from = _recent_handoff_floor(sequence), now_epoch()
     with contextlib.suppress(OSError, ValueError, StateError):
         recent = _recent_handoff_inputs(seat)
-        for path in recent.iterdir() if recent is not None else ():
+        for path in recent.iterdir() if recent is not None and recent.exists() else ():
             match = _HANDOFF_INPUT_NAME.fullmatch(path.name)
-            if match and floor <= int(match[1]) <= sequence:
+            if match and floor <= int(match[1]) <= sequence or _HANDOFF_RECEIVED_NAME.fullmatch(path.name):
                 _reject_symlink(path)
                 os.link(path, directory / path.name, follow_symlinks=False)
+        received_from = _received_originals_from(seat, recent)
+    atomic_write_json(directory / "received-from.json", received_from)
     atomic_write_json(directory / "recent-from.json", floor)
+
+
+def _start_handoff_capture(seat: Seat, directory: Path, sequence: Optional[int], *, live: bool = True) -> None:
+    """Seed a capture (``sequence``: up to which input) and, while its window lives, keep adding to it."""
+    with _received_lock(seat):  # nothing is received between the two
+        if sequence is not None:
+            _seed_handoff_capture(seat, directory, sequence)
+        if live:
+            atomic_write_json(directory.parent / "active.json", directory.name)
+
+
+def _received_originals_from(seat: Seat, recent: Optional[Path]) -> float:
+    """Every message received later than this has its original in ``recent``."""
+    since = read_json(recent / "received-from.json") if recent is not None else None
+    if type(since) in (int, float):
+        return since
+    # Until the first one is kept there is only the display line of each message, and the original of
+    # those that were prompts.
+    prompts = {saved.get("ref") for path in (recent.glob("*.json") if recent is not None else ())
+               if path.stem.isdigit() and isinstance(saved := read_json(path), dict)}
+    return max((row["at"] for row in read_received_peers(seat, *session_identity(seat))
+                if row["ref"] not in prompts), default=0)
+
+
+def keep_received_original(harness: str, sid: str, text: str, origin: dict, at: float, *, read_payload) -> None:
+    """Save a message as this session receives it, beside the originals of its prompts, for a handoff to list.
+
+    A message can arrive as no prompt of its own (between two tools, as a comment on another
+    prompt): the prompt hook never sees it and no input number stands for it. ``origin`` is the
+    verified ``peer-message.prompt_origin`` of ``text``."""
+    ref = origin.get("transfer_ref")
+    if not _native_session_key(harness, sid) or not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref):
+        return
+    seat = session_seat(Seat("native", "", harness=harness, sid=sid), harness, sid)
+    try:
+        files, evidence = _handoff_original(text, ref, at, origin, read_payload)
+        evidence["source"] = "peer" if origin.get("kind") == "peer" else "runtime"
+        with _received_lock(seat):
+            recent = ensure_dir(_recent_handoff_inputs(seat))
+            if (recent / f"received-{ref}.json").exists():
+                return
+            since = _received_originals_from(seat, recent)
+            rows = [row for path in recent.glob("received-*.json")
+                    if _HANDOFF_RECEIVED_NAME.fullmatch(path.name) and isinstance(row := read_json(path), dict)]
+            kept = {row["ref"] for row in _latest_by_class([*rows, evidence], lambda row: row["at"])}
+            gone = [row for row in rows if row["ref"] not in kept]
+            atomic_write_json(recent / "received-from.json", max([since, *(row["at"] for row in gone)]))
+            for row in gone:
+                for suffix in (".json", ".txt", ".payload.txt"):
+                    (recent / f"received-{row['ref']}{suffix}").unlink(missing_ok=True)
+            directory = _active_handoff_capture(seat)
+            for target in (recent, directory):
+                if target is not None and (target is recent or _has_handoff_writer(target)):
+                    _publish_handoff_original(target / f"received-{ref}.txt", files, evidence)
+    except (OSError, ValueError, StateError):
+        if (directory := _active_handoff_capture(seat)) is not None:
+            _mark_handoff_input_lost(seat, directory)
+        raise
 
 
 def _recent_handoff_frontiers(seat: Seat, sequence: int) -> list[dict]:
@@ -3677,26 +3750,30 @@ def _discard_idle_handoff_capture(seat: Seat, directory: Path) -> None:
             shutil.rmtree(directory, ignore_errors=True)
 
 
+def _capture_sequence(seat: Seat) -> int:
+    """Up to which input a capture opened now is seeded; a session without a prompt starts at a durable zero."""
+    frontier = _read_prompt_frontier(seat)
+    if frontier is None:
+        _reset_recent_handoff_inputs(seat)
+        harness, sid = session_identity(seat)
+        frontier = {"schema": SCHEMA, "harness": harness, "sid": sid, "seq": 0}
+        atomic_write_json(_prompt_seq_path(seat), frontier)
+    return frontier["seq"]
+
+
 @contextlib.contextmanager
 def handoff_capture_locked(seat: Seat):
     """Begin capture inside the card writer's lock; keep it armed until send seals a ref."""
     directory = _active_handoff_capture(seat)
-    frontier = None
+    sequence = None
     if directory is None:
-        frontier = _read_prompt_frontier(seat)
-        if frontier is None:
-            _reset_recent_handoff_inputs(seat)
-            harness, sid = session_identity(seat)
-            frontier = {"schema": SCHEMA, "harness": harness, "sid": sid, "seq": 0}
-            atomic_write_json(_prompt_seq_path(seat), frontier)
+        sequence = _capture_sequence(seat)
         directory = handoff_capture_path(seat, secrets.token_hex(16))
     lease = ensure_dir(directory / "writers") / (secrets.token_hex(16) + ".lock")
     fd = os.open(lease, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        if frontier is not None:
-            _seed_handoff_capture(seat, directory, frontier["seq"])
-        atomic_write_json(directory.parent / "active.json", directory.name)
+        _start_handoff_capture(seat, directory, sequence)
     except BaseException:
         os.close(fd)
         lease.unlink(missing_ok=True)
@@ -3751,22 +3828,20 @@ def retire_handoff_capture(context: dict, *, pruned_ref=None, cancelled_ref=None
     return True
 
 
-def keep_recent_handoff_inputs(context: dict, capture: str) -> bool:
-    """Keep the saved inputs a closed window took after its same-seat card, as that handoff's own capture."""
+def keep_recent_handoff_inputs(context: dict, ref: str, *, live: bool) -> Optional[str]:
+    """The capture of a handoff that was sent without one, from the originals its session still has."""
     with contextlib.suppress(OSError, ValueError, TypeError, KeyError, StateError):
         seat = seat_from_dict(context["source_seat"])
-        directory = handoff_capture_path(seat, capture)
         with seat_lock(seat_state_key(seat)):
-            frontier = _read_prompt_frontier(seat)
-            if frontier is None or frontier["seq"] <= context["prompt_seq"]:
-                return False
+            directory = (_active_handoff_capture(seat) if live else None) or handoff_capture_path(seat, ref)
             if not (directory / "recent-from.json").exists():
+                sequence = _capture_sequence(seat)
                 shutil.rmtree(directory, ignore_errors=True)  # what an interrupted copy left
                 ensure_dir(directory)
-                _seed_handoff_capture(seat, directory, frontier["seq"])
-            atomic_write_json(directory / "refs" / (capture + ".json"), capture)
-        return True
-    return False
+                _start_handoff_capture(seat, directory, sequence, live=live)
+            atomic_write_json(directory / "refs" / (ref + ".json"), ref)
+        return directory.name
+    return None
 
 
 def publish_handoff_file(path: Path, payload: bytes) -> None:
@@ -3783,7 +3858,35 @@ def publish_handoff_file(path: Path, payload: bytes) -> None:
         pending.unlink(missing_ok=True)
 
 
-def _capture_handoff_input(seat: Seat, sequence: int, body: str, ref, now: float, *,
+def _handoff_original(body: str, ref, now: float, origin: dict, read_payload=None) -> tuple[dict, dict]:
+    """``(files by suffix, evidence)`` of one input: its text, and the whole original a transfer keeps aside."""
+    original = body.encode("utf-8")
+    files, evidence = {".txt": original}, {"sha256": hashlib.sha256(original).hexdigest(), "ref": ref, "at": now}
+    if isinstance(origin.get("sender_session_id"), str):
+        evidence["sender"] = {"harness": origin.get("sender_harness"), "session_id": origin["sender_session_id"]}
+    if isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{32}", ref):
+        if read_payload is None:
+            from dispatch_seat_handover import _peer_message
+            read_payload = _peer_message().read_peer_payload
+        payload = read_payload(ref)
+        if payload is not None:
+            files[".payload.txt"] = payload["body"].encode("utf-8")
+            evidence["payload"] = hashlib.sha256(files[".payload.txt"]).hexdigest()
+    if not body or any(len(part) > _HANDOFF_INPUT_BYTES for part in files.values()):
+        raise ValueError("handoff-original-size")
+    return files, evidence
+
+
+def _publish_handoff_original(path: Path, files: dict, evidence: dict) -> None:
+    """``path`` is the text's; the evidence comes last, so what it names is there."""
+    if path.exists():
+        return  # The first observation owns this name.
+    for suffix, payload in sorted(files.items()):
+        publish_handoff_file(path.with_suffix(suffix), payload)
+    publish_handoff_file(path.with_suffix(".json"), json.dumps(evidence).encode("utf-8"))
+
+
+def _capture_handoff_input(seat: Seat, sequence: int, body: str, origin: dict, now: float, *,
                            directory=_HANDOFF_CAPTURE_UNREAD, attachments=False, prior_at=None) -> None:
     if directory is _HANDOFF_CAPTURE_UNREAD:
         directory = _active_handoff_capture(seat)
@@ -3803,34 +3906,15 @@ def _capture_handoff_input(seat: Seat, sequence: int, body: str, ref, now: float
             recent = candidate
     if (directory is None and recent is None) or not body or len(body) > _HANDOFF_INPUT_BYTES:
         return  # The existing retirement check waits on this absent original.
-    original = body.encode("utf-8")
-    if len(original) <= _HANDOFF_INPUT_BYTES:
-        evidence = {"sha256": hashlib.sha256(original).hexdigest(), "ref": ref, "at": now}
-        if type(prior_at) in (int, float) and math.isfinite(prior_at) and prior_at > 0:
-            evidence["prior_at"] = prior_at
-        if attachments:
-            evidence["attachments_omitted"] = True
-        full = None
-        if isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{32}", ref):
-            from dispatch_seat_handover import _peer_message
-            payload = _peer_message().read_peer_payload(ref)
-            if payload is not None:
-                full = payload["body"].encode("utf-8")
-                if len(full) > _HANDOFF_INPUT_BYTES:
-                    return
-                evidence["payload"] = hashlib.sha256(full).hexdigest()
-        metadata = json.dumps(evidence).encode("utf-8")
-        for target in (directory, recent):
-            if target is None:
-                continue
+    files, evidence = _handoff_original(body, origin.get("transfer_ref"), now, origin)
+    if type(prior_at) in (int, float) and math.isfinite(prior_at) and prior_at > 0:
+        evidence["prior_at"] = prior_at
+    if attachments:
+        evidence["attachments_omitted"] = True
+    for target in (directory, recent):
+        if target is not None:
             with contextlib.suppress(OSError, ValueError, StateError):
-                path = target / f"{sequence}.txt"
-                if path.exists():
-                    continue  # The first observation owns this sequence.
-                if full is not None:
-                    publish_handoff_file(path.with_suffix(".payload.txt"), full)
-                publish_handoff_file(path, original)
-                publish_handoff_file(path.with_suffix(".json"), metadata)
+                _publish_handoff_original(target / f"{sequence}.txt", files, evidence)
 
 
 def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
@@ -3852,7 +3936,7 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
     origin = origin if isinstance(origin, dict) else {}
     meta = prompt_meta if isinstance(prompt_meta, dict) else {}
     with contextlib.suppress(OSError, ValueError, StateError):
-        _capture_handoff_input(seat, sequence, prompt_text, origin.get("transfer_ref"), now,
+        _capture_handoff_input(seat, sequence, prompt_text, origin, now,
                                directory=handoff_capture, attachments=meta.get("attachments") is True,
                                prior_at=current.get("prior_at"))
     source = current.get("source")
@@ -5064,7 +5148,8 @@ def resolve_caller(harness, sid, cwd: str, *, project: bool = True) -> Optional[
 
 def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
                        prompt_seq: Optional[int] = None, capture=None,
-                       handoff_prompt_seq: Optional[int] = None) -> dict:
+                       handoff_prompt_seq: Optional[int] = None,
+                       covers_until: Optional[float] = None) -> dict:
     """Seal one card generation through the existing ledger event and card writer.
 
     Callers hold no lock here: the helper takes the same shared seat lock, records
@@ -5078,10 +5163,15 @@ def write_session_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: st
         record_event(seat, harness, sid, "card", cwd=cwd, card_generation=generation)
         card = write_card(seat, harness, sid, body, cwd=cwd,
                           prompt_seq=read_prompt_seq(seat) if prompt_seq is None else prompt_seq,
-                          handoff_prompt_seq=handoff_prompt_seq)
+                          handoff_prompt_seq=handoff_prompt_seq, covers_until=covers_until)
         if capture is not None and _native_session_key(harness, sid):
             card["_handoff_capture"] = capture.enter_context(handoff_capture_locked(seat))
         return card
+
+
+def card_covers_until(card: dict) -> float:
+    """When the words of ``card`` were written: what its session received later is not in them."""
+    return card.get("covers_until", card.get("authored_at_epoch", 0))
 
 
 def _hand_caller(args) -> tuple[Optional[tuple[Seat, str, str]], str]:
@@ -5143,7 +5233,7 @@ def _card_file_frontier(frontier: dict, written_ns: Optional[int], recent=()) ->
 def _write_caller_card(args, *, capture=None, reuse_saved=False) -> tuple[Optional[tuple[Seat, str, str]], str, str, Optional[dict]]:
     """Prepare the calling session's card, or read its saved card if requested."""
     caller = None
-    frontier, capture_id, written_ns = {}, None, None
+    frontier, capture_id, written_ns, covers_until = {}, None, None, now_epoch()
     recent = []
     if capture is not None:
         caller, cwd = _hand_caller(args)
@@ -5186,6 +5276,8 @@ def _write_caller_card(args, *, capture=None, reuse_saved=False) -> tuple[Option
                 frontier = _read_prompt_frontier(caller[0]) or {}
     seat, harness, sid = caller
     included = _card_file_frontier(frontier, written_ns, recent) if args.file else frontier.get("seq")
+    if written_ns:
+        covers_until = written_ns / 1_000_000_000
     if getattr(args, "edit", False):
         # Edit mode: the input carries only the sections that changed; they
         # replace their counterparts in the previous card and every other
@@ -5206,7 +5298,8 @@ def _write_caller_card(args, *, capture=None, reuse_saved=False) -> tuple[Option
             previous_included = previous.get("handoff_prompt_seq", previous.get("prompt_seq"))
             if previous_included is not None:
                 included = previous_included if included is None else min(included, previous_included)
-    card = write_session_card(seat, harness, sid, body, cwd=cwd, handoff_prompt_seq=included)
+    card = write_session_card(seat, harness, sid, body, cwd=cwd, handoff_prompt_seq=included,
+                              covers_until=covers_until)
     if capture_id is not None:
         card["_handoff_capture"] = capture_id
     advice = card_name_advice(card.get("body", "") if isinstance(card, dict) else "", cwd)

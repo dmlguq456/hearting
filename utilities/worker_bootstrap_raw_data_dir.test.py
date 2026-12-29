@@ -29,6 +29,8 @@ import worker_bootstrap as W  # noqa: E402
 import fixture_processes  # noqa: E402
 
 ADAPTERS = ("claude", "codex", "opencode")
+SCRATCH = ("a repository copy or test folder only this stage uses in `mktemp -d`, removed by the same command, "
+           "pass or fail (if several commands share it, enter it only as `(cd … && …)` and remove it in the last one)")
 
 
 def _write_hosts(home: Path, line: str | None) -> Path:
@@ -248,8 +250,8 @@ class RawDataDirCandidateTest(unittest.TestCase):
                     "AGENT_ARTIFACT_OUTPUT_DIR": str(output), "AGENT_RUNTIME_DIR": "/p/.agent_runtime",
                     "AGENT_RAW_DATA_DIR": raw, **env})
                 self.assertEqual(len(prompt.splitlines()), 5, prompt)
-                self.assertIn("- Put environments, caches, external checkouts under runtime_dir; "
-                              f"raw results under {raw}/{cycle} (this cycle's folder in raw_data_dir); "
+                self.assertIn("- Put environments, caches, external checkouts kept for later work under runtime_dir; "
+                              f"{SCRATCH}; raw results under {raw}/{cycle} (this cycle's folder in raw_data_dir); "
                               f"checkpoints under {raw}/experiments/<slug>/runs/<run>/ckpt/; "
                               "reports and summaries in artifacts.\n", prompt)
             # The folder as the prompt spells it is the one the cycle's first close looks into.
@@ -290,8 +292,8 @@ class RawDataDirCandidateTest(unittest.TestCase):
             self.assertEqual(len(prompt.splitlines()), 5, prompt)
             lines.append(prompt.splitlines()[3])
             self.assertEqual(lines[-1], (
-                "- Put environments, caches, external checkouts under runtime_dir; "
-                f"raw results under {runtime}/{cycle} (this cycle's folder); "
+                "- Put environments, caches, external checkouts kept for later work under runtime_dir; "
+                f"{SCRATCH}; raw results under {runtime}/{cycle} (this cycle's folder); "
                 f"checkpoints under {runtime}/experiments/<slug>/runs/<run>/ckpt/ (no raw_data_dir: not-configured; "
                 "the close lists no raw files here, so write their paths in run.json); "
                 "keep reports and provenance in artifacts."))
@@ -301,8 +303,8 @@ class RawDataDirCandidateTest(unittest.TestCase):
         def expected(why):
             return ("- artifact_cycle_id: cyc_x\n- artifact_output_dir: /a/artifacts\n"
                     "- runtime_dir: /p/.agent_runtime\n"
-                    "- Put environments, caches, external checkouts, checkpoints, raw results under runtime_dir "
-                    f"(no raw_data_dir{why}); keep reports and provenance in artifacts.\n"
+                    "- Put environments, caches, external checkouts kept for later work, checkpoints, raw results "
+                    f"under runtime_dir (no raw_data_dir{why}); {SCRATCH}; keep reports and provenance in artifacts.\n"
                     "- Resolve relative artifact paths beneath artifact_output_dir.\n")
         base = {"AGENT_ARTIFACT_CYCLE_ID": "cyc_x", "AGENT_ARTIFACT_OUTPUT_DIR": "/a/artifacts",
                 "AGENT_RUNTIME_DIR": "/p/.agent_runtime"}

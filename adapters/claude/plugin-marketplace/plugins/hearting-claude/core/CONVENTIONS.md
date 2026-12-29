@@ -673,8 +673,10 @@ it does not imply a capability folder. Source scopes resolve in the route
 worktree. Explicit CLI paths retain their argument meaning, and route-free
 invocations keep the standalone defaults below.
 
-Execution environments, package/model caches and external checkouts belong in
-the project runtime home, an explicitly selected
+Repository copies and test scratch that one stage uses and discards belong in
+system temporary storage (`mktemp -d`), removed by the command that made them.
+Execution environments, package/model caches and external checkouts kept for
+later work belong in the project runtime home, an explicitly selected
 dedicated absolute runtime directory outside the source, artifact, and
 artifact-parent project roots, or the generated non-Git runtime below. Git and
 unknown-kind launches retain the

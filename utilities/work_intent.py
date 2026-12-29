@@ -1626,6 +1626,13 @@ def _review_degraded(route_file) -> list[str]:
     return [str(node) for node in nodes] if isinstance(nodes, list) else []
 
 
+def _start_recorded(route_file) -> list[str]:
+    """The stages this close took from the record a handed-over run was started on (`start_record_at_close`)."""
+    gates = _route_outcome(route_file).get("terminal_gates")
+    rows = [row.get("start_recorded") for row in gates.values() if isinstance(row, dict)] if isinstance(gates, dict) else []
+    return list(dict.fromkeys(str(node) for nodes in rows if isinstance(nodes, list) for node in nodes))
+
+
 _NONE_ITEMS = {"없음", "해당 없음", "없습니다", "none", "n/a", "not applicable"}
 _NONE_WORD_LEAD = re.compile(r"(?:none|n/a|not applicable)[ -]\S", re.I)
 _NONE_LEAD = re.compile(r"^(?:없음|해당 없음|없습니다|none|n/a|not applicable)(?=$|[\s.:：,;()（）—–-])", re.I)
@@ -1893,7 +1900,7 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
             lines.append(t("completion.corrections_" + state, count=corrections[state]))
     if cost is not None:
         lines.append(cost_line(cost, t))
-    degraded = _review_degraded(route_file)
+    degraded, start_recorded = _review_degraded(route_file), _start_recorded(route_file)
     runtime_rest = _runtime_remaining(route, t, leg_items)
     if sections.get("changed"):
         lines.append(t("completion.changed", items=_joined(sections["changed"])))
@@ -1912,6 +1919,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     next_at = len(lines)
     if degraded:
         lines.append(t("completion.degraded", nodes=", ".join(degraded)))
+    if start_recorded:
+        lines.append(t("completion.start_recorded", nodes=", ".join(start_recorded)))
     if same_model:
         lines.append(t("completion.review_same_model", items=", ".join(
             t({"same-model-selected": "completion.review_same_model_selected",

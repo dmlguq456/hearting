@@ -115,6 +115,9 @@ def terminal_gate_observation(route, *, jobs=None, exact_terminal=False, registr
                     missing={"review":"owner-prerequisite-unreadable"}
                 if missing:
                     rows[node_id]={"passed":False,"reason":"owner-prerequisite-unproven:"+json.dumps(missing,sort_keys=True)}
+            if rows[node_id].get("passed") and owner_executed_terminal(node):
+                rows[node_id].update(_marker_start_recorded(
+                    route,node,jobs or marker.parents[2]/"jobs.log",registry_lines))
     for group_id,error in sorted(owner_merge_auxiliary_groups(route).items()):
         key=f"parallel_group:{group_id}"
         row=_arbitration_observation(route,group_id,error)
@@ -136,10 +139,27 @@ def terminal_gate_observation(route, *, jobs=None, exact_terminal=False, registr
         rows[key]=row
     return rows
 
+def _pin_handoff(route):
+    return str(route.get("reason") or "").startswith("owner-pin-handoff:")
+
+
 def owner_executed_terminal(node):
     """A declared owner operation has the owner's executor, not an absent child."""
     return (node.get("terminal") is True and node.get("kind") == "capability-owner"
             and node.get("unit") == "_kernel/owner" and node.get("dispatch_depth") == 1)
+
+
+def _marker_start_recorded(route,node,jobs,registry_lines):
+    """The row field of a handoff the owner completed itself: its marker passes as it did, and the row
+    only names what a start record answered for, so that close says it too."""
+    if not _pin_handoff(route) or not any(n.get("completion_gate")=="hash-bound-smoke" for n in route["nodes"]):
+        return {}
+    start_recorded=[]
+    try:
+        owner_terminal_prerequisites(route,node,jobs,registry_lines=registry_lines,start_recorded_out=start_recorded)
+    except Exception:  # noqa: BLE001 -- naming a stage never changes what the marker already proved
+        return {}
+    return {"start_recorded":sorted(start_recorded)} if start_recorded else {}
 
 
 def _owner_terminal_observation(route,node,*,jobs=None,registry_rows=None,
@@ -201,9 +221,10 @@ def _owner_terminal_observation(route,node,*,jobs=None,registry_rows=None,
         process=attempt_process_quiescence(meta,terminal_receipt=True)
         if process.state!="quiescent": return absent("owner-not-quiescent")
         # A PASS proposal cannot erase a missing review or other prerequisite.
+        start_recorded=[]
         prerequisites=owner_terminal_prerequisites(
             route,node,jobs,registry_rows=registry_rows,
-            registry_lines=registry_lines)
+            registry_lines=registry_lines,start_recorded_out=start_recorded)
         if prerequisites:
             return absent("owner-prerequisite-unproven:"+json.dumps(prerequisites,sort_keys=True))
         # The owner's own operation is a node entry like any other: a PASS does not stand in
@@ -230,15 +251,20 @@ def _owner_terminal_observation(route,node,*,jobs=None,registry_rows=None,
                   "evidence":str(origin),"evidence_digest":digest,"source":"owner-terminal"}
         return {**identity,"passed":True,"current":True,"reason":"owner-terminal-verified",
                 "marker_digest":hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest(),
-                "attempt_readiness":"quiescent"}
+                "attempt_readiness":"quiescent",
+                **({"start_recorded":sorted(start_recorded)} if start_recorded else {})}
     except (OSError,ValueError,KeyError,TypeError):
         return absent("owner-terminal-evidence-unverified")
 
 
-def owner_terminal_prerequisites(route,node,jobs,*,registry_rows=None,registry_lines=None):
+def owner_terminal_prerequisites(route,node,jobs,*,registry_rows=None,registry_lines=None,start_recorded_out=None):
+    """What the owner's handoff still lacks, as ``{node id: reason}``.
+
+    ``start_recorded_out`` (a list) takes each smoke this route never ran that the start record of a
+    handed-over, independently reviewed run answers for (`start_record_at_close`)."""
     nodes={n["id"]:n for n in route["nodes"]}
     pending=list(node.get("depends_on",[])); seen=set(); missing={}
-    pin_handoff = str(route.get("reason") or "").startswith("owner-pin-handoff:")
+    pin_handoff = _pin_handoff(route)
     while pending:
         node_id=pending.pop()
         if node_id in seen: continue
@@ -259,6 +285,16 @@ def owner_terminal_prerequisites(route,node,jobs,*,registry_rows=None,registry_l
                                                     ["\t".join(fields)
                                                      for fields, _metadata in registry_rows])))
         if not proof.get("passed"): missing[node_id]=proof["reason"]
+    if pin_handoff:
+        from dispatch_contract_gates import start_record_at_close
+        proven=seen-set(missing)
+        for node_id in [key for key,reason in missing.items() if reason=="completion-marker-absent"]:
+            answer=start_record_at_close(route,nodes[node_id],proven,jobs)
+            if answer:
+                missing[node_id]+=": "+answer
+            elif answer=="":
+                del missing[node_id]
+                if start_recorded_out is not None: start_recorded_out.append(node_id)
     return missing
 
 def terminal_gate_proven(gates):

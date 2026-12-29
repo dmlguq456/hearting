@@ -49,9 +49,10 @@ axis-decomposed plan review. **Read-only** — never edit the plan.
     in the code stage without saying why, or repeats evidence a later stage or
     leg already produces. Compare total verification time with the attempt
     budget shown in the prompt.
-  - **Runtime placement:** Check that environments, caches, large downloads,
-    external checkouts and temporary files use the supplied `runtime_dir` or an
-    established external location, checkpoints and raw outputs `raw_data_dir`,
+  - **Runtime placement:** Check that environments, caches, large downloads and
+    external checkouts kept for later work use the supplied `runtime_dir` or an
+    established external location, stage-only copies and temporary files
+    `mktemp -d`, checkpoints and raw outputs `raw_data_dir`,
     while reports, tables, figures and compact provenance stay in artifacts. Dataset path/hash references are
     guidance; this check adds no required field or gate.
   - **Judge substance:** A missing estimate or table alone is not a finding.

@@ -61,8 +61,13 @@ def readable(value):
 
 
 def resource_name(child):
-    return _text(getattr(child, 'display_title', None)) or readable(
+    name = _text(getattr(child, 'display_title', None)) or readable(
         child.route_node or child.node or child.run_id)
+    files = getattr(child, 'wait_files', None)
+    if not files:
+        return name
+    more = ' +%d' % (len(files) - 1) if len(files) > 1 else ''
+    return name + ' waits for ' + _text(os.path.basename(str(files[0]))) + more
 
 
 def resource_title_key(child):
