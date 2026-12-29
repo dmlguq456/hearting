@@ -4706,9 +4706,9 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
                  "recipient": _rpc_claim_recipient(recipient)}
         row = _fix_delay_header(row, recipient)
         _save_pending(dict(row, rpc_claim=claim))
-        steer = _codex_steer_eligible(row)
-        if row.get("codex_first_input"):
-            steer = start_interrupted = False
+        can_steer = not row.get("codex_first_input")
+        if not can_steer:
+            start_interrupted = False
         steer_turn = row.get("steer_turn_id")
         if (row.get("receipt") not in {"native-steer-accepted", "native-steer-inflight"}
                 or not isinstance(steer_turn, str) or not steer_turn):
@@ -4741,7 +4741,12 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
                 # Cancelled or superseded since the check above: not handed over.
                 # A cancel reads this row under this same lock after it is recorded.
                 raise QueueDeliveryError("request-withdrawn-before-add")
-            if not _registered_submission_current(current):
+            submission = current
+            if steer_answer and current.get("receipt") == "native-steer-inflight":
+                # The transport reaches this fallback only after a definite steer
+                # refusal. Recheck first-write authority under the same claim.
+                submission = dict(current, state=row["state"])
+            if not _registered_submission_current(submission):
                 raise QueueDeliveryError("peer-dispatch-recipient-changed-before-add")
             current = {key: value for key, value in current.items() if key != "steer_turn_id"}
             if first_input:
@@ -4768,6 +4773,15 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
 
     error = None
     try:
+        steer_answer = False
+        producer = row.get("producer_binding") or {}
+        if (can_steer and row["state"] == "pending"
+                and producer.get("schema") == _SESSION_NOTICE_PRODUCER_SCHEMA):
+            from peer_obligations import message_question_bindings
+            # The verifier skips unproved members. Require a verified answer for
+            # every sealed notice on this first native submission.
+            steer_answer = len(message_question_bindings(row)) == len(producer["records"])
+        steer = steer_answer or (can_steer and _codex_steer_eligible(row))
         path = resolve_queue_socket()
         with (codex_queue_delivery.DeliverySession(path, timeout=timeout) if before_first_add
               else contextlib.nullcontext()) as session:
@@ -4777,7 +4791,8 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
                 retry_ambiguous=False, allow_add=row["state"] == "pending", require_message_match=True,
                 before_add=before_add, steer=steer, owned_queue_only_restart=True,
                 **({"before_first_add": lambda: before_add(first_input=True), "session": session} if session else {}),
-                observe_turn=True, steer_turn_id=steer_turn, before_steer=before_steer)
+                observe_turn=True, steer_turn_id=steer_turn, before_steer=before_steer,
+                **({"queue_on_steer_refusal_read_failure": True} if steer_answer else {}))
     except (QueueDeliveryError, OSError, ValueError, RuntimeError) as exc:
         error = exc
 

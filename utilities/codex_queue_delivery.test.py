@@ -786,6 +786,31 @@ class PeerSteerAndInterruptPolicyTest(unittest.TestCase):
         self.assertEqual(server.methods().count("thread/queue/add"), 1)
         self.assertEqual(server.methods().count("thread/turns/list"), 2)
 
+    def test_failed_turn_read_fallback_requires_opt_in_and_a_server_refusal(self):
+        refused = "queue-rpc-refused:turn/steer:-32600:no active turn"
+        timeout = "queue-websocket-timeout"
+        for opt_in, steer_error, read_error, queues in (
+                (False, refused, timeout, False),
+                (True, refused, timeout, True),
+                (True, "queue-endpoint-unavailable", timeout, False),
+                (True, refused, "queue-session-endpoint-changed", False)):
+            with self.subTest(opt_in=opt_in, steer_error=steer_error, read_error=read_error):
+                server = _FakeServer(turn_status="inProgress", errors={
+                    "turn/steer": QUEUE.QueueDeliveryError(steer_error),
+                    "thread/turns/list": [None, QUEUE.QueueDeliveryError(read_error)],
+                })
+                if queues:
+                    result = self.send(server, steer=True, queue_on_steer_refusal_read_failure=opt_in)
+                    self.assertEqual(result["status"], "queued")
+                    self.assertIsNone(result["latest_turn_status"])
+                    self.assertFalse(result["started_after_interrupt"])
+                    self.assertEqual(server.methods().count("thread/queue/add"), 1)
+                    self.assertNotIn("thread/queue/start", server.methods())
+                else:
+                    with self.assertRaisesRegex(QUEUE.QueueDeliveryError, read_error):
+                        self.send(server, steer=True, queue_on_steer_refusal_read_failure=opt_in)
+                    self.assertNotIn("thread/queue/add", server.methods())
+
     def test_ambiguous_steer_is_raised_and_never_added(self):
         server = _FakeServer(turn_status="inProgress", errors={
             "turn/steer": QUEUE.QueueDeliveryError("lost", ambiguous=True)})

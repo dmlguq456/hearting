@@ -129,7 +129,7 @@ class MessageQuestionFixture:
         store.update(duty["id"], observation={"transfer_ref": ref, "transfer_bindings": {ref: producer}})
         return text, ref, recipient
 
-    def courier(self, signal, to=None):
+    def courier(self, signal, to=None, *, codex_rpc=None, delivery_id=None):
         """Run the real retained courier with only native census/RPC/I/O replaced. ``to``: the
         ``(harness, sid)`` whose window this pass can reach (the asking session's own otherwise)."""
         from split_module_fixture import patch_split
@@ -204,7 +204,7 @@ class MessageQuestionFixture:
                 mock.patch.object(session_shell, "control", side_effect=control),
                 mock.patch.object(peer_address, "presence", side_effect=lambda want_harness, want_sid, **_kwargs:
                     "present" if to is None or (want_harness, want_sid) == to else "absent"),
-                mock.patch.object(queue, "_rpc", side_effect=rpc),
+                mock.patch.object(queue, "_rpc", side_effect=codex_rpc or rpc),
                 mock.patch.object(queue, "_known_consumed", return_value=None),
                 mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=self.root / "fixture.sock"),
             ):
@@ -212,7 +212,8 @@ class MessageQuestionFixture:
             with contextlib.redirect_stdout(io.StringIO()):
                 runner._resume_session_notice_obligations(store.list(kinds={"run-notice"}), store)
         duty = next(item for item in store.list(kinds={"run-notice"})
-                    if item["intent"]["delivery_id"] == self.record(signal)["delivery_id"])
+                    if item["intent"]["delivery_id"] == (
+                        delivery_id or self.record(signal)["delivery_id"]))
         ref = (duty.get("observation") or {}).get("transfer_ref")
         return calls, ref, self.peer._read_pending(ref) if ref else None
 
