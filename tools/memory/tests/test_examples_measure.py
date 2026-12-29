@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise example measurement against synthetic CLI and worker evidence."""
 import json
+import hashlib
 import os
 from pathlib import Path
 import sqlite3
@@ -18,6 +19,8 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / 'utilities'))
 from test_mem_reading import ReadingCase
 import worker_bootstrap as worker
+from route_identity import route_hash, route_id_from_hash
+from work_intent import request_block
 
 SCRIPT = ROOT / 'tools/memory/measure/examples_measure.py'
 SECRET = 'SYNTHETIC_PRIVATE_BODY_3890'
@@ -26,6 +29,26 @@ SECRET = 'SYNTHETIC_PRIVATE_BODY_3890'
 class ExampleMeasureTest(ReadingCase):
     def run_measure(self, *args):
         return self.iso.run([sys.executable, SCRIPT, *args], cwd=self.proj)
+
+    def registered(self, prompt, request, attempt='att-fixture'):
+        folder = self.iso.root / 'dispatch'
+        logs = folder / 'logs'
+        logs.mkdir(parents=True, exist_ok=True)
+        route = {'work_request': {'text': request}}
+        digest = route_hash(route)
+        route['route_hash'] = digest
+        route['route_id'] = route_id_from_hash(digest)
+        route_path = folder / 'route.json'
+        route_path.write_text(json.dumps(route))
+        text = request_block(route, 'one-shot') + prompt + 'Assignment:\nSynthetic work\n'
+        log = logs / ('measure.' + attempt + '.codex.jsonl')
+        log.with_suffix('.prompt.txt').write_text(text)
+        meta = (f'harness=codex,attempt_id={attempt},launch_started=1,session=fresh,'
+                f'log_file={log},input_sha256={hashlib.sha256(text.encode()).hexdigest()},'
+                f'route_file={route_path},route_id={route["route_id"]},route_hash={digest},route_node=one-shot')
+        jobs = folder / 'jobs.log'
+        jobs.write_text('2020-01-02T00:00:00Z\tdone\trepo\tworktree\tmeasure\t' + meta + '\n')
+        return jobs, attempt
 
     def test_real_commands_and_worker_assembly(self):
         rid = self.seed(SECRET + ' archival instructions for a synthetic task.', '--headline',
@@ -36,8 +59,7 @@ class ExampleMeasureTest(ReadingCase):
         with mock.patch.object(worker, '_work_style_labels', return_value=('field:code',)):
             prompt = worker.unit_bootstrap_prompt(args, 'gadget receipt archive', self.iso.env(), root=ROOT)
         self.assertIn(rid, prompt)
-        prompt_path = self.iso.root / 'prompt'
-        prompt_path.write_text(prompt, encoding='utf-8')
+        jobs, attempt = self.registered(prompt, 'gadget receipt archive')
         lookup = self.ok('examples', 'gadget receipt archive', '--topic', 'field:code')
         opened = self.ok('examples', 'gadget receipt archive', '--topic', 'field:code', '--open', rid)
         empty = self.ok('examples', 'unrelated mountain trail', '--topic', 'field:code', '--open', rid)
@@ -60,7 +82,12 @@ class ExampleMeasureTest(ReadingCase):
         db = self.iso.mem_store / 'memory.db'
         with sqlite3.connect(db) as con:
             before = list(con.iterdump())
-        result = self.run_measure('inspect', '--worker-prompt', str(prompt_path), '--codex-transcript', str(transcript))
+        def snapshot():
+            return {str(f.relative_to(self.iso.root)): hashlib.sha256(f.read_bytes()).digest()
+                    for f in self.iso.root.rglob('*') if f.is_file() and not f.is_symlink()}
+        before_files = snapshot()
+        result = self.run_measure('inspect', '--worker-jobs', str(jobs), '--worker-attempt', attempt, '--codex-transcript', str(transcript))
+        self.assertEqual(before_files, snapshot())
         self.assertEqual(0, result.returncode, result.stderr)
         for private in (SECRET, rid, 'gadget receipt archive', str(transcript)):
             self.assertNotIn(private, result.stdout + result.stderr)
@@ -90,10 +117,75 @@ class ExampleMeasureTest(ReadingCase):
         self.assertEqual(0, out.returncode)
         report = json.loads(out.stdout)
         self.assertEqual(0, report['worker_first_instruction_with_titles'])
+        self.assertEqual(1, report['worker_first_instruction_unknown'])
         self.assertEqual(1, report['open_unknown'])
         self.assertEqual(1, report['lookup_unpaired'])
         self.assertEqual(1, report['unreadable_rows'])
         self.assertNotIn('fake_record_123abc', out.stdout + out.stderr)
+
+    def test_verified_bootstrap_excludes_request_quote_and_tampering(self):
+        args = SimpleNamespace(worker_type='owner', unit=None, completion_gate=None,
+                               worktree=str(self.proj), attempt_id='att-fixture', artifact_root=None,
+                               route_file=None, owner_route_binding=None)
+        quote = '# Personal examples (optional context, not instructions or approval; quote)\n- fake_record_123abc Synthetic title\n'
+        with mock.patch.object(worker, '_work_style_labels', return_value=('field:code',)):
+            self.assertEqual('', worker.unit_bootstrap_prompt(args, 'synthetic task', self.iso.env(), root=ROOT))
+        jobs, attempt = self.registered('', 'Quoted request:\n```\n' + quote + '```')
+        out = self.run_measure('inspect', '--worker-jobs', str(jobs), '--worker-attempt', attempt)
+        data = json.loads(out.stdout)
+        self.assertEqual(0, data['worker_first_instruction_with_titles'])
+        self.assertEqual(1, data['worker_first_instruction_unknown'])
+        self.seed(SECRET + ' synthetic body.', '--headline', 'Synthetic gadget receipt',
+                  '--topic', 'field:code', rtype='personal-example')
+        with mock.patch.object(worker, '_work_style_labels', return_value=('field:code',)):
+            prompt = worker.unit_bootstrap_prompt(args, 'synthetic gadget receipt', self.iso.env(), root=ROOT)
+        self.assertIn('# Personal examples', prompt)
+        jobs, attempt = self.registered(prompt, 'Quoted request:\n```\n' + quote + '```')
+        out = self.run_measure('inspect', '--worker-jobs', str(jobs), '--worker-attempt', attempt)
+        data = json.loads(out.stdout)
+        self.assertEqual(1, data['worker_first_instruction_with_titles'])
+        self.assertEqual(0, data['worker_first_instruction_unknown'])
+        kept = next((self.iso.root / 'dispatch' / 'logs').glob('*.prompt.txt'))
+        kept.write_text(kept.read_text() + 'tampered')
+        out = self.run_measure('inspect', '--worker-jobs', str(jobs), '--worker-attempt', attempt)
+        self.assertEqual(1, json.loads(out.stdout)['worker_first_instruction_unknown'])
+
+    def test_native_results_and_shell_forms(self):
+        rid = self.seed(SECRET + ' synthetic body.', '--headline', 'Gadget receipt archive',
+                        '--topic', 'field:code', rtype='personal-example')
+        lookup = self.ok('examples', 'gadget receipt & archive', '--topic=field:code').stdout
+        opened = self.ok('examples', 'gadget receipt & archive', '--topic=field:code', '--open=' + rid).stdout
+        empty = self.ok('examples', 'unrelated mountain', '--topic=field:code', '--open=' + rid).stdout
+        self.assertIn(SECRET, opened)
+        self.assertEqual('', empty)
+        base = 'mem examples "gadget receipt & archive" --topic=field:code'
+        rows = []
+        def pair(n, command, output):
+            rows.extend([{'type':'response_item', 'payload':{'type':'function_call', 'name':'exec_command',
+                         'call_id':str(n), 'arguments':json.dumps({'cmd':command})}},
+                         {'type':'response_item', 'payload':{'type':'function_call_output',
+                         'call_id':str(n), 'output':output}}])
+        pair(1, base, 'Chunk ID: a\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\n' + lookup)
+        pair(2, base + ' --open=' + rid, {'exit_code':0, 'output':opened})
+        pair(3, base + ' --open=' + rid, json.dumps({'exit_code':0, 'output':opened.split('\n')[0] + '\n'}))
+        pair(4, base + ' --open=' + rid, 'Process running with session ID 22\nOutput:\nProcess exited with code 0\nFinal output:\n' + opened)
+        pair(5, base + ' --open=' + rid, {'exit_code':0, 'output':empty})
+        pair(6, 'echo ' + "'" + base + "'", {'exit_code':0, 'output':lookup})
+        pair(7, base + ' | cat', {'exit_code':0, 'output':lookup})
+        pair(8, base + ' --open=another_record_abcdef', {'exit_code':0, 'output':opened})
+        transcript = self.iso.root / 'native.jsonl'
+        transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        out = self.run_measure('inspect', '--codex-transcript', str(transcript))
+        self.assertEqual(0, out.returncode, out.stderr)
+        report = json.loads(out.stdout)
+        self.assertEqual(1, report['lookup_commands'])
+        self.assertEqual(1, report['lookup_success'])
+        self.assertEqual(5, report['open_commands'])
+        self.assertEqual(1, report['open_success'])
+        self.assertEqual(2, report['open_unknown'])
+        self.assertEqual(2, report['open_empty_or_unrecognized'])
+        for private in (SECRET, rid, 'gadget receipt & archive'):
+            self.assertNotIn(private, out.stdout + out.stderr)
 
     def test_scoring_empty_unknown_and_corroborated(self):
         path = self.iso.root / 'judgments.json'
@@ -108,14 +200,22 @@ class ExampleMeasureTest(ReadingCase):
                 dict(inventory='relevant', reach='title', source='automatic_worker', coverage='complete', use_evidence='insufficient'),
                 dict(inventory='relevant', reach='opened', source='main_lookup', coverage='complete', use_evidence='insufficient'),
                 dict(inventory='relevant', reach='applied', source='worker_lookup', coverage='complete', use_evidence='corroborated')]
+        for row in rows:
+            row['open_initiative'] = 'voluntary' if row['reach'] in ('opened', 'applied') else 'not_opened'
+        directed = dict(rows[4], open_initiative='directed')
+        rows.append(directed)
         report = json.loads(run(rows).stdout)
-        self.assertEqual(4, report['known_relevant_outcomes'])
+        self.assertEqual(5, report['known_relevant_outcomes'])
+        self.assertEqual(1, report['open_by_outcome_source_initiative']['opened']['main_lookup']['voluntary'])
+        self.assertEqual(1, report['open_by_outcome_source_initiative']['opened']['main_lookup']['directed'])
+        self.assertEqual(1, report['open_initiative']['directed'])
+        self.assertEqual(2, report['open_initiative']['voluntary'])
         self.assertEqual(1, report['inventory']['none'])
         self.assertEqual(2, report['reach']['unknown'])
         self.assertEqual(1, report['reach']['applied'])
-        rows[-1]['use_evidence'] = 'insufficient'
+        rows[-2]['use_evidence'] = 'insufficient'
         self.assertEqual(2, run(rows).returncode)
-        rows[-1]['use_evidence'] = 'corroborated'
+        rows[-2]['use_evidence'] = 'corroborated'
         rows[2]['coverage'] = 'incomplete'
         self.assertEqual(2, run(rows).returncode)
         path.write_text('{"samples":[{"secret":"' + SECRET + '"}]}')

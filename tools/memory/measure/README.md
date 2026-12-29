@@ -97,24 +97,32 @@ use the counts, not excerpts, for a shareable report.
 
 ```sh
 python3 tools/memory/measure/examples_measure.py inspect \
-  --worker-prompt <kept-first-instruction> --codex-transcript <codex-jsonl>
+  --worker-jobs <dispatch-jobs-log> --worker-attempt <attempt> --codex-transcript <codex-jsonl>
 python3 tools/memory/measure/examples_measure.py score <judgments-json>
 ```
 
-Either inspect input may be omitted. Give an actual kept first instruction, not a
-log of multiple prompts. The first-instruction count looks for the v4.184.29
-example heading and title row **outside** the saved-preference block. It is a
-candidate delivery, not proof that a particular title was relevant, that the
-instruction was delivered, or that a person opened it. Verify the first input's
-provenance and distinguish a quoted block from the runtime's own block. Existing
-`reach_measure.py count` finds registered worker inputs and reports unreadable
-ones, but its preference-block extraction cannot measure these example titles.
+Either inspect input may be omitted. Worker delivery requires a fresh, started
+registered attempt, a kept prompt whose digest matches the registry, and its
+sealed route and request. The scanner checks the route hash and locates the
+launcher bootstrap immediately after the exact assembled request. Only that
+assembly form is supported; other forms are unknown. A title row
+there is a candidate delivery, not proof of relevance or of opening. It also
+supports a bootstrap containing examples without a preference block. A missing
+or damaged input, resumed session, missing provenance, ambiguous boundary or
+unavailable sealed route is `worker_first_instruction_unknown`, never a zero
+delivery. `--worker-prompt <kept-first-instruction>` can inspect an unverified
+file, but its delivery is always unknown: a request can quote any heading.
+Existing `reach_measure.py count` finds registered worker inputs and reports
+unreadable ones, but its preference-block extraction cannot measure these titles.
 
 The Codex reader counts direct, single `mem examples ... --topic ...` commands
 in `response_item` `function_call` rows for `exec_command`, paired by call ID
-with `function_call_output`. A zero exit and the expected v4.184.29 result
-heading is a candidate title/open success; empty, nonzero, incomplete, unknown
-or unpaired results are separate. These are command events, not distinct people,
+with `function_call_output`. The parser accepts a native result object, its JSON
+string encoding, or the supported completed textual envelope with `Output:` or
+`Final output:` after the exit status. Running, explicitly truncated and unknown
+formats are unknown. A successful open requires a zero exit, the exact requested
+ID in the heading and a nonempty complete-line body. Empty, nonzero, incomplete,
+unknown or unpaired results are separate. These are command events, not distinct people,
 examples, tasks, or applications. Manually check the command's origin, context,
 result and chronology: tests, documents, measurement, quoted shell commands,
 resumes and repeated calls are not independent voluntary use. A result header
@@ -150,10 +158,10 @@ The example is entirely synthetic:
 
 ```json
 {"samples": [
-  {"inventory": "none", "reach": "unknown", "source": "none", "coverage": "complete", "use_evidence": "not_assessed"},
-  {"inventory": "relevant", "reach": "title", "source": "automatic_worker", "coverage": "complete", "use_evidence": "insufficient"},
-  {"inventory": "relevant", "reach": "opened", "source": "main_lookup", "coverage": "complete", "use_evidence": "insufficient"},
-  {"inventory": "relevant", "reach": "applied", "source": "worker_lookup", "coverage": "complete", "use_evidence": "corroborated"}
+  {"inventory": "none", "reach": "unknown", "source": "none", "coverage": "complete", "open_initiative": "not_opened", "use_evidence": "not_assessed"},
+  {"inventory": "relevant", "reach": "title", "source": "automatic_worker", "coverage": "complete", "open_initiative": "not_opened", "use_evidence": "insufficient"},
+  {"inventory": "relevant", "reach": "opened", "source": "main_lookup", "coverage": "complete", "open_initiative": "voluntary", "use_evidence": "insufficient"},
+  {"inventory": "relevant", "reach": "applied", "source": "worker_lookup", "coverage": "complete", "open_initiative": "directed", "use_evidence": "corroborated"}
 ]}
 ```
 
@@ -167,6 +175,10 @@ The example is entirely synthetic:
   judgment of origin, not something the transcript parser proves.
 - `coverage`: `complete` or `incomplete` for the observation window. A missing
   transcript, inaccessible result or unknown window is incomplete.
+- `open_initiative`: `voluntary`, `directed`, `unknown`, or `not_opened`.
+  Judge the opening's cause separately from its outcome: an instruction to open
+  makes it `directed`; evidence insufficient to distinguish the cause is
+  `unknown`. Use `not_opened` unless the outcome is `opened` or `applied`.
 - `use_evidence`: `corroborated`, `insufficient`, or `not_assessed`. Only
   `applied` accepts `corroborated`, and it requires it.
 
@@ -174,5 +186,16 @@ The example is entirely synthetic:
 `no_samples` status is distinct from samples with unknown evidence; the
 `known_relevant_outcomes` denominator includes only the four judged outcomes,
 not empty inventories or unknowns. Report each category, source, coverage and
-unknown count beside any derived rates. A sampled review is evidence about that
+unknown count beside any derived rates. The cross-tab
+`open_by_outcome_source_initiative` keeps main and worker openings, their
+initiative and their final outcome together. A sampled review is evidence about that
 sample, not an estimate of all work unless its sampling design supports one.
+
+A synthetic comparison of application: a generic filing task leaves the order
+of two labels unspecified. An opened example gives a distinctive order, and the
+subsequent artifact uses that order with independent evidence connecting the
+choice to the opening: a reviewer may judge `applied`. If the original task
+already specifies the same order, the matching artifact does not establish that
+the example caused it; without further evidence leave `opened` and
+`use_evidence=insufficient`. Both examples are hypothetical and contain no
+personal material.
