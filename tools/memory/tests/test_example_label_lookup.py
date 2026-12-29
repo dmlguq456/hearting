@@ -79,22 +79,35 @@ class ExampleLookupTest(LegacyExamplesFixture):
             path = root / 'roles/units' / (name + '.md')
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('synthetic unit')
-        code = ('import sys; from pathlib import Path; import memory_work_labels as labels; '
+        code = (f'import sys; sys.path[:0]={str(HERE.parents[2] / "utilities")!r}, {str(HERE.parent)!r}; '
+                'from pathlib import Path; import memory_work_labels as labels; '
                 'import mem; labels.ROOT=Path(sys.argv.pop(1)); sys.argv[0]="mem"; mem._cli_main()')
-        def read(*extra):
-            return self.iso.run([sys.executable, '-c', code, str(root), 'examples', 'cinnamon compass',
-                                 '--topic', 'field:code', '--topic', 'unit:dev/backend', *extra], cwd=self.proj).stdout
-        for broken in (False, True):
-            if broken:
+        unknown = self.seed('A distinct synthetic umbrella engraving with sufficient detail.', '--headline',
+                            'Purple umbrella engraving', '--topic', 'unit:imagined/review', rtype='personal-example')
+        def read(query, unit, *extra):
+            result = self.iso.run([sys.executable, '-c', code, str(root), 'examples', query,
+                                   '--topic', 'field:code', '--topic', 'unit:' + unit, *extra], cwd=self.proj)
+            self.assertEqual(0, result.returncode, result.stderr)
+            return result.stdout
+        for mode in ('complete', 'ordinary-file', 'broken'):
+            if mode == 'ordinary-file':
+                (root / 'roles/units/.DS_Store').write_text('irrelevant')
+            if mode == 'broken':
                 path = root / 'roles/units/qa/code-review.md'
                 path.unlink()
                 path.symlink_to('missing.md')
-            self.assertEqual('', read())
-            self.assertEqual('', read('--open', rid))
+            self.assertIn(rid, read('cinnamon compass', 'qa/code-review'))
+            self.assertIn('Synthetic cinnamon', read('cinnamon compass', 'qa/code-review', '--open', rid))
+            self.assertEqual('', read('cinnamon compass', 'dev/backend'))
+            self.assertEqual('', read('cinnamon compass', 'dev/backend', '--open', rid))
+            if mode != 'broken':
+                self.assertIn(unknown, read('purple umbrella', 'dev/backend'))
+                self.assertIn('distinct synthetic', read('purple umbrella', 'dev/backend', '--open', unknown))
 
     def test_other_routing_identifiers_are_not_content(self):
         body = 'A synthetic private case with enough descriptive details for storage.'
-        for title in ('unit:dev/backend', 'field:docs migration'):
+        for title in ('unit:dev/backend', 'field:docs migration', '_unit:dev/backend_',
+                      '_field:docs_ migration', '**field:docs** migration'):
             self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body,
                                            '--headline', title, '--topic', 'field:invented').returncode)
             rid = self.seed(body + title, '--headline', title, '--topic', 'field:invented', rtype='personal-example')
@@ -124,11 +137,14 @@ class ExampleLookupTest(LegacyExamplesFixture):
         self.assertIn(main, self.ok('examples', 'copper lantern', '--topic', 'field:code').stdout)
 
     def test_korean_inflections(self):
-        rid = self.seed('합성 문서 사례에서 임계값을 확인하고 기록한다.', '--headline', '재고 주문 기준 조정 기록', '--alias', '주문할지', '--topic', 'field:code', rtype='personal-example')
+        body = '합성 문서 사례에서 임계값을 확인하고 기록한다.'
+        rid = self.seed(body, '--headline', '재고 주문 기준 조정 기록', '--topic', 'field:code', rtype='personal-example')
         queries = ['재고 주문 기준', '재고 몇 개 남으면 다시 주문', '재고가 몇 개 남았을 때 주문할지 정하는 함수를 만든다', '언제 주문할지 재고를 보고 정하기', '재주문 기준을 정한다']
         for query in queries:
-            with self.subTest(query=query):
+            with self.subTest(query=query, mode='candidate'):
                 self.assertIn(rid, self.ok('examples', query, '--topic', 'field:code').stdout)
+            with self.subTest(query=query, mode='open'):
+                self.assertIn(body, self.ok('examples', query, '--topic', 'field:code', '--open', rid).stdout)
         self.assertNotIn(rid, self.ok('examples', '주문 주문할지', '--topic', 'field:code').stdout)
         self.assertNotIn(rid, self.ok('examples', '재고 무관한 달력', '--topic', 'field:code').stdout)
         self.assertNotIn(rid, self.ok('examples', '재주문 주문할지', '--topic', 'field:code').stdout)
@@ -140,17 +156,44 @@ class ExampleLookupTest(LegacyExamplesFixture):
         self.assertNotIn(unrelated, self.ok('examples', '장면 정원', '--topic', 'field:code').stdout)
         self.assertNotIn(unrelated, self.ok('examples', '정원 code', '--topic', 'field:code').stdout)
 
+    def test_repeat_forms_share_one_clue_in_both_directions(self):
+        for base in ('검사', '평가', '시도', '배포', '주문', '검토', '측정'):
+            with self.subTest(base=base):
+                repeat = '재' + base
+                groups = mem._example_word_groups(f'{base} {repeat} {repeat}했지만 {repeat}를')
+                self.assertEqual(1, len(groups))
+                self.assertEqual(1, mem._example_overlap(groups, mem._example_word_groups(base)))
+        for noun in ('재산세', '재난민', '재봉틀'):
+            with self.subTest(noun=noun):
+                self.assertEqual(0, mem._example_overlap(mem._example_word_groups(noun),
+                                                        mem._example_word_groups(noun[1:])))
+
     def test_korean_distinct_nouns_and_common_endings(self):
         body = '합성 사례에서 서로 다른 항목을 검토하고 기록한다.'
         tax = self.seed(body, '--headline', '재산세 산정 기준', '--topic', 'field:lab', rtype='personal-example')
         self.assertIn(tax, self.ok('examples', '재산세 기준', '--topic', 'field:lab').stdout)
         self.assertEqual('', self.ok('examples', '산세 기준', '--topic', 'field:lab', '--open', tax).stdout)
+        for query in ('산세하세요 기준', '공구를 산세할지 정하는 기준'):
+            self.assertNotIn(tax, self.ok('examples', query, '--topic', 'field:lab').stdout)
+            self.assertEqual('', self.ok('examples', query, '--topic', 'field:lab', '--open', tax).stdout)
         acid = self.seed(body + ' 두 번째.', '--headline', '산세 처리 기준', '--topic', 'field:lab', rtype='personal-example')
         self.assertEqual('', self.ok('examples', '재산세 기준', '--topic', 'field:lab', '--open', acid).stdout)
         self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body, '--headline',
                                         '교정했고 교정하는', '--topic', 'field:docs').returncode)
+        for title in ('교정했지만 교정하는', '검토 재검토'):
+            self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body, '--headline', title,
+                                           '--topic', 'field:docs').returncode)
+            repeat = self.seed(body + title, '--headline', title, '--topic', 'field:docs', rtype='personal-example')
+            self.assertNotIn(repeat, self.ok('examples', title, '--topic', 'field:docs').stdout)
+            self.assertEqual('', self.ok('examples', title, '--topic', 'field:docs', '--open', repeat).stdout)
+        schedule = self.seed(body + ' 일정.', '--headline', '검토 일정', '--topic', 'field:docs', rtype='personal-example')
+        with self.subTest('repeat prefix across two independent clues: candidate'):
+            self.assertIn(schedule, self.ok('examples', '재검토 일정', '--topic', 'field:docs').stdout)
+        with self.subTest('repeat prefix across two independent clues: open'):
+            self.assertIn(body, self.ok('examples', '재검토 일정', '--topic', 'field:docs', '--open', schedule).stdout)
         scan = self.seed(body + ' 스캔.', '--headline', '스캔 기준', '--topic', 'field:docs', rtype='personal-example')
         self.assertIn(scan, self.ok('examples', '기준에 맞춰 스캔하세요', '--topic', 'field:docs').stdout)
+        self.assertIn(scan, self.ok('examples', '기준에 맞춰 스캔했습니다', '--topic', 'field:docs').stdout)
         verbal = self.seed(body + ' 반대.', '--headline', '자료를 스캔하세요 기준', '--topic', 'field:docs', rtype='personal-example')
         self.assertIn(verbal, self.ok('examples', '스캔 기준', '--topic', 'field:docs').stdout)
 

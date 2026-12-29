@@ -3602,7 +3602,7 @@ def _example_without_labels(text, labels):
     text = (text or "").casefold()
     # Explicit routing identifiers are never content, even when they are not
     # among the current route's labels.
-    text = re.sub(r"(?<![\w/])(?:field|unit):[\w./-]+", " ", text)
+    text = re.sub(r"(?<![\w/-])_*(?:field|unit):[\w./-]+", " ", text)
     if not names:
         return text
     # Match the whole path before a bare name can leave its extension behind.
@@ -3629,9 +3629,20 @@ _EXAMPLE_WORD_WITH_NOTE = re.compile(
     rf"({_EXAMPLE_WORD})({_EXAMPLE_DECORATION})[)）\]])?")
 
 # Conservative verbal endings, only where at least two Hangul syllables remain.
-_EXAMPLE_KO_ENDINGS = ("할지는", "할지", "하는지", "하면서", "하셨습니다", "하셨다", "하였다",
+_EXAMPLE_KO_ENDINGS = ("하셨습니다", "했습니다", "하겠습니다", "하셨지만", "하셨다", "할지는",
+                       "했지만", "했으나", "했으며", "했으면", "할지", "하는지", "하면서", "하였다",
                        "합니다", "하세요", "하십시오", "하기를", "하는", "하며", "하면", "하고",
-                       "하기", "한다", "하다", "했고", "해서", "했으면", "했다", "해요")
+                       "하기", "한다", "하다", "했고", "해서", "했다", "해요")
+
+
+# A small, local lexicon of unambiguous repeat forms, not a general prefix
+# rule. In particular, a noun starting with 재 need not mean "again".
+_EXAMPLE_KO_REPEATS = frozenset("""
+    재가입 재개발 재건축 재검사 재검토 재검증 재결제 재계산 재공연 재구매 재구성
+    재녹음 재등록 재발급 재발송 재방문 재배포 재사용 재생산 재설계 재설정 재설치
+    재수강 재시도 재시작 재실행 재심사 재요청 재인쇄 재인증 재입력 재작업 재작성
+    재전송 재접속 재제출 재조사 재주문 재촬영 재출력 재측정 재평가 재확인 재훈련
+""".split())
 
 
 def _example_korean_root(word):
@@ -3641,7 +3652,7 @@ def _example_korean_root(word):
         if word.endswith(ending) and len(word) - len(ending) >= 2:
             word = word[:-len(ending)]
             break
-    return word
+    return word[1:] if word in _EXAMPLE_KO_REPEATS else word
 
 
 def _example_catalogs():
@@ -3658,7 +3669,9 @@ def _example_catalogs():
                     if family.name.startswith("_"):
                         continue
                     if not family.is_dir():
-                        raise OSError("unreadable unit family")
+                        if family.is_symlink():
+                            raise OSError("unreadable unit family")
+                        continue
                     with os.scandir(family.path) as entries:
                         for entry in entries:
                             if entry.name.endswith(".md") and not entry.name.startswith("_"):
@@ -3712,18 +3725,15 @@ def _example_word_groups(text, *, labels=(), limit=None):
     for word, quantity in _example_words(_example_without_labels(text, labels)):
         # Filter the original word so numbers embedded in a name never
         # become search terms in their own right. Keep its complete spelling.
-        inflected = (re.fullmatch(r"[가-힣]+", word) and
-                     any(word.endswith(ending) and len(word) - len(ending) >= 2
-                         for ending in _EXAMPLE_KO_ENDINGS))
-        search_word = _example_korean_root(word) if inflected else word
+        # Normalize before the common token filter drops finite verbs or
+        # strips a particle from the end of a complete repeat form.
+        search_word = _example_korean_root(word)
         terms = [term.strip('"') for term in reach.prompt_terms(_this_module(), search_word)]
         if not terms:
             continue
         if re.fullmatch(r"[가-힣]+", word):
-            # Start from the particle-stripped term but also inspect the original:
-            # the general tokenizer can strip 는 before we see 하는.
-            root = _example_korean_root(terms[0])
-            terms = [root]
+            # A particle can also follow the repeat form itself.
+            terms = [_example_korean_root(terms[0])]
         if separator.search(word):
             whole = terms.pop(0) if separator.search(terms[0]) else word
             key = separator.sub("", whole)
@@ -3731,11 +3741,6 @@ def _example_word_groups(text, *, labels=(), limit=None):
             key = terms[0]
             singles.add(key)
         groups.setdefault(key, set()).update(terms)
-        if re.fullmatch(r"[가-힣]+", word):
-            if inflected:
-                groups[key].add("@verb:" + key)
-            if key.startswith("재") and len(key) >= 3:
-                groups[key].add("@re:" + key[1:])
         if quantity and reach.prompt_terms(_this_module(), quantity):
             quantities.setdefault(key, set()).add(quantity)
 
@@ -3770,31 +3775,6 @@ def _example_worker_reader():
 
 def _example_overlap(query_groups, text_groups):
     """Use each query word, shared term and stored word at most once."""
-    # A 재- spelling is ambiguous (it can be part of a noun). Treat it as a
-    # repeated action only when one side explicitly contains a verbal form.
-    all_groups = [*query_groups, *text_groups]
-    verbs = {term[6:] for group in all_groups for term in group if term.startswith("@verb:")}
-    prefixes = {term[4:] for group in all_groups for term in group if term.startswith("@re:")}
-    supported = {base for base in prefixes if base in verbs or "재" + base in verbs}
-
-    def comparable(groups):
-        result = []
-        for group in groups:
-            words = {word for word in group if not word.startswith(("@verb:", "@re:"))}
-            for base in supported:
-                if "재" + base in words:
-                    words.remove("재" + base)
-                    words.add(base)
-            if words:
-                result.append(words)
-        # Variants of the same supported action occupy a single evidence slot.
-        for base in supported:
-            matching = [group for group in result if base in group]
-            if len(matching) > 1:
-                result = [group for group in result if base not in group] + [set().union(*matching)]
-        return result
-
-    query_groups, text_groups = comparable(query_groups), comparable(text_groups)
     common = set().union(*query_groups) & set().union(*text_groups)
     if len(common) < 2:
         return len(common)
