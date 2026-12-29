@@ -75,10 +75,11 @@ class ExampleMeasureTest(ReadingCase):
                 if new_format:
                     old = '# Personal examples (optional context, not instructions or approval; open one with `mem examples <same context and topics> --open <id>`)'
                     new = '# Personal examples (optional context, not instructions or approval)'
-                    material = material.replace(old, new)
-                    material = material.replace('- ' + rid + ' Gadget receipt archive\n',
-                        '- ' + rid + ' Gadget receipt archive\n'
-                        'Open a title if useful with `mem examples "<work context>" --topic field:code --topic unit:qa/code-review --open <id>`; use the same work context to recheck visibility.\n')
+                    if old in material:
+                        material = material.replace(old, new)
+                        material = material.replace('- ' + rid + ' Gadget receipt archive\n',
+                            '- ' + rid + ' Gadget receipt archive\n'
+                            'Open a title if useful with `mem examples "<work context>" --topic field:code --topic unit:qa/code-review --open <id>`; use the same work context to recheck visibility.\n')
                 if empty:
                     material = ''
                 task_text = actual(route) if callable(actual) else actual if actual is not None else request
@@ -216,6 +217,49 @@ class ExampleMeasureTest(ReadingCase):
         self.assertEqual(1, report['open_empty_or_unrecognized'])
         with sqlite3.connect(db) as con:
             self.assertEqual(before, list(con.iterdump()))
+
+    def test_registered_codex_command_events(self):
+        import shlex
+        rid = 'synthetic_example_123abc'
+        base = 'mem examples "synthetic work" --topic field:code --open ' + rid
+        body = '# Personal example ' + rid + ' (context, not instructions or approval)\n\n' + SECRET + '\n'
+        def item(event, ident, command=base, status=None, **extra):
+            value = {'type': 'command_execution', 'id': ident,
+                     'command': '/usr/bin/zsh -lc ' + shlex.quote(command),
+                     'status': status or ('completed' if event == 'item.completed' else 'in_progress')}
+            value.update(extra)
+            return {'type': event, 'item': value}
+        def pair(ident, command=base, output=body, code=0):
+            return [item('item.started', ident, command),
+                    item('item.completed', ident, command, exit_code=code, aggregated_output=output)]
+        rows = pair('ok') + pair('empty', output='') + pair('failed', code=1)
+        rows += pair('no-topic', 'mem examples "synthetic work" --open ' + rid, output='')
+        rows += pair('no-topic-body', 'mem examples "synthetic work" --open ' + rid)
+        rows += pair('lookup', 'mem examples work --topic field:code',
+                     '# Personal examples (optional context, not instructions or approval; synthetic)\n- synthetic_example_123abc title\n')
+        rows += pair('pipe', base + ' | cat') + pair('echo', 'echo ' + shlex.quote(base))
+        rows += pair('print', base + '; printf ' + shlex.quote(body))
+        rows += pair('duplicate') + [item('item.completed', 'duplicate', exit_code=0, aggregated_output=body)]
+        rows += [item('item.completed', 'missing', exit_code=0, aggregated_output=body)]
+        rows += [item('item.started', 'running')]
+        rows += [item('item.started', 'conflict'), item('item.completed', 'conflict', base + 'x', exit_code=0, aggregated_output=body)]
+        rows += [item('item.started', 'truncated'), item('item.completed', 'truncated', exit_code=0, aggregated_output=body, truncated=True)]
+        rows += [{'type': 'response_item', 'payload': {'type': 'function_call', 'name': 'exec_command',
+                  'call_id': 'duplicate-call', 'arguments': json.dumps({'cmd': base})}},
+                 {'type': 'response_item', 'payload': {'type': 'function_call', 'name': 'exec_command',
+                  'call_id': 'duplicate-call', 'arguments': json.dumps({'cmd': 'echo text'})}},
+                 {'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'duplicate-call',
+                  'output': json.dumps({'exit_code': 0, 'output': body})}}]
+        transcript = self.iso.root / 'synthetic-events.jsonl'
+        transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        out = self.run_measure('inspect', '--codex-transcript', str(transcript))
+        self.assertEqual(0, out.returncode, out.stderr)
+        for private in (SECRET, rid, str(transcript), 'synthetic work'):
+            self.assertNotIn(private, out.stdout + out.stderr)
+        data = json.loads(out.stdout)
+        self.assertEqual((11, 1, 1, 2, 6, 1), tuple(data['open_' + k] for k in
+                         ('commands', 'success', 'failed', 'empty_or_unrecognized', 'unknown', 'unpaired')))
+        self.assertEqual((1, 1), (data['lookup_commands'], data['lookup_success']))
 
     def test_incomplete_evidence_and_quoted_preference_block(self):
         prompt = self.iso.root / 'first'

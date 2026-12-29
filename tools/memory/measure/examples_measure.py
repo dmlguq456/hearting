@@ -21,8 +21,8 @@ WORKER_OPEN_RE = re.compile(
 OPEN_HEADING = '# Personal example '
 
 
-def command_kind(command):
-    """Return the direct command type and requested ID, never shell pipelines."""
+def simple_words(command):
+    """Split one literal shell command without evaluating any shell syntax."""
     if not isinstance(command, str):
         return None
     quote, escaped, token_started = None, False, False
@@ -52,9 +52,20 @@ def command_kind(command):
         else:
             token_started = True
     try:
-        words = shlex.split(command[:end])
+        return shlex.split(command[:end])
     except ValueError:
         return None
+
+
+def command_kind(command, *, wrapped=False):
+    """Return the direct command type and requested ID, never shell pipelines."""
+    words = simple_words(command)
+    if words is None:
+        return None
+    if wrapped and len(words) == 3 and words[0] == '/usr/bin/zsh' and words[1] == '-lc':
+        words = simple_words(words[2])
+        if words is None:
+            return None
     if words and re.fullmatch(r'python(?:[0-9.]+)?', Path(words[0]).name):
         words = words[1:]
     if len(words) < 3 or Path(words[0]).name not in ('mem', 'mem.py') or words[1] != 'examples':
@@ -68,14 +79,16 @@ def command_kind(command):
                 dest.append(words[i + 1])
             elif word.startswith(option + '='):
                 dest.append(word[len(option) + 1:])
-    if not topics or any(not x for x in topics) or len(opened) > 1 or any(not x for x in opened):
+    if any(not x for x in topics) or len(opened) > 1 or any(not x for x in opened):
         return None
-    return ('open', opened[0]) if opened else ('lookup', None)
+    if not topics:
+        return ('open', opened[0], False) if opened else None
+    return ('open', opened[0], True) if opened else ('lookup', None, True)
 
 
 def result_type(raw, command):
     """Accept terminal native envelopes; unknown is never a successful open."""
-    kind, requested = command
+    kind, requested, has_topic = command
     if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
@@ -110,6 +123,8 @@ def result_type(raw, command):
         return 'failed'
     if not body:
         return 'empty_or_unrecognized'
+    if not has_topic:
+        return 'unknown'
     if kind == 'open':
         header = f'# Personal example {requested} (context, not instructions or approval)\n\n'
         if not body.startswith(header):
@@ -272,7 +287,8 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
                     totals['worker_first_instruction_with_titles'] += 1
                     break
     if transcript:
-        pending = {}
+        calls = collections.defaultdict(list)
+        events = collections.defaultdict(list)
         with open(transcript, encoding='utf-8') as handle:
             for line in handle:
                 try:
@@ -280,7 +296,14 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
                 except ValueError:
                     totals['unreadable_rows'] += 1
                     continue
-                if not isinstance(row, dict) or row.get('type') != 'response_item':
+                if not isinstance(row, dict):
+                    continue
+                if row.get('type') in ('item.started', 'item.updated', 'item.completed'):
+                    item = row.get('item')
+                    if isinstance(item, dict) and item.get('type') == 'command_execution' and isinstance(item.get('id'), str) and item['id']:
+                        events[item['id']].append((row['type'], item))
+                    continue
+                if row.get('type') != 'response_item':
                     continue
                 p = row.get('payload')
                 if not isinstance(p, dict):
@@ -291,14 +314,45 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
                         kind = command_kind(args.get('cmd', args.get('command', '')))
                     except (ValueError, TypeError, AttributeError):
                         kind = None
-                    if kind and isinstance(p.get('call_id'), str):
-                        pending[p['call_id']] = kind
-                        totals[kind[0] + '_commands'] += 1
-                elif p.get('type') == 'function_call_output' and p.get('call_id') in pending:
-                    kind = pending.pop(p['call_id'])
-                    totals[kind[0] + '_' + result_type(p.get('output'), kind)] += 1
-        for kind in pending.values():
-            totals[kind[0] + '_unpaired'] += 1
+                    if isinstance(p.get('call_id'), str):
+                        calls[p['call_id']].append(('call', kind))
+                elif p.get('type') == 'function_call_output' and isinstance(p.get('call_id'), str):
+                    calls[p['call_id']].append(('output', p.get('output')))
+        for entries in calls.values():
+            kinds = [value for event, value in entries if event == 'call' and value]
+            if not kinds:
+                continue
+            kind = kinds[0]
+            totals[kind[0] + '_commands'] += 1
+            if len(entries) == 1:
+                totals[kind[0] + '_unpaired'] += 1
+            elif len(entries) == 2 and entries[0][0] == 'call' and entries[1][0] == 'output':
+                totals[kind[0] + '_' + result_type(entries[1][1], kind)] += 1
+            else:
+                totals[kind[0] + '_unknown'] += 1
+        for entries in events.values():
+            kinds = [command_kind(item.get('command'), wrapped=True) for _, item in entries]
+            known = [kind for kind in kinds if kind]
+            if not known:
+                continue
+            kind = known[0]
+            totals[kind[0] + '_commands'] += 1
+            starts = [item for event, item in entries if event == 'item.started']
+            ends = [item for event, item in entries if event == 'item.completed']
+            if len(starts) == 1 and not ends and len(entries) == 1:
+                totals[kind[0] + '_unpaired'] += 1
+            elif (len(starts) != 1 or len(ends) != 1 or entries[0][0] != 'item.started'
+                  or entries[-1][0] != 'item.completed' or any(k != kind for k in kinds)
+                  or any(item.get('command') != starts[0].get('command') for _, item in entries)
+                  or starts[0].get('status') not in ('in_progress', 'running')
+                  or ends[0].get('status') != 'completed'):
+                totals[kind[0] + '_unknown'] += 1
+            else:
+                end = ends[0]
+                result = {'exit_code': end.get('exit_code'), 'output': end.get('aggregated_output'),
+                          'status': end.get('status'), 'truncated': end.get('truncated'),
+                          'output_truncated': end.get('output_truncated')}
+                totals[kind[0] + '_' + result_type(result, kind)] += 1
         totals['codex_transcripts_read'] = 1
     keys = ('worker_first_instructions_read', 'worker_first_instruction_with_titles', 'worker_first_instruction_unknown', 'codex_transcripts_read',
             'unreadable_rows', *(k + '_' + v for k in ('lookup', 'open')

@@ -121,7 +121,14 @@ The Codex reader counts direct, single `mem examples ... --topic ...` commands
 in `response_item` `function_call` rows for `exec_command`, paired by call ID
 with `function_call_output`. The parser accepts a native result object, its JSON
 string encoding, or the supported completed textual envelope with `Output:` or
-`Final output:` after the exit status. Running, explicitly truncated and unknown
+`Final output:` after the exit status. It also reads registered Codex worker
+`item.started` / `item.completed` command-execution events, accepting a direct
+command inside one literal `/usr/bin/zsh -lc` wrapper without executing it.
+The matching ID, command and terminal state must agree; missing starts, duplicate
+or conflicting events remain unknown, and a start without completion is unpaired.
+An explicit open without a topic counts as an attempt, but a nonempty zero-exit
+result cannot establish success; topicless lookups remain excluded.
+Running, explicitly truncated and unknown
 formats are unknown. The original-token-count field alone does not indicate
 truncation; explicit truncation markers and flags do. A literal copy of a tool
 cut marker in an example is indistinguishable from a cut and remains unknown.
