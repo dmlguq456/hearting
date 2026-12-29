@@ -2035,9 +2035,8 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
     when it is the one open question at this seat with no answer on its way; with two or more,
     a number, a choice's words or a sentence is an ordinary prompt.
 
-    A question only a reply raised (``REPLY_ORIGIN``) does not count there: it takes the input that
-    names one of its choices, and is otherwise withdrawn, for the person has spoken in the window.
-    Input that could name a choice of two questions answers neither."""
+    A question only a reply raised (``REPLY_ORIGIN``) counts there too, but takes only input that names
+    one of its choices; otherwise it is withdrawn, for the person has spoken in the window."""
     value = {"seat_key": seat_key, "harness": harness, "session_id": session_id}
     path = _signal_path(value)
     if path is None and _seat_signal_paths(seat_key):
@@ -2060,16 +2059,12 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
         if not opened:
             return opened is not None
         unanswered = [row for row in opened if not message_answer_pending(row)]
-        raised = [row for row in unanswered if row.get("origin") == REPLY_ORIGIN]
-        own = [row for row in unanswered if row.get("origin") != REPLY_ORIGIN]
-        named = lambda row: bool(row["detail"]["questions"][0].get("choices"))  # noqa: E731
-        taken = [(row, given) for row in [*filter(named, raised), *(own if len(own) == 1 else ())]
-                 if (given := message_prompt_answer(row, answer)) is not None]
-        if len(taken) > 1:                  # one that takes any words gives way to a choice by name
-            taken = [(row, given) for row, given in taken if named(row)]
-        taker, answer = taken[0] if len(taken) == 1 else (None, None)
-        for row in raised:
-            if row is not taker:
+        taker = unanswered[0] if len(unanswered) == 1 else None
+        if taker and taker.get("origin") == REPLY_ORIGIN and not taker["detail"]["questions"][0].get("choices"):
+            taker = None                    # any words would do: they are the person's next request, not its answer
+        answer = message_prompt_answer(taker, answer) if taker else None
+        for row in unanswered:
+            if row.get("origin") == REPLY_ORIGIN and (row is not taker or answer is None):
                 with suppress(OSError, ValueError, TypeError):
                     _withdraw_message(row["id"], row, {"actor": "direct"}, seat_locked=True)
         if isinstance(answer, list):        # the choices of a several-choice question, typed by number

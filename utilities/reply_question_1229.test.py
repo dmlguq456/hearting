@@ -300,24 +300,27 @@ class TakenBackTest(Base):
                 self.own(harness, "다음 배포를 금요일 저녁에 할까요?", choices=("금요일 저녁", "월요일 아침"))
                 self.assertEqual(len(self.rows(harness)), 2)
 
-    def test_a_question_the_window_registered_answers_as_before_beside_a_raised_one(self):
+    def test_with_two_open_questions_typed_words_answer_neither(self):
+        """The raised one counts as open: it goes, for the person has spoken, and the window's own stays."""
         choices = ("금요일 저녁", "월요일 아침")
         for harness in HARNESSES:
-            for typed, reply, answer, left in (
-                    ("월요일 아침", DELETE, DELETE_ANSWER, []),            # its own choice's words
-                    ("그렇게 해", DELETE, DELETE_ANSWER, ["open"]),        # an ordinary prompt leaves it open
-                    ("2", CHOICES, CHOICES_ANSWER, ["open"]),              # could be either: answers neither
-                    ("나무 울타리", CHOICES, CHOICES_ANSWER, ["open"])):   # the raised one's own words
-                with self.subTest(harness=harness, typed=typed):
+            for typed, own, reply, answer in (
+                    ("2", (), CHOICES, CHOICES_ANSWER),                 # "how many use it?" beside a numbered choice
+                    ("응, 지워", (), DELETE, DELETE_ANSWER),            # two questions that take any words
+                    ("2", choices, CHOICES, CHOICES_ANSWER),
+                    ("나무 울타리", choices, CHOICES, CHOICES_ANSWER),  # the raised one's own words
+                    ("월요일 아침", choices, DELETE, DELETE_ANSWER)):   # its own choice's words
+                with self.subTest(harness=harness, typed=typed, own=bool(own)):
                     self.prompt(harness, NOTICE)
-                    mine = self.own(harness, "다음 배포를 언제 할까요? " + typed, choices=choices)
+                    mine = self.own(harness, "몇 명이 쓰나요? " + typed + reply[:4], choices=own)
                     self.prompt(harness, NOTICE)
                     self.end_turn(harness, reply, answer)
-                    self.assertEqual(len(self.rows(harness)), 2)
+                    raised = next(row for row in self.rows(harness) if row["id"] != mine["id"])
                     self.prompt(harness, typed)
-                    self.assertEqual([row["lifecycle"] for row in self.rows(harness)], left)
-                    if left:
-                        waits.close_message(harness, SID, mine["seat_key"], mine["id"])
+                    self.assertEqual([row["id"] for row in self.rows(harness)], [mine["id"]])
+                    ended = next(row for row in self.rows(harness, None) if row["id"] == raised["id"])
+                    self.assertEqual((ended["lifecycle"], ended["closed"]["actor"]), ("cancelled", "direct"))
+                    waits.close_message(harness, SID, mine["seat_key"], mine["id"])
 
 
 class LightModelPathTest(unittest.TestCase):
