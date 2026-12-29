@@ -1505,7 +1505,9 @@ class PinHandoffHolderLineageTest(unittest.TestCase):
             successor, path = routes[target]
             return {"successor": {**successor, "resume_from_node": "full-run",
                                   "nodes": [{"id": "full-run"}], "reused_nodes": []},
-                    "successor_route": str(path), "owner_attempt_id": f"att-{index}"}
+                    "successor_route": str(path), "owner_attempt_id": f"att-{index}",
+                    "route_file": str(routes[index][1]), "resource_records": [],
+                    "resources": [{"kind": "resource", "run_id": self.RUN, "preserved": True}]}
         return proof
 
     def _holder(self, routes, **kwargs):

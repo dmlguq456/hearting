@@ -2045,6 +2045,17 @@ def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
         node_id, resource = node["id"], node.get("kind") == "resource-runner"
         if not resource and not owner_run_stage(node) or resource and node_id in host_payload_nodes(route):
             return ""
+        if resource and str(route.get("reason") or "").startswith("owner-pin-handoff:"):
+            from capability_route_continuation import _continuation_source_jobs
+            from dispatch_resource_wait import HolderUnobserved, held_watches
+            try:
+                kept = held_watches(route, str(Path(jobs or _continuation_source_jobs(route)).resolve()), node_id)
+            except (HolderUnobserved, OSError, ValueError):
+                return f"{node_id} is waiting for its preserved run records to be readable"
+            if kept:
+                runs = ", ".join(row["run_id"] for _, row in kept)
+                return (f"{node_id} already has preserved run(s) {runs}. Use the existing owner resource wait "
+                        "and start the declared verification after the prerequisites and exit are proven.")
         import artifact_context  # this route's own bound cycle: another route's inherited cycle never fills a path
         output_dir = artifact_context.resolve_context(environ={}, route=route, route_file=route_file).output_dir
         if resource:

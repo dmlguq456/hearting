@@ -1586,6 +1586,40 @@ def _completion_instant(marker: Mapping[str, object]):
     return instant if instant.tzinfo is not None and instant.utcoffset() is not None else None
 
 
+def inherited_resource_prerequisites_current(route, resource, row, jobs, holder):
+    """Check reopened prerequisites before recognizing an inherited result."""
+    if not holder.get("observed", True):
+        return False
+    if not holder.get("inherited") or all(
+            hop.get("resume_from_node") == resource["id"] for hop in holder["chain"]):
+        return True
+    from capability_route_continuation import verified_reused_dependency
+    from dispatch_resource_wait import supervisor
+
+    module = _route_module()
+    try:
+        dependencies = [(route, next(item for item in route["nodes"] if item["id"] == dep), None)
+                        for dep in resource.get("depends_on") or []]
+        dependencies += [verified_reused_dependency(route, resource, dep["node_id"])
+                         for dep in resource.get("reused_dependencies") or []]
+        if not dependencies:
+            return False
+        for producer_route, producer, reused in dependencies:
+            path = (Path(reused["marker_path"]) if reused else module.completion_dir(
+                producer_route["route_id"], jobs=jobs) / f"{producer['id']}.json")
+            marker = json.loads(path.read_bytes())
+            if (gate_currency(producer_route, producer, path, marker, observe=True, jobs=jobs).state != "current"
+                    or completion_attempt_readiness(producer_route, producer, marker, Path(jobs)).state != "ready"):
+                return False
+            if producer.get("completion_gate") == "hash-bound-smoke" and (
+                    not isinstance(marker.get("source_subject"), dict)
+                    or not supervisor().runner().current_smoke_matches_launch(row, marker["evidence"])):
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        return False
+
+
 def _settled_run_uses_smoke(route, resource, resource_marker, marker_path, smoke, smoke_marker, jobs):
     """Prove the settled run used the bytes of this current smoke completion."""
     if (resource.get("kind") != "resource-runner"
@@ -1894,6 +1928,9 @@ def _resource_stage_marker_current(route, node, marker, marker_path, jobs):
                         or evidence.get("owner_terminal_settlement") is True)
                 or marker.get("evidence", {}).get("path") != output):
             return GateCurrency("resource-stage-not-current", "completion-marker-missing")
+        if not inherited_resource_prerequisites_current(
+                route, node, row, jobs_path or owner_wait.get("jobs"), responsibility):
+            return GateCurrency("resource-stage-not-current", "resource-owner-prerequisites-unverified")
         return None
     except FileNotFoundError:
         return (GateCurrency("resource-stage-not-current", "completion-marker-missing")

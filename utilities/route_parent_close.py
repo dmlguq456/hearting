@@ -1876,19 +1876,42 @@ def verified_owner_pin_handoff_close(route, *, jobs=None):
         # the next pass reads it afresh.
         if _file_version(ledger.journal_path) != journal_version:
             return None
+        resources = result.get("resources", [])
+        records = close_intent.get("resources", [])
+        if any(not isinstance(items, list) or not all(isinstance(item, dict) for item in items)
+               for items in (resources, records)):
+            return None
+        if any(item.get("kind") == "resource" and not isinstance(item.get("run_id"), str)
+               for item in [*resources, *records]):
+            return None
         return {"route": sealed, "route_file": str(path), "owner_attempt_id": owner_attempt,
                 "launch_harness": launch_harness, "target_harness": target_harness,
-                "successor": successor, "successor_route": str(successor_path_value or "")}
+                "successor": successor, "successor_route": str(successor_path_value or ""),
+                "resources": resources, "resource_records": records}
     except (OSError, ValueError, TypeError, KeyError, UnicodeError, AttributeError):
         return None
+
+
+def handoff_keeps_resource_node(successor, node, kind="resource", *, resume=None):
+    """The unfinished node still exists, including behind a reopened dependency."""
+    nodes = {item["id"]: item for item in successor.get("nodes") or []}
+    if node not in nodes or any(item.get("node_id") == node for item in successor.get("reused_nodes") or []):
+        return False
+    resume = resume or successor.get("resume_from_node")
+    if resume == node:
+        return True
+    if kind != "resource" or nodes[node].get("kind") != "resource-runner" or resume not in nodes:
+        return False
+    from capability_route_markers import _downstream_node_ids
+    return node in _downstream_node_ids(successor, resume)
 
 
 def pin_handoff_holder(route_file, route_id, route_hash, node, run_id, *, kind="resource", jobs=None):
     """The route that now holds a run recorded under one route.
 
     Identity unless that route was closed by a verified owner-pin handoff whose
-    result preserved this run and whose successor resumes this node; then the
-    successor holds it, hop by hop to the end of the lineage.
+    result preserved this run and whose successor still needs this node. The
+    execution can already exist while the successor reopens an earlier dependency.
 
     ``observed`` separates "nothing moved" from "could not look": an unclosed
     route, a close that is not an owner-pin handoff, a run that was not
@@ -1919,8 +1942,7 @@ def pin_handoff_holder(route_file, route_id, route_hash, node, run_id, *, kind="
     def unobserved(reason):
         return {**current, "observed": False, "unobserved_reason": reason}
 
-    def preserved(outcome):
-        resources = outcome.get("resources")
+    def preserved(resources):
         return isinstance(resources, list) and any(
             isinstance(item, dict) and item.get("run_id") == run_id
             and item.get("kind") == kind and item.get("preserved") is True
@@ -1952,16 +1974,33 @@ def pin_handoff_holder(route_file, route_id, route_hash, node, run_id, *, kind="
             if not isinstance(outcome, dict):
                 return unobserved("outcome-invalid")
             # Most rows end here: the cheap sidecar says this route kept nothing.
-            if outcome.get("summary") != "owner-pin-handoff" or not preserved(outcome):
+            if outcome.get("summary") != "owner-pin-handoff" or not preserved(outcome.get("resources")):
                 return current
             proof = verified_owner_pin_handoff_close(sealed, jobs=jobs)
             successor = (proof or {}).get("successor")
             if not isinstance(successor, dict):
                 return current
-            nodes = [item.get("id") for item in successor.get("nodes") or [] if isinstance(item, dict)]
-            reused = [item.get("node_id") for item in successor.get("reused_nodes") or []
-                      if isinstance(item, dict)]
-            if successor.get("resume_from_node") != node or node not in nodes or node in reused:
+            if proof["route_file"] != str(path) or not preserved(proof["resources"]):
+                return unobserved("handoff-resource-binding-mismatch")
+            if not handoff_keeps_resource_node(successor, node, kind):
+                return current
+            resume = successor.get("resume_from_node")
+            if resume != node:
+                from capability_route_markers import _continuation_node_projection
+                if not handoff_keeps_resource_node(sealed, node, kind, resume=resume):
+                    return unobserved("handoff-resource-node-mismatch")
+                source_node = WS.route_node(sealed, node)
+                projected = _continuation_node_projection(source_node, successor.get("reused_nodes") or [])
+                target_node = WS.route_node(successor, node)
+                if any(projected.get(key) != target_node.get(key) for key in (
+                        "kind", "completion_gate", "outputs", "continuation", "source_contract_hash",
+                        "depends_on", "source_depends_on", "reused_dependencies")):
+                    return unobserved("handoff-resource-node-mismatch")
+            recorded = [item["row"] for item in proof["resource_records"]
+                        if item.get("kind") == kind == "resource" and item.get("run_id") == run_id
+                        and isinstance(item.get("row"), dict)]
+            if recorded and not any(item.get("node") == node and item.get("route") == route_file
+                                    for item in recorded):
                 return current
             successor_file = proof.get("successor_route")
             current = {"route_file": successor_file,
@@ -1973,6 +2012,7 @@ def pin_handoff_holder(route_file, route_id, route_hash, node, run_id, *, kind="
                            "route_hash": successor.get("route_hash"),
                            "route_file": successor_file,
                            "owner_attempt_id": proof.get("owner_attempt_id"),
+                           "resume_from_node": successor.get("resume_from_node"),
                        }],
                        "observed": True, "unobserved_reason": None}
     except (OSError, ValueError, TypeError, KeyError, UnicodeError, AttributeError) as error:

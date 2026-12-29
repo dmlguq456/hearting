@@ -8872,7 +8872,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
             if message and message.get("state") == "received":
                 matched = peer_obligations.acknowledge_session_notice_delivery(message, roots=[root])
                 to = message.get("to") or {}
-                if (matched and "answer_binding" not in (item[4].get("receipt") or {})   # taken is taken for an answer
+                if (matched and not {"answer_binding", "resource_run_id"}.intersection(item[4].get("receipt") or {})
                         and (to.get("harness"), to.get("session_id")) != group_key):
                     unread.add((item[2], item[4]["delivery_id"]))   # an earlier holder's model never answered it
                     continue
@@ -10615,7 +10615,6 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         print("prompted=false reason=empty-body")
         return 1
 
-    body = body.rstrip("\n")
     if producer_binding is not None and sender is not None:
         raise ValueError("producer-binding-with-sender")
     if producer_binding is not None:
@@ -10633,8 +10632,28 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         from_name = _from_name(from_harness, from_sid)
     else:
         from_sid, from_harness = _current_session_identity()
+        if (from_sid and from_harness in _PROMPT_HARNESSES and args.target == f"{from_harness}:{from_sid}"
+                and os.environ.get("HEARTING_RESOURCE_RUN_ID") and not args.no_trailer and not args.ref
+                and all(value is None for value in (expected_recipient, on_prepared, handoff,
+                    resolved_recipient, request, display_line, transfer_ref)) and not private_body):
+            import session_notice
+            try:
+                publication = session_notice.publish_resource_prompt(from_harness, from_sid, body)
+            except (OSError, ValueError, RuntimeError):
+                print("prompted=unverified reason=run-notice-unavailable")
+                return 5
+            if publication is not None:
+                notice, created = publication
+                address = f"target={args.target} via=run-notice ref={notice['delivery_id']}"
+                if created:
+                    print(f"prompted=queued {address} reason={notice['state']}")
+                    return _PROMPT_EXIT["queued"]
+                print(f"prompted=unverified {address} reason=run-notice-publication-ambiguous "
+                      f"existing_state={notice['state']}")
+                return _PROMPT_EXIT["unverified"]
         from_identity = (from_sid, from_harness, _project_of(os.getcwd()))
         from_name = _from_name(from_harness, from_sid)
+    body = body.rstrip("\n")
     sender_row = {"harness": from_harness, "session_id": from_sid, "name": from_name}
     if (sender or {}).get("server"):
         sender_row.update(name=sender.get("name"), server=sender["server"], tag=sender.get("tag") or "")

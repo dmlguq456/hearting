@@ -1704,6 +1704,17 @@ def _visibility_sidecar(run) -> Path:
     return run.fx.root / "artifacts" / ".runtime" / "routes" / (record["route_id"] + ".outcome.json")
 
 
+def e31_settle(run):
+    # Leave a recent result in the panel before testing how its visibility
+    # details react. A closed route does not need an active row for this event.
+    meta = route0_pairs(run, "owner-0")
+    ended = CLOCK_BASE - 800
+    run.fx.append_rows([attempt_row(ended, "done", "slug-0", meta, str(run.fx.work))])
+    write_json(run.fx.outcome_path(0), {
+        "route_id": meta["route_id"], "route_hash": meta["route_hash"],
+        "terminal_gate_proven": True, "closed_at": iso(ended)}, CLOCK_BASE - 1)
+
+
 def e31a(run):  # a closed-route sidecar where the route-visibility reader looks for it
     record = route_record(run.fx.root, 0)
     write_json(_visibility_sidecar(run), {
@@ -1917,7 +1928,8 @@ EVENTS = [
     ("E30", "a route record rewritten with the same size and mtime",
      [Step("same stat, other content", e30, expect={**REG_STILL, "route_wait_reuses": "+", **CODEX_STILL})]),
     ("E31", "a route-visibility outcome sidecar rewritten with the same size and mtime",
-     [Step("sidecar written", e31a, expect={**REG_STILL, **CODEX_STILL}),
+     [Step("recent result kept", e31_settle, expect={**REG_APPEND, **CODEX_STILL}),
+      Step("sidecar written", e31a, expect={**REG_STILL, **CODEX_STILL}),
       Step("same size and mtime, other content", e31b, expect={**REG_STILL, **CODEX_STILL})]),
     # E32/E33/E35/E37: the S2 judgment of a route is computed again only when one of its inputs changed.
     ("E32a", "a raised gate appears in one route's journal",
