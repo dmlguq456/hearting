@@ -796,6 +796,49 @@ class ReleaseHeldByLiveProcessTest(unittest.TestCase):
                         self.assertEqual(distribution._release_held_by_live_process(new), held)
                         self.assertEqual(distribution._release_held_by_live_process(mid), (False, ""))
 
+    @unittest.skipUnless(shutil.which("node"), "needs the host's Node")
+    def test_the_design_server_started_through_its_link_holds_only_its_own_release(self):
+        # Each Claude window runs `~/.claude/tools/design-mcp/server.js`. Holding
+        # no descriptor on its release, it kept every superseded one (2026-12-29:
+        # 121 releases, a disk at 99%).
+        import subprocess
+        source = Path(__file__).resolve().parents[1] / "design-mcp"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            own, other = base / "releases" / "v-own", base / "releases" / "v-other"
+            other.mkdir(parents=True)
+            shipped = own / "tools" / "design-mcp"
+            registered = own / "adapters" / "claude" / "tools" / "design-mcp"
+            shipped.mkdir(parents=True)
+            registered.mkdir(parents=True)
+            for name in ("server.js", "browser.mjs", "package.json"):
+                shutil.copyfile(source / name, shipped / name)
+                (registered / name).symlink_to(Path("../../../../tools/design-mcp") / name)
+            tools = base / "claude-home" / "tools"
+            tools.parent.mkdir()
+            tools.symlink_to(own / "adapters" / "claude" / "tools", target_is_directory=True)
+            # Empty stand-ins for the packages; the transport reads input as the real one does.
+            for name, body in {
+                    "@modelcontextprotocol/sdk/server/mcp.js":
+                        "export class McpServer { tool() {} async connect() { process.stdin.resume(); } }",
+                    "@modelcontextprotocol/sdk/server/stdio.js": "export class StdioServerTransport {}",
+                    "zod/index.js": "const any = new Proxy(() => any, { get: () => any }); export const z = any;",
+                    "sharp/index.js": "export default 1;"}.items():
+                module = base / "node_modules" / name
+                module.parent.mkdir(parents=True, exist_ok=True)
+                module.write_text(body, encoding="utf-8")
+                package = name.split("/")[:2 if name.startswith("@") else 1]
+                base.joinpath("node_modules", *package, "package.json").write_text(
+                    '{"type": "module", "main": "index.js"}', encoding="utf-8")
+            server = subprocess.Popen(
+                ["node", str(tools / "design-mcp" / "server.js")], cwd=base, text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self.addCleanup(server.communicate, timeout=10)
+            self.assertIn("[design-mcp] ready", server.stderr.readline())
+            self.assertEqual(distribution._release_held_by_live_process(other), (False, ""))
+            self.assertEqual(distribution._release_held_by_live_process(own),
+                             (True, f"live-process:{server.pid}"))
+
     def test_a_release_cairn_sync_names_is_an_external_pin(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
