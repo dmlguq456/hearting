@@ -5734,6 +5734,43 @@ class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
    self.assertEqual(self.probes(self.plain).state,"empty")
    self.assertEqual(D.attempt_process_quiescence(self.plain,terminal_receipt=True).state,"quiescent")
 
+ def run_as(self,pid,uid):
+  """`pid` reads as running under `uid`."""
+  real=Path.read_text
+  target=f"/proc/{pid}/status"
+  def read_text(path,*args,**kwargs):
+   text=real(path,*args,**kwargs)
+   if str(path)==target:
+    return "".join(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n" if line.startswith("Uid:") else line+"\n"
+                   for line in text.splitlines())
+   return text
+  return mock.patch.object(Path,"read_text",read_text)
+
+ def test_an_unreadable_child_of_an_unreadable_session_across_a_uid_boundary_is_outside_the_attempt(self):
+  # 12-29: another machine mounted a folder here over ssh. root's `sshd [priv]` forks `sshd: user@notty`,
+  # which forks `sftp-server`; neither shows its environment, and the mount keeps both for days.
+  with self.chain(2,env={}) as chain,self.denied(chain[1][0],chain[2][0]),self.run_as(chain[0][0],0):
+   self.assertGreater(int(chain[0][1]),int(self.plain["pid_start"]))
+   self.assertEqual(self.probes(self.plain).state,"empty")
+   self.assertEqual(D.attempt_process_quiescence(self.plain,terminal_receipt=True).state,"quiescent")
+
+ def test_only_unreadable_parents_that_forked_it_lead_to_the_uid_boundary(self):
+  # A readable parent on the way is what an attempt's own unreadable child hangs under.
+  with self.chain(2,env={}) as chain,self.denied(chain[2][0]),self.run_as(chain[0][0],0):
+   self.unverifiable(self.plain,chain[2][0])
+  # A parent that may have adopted it never gave it its environment.
+  with self.chain(2,env={},extra=("/opt/hearting/utilities/model-worker-governor.py",)) as chain, \
+       self.denied(chain[1][0],chain[2][0]),self.run_as(chain[0][0],0):
+   self.unverifiable(self.plain,chain[2][0])
+  # No other UID above: every parent runs as the attempt's user.
+  with self.chain(2,env={}) as chain,self.denied(chain[1][0],chain[2][0]):
+   probe=self.probes(self.plain)
+   self.assertEqual((probe.state,probe.blocker.rpartition("+")[2]),("unverifiable","1"))
+  # A parent younger than its child holds a reused number.
+  with self.chain(2,env={}) as chain,self.denied(chain[1][0],chain[2][0]),self.run_as(chain[0][0],0), \
+       self.stat_fields(self.edit(chain[1][0],19,lambda _start:str(int(chain[2][1])+1))):
+   self.unverifiable(self.plain,chain[2][0])
+
  def test_two_unreadable_levels_under_a_younger_tagged_ancestor_are_outside_the_attempt(self):
   # A network sandbox's outer stage and its fork child, both denied.
   with self.chain(2) as chain,self.denied(chain[1][0],chain[2][0]):
