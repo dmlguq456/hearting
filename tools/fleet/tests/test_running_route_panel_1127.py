@@ -398,6 +398,35 @@ class RunningRoutePanel(unittest.TestCase):
         self.assertFalse(history["current"])
         self.assertTrue(route_is_history(history))
 
+    def test_a_closed_handed_route_stays_out_of_current_work_while_its_owner_lingers(self):
+        import human_wait_state as cache
+
+        parent, successor = ("claude", "closing-origin"), ("opencode", "closing-successor")
+        for stage_status in ("running", "done"):
+            with self.subTest(stage_status=stage_status):
+                self.lines.clear()
+                slug = "closing-" + stage_status
+                rid = self.handoff_route(slug, parent)
+                self.row("att-stage-" + stage_status, stage_status, node="execute",
+                         parent_attempt_id="att-" + slug, parent_sid=parent[1], parent_harness=parent[0])
+                self.write_jobs()
+                self.handoff(parent, successor, [slug])
+                self.close_route(proven=stage_status == "done")
+
+                _view, panels, snapshot, fleet = self.handoff_surfaces(parent, successor)
+                closed, = [r for r in fleet.routes if r["id"] == rid]
+                tag = next(row["tag"] for row in fleet.sessions if row["sid"] == parent[1])
+                counts, _opened = live.current_route_counts(fleet.routes)
+                self.assertEqual((closed["closed"], closed["current"], closed["session_tag"]), (True, False, tag))
+                self.assertEqual(counts, {})
+                for pair in (parent, successor):
+                    self.assertEqual(panels[pair]["routes"], [])
+                    self.assertEqual(cache.cached_statusline(*pair)[1], "")
+                    summary = live.build_view_model(snapshot, accepted_detail={
+                        "key": {"harness": pair[0], "sid": pair[1]},
+                    }).system["task_summary"]
+                    self.assertEqual(summary["by_route"], {})
+
     def test_an_unreadable_handoff_file_leaves_only_its_route_unattributed(self):
         from dispatch_seat_handover import _snapshot_path
         import session_tidy
