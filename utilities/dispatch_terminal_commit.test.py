@@ -3775,6 +3775,20 @@ class LegItemsInSealedSummaryTest(unittest.TestCase):
                 self.assertIn("결과: 완료", text)
                 self.assertNotIn("미충족", text)
 
+    def test_the_sealed_summary_says_how_code_work_stands_to_the_shared_spec(self):
+        Path(self.request.route_file).with_name("route.outcome.json").write_text(json.dumps({"head_commit": "b" * 40}))
+        self.report.write_text("## 바뀐 것\n- spec-significance: within-spec (결함 수정)\n", encoding="utf-8")
+        plain = self.seal(None)[1]                                      # this project has no shared spec
+        self.assertNotIn("명세:", plain)
+        reference = self.root / "shared/spec/ref_1/reference.json"
+        reference.parent.mkdir(parents=True)
+        reference.write_text("{}")
+        self.slot = self.root / "with-spec"
+        self.slot.mkdir()
+        text = self.seal(None)[1]
+        self.assertEqual(text.count("명세: 닿지 않음 — 결함 수정\n"), 1)
+        self.assertEqual(text.replace("명세: 닿지 않음 — 결함 수정\n", ""), plain)
+
     def test_an_unreadable_items_reading_leaves_the_summary_unchanged_and_never_fails_the_commit(self):
         self.slot = self.root / "broken"
         self.slot.mkdir()

@@ -1819,7 +1819,7 @@ def _entrance_line(route, primary, t):
 
 
 def completion_summary(route, primary, *, route_file=None, t=None, cost=None, corrections=None, assessment=None,
-                       publication=None, owner=None, tier_notes=None, same_model=None, leg_items=None,
+                       spec="", owner=None, tier_notes=None, same_model=None, leg_items=None,
                        seen="", review=None, correction=None, continued_failure=False) -> str:
     """The runtime's close text for one completed owner: intent, result, cost, changes, checks, the rest.
 
@@ -1828,8 +1828,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     itself; a report whose headings cannot be matched is named, not summarised,
     so nothing is invented and nothing unverified reads as verified. The labels
     come from the shared UI-text catalog (`t`; English unless Korean is declared).
-    A shared-spec `publication` the settlement observed as pending is named on
-    one line right after the result: it does not hold the completion back.
+    `spec` (`spec_line`) says what the work did to the project's shared spec, on one line right after the result
+    and on top of the summary's cap: every other line is as it would be without it.
     `tier_notes` (`model_profile.top_stage_tier_notes`, `lowered_review_notes`) name each stage that ran
     below its selected tier, on one line beside the review-independence one. That line takes only the room
     the summary leaves, so it never pushes the artifact path out; without it the summary is unchanged.
@@ -1885,15 +1885,7 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
         lines.append(t("completion.unchanged_failure_continued"))
     if seen:
         lines.append(seen)
-    if isinstance(publication, dict) and publication.get("status") == "pending":
-        reason = publication.get("detail") or publication.get("reason") or "-"
-        lines.append(t("completion.publication_pending", reason=_line(reason, 160)))
-    elif isinstance(publication, dict) and publication.get("status") == "admitted" and not publication.get("coverage"):
-        proof = (publication.get("admission") or {}).get("spec_merge") or {}
-        renumbered = (proof.get("evidence") or {}).get("renumbered")
-        if renumbered:
-            moves = " · ".join(f"{row['path']} {row['from']} → {row['to']}" for row in renumbered)
-            lines.append(t("completion.publication_renumbered", moves=_line(moves, 220)))
+    spec_at = len(lines)
     for state in ("undelivered", "unknown"):
         if (corrections or {}).get(state):
             lines.append(t("completion.corrections_" + state, count=corrections[state]))
@@ -1948,13 +1940,119 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     asked_done = t("completion.intent_done", done=_line(intent["done"], 100)) if intent.get("done") else ""
     if asked_done and len(asked_done) <= MAX_SUMMARY_CHARS - len(rendered) - 1:
         lines.insert(1 + bool(goal), asked_done)       # right under the head and the intent
-        rendered = "\n".join(line for line in lines if line.strip())
-    rendered = rendered[:MAX_SUMMARY_CHARS].rstrip()
+        spec_at += 1
+    if spec:
+        lines.insert(spec_at, spec)
+    rendered = "\n".join(line for line in lines if line.strip())
+    rendered = rendered[:MAX_SUMMARY_CHARS + (len(spec) + 1 if spec else 0)].rstrip()
     under = goal_line_of(route, t)
     if under:
         shown = rendered.split("\n")
         rendered = "\n".join(shown[:1 + bool(goal)] + [under] + shown[1 + bool(goal):])
     return rendered + "\n" + _results_tables(text)
+
+
+# ---------------------------------------------------------------------------
+# What finished code work did to the project's shared spec (stage-dispatch PRD)
+# ---------------------------------------------------------------------------
+
+# The judgment `spec-significance` (or the same words in Korean), and "the PRD was not changed".
+_SPEC_MARK = re.compile(r"spec[-_ ]?significan\w*|(?:명세|스펙|PRD|\bspec)\s*(?:판단|판정|영향|impact)", re.I)
+_SPEC_KEPT = re.compile(r"(?:명세|스펙|PRD|\bspec\b(?!-))[^.|]{0,40}?(?:(?:고치|바꾸|갱신하|수정하|변경하|개정하|건드리)지\s?않"
+                        r"|(?:변경|갱신|개정|수정)\S{0,2}\s*(?:하지 않|없|필요하지))|(?:no|without) (?:spec|prd) change", re.I)
+_SPEC_WHY = re.compile(r"[가-힣](?:라|서|어|아|여|므로),?\s|필요하지")          # "... 이라 PRD는 고치지 않았다"
+_SPEC_INSIDE = re.compile(r"within|existing|unchanged|안의|안에서|안입|안이[다라]|(?:범위|명세|spec|계약) ?안\b|그대로|이미|기존|지키게"
+                          r"|(?:결함|버그|회귀|오류|고장) ?(?:수정|고침|수리)|(?:다루|다룬|정한|적은|적힌|담은)[^.]{0,30}(?:없|못)", re.I)
+_SPEC_NO = re.compile(r"[\W_]*(?:[은는가]\s)?[\W_]*(?:없음|없다|없습|해당\s*(?:PRD\S?\s*)?(?:없|하지)|아니|none\b|no\b)", re.I)
+_SPEC_YES = re.compile(r"[\W_]*(?:있음|있습|있다|해당(?:합|한|함|[:.])|yes\b)|.{0,40}(?:명세에 해당합|[이가] 바[뀜뀐])", re.I)
+_SPEC_TOLD = re.compile(r"(?<!route )(?:지시|과제|요청|의뢰)\S?(?:\s지시)?(?:대로|에 따라)|미[뤘룬룸뤄]|보류|deferred|excluded by", re.I)
+# Not a look at the shared PRD: no `spec/` in the work folder, no right to write it, or a decision list taken for it.
+_SPEC_UNSEEN = re.compile(r"(?:저장소|작업\s?(?:폴더|트리|가지)|work\s?tree|checkout|SPEC_ROOT|root)[^.]{0,40}(?:spec\b|PRD|비어)\S{0,12}\s?"
+                          r"(?:없|absent|있어)|spec/\S{0,10}\s?(?:없|absent)|읽기 전용|쓰기 범위|(?:DECISIONS|대장|결정 본문).{0,40}?(?:안의|그대로|이미)", re.I)
+_SPEC_SEEN = re.compile(r"기존|수정이|고침이|(?:다루|정한|적은)[^.]{0,30}없|PRD \S*\d")
+
+
+def _spec_judgments(text) -> dict:
+    """`{kind: reason}` of the lines that judge the work against the spec: `untouched` (inside the spec as it is),
+    `missing` (it is affected), `held` (told not to write it now). A line that is not clear is left out, and a
+    `spec-significance` line stands before any other sentence about the PRD."""
+    found = {True: {}, False: {}}
+    for line in text.splitlines():
+        mark, kept = next(reversed([*_SPEC_MARK.finditer(line)]), None), _SPEC_KEPT.search(line)
+        if not mark and not kept:
+            continue
+        start = mark.end() if mark else line.rfind(". ", 0, kept.start()) + 1
+        said = line[start:]
+        inside, no = _SPEC_INSIDE.search(said), mark and _SPEC_NO.match(said)
+        if _SPEC_TOLD.search(said) and not inside:
+            kind = "held"
+        elif mark and not no and (_SPEC_YES.match(said) or mark[0].lower().endswith("significant")):
+            kind = "missing" if not inside else None
+        elif _SPEC_UNSEEN.search(line) and not _SPEC_SEEN.search(line):
+            kind = None
+        else:
+            kind = "untouched" if inside or no or kept and (mark or _SPEC_WHY.search(line[start:kept.end()])) else None
+        words = re.sub(r"^[은는가]\s", "", re.sub(r"[`*|]+", "", said).strip(" \t:：=—–-·.,>("))
+        words = re.sub(r"^(?:within[- ]spec|해당 없음|없음|none)\b[^\w「]*", "", words, flags=re.I)
+        first = re.match(r"(?!within).{20,}?(?=\.\s)", words)              # one sentence is enough of a reason
+        words = first[0] if first else words
+        if words.count(")") > words.count("("):
+            words = words.replace(")", "", 1)
+        if kind:
+            found[bool(mark)].setdefault(kind, _line(words, 80))
+    return found[True] or found[False]
+
+
+def _published_prds(root, publication) -> str:
+    """`memory-system v79 · session-tidy`: each PRD the confirmed shared revision changed, with the version it newly states."""
+    from artifact_spec_storage import read_file, read_inventory
+    from spec_merge import _NUMBERED
+    reference, revision = publication["shared_reference_id"], publication["shared_reference_revision_id"]
+    order = json.loads((root / "shared/spec" / reference / "reference.json").read_text(encoding="utf-8"))["revisions"]
+    prior = order[order.index(revision) - 1] if order.index(revision) else None
+    digests = lambda at: {row["path"]: row["sha256"] for row in read_inventory(root, reference, at)["files"]
+                          if Path(row["path"]).name == "prd.md" and "_internal" not in row["path"]} if at else {}
+    versions = lambda at, name: {int(found[2]) for line in read_file(root, reference, at, name).data.decode("utf-8").splitlines()
+                                 for found in [_NUMBERED.match(line)] if found and found[1] == "v"}
+    names, (now, before) = [], (digests(revision), digests(prior))
+    for name in (name for name in now if now[name] != before.get(name)):
+        stated = versions(revision, name) - (versions(prior, name) if name in before else set())
+        names.append((name.removesuffix("prd.md").strip("/") or "PRD") + (f" v{max(stated)}" if stated else ""))
+    return " · ".join(names)
+
+
+def spec_line(route, head, publication, files, t) -> str:
+    """The one line on finished work and its project's shared spec, or "" (no shared spec, no code change, the
+    spec's own work, or nothing readable). It only repeats what is recorded: the publication the runtime observed,
+    else the judgment the worker wrote in `files`; one that is missing, unclear or contradicted is `unknown`."""
+    try:
+        publication = publication if isinstance(publication, dict) else {}
+        root, status = Path(route["artifact_root"]), publication.get("status")
+        if status == "pending":
+            return t("completion.spec_pending", reason=_line(publication.get("detail") or publication.get("reason") or "-", 160))
+        changed = route.get("capability") == "autopilot-code" and head and head != route.get("source_commit")
+        if status == "admitted":
+            proof = {} if publication.get("coverage") else (publication.get("admission") or {}).get("spec_merge") or {}
+            moves = " · ".join(f"{row['path']} {row['from']} → {row['to']}"
+                               for row in (proof.get("evidence") or {}).get("renumbered") or ())
+            if not changed and not moves:
+                return ""
+            try:
+                names = t("completion.spec_covered") if publication.get("coverage") else _published_prds(root, publication)
+            except Exception:  # noqa: BLE001 -- the revision is confirmed; only its name is missing
+                names = ""
+            return (t("completion.spec_published") + (" — " + _line(names, 120) if names else "")
+                    + (" · " + t("completion.spec_moved", moves=_line(moves, 220)) if moves else ""))
+        if not changed or not any((root / "shared/spec").glob("*/reference.json")):
+            return ""
+        texts = (Path(path).read_text(encoding="utf-8") for path in files if path and Path(path).is_file())
+        said = next(filter(None, map(_spec_judgments, texts)), {})
+        if len(said) != 1:                  # nothing written, or two judgments that differ
+            return t("completion.spec_unknown")
+        (kind, reason), = said.items()
+        return t("completion.spec_" + kind, reason=reason or t("completion.spec_no_reason"))
+    except Exception:  # noqa: BLE001 -- the summary is the same without the line
+        return ""
 
 
 # Up to this many product lines made at one of these tiers, the tool itself says no independent review is

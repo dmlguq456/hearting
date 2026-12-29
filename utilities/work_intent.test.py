@@ -406,16 +406,89 @@ class CompletionSummaryTest(unittest.TestCase):
         self.route_file = self.root / "rt-5555555555555555.json"
         self.route_file.write_text(json.dumps(self.route))
 
-    def test_shared_spec_move_adds_only_one_line_and_empty_moves_leave_bytes_alone(self):
-        original = WI.completion_summary(self.route, self.report)
-        evidence = {"policy_version": "spec-merge-v3"}
-        publication = {"status": "admitted", "admission": {"spec_merge": {"evidence": evidence}}}
-        self.assertEqual(WI.completion_summary(self.route, self.report, publication=publication), original)
-        evidence["renumbered"] = [{"path": "memory-system/prd.md", "from": "D-114", "to": "D-115"}]
-        text = WI.completion_summary(self.route, self.report, publication=publication)
-        line = "공유 명세 번호 이동: memory-system/prd.md D-114 → D-115 · 코드와 시험에 적은 번호가 있으면 맞추세요\n"
-        self.assertEqual(text.count(line), 1)
-        self.assertEqual(text.replace(line, ""), original)
+    def _spec(self, text=None, publication=None, head="b" * 40, **route):
+        """The line for this fixture's code route, started at `a…` and closed at `head`."""
+        if text is not None:
+            self.report.write_text(text)
+        return WI.spec_line({**self.route, "source_commit": "a" * 40, **route}, head, publication,
+                            (self.report, self.root / "pipeline_summary.md"), WI.ui_translator())
+
+    def _shared_spec(self):
+        reference = self.root / "shared/spec/ref_1/reference.json"
+        reference.parent.mkdir(parents=True)
+        reference.write_text('{"revisions": ["r1", "r2"]}')
+
+    def test_the_spec_line_is_one_line_on_top_of_the_cap_and_leaves_every_other_byte(self):
+        for report in (REPORT, "## 변경\n" + "- 아주 긴 줄 " * 90 + "\n## 검증\n" + "- 통과한 시험 " * 90 + "\n"):
+            self.report.write_text(report)
+            original = WI.completion_summary(self.route, self.report)
+            text = WI.completion_summary(self.route, self.report, spec="명세: 반영됨 — memory-system v79")
+            lines = text.splitlines()
+            self.assertEqual(lines.index("명세: 반영됨 — memory-system v79"),
+                             next(i for i, line in enumerate(lines) if line.startswith("결과: ")) + 1)
+            self.assertEqual(text.replace("명세: 반영됨 — memory-system v79\n", ""), original)
+
+    def test_a_confirmed_revision_names_its_prds_the_version_it_newly_states_and_moved_numbers(self):
+        self._shared_spec()
+        files = {"r1": {"memory/prd.md": "> **v78 2026-12-28** (a)\n", "peer/prd.md": "same\n", "tidy/prd.md": "old\n"},
+                 "r2": {"memory/prd.md": "> **v78 2026-12-28** (a)\n> · **v79 2026-12-29** (b, see v90)\n",
+                        "peer/prd.md": "same\n", "tidy/prd.md": "new\n", "tidy/_internal/versions/v3/prd.md": "old\n"}}
+        inventory = lambda root, ref, rev: {"files": [{"path": k, "sha256": v} for k, v in files[rev].items()]}
+        content = lambda root, ref, rev, name: mock.Mock(data=files[rev][name].encode())
+        admitted = {"status": "admitted", "shared_reference_id": "ref_1", "shared_reference_revision_id": "r2"}
+        with mock.patch("artifact_spec_storage.read_inventory", inventory), \
+                mock.patch("artifact_spec_storage.read_file", content):
+            self.assertEqual(self._spec(publication=admitted), "명세: 반영됨 — memory v79 · tidy")
+            moved = {**admitted, "admission": {"spec_merge": {"evidence": {"renumbered": [
+                {"path": "memory/prd.md", "from": "D-114", "to": "D-115"}]}}}}
+            line = ("명세: 반영됨 — memory v79 · tidy · 번호 이동: memory/prd.md D-114 → D-115 "
+                    "(코드와 시험에 적은 번호가 있으면 맞추세요)")
+            self.assertEqual(self._spec(publication=moved), line)
+            # The spec's own work is quiet unless a number moved; so is code work that changed no code.
+            self.assertEqual(self._spec(publication=admitted, capability="autopilot-spec"), "")
+            self.assertEqual(self._spec(publication=moved, capability="autopilot-spec"), line)
+            self.assertEqual(self._spec(publication=admitted, head="a" * 40), "")
+        self.assertEqual(self._spec(publication=admitted), "명세: 반영됨")       # confirmed, its files unreadable
+        self.assertEqual(self._spec(publication={**admitted, "coverage": {"kind": "admitted-content"}}),
+                         "명세: 반영됨 — 다른 작업이 올린 판에 같은 내용이 있음")
+
+    def test_each_written_judgment_becomes_its_own_state_with_the_workers_reason(self):
+        self._shared_spec()
+        unknown = "명세: 확인 안 됨 — 바뀐 화면이나 동작이 PRD에 들어갔는지 적혀 있지 않습니다"
+        for text, expected in (
+                ("- spec-significance: within-spec (결함 수정, PRD 갱신 없음)", "명세: 닿지 않음 — 결함 수정, PRD 갱신 없음"),
+                ("spec-significance: 기존 화면 계약을 지키게 하는 결함 수정이다. 다음 문장은 싣지 않는다.",
+                 "명세: 닿지 않음 — 기존 화면 계약을 지키게 하는 결함 수정이다"),
+                ("- `spec-significance`: 없음", "명세: 닿지 않음 — 작업자의 판단, 까닭은 적지 않음"),
+                ("- spec-significance: no spec impact — output unchanged", "명세: 닿지 않음 — output unchanged"),
+                ("앞 문장이다. 이 화면을 다루는 PRD가 없어 spec은 고치지 않았습니다.",
+                 "명세: 닿지 않음 — 이 화면을 다루는 PRD가 없어 spec은 고치지 않았습니다"),
+                ("spec-significance: 해당합니다. 답 거절 규칙이 바뀐다.",
+                 "명세: 반영 안 됨 — 작업자는 영향이 있다고 봄: 해당합니다. 답 거절 규칙이 바뀐다"),
+                ("spec-significance: SPEC-SIGNIFICANT (D-73이 바뀜). 과제 지시대로 공유 명세는 고치지 않았다.\n## 명세 (고치지 않음)",
+                 "명세: 보류 — D-73이 바뀜. 과제 지시대로 공유 명세는 고치지 않았다"),
+                ("바꾼 것과 시험만 적은 보고서", unknown),
+                ("공유 명세 게시: 미완료, 새 판 번호 없음", unknown),
+                ("소스와 공유 PRD는 수정하지 않았다.", unknown),                                  # said, not judged
+                ("spec-significance: 없음. 저장소에 `spec/`가 없어 건너뛰었다.", unknown),          # never saw the PRD
+                ("spec-significance: 확정 명세(`app/USER-DECISIONS.md` D-1) 안의 구현이다.", unknown),  # a decision list
+                ("spec-significance: within-spec\nspec-significance: 있음, 화면 순서를 바꿨다", unknown)):   # they differ
+            with self.subTest(text=text):
+                self.assertEqual(self._spec(text), expected)
+        # Written beside the report, in the cycle's own summary, it counts as much.
+        (self.root / "pipeline_summary.md").write_text("- spec-significance: 기존 명세 안\n")
+        self.assertEqual(self._spec("보고"), "명세: 닿지 않음 — 기존 명세 안")
+
+    def test_no_shared_spec_no_code_change_or_an_unreadable_source_adds_no_line(self):
+        text = "- spec-significance: within-spec"
+        self.assertEqual(self._spec(text), "")                                  # this project has no shared spec
+        self._shared_spec()
+        self.assertTrue(self._spec(text))
+        for quiet in ({"head": None}, {"head": "a" * 40}, {"capability": "autopilot-spec"}, {"capability": "unit"}):
+            self.assertEqual(self._spec(text, **quiet), "", quiet)
+        self.report.write_bytes(b"\xff\xfe spec-significance")
+        self.assertEqual(self._spec(), "")
+        self.assertEqual(WI.spec_line({}, "b" * 40, {"status": "admitted"}, (), None), "")
 
     def test_unrelated_old_quote_and_preview_override_cannot_become_this_task_intent(self):
         route = {**self.route, 'work_request': {'text': 'Fix the completion summary'}}
@@ -1416,15 +1489,15 @@ class CompletionCostLineTest(unittest.TestCase):
     def test_an_unpublished_shared_spec_is_one_line_after_the_result(self):
         pending = {"status": "pending", "reason": "shared-base-invalid",
                    "detail": "shared-base-invalid: incomplete seed"}
-        lines = WI.completion_summary(self.route, self.report, publication=pending).splitlines()
+        line = lambda publication: WI.spec_line(self.route, None, publication, (self.report,), WI.ui_translator())
+        lines = WI.completion_summary(self.route, self.report, spec=line(pending)).splitlines()
         result = next(i for i, line in enumerate(lines) if line.startswith("Result: "))
-        self.assertEqual(lines[result + 1], "Shared spec not published: shared-base-invalid: incomplete seed"
-                         " · the cycle keeps its spec; the next start of this route retries")
+        self.assertEqual(lines[result + 1], "Spec: on hold — not published: shared-base-invalid: incomplete seed"
+                         " · the next start of this route retries")
         for quiet in (None, {"status": "admitted"}, {"status": "not-applicable"}):
-            self.assertNotIn("Shared spec", WI.completion_summary(self.route, self.report, publication=quiet))
+            self.assertEqual(line(quiet), "")
         declared_language(self, "ko")
-        self.assertIn("공유 명세 게시 안 됨: shared-base-invalid: incomplete seed",
-                      WI.completion_summary(self.route, self.report, publication=pending))
+        self.assertEqual(line(pending), "명세: 보류 — 게시 안 됨: shared-base-invalid: incomplete seed · 이 route를 다시 start하면 재시도")
 
 
 def WI_epoch(stamp):

@@ -612,7 +612,8 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
             text = work_intent.completion_summary(route, primary, route_file=request.route_file,
                                                   cost=_completion_cost(request, route),
                                                   corrections=completion_corrections(request.jobs, request.owner_attempt_id),
-                                                  assessment=assessment, publication=publication, owner=owner,
+                                                  assessment=assessment, owner=owner,
+                                                  spec=_spec_line(request, route, primary, publication, t),
                                                   tier_notes=_tier_notes(request, route),
                                                   same_model=_same_model_reviews(request, route),
                                                   leg_items=_leg_items(request, route, primary), seen=seen,
@@ -624,6 +625,18 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
             _write_exclusive(slot / work_intent.SUMMARY_NAME, text.encode())
     except Exception:  # noqa: BLE001 -- an existing or unrenderable summary keeps the delivery as it was
         return
+
+
+def _spec_line(request, route, primary, publication, t) -> str:
+    """`work_intent.spec_line` for this close: the outcome's head, the report and its cycle's `pipeline_summary.md`."""
+    import work_intent
+    try:
+        from capability_route_close import outcome_path
+        head = json.loads(outcome_path(request.route_file).read_text(encoding="utf-8")).get("head_commit")
+    except (OSError, ValueError, TypeError):
+        head = None
+    cycle = next((folder for folder in Path(primary).parents if folder.name == "artifacts"), None)
+    return work_intent.spec_line(route, head, publication, (primary, cycle and cycle / "pipeline_summary.md"), t)
 
 
 def _review_need(request, route, owner) -> Optional[dict]:

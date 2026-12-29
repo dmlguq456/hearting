@@ -904,6 +904,11 @@ def finish(args, route: Mapping[str, Any], route_file: Path, api, *, _admission=
             if publication.get("status") != "not-applicable":
                 result["shared_publication"] = publication
                 _fault("after-admission")
+            import work_intent
+            spec = work_intent.spec_line(route, recorded_head(state)[0], publication,
+                                         (evidence, args.summary_file), work_intent.ui_translator())
+            if spec:
+                result["spec"] = spec
             # Information only, projected fresh on the first finish and on every replay; the stored
             # receipt and its identity are untouched, and nothing here starts the next leg.
             import route_plan
