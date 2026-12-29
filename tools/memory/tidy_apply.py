@@ -276,6 +276,12 @@ def _target_problem(mem, con, rid: str, pkey: str) -> str:
     return ""
 
 
+def _kept_rule(con, rid: str) -> bool:
+    """Whether ``rid`` is a keyed preference: its own words change in place, and no other record replaces it."""
+    row = con.execute("SELECT type, source FROM records WHERE id=?", (rid,)).fetchone()
+    return bool(row) and row[0] == "preference" and str(row[1] or "").startswith("pref:")
+
+
 def _digest(con, rid: str) -> Optional[dict]:
     row = _row(con, rid)
     if row is None:
@@ -1103,8 +1109,10 @@ class Batch:
 
     def _name_of(self, con, olds) -> str:
         """The name a text that replaces ``olds`` is written under: theirs when it is one, else this project's
-        (memory-system D-116: whoever reads the old words reads the new ones)."""
-        names = {_row(con, old)[4] for old in olds if not _target_problem(self.mem, con, old, self.pkey)}
+        (memory-system D-116: whoever reads the old words reads the new ones). One this batch may not replace
+        does not count."""
+        names = {_row(con, old)[4] for old in olds if not _target_problem(self.mem, con, old, self.pkey)
+                 and not _kept_rule(con, old) and not structure.exclusion_reason(self.mem, con, old, self.pkey)}
         return names.pop() if len(names) == 1 else self.pkey
 
     def _rule_key(self, scope: str, topics, subject: str, olds=()) -> tuple:
@@ -1155,7 +1163,7 @@ class Batch:
             return None, "preference-key-unknown"  # another audience, and the subject only the old hash knows
         if named == source:
             return old_id, ""
-        origin, named = self._rule_key(pref["scope"], given, action["source_key"], [old_id])
+        origin, named = self._rule_key(pref["scope"], given, action["source_key"])
         pref.update(origin=origin, source=named, topics=given, subject=action["source_key"])
         return None, ""
 
@@ -1330,7 +1338,7 @@ class Batch:
         self._name_project(body)
         con = mem.get_con()
         try:
-            name = self._name_of(con, inherit or replaces)
+            name = self._name_of(con, replaces)
         finally:
             con.close()
         rid = mem.write_record(tier, "project", rtype, body, cwd_origin=name, source=source, quiet=True,
@@ -1483,11 +1491,14 @@ class Batch:
         the members passing the fence are split by routing-label set."""
         mem = self.mem
         members: dict = {}
+        self.replaced_by: dict = {}     # record -> the ``new_ref`` of the first step that names it; a later one is refused
         for action in actions:
-            if (isinstance(action, dict) and action.get("kind") == "supersede" and isinstance(action.get("new_ref"), str)
-                    and action["new_ref"] and isinstance(action.get("old_id"), str)):
-                members.setdefault(action["new_ref"], []).append(action["old_id"])
-        self.members = members
+            old = (action.get("old_id") or action.get("target_id")) if isinstance(action, dict) else None
+            if not isinstance(old, str):
+                continue
+            self.replaced_by.setdefault(old, action.get("new_ref"))
+            if action.get("kind") == "supersede" and isinstance(action.get("new_ref"), str) and action["new_ref"]:
+                members.setdefault(action["new_ref"], []).append(old)
         plans: dict = {}
         con = mem.get_con()
         try:
@@ -1527,6 +1538,10 @@ class Batch:
             con.close()
         return plans
 
+    def _replaced(self, ref) -> list:
+        """The records that the text a step calls ``ref`` replaces."""
+        return [old for old, by in self.replaced_by.items() if ref and by == str(ref)]
+
     def _write_representatives(self, index: int, action: dict, plan: dict, tier: str, rtype: str, source: str,
                                fields: dict, remaining: int) -> int:
         """One representative per routing-label set of a correction (D-90); returns how many were written."""
@@ -1540,12 +1555,13 @@ class Batch:
         written, siblings, first_id = 0, set(), None
         body = mem.sanitize(action["body"])[0]
         for k, (labels, olds) in enumerate(sets, start=1):
+            replaces = [old for old in self._replaced(action["new_ref"]) if old in olds]
             part_source = f"{source}:part-{k}" if split else source
             record_id = None
             if split:
                 con = mem.get_con()
                 try:
-                    name = self._name_of(con, olds)
+                    name = self._name_of(con, replaces)
                     held = con.execute("SELECT id FROM records WHERE source=? AND tier=? AND scope='project' AND type=? "
                                        "AND cwd_origin=? ORDER BY rowid DESC LIMIT 1",
                                        (part_source, tier, rtype, name)).fetchone()
@@ -1556,7 +1572,7 @@ class Batch:
                 record_id = held[0] if held else first_id
             made, why = self._new_record(action, tier, rtype, part_source, "add", inherit=olds, fields=fields,
                                          routing=list(labels), record_id=record_id, siblings=siblings, index=index,
-                                         split_scope=split)
+                                         split_scope=split, replaces=replaces)
             if made is None:
                 self.result["skipped"].append({"kind": "add", "reason": why, "index": index, "set": k})
                 for old in olds:
@@ -1627,9 +1643,7 @@ class Batch:
                 old_row = _row(con, action["old_id"]) if kind == "supersede" else None
                 # A supersede of a kept preference with its own body is that rule's ordered update in place,
                 # so the same rule may be named again later in the batch.
-                keyed = bool(old_row) and old_row[3] == "preference" and str((con.execute(
-                    "SELECT source FROM records WHERE id=?", (action["old_id"],)).fetchone() or [""])[0]
-                    ).startswith("pref:")
+                keyed = bool(old_row) and _kept_rule(con, action["old_id"])
                 problem = ""
                 if kind == "supersede":
                     problem = ("old-used-in-batch" if action["old_id"] in old_used and not (
@@ -1683,7 +1697,7 @@ class Batch:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": "type-invalid"})
                     continue
             pref, target = None, None
-            olds = [action["old_id"]] if kind == "supersede" else self.members.get(str(action.get("new_ref")), [])
+            olds = [action["old_id"]] if kind == "supersede" else self._replaced(action.get("new_ref"))
             if tier == "durable" and rtype == "preference":
                 pref, why = self._preference(action, scope, olds)
                 if pref is not None and scope == GLOBAL and kind == "supersede" and not keyed:

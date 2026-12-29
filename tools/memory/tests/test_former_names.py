@@ -558,6 +558,17 @@ class LinkTest(FormerNamesCase):
                 self._ok("a", "tidy-undo", batch, cwd=self.new)
                 self.assertEqual(self.whole(), before)
 
+    def test_a_record_named_twice_is_replaced_by_the_first_text_alone(self):
+        hall = self._add("a", "orchid hall is booked for May", cwd=self.old)
+        self.link(self.new, OLD)
+        moved, chairs = "orchid hall moved to June", "orchid chairs are on loan too"
+        done = self.tidy("b1", *({"kind": "add", "type": "decision", "tier": "durable", "new_ref": body, "body": body}
+                                 for body in (moved, chairs)),
+                         *({"kind": "supersede", "old_id": hall, "new_ref": body} for body in (moved, chairs)))
+        self.assertEqual([row["reason"] for row in done["rejected"]], ["old-used-in-batch"])
+        self.assertEqual(dict(self.sql("SELECT body, cwd_origin FROM records WHERE status='active' AND type='decision'")),
+                         {moved: OLD, chairs: NEW})
+
     def test_an_undo_that_cannot_bring_the_old_words_back_leaves_the_new_ones(self):
         ids = self.fill(self.old)
         self.link(self.new, OLD)
@@ -688,6 +699,21 @@ class RenamedRuleTest(unittest.TestCase):
         self.git("remote", "add", "origin", "https://github.com/example/talk.git")
         self.ways = "hand", "add"       # a tidy is not shown the label's records, so it never names one by its id
         self.each_way(rid, (self.root / "project",))
+
+    def test_a_text_that_only_names_a_kept_rule_is_a_new_one(self):
+        self.by_hand(RULE)
+        rid, = self.active()
+        self.rename()
+        said, refused = convo(("user", SAID, T1)), {"kind": "supersede", "old_id": rid, "new_ref": "r"}
+        for batch, actions in (
+                ("b1", ({"kind": "add", "type": "decision", "tier": "durable", "new_ref": "r", "body": "The lamps are on loan."}, refused)),
+                ("b2", ({**self.pref_action(source_key="charts", body="Charts carry the date below them."), "new_ref": "r"}, refused)),
+                ("b3", (self.pref_action(kind="supersede", old_id=rid, source_key="slides", body="Slides carry no date."),))):
+            with self.subTest(batch=batch):
+                new, = self.tidy(list(actions), batch, said)["added"]
+                with sqlite3.connect(self.root / "store" / "memory.db") as con:
+                    self.assertEqual(dict(con.execute("SELECT id, cwd_origin FROM records WHERE status='active' AND id IN (?,?)",
+                                                      (rid, new))), {rid: OLD, new: NEW})
 
     def test_a_rule_that_replaces_unkeyed_words_stands_where_they_are(self):
         self.add(scope="project", body="Tables carry the date first, someone once said.")
