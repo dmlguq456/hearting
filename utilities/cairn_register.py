@@ -28,7 +28,8 @@ error. On the person's own computer nothing is copied, so it changes nothing.
 "server_root": "<what `cairn contracts` answers>"}`. Then the call is
 `<cairn_command> register --request <file>`; records and waiting copies are
 still kept by `server_root`, so what an earlier `cli_path` setting of the same
-folder received stays received. Connecting ends with two looks at Cairn: a
+folder received stays received. This form may hold `blocked_folders`, unused:
+nothing leaves this host, and they stay for the way that sends elsewhere. Connecting ends with two looks at Cairn: a
 trial (`"synthetic": true`) is registered and then asked for with `listed`
 (`cairn.listed/v1`). Cairn takes the trial away by itself.
 
@@ -344,8 +345,9 @@ def load(path: Path | None = None) -> dict:
     if not isinstance(data, dict) or version != 1 or isinstance(version, bool):
         return bad('schema')
     server = 'cairn_server' in data
-    inbox = any(key in data for key in INBOX_KEYS[:2 if server else 3])     # `blocked_folders` goes with either
     command = 'cairn_command' in data
+    # `blocked_folders` goes with an inbox or another server, and is kept unused beside `cairn_command`.
+    inbox = any(key in data for key in INBOX_KEYS[:2 if server or command else 3])
     if server + inbox + (command or 'cli_path' in data or 'server_root' in data) > 1 or command and 'cli_path' in data:
         return bad('both')
     local = ('cairn_command' if command else 'cli_path', 'server_root')
@@ -367,13 +369,16 @@ def load(path: Path | None = None) -> dict:
         blocked = data.get('blocked_folders', [])
         if not isinstance(way['host'], str) or not HOST_RE.fullmatch(way['host']):
             return bad('host', 'host')
-        if not isinstance(blocked, list) or not all(isinstance(f, str) and _absolute(f) for f in blocked):
+        if not _folders(blocked):
             return bad('blocked', 'blocked_folders')
         way['blocked_folders'] = blocked
     elif command:
+        if not _folders(data.get('blocked_folders', [])):
+            return bad('blocked', 'blocked_folders')
         if not _runnable(data['cairn_command']):
             return bad('command-missing', 'cairn_command')
-        way = {'cairn_command': data['cairn_command'], 'server_root': data['server_root']}
+        way = {'cairn_command': data['cairn_command'], 'server_root': data['server_root'],
+               **({'blocked_folders': data['blocked_folders']} if 'blocked_folders' in data else {})}
     elif not os.path.isfile(data['cli_path']):
         return bad('cli-missing', 'cli_path')
     else:
@@ -399,6 +404,10 @@ def _absolute(value: str) -> bool:
     return os.path.isabs(value) and not any(c in value for c in '\0\n\r')
 
 
+def _folders(value) -> bool:
+    return isinstance(value, list) and all(isinstance(folder, str) and _absolute(folder) for folder in value)
+
+
 def _runnable(path: str) -> bool:
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
@@ -411,7 +420,7 @@ PROBLEMS_EN = {
     'synthetic': '"synthetic" must be true or false',
     'laptop-copy': '"laptop_copy" must be "keep" (or left out)',
     'both': 'names more than one way: a Cairn server on this host ("cairn_command" or "cli_path", "server_root"), an inbox '
-            '("inbox_path", "host") or another server ("cairn_server"), or has "blocked_folders" with the first; keep one',
+            '("inbox_path", "host") or another server ("cairn_server"), or has "blocked_folders" with "cli_path"; keep one',
     'cairn-server': '"cairn_server" must be the name of another server in compute-hosts.yaml',
     'host': '"host" must be 1 to 40 of a-z, 0-9 and "-"', 'blocked': '"blocked_folders" must be a list of absolute paths',
 }
@@ -441,6 +450,8 @@ def validate_user_config() -> dict:
     else:
         through = setting.get('cairn_command') or setting['cli_path']
         detail = f"registers through {through} into {setting['server_root']}; {copy}"
+        if setting.get('blocked_folders'):
+            detail += f"; blocked folders kept, not used here: {', '.join(setting['blocked_folders'])}"
     return {'status': 'valid', 'ok': True, 'path': setting['path'],
             'detail': detail + ('; synthetic requests' if setting['synthetic'] else '')}
 
@@ -2822,28 +2833,45 @@ def off_path() -> Path:
     return path.with_name(path.name + '.off')
 
 
-def _carried(way: dict) -> tuple[dict, list[str]]:
-    """(the person's own values of the setting put aside, the names left there because this way cannot have them)."""
+def _put_aside() -> tuple[dict | None, str]:
+    """(the setting put aside, or None without one; why the file there cannot be read)."""
+    off = off_path()
+    if not os.path.lexists(off):
+        return None, ''
+    if off.is_symlink() or not off.is_file():
+        return None, 'not-file'
     try:
-        old = json.loads(off_path().read_text(encoding='utf-8'))
-    except (OSError, UnicodeError, ValueError, RecursionError):
-        return {}, []
-    if not isinstance(old, dict):
-        return {}, []
-    keep = {key: value for key, value in old.items() if key not in WAY_KEYS and key != 'schema_version'}
-    # Folders that may not leave this host: this host's own Cairn sends nothing anywhere, and the setting refuses them.
-    left = ['blocked_folders'] if 'cairn_server' not in way and keep.pop('blocked_folders', None) is not None else []
-    return keep, left
+        old = json.loads(off.read_text(encoding='utf-8'))
+    except (UnicodeError, ValueError, RecursionError):
+        return None, 'json'
+    except OSError:
+        return None, 'unreadable'
+    return (old, '') if isinstance(old, dict) else (None, 'schema')
+
+
+def _sends_to_laptop() -> bool:
+    """Whether hand-overs from this computer go to a laptop while Cairn is not set up (`hearting show`'s rule)."""
+    import page_delivery        # only writing a setting needs it
+    try:
+        return bool(page_delivery._laptop_of(page_delivery.read_config(), None))
+    except page_delivery.ShowError:
+        return False
 
 
 def write_setting(way: dict) -> dict:
     """Write a setting where there is none, with the values the person had in the one put aside.
 
-    `{'ok': True, 'carried': names, 'left': names}`; `{'ok': False, 'problem', 'key'}` when those values would make a
-    setting that cannot be used. Nothing that is there is ever written over (OSError when it cannot be written).
+    Without one, a laptop copy that goes on now is kept going (`laptop_copy`). `{'ok': True, 'carried': names}`;
+    `{'ok': False, 'problem', 'key'}` when the file put aside cannot be read, never taken as empty (the person's
+    `blocked_folders` are in it), or its values would make a setting that cannot be used. Nothing that is there is
+    ever written over (OSError when it cannot be written).
     """
     path = config_path()
-    keep, left = _carried(way)
+    old, problem = _put_aside()
+    if problem:
+        return {'ok': False, 'problem': problem, 'key': ''}
+    carried = {key: value for key, value in (old or {}).items() if key not in WAY_KEYS and key != 'schema_version'}
+    keep = {'laptop_copy': 'keep'} if old is None and _sends_to_laptop() else carried
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp')
     try:
@@ -2856,27 +2884,34 @@ def write_setting(way: dict) -> dict:
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
-    return {'ok': True, 'carried': list(keep), 'left': left}
+    return {'ok': True, 'carried': list(carried)}
 
 
-def _free_name(path: Path) -> Path:
-    number = 1
-    while os.path.lexists(numbered := path.with_name(f'{path.name}.{number}')):
-        number += 1
-    return numbered
+def set_aside() -> Path | None:
+    """Move the setting to `.off`; None when it is gone already (another window put it aside).
 
-
-def set_aside() -> Path:
-    """Move the setting to `.off`; an earlier one there is kept beside it (`.off.1`, ...), never written over."""
+    An earlier one there is first given a second name (`.off.1`, ...), so `.off` is never missing and the setting
+    takes its place in one step: of two windows only one moves it, and nothing put aside is written over.
+    """
     path, off = config_path(), off_path()
+    if not os.path.lexists(path):
+        return None
     if os.path.lexists(off):
         try:
             same = not off.is_symlink() and not path.is_symlink() and off.read_bytes() == path.read_bytes()
         except OSError:
             same = False
-        if not same:
-            os.rename(off, _free_name(off))
-    os.replace(path, off)
+        number = 1
+        while not same:
+            try:
+                os.link(off, off.with_name(f'{off.name}.{number}'), follow_symlinks=False)
+                break
+            except FileExistsError:
+                number += 1
+    try:
+        os.replace(path, off)
+    except FileNotFoundError:
+        return None
     return off
 
 

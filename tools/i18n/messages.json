@@ -910,6 +910,10 @@
    "en": "To change it: hearting disconnect cairn, then hearting connect cairn",
    "ko": "바꾸려면: hearting disconnect cairn 뒤 hearting connect cairn"
   },
+  "connect.cairn.changed": {
+   "en": "The setting changed while it was being checked. Check again: hearting connect cairn",
+   "ko": "확인하는 동안 설정이 바뀌었습니다. 다시 확인: hearting connect cairn"
+  },
   "connect.cairn.checked": {
    "en": "checked",
    "ko": "확인"
@@ -934,6 +938,10 @@
    "en": "Pages you hand over now go up on Cairn.",
    "ko": "건네는 산출물이 이제 케언에 올라갑니다."
   },
+  "connect.cairn.fix": {
+   "en": "Fix that file, then run: hearting connect cairn",
+   "ko": "그 파일을 고친 뒤 다시: hearting connect cairn"
+  },
   "connect.cairn.found": {
    "en": "Cairn found: {value}",
    "ko": "찾은 케언: {value}"
@@ -941,10 +949,6 @@
   "connect.cairn.inbox": {
    "en": "set up — this way (a shared inbox) gives no way to check",
    "ko": "설정됨 — 이 방식(공유 접수함)으로는 확인할 수 없습니다"
-  },
-  "connect.cairn.left": {
-   "en": "Not brought back: {names} has no place with this computer's own Cairn. It stays in {path}",
-   "ko": "{names}: 이 컴퓨터의 케언에는 쓰지 않는 값이라 옮기지 않았습니다. {path}에 그대로 있습니다"
   },
   "connect.cairn.local_wins": {
    "en": "Not connected. This computer has its own Cairn, so --server is not used.",
@@ -981,6 +985,10 @@
   "connect.cairn.other": {
    "en": "Not connected. The setting names another Cairn, so it was left as it is.",
    "ko": "연결하지 않았습니다. 지금 설정이 다른 케언을 가리켜 덮지 않았습니다."
+  },
+  "connect.cairn.ready": {
+   "en": "cairn can be connected: hearting connect cairn",
+   "ko": "cairn은 연결할 수 있습니다: hearting connect cairn"
   },
   "connect.cairn.set": {
    "en": "set up",
@@ -7675,8 +7683,8 @@
    "ko": "\"blocked_folders\"는 절대 경로의 목록이어야 함"
   },
   "show.cairn.problem.both": {
-   "en": "it names more than one way: a Cairn server on this host (\"cairn_command\" or \"cli_path\", \"server_root\"), an inbox (\"inbox_path\", \"host\") or another server (\"cairn_server\"), or has \"blocked_folders\" with the first; keep one",
-   "ko": "이 서버의 케언(\"cairn_command\" 또는 \"cli_path\", \"server_root\"), 접수함(\"inbox_path\", \"host\"), 케언이 있는 다른 서버(\"cairn_server\") 가운데 둘 이상이 적혀 있거나, 첫째에 \"blocked_folders\"가 함께 적혀 있음. 하나만 남겨야 함"
+   "en": "it names more than one way: a Cairn server on this host (\"cairn_command\" or \"cli_path\", \"server_root\"), an inbox (\"inbox_path\", \"host\") or another server (\"cairn_server\"), or has \"blocked_folders\" with \"cli_path\"; keep one",
+   "ko": "이 서버의 케언(\"cairn_command\" 또는 \"cli_path\", \"server_root\"), 접수함(\"inbox_path\", \"host\"), 케언이 있는 다른 서버(\"cairn_server\") 가운데 둘 이상이 적혀 있거나, \"cli_path\"에 \"blocked_folders\"가 함께 적혀 있음. 하나만 남겨야 함"
   },
   "show.cairn.problem.cairn-server": {
    "en": "\"cairn_server\" must be the name of another server in compute-hosts.yaml",

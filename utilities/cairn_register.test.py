@@ -127,6 +127,12 @@ if args[1] in ('contracts', 'listed', 'on'):     # what `connect` asks; `cairn.j
     with open(os.path.join(BASE, 'ask.log'), 'a') as log:
         log.write(json.dumps({'argv': args, 'request': open(request).read() if request else None,
                               'env': sorted(os.environ)}) + '\n')
+    if args[1] == 'listed' and conf.get('meanwhile'):   # another window, while the trial is looked for
+        path, written = conf['meanwhile']
+        if written is None:
+            os.replace(path, path + '.off')
+        else:
+            open(path, 'w').write(written)
     how = conf.get(args[1]) if args[0] == 'cairn' else 'usage'     # `cli.mjs` has none of the three
     if how == 'silent':
         time.sleep(30)
@@ -517,9 +523,17 @@ class SettingAndAnswerTests(unittest.TestCase):
                                     ({'cairn_command': f'{td}/none'}, 'command-missing'),
                                     ({'cairn_command': 'cairn'}, 'relative'), ({'server_root': ''}, 'missing'),
                                     ({'cli_path': str(plain)}, 'both'), ({'inbox_path': td}, 'both'),
-                                    ({'cairn_server': 'a'}, 'both'), ({'blocked_folders': []}, 'both')):
+                                    ({'cairn_server': 'a'}, 'both'), ({'blocked_folders': 'x'}, 'blocked'),
+                                    ({'blocked_folders': ['relative']}, 'blocked')):
                 path.write_text(json.dumps({**way, **change}))
                 self.assertEqual((C.load()['state'], C.load()['problem']), ('invalid', problem), change)
+            # With the `cairn` command a list of blocked folders stays in the setting, unused, for the way that has them.
+            path.write_text(json.dumps({**way, 'blocked_folders': ['/srv/private']}))
+            self.assertEqual((C.load()['state'], C.load()['blocked_folders']), ('valid', ['/srv/private']))
+            self.assertIn('; blocked folders kept, not used here: /srv/private', C.validate_user_config()['detail'])
+            path.write_text(json.dumps({'schema_version': 1, 'cli_path': str(plain), 'server_root': '/srv/cairn',
+                                        'blocked_folders': []}))
+            self.assertEqual(C.load()['problem'], 'both')
 
     def test_the_laptop_copy_line_is_keep_or_an_error(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': td}):
@@ -4156,6 +4170,9 @@ CONNECTED = ['  cairn  연결됨', '  건네는 산출물이 이제 케언에 �
 NEXT = '  건네는 산출물은 기다렸다가 케언이 받으면 올라갑니다. 다시 확인: hearting connect cairn'
 OLD = '  cairn  연결하지 않았습니다. 따로 깔린 케언이 옛 판입니다. 새로 올린 뒤 hearting connect cairn'
 CHANGE = '  바꾸려면: hearting disconnect cairn 뒤 hearting connect cairn'
+FIX = '  그 파일을 고친 뒤 다시: hearting connect cairn'
+READY = '  cairn은 연결할 수 있습니다: hearting connect cairn'
+CHANGED = '  cairn  확인하는 동안 설정이 바뀌었습니다. 다시 확인: hearting connect cairn'
 
 
 class ConnectTests(ConnectSide, CairnRegisterTests):
@@ -4283,7 +4300,7 @@ class ConnectTests(ConnectSide, CairnRegisterTests):
                  ['  cairn  연결하지 않았습니다. 지금 설정이 다른 케언을 가리켜 덮지 않았습니다.',
                   f'  지금 설정: 공유 접수함 {other}', f'  찾은 케언: 이 컴퓨터의 케언 ({self.bin / "cairn"})', CHANGE]),
                 ('{broken', ['  cairn  연결하지 않았습니다. 지금 설정을 읽을 수 없어 덮지 않았습니다: JSON으로 읽을 수 없음 '
-                             f'({self.setting_file()})', CHANGE])):
+                             f'({self.setting_file()})', FIX])):
             self.set_cairn(text)
             self.assertEqual(self.hearting('connect', 'cairn', code=3), lines)
             self.assertEqual(self.setting_file().read_text(), text)
@@ -4348,7 +4365,7 @@ class ConnectTests(ConnectSide, CairnRegisterTests):
                          ['  cairn  이 컴퓨터에 없습니다. 케언 없이도 하팅은 그대로 됩니다.'])
         self.assertEqual(self.hearting('connect'), plain)
         self.install_cairn(state='off')
-        self.assertEqual(self.hearting('connect'), [*plain, '', '  cairn       켜짐 ✕ · 설정 ○ · 확인 —'])
+        self.assertEqual(self.hearting('connect'), [*plain, '', '  cairn       켜짐 ✕ · 설정 ○ · 확인 —', READY])
         self.hearting('connect', 'cairn')
         calls = len(self.calls()), len([c for c in self.asked() if c['argv'][1] == 'listed'])
         table = self.hearting('connect')
@@ -4363,6 +4380,64 @@ class ConnectTests(ConnectSide, CairnRegisterTests):
         self.setting_file().unlink()
         (self.bin / 'cairn').unlink()
         self.assertEqual(self.hearting('connect'), plain)
+
+
+    def test_two_windows_disconnecting_at_once_keep_the_setting_put_aside(self):
+        sys.path.insert(0, str(HERE.parent / 'tools' / 'install'))
+        import harness_connect
+        off = self.setting_file().with_name('cairn-register.json.off')
+        theirs = json.dumps({'schema_version': 1, 'cli_path': self.cli, 'server_root': str(self.server_root),
+                             'note_of_mine': 'now'})
+        env = {'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state), 'HOME': str(self.base / 'home'),
+               'FLEET_NOW_LANG': 'ko'}
+        for earlier in (None, '{"schema_version": 1, "note_of_mine": "earlier"}'):
+            for left in self.setting_file().parent.glob('cairn-register*') if off.parent.is_dir() else ():
+                left.unlink()
+            self.set_cairn(theirs)
+            if earlier:
+                off.write_text(earlier)
+            real = C.set_aside
+
+            def after_the_other_window():
+                """Both windows have seen the setting; the other one is done before this one moves it."""
+                self.assertEqual(self.hearting('disconnect', 'cairn')[0].split('.')[0], '  cairn  →  끊김')
+                return real()
+            with mock.patch.dict(os.environ, env), mock.patch.object(C, 'set_aside', after_the_other_window):
+                result = harness_connect.disconnect_cairn()
+            self.assertEqual((result['exit'], result['lines']), (0, ['  cairn  연결돼 있지 않습니다.']), earlier)
+            self.assertEqual(off.read_text(), theirs)
+            kept = sorted(p.name for p in off.parent.glob('cairn-register*'))
+            self.assertEqual(kept, ['cairn-register.json.off', *['cairn-register.json.off.1'] * bool(earlier)])
+            if earlier:
+                self.assertEqual(off.with_name(off.name + '.1').read_text(), earlier)
+
+    def test_a_setting_changed_while_it_was_checked_is_not_called_connected(self):
+        path = str(self.setting_file())
+        self.install_cairn(meanwhile=[path, None])      # disconnected in another window
+        self.assertEqual(self.hearting('connect', 'cairn', code=3), [CHANGED])
+        self.assertFalse(self.setting_file().exists())
+        # What another window wrote is not taken away either, where this run would take back its own.
+        theirs = json.dumps({'schema_version': 1, 'cli_path': self.cli, 'server_root': str(self.server_root)})
+        self.install_cairn(meanwhile=[path, theirs], listed='usage', accepts=['cairn.instant-registration/v1'])
+        self.assertEqual(self.hearting('connect', 'cairn', code=3), [CHANGED])
+        self.assertEqual(self.setting_file().read_text(), theirs)
+
+    def test_the_laptop_copy_that_goes_on_now_goes_on_after_connecting(self):
+        self.set_show(laptop=LaptopCopyKeptTests.LAPTOP)
+        self.show_page()
+        copied = len(self.ssh_calls())
+        self.assertTrue(copied)
+        self.install_cairn()
+        self.assertEqual(self.hearting('connect', 'cairn'), CONNECTED)
+        self.assertEqual(self.setting()['laptop_copy'], 'keep')
+        self.make_page(self.page_dir, '실용신안 명세서 v1', 'second')
+        self.assertIn('Received by the Cairn server', self.show_page().stdout)
+        self.assertGreater(len(self.ssh_calls()), copied)
+        # An earlier setting's own value comes first: what it did not have is not put in.
+        self.hearting('disconnect', 'cairn')
+        self.setting_file().with_name('cairn-register.json.off').write_text('{"schema_version": 1}')
+        self.hearting('connect', 'cairn')
+        self.assertNotIn('laptop_copy', self.setting())
 
 
 class ConnectServerTests(ConnectSide, ServerSide):
@@ -4448,6 +4523,67 @@ class ConnectServerTests(ConnectSide, ServerSide):
             '  cairn  설정됨 — 아직 확인하지 못했습니다: 시험 자료를 받았지만 ‘지금 볼 것’에 없습니다', NEXT])
         self.assertEqual(self.setting(), {'schema_version': 1, 'cairn_server': self.THERE})
 
+    def secret_page(self) -> tuple[Path, Path]:
+        """(a folder to block, a page under it)."""
+        secret = self.work / 'secret'
+        reports = self.make_root(secret / 'proj2')
+        return secret, self.make_page(reports / 'campaigns' / '2026-12-16_2026-12-16-patent' / '2026-12-16_draft'
+                                      / 'artifacts' / 'p', '막아 둔 글', 'secret')
+
+    def titles_there(self) -> list[str]:
+        return [json.loads(call['request'])['artifact']['title'] for call in self.calls_there()]
+
+    def test_an_unreadable_setting_never_loses_the_blocked_folders(self):
+        secret, page = self.secret_page()
+        good = {'schema_version': 1, 'cairn_server': self.THERE, 'blocked_folders': [str(secret)]}
+        self.set_cairn(json.dumps(good)[:-1] + ',}')
+        self.assertEqual(self.hearting('connect', 'cairn', code=3), [
+            f'  cairn  연결하지 않았습니다. 지금 설정을 읽을 수 없어 덮지 않았습니다: JSON으로 읽을 수 없음 ({self.setting_file()})',
+            FIX])
+        self.hearting('disconnect', 'cairn')
+        off = self.setting_file().with_name('cairn-register.json.off')
+        for text, problem in ((off.read_text(), 'JSON으로 읽을 수 없음'), ('[]', '"schema_version": 1인 JSON 객체여야 함')):
+            off.write_text(text)
+            self.assertEqual(self.hearting('connect', 'cairn', code=3), [
+                f'  cairn  연결하지 않았습니다. 앞 설정의 값 때문에 새 설정을 쓸 수 없습니다: {problem} ({off})', FIX])
+            self.assertFalse(self.setting_file().exists(), text)
+        off.write_text(json.dumps(good))
+        self.hearting('connect', 'cairn')
+        self.assertEqual(self.setting()['blocked_folders'], [str(secret)])
+        self.show_page(page)
+        self.assertNotIn('막아 둔 글', self.titles_there())
+
+    def test_the_blocked_folders_stay_through_a_detour_by_this_computers_cairn(self):
+        secret, page = self.secret_page()
+        self.set_cairn(json.dumps({'schema_version': 1, 'cairn_server': self.THERE, 'blocked_folders': [str(secret)]}))
+        self.hearting('disconnect', 'cairn')
+        self.install_cairn()
+        self.hearting('connect', 'cairn')
+        self.hearting('disconnect', 'cairn')
+        (self.bin / 'cairn').unlink()
+        self.hearting('connect', 'cairn')
+        self.assertEqual(self.setting(), {'schema_version': 1, 'cairn_server': self.THERE,
+                                          'blocked_folders': [str(secret)]})
+        self.show_page(page)
+        self.assertNotIn('막아 둔 글', self.titles_there())
+
+    def test_a_server_already_set_is_asked_whether_it_is_on_before_a_trial_goes(self):
+        self.hearting('connect', 'cairn')
+        sent = len(self.calls_there())
+        self.there_cairn(state='off')
+        self.assertEqual(self.hearting('connect', 'cairn', code=3), [
+            '  cairn  설정됨 — 아직 확인하지 못했습니다: main-a의 케언이 꺼져 있습니다', NEXT])
+        self.there_cairn()
+        (self.there / 'hearting-is').write_text('before-contracts')
+        self.assertEqual(self.hearting('connect', 'cairn', code=3), [
+            '  cairn  설정됨 — 아직 확인하지 못했습니다: 그 서버의 하팅이 옛 판이라 케언을 물어볼 수 없습니다', NEXT])
+        self.assertEqual(len(self.calls_there()), sent)
+
+    def test_the_first_connect_to_a_server_keeps_the_laptop_copy(self):
+        self.set_show(laptop=LaptopCopyKeptTests.LAPTOP)
+        self.hearting('connect', 'cairn')
+        self.assertEqual(self.setting(), {'schema_version': 1, 'cairn_server': self.THERE, 'laptop_copy': 'keep'})
+
     def test_disconnect_and_connect_bring_the_persons_values_back(self):
         self.set_cairn(json.dumps({'schema_version': 1, 'cairn_server': self.THERE, 'laptop_copy': 'keep',
                                    'blocked_folders': ['/srv/private'], 'note_of_mine': 1}))
@@ -4456,14 +4592,12 @@ class ConnectServerTests(ConnectSide, ServerSide):
                          '  앞 설정에서 되살렸습니다: laptop_copy, blocked_folders, note_of_mine')
         self.assertEqual(self.setting(), {'schema_version': 1, 'cairn_server': self.THERE, 'laptop_copy': 'keep',
                                           'blocked_folders': ['/srv/private'], 'note_of_mine': 1})
-        # This computer's own Cairn takes no `blocked_folders`: they stay in the file put aside, and that is said.
+        # This computer's own Cairn does not use `blocked_folders`: they stay in the setting.
         self.hearting('disconnect', 'cairn')
         self.install_cairn()
-        lines = self.hearting('connect', 'cairn')
-        off = self.setting_file().with_name('cairn-register.json.off')
-        self.assertIn(f'  blocked_folders: 이 컴퓨터의 케언에는 쓰지 않는 값이라 옮기지 않았습니다. {off}에 그대로 있습니다', lines)
-        self.assertNotIn('blocked_folders', self.setting())
-        self.assertEqual(json.loads(off.read_text())['blocked_folders'], ['/srv/private'])
+        self.assertEqual(self.hearting('connect', 'cairn'), [
+            *CONNECTED, '  앞 설정에서 되살렸습니다: laptop_copy, blocked_folders, note_of_mine'])
+        self.assertEqual(self.setting()['blocked_folders'], ['/srv/private'])
 
 
 class DirectWayUnchangedTests(CairnRegisterTests):

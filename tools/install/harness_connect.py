@@ -510,7 +510,8 @@ def cairn_table(row, t, paint) -> list[str]:
         checked += paint(" (" + time.strftime("%m-%d %H:%M", time.localtime(row["checked_at"])) + ")", DIM)
     said = " · ".join(f"{t('connect.cairn.' + key)} {mark}" for key, mark in (
         ("on", on), ("set", setting), ("checked", checked)))
-    return ["", "  " + _pad("cairn", COLUMNS[0]) + said]
+    hint = [paint("  " + t("connect.cairn.ready"), DIM)] if row["setting"] == "absent" else []
+    return ["", "  " + _pad("cairn", COLUMNS[0]) + said, *hint]
 
 
 def _cairn_why(cairn, why, t, *, server="") -> str:
@@ -566,7 +567,7 @@ def _connect_cairn(cairn, server, t, paint) -> dict:
     if setting["state"] == "invalid":
         problem = t("show.cairn.problem." + setting["problem"], key=setting.get("key") or "")
         return blocked("unreadable-setting", t("connect.cairn.broken", problem=problem, path=setting["path"]),
-                       t("connect.cairn.change"))
+                       t("connect.cairn.fix"))
 
     way, written = None, False
     if setting["state"] == "valid":     # what is there is checked, never written over
@@ -575,6 +576,12 @@ def _connect_cairn(cairn, server, t, paint) -> dict:
                 return other(t("connect.cairn.value.here", command=command))
             if server not in (None, setting["cairn_server"]):
                 return other(t("connect.cairn.value.server", server=server))
+            # Asked once, as at the first connect: no trial goes to a Cairn that is off or cannot be asked.
+            said, name = cairn.contracts(setting, cairn.FIND_SECONDS), setting["cairn_server"]
+            if not said["ok"]:
+                return unconfirmed(setting, said["reason"], _cairn_why(cairn, said["reason"], t, server=name))
+            if said["state"] == "off":
+                return unconfirmed(setting, "off", _cairn_why(cairn, "server-off", t, server=name))
         else:
             if server is not None:
                 return other(t("connect.cairn.value.server", server=server))
@@ -638,15 +645,16 @@ def _connect_cairn(cairn, server, t, paint) -> dict:
         if not wrote["ok"]:
             problem = t("show.cairn.problem." + wrote["problem"], key=wrote["key"])
             return blocked("unusable-setting",
-                           t("connect.cairn.unusable", problem=problem, path=str(cairn.off_path())))
+                           t("connect.cairn.unusable", problem=problem, path=str(cairn.off_path())),
+                           t("connect.cairn.fix"))
         written, target = True, cairn.load()
-        if wrote["left"]:
-            notes.insert(0, t("connect.cairn.left", names=", ".join(wrote["left"]), path=str(cairn.off_path())))
         if wrote["carried"]:
             notes.insert(0, t("connect.cairn.carried", names=", ".join(wrote["carried"])))
 
     looked = cairn.try_listed(target, {key: t("connect.cairn.trial." + key) for key in ("title", "body", "reason")})
     name = target.get("cairn_server")
+    if cairn.load() != target:      # another window changed or put aside the setting that was tried
+        return blocked("setting-changed", t("connect.cairn.changed"))
     if looked["ok"]:
         cairn.note_check(target, True)
         first = t("connect.cairn.connected_server", server=name) if name else t("connect.cairn.connected")
@@ -684,6 +692,8 @@ def disconnect_cairn(*, color=False) -> dict:
         off = cairn.set_aside()
     except OSError as exc:
         return _result("disconnect", "cairn", "failed", 1, ["  cairn  " + t("connect.failed", reason=str(exc))])
+    if off is None:     # another window put it aside first
+        return _result("disconnect", "cairn", "unchanged", 0, ["  cairn  " + t("disconnect.already")])
     cairn.forget_check()
     lines = ["  cairn  →  " + t("disconnect.cairn.done"), paint("  " + t("disconnect.cairn.kept"), DIM)]
     if waiting:
