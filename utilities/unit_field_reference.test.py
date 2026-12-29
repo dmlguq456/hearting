@@ -611,7 +611,8 @@ class ThreeHarnessRenderTest(unittest.TestCase):
             self.assertIn(_must_layer("qa/code-review"), prompt)
             self.assertEqual(prompt.count("WS-ONE keep reviews short."), 1)
             self.assertIn("exactly these three newline-delimited", prompt)
-            self.assertLess(len(prompt.encode("utf-8")), 15400)
+            # Measured without the checkout's own path, which the prompt repeats and no limit is about.
+            self.assertLess(len(prompt.replace(str(ROOT), "").encode("utf-8")), 15400)
         code = self.review_leg("claude", "code")
         self.assertIn("## 갈래의 기본 — code", code)
         self.assertIn("Hold these in view; they set no order, tool or depth.", code)
