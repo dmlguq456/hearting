@@ -435,6 +435,12 @@ def _origin(scope: str, pkey: str) -> str:
     return GLOBAL if scope == GLOBAL else pkey
 
 
+def _origin_held(con, rid, scope: str, pkey: str) -> str:
+    """The name record ``rid`` is kept under, a former name of the project included; ``_origin`` without one."""
+    row = con.execute("SELECT cwd_origin FROM records WHERE id=? AND scope='project'", (rid,)).fetchone()
+    return row[0] if row and scope != GLOBAL else _origin(scope, pkey)
+
+
 def _source_of(mem, rid: str) -> Optional[str]:
     con = mem.get_con()
     try:
@@ -1090,9 +1096,22 @@ class Batch:
                 isinstance(t, str) and AUDIENCE_RE.match(t) for t in topics):
             return None, "topics-invalid"
         subject = action.get("source_key") or action["body"]
+        origin_name, source = self._rule_key(scope, topics, subject)
         return {"tags": ["preference-origin:" + origin], "links": links, "topics": topics, "subject": subject,
                 "said": said.pop() if len(said) == 1 else None, "scope": scope,
-                "source": self.mem.preference_source(scope, _origin(scope, self.pkey), topics, subject)}, ""
+                "origin": origin_name, "source": source}, ""
+
+    def _rule_key(self, scope: str, topics, subject: str) -> tuple:
+        """``(the name the rule is written under, its key there)``: a former name that has the rule already."""
+        mem, origin = self.mem, _origin(scope, self.pkey)
+        if scope != GLOBAL:
+            con = mem.get_con()
+            try:
+                origin = mem._key_project(con, origin, "durable", "preference",
+                                          lambda name: mem.preference_source(scope, name, topics, subject))
+            finally:
+                con.close()
+        return origin, mem.preference_source(scope, origin, topics, subject)
 
     def _kept_key(self, action: dict, pref: dict):
         """For a body ``supersede`` of a kept rule: ``(old_id, "")`` when it names that rule, the parts it
@@ -1100,9 +1119,9 @@ class Batch:
         (``pref`` then holds that rule's key); ``(None, reason)`` when the key cannot be known. A rule's
         subject is kept only in its hashed source, so an omitted subject is known only as the old one."""
         mem, old_id = self.mem, action["old_id"]
-        where = pref["scope"], _origin(pref["scope"], self.pkey)
         con = mem.get_con()
         try:
+            where = pref["scope"], _origin_held(con, old_id, pref["scope"], self.pkey)
             source, topics = con.execute("SELECT source, topics FROM records WHERE id=?", (old_id,)).fetchone()
         finally:
             con.close()
@@ -1124,7 +1143,8 @@ class Batch:
             return None, "preference-key-unknown"  # another audience, and the subject only the old hash knows
         if named == source:
             return old_id, ""
-        pref.update(source=named, topics=given, subject=action["source_key"])
+        origin, named = self._rule_key(pref["scope"], given, action["source_key"])
+        pref.update(origin=origin, source=named, topics=given, subject=action["source_key"])
         return None, ""
 
     def _write_preference(self, action: dict, pref: dict, label: str, target: Optional[str] = None,
@@ -1136,10 +1156,12 @@ class Batch:
         transaction that the rule is still what was read here, and links ``tidy-batch:<id>`` →
         ``((rid, op, "added"|"updated"), "")``, else ``(None, reason)``."""
         mem, scope = self.mem, pref["scope"]
-        origin = _origin(scope, self.pkey)
+        origin = pref.get("origin") or _origin(scope, self.pkey)
         con = mem.get_con()
         try:
             found = target or mem.find_by_source("durable", scope, "preference", pref["source"], origin, con)
+            if found:
+                origin = _origin_held(con, found, scope, self.pkey)
             same = None if found or scope != GLOBAL else mem.find_dup(
                 "durable", scope, mem.sanitize(action["body"])[0], origin, con=con, rtype="preference")
             before = _state(con, found) if found else None
@@ -1152,8 +1174,9 @@ class Batch:
         if not found and room <= 0:
             return None, "over-budget"
         if scope != GLOBAL:  # a rule of every project names no folder
+            unnamed = self.pkey
             self._name_project(action["body"])
-            origin = self.pkey
+            origin = self.pkey if origin == unnamed else origin
         links = pref["links"] + ["tidy-batch:" + self.batch_id]
         place = {"scope": scope} if scope == GLOBAL else {}
         if found:
@@ -1237,6 +1260,9 @@ class Batch:
         inferred: dict = {}
         sources = [old for old in inherit]
 
+        def home(con):      # where write_record puts the key
+            return mem._key_project(con, self.pkey, tier, rtype, lambda _name: source)
+
         def guard(con):
             nonlocal reason
             # The records it replaces are checked again under the writer lock (D-90).
@@ -1246,7 +1272,7 @@ class Batch:
                     return True
             # A competing write may already own this source or body. Decide
             # under the writer lock before an upsert or reinforcement can run.
-            if mem.find_by_source(tier, "project", rtype, source, self.pkey, con):
+            if mem.find_by_source(tier, "project", rtype, source, home(con), con):
                 reason = "source-exists"
                 return True
             if self._same_body_others(con, tier, mem.sanitize(body)[0], siblings or set(),
@@ -1265,7 +1291,7 @@ class Batch:
         def journal_write(con, operation_id):
             nonlocal op
             # Only an actual insertion has an operation for recovery to adopt.
-            rid = mem.find_by_source(tier, "project", rtype, source, self.pkey, con)
+            rid = mem.find_by_source(tier, "project", rtype, source, home(con), con)
             if not rid:
                 raise ApplyError("tidy add address missing during write")
             op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label,
@@ -2185,7 +2211,8 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
     keyed = str(op.get("source") or "").startswith("pref:")
     if op["op"] in ("add", "update") and keyed:
         scope = _op_scope(op)
-        rid, conflicted = mem._preference_address(con, scope, _origin(scope, pkey), op.get("source"), op.get("id"))
+        rid, conflicted = mem._preference_address(
+            con, scope, _origin_held(con, op.get("id"), scope, pkey), op.get("source"), op.get("id"))
         rid = op.get("id") or rid
         now = _state(con, rid)
         if conflicted or _in_v2_conflict(con, rid):
@@ -2557,9 +2584,9 @@ def _restore_update(mem, op: dict, pkey: str, cwd: str, journal=None) -> bool:
     ``mem history``), only if the rule still holds what the batch wrote when the restoring write runs;
     idempotent."""
     before, scope = op["before"], _op_scope(op)
-    origin = _origin(scope, pkey)
     con = mem.get_con()
     try:
+        origin = _origin_held(con, op["id"], scope, pkey)
         if _as_before(_state(con, op["id"]), before):
             return True
     finally:

@@ -35,7 +35,8 @@
   record of the project (`convention`, source `project-names`) lists the names
   it had before, and every reader and writer of this project's memories takes
   those names together with its own (`project_names`); new memories go under the
-  current name. `reattribute --folder [--from <name>] --apply` writes it for a
+  current name, and a keyed one changes in place under the former name that has
+  its key, unless another project reads that name too. `reattribute --folder [--from <name>] --apply` writes it for a
   folder's path names and for a repository that was split or joined, `--undo`
   takes a name back at any time, and foreground `mem sync`, `reattribute <id>`
   and eligible routine exchange write it for a GitHub rename, only when the old

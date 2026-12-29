@@ -195,10 +195,15 @@ def projects_answer(mem, con) -> dict:
             everywhere = count
         else:
             held[key] = count
-    # A project that had other names before counts what is stored under them too, as ``list`` answers for it.
-    for key in {*held, *mem.former_names(con)}:
-        total = sum(held.get(name, 0) for name in mem.project_names(key, con))
-        if total:
+    # A project that had other names before counts what is stored under them too, as ``list`` answers for it, and a
+    # name another project reads is no entry of its own. Of names that read each other the latest to be linked is.
+    links = mem.former_names(con)
+    latest = {key: at for at, key in enumerate(links)}
+    names = {key: mem.project_names(key, con) for key in {*held, *links}}
+    for key, its in names.items():
+        total = sum(held.get(name, 0) for name in its)
+        if total and not any(key in names[other] and (other not in its or latest[other] > latest[key])
+                             for other in links if other != key):
             projects.append({"project_key": key, "total": total})
     projects.sort(key=lambda entry: (-entry["total"], entry["project_key"]))
     return {"global_total": everywhere, "projects": projects}

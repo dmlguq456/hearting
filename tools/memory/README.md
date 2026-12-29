@@ -164,9 +164,11 @@ Without `--apply` the command only lists. `mem reattribute --folder --undo` ends
 durable `convention` with the source `project-names`, whose lines `- <name>` are the former names. It is exchanged like
 any other record and shown nowhere by itself. A former name's own former names count too.
 
-- New memories are stored under the current name. A `--source` key or a keyed preference therefore starts a new record
-  there, and the one under the former name stays: `supersede` it when it is replaced. `merge` joins no two records kept
-  under two names.
+- New memories are stored under the current name. A `--source` key or a keyed preference is written where its key already
+  is: the record of a former name changes in place and keeps that name, also when a tidy writes it or `mem history`
+  brings a text back. It starts a new record only when the key is nowhere yet, when two former names have it, or when
+  another project reads that former name too, so repositories split from one never overwrite each other's records.
+  `merge` joins no two records kept under two names.
 - The lists of parts of all the names are used together, the current name's first, and tidy files the records of a former
   name too. What it finds is stored for the name the record has, so the repository that still uses that name sees it.
 - Whoever still uses a former name goes on reading and writing there; what it stores later is read here as well.
@@ -1049,8 +1051,9 @@ parts the user listed for these records ("Parts of a project"); `[]`, on every r
   project's own list is one of its records.
 - **`folders`:** each `--folder` in the order given, with the key `project_key` gives it. `null` means no such folder,
   a relative path, or no answer from git within four seconds. The folder alone decides; `GIT_*` of the caller's
-  environment is not followed. A key read back from an app stands for itself and the names that project
-  had before (D-116); records kept under a folder's label before it had an address (D-96) are a project of their own here.
+  environment is not followed. A key read back from an app stands for itself and the names that project had before
+  (D-116). `projects` lists no name that another project reads: those records are in that project's count. Records kept
+  under a folder's label before it had an address (D-96) are a project of their own here.
 - **`parts`:** the user's list in its order and present names; a record's part counts only while its text is the one it
   was filed with. No list gives `[]`.
 - **`group`:** `decided`, `todo`, `learned`, `where` or `other`, from the last word of the type.

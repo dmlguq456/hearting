@@ -11,7 +11,9 @@ import unittest
 
 from helpers import git, load_module
 import test_folder_label_move as moves
+import test_mem_preference_write as preferences
 from test_folder_label_move import MARK, path_name
+from test_mem_preference_write import convo, LAST, RULE, SAID, SAID_LAST, T1, T2
 import test_mem_sync_v2 as fixtures
 import test_repository_rename as renames
 
@@ -96,8 +98,8 @@ class FormerNamesCase(moves.LabelledFolders, unittest.TestCase):
             answers = dict(zip(asked, pool.map(lambda args: read(*args), asked.values())))
         key = self.key(folder, name)
         shown = json.loads(read("view", "list", "--project", key))
-        self.assertEqual({row["project_key"]: row["total"] for row in json.loads(read("view", "projects"))["projects"]}[key],
-                         shown["total"])
+        listed = {row["project_key"]: row["total"] for row in json.loads(read("view", "projects"))["projects"]}
+        self.assertEqual(listed.get(key, shown["total"]), shown["total"])
         answers["view"] = {field: shown[field] for field in ("total", "parts", "records")}
         return {field: text.replace(key, "<project>") if isinstance(text, str) else text for field, text in answers.items()}
 
@@ -275,9 +277,9 @@ class LinkTest(FormerNamesCase):
 
     def test_a_list_of_its_own_stands_before_the_former_one_and_hides_no_part(self):
         ids = self.fill(self.old)
-        self.link(self.new, OLD)
         self._ok("a", "add", "durable", "convention", "project parts\n\n- Garden: plants\n- papers: read ones\n",
                  "--source", "project-parts", "--tags", "reach:search-only:parts-list", cwd=self.new)
+        self.link(self.new, OLD)
         self.assertRegex(self.out("topics", cwd=self.new), r"# parts \(3, inferred\)\n  Garden: 0\n  papers: 1.*\n  Venue: 2")
         self.assertIn(ids[0], self.out("topics", "Venue", cwd=self.new))
         self.assertIn("# parts (2, inferred)", self.out("topics", cwd=self.old))
@@ -377,6 +379,147 @@ class LinkTest(FormerNamesCase):
                      ("view", "list", "--project", NEW), ("candidates", "names this project had before records read here")):
             self.assertNotIn(rid[-12:], self.out(*args, cwd=self.new), args)
         self.assertIn(OLD, self.out("show", rid, cwd=self.new))
+
+    # --- keyed records ----------------------------------------------------
+
+    def listed(self, body, cwd):
+        self._ok("a", "add", "durable", "convention", body, "--source", "project-parts",
+                 "--tags", "reach:search-only:parts-list", cwd=cwd)
+        return self.sql("SELECT cwd_origin, body FROM records WHERE source='project-parts' AND status='active' ORDER BY 1")
+
+    def test_a_list_of_parts_changes_in_place_and_can_be_restored(self):
+        self.fill(self.old)
+        self.link(self.new, OLD)
+        shorter = PARTS.replace("- Papers: what is written\n", "")
+        self.assertEqual(self.listed(shorter, self.new), [(OLD, shorter)])
+        self.assertIn("# parts (1, inferred)\n  Venue: 2", self.out("topics", cwd=self.new))
+        rid, = self.sql("SELECT id FROM records WHERE source='project-parts'")[0]
+        self._ok("a", "history", rid, "--restore", "1", cwd=self.new)
+        self.assertEqual(self.sql("SELECT cwd_origin, body FROM records WHERE source='project-parts'"), [(OLD, PARTS)])
+        self.assertIn("# parts (2, inferred)", self.out("topics", cwd=self.new))
+        self._exchange()
+        self.assertIn("# parts (2, inferred)", self.out("topics", cwd=self.new, name="b"))
+
+    def test_repositories_split_from_one_keep_apart_what_each_writes(self):
+        self.fill(self.old)
+        other = self.repository(self.root / "other", "git:github.com/example/other")
+        self.link(self.new, OLD)
+        self.link(other, OLD)
+        before = self.reads(other)
+        mine = "project parts\n\n- Garden: plants\n"
+        self.assertEqual(self.listed(mine, self.new), [(NEW, mine), (OLD, PARTS)])
+        after = self.reads(other)
+        self.assertEqual(after, before)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM records WHERE source='project-names'"), [(2,)])
+
+    def test_a_key_that_two_former_names_have_starts_anew(self):
+        second = self.repository(self.root / "second", "git:github.com/example/second")
+        for folder in (self.old, second):
+            self._add("a", f"orchid status of {folder.name}", "--source", "status", cwd=folder)
+        self.link(self.new, OLD, "git:github.com/example/second")
+        self._add("a", "orchid status of both", "--source", "status", cwd=self.new)
+        self._add("a", "orchid status of both, once more", "--source", "status", cwd=self.new)
+        self.assertEqual(self.sql("SELECT cwd_origin, body FROM records WHERE source='status' ORDER BY 1"), sorted([
+            (OLD, "orchid status of old-home"), ("git:github.com/example/second", "orchid status of second"),
+            (NEW, "orchid status of both, once more")]))
+
+    # --- lists of projects ------------------------------------------------
+
+    def projects(self):
+        answer = json.loads(self.out("view", "projects", "--folder", str(self.old), "--folder", str(self.new), cwd=self.new))
+        self.assertEqual([row["project_key"] for row in answer["folders"]], [OLD, NEW])
+        return {row["project_key"]: row["total"] for row in answer["projects"]}
+
+    def test_a_name_another_project_reads_is_no_project_of_its_own(self):
+        self._add("a", "orchid began here", cwd=self.old)
+        self.assertEqual(self.projects(), {OLD: 1})
+        self.link(self.new, OLD)
+        self._add("a", "orchid went on here", cwd=self.new)
+        self.assertEqual(self.projects(), {NEW: 2})
+        self.assertEqual(json.loads(self.out("view", "list", "--project", OLD, cwd=self.new))["total"], 1)
+        self._move("a", "--from", NEW, cwd=self.old)        # renamed back: the name in use now is the one listed
+        self.assertEqual(self.projects(), {OLD: 2})
+        self._ok("a", "reattribute", "--folder", "--undo", cwd=self.old)
+        self._ok("a", "reattribute", "--folder", "--undo", cwd=self.new)
+        self.assertEqual(self.projects(), {OLD: 1, NEW: 1})
+
+    def test_a_path_name_that_is_read_is_no_orphan(self):
+        gone, lost = self.root / "gone away", self.root / "lost"
+        for folder in (gone, lost):
+            folder.mkdir()
+            self._add("a", f"orchid was planned in the folder {folder.name}", cwd=folder)
+            folder.rmdir()
+        self.assertIn(path_name(gone), self.out("orphans", cwd=self.new))
+        self.link(self.new, path_name(gone))
+        listed = self.out("orphans", cwd=self.new)
+        self.assertNotIn(path_name(gone), listed)
+        self.assertIn(path_name(lost), listed)
+
+
+class RenamedRuleTest(unittest.TestCase):
+    """The rules of a renamed repository change in place, whoever writes them."""
+
+    harness = "claude"
+    for _name in ("env", "mem", "add", "rows", "active", "tidy", "pref_action"):
+        locals()[_name] = preferences.PreferenceWriteTest.__dict__[_name]
+    del _name
+
+    def setUp(self):
+        preferences.PreferenceWriteTest.setUp(self)
+        self.git("init", "-q")
+        self.git("remote", "add", "origin", "https://github.com/example/old-name.git")
+
+    def git(self, *args):
+        git(self.root / "project", *args)
+
+    def rename(self):
+        self.git("remote", "set-url", "origin", "https://github.com/example/new-name.git")
+        self.mem("reattribute", "--folder", "--from", OLD, "--apply")
+
+    def only(self, rid, body):
+        """The one rule in use, which is the one line about dates that a session starts with."""
+        self.assertEqual([(key, row["body"]) for key, row in self.active().items()], [(rid, body)])
+        lines = [line for line in self.mem("inject").stdout.splitlines() if "column of every table" in line]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(body[:30], lines[0])
+
+    def test_a_rule_written_again_by_hand_is_one_rule_and_can_be_restored(self):
+        for tags in ((), ("--tags", "preference-origin:direct")):
+            with self.subTest(tags=tags):
+                preferences.PreferenceWriteTest.setUp(self)
+                RenamedRuleTest.git(self, "init", "-q")
+                self.git("remote", "add", "origin", "https://github.com/example/old-name.git")
+                self.add("--source", "dates", *tags, scope="project")
+                rid, = self.active()
+                self.rename()
+                self.add("--source", "dates", *tags, scope="project", body=LAST)
+                self.only(rid, LAST)
+                self.mem("history", rid, "--restore", "1")
+                self.only(rid, RULE)
+
+    def test_a_rule_a_tidy_writes_again_is_one_rule_and_can_be_undone(self):
+        rid, = self.tidy([self.pref_action(source_key="dates")], "b1", convo(("user", SAID, T1)))["added"]
+        self.rename()
+        later = convo(("user", SAID_LAST, T2))
+        again = self.pref_action(body=LAST, quote=SAID_LAST)
+        for batch, action in (("b2", {**again, "source_key": "dates"}),
+                              ("b3", {**again, "kind": "supersede", "old_id": rid})):
+            with self.subTest(action=action["kind"]):
+                done = self.tidy([action], batch, later)
+                self.assertEqual((done["added"], done["preference_updated"]), ([], [rid]), done)
+                self.only(rid, LAST)
+                self.mem("tidy-undo", batch)
+                self.only(rid, RULE)
+
+    def test_a_tidy_does_not_bring_back_a_rule_retired_before_the_rename(self):
+        rid, = self.tidy([self.pref_action(source_key="dates")], "b1", convo(("user", SAID, T1)))["added"]
+        self.add("--source", "other", "--tags", "preference-origin:direct", scope="project", body="Tables carry no dates at all.")
+        other, = set(self.active()) - {rid}
+        self.mem("supersede", rid, "--by", other)
+        self.rename()
+        done = self.tidy([self.pref_action(source_key="dates", body=LAST, quote=SAID_LAST)], "b2",
+                         convo(("user", SAID_LAST, T2)))
+        self.assertEqual((done["added"], set(self.active())), ([], {other}))
 
 
 if __name__ == "__main__":

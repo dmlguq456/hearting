@@ -696,6 +696,37 @@ def _names_json(project, con=None):
     return json.dumps(project_names(project, con))
 
 
+def _key_project(con, project, tier, rtype, source_of):
+    """The name a keyed record of ``project`` is written under: the one that has the key (``source_of(name)``) already.
+
+    That is a former name when it alone has a record of the key, ``project`` has none, and no other project reads
+    that name: the record then changes in place, as if the project had never been renamed. Repositories split from
+    one keep apart what each writes. A record in use counts before a retired one. The label's records keep to the
+    label (memory-system D-96)."""
+    every = project_names(project, con)
+    names = [name for name in every if name != "id:" + getattr(project, "label", "")]
+    if len(names) == 1 or source_of(names[0]) in (None, "", NAMES_SOURCE):
+        return project
+    held = {}
+    for name in names:
+        key = (tier, rtype, source_of(name), name)
+        found = [active for active, in con.execute(
+            "SELECT status='active' FROM records WHERE scope='project' AND tier=? AND type=? AND source=? AND cwd_origin=?", key)]
+        if has_sync_conflicts(con):     # a record two devices changed at once is out of the table until settled
+            found += con.execute(
+                "SELECT 1 FROM (SELECT CAST(variant_bytes AS TEXT) AS v FROM sync_conflicts WHERE resolved_by IS NULL) "
+                "WHERE json_extract(v,'$.scope')='project' AND json_extract(v,'$.tier')=? AND json_extract(v,'$.type')=? "
+                "AND json_extract(v,'$.source')=? AND json_extract(v,'$.cwd_origin')=?", key).fetchall()
+        if found:
+            held[name] = any(found)
+    holders = [name for name, active in held.items() if active or not any(held.values())]
+    if len(holders) != 1 or holders[0] == names[0]:
+        return project
+    links = _former_names(con)
+    shared = any(holders[0] in with_former_names([other], links) for other in links if other not in every)
+    return project if shared else holders[0]
+
+
 def _folder_project(value):
     """The project a caller named with ``value``: a folder's path stands for that folder's project.
 
@@ -1914,6 +1945,9 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 raise ApidCapacityError("apid-exact-write-mismatch")
 
         # A matching source key updates in place and preserves the record ID.
+        project = cwd_origin
+        if source and scope == "project":
+            cwd_origin = _key_project(con, project, tier, rtype, lambda _name: source)
         requested_delivery = "pending" if (rtype == "handoff" or requires_consume) else "ordinary"
         existing = find_by_source(tier, scope, rtype, source, cwd_origin, con)
         if existing:
@@ -2015,9 +2049,9 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     report.update(status="historical-retry", old=old, successor=successor)
                 return successor or old
         if dedup_body and preserve_duplicate:
-            dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype, exact=True)
+            dup = find_dup(tier, scope, body, project, con=con, rtype=rtype, exact=True)
         else:
-            dup = find_dup(tier, scope, body, cwd_origin, con=con, rtype=rtype) if dedup_body else None
+            dup = find_dup(tier, scope, body, project, con=con, rtype=rtype) if dedup_body else None
         if dup:
             if preserve_duplicate:
                 # The caller will inspect the existing example. A retry must not
@@ -2241,14 +2275,19 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
         auto_topics = None
     said = (said_time(said) if said else None) if ordered else said_time()
     tags += [ORIGIN_TAG + origin] + ([SAID_TAG + said] if said else [])
-    if key:
-        source, record_id = key
-    else:
-        subject = " ".join(str(subject or body).split()).casefold()
-        source = preference_source(scope, cwd_origin, [*(topics or ()), *(labels or ())], subject)
-        record_id = f"preference_{slugify('preference ' + subject)}_{source[5:11]}"
     con = get_con()
     try:
+        if key:
+            source, record_id = key
+        else:
+            subject = " ".join(str(subject or body).split()).casefold()
+
+            def source_of(name):
+                return preference_source(scope, name, [*(topics or ()), *(labels or ())], subject)
+            if scope == "project":
+                cwd_origin = _key_project(con, cwd_origin, "durable", "preference", source_of)
+            source = source_of(cwd_origin)
+            record_id = f"preference_{slugify('preference ' + subject)}_{source[5:11]}"
         record_id, split = _preference_address(con, scope, cwd_origin, source, record_id)
     finally:
         con.close()
@@ -4994,6 +5033,9 @@ def _put_under_heads(rid, found):
     if row is None:
         return
     scope, owner, topics = row
+    here = project_key(Path.cwd())
+    if owner in project_names(str(here)):       # what `mem tidy-undo` in this folder reads
+        owner = here        # filed by the lists this folder reads, whatever name the record keeps
     held = {topic.casefold() for topic in _normalize_capsule_list(topics)}
     for label in found["labels"]:
         stands.append(label) if label in held else left.append((label, "not-kept"))
@@ -5011,7 +5053,7 @@ def _put_under_heads(rid, found):
         stands += filed
     if stands:
         undo = f" — take the part back: mem tidy-undo {batch}" if filed else ""
-        if filed and scope == "project" and owner != project_key(Path.cwd()):
+        if filed and scope == "project" and owner != here:
             undo += " (in that project's folder)"
         print(f"[head] {rid} is under {' · '.join(stands)}{undo}")
     if left:
@@ -8618,10 +8660,13 @@ def orphans():
             "SELECT cwd_origin, COUNT(*) FROM records "
             "WHERE scope='project' AND cwd_origin IS NOT NULL "
             "AND cwd_origin != 'global' GROUP BY cwd_origin").fetchall()
+        read = {name for names in _former_names(con).values() for name in names}    # some project reads these
     finally:
         con.close()
     total = 0
     for c, n in sorted(rows):
+        if c in read:
+            continue
         d = _decode_enc_cwd(c) if not c.startswith(("git:", "id:", "root:")) else None
         live = (d is not None and d.is_dir())
         # git:/id:/root: keys: live iff a current project resolves to the same key
