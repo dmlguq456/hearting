@@ -95,7 +95,10 @@ def result_type(raw, command):
             or raw.get('output_truncated') is True
             or raw.get('status') in ('running', 'in_progress', 'ongoing')):
         return 'unknown'
-    if re.search(r'(?i)(?:warning: truncated output|(?:…|\.\.\.)\s*\d+\s+tokens truncated\s*(?:…|\.\.\.)|output truncated)', body):
+    # Only the tool's diagnostic envelope or its numeric cut marker is evidence;
+    # arbitrary words in the example itself say nothing about transport.
+    if (body.startswith('Warning: truncated output (original token count:')
+            or re.search(r'(?:…|\.\.\.)\s*\d+\s+tokens truncated\s*(?:…|\.\.\.)', body)):
         return 'unknown'
     if code != 0:
         return 'failed'
@@ -238,6 +241,7 @@ FIELDS = {'inventory': {'none', 'relevant', 'unknown'},
           'reach': {'not_found', 'title', 'opened', 'applied', 'unknown'},
           'source': {'automatic_worker', 'main_lookup', 'worker_lookup', 'none', 'unknown'},
           'coverage': {'complete', 'incomplete'},
+          'lookup_source': {'main_lookup', 'worker_lookup', 'none', 'unknown'},
           'lookup_initiative': {'voluntary', 'directed', 'unknown', 'not_looked_up'},
           'open_initiative': {'voluntary', 'directed', 'unknown', 'not_opened'},
           'use_evidence': {'corroborated', 'insufficient', 'not_assessed'}}
@@ -253,7 +257,7 @@ def score(document):
             raise ValueError
         if any(not isinstance(row[k], str) or row[k] not in allowed for k, allowed in FIELDS.items()):
             raise ValueError
-        inv, reach, source, coverage, lookup, initiative, evidence = (row[k] for k in FIELDS)
+        inv, reach, source, coverage, lookup_source, lookup, initiative, evidence = (row[k] for k in FIELDS)
         if inv != 'relevant' and reach != 'unknown':
             raise ValueError
         if reach == 'not_found' and (coverage != 'complete' or source not in ('none', 'main_lookup', 'worker_lookup')):
@@ -262,9 +266,13 @@ def score(document):
             raise ValueError
         if reach in ('opened', 'applied') and source == 'automatic_worker':
             raise ValueError
-        if source in ('automatic_worker', 'none') and lookup != 'not_looked_up':
+        if lookup_source == 'none' and lookup != 'not_looked_up':
             raise ValueError
-        if reach in ('title', 'not_found') and source in ('main_lookup', 'worker_lookup') and lookup == 'not_looked_up':
+        if lookup_source == 'unknown' and lookup != 'unknown':
+            raise ValueError
+        if lookup_source in ('main_lookup', 'worker_lookup') and lookup == 'not_looked_up':
+            raise ValueError
+        if reach in ('title', 'not_found') and source in ('main_lookup', 'worker_lookup') and lookup_source == 'none':
             raise ValueError
         if (reach in ('opened', 'applied')) == (initiative == 'not_opened'):
             raise ValueError
@@ -272,8 +280,8 @@ def score(document):
             raise ValueError
         if reach != 'applied' and evidence == 'corroborated':
             raise ValueError
-        if reach in ('not_found', 'title', 'opened', 'applied') and source in ('main_lookup', 'worker_lookup'):
-            lookup_counts[(reach, source, lookup)] += 1
+        if lookup_source in ('main_lookup', 'worker_lookup'):
+            lookup_counts[(reach, lookup_source, lookup)] += 1
         if reach in ('opened', 'applied'):
             opened_counts[(reach, source, initiative)] += 1
         for name in FIELDS:
@@ -284,7 +292,7 @@ def score(document):
             'known_relevant_outcomes': sum(counters['reach'][k] for k in ('not_found', 'title', 'opened', 'applied')),
             'lookup_by_outcome_source_initiative': {reach: {source: {initiative: lookup_counts[(reach, source, initiative)]
                 for initiative in ('voluntary', 'directed', 'unknown', 'not_looked_up')}
-                for source in ('main_lookup', 'worker_lookup')} for reach in ('not_found', 'title', 'opened', 'applied')},
+                for source in ('main_lookup', 'worker_lookup')} for reach in ('not_found', 'title', 'opened', 'applied', 'unknown')},
             'open_by_outcome_source_initiative': {reach: {source: {initiative: opened_counts[(reach, source, initiative)]
                 for initiative in ('voluntary', 'directed', 'unknown')}
                 for source in ('main_lookup', 'worker_lookup')} for reach in ('opened', 'applied')}}

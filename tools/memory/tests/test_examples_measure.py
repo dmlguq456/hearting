@@ -194,7 +194,7 @@ class ExampleMeasureTest(ReadingCase):
         pair(9, base, 'Process exited with code 0\nOriginal token count: 100\nOutput:\n' + lookup)
         pair(10, base + ' --open=' + rid, {'exit_code':0, 'output':opened, 'original_token_count':40})
         pair(11, base + ' --open=' + rid, {'exit_code':0, 'output':opened + '…100 tokens truncated…\n', 'original_token_count':100})
-        pair(12, base, 'Process exited with code 0\nOriginal token count: 1000\nOutput:\nWarning: truncated output\n' + lookup)
+        pair(12, base, 'Process exited with code 0\nOriginal token count: 1000\nOutput:\nWarning: truncated output (original token count: 1000)\n' + lookup)
         dollar = self.ok('examples', 'gadget receipt $ archive', '--topic', 'field:code').stdout
         self.assertEqual(lookup, dollar)
         pair(13, 'mem examples "gadget receipt $ archive" --topic field:code', {'exit_code':0, 'output':dollar})
@@ -214,6 +214,30 @@ class ExampleMeasureTest(ReadingCase):
         for private in (SECRET, rid, 'gadget receipt & archive'):
             self.assertNotIn(private, out.stdout + out.stderr)
 
+    def test_normal_truncation_words_in_example_are_not_tool_markers(self):
+        rid = self.seed('If output truncated in the preview, lower the synthetic batch size.',
+                        '--headline', 'Stereo sample ledger if output truncated',
+                        '--topic', 'field:code', rtype='personal-example')
+        found = self.ok('examples', 'stereo sample ledger', '--topic', 'field:code').stdout
+        opened = self.ok('examples', 'stereo sample ledger', '--topic', 'field:code', '--open', rid).stdout
+        base = 'mem examples "stereo sample ledger" --topic field:code'
+        rows = []
+        for n, cmd, output in ((1, base, found), (2, base + ' --open ' + rid, opened)):
+            rows.extend([{'type':'response_item','payload':{'type':'function_call','name':'exec_command',
+                         'call_id':str(n),'arguments':json.dumps({'cmd':cmd})}},
+                         {'type':'response_item','payload':{'type':'function_call_output',
+                         'call_id':str(n),'output':{'exit_code':0,'output':output,'original_token_count':50}}}])
+        path = self.iso.root / 'synthetic.jsonl'
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        result = self.run_measure('inspect', '--codex-transcript', str(path))
+        self.assertEqual(0, result.returncode, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(1, report['lookup_success'])
+        self.assertEqual(1, report['open_success'])
+        self.assertEqual(0, report['lookup_unknown'])
+        self.assertEqual(0, report['open_unknown'])
+        self.assertNotIn(rid, result.stdout + result.stderr)
+
     def test_scoring_empty_unknown_and_corroborated(self):
         path = self.iso.root / 'judgments.json'
         def run(rows):
@@ -229,18 +253,30 @@ class ExampleMeasureTest(ReadingCase):
                 dict(inventory='relevant', reach='applied', source='worker_lookup', coverage='complete', use_evidence='corroborated')]
         for row in rows:
             row['open_initiative'] = 'voluntary' if row['reach'] in ('opened', 'applied') else 'not_opened'
-            row['lookup_initiative'] = 'voluntary' if row['source'] in ('main_lookup', 'worker_lookup') else 'not_looked_up'
+            row['lookup_source'] = row['source'] if row['source'] in ('main_lookup', 'worker_lookup') else 'none'
+            row['lookup_initiative'] = 'voluntary' if row['lookup_source'] != 'none' else 'not_looked_up'
         directed = dict(rows[4], open_initiative='directed')
         rows.append(directed)
         title = dict(rows[4], reach='title', open_initiative='not_opened')
         rows.extend([title, dict(title, lookup_initiative='directed')])
+        cross = dict(rows[4], source='worker_lookup', lookup_source='main_lookup', open_initiative='directed')
+        auto = dict(rows[3], lookup_source='main_lookup', lookup_initiative='voluntary')
+        rows.extend([cross, auto])
+        cross_report = json.loads(run([cross]).stdout)
+        self.assertEqual(1, cross_report['lookup_by_outcome_source_initiative']['opened']['main_lookup']['voluntary'])
+        self.assertEqual(0, cross_report['lookup_by_outcome_source_initiative']['opened']['worker_lookup']['voluntary'])
+        self.assertEqual(1, cross_report['open_by_outcome_source_initiative']['opened']['worker_lookup']['directed'])
+        auto_report = json.loads(run([auto]).stdout)
+        self.assertEqual(1, auto_report['lookup_by_outcome_source_initiative']['title']['main_lookup']['voluntary'])
         report = json.loads(run(rows).stdout)
-        self.assertEqual(7, report['known_relevant_outcomes'])
-        self.assertEqual(1, report['lookup_by_outcome_source_initiative']['title']['main_lookup']['voluntary'])
+        self.assertEqual(9, report['known_relevant_outcomes'])
+        self.assertEqual(3, report['lookup_by_outcome_source_initiative']['opened']['main_lookup']['voluntary'])
+        self.assertEqual(2, report['lookup_by_outcome_source_initiative']['title']['main_lookup']['voluntary'])
+        self.assertEqual(1, report['open_by_outcome_source_initiative']['opened']['worker_lookup']['directed'])
         self.assertEqual(1, report['lookup_by_outcome_source_initiative']['title']['main_lookup']['directed'])
         self.assertEqual(1, report['open_by_outcome_source_initiative']['opened']['main_lookup']['voluntary'])
         self.assertEqual(1, report['open_by_outcome_source_initiative']['opened']['main_lookup']['directed'])
-        self.assertEqual(1, report['open_initiative']['directed'])
+        self.assertEqual(2, report['open_initiative']['directed'])
         self.assertEqual(2, report['open_initiative']['voluntary'])
         self.assertEqual(1, report['inventory']['none'])
         self.assertEqual(2, report['reach']['unknown'])

@@ -121,7 +121,9 @@ with `function_call_output`. The parser accepts a native result object, its JSON
 string encoding, or the supported completed textual envelope with `Output:` or
 `Final output:` after the exit status. Running, explicitly truncated and unknown
 formats are unknown. The original-token-count field alone does not indicate
-truncation; explicit truncation markers and flags do. A successful open requires a zero exit, the exact requested
+truncation; explicit truncation markers and flags do. A literal copy of a tool
+cut marker in an example is indistinguishable from a cut and remains unknown.
+A successful open requires a zero exit, the exact requested
 ID in the heading and a nonempty complete-line body. Empty, nonzero, incomplete,
 unknown or unpaired results are separate. These are command events, not distinct people,
 examples, tasks, or applications. Manually check the command's origin, context,
@@ -159,10 +161,10 @@ The example is entirely synthetic:
 
 ```json
 {"samples": [
-  {"inventory": "none", "reach": "unknown", "source": "none", "coverage": "complete", "lookup_initiative": "not_looked_up", "open_initiative": "not_opened", "use_evidence": "not_assessed"},
-  {"inventory": "relevant", "reach": "title", "source": "automatic_worker", "coverage": "complete", "lookup_initiative": "not_looked_up", "open_initiative": "not_opened", "use_evidence": "insufficient"},
-  {"inventory": "relevant", "reach": "opened", "source": "main_lookup", "coverage": "complete", "lookup_initiative": "voluntary", "open_initiative": "voluntary", "use_evidence": "insufficient"},
-  {"inventory": "relevant", "reach": "applied", "source": "worker_lookup", "coverage": "complete", "lookup_initiative": "directed", "open_initiative": "directed", "use_evidence": "corroborated"}
+  {"inventory": "none", "reach": "unknown", "source": "none", "coverage": "complete", "lookup_source": "none", "lookup_initiative": "not_looked_up", "open_initiative": "not_opened", "use_evidence": "not_assessed"},
+  {"inventory": "relevant", "reach": "title", "source": "automatic_worker", "coverage": "complete", "lookup_source": "none", "lookup_initiative": "not_looked_up", "open_initiative": "not_opened", "use_evidence": "insufficient"},
+  {"inventory": "relevant", "reach": "opened", "source": "main_lookup", "coverage": "complete", "lookup_source": "main_lookup", "lookup_initiative": "voluntary", "open_initiative": "voluntary", "use_evidence": "insufficient"},
+  {"inventory": "relevant", "reach": "applied", "source": "worker_lookup", "coverage": "complete", "lookup_source": "worker_lookup", "lookup_initiative": "directed", "open_initiative": "directed", "use_evidence": "corroborated"}
 ]}
 ```
 
@@ -176,10 +178,17 @@ The example is entirely synthetic:
   judgment of origin, not something the transcript parser proves.
 - `coverage`: `complete` or `incomplete` for the observation window. A missing
   transcript, inaccessible result or unknown window is incomplete.
+- `lookup_source`: `main_lookup`, `worker_lookup`, `none`, or `unknown` for
+  the particular lookup being judged. It is independent of `source`, the actor
+  responsible for the highest outcome: the main session can search, then a worker
+  can open; automatic worker delivery can also precede a separate main search.
+  When there are multiple lookups, define the selection rule in advance and
+  record one selected lookup per work unit; do not treat the cross-tab as a
+  count of every lookup event.
 - `lookup_initiative`: `voluntary`, `directed`, `unknown`, or `not_looked_up`.
-  Record what prompted a lookup separately from any later opening. A main or
-  worker lookup whose highest outcome is `title` or `not_found` requires one of
-  the first three values; automatic delivery alone is `not_looked_up`.
+  Record what prompted that lookup separately from any later opening. Use
+  `not_looked_up` only with `lookup_source=none`, and `unknown` with an unknown
+  lookup source. A known main or worker lookup has one of the first three values.
 - `open_initiative`: `voluntary`, `directed`, `unknown`, or `not_opened`.
   Judge the opening's cause separately from its outcome: an instruction to open
   makes it `directed`; evidence insufficient to distinguish the cause is
@@ -192,8 +201,8 @@ The example is entirely synthetic:
 `known_relevant_outcomes` denominator includes only the four judged outcomes,
 not empty inventories or unknowns. Report each category, source, coverage and
 unknown count beside any derived rates. The cross-tab
-`lookup_by_outcome_source_initiative` retains lookup initiative at the title
-stage as well as at later stages; `open_by_outcome_source_initiative` keeps
+`lookup_by_outcome_source_initiative` uses `lookup_source` and retains lookup
+initiative at the title stage as well as at later stages; `open_by_outcome_source_initiative` keeps
 main and worker openings, their initiative and final outcome together. A sampled review is evidence about that
 sample, not an estimate of all work unless its sampling design supports one.
 
