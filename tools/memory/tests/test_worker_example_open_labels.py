@@ -53,8 +53,8 @@ class WorkerOpenLabelsTest(ReadingCase):
                 cmd = shlex.split(line.group(1).replace('"<work context>"', '"repair frobnicator"').replace('<id>', rid))
                 self.assertEqual(labels, [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--topic'])
                 self.assertIn("Synthetic violet body", self.ok(*cmd[1:], "--reader", "worker").stdout)
-                self.assertEqual("", self.ok("examples", "repair frobnicator", "--topic", "field:unrelated", "--open", rid, "--reader", "worker").stdout)
-                self.sql("UPDATE records SET topics=? WHERE id=?", (json.dumps(["field:docs"]), rid))
+                self.assertIn("Synthetic violet body", self.ok("examples", "repair frobnicator", "--topic", "field:unrelated", "--open", rid, "--reader", "worker").stdout)
+                self.sql("UPDATE records SET topics=? WHERE id=?", (json.dumps(["audience:main"]), rid))
                 self.assertEqual("", self.ok(*cmd[1:], "--reader", "worker").stdout)
 
     def test_budget_and_invalid_labels(self):
