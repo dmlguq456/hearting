@@ -3866,6 +3866,13 @@ def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs
                    "next_step": "This text already ran as that turn and nothing new started; its result is "
                                 "delivered by that turn's end notice. To ask for more, send a different text or "
                                 "pass a new --request-id."}
+    if route.get("cwd") and not Path(route["cwd"]).is_dir():
+        # A finished worktree is removed once its work is in main. Recreating it does not restore the
+        # sealed folder identity, so this route takes no further turn: say so instead of a retry.
+        return 69, {"state": "not-admitted", "reason": f"worktree-missing:{route['cwd']}",
+                    "route_id": route["route_id"], "request_id": entry["id"],
+                    "next_step": "Nothing started: this route's work folder has been removed. Start the request "
+                                 "as new work; the branch and the earlier report are still there."}
     receipt = start_work(route, path, jobs, **start_kwargs)
     rows = _rows(jobs)
     receipt.update(request_id=entry["id"], duplicate=kept["duplicate"], retained=new_id not in rows,

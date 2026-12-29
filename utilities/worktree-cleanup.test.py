@@ -653,6 +653,20 @@ class WorktreeCleanupTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 3 if blocked else 0, result.stdout)
                 self.assertEqual("ignored-files" in result.stdout, blocked)
 
+    def test_a_cut_off_pyc_write_counts_as_cache_only_inside_pycache(self):
+        path = self.fx.add_worktree("torn")
+        cache = path / "pkg" / "__pycache__"
+        cache.mkdir(parents=True)
+        (cache / "mod.cpython-312.pyc").write_bytes(b"x")
+        (cache / "mod.cpython-312.pyc.133066049110832").write_bytes(b"x")
+        self.assertTrue(CLEANUP.is_rebuildable_cache("pkg/__pycache__/", path))
+        self.assertTrue(CLEANUP.is_rebuildable_cache(
+            "pkg/__pycache__/mod.cpython-312.pyc.133066049110832", path))
+        for name in ("mod.pyc.1330", "pkg/mod.pyc.1330", "pkg/__pycache__/mod.pyc.bak"):
+            self.assertFalse(CLEANUP.is_rebuildable_cache(name, path), name)
+        (cache / "notes.pyc.bak").write_bytes(b"x")
+        self.assertFalse(CLEANUP.is_rebuildable_cache("pkg/__pycache__/", path))
+
     def test_pycache_with_a_nested_repository_or_a_pyc_link_is_not_a_cache(self):
         self.ignore("__pycache__/")
         path = self.fx.add_worktree("pyc-nested-repo")
@@ -2003,6 +2017,143 @@ class ObservationBoundaryTests(unittest.TestCase):
                 ''', mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("fd0-flock-released; descendant-stdin-eof", result.stdout)
+
+
+class DailySweepTests(unittest.TestCase):
+    """The runtime's maintenance pass removes the worktrees Hearting made that nothing uses any more."""
+
+    FOUR_DAYS = 4 * 86400
+
+    def setUp(self):
+        self.fx = CleanupFixture()
+        self.addCleanup(self.fx.close)
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("AGENT_", "HERDR_", "CLAUDE_", "CODEX_", "OPENCODE_"))}
+        env.update(XDG_STATE_HOME=str(self.fx.root / "state-home"), HOME=str(self.fx.root / "home"))
+        patch = mock.patch.dict(os.environ, env, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        sys.path.insert(0, str(ROOT / "utilities"))
+        self.addCleanup(sys.path.remove, str(ROOT / "utilities"))
+        import dispatch_contract
+        import peer_obligations
+        spec = importlib.util.spec_from_file_location("peer_steward_for_sweep", ROOT / "utilities/peer-steward.py")
+        self.steward = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.steward)
+        self.obligations = peer_obligations
+        self.state = dispatch_contract.stable_state_root(os.environ).resolve()
+        self.assertIn(self.fx.root.resolve(), self.state.parents)  # never the real state folder
+        self.state.mkdir(parents=True)
+        self.jobs = self.state / "jobs.log"
+        self.store = peer_obligations.ObligationStore(self.state)
+        self.assertTrue(self.store.ensure_directory())
+        (self.fx.repo / ".gitignore").write_text("__pycache__/\nresults/\n")
+        run(["git", "-C", str(self.fx.repo), "add", ".gitignore"])
+        run(["git", "-C", str(self.fx.repo), "commit", "-qm", "ignore"])
+        run(["git", "-C", str(self.fx.repo), "push", "-q", "origin", "main"])
+
+    def tree(self, name, *, merged=True):
+        path = self.fx.add_worktree(name, with_commit=True)
+        if merged:
+            self.fx.merge_and_push(name)
+        return path
+
+    def age(self, *paths):
+        then = time.time() - self.FOUR_DAYS
+        for path in paths:
+            gitdir = Path((path / ".git").read_text().split("gitdir: ", 1)[1].strip())
+            for item in (path, gitdir / "HEAD", gitdir / "index"):
+                os.utime(item, (then, then))
+
+    def row(self, path):
+        return (f"2026-12-01T00:00:00Z\tdone\t{path}\t{path}\t{path.name}\t"
+                f"attempt_schema_version=2,attempt_id=att-{path.name},dispatch_depth=1,transport=headless,"
+                "execution_surface=registered-headless,registered_worker=1,"
+                "fallback_hop=same-harness-headless,capability=autopilot-code,harness=codex")
+
+    def maintain(self):
+        """One maintenance pass, then wait for the processes it detached."""
+        result = self.steward._runner_maintenance_pass(self.store)
+        deadline = time.monotonic() + 180
+        for duty in ("retention", "worktrees"):
+            if duty in result:
+                while self.group_running(result[duty]["started"]):
+                    self.assertLess(time.monotonic(), deadline, duty)
+                    time.sleep(0.1)
+        return result
+
+    @staticmethod
+    def group_running(pgid):
+        """Read the real process table: the fixture's process view does not list detached children."""
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                try:
+                    fields = Path("/proc", name, "stat").read_text().rsplit(")", 1)[1].split()
+                except OSError:
+                    continue
+                if int(fields[2]) == pgid and fields[0] != "Z":
+                    return True
+        return False
+
+    def second_repository(self):
+        remote, repo = self.fx.root / "other.git", self.fx.root / "other"
+        run(["git", "clone", "-q", "--bare", str(self.fx.remote), str(remote)])
+        run(["git", "clone", "-q", str(remote), str(repo)])
+        path = self.fx.root / "other-wt" / "elsewhere-done"
+        run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", path.name, str(path), "main"])
+        return repo, path
+
+    def test_only_unused_worktrees_hearting_made_are_removed_once_a_day(self):
+        done, torn, archived = self.tree("done"), self.tree("torn-cache"), self.tree("archived-row")
+        other_repo, other = self.second_repository()
+        recent, unmerged = self.tree("recent"), self.tree("unmerged", merged=False)
+        dirty, results = self.tree("dirty"), self.tree("results")
+        busy, unnamed, unseen = self.tree("busy"), self.tree("by-hand"), self.tree("unseen")
+        outside = self.fx.root / "picked-place" / "outside"
+        run(["git", "-C", str(self.fx.repo), "worktree", "add", "-q", "-b", "outside", str(outside), "main"])
+        cache = torn / "pkg" / "__pycache__"
+        cache.mkdir(parents=True)
+        (cache / "mod.cpython-312.pyc.133066049110832").write_bytes(b"x")
+        (dirty / "notes.txt").write_text("unfinished\n")
+        (results / "results").mkdir()
+        (results / "results" / "run.json").write_text("{}\n")
+        removed = [done, torn, archived, other]
+        kept = [recent, unmerged, dirty, results, busy, unnamed, outside]
+        self.age(*[path for path in removed + kept + [unseen] if path != recent])
+        # A folder this host cannot see keeps its registration.
+        unseen.rename(self.fx.root / "moved-away")
+        named = [done, torn, other, recent, unmerged, dirty, results, busy, outside, unseen]
+        self.jobs.write_text("".join(self.row(path) + "\n" for path in named))
+        segment = self.state / "archive" / "registry-2026-12"
+        segment.mkdir(parents=True)
+        (segment / "rows.jsonl").write_text(json.dumps({"raw": self.row(archived)}) + "\n")
+        actor = subprocess.Popen(["sleep", "300"], cwd=busy)
+        self.addCleanup(actor.wait)
+        self.addCleanup(actor.kill)
+
+        first = self.maintain()
+
+        self.assertIn("worktrees", first)
+        self.assertEqual([path.name for path in removed if path.exists()], [])
+        self.assertEqual([path.name for path in kept if not path.exists()], [])
+        audit = [json.loads(line) for line in (self.state / "worktree-cleanup.jsonl").read_text().splitlines()]
+        self.assertEqual(sorted(record["worktree"] for record in audit), sorted(map(str, removed)))
+        for path in (done, torn, archived):
+            run(["git", "-C", str(self.fx.repo), "show-ref", "--verify", f"refs/heads/{path.name}"])
+        run(["git", "-C", str(other_repo), "show-ref", "--verify", f"refs/heads/{other.name}"])
+        self.assertIn(str(unseen), run(["git", "-C", str(self.fx.repo), "worktree", "list"]).stdout)
+
+        # Once a day: the next pass starts nothing, and a day later the freed folder goes too
+        # (checking it did not count as a change to it).
+        actor.kill()
+        actor.wait()
+        self.assertNotIn("worktrees", self.maintain())
+        self.assertTrue(busy.exists())
+        self.obligations.write_runner_duty_state(
+            self.state, "worktrees", {"last_pass_ns": time.time_ns() - 86400 * 1_000_000_000})
+        self.assertIn("worktrees", self.maintain())
+        self.assertFalse(busy.exists())
+        self.assertEqual([path.name for path in kept if path != busy and not path.exists()], [])
 
 
 if __name__ == "__main__":

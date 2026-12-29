@@ -161,10 +161,9 @@ retired broker exposes only legacy `status`/`stop`. The completion carrier is
 `opencode-turn` (`core/ADAPTATION.md` §7.4); nested leg receipts remain
 evidence and add no child waits. Registered team dispatch-depth-2
 continuations use the shared external supervisor rather than a runtime bridge.
-`direct` is inline; a `solo` route is one registered-headless dispatch-depth-1 owner that makes the work itself (at `quick` with no child node; from `standard`, where the kind declares a one-shot review, it starts that kind's verification nodes at dispatch depth 2); a `team` route (`standard+`) uses a dispatch-depth-1 capability owner and, when separable, dispatch-depth-2 `code-plan -> code-execute -> code-test -> code-report` stage workers (`core/CONVENTIONS.md §1`). After merge, integrated verification, and
-push, use `preflight.sh worktree-cleanup --check` before `--apply`; a
-`session.idle` or other session-end event never owns destructive worktree
-cleanup. The main/orchestrator chooses portable roles and concrete model
+`direct` is inline; a `solo` route is one registered-headless dispatch-depth-1 owner that makes the work itself (at `quick` with no child node; from `standard`, where the kind declares a one-shot review, it starts that kind's verification nodes at dispatch depth 2); a `team` route (`standard+`) uses a dispatch-depth-1 capability owner and, when separable, dispatch-depth-2 `code-plan -> code-execute -> code-test -> code-report` stage workers (`core/CONVENTIONS.md §1`). Finished worktrees are removed by the runtime; a `session.idle` or other
+session-end event never owns destructive worktree cleanup. The
+main/orchestrator chooses portable roles and concrete model
 settings per job.
 
 **Token budget.** At each main-session prompt the plugin passes the latest
@@ -192,7 +191,7 @@ runtime config is written.
 | permission model | Run `adapters/opencode/bin/preflight.sh permissions`; V1 uses `permission` and V2 uses ordered `permissions` plus plugin hooks; neither consumes Claude `allowedTools` |
 | MCP config | Run `adapters/opencode/bin/preflight.sh mcp [--check]`; use OpenCode native `opencode mcp`/config surfaces, not Claude `settings.json` MCP payloads |
 | artifact root | primary checkout's canonical root via `utilities/artifact-root.sh`; linked-worktree snapshots are read-only |
-| worktree cleanup | `preflight.sh worktree-cleanup`; dry-run first, apply only after merge + integrated verification + push |
+| worktree cleanup | automatic once a day (`core/OPERATIONS.md §5.10`); `preflight.sh worktree-cleanup` checks or removes one on request |
 | routing-contract signal | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh prompt-signal [cwd] [session-id]`; run it manually when plugins are unavailable |
 | harness status snapshot | Run `adapters/opencode/bin/preflight.sh status [cwd] [session-id]` for read-only artifact, notes, worktree, and git-risk signals. This does not replace OpenCode native model/context/session UI |
 | token self-regulation v2 | Plugin `chat.message` → shared `utilities/token-budget.py --adapter opencode --format hook --message-stdin --record-accounting` (Phase 1 transition directive + Phase 2 accounting, adapter `opencode`); `kv`/`json` remain the L2 diagnostics. The Phase 3 isolated experiment CLI is not projected; no activation flag or runtime-config mutation |

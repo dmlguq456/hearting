@@ -15,8 +15,9 @@ assumptions into the common core.
   root, injects `AGENT_ARTIFACT_ROOT`, and adds exactly that path with
   `--add-dir`. Shared guards reject worker-local artifact writes.
 - **Parity gap/fallback:** Stop/SessionEnd cannot prove merge or push and never
-  deletes worktrees. Main uses `preflight.sh worktree-cleanup` after integrated
-  verification and push.
+  deletes worktrees. The runtime removes finished ones daily
+  (`core/OPERATIONS.md §5.10`); `preflight.sh worktree-cleanup` checks or removes
+  one on request.
 
 ## Worker bootstrap realization (2026-07-16)
 

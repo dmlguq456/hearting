@@ -160,7 +160,7 @@ from peer_steward_duties import (  # noqa: F401
     _runner_lock_current, _screen_ready, _settled_handoff_acceptance_duties,
     _sid_has_open_notice, _watch_readiness_identity, _watch_readiness_pending,
     _watch_reconciliation_needed, cmd_ensure_obligations, INBOX_PREFILL_DUE_SECONDS,
-    LINEAGE_ROWS_DUE_SECONDS, MAINTENANCE_DUE_SECONDS, MAINTENANCE_TIME_BUDGET_S,
+    LINEAGE_ROWS_DUE_SECONDS, MAINTENANCE_DUE_SECONDS, MAINTENANCE_TIME_BUDGET_S, WORKTREE_DUE_SECONDS,
     NOTICE_BATCH_LIMIT, PEER_HISTORY_RETENTION_SECONDS, PEER_HISTORY_TIME_BUDGET_S,
     PEER_INDEX_DUE_SECONDS, PEER_INDEX_TIME_BUDGET_S, RECONCILE_DUE_SECONDS,
     RECONCILE_MAX_ROWS, RECONCILE_TIME_BUDGET_S, RETIRE_ACTIVITY_SECONDS,
@@ -9642,6 +9642,26 @@ def _runner_maintenance_pass(store):
             result["retention"] = {"started": child.pid}
             if follow:
                 result["retention"]["follow_up"] = 1
+    except (OSError, ValueError, RuntimeError):
+        pass
+    try:
+        # Once a day, remove the worktrees Hearting made that nothing uses any more. One folder
+        # takes seconds on a network drive, so it runs in its own process, one folder at a time.
+        state = peer_obligations.read_runner_duty_state(root, "worktrees")
+        jobs = root / "jobs.log"
+        from dispatch_contract import stable_state_root
+        if (root == stable_state_root(os.environ).resolve() and jobs.is_file()
+                and peer_obligations.runner_duty_due(state, WORKTREE_DUE_SECONDS)):
+            peer_obligations.write_runner_duty_state(
+                root, "worktrees", {"last_pass_ns": time.time_ns()}, expected_root_identity=identity)
+            child = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().parent / "worktree-cleanup.py"),
+                 "_sweep", str(jobs)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True, cwd=str(root))
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=10)   # it forks the pass off and exits at once
+            result["worktrees"] = {"started": child.pid}
     except (OSError, ValueError, RuntimeError):
         pass
     return result
