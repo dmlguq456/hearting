@@ -10,6 +10,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import argparse
 import contextlib
 import copy
 import datetime as dt
@@ -790,7 +791,36 @@ class SnapshotRestoreTests(Fixture):
         self.host["env"]["HEARTING_RECOVERY_SOURCE_ROOT"] = "relative/place"
         checked = self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), expect=0)
         self.assertEqual((checked["layout_only_agents"], said(checked)), (None, []))
-        self.assertEqual(self.launches(), [])
+        # The Claude window was looked at for its own record; it has none, so nothing was reported or started.
+        self.assertEqual(set(self.launches()), {"LAUNCHED herdr pane process-info --pane w1:p2"})
+
+    def test_a_save_first_names_the_claude_windows_that_prove_their_conversation(self):
+        """12-30: a window reopened by a restart or a move whose start hook ran too early stayed without its
+        conversation until its next prompt; another restart before that opened it empty."""
+        self.live_herdr("0.9.5", 22, [
+            {"pane_id": "w1:p1", "agent": "claude", "agent_session": {"agent": "claude", "kind": "id",
+                                                                      "source": "herdr:claude", "value": CLAUDE_ID}},
+            {"pane_id": "w1:p2", "agent": "claude"}, {"pane_id": "w1:p3", "agent": "claude"},
+            {"pane_id": "w1:p4", "agent": "codex"}, {"pane_id": "w1:p5"}])
+        sys.path.append(str(Path(rec.__file__).resolve().parents[1]))
+        parser = argparse.ArgumentParser()
+        rec.add_parsers(parser.add_subparsers(), argparse.ArgumentParser)
+        done = []
+        def named(pane, _socket_path):
+            done.append(pane)
+            return pane == "w1:p2"          # p3 cannot prove its conversation
+        def finished(**_kwargs):
+            done.append("saved")
+            return {"status": "ok", "exit": 0}
+        with mock.patch.dict(os.environ, self.host["env"]), mock.patch.object(rec, "snapshot", finished), \
+                mock.patch.object(rec, "check_latest", finished), \
+                mock.patch("fleet.herdr_projection.report_unnamed_claude", named):
+            saved = rec.run(parser.parse_args(["recovery", "snapshot"]))
+            self.assertEqual((done, saved["layout_only_agents"]["panes"]),
+                             (["w1:p2", "w1:p3", "saved"], ["w1:p3 claude", "w1:p4 codex"]))
+            done.clear()
+            checked = rec.run(parser.parse_args(["recovery", "check", "--latest"]))
+            self.assertEqual((done, len(checked["layout_only_agents"]["panes"])), (["saved"], 3))     # a check names nothing
 
     def test_a_reopened_codex_window_that_moved_on_is_saved_without_the_number_it_left(self):
         # Herdr holds the number a window was reopened with from before its first turn. A wrong
