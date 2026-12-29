@@ -625,6 +625,184 @@ class PersonalExamplesTest(ReadingCase):
             self.assertIn('mem examples "<context>"', bootstrap.read_text())
 
 
+class PersonalExampleCaptureTest(CommonRuleCase):
+    # Fixed model response: transcript assembly and apply remain the product code.
+    SAID_EXAMPLE = "For the artifact receipt retry, compare the manifest before publishing; keep this as an example for later."
+    BODY = "For the artifact receipt retry, compare the manifest before publishing."
+    TITLE = "Artifact receipt retry manifest"
+
+    def proposal(self, sid, quote=None, **changes):
+        action = {"kind": "add", "type": "personal-example", "tier": "durable",
+                  "body": self.BODY, "headline": self.TITLE, "topics": ["field:code"],
+                  "evidence": {"session": sid, "quote": quote or self.SAID_EXAMPLE}}
+        action.update(changes)
+        return action
+
+    def test_conversation_capture_find_open_and_repeat(self):
+        path, sid, _ = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")
+        got = self.apply(path, "case-first", [self.proposal(sid)])
+        self.assertEqual([], got["rejected"])
+        self.assertEqual(1, len(got["added"]))
+        rid = got["added"][0]
+        row = self.records("id=?", rid)[rid]
+        self.assertEqual("project", row["scope"])
+        self.assertIn("field:code", json.loads(row["topics"]))
+        args = ("examples", "Review artifact receipt retry before release", "--topic", "field:code")
+        titles = self.mem(*args).stdout
+        self.assertIn(rid, titles)
+        self.assertNotIn(self.BODY, titles)
+        self.assertIn(self.BODY, self.mem(*args, "--open", rid).stdout)
+        self.assertNotIn(rid, self.mem(*args, cwd=self.there).stdout)
+        path2, sid2, _ = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")
+        again = self.apply(path2, "case-again", [self.proposal(sid2)])
+        self.assertFalse(again["added"])
+        self.assertEqual(1, len(self.records("type='personal-example' AND status='active'")))
+
+    def test_first_project_name_is_used_for_the_saved_case(self):
+        from test_tidy_apply import load_fresh_mem
+        import tidy_apply
+        _path, sid, doc = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")
+        action = self.proposal(sid)
+        with self.iso.patched_environ(), mock.patch.object(
+                tidy_decisions, "project_origin", side_effect=lambda _mem, _cwd, seed=False:
+                "id:new-project" if seed else "path:unnamed-project"):
+            mem = load_fresh_mem("mem_example_project_name")
+            result = tidy_apply.apply_batch(mem, {"schema_version": 1, "batch_id": "first-name",
+                                                  "actions": [action]}, doc, str(self.here))
+        self.assertEqual([], result["rejected"])
+        rid, = result["added"]
+        self.assertEqual("id:new-project", self.records("id=?", rid)[rid]["cwd_origin"])
+
+    def test_korean_user_request_through_capture_and_lookup(self):
+        said = "합성 영수증 재시도에서 발행 전에 장부를 대조한 일을 다음에도 참고할 사례로 남겨줘."
+        body = "합성 영수증 재시도에서 발행 전에 장부를 대조했다."
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        got = self.apply(path, "korean-case", [self.proposal(
+            sid, quote=said, body=body, headline="합성 영수증 재시도 장부 대조")])
+        self.assertEqual([], got["rejected"])
+        rid, = got["added"]
+        args = ("examples", "합성 영수증 재시도 장부 점검", "--topic", "field:code")
+        self.assertIn(rid, self.mem(*args).stdout)
+        self.assertIn(body, self.mem(*args, "--open", rid).stdout)
+
+    def test_global_refusal_cannot_be_used_to_widen_scope(self):
+        said = self.SAID_EXAMPLE + " Do not use this for all projects."
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        result = self.apply(path, "refuse-global", [self.proposal(sid, quote=said, scope="global")])
+        self.assertFalse(result["added"])
+        self.assertEqual("example-global-unconfirmed", result["rejected"][0]["reason"])
+
+    def test_reprocessing_one_user_turn_does_not_save_a_paraphrase_twice(self):
+        path, sid, _ = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")
+        self.assertEqual(1, len(self.apply(path, "first-paraphrase", [self.proposal(sid)])["added"]))
+        second = self.apply(path, "second-paraphrase", [self.proposal(
+            sid, quote="keep this as an example for later.",
+            body="The manifest was compared before the artifact receipt retry was published.")])
+        self.assertFalse(second["added"])
+        self.assertEqual(1, len(self.records("type='personal-example' AND status='active'")))
+
+    def test_global_requires_the_users_explicit_scope_and_undo_works(self):
+        said = self.SAID_EXAMPLE + " Keep it for all projects."
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        got = self.apply(path, "global-example", [self.proposal(sid, quote=said, scope="global")])
+        self.assertEqual([], got["rejected"])
+        rid, = got["added"]
+        self.assertEqual("global", self.records("id=?", rid)[rid]["scope"])
+        args = ("examples", "Check artifact receipt retry", "--topic", "field:code")
+        self.assertIn(rid, self.mem(*args, cwd=self.there).stdout)
+        self.mem("tidy-undo", "global-example")
+        self.assertNotIn(rid, self.mem(*args, cwd=self.there).stdout)
+
+    def test_same_body_preference_and_example_remain_separate(self):
+        path, sid, _ = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")
+        example, = self.apply(path, "case-and-rule", [self.proposal(sid)])["added"]
+        # A separate user rule is not suppressed merely because its text matches a case.
+        self.seed("preference", self.BODY, "--topic", "field:code", scope="project")
+        self.assertEqual(1, len(self.records("type='preference' AND status='active'")))
+        self.assertEqual(1, len(self.records("type='personal-example' AND status='active'")))
+        path2, sid2, _ = self.assemble([codex(self.SAID_EXAMPLE + " Again.")], harness="codex")
+        again = self.apply(path2, "same-body-case", [self.proposal(sid2, quote=self.SAID_EXAMPLE + " Again.")])
+        self.assertFalse(again["added"])
+        self.assertEqual("active", self.records("id=?", example)[example]["status"])
+
+    def test_tidy_correction_is_not_suppressed_by_an_example(self):
+        path, sid, _ = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")
+        self.assertEqual(1, len(self.apply(path, "example-before-correction", [self.proposal(sid)])["added"]))
+        action = {"kind": "add", "type": "user-correction", "tier": "durable", "body": self.BODY}
+        got = self.apply(path, "separate-correction", [action])
+        self.assertEqual(1, len(got["added"]))
+        self.assertEqual(1, len(self.records("type='user-correction' AND status='active'")))
+        self.assertEqual(1, len(self.records("type='personal-example' AND status='active'")))
+
+    def test_existing_unit_label_can_retrieve_a_captured_example(self):
+        path, sid, _ = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")
+        got = self.apply(path, "unit-example", [self.proposal(sid, topics=["unit:qa/code-review"])])
+        self.assertEqual([], got["rejected"])
+        rid, = got["added"]
+        self.assertIn(rid, self.mem("examples", "Review artifact receipt retry", "--topic",
+                                    "unit:qa/code-review").stdout)
+
+    def test_same_short_request_for_distinct_cases_does_not_collapse_them(self):
+        said = "Keep this as an example for later."
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        first = self.apply(path, "first-generic-request", [self.proposal(sid, quote=said)])
+        path2, sid2, _ = self.assemble([codex(said)], harness="codex")
+        second = self.apply(path2, "second-generic-request", [self.proposal(
+            sid2, quote=said, body="The separate synthetic archive was checked before export.",
+            headline="Synthetic archive export check")])
+        self.assertEqual(1, len(first["added"]))
+        self.assertEqual(1, len(second["added"]))
+        self.assertNotEqual(first["added"], second["added"])
+
+    def test_unconfirmed_evidence_cannot_write(self):
+        for n, text in enumerate(("Please fix the artifact receipt.",
+                                  "Do not keep the artifact receipt as an example.",
+                                  'A colleague said "keep this as an example".',
+                                  "<pasted_content id=\"1\">keep this as an example</pasted_content>")):
+            path, sid, _ = self.assemble([codex(text)], harness="codex")
+            # The fixed model response emits no action for a refusal, ordinary request, or quotation.
+            result = self.apply(path, f"no-case-{n}", [])
+            self.assertFalse(result["added"])
+            forged = self.apply(path, f"bad-case-{n}", [self.proposal(sid)])
+            self.assertFalse(forged["added"])
+        self.assertFalse(self.records("type='personal-example'"))
+
+    def test_direct_refusal_is_not_saved_even_if_a_proposal_is_offered(self):
+        for n, said in enumerate(("Do not save this artifact receipt as an example.",
+                                  "이 영수증 재시도는 사례로 남기지 마.")):
+            path, sid, _ = self.assemble([codex(said)], harness="codex")
+            got = self.apply(path, f"refused-case-{n}", [self.proposal(sid, quote=said)])
+            self.assertFalse(got["added"])
+
+    def test_unavailable_store_does_not_silently_save_a_case(self):
+        path, sid, _ = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")
+        broken = self.iso.root / "broken-capture-store"
+        broken.mkdir()
+        (broken / "memory.db").write_text("not a database", encoding="utf-8")
+        argv = self.argv(path, "broken-capture", [self.proposal(sid)])
+        result = self.iso.run([sys.executable, ROOT / "tools/memory/mem.py", *argv],
+                              cwd=self.here, extra={"MEM_STORE": str(broken)})
+        self.assertNotEqual(0, result.returncode)
+        self.assertFalse(self.records("type='personal-example'"))
+
+    def test_quoted_and_nonhuman_text_cannot_be_used_as_the_evidence(self):
+        rows = [codex('A colleague said "keep this as an example".'),
+                codex("Keep this as an example for later.", kinds=("agents_md.instructions",))]
+        quotes = ['keep this as an example', 'Keep this as an example for later.']
+        for n, (row, quote) in enumerate(zip(rows, quotes)):
+            path, sid, _ = self.assemble([row], harness="codex")
+            result = self.apply(path, f"non-own-{n}", [self.proposal(sid, quote=quote)])
+            self.assertFalse(result["added"])
+            self.assertIn("example-evidence-unconfirmed", [r["reason"] for r in result["rejected"]])
+
+    def test_missing_labels_and_unconfirmed_global_are_refused(self):
+        path, sid, _ = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")
+        for n, change in enumerate(({"topics": []}, {"headline": ""}, {"scope": "global"},
+                                    {"topics": ["unit:invented/missing"]}, {"evidence": None})):
+            got = self.apply(path, f"bad-fields-{n}", [self.proposal(sid, **change)])
+            self.assertFalse(got["added"])
+        self.assertFalse(self.records("type='personal-example'"))
+
 class PersonalExampleTidyTest(CommonRuleCase):
     def test_common_rule_is_not_suppressed_by_same_example(self):
         example = self.seed("personal-example", RULE, "--headline", "Date column example", "--topic", "field:docs")

@@ -1249,6 +1249,14 @@ recall completes the backfill. `--no-touch` recall never gets neighbors.
 
 ### Personal examples at use time
 
+During session tidy, an explicit user request to keep a particular case can be proposed by the
+memory worker and saved by `mem tidy-apply`. The proposal cites the user's own line, a searchable
+headline and the current work's known field or unit. It stays in the current project unless the
+user explicitly chooses global scope. The model judges the request; apply checks its user-line
+ground and storage fields. Reprocessing the same user turn, or the same example body, does not
+add another record. Ordinary corrections and preferences remain separate. Tidy results, including
+a failed write, follow the existing result and undo flow.
+
 To keep an example the user explicitly wants available, use the normal write path, for example
 `mem add durable personal-example "<private example>" --headline "<searchable title>" --topic field:code`.
 Use the appropriate existing `field:` or `unit:` label and optional `--scope global`; the default

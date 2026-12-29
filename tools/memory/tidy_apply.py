@@ -257,6 +257,8 @@ def _target_problem(mem, con, rid: str, pkey: str) -> str:
         return "inactive"
     if rtype == "profile":
         return "profile-protected"
+    if rtype == "personal-example":
+        return "personal-example-protected"
     if delivery == "pending":
         return "pending-protected"
     if scope == GLOBAL and pkey != GLOBAL:
@@ -508,6 +510,8 @@ def _validate_static(index: int, action, seen_sources: set, groups: list,
     if not isinstance(action, dict):
         return "not-an-object"
     kind = action.get("kind")
+    if action.get("type") == "personal-example" and kind != "add":
+        return "example-add-durable-only"
     if kind in FORBIDDEN_KINDS:
         return f"forbidden-kind:{kind}"
     if kind not in ALLOWED_KINDS:
@@ -1040,6 +1044,48 @@ class Batch:
                 action = {"tier": tier, "type": rtype, **action, "kind": "add"}
         return action, "project"
 
+    def _example_problem(self, action: dict) -> str:
+        """Check the proposed example's direct user ground and retrieval fields.
+
+        The model judges meaning, including refusals and quotations. The transcript reader
+        establishes which lines are marked as the user's own; apply requires one of those lines.
+        """
+        if action.get("kind") != "add" or action.get("tier") != "durable" or action.get("new_ref"):
+            return "example-add-durable-only"
+        evidence = action.get("evidence")
+        if not _user_said(self.input_doc, evidence, own=True)[0]:
+            return "example-evidence-unconfirmed"
+        lines, _ = _typed_and_others(self.input_doc, evidence)
+        if not lines:
+            return "example-evidence-unconfirmed"
+        # The model decides intent, but an explicit refusal on the user's line must not be saved.
+        refusal = (r"(?:\b(?:do not|don't|never|not)\s+(?!forget\b)[^.!?]{0,30}"
+                   r"(?:save|keep|retain|store|record)\b|"
+                   r"(?:저장|기록|남기|남겨|사례)[^.!?]{0,16}(?:지\s*마|말|않|금지|제외|아니|안\s*돼))")
+        if any(re.search(refusal, line.casefold()) for line in lines):
+            return "example-refused"
+        title = action.get("headline")
+        if not isinstance(title, str) or not title.strip() or structure.title_problem(self.mem, title):
+            return "example-headline-invalid"
+        topics = action.get("topics")
+        if not isinstance(topics, list) or not 1 <= len(topics) <= 3:
+            return "example-topics-invalid"
+        for topic in topics:
+            if not isinstance(topic, str) or not AUDIENCE_RE.fullmatch(topic) or topic.startswith("audience:"):
+                return "example-topics-invalid"
+            if topic.startswith("unit:") and not (HERE.parents[1] / "roles" / "units" / (topic[5:] + ".md")).is_file():
+                return "example-topics-invalid"
+        if action.get("scope", "project") == GLOBAL:
+            quote = evidence["quote"].casefold()
+            global_words = (r"(?:all projects|every project|across projects|globally|global scope|"
+                            r"(?:모든|전체|전|어느)\s*프로젝트|프로젝트.{0,10}(?:전부|모두|어디서나|전체)|전역)")
+            negation = (r"(?:(?:\bnot\b|\bnever\b|\bdon't\b|\bdo not\b|\bno\b)[^.!?]{0,48}" + global_words +
+                        r"|" + global_words + r"[^.!?]{0,48}(?:\bnot\b|\bnever\b|않|말|금지|제외|아니|지\s*마))")
+            if (not re.search(global_words, quote) or
+                    any(re.search(negation, line.casefold()) for line in lines)):
+                return "example-global-unconfirmed"
+        return ""
+
     def _topics_of(self, rid: str) -> list:
         con = self.mem.get_con()
         try:
@@ -1192,14 +1238,17 @@ class Batch:
             self.result["common"].append(rid)
         return (rid, op, "updated" if found else "added"), ""
 
-    def _same_body_others(self, con, tier: str, body: str, allowed: set, labels=None) -> bool:
+    def _same_body_others(self, con, tier: str, body: str, allowed: set, labels=None,
+                          rtype: str = "", scope: str = "project") -> bool:
         """Another active record of this project and tier holds the same text (siblings ``allowed``).
         For one representative of a split correction (``labels`` given) only a record of the same
         routing-label set counts: the same text in another scope is that scope's own record."""
         words = body.split()
         wanted = None if labels is None else {x.casefold() for x in labels}
-        for meta, held in self.mem.db_iter_records(con, "tier=? AND scope='project' AND status='active' AND cwd_origin=?",
-                                                   [tier, self.pkey]):
+        for meta, held in self.mem.db_iter_records(con, "tier=? AND scope=? AND status='active' AND cwd_origin=?",
+                                                   [tier, scope, _origin(scope, self.pkey)]):
+            if (meta["type"] == "personal-example") != (rtype == "personal-example"):
+                continue
             if held.split() == words and meta["id"] not in allowed:
                 if wanted is None or {x.casefold() for x in structure.routing_labels(meta.get("topics"))} == wanted:
                     return True
@@ -1207,9 +1256,11 @@ class Batch:
 
     def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str, inherit=(),
                     fields: Optional[dict] = None, routing=None, record_id: Optional[str] = None,
-                    siblings: Optional[set] = None, index=None, split_scope: bool = False):
+                    siblings: Optional[set] = None, index=None, split_scope: bool = False,
+                    scope: str = "project"):
         mem = self.mem
         body = action["body"]
+        origin = _origin(scope, self.pkey)
         fields = fields or {"topics": [], "related": [], "candidates": [], "artifact_refs": [], "tags": [], "parts": [],
                             "short_title": ""}
         op = None
@@ -1238,11 +1289,12 @@ class Batch:
                     return True
             # A competing write may already own this source or body. Decide
             # under the writer lock before an upsert or reinforcement can run.
-            if mem.find_by_source(tier, "project", rtype, source, self.pkey, con):
+            if mem.find_by_source(tier, scope, rtype, source, origin, con):
                 reason = "source-exists"
                 return True
             if self._same_body_others(con, tier, mem.sanitize(body)[0], siblings or set(),
-                                      labels=routing if siblings is not None and split_scope else None):
+                                      labels=routing if siblings is not None and split_scope else None,
+                                      rtype=rtype, scope=scope):
                 reason = "duplicate"
                 return True
             # An explicit link whose target changed after the worker read it is dropped alone.
@@ -1257,10 +1309,10 @@ class Batch:
         def journal_write(con, operation_id):
             nonlocal op
             # Only an actual insertion has an operation for recovery to adopt.
-            rid = mem.find_by_source(tier, "project", rtype, source, self.pkey, con)
+            rid = mem.find_by_source(tier, scope, rtype, source, origin, con)
             if not rid:
                 raise ApplyError("tidy add address missing during write")
-            op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label,
+            op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label, scope=scope,
                                      id=rid, after=_digest(con, rid), write_op=operation_id,
                                      applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
             if fields["topics"] or fields["candidates"]:
@@ -1280,8 +1332,11 @@ class Batch:
             inferred["dropped"] = [*(inferred.get("dropped") or ()), *why]
 
         report: dict = {}
-        self._name_project(body)
-        rid = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
+        if scope == "project":
+            self._name_project(body)
+        # Naming a new project can change its key. Closures above use this final origin.
+        origin = _origin(scope, self.pkey)
+        rid = mem.write_record(tier, scope, rtype, body, cwd_origin=origin, source=source, quiet=True,
                                journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
                                maker=self._maker(inherit),
                                journal_cwd=self.cwd, guard=guard, before_commit=journal_write,
@@ -1549,7 +1604,14 @@ class Batch:
                 self._classify(index, action)
                 continue
             scope = "project"
-            if kind in ("add", "supersede"):
+            is_example = kind == "add" and action.get("type") == "personal-example"
+            if is_example:
+                why = self._example_problem(action)
+                if why:
+                    self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
+                    continue
+                scope = action.get("scope", "project")
+            elif kind in ("add", "supersede"):
                 action, scope = self._scoped(index, action)
                 kind = action["kind"]
             plan = plans.get(str(action.get("new_ref"))) if action.get("new_ref") else None
@@ -1639,16 +1701,28 @@ class Batch:
                     if action.get(name):
                         self._drop(index, name, value_kind, "preference")
                 pref["short_title"] = self._short_title(index, action)
-            if pref is None and remaining <= 0:
+            if pref is None and remaining <= 0 and not is_example:
                 self.result["discarded_over_budget"] += 1
                 continue
             # Old keys folded case. Reusing their prefix would still collide
             # when a lowercase variant follows an older mixed-case record.
-            source = action.get("source_key") or "tidy-add:v2:" + _sha(" ".join(action["body"].split()))[:24]
+            if is_example:
+                # One transcript request owns one example even if a retry paraphrases its body.
+                # When the quote occurs more than once the event is ambiguous: body dedup still
+                # applies, without merging distinct cases that use the same generic request.
+                event, times = _user_said(self.input_doc, action["evidence"], own=True)
+                lines, _ = _typed_and_others(self.input_doc, action["evidence"])
+                if len(times) == len(lines) == 1:
+                    identity = event.split("#", 1)[0] + "#" + str(times[0]) + "#" + " ".join(lines[0].split())
+                else:
+                    identity = " ".join(action["body"].split())
+                source = "tidy-example:v1:" + _sha(identity)[:24]
+            else:
+                source = action.get("source_key") or "tidy-add:v2:" + _sha(" ".join(action["body"].split()))[:24]
             fields = None
             if pref is None:
                 own = {action["old_id"]} if kind == "supersede" else set()
-                fields = self._structure_fields(index, action, rtype, own=own)
+                fields = self._structure_fields(index, {} if is_example else action, rtype, own=own)
             if pref is None and kind == "add" and plan:
                 written = self._write_representatives(index, action, plan, tier, rtype, source, fields, remaining)
                 remaining -= written
@@ -1658,7 +1732,8 @@ class Batch:
             else:
                 inherit = [action["old_id"]] if kind == "supersede" else []
                 made, why = self._new_record(action, tier, rtype, source, kind, inherit=inherit, fields=fields,
-                                             index=index)
+                                             routing=action["topics"] if is_example else None,
+                                             scope=scope if is_example else "project", index=index)
             if made is None and why == "over-budget":
                 self.result["discarded_over_budget"] += 1  # a kept rule's change needs no new record
                 continue
@@ -1669,7 +1744,7 @@ class Batch:
             if made[2:] == ("updated",):  # the same rule said later: no new record
                 self.result["preference_updated"].append(rid)
                 continue
-            remaining -= 1
+            remaining = max(0, remaining - 1)
             if kind == "add" or (pref and keyed and target is None):
                 self.result["added"].append(rid)
                 if action.get("new_ref"):
