@@ -4238,10 +4238,10 @@ def _watch_wakeup_signal(_signum, _frame):
 
 
 def _kept_native_wait(paths):
-    """The recorded native wait a terminal request must keep for its settlement."""
-    current = _read_json(paths.observation)
-    wait_record = current.get("native_wait") if isinstance(current, dict) else None
-    return {"native_wait": wait_record} if isinstance(wait_record, dict) else {}
+    """The recorded native wait a terminal request must keep for its settlement, and the target's last seen status."""
+    current = _read_json(paths.observation) or {}
+    return {key: current[key] for key, kind in (("native_wait", dict), ("observed_status", str))
+            if isinstance(current.get(key), kind)}
 
 
 def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
@@ -4289,6 +4289,7 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         "refs": list((arm or {}).get("refs") or []),
         "observer_generation": (arm or {}).get("observer_generation", 1),
         "reason": reason, **successor,
+        **{key: value for key, value in _kept_native_wait(paths).items() if key == "observed_status"},
     }
     _write_json_atomic(paths.receipt, receipt)
     with contextlib.suppress(OSError, ValueError):
@@ -4317,6 +4318,9 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         # Bounded like the release's own seat lock; not acknowledged in time, the notice goes out as before.
         if handover.acknowledge_watch(watch_id, ack_harness, ack_sid,
                                       "steward-release", wait=1.0) in ("created", "already"):
+            return receipt
+    with contextlib.suppress(Exception):  # the receipt stands whatever the return meets
+        if _goes_on_reopened(watch_id, arm, receipt):
             return receipt
     _prepare_watch_notice(watch_id, arm, receipt)
     if receipt.get("successor_session_id"):
@@ -4451,6 +4455,52 @@ def _arm_again(watch_id, arm, heir, seat):
             ref=arm.get("refs") or (), receipt=new_id,
             from_identity=(heir["sid"], heir["harness"], steward.get("project")))
     return new_id
+
+
+def _goes_on_reopened(watch_id, arm, receipt):
+    """A watch that ended only because its target's or its steward's process did (a reboot, a move to another
+    server, a closed window) goes on once both sessions are open again and the steward still names the target.
+
+    A target last seen idle is watched from now; any other keeps the turn it was armed at, so work that was cut
+    is told. The end itself is no news then. The runner's next pass attaches the observer. True when a watch stands."""
+    import dispatch_seat_handover as handover
+    agent, steward = arm.get("agent") or {}, arm.get("steward") or {}
+    target = (agent.get("harness"), agent.get("session_id"))
+    if receipt.get("reason") not in {"session-ended", "steward-exited"}:
+        return False
+    live = ((native_agent(*target) or {}).get("result") or {}).get("agent")
+    holder = (_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder") or {
+        "harness": steward.get("harness"), "sid": steward.get("session_id")}
+    held_by = (holder["harness"], holder["sid"])
+    if (not live or native_lifetime(*held_by) != "live"
+            or target not in (_steward_marker_names() or {}).get(held_by, ())):
+        return False
+    now = {**{key: live[key] for key in ("pid", "pid_start", "pid_namespace")}, "pane": live["pane_id"]}
+    kept = {key: value for key, value in arm.items() if key not in {"foreground_identity", "pane_identity"}}
+    if receipt.get("observed_status") in {"idle", "done"} and live.get("turn_mark") is not None:
+        kept.update(initial_turn=live["turn_mark"], initial_state=live.get("agent_status"))
+    _arm_again(watch_id, {**kept, "target": ":".join(target), "agent": {**agent, **now}}, holder,
+               arm.get("steward_seat"))
+    if handover.acknowledge_watch(watch_id, *held_by, "session-reopened", wait=1.0) in ("created", "already"):
+        peer_message.settle_watch_transfers(watch_id, *held_by)
+    peer_obligations.ensure_normal_runner(reconciliation_required=True)
+    return True
+
+
+def session_reopened(harness, sid):
+    """This session is open again: the last watch of each pair it is one side of goes on, if a closed session
+    is all that ended it. Called once an opening (`session_route_resume`)."""
+    entries = [(watch_id, arm) for watch_id, arm in _watch_entries(_watch_root()) if isinstance(arm, dict)]
+    followed, last = {arm.get("followed_from") for _watch_id, arm in entries}, {}
+    for watch_id, arm in entries:
+        sides = [tuple((arm.get(side) or {}).get(key) for key in ("harness", "session_id")) for side in ("agent", "steward")]
+        if (harness, sid) in sides and watch_id not in followed:
+            pair = (*sides, *sorted(arm.get("until") or ()))
+            last[pair] = max(last.get(pair, ("", "")), (arm.get("armed_ts") or "", watch_id))
+    for _armed, watch_id in last.values():
+        paths = _watch_paths(watch_id)
+        with contextlib.suppress(Exception):  # one that cannot go on keeps none of the others
+            _goes_on_reopened(watch_id, _read_json(paths.arm) or {}, _read_json(paths.receipt) or {})
 
 
 def hand_over_role(predecessor, successor, seat):
