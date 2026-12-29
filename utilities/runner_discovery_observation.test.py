@@ -103,9 +103,6 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
         unavailable = True
         ordinary_passes, discoveries, messages, delays, workers, contexts = [], [], [], [], [], []
         prepared_messages = []
-        # A notice accepted between duties is handed over in the same pass on a
-        # fresh read pass of its own (never the running pass's snapshot).
-        mid_pass_refreshes = []
         watch_calls, batch_calls, external_passes, read_contexts = [], [], [], []
         started = threading.Event()
         real_read, real_stat, real_lstat, real_iterdir = tidy.read_bytes, Path.stat, Path.lstat, Path.iterdir
@@ -172,9 +169,6 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
             real_begin(current)
             if threading.current_thread() is main_thread:
                 ordinary_passes.append(current._active_list_context)
-                # A notice handover, between two duties or two steps of the pass's end.
-                if sys._getframe(1).f_code.co_name == "deliver_new_notices":
-                    mid_pass_refreshes.append(current._active_list_context)
 
         def discover(current, **kwargs):
             observed = real_discovery(current, **kwargs)
@@ -306,6 +300,7 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
                     mock.patch.object(steward, "_runner_readiness_fds", return_value=[]),
                     mock.patch.object(steward, "_HERDR_SESSION", "runner-endpoint"),
                     mock.patch.object(steward.time, "sleep", side_effect=wait),
+                    peer.peer_session_fixture.notices_in_step(steward, self.tmp_root),
                 ):
                     stack.enter_context(patch)
                 execute = stack.enter_context(mock.patch.object(
@@ -341,15 +336,13 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
             self.assertTrue(prepared_messages)
             # The same prepared transfer: pending, or accepted by its one first write.
             self.assertIn(steward.peer_message._read_pending(ref)["state"], {"pending", "queued"})
-        # Each iteration now reads accepted active notices before discovery,
-        # then starts a separate full-recovery pass. Neither phase may reuse a
-        # store snapshot or authority context from an earlier phase/iteration;
-        # a mid-pass notice handover only adds fresh passes of its own.
-        read_phases = 2 * len(discoveries) + len(mid_pass_refreshes)
-        self.assertEqual(len(ordinary_passes), read_phases)
-        self.assertEqual(len({id(context) for context in ordinary_passes}), read_phases)
+        # Each iteration is one full-recovery read pass; the notices are read on a
+        # store and a context of their own. Neither may reuse a snapshot or an
+        # authority context from an earlier iteration.
+        self.assertEqual(len(ordinary_passes), len(discoveries))
+        self.assertEqual(len({id(context) for context in ordinary_passes}), len(discoveries))
         self.assertGreaterEqual(len(read_contexts), len(discoveries))
-        self.assertLessEqual(len(read_contexts), read_phases)
+        self.assertLessEqual(len(read_contexts), 2 * len(discoveries))
         self.assertEqual(len({id(context) for context in read_contexts}), len(read_contexts))
         self.assertEqual(len(batch_calls), len(discoveries))
         self.assertEqual(len(watch_calls), min(3, len(discoveries)) if not legacy else 0)
@@ -882,7 +875,13 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
 
                 producer = threading.Thread(target=produce)
                 producer.start()
-                self.run_loop(took=40.0, on_rest=self.stop_after(1), on_duty=on_duty)
+                def on_rest(number, _timeout):
+                    if number > 1:
+                        while not seen and time.monotonic() - made[0] < 10:
+                            time.sleep(0.01)   # a notice goes on its own thread, not by the wake
+                        raise self.Stop
+
+                self.run_loop(took=40.0, on_rest=on_rest, on_duty=on_duty)
                 producer.join(5)
                 self.assertEqual(self.rests[0], 30.0, "a long pass earns the longest rest")
                 self.assertEqual(len(seen), 1)

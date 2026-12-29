@@ -484,7 +484,7 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
         expected_active_ids = (set(registered_ids)
                                | {duty_id for duty_id, _ref, _target in self.message_duties}
                                | set(self.completed_retire_ids))
-        # The accepted-notice read sees the original active set before legacy
+        # The first listing sees the original active set before legacy
         # recovery can settle successful retire followups. Final membership
         # still proves the same case-specific recovery below.
         expected_cold_active_ids = expected_active_ids
@@ -725,23 +725,18 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
         def checked_store_list(store, *args, **kwargs):
             assert_fixture_path(store.root, "obligation listing root")
             is_main_unfiltered_list = not args and not kwargs
-            is_main_notice_list = kwargs.get("kinds") == {"session-notice", "run-notice"}
-            if not runner_store and (is_main_unfiltered_list or is_main_notice_list):
+            if not runner_store and is_main_unfiltered_list:
                 runner_store.append(store)
             is_runner_store = bool(runner_store and store is runner_store[0])
             if (is_runner_store and monitoring[0] and phase[0] == "runner"):
                 counts["store_list_calls"] += 1
             cpu_started = time.process_time()
-            before_metrics = store.discovery_metrics() if is_runner_store else None
             try:
                 result = original_store_list(store, *args, **kwargs)
-                after_metrics = store.discovery_metrics() if is_runner_store else None
-                if (is_runner_store and (is_main_unfiltered_list or is_main_notice_list)
-                        and not main_active_discovery_ids
-                        and after_metrics["json_reads"] > before_metrics["json_reads"]):
-                    # The accepted-notice phase can perform the cold active
-                    # scan before the public unfiltered list. Observe its real
-                    # snapshot before kind filtering; retain all I/O budgets.
+                if (is_runner_store and is_main_unfiltered_list
+                        and not main_active_discovery_ids):
+                    # The main loop's first listing is its cold active scan. Observe
+                    # its real snapshot; retain all I/O budgets.
                     snapshot = (store._active_list_context or {}).get("records")
                     rows = snapshot.values() if snapshot is not None else result
                     main_active_discovery_ids.append(
@@ -878,35 +873,27 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
                 counts["batch_activation_calls"] += 1
             return None
 
-        reconcile_depth = [0]
-
         def checked_reconcile(store, duties=None, *, read_context=None, retry_state=None,
                               notice_selection=None, runner_incarnation=None,
-                              settlement_context=None, between_duties=None):
+                              settlement_context=None):
             if not runner_store:
                 runner_store.append(store)
-            # A notice handed over between duties runs inside its pass; it is
-            # not a pass of its own.
-            nested = reconcile_depth[0] > 0
-            if (runner_store[0] is store and not nested
+            if (runner_store[0] is store
                     and monitoring[0] and phase[0] == "runner"):
                 counts["passes"] += 1
                 counts["passes_after_input" if event else "passes_before_input"] += 1
                 if retry_state is not None:
                     counts["reconcile_retry_state_passes"] += 1
             cpu_started = time.process_time()
-            reconcile_depth[0] += 1
             try:
                 return original_reconcile(
                     store, duties, read_context=read_context, retry_state=retry_state,
                     notice_selection=notice_selection,
                     runner_incarnation=runner_incarnation,
                     settlement_context=settlement_context,
-                    between_duties=between_duties,
                 )
             finally:
-                reconcile_depth[0] -= 1
-                if (runner_store[0] is store and not nested
+                if (runner_store[0] is store
                         and monitoring[0] and phase[0] == "runner"):
                     counts["reconcile_cpu_seconds"] += time.process_time() - cpu_started
 
@@ -1236,11 +1223,14 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
                          "retire followups")
         # Each pending message whose recorded observation came from the former window
         # check (target-identity-changed) is rewritten once to its native wait reason;
-        # that one checkpoint rereads its duty. Steady passes rewrite nothing.
-        expected_cold_json_records = len(expected_cold_active_ids) + self.window_observed_pending
-        self.assertEqual(cold["store"]["json_reads"], expected_cold_json_records,
-                         (len(expected_cold_active_ids), cold["store"]))
-        self.assertEqual(cold["store"]["json_parses"], expected_cold_json_records)
+        # that one checkpoint rereads its duty. Steady passes rewrite nothing. The main loop's
+        # listings go through the active index, which counts these reads as its own: every
+        # record once, and again what the pass rewrote.
+        self.assertEqual((cold["store"]["json_reads"], cold["store"]["json_parses"]), (0, 0))
+        rewritten = self.window_observed_pending + (0 if recurring_negative
+                                                    else len(self.completed_retire_ids))
+        self.assertEqual(cold["store"]["active_rebuild_reads"], fixture_record_count + rewritten,
+                         cold["store"])
         self.assertEqual(steady["store"]["json_reads"] - cold["store"]["json_reads"], 0)
         self.assertEqual(steady["store"]["json_parses"] - cold["store"]["json_parses"], 0)
         self.assertGreater(steady["store"]["stat_calls"] - cold["store"]["stat_calls"], 0)

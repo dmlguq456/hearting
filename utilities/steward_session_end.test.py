@@ -249,10 +249,10 @@ class SessionEndTest(f.GrantFixture):
              mock.patch.object(handover, 'resolved_watch_references', side_effect=watches), \
              mock.patch.object(f.peer_message, '_peer_steward_module', return_value=steward_module), \
              mock.patch.object(f.peer_steward, '_steward_check_module', return_value=sc), \
-             mock.patch.dict(sys.modules, {'steward_check': sc}):
+             mock.patch.object(f.peer_steward, '_release_freed_memory', side_effect=come_back), \
+             mock.patch.dict(sys.modules, {'steward_check': sc}):  # memory is released after each duty
             f.peer_steward._reconcile_obligations(store, ordered,
-                                                  read_context=PeerReadContext(registry_append_only=True),
-                                                  between_duties=come_back)
+                                                  read_context=PeerReadContext(registry_append_only=True))
         duty = store.get(sc.duty_id(harness, resumed))
         return duty['state'], (duty.get('observation') or {}).get('reason'), settled
 

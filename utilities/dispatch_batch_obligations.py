@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import fcntl
 import contextlib
-import contextvars
 import hashlib
 import json
 import os
@@ -924,13 +923,8 @@ def expire_if_due(jobs: str | Path, duty_id: str, fd: int | None = None, *,
 
 
 def ensure_observers(jobs: str | Path | None = None, *, service_current=None,
-                     observer_snapshot=None, settlement_context=None,
-                     between_steps=None) -> int:
-    """Resume unfinished exact batches through the existing completion sidecar.
-
-    ``between_steps`` runs between the slices of the owner settlement, after the stall
-    observation and before each batch, where this pass holds no lock and no read scope:
-    the runner hands over a notice accepted meanwhile there."""
+                     observer_snapshot=None, settlement_context=None) -> int:
+    """Resume unfinished exact batches through the existing completion sidecar."""
     launched = 0
     import peer_obligations
     script, child_env, binding = peer_obligations.service_script(
@@ -945,14 +939,11 @@ def ensure_observers(jobs: str | Path | None = None, *, service_current=None,
     for jobs_path in jobs_paths[:1]:
         try:
             settlement_signatures.extend(
-                _resume_owner_settlements(jobs_path, context=settlement_context,
-                                          between_slices=between_steps))
+                _resume_owner_settlements(jobs_path, context=settlement_context))
         except (OSError, UnicodeError):
             # Keep this root's sidecar scan and later independent roots reachable.
             settlement_signatures.append((str(jobs_path), "owner-settlement-unavailable"))
             continue
-    if between_steps is not None:
-        between_steps()
     # Open attempts without a batch sidecar still use this existing bounded
     # lifecycle pass for observation and exact parent notice retention. It runs after
     # the settlement, so an execution just closed as dead gets its completion notice
@@ -963,8 +954,6 @@ def ensure_observers(jobs: str | Path | None = None, *, service_current=None,
             dispatch_supervision.update_open_attempt_stall_observations(jobs_paths[0])
         except (OSError, ValueError, RuntimeError):
             pass
-        if between_steps is not None:
-            between_steps()
     if observer_snapshot is not None and settlement_signatures:
         observer_snapshot["signature"] = tuple(sorted(
             (*observer_snapshot.get("signature", ()), *settlement_signatures)))
@@ -983,8 +972,6 @@ def ensure_observers(jobs: str | Path | None = None, *, service_current=None,
             continue
         parent_checked = {}
         for path in records:
-            if between_steps is not None:
-                between_steps()
             try:
                 parent = parent_checked.get(path.parent)
                 if parent is None:
@@ -1149,10 +1136,6 @@ _UNOBSERVED = object()
 # would otherwise re-prove every finished owner on the shared artifact roots in
 # one pass while accepted notices wait (2026-11-11: 882 s, 816,956 NAS reads).
 RUNNER_OWNER_SCAN_BUDGET_S = 5.0
-# It takes that budget in slices of about this long and hands over a notice
-# accepted meanwhile between two of them, so an answer a person just gave does
-# not wait for the whole budget. The slices are one pass: one selection, one walk.
-RUNNER_OWNER_SCAN_SLICE_S = 1.0
 
 
 def _prefix_digests(view):
@@ -1963,10 +1946,10 @@ class OwnerSettlementReadContext:
         """Bound each pass's historical owner proof; the next pass resumes."""
         self._owner_scan_budget_s = seconds
 
-    def owner_scan_budget(self):
+    def owner_scan_deadline(self):
         if self._owner_scan_budget_s is None:
             return None
-        return max(0.0, float(self._owner_scan_budget_s))
+        return self._clock() + max(0.0, float(self._owner_scan_budget_s))
 
     def owner_scan_resume_order(self, jobs: Path, view):
         """The last owner row an unfinished historical scan reached, or None.
@@ -2259,18 +2242,6 @@ def _pending_owner_settlements(jobs: Path, *, context=None):
     The last item of each is whether the execution is still held: an owner by its supervisor
     lease, a leg by a process not proven gone.
     """
-    return tuple(entry for pending in _owner_settlement_slices(jobs, context=context)
-                 for entry in pending)
-
-
-def _owner_settlement_slices(jobs: Path, *, context=None, slice_s=None):
-    """Yield the entries of ``_pending_owner_settlements`` as one pass finds them.
-
-    The pass selects its candidates once and walks them once, so each is looked at exactly
-    once however many slices of about ``slice_s`` seconds that takes (one without it). What
-    the caller does between two of them is not the pass's proof budget. The read scopes of
-    the pass stay open meanwhile, so a sliced pass runs in ``_in_own_context``.
-    """
     try:
         from dispatch_registry_cache import registry_read_scope, registry_view
         view = registry_view(jobs, append_only=True)
@@ -2304,7 +2275,7 @@ def _owner_settlement_slices(jobs: Path, *, context=None, slice_s=None):
                         selected[attempt_id] = current
             candidates = tuple(selected.values())
     except FileNotFoundError:
-        return
+        return ()
     resume_after, resume_proven = None, -1
     if context is None:
         reselected = ()
@@ -2313,31 +2284,23 @@ def _owner_settlement_slices(jobs: Path, *, context=None, slice_s=None):
         resume_after = context.owner_scan_resume_order(jobs, view)
         resume_proven = context.owner_scan_proven_rows(jobs, view)
         candidates = tuple(sorted(candidates, key=lambda record: record.order))
-    from dispatch_contract import process_table_scan_scope
-    walk = _OwnerProofWalk(candidates, resume_after, reselected,
-                           budget=None if context is None else context.owner_scan_budget())
     # One read-only classification section observes the generation that
-    # selected its candidates; settlement writes run outside of it.
+    # selected its candidates; settlement writes run after this returns.
     try:
-        # Classification only observes history: one /proc walk serves every
-        # candidate of this pass instead of one walk per owner proof.
-        with registry_read_scope(pinned=view), process_table_scan_scope():
-            if slice_s is not None:
-                yield ()  # choosing the candidates and reading /proc took a slice's time
-            while True:
-                pending = _classify_owner_candidates(
-                    jobs, view, walk, context, resume_after=resume_after,
-                    resume_proven=resume_proven, slice_s=slice_s)
-                if walk.finished:
-                    break
-                yield pending
+        with registry_read_scope(pinned=view):
+            # Classification only observes history: one /proc walk serves every
+            # candidate of this pass instead of one walk per owner proof.
+            from dispatch_contract import process_table_scan_scope
+            with process_table_scan_scope():
+                pending, proven_through = _classify_owner_candidates(
+                    jobs, view, candidates, context, resume_after=resume_after,
+                    resume_proven=resume_proven, reselected=reselected)
     except BaseException:
         # Owners due again stay due: the resume order no longer holds them.
         for attempt_id in reselected:
             context.reselect_owner(jobs, attempt_id)
         raise
     if context is not None:
-        proven_through = walk.proven_through()
         if proven_through is None:
             context.finish_owner_scan(jobs)
             context.remember_owner_cursor(jobs, view)
@@ -2345,24 +2308,7 @@ def _owner_settlement_slices(jobs: Path, *, context=None, slice_s=None):
             # Unproven finished owners stay owed: the next pass resumes after
             # the last proven row and keeps the old candidate floor.
             context.continue_owner_scan(jobs, view, proven_through)
-    yield pending
-
-
-def _in_own_context(steps):
-    """Iterate the generator ``steps`` in a context of its own.
-
-    The read scopes it holds open from one step to the next are context variables, so
-    nothing the caller runs between two steps reads through them."""
-    own = contextvars.copy_context()
-    try:
-        while True:
-            try:
-                step = own.run(next, steps)
-            except StopIteration:
-                return
-            yield step
-    finally:
-        own.run(steps.close)
+    return pending
 
 
 def _unsettled_verdict_is_reusable(state, paths, unquiet) -> bool:
@@ -2384,9 +2330,8 @@ def _unsettled_verdict_is_reusable(state, paths, unquiet) -> bool:
     return True
 
 
-def _classify_owner_candidates(jobs: Path, view, walk, context, *, resume_after=None,
-                               resume_proven=-1, slice_s=None):
-    """The entries that owe work among the candidates ``walk`` gives for one slice."""
+def _classify_owner_candidates(jobs: Path, view, candidates, context, *, resume_after=None,
+                               resume_proven=-1, reselected=()):
     from dispatch_contract import (
         SUPERVISOR_LEASE_KIND, parse_registry_metadata, quiescence_record_scope,
         supervisor_lease_is_held, unwatched_end_proven,
@@ -2398,11 +2343,13 @@ def _classify_owner_candidates(jobs: Path, view, walk, context, *, resume_after=
     import peer_obligations
 
     pending = []
-    clock = time.monotonic if context is None else context._clock
+    deadline = None if context is None else context.owner_scan_deadline()
+    proved_this_pass = False
+    walk = _OwnerProofWalk(candidates, resume_after, reselected, budgeted=deadline is not None)
     # The resume order only marks rows an earlier pass already proved; an owner
     # whose proof became invalid since then is due again whatever its order.
-    reselected = walk.due_again
-    for candidate in walk.slice(clock, slice_s):
+    reselected = set(reselected)
+    for candidate in walk:
         # Each historical proof reads and drops large inputs; return the freed
         # heap while the long candidate walk continues (rate limited).
         peer_obligations.release_freed_memory()
@@ -2481,8 +2428,8 @@ def _classify_owner_candidates(jobs: Path, view, walk, context, *, resume_after=
                 # Unchanged inputs before the retry time: keep the unfinished
                 # owner visible without observing it again.
                 context.remember_active_owner(jobs, candidate)
-            elif (walk.deadline is not None and walk.proved
-                    and clock() >= walk.deadline):
+            elif (deadline is not None and proved_this_pass
+                    and context._clock() >= deadline):
                 # This pass spent its proof budget; prove the rest next pass.
                 if attempt_id in reselected:
                     # Kept on the reselection path, it holds no resume gap.
@@ -2490,8 +2437,9 @@ def _classify_owner_candidates(jobs: Path, view, walk, context, *, resume_after=
                 walk.defer(order, reselected=attempt_id in reselected)
                 continue
             else:
+                proved_this_pass = True
                 walk.proving()
-                if walk.deadline is not None:
+                if deadline is not None:
                     context.note_owner_scan_proof(jobs, fields[1], raw, meta, related_rows)
                 try:
                     observed = dependencies = None
@@ -2555,7 +2503,7 @@ def _classify_owner_candidates(jobs: Path, view, walk, context, *, resume_after=
                                 # Held by nothing the next pass could not see change:
                                 # prove it again then, and attempt its settlement then.
                                 context.forget_unsettled_owner(jobs, attempt_id)
-                                if walk.deadline is not None:
+                                if deadline is not None:
                                     # The cold scan's resume order must not skip it as
                                     # "already proved this scan": keep it due again.
                                     context.reselect_owner(jobs, attempt_id)
@@ -2571,7 +2519,7 @@ def _classify_owner_candidates(jobs: Path, view, walk, context, *, resume_after=
         except (OSError, ValueError):
             lease_held = True
         pending.append((order, fields[1], raw, meta, lease_held))
-    return tuple(pending)
+    return tuple(pending), walk.proven_through()
 
 
 class _OwnerProofWalk:
@@ -2587,43 +2535,20 @@ class _OwnerProofWalk:
     on that reselection path holds no resume gap, so the resume order does not
     move back for it. A pass without a budget proves every owner, so its order
     is the registry order.
-
-    The walk keeps its place, its budget and what it proved from one slice of
-    the pass to the next, so the slices together are that one pass.
     """
 
-    def __init__(self, candidates, resume_after, reselected, *, budget=None):
+    def __init__(self, candidates, resume_after, reselected, *, budgeted):
         self._candidates = candidates
         self._resume_after = resume_after
         self._reselected = tuple(reselected)
-        self._budget = budget
-        self._suffix_turn_taken = budget is None
+        self._budgeted = budgeted
+        self._suffix_turn_taken = not budgeted
         self._diverted = []
         self._deferred = False
         self._first_gap = None
-        self._rows = self._in_order()
-        self.due_again = set(reselected)
-        self.proved = False
-        self.deadline = None
-        self.finished = False
 
-    def slice(self, clock, seconds=None):
-        """The next candidates until ``seconds`` have passed: at least one, all without it.
-
-        Only this time is taken from the pass's budget (``deadline`` is its end)."""
-        started = clock()
-        if self._budget is not None:
-            self.deadline = started + self._budget
-        for candidate in self._rows:
-            yield candidate
-            if seconds is not None and clock() - started >= seconds:
-                if self._budget is not None:
-                    self._budget -= clock() - started
-                return
-        self.finished = True
-
-    def _in_order(self):
-        if self._budget is None:
+    def __iter__(self):
+        if not self._budgeted:
             yield from self._candidates
             return
         due = set(self._reselected)
@@ -2664,7 +2589,6 @@ class _OwnerProofWalk:
 
     def proving(self):
         self._suffix_turn_taken = True
-        self.proved = True
 
     def defer(self, order, *, reselected=False):
         """Leave an owner for a later pass; one kept reselected holds no gap."""
@@ -2686,11 +2610,8 @@ class _OwnerProofWalk:
         return max(floor, self._first_gap - 1)
 
 
-def _resume_owner_settlements(jobs: Path, *, context=None, between_slices=None):
-    """One owner pass: its path reads (jobs key, record ancestors) are taken once.
-
-    ``between_slices`` runs after each slice of proofs and before each settlement: the
-    pass holds no lock there, and nothing it runs reads through the pass's scopes."""
+def _resume_owner_settlements(jobs: Path, *, context=None) -> None:
+    """One owner pass: its path reads (jobs key, record ancestors) are taken once."""
     try:
         from owner_route_binding import record_walk_scope
     except Exception:
@@ -2698,42 +2619,22 @@ def _resume_owner_settlements(jobs: Path, *, context=None, between_slices=None):
         # modules (an install without its tools) runs the pass unscoped, as before;
         # the lazy route resolution that needs them reports its own failure.
         record_walk_scope = contextlib.nullcontext
-    steps = _resume_owner_settlements_pass(
-        jobs, context=context,
-        slice_s=None if between_slices is None else RUNNER_OWNER_SCAN_SLICE_S)
-
-    def advance():
-        """The pass's signatures once it ended; None where it stopped between two steps."""
-        with record_walk_scope():
-            while True:
-                try:
-                    next(steps)
-                except StopIteration as ended:
-                    return ended.value
-                if between_slices is not None:
-                    return None
-
-    if context is not None:
+    with record_walk_scope():
+        if context is None:
+            return _resume_owner_settlements_pass(jobs, context=None)
         context.begin_owner_pass()
-    try:
-        while (signatures := advance()) is None:
-            between_slices()
-        return signatures
-    finally:
-        steps.close()
-        if context is not None:
+        try:
+            return _resume_owner_settlements_pass(jobs, context=context)
+        finally:
             context.end_owner_pass()
 
 
-def _resume_owner_settlements_pass(jobs: Path, *, context=None, slice_s=None):
+def _resume_owner_settlements_pass(jobs: Path, *, context=None) -> None:
     """The open registry row retains a failed supervisor settlement itself.
 
     Resume through the same writer on ordinary reconnection, including older
     owners with no batch sidecar record. Storage failure keeps it open for
     the next existing callback; this never launches model work.
-
-    A generator: it yields where another duty may run in between, and returns the
-    pass's signatures.
     """
     from dispatch_contract import supervisor_lease_is_held
     from dispatch_completion_join import (
@@ -2744,83 +2645,76 @@ def _resume_owner_settlements_pass(jobs: Path, *, context=None, slice_s=None):
     if context is not None and not context.needs_scan(jobs, lease_is_held):
         return context.cached_signatures(jobs)
     before_stamp = _registry_stamp(jobs)
-    live_leases = []
-    retry_required = False
-    signatures = []
-    slices = _in_own_context(_owner_settlement_slices(jobs, context=context, slice_s=slice_s))
     try:
-        for pending in slices:
-            for order, status, raw, meta, lease_held in pending:
-                attempt_id = meta.get("attempt_id", "")
-                deferred = context is not None and context.is_deferred(jobs, attempt_id)
-                if lease_held:
-                    live_leases.append(meta)
-                    if status == "done":
-                        signatures.append((str(jobs), "owner-settlement",
-                                           meta.get("attempt_id", ""), status,
-                                           meta.get("workflow_completion", ""),
-                                           meta.get("note", "")))
-                        if context is not None and not deferred:
-                            context.commit_unsettled_owner(jobs, attempt_id, lease_held=True)
-                    continue
-                if deferred:
-                    # Unchanged inputs before the retry time: keep the unfinished
-                    # settlement visible without repeating the same attempt.
-                    signatures.append((str(jobs), "owner-settlement",
-                                       meta.get("attempt_id", ""), status,
-                                       meta.get("workflow_completion", ""),
-                                       meta.get("note", "")))
-                    continue
-                yield
+        pending = _pending_owner_settlements(jobs, context=context)
+    except (OSError, UnicodeError):
+        if context is not None:
+            context.remember(jobs, before_stamp, (), retry_required=True)
+        return ((str(jobs), "owner-settlement-unavailable"),)
+    live_leases = []
+    retry_required = context is not None and context.owner_scan_unfinished(jobs)
+    signatures = []
+    for order, status, raw, meta, lease_held in pending:
+        attempt_id = meta.get("attempt_id", "")
+        deferred = context is not None and context.is_deferred(jobs, attempt_id)
+        if lease_held:
+            live_leases.append(meta)
+            if status == "done":
+                signatures.append((str(jobs), "owner-settlement",
+                                   meta.get("attempt_id", ""), status,
+                                   meta.get("workflow_completion", ""),
+                                   meta.get("note", "")))
+                if context is not None and not deferred:
+                    context.commit_unsettled_owner(jobs, attempt_id, lease_held=True)
+            continue
+        if deferred:
+            # Unchanged inputs before the retry time: keep the unfinished
+            # settlement visible without repeating the same attempt.
+            signatures.append((str(jobs), "owner-settlement",
+                               meta.get("attempt_id", ""), status,
+                               meta.get("workflow_completion", ""),
+                               meta.get("note", "")))
+            continue
+        try:
+            settlement_stamp = _registry_stamp(jobs)
+            if status == "done":
+                materialize_after_terminal_close(jobs, meta["attempt_id"])
+                from dispatch_terminal_commit import owner_completion_state
                 try:
-                    settlement_stamp = _registry_stamp(jobs)
-                    if status == "done":
-                        materialize_after_terminal_close(jobs, meta["attempt_id"])
-                        from dispatch_terminal_commit import owner_completion_state
-                        try:
-                            after = owner_completion_state(jobs, status, meta).state
-                        except Exception:
-                            after = "unknown"
-                        if after in {"pending", "unknown"}:
-                            retry_required = True
-                            signatures.append((str(jobs), "owner-settlement",
-                                               meta.get("attempt_id", ""), status,
-                                               meta.get("workflow_completion", ""),
-                                               meta.get("note", "")))
-                            if context is not None:
-                                context.commit_unsettled_owner(
-                                    jobs, attempt_id, state=after, lease_held=False)
-                        elif context is not None:
-                            context.forget_unsettled_owner(jobs, attempt_id)
-                    else:
-                        settle = (settle_finished_attempt if meta.get("worker_type") == "owner"
-                                  else settle_unwatched_attempt)
-                        result = settle(
-                            jobs, ChildRow(order, status, raw.split("\t")[4],
-                                           meta["attempt_id"], raw, meta))
-                        if not isinstance(result, dict) or not result.get("closed"):
-                            signatures.append((str(jobs), "owner-settlement",
-                                               meta.get("attempt_id", ""), status,
-                                               meta.get("workflow_completion", ""),
-                                               meta.get("note", "")))
-                    if _registry_stamp(jobs) == settlement_stamp:
-                        retry_required = True
-                except (OSError, UnicodeError, ValueError, RuntimeError):
+                    after = owner_completion_state(jobs, status, meta).state
+                except Exception:
+                    after = "unknown"
+                if after in {"pending", "unknown"}:
                     retry_required = True
                     signatures.append((str(jobs), "owner-settlement",
                                        meta.get("attempt_id", ""), status,
                                        meta.get("workflow_completion", ""),
                                        meta.get("note", "")))
-                    continue
-            yield
-    except (OSError, UnicodeError):
-        if context is not None:
-            context.remember(jobs, before_stamp, (), retry_required=True)
-        return ((str(jobs), "owner-settlement-unavailable"),)
-    finally:
-        slices.close()
-    if context is not None and context.owner_scan_unfinished(jobs):
-        retry_required = True
+                    if context is not None:
+                        context.commit_unsettled_owner(
+                            jobs, attempt_id, state=after, lease_held=False)
+                elif context is not None:
+                    context.forget_unsettled_owner(jobs, attempt_id)
+            else:
+                settle = (settle_finished_attempt if meta.get("worker_type") == "owner"
+                          else settle_unwatched_attempt)
+                result = settle(
+                    jobs, ChildRow(order, status, raw.split("\t")[4],
+                                   meta["attempt_id"], raw, meta))
+                if not isinstance(result, dict) or not result.get("closed"):
+                    signatures.append((str(jobs), "owner-settlement",
+                                       meta.get("attempt_id", ""), status,
+                                       meta.get("workflow_completion", ""),
+                                       meta.get("note", "")))
+            if _registry_stamp(jobs) == settlement_stamp:
+                retry_required = True
+        except (OSError, UnicodeError, ValueError, RuntimeError):
+            retry_required = True
+            signatures.append((str(jobs), "owner-settlement",
+                               meta.get("attempt_id", ""), status,
+                               meta.get("workflow_completion", ""),
+                               meta.get("note", "")))
+            continue
     if context is not None:
         context.remember(jobs, before_stamp, live_leases, retry_required, signatures)
     return tuple(signatures)

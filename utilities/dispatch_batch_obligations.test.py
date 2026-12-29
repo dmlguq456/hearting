@@ -24,9 +24,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 import dispatch_batch_obligations as obligations  # noqa: E402
-import dispatch_contract_process as contract_process  # noqa: E402
 import dispatch_registry_cache as registry_cache  # noqa: E402
-import owner_route_binding  # noqa: E402
 from split_module_fixture import split_patch  # noqa: E402
 from dispatch_terminal_commit import CompletionState  # noqa: E402
 
@@ -1698,23 +1696,6 @@ class DeliveryDutyLifetimeTest(unittest.TestCase):
             self.assertEqual(kwargs["argument_variants"], (tuple(argv),))
         self.assertEqual(obligations.read(self.jobs, id_b)["observer"], before_b["observer"])
 
-    def test_the_runner_looks_for_a_notice_before_each_batch(self):
-        for name in ("a", "b"):
-            self._duty("batch-" + name, "att-" + name, state="observing")
-        order = []
-
-        def held(_jobs, duty_id):
-            order.append(duty_id)
-            return None
-
-        with self._service(), \
-             mock.patch.object(obligations, "_resume_owner_settlements", return_value=()), \
-             mock.patch.object(obligations, "acquire", side_effect=held):
-            obligations.ensure_observers(self.jobs, between_steps=lambda: order.append("look"))
-        self.assertEqual([step == "look" for step in order],
-                         [True, True, True, False, True, False],
-                         "after the settlement, after the stall observation, before each batch")
-
     def test_old_first_generation_observer_is_replaced_by_the_resumed_form(self):
         duty_id, _record = self._duty("batch-a", "att-a", state="observing")
         process, argv = self._first_generation("batch-a", "att-a")
@@ -2822,76 +2803,6 @@ class OwnerScanResumeOrderProofTest(unittest.TestCase):
         self.assertEqual(passes, 3)
         self.assertEqual(sorted(run.proofs[proofs:]), ["att-0", "att-2", "att-4"])
         self.assertEqual(run.settled.count("att-0"), 1)
-
-    def test_a_pass_taken_in_slices_looks_at_every_owner_exactly_once(self):
-        # The runner hands over new notices between the slices of one pass. The slices are
-        # that one pass: the same owners as a pass without them, none skipped, none twice -
-        # not even one whose process still runs, which every pass proves again.
-        runs = {}
-        for sliced in (False, True):
-            self._case(f"slices-{sliced}")
-            lines = [self._owner(f"att-{number}") for number in range(24)]
-            lines[1] = self._owner("att-1", note="alive")
-            lines[3] = self._owner("att-3", note="needs-settlement")
-            lines[20] = self._owner("att-20", note="needs-settlement")
-            self._replace(lines)
-            run = runs[sliced] = self._runner(cost=0.6)  # nine proofs a pass, two a slice
-            run.alive[0] = True
-            run.context.limit_owner_scan(5.0)
-            run.passes, run.stops, run.held = [], [], []
-
-            def between():
-                run.stops.append(len(run.proofs))
-                run.held.append((registry_cache.registry_scope_active(),
-                                 contract_process._PROCESS_TABLE_SCAN.get(),
-                                 owner_route_binding._RECORD_WALK.get()))
-                run.now[0] += 30.0  # a long handover is not the pass's proof budget
-                self._append([self._child(f"{len(run.stops)}")])  # another writer meanwhile
-
-            for _ in range(8):
-                before = len(run.proofs)
-                obligations._resume_owner_settlements(
-                    self.jobs, context=run.context, **({"between_slices": between} if sliced else {}))
-                run.passes.append(run.proofs[before:])
-                if not run.context.owner_scan_unfinished(self.jobs):
-                    break
-            self.assertFalse(run.context.owner_scan_unfinished(self.jobs), "the scan finished")
-        whole, sliced = runs[False], runs[True]
-        self.assertEqual(sliced.passes, whole.passes, "slices change no pass's owners or order")
-        for proofs in sliced.passes:
-            self.assertEqual(len(proofs), len(set(proofs)), f"none twice in a pass: {proofs}")
-        self.assertEqual(sorted(set(sliced.proofs)), sorted(f"att-{n}" for n in range(24)))
-        self.assertEqual({a: n for a in set(sliced.proofs) if (n := sliced.proofs.count(a)) > 1},
-                         {"att-1": len(sliced.passes)}, "only the running owner is proved again")
-        self.assertEqual(sliced.settled, whole.settled)
-        self.assertEqual([a for a in sliced.settled if a != "att-1"], ["att-3", "att-20"])
-        self.assertEqual(sliced.stops[:6], [0, 2, 2, 4, 4, 6],
-                         "before the first slice, after each, and before att-1 and att-3 settle")
-        self.assertEqual(set(sliced.held), {(False, None, None)},
-                         "nothing run between two slices reads through the pass's scopes")
-
-    def test_a_pass_stopped_between_two_slices_keeps_its_due_owners_due(self):
-        self._case("stopped")
-        self._replace([self._owner(f"att-{number}") for number in range(6)])
-        run = self._runner(cost=0.6)
-        run.one_pass()
-        run.context.limit_owner_scan(5.0)
-        for attempt in ("att-0", "att-4", "att-5"):
-            run.context.forget_owner(self.jobs, attempt)
-            run.context.reselect_owner(self.jobs, attempt)
-        run.proofs.clear()
-
-        def interrupted():
-            raise KeyboardInterrupt
-
-        with self.assertRaises(KeyboardInterrupt):
-            obligations._resume_owner_settlements(
-                self.jobs, context=run.context, between_slices=interrupted)
-        self.assertLess(len(run.proofs), 3)
-        self.assertIsNone(registry_cache._READ_SCOPE.get())
-        run.one_pass()
-        self.assertLessEqual({"att-0", "att-4", "att-5"}, set(run.proofs))
-
 
 class ObserverBackoffTest(unittest.TestCase):
     """A relaunched batch observer that ended without progress waits 60 s, doubling to 600 s."""
