@@ -1119,11 +1119,12 @@ def _recorded_effective_grant(jobs: Path, attempt_id: str, metadata: dict[str, s
             or not isinstance(record.get("writable_roots"), list)):
         raise DispatchContractError("consumer-respawn-launch-record-unavailable",
                                     "execution_access_effective_file")
-    roots = record["writable_roots"]
-    if any(not isinstance(root, str) or not Path(root).is_absolute()
-           or str(Path(root).resolve(strict=False)) != root for root in roots):
-        raise DispatchContractError("consumer-respawn-launch-record-unavailable",
-                                    "execution_access_writable_roots")
+    for root in record["writable_roots"]:
+        if (not isinstance(root, str) or not Path(root).is_absolute()
+                or str(Path(root).resolve(strict=False)) != root):
+            raise DispatchContractError("consumer-respawn-launch-record-unavailable",
+                                        "execution_access_writable_roots" + (
+                                            f":{root}->{os.path.realpath(root)}" if isinstance(root, str) else ""))
     return record
 
 

@@ -8,6 +8,7 @@ Server ``--writable-root``).
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, replace
 import errno
 import hashlib
@@ -26,6 +27,7 @@ MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_ROOT_INVENTORY_BYTES = 64 * 1024
 MAX_ROOTS = 16
 MAX_READ_ROOTS = 256
+MAX_LINKS_FOLLOWED = 40
 READ_INPUTS_VERSION = 1
 HARNESS_SOURCE_DIRECTORIES = (
     "core", "capabilities", "roles", "utilities", "adapters", "docs",
@@ -905,6 +907,32 @@ def _given_access(route: Mapping[str, object], jobs: str | Path) -> Path | None:
     return path
 
 
+def _prepared_before_move(request_file: Path, binding_file: Path, binding: Mapping[str, object],
+                          current: ExecutionAccessRequest, *, context: AccessContext,
+                          jobs: str | Path) -> str | None:
+    """None when the files prepared earlier are this preparation with only its read roots moved
+    since (`read_roots_now`); otherwise what the refusal adds, "" when no read root moved."""
+
+    stored = _prepared_binding(binding_file)
+    if stored is None or not request_file.exists():
+        return ""
+    names = request_read_names(request_file)
+    if all(_root_now(name) == name for name in names):
+        return ""
+    try:
+        places = read_roots_now(names, context=context, jobs=jobs, route_id=str(binding["route_id"]),
+                                writable=binding["writable_roots"])
+        kept = load_request(request_file, context=context)
+    except ExecutionAccessError as exc:
+        return f"; read_roots: {exc.detail}"
+    if ({**stored, "request_sha256": None} == json.loads(json.dumps({**binding, "request_sha256": None}))
+            and kept.request_sha256 == current.request_sha256
+            and recorded_before_move(kept, str(stored.get("request_sha256")), places)):
+        return None
+    return "; read_roots: " + ", ".join(
+        f"{name} now leads to {place}" for name, place in places.items() if name != place)
+
+
 def prepare_task_request(
     route: Mapping[str, object], jobs: str | Path, *, node: str = "owner", environment: bool = True,
 ) -> Path | None:
@@ -1088,10 +1116,13 @@ def prepare_task_request(
         raise ExecutionAccessError("execution-access-cache-conflict", "prepared request cache is unreadable") from exc
     if existing_request is not None or existing_binding is not None:
         if existing_request != request_bytes or existing_binding != binding_bytes:
-            raise ExecutionAccessError(
-                "execution-access-cache-conflict",
-                "the route binding or execution access input changed after request preparation",
-            )
+            changed = _prepared_before_move(request_path_value, binding_path, binding, validated,
+                                            context=context, jobs=jobs)
+            if changed is not None:
+                raise ExecutionAccessError(
+                    "execution-access-cache-conflict",
+                    "the route binding or execution access input changed after request preparation" + changed,
+                )
         return request_path_value
     _atomic_write(request_path_value, request_bytes)
     _atomic_write(binding_path, binding_bytes)
@@ -1349,7 +1380,8 @@ def _resolve_paths(raw: list[Path]) -> list[tuple[Path, Path]]:
             _reject(
                 "execution-access-path-invalid",
                 literal,
-                f"path cannot be resolved safely: {type(exc).__name__}",
+                f"path cannot be resolved safely: {type(exc).__name__}"
+                + (" (symlink loop)" if isinstance(exc, RuntimeError) else ""),
             )
         _validate_path_text(str(resolved))
         resolved_by_literal.append((literal, resolved))
@@ -1382,6 +1414,159 @@ def _validate_path_boundaries(
 
 def _unique_paths(paths: Iterable[Path]) -> list[Path]:
     return [Path(value) for value in sorted({str(Path(path)) for path in paths})]
+
+
+# A recorded read root is an approved name. Its folder may be moved and the name left as a
+# link; the work goes on while the name still leads to a folder. These functions are the only
+# place that says so: every comparison of a recorded read root with the present one asks them,
+# and what a launch hands its sandbox is always the place the name leads to now. A writable
+# root has no such reading; its recorded text stays the only one.
+
+def _followed_links(path: Path) -> tuple[Path, list[Path]]:
+    """Where ``path`` leads now and every link followed on the way, each at its own real place."""
+
+    here, links, parts = Path("/"), [], deque(path.parts[1:])
+    while parts:
+        part = parts.popleft()
+        if part == "..":
+            here = here.parent
+            continue
+        step = here / part
+        if not step.is_symlink():
+            here = step
+            continue
+        links.append(step)
+        if len(links) > MAX_LINKS_FOLLOWED:
+            raise RuntimeError("symlink loop")
+        target = os.readlink(step)
+        if target.startswith("/"):
+            here = Path("/")
+        parts.extendleft(reversed([piece for piece in target.split("/") if piece not in ("", ".")]))
+    return here, links
+
+
+def _root_now(name: str) -> str:
+    """Where a recorded root leads now, as text for a comparison or a refusal."""
+
+    try:
+        return str(_resolve_request_path(Path(name)))
+    except (OSError, RuntimeError, ValueError):
+        return "a link loop"
+
+
+def _current_read_root(name: str, *, context: AccessContext, writable: Iterable[str | Path]) -> str:
+    """The folder a recorded read root's name leads to now, or a refusal that says why not.
+
+    A link inside an area the work itself can write never moves a root: a worker could
+    otherwise point its own link somewhere else and read there."""
+
+    def refuse(now: object, why: str) -> None:
+        raise ExecutionAccessError("execution-access-read-root-moved", f"{name} now leads to {now}: {why}")
+
+    path = Path(name)
+    if not path.is_absolute() or str(path) != name or ".." in path.parts:
+        refuse(_root_now(name), "the recorded root is not an exact absolute path")
+    try:
+        now, links = _followed_links(path)
+    except RuntimeError:
+        refuse("a link loop", "it reaches no folder")
+    except OSError as exc:
+        refuse("an unreadable link", type(exc).__name__)
+    if not os.path.isdir(now):
+        refuse(now, "it is not a folder" if os.path.lexists(now) else "nothing is there")
+    areas = {Path(area) for area in (*writable, context.worktree, context.artifact_root,
+                                     context.dispatch_state_root)}
+    areas |= {Path(os.path.realpath(area)) for area in areas}
+    for link in links:
+        if any(_is_within(link, area) for area in areas):
+            refuse(now, f"its link {link} lies where this work can write")
+    if _sensitive(now, context, source_read=True) and not _sensitive(path, context, source_read=True):
+        refuse(now, "a sensitive place its name did not have")
+    return str(now)
+
+
+def _written_roots(jobs: str | Path, route_id: str, attempt_ids: Iterable[str]) -> set[str]:
+    """Every root the named attempts and this route's attempts could write, from their effective
+    records. An attempt that never ran left no record and could write nothing; one that ran
+    without a readable record leaves the answer unknown, which is a refusal."""
+
+    registry = Path(jobs).expanduser().resolve(strict=False)
+    try:
+        lines = registry.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        raise ExecutionAccessError("execution-access-parent-row-unreadable", str(exc)) from exc
+    ran = {attempt: False for attempt in attempt_ids if attempt}
+    for line in lines:
+        fields = line.split("\t")
+        if len(fields) != 6 or not (route_id and route_id in fields[5] or any(a in fields[5] for a in ran)):
+            continue
+        row = dict(part.split("=", 1) for part in fields[5].split(",") if "=" in part)
+        attempt = row.get("attempt_id", "")
+        if attempt and (attempt in ran or route_id and route_id in (row.get("route_id"), row.get("owner_route_id"))):
+            ran[attempt] = ran.get(attempt, False) or bool(row.get("pid") or row.get("execution_access_effective_file"))
+    roots: set[str] = set()
+    for attempt, started in ran.items():
+        path = registry.parent / "execution-access" / "attempts" / attempt / "effective.json"
+        if not started and not path.exists():
+            continue
+        try:
+            record = json.loads(_read_bounded_regular_file(path, MAX_REQUEST_BYTES))
+            if record["attempt_id"] != attempt:
+                raise ValueError("another attempt's record")
+            roots.update(str(Path(root)) for root in record["writable_roots"])
+        except (ExecutionAccessError, OSError, ValueError, KeyError, TypeError) as exc:
+            raise ExecutionAccessError(
+                "execution-access-read-root-moved", f"what {attempt} could write is not recorded") from exc
+    return roots
+
+
+def read_roots_now(names: Iterable[str], *, context: AccessContext, jobs: str | Path, route_id: str = "",
+                   attempt_ids: Iterable[str] = (), writable: Iterable[str | Path] = ()) -> dict[str, str]:
+    """Each recorded read root and the folder its name leads to now.
+
+    A root that did not move answers itself, whether or not anything is there, as it always
+    has. One that moved is accepted or refused by ``_current_read_root``, measured against
+    everything ``writable`` and the attempts of this route could write."""
+
+    names = list(names)
+    places = {name: name for name in names if _root_now(name) == name}
+    if len(places) < len(set(names)):
+        areas = {*map(str, writable), *_written_roots(jobs, route_id, attempt_ids)}
+        for name in names:
+            if name not in places:
+                places[name] = _current_read_root(name, context=context, writable=areas)
+    return places
+
+
+def request_read_names(path: str | Path) -> list[str]:
+    """The read roots a request file names, as written."""
+
+    data = _read_request(Path(path))
+    return [str(root) for root in _raw_path_list(data.get("read_roots") if isinstance(data, dict) else None,
+                                                 "read_roots")]
+
+
+def recorded_before_move(request: ExecutionAccessRequest, digest: str, places: Mapping[str, str]) -> bool:
+    """Whether ``request``, read now, is the request recorded as ``digest`` with nothing but its
+    read roots moved as ``places`` says (`read_roots_now`).
+
+    A request digests to where its roots lead, so moving a folder changes the digest of an
+    unchanged file. Reading the moved roots under their recorded names again must give back the
+    recorded digest; a different root, writable root, network or reason never does."""
+
+    names = {place: name for name, place in places.items()}
+
+    def recorded(written: str) -> str:
+        now = str(_resolve_request_path(Path(written)))
+        return written if written in places else names.get(now, now)
+
+    data = _read_request(request.source_path)
+    reads = sorted({recorded(root) for root in data["read_roots"]})
+    if sorted({places.get(root, root) for root in reads}) != [str(root) for root in request.read_roots]:
+        return False
+    return digest == _request_digest({
+        **normalized_request(request), "read_roots": reads,
+        "justification": {recorded(root): text for root, text in (data.get("justification") or {}).items()}})
 
 
 def _normalize_host(value: object) -> str:
@@ -1445,6 +1630,12 @@ def normalized_request(request: ExecutionAccessRequest) -> dict:
         "enforcement_required": request.enforcement_required,
         "justification": dict(request.justification),
     }
+
+
+def _request_digest(normalized: Mapping[str, object]) -> str:
+    return hashlib.sha256(
+        json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
 
 
 def _validate_request(
@@ -1553,9 +1744,7 @@ def _validate_request(
         "enforcement_required": enforcement,
         "justification": dict(sorted(justification.items())),
     }
-    digest = hashlib.sha256(
-        json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
+    digest = _request_digest(normalized)
     try:
         source_path = source.resolve(strict=False)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -1981,16 +2170,25 @@ def load_parent_effective_grant(
         raise ExecutionAccessError("execution-access-parent-record-identity-mismatch", "runtime/sandbox")
     for key in ("writable_roots", "read_roots"):
         roots = record.get(key)
-        if (not isinstance(roots, list) or any(not isinstance(root, str) for root in roots)
-                or any(not Path(root).is_absolute() or str(Path(root).resolve(strict=False)) != root for root in roots)):
+        if not isinstance(roots, list) or any(not isinstance(root, str) for root in roots):
             raise ExecutionAccessError("execution-access-parent-record-invalid", f"invalid {key}")
+    for root in record["writable_roots"]:
+        if not Path(root).is_absolute() or _root_now(root) != root:
+            raise ExecutionAccessError("execution-access-parent-record-invalid",
+                                       f"invalid writable_roots: {root} now leads to {_root_now(root)}")
+    try:
+        reads = read_roots_now(record["read_roots"], context=context, jobs=jobs, route_id=record["route_id"],
+                               attempt_ids=(parent_attempt_id,), writable=record["writable_roots"])
+    except ExecutionAccessError as exc:
+        raise ExecutionAccessError("execution-access-parent-record-invalid",
+                                   f"invalid read_roots: {exc.detail}") from exc
     if type(record.get("network_allowed")) is not bool:
         raise ExecutionAccessError("execution-access-parent-record-invalid", "network_allowed must be boolean")
     request_path_value = record.get("request_path")
     request_digest = record.get("request_sha256")
     if request_path_value is not None:
         request = load_request(request_path_value, context=context)
-        if request.request_sha256 != request_digest:
+        if request.request_sha256 != request_digest and not recorded_before_move(request, request_digest, reads):
             raise ExecutionAccessError("execution-access-parent-request-changed", "request digest changed")
     elif request_digest is not None:
         raise ExecutionAccessError("execution-access-parent-record-invalid", "request digest has no request path")
@@ -2003,7 +2201,7 @@ def load_parent_effective_grant(
         raise ExecutionAccessError("execution-access-parent-record-invalid", "invalid verification scope")
     return ParentGrant(
         writable_roots=tuple(Path(root) for root in record["writable_roots"]),
-        read_roots=tuple(Path(root) for root in record["read_roots"]),
+        read_roots=tuple(Path(reads[root]) for root in record["read_roots"]),
         network_allowed=record["network_allowed"],
         attempt_id=record["attempt_id"],
         runtime=record["runtime"],
