@@ -3628,25 +3628,27 @@ _EXAMPLE_WORD_WITH_NOTE = re.compile(
     rf"({_EXAMPLE_WORD})(?:{_EXAMPLE_DECORATION}[(（\[]({_EXAMPLE_DECORATION})"
     rf"({_EXAMPLE_WORD})({_EXAMPLE_DECORATION})[)）\]])?")
 
-# Common 하다 forms grouped by their shared conjugation, longest first.
-# Stripping still requires at least two Hangul syllables of work word.
-_EXAMPLE_KO_ENDINGS = tuple(sorted({
-    *("했" + tail for tail in ("습니다", "어요", "는데", "지만", "으나", "으며", "으면", "었다면",
-                               "을", "던", "고", "다")),
-    *("하" + tail for tail in ("셨습니다", "겠습니다", "셨지만", "셨는데", "셨고", "셨다", "면서",
-                               "는지", "였습니다", "였다", "세요", "십시오", "기를", "는", "며", "면",
-                               "고", "기", "다")),
-    "합니다", "한다", "할지는", "할지", "해서", "해요",
-}, key=len, reverse=True))
+# Only example lookup folds 하다 forms. The conjugation combines a stem,
+# optional tense/honorific marker and a common ending; a content root must
+# still have at least two Hangul syllables.
+_EXAMPLE_HADA_FORM = re.compile(
+    r"^(?P<root>[가-힣]{2,}?)(?:"
+    r"하(?:셨겠|시겠|셨|겠|였|시)?(?:습니다|습니까|셨어요|세요|십시오|어요|나요|다고|냐고|"
+    r"는데|는지|면서|지만|으나|으며|으면|기를|다면|던|는|며|면|고|기|다)"
+    r"|했(?:었|겠)?(?:습니다|습니까|어요|나요|다고|냐고|는데|지만|으나|으며|으면|다면|"
+    r"을까요|을지|어요|던|을|고|다)"
+    r"|합(?:니다|니까)|한(?:다면서|다면|다고|다)|할(?:지는|지|까요|까)|해(?:요|서|도)"
+    r")$"
+)
 
 
 # A small, local lexicon of unambiguous repeat forms, not a general prefix
 # rule. In particular, a noun starting with 재 need not mean "again".
 _EXAMPLE_KO_REPEATS = frozenset("""
     재가입 재개발 재건축 재검사 재검색 재검토 재검증 재결제 재계산 재공연 재구매 재구성 재구축
-    재기동 재기록 재녹음 재등록 재발급 재발송 재발행 재방문 재배치 재배포 재번역 재복구 재분류 재분석
+    재기동 재기록 재녹음 재다운로드 재등록 재발급 재발송 재발행 재방문 재배치 재배포 재백업 재번역 재복구 재복사 재분류 재분석
     재사용 재생산 재설계 재설명 재설정 재설치 재수강 재수정 재시도 재시연 재시작 재시험 재실시 재실행
-    재심사 재신청 재연결 재요청 재이용 재인쇄 재인용 재인증 재입력 재작업 재작성 재전달 재전송
+    재심사 재신청 재압축 재업로드 재업데이트 재연결 재요청 재이용 재인쇄 재인용 재인증 재입력 재작업 재작성 재전달 재전송
     재접속 재접수 재정렬 재정리 재정산 재제출 재조사 재조정 재주문 재처리 재촬영 재출력 재측정 재편집 재평가 재포장 재확인 재훈련
 """.split())
 
@@ -3654,59 +3656,61 @@ _EXAMPLE_KO_REPEATS = frozenset("""
 def _example_korean_root(word):
     if not re.fullmatch(r"[가-힣]+", word):
         return word
-    for ending in _EXAMPLE_KO_ENDINGS:
-        if word.endswith(ending) and len(word) - len(ending) >= 2:
-            word = word[:-len(ending)]
-            break
+    form = _EXAMPLE_HADA_FORM.fullmatch(word)
+    if form:
+        word = form.group("root")
     return word[1:] if word in _EXAMPLE_KO_REPEATS else word
 
 
 def _example_catalogs():
-    """Read catalogs and keep names whose unit-family paths cannot be traversed."""
+    """Read work fields and the deployed canonical manifest's registered units."""
     module = _labels_module()
     fields = set(module.FIELDS) if module is not None else None
     units = None
-    blocked_families = set()
     if module is not None:
         try:
-            root = module.ROOT / "roles" / "units"
-            units = set()
-            with os.scandir(root) as families:
-                for family in families:
-                    if family.name.startswith("_"):
-                        continue
-                    if not family.is_dir():
-                        if family.is_symlink():
-                            raise OSError("unreadable unit family")
-                        # A regular metadata file is harmless unless a record
-                        # claims a unit below that very path. In that case it
-                        # is an unreadable family, not evidence of an unknown unit.
-                        if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", family.name):
-                            blocked_families.add(family.name)
-                        continue
-                    with os.scandir(family.path) as entries:
-                        for entry in entries:
-                            if entry.name.endswith(".md") and not entry.name.startswith("_"):
-                                if not entry.is_file():
-                                    raise OSError("unreadable unit entry")
-                                units.add(family.name + "/" + entry.name[:-3])
-            if not units:
-                units = None
-        except OSError:
-            units = None
-    return fields, units, blocked_families
+            def unique_object(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate manifest key")
+                    result[key] = value
+                return result
+
+            manifest = json.loads((module.ROOT / "harness-manifest.json").read_text(encoding="utf-8"),
+                                  object_pairs_hook=unique_object)
+            required = {"schema_version", "product", "capabilities", "units", "modes", "kernel", "ownership"}
+            if (not isinstance(manifest, dict) or set(manifest) != required or manifest.get("schema_version") != 4
+                    or any(not isinstance(manifest.get(key), dict) for key in required - {"schema_version"})
+                    or not manifest["capabilities"] or manifest["product"].get("id") != "hearting"
+                    or not isinstance(manifest["product"].get("manifest_version"), str)
+                    or manifest["product"].get("runtimes") != ["claude", "codex", "opencode"]):
+                raise ValueError("invalid manifest")
+            entries = manifest.get("units")
+            if not isinstance(entries, dict) or not entries:
+                raise ValueError("missing unit catalog")
+            unit_id = re.compile(r"[a-z][a-z0-9-]*/[a-z][a-z0-9-]*")
+            unit_fields = {"family", "role", "worker_type", "floor"}
+            for name, meta in entries.items():
+                if (not isinstance(name, str) or not unit_id.fullmatch(name) or not isinstance(meta, dict)
+                        or set(meta) != unit_fields or any(not isinstance(meta[key], str) or not meta[key] for key in unit_fields)
+                        or meta["family"] != name.split("/", 1)[0]
+                        or meta["worker_type"] not in {"owner", "stage", "review", "support", "frame"}
+                        or meta["floor"] not in {"near-zero", "low", "moderate", "high", "highest"}):
+                    raise ValueError("invalid unit catalog entry")
+            units = set(entries)
+        except (OSError, ValueError, TypeError, UnicodeError):
+            pass  # An unreadable or invalid catalog cannot remove any restriction.
+    return fields, units
 
 
 def _example_routing(stated, catalogs):
     """Discard unknown routing labels only if the corresponding catalog is readable."""
     filtered = dict(stated)
-    fields, units, blocked_families = catalogs
+    fields, units = catalogs
     for axis, catalog in (("field", fields), ("unit", units)):
         if catalog is not None and axis in filtered:
-            filtered[axis] = {label for label in filtered[axis]
-                              if label.partition(":")[2] in catalog
-                              or (axis == "unit" and "/" in label.partition(":")[2]
-                                  and label.partition(":")[2].split("/", 1)[0] in blocked_families)}
+            filtered[axis] = {label for label in filtered[axis] if label.partition(":")[2] in catalog}
             if not filtered[axis]:
                 del filtered[axis]
     return filtered
@@ -3901,6 +3905,10 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
                 return ""
             stated = _bootstrap_stated(topics)
             if rid in window and "audience" not in stated:
+                continue
+            # With no trustworthy registry we cannot tell which of several
+            # stated unit names is real, so none may bypass another one.
+            if catalogs[1] is None and stated.get("unit"):
                 continue
             record_labels = [label for axis in ("field", "unit") for label in stated.get(axis, ())]
             if not record_labels:

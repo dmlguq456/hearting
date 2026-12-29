@@ -1272,8 +1272,9 @@ Use `--scope=global` only when explicitly chosen. Exact same-body, same-scope re
 without reinforcing or replacing metadata. The one-line JSON result gives the stored body, scope,
 lookup query and topics, and the available fields (`plan`, `design`, `code`, `lab`, `research`,
 `docs`, `admin`, `other`), with newlines escaped as data. Unknown field or unit labels do not
-restrict lookup; any registered field or unit still restricts its own axis. Other visibility and
-project conditions still apply. An unavailable catalog never silently removes its restrictions.
+restrict lookup; any registered field or unit still restricts its own axis. Registered units come
+from `harness-manifest.json`. If that catalog is unavailable or invalid, unit-labelled examples
+are not offered; other visibility and project conditions still apply.
 A failed or invisible match is unconfirmed;
 choose a descriptive title and the applicable work label and retry without broadening the scope.
 Input that would be redacted is refused instead of claiming an exact save. `mem add --help` lists

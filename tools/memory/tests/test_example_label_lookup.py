@@ -76,6 +76,8 @@ class ExampleLookupTest(LegacyExamplesFixture):
         rid = self.seed('Synthetic cinnamon compass calibration notes for an isolated project.',
                         '--headline', 'Cinnamon compass calibration', '--topic', 'unit:qa/code-review', rtype='personal-example')
         root = self.iso.root / 'catalog'
+        root.mkdir()
+        shutil.copyfile(HERE.parents[2] / 'harness-manifest.json', root / 'harness-manifest.json')
         for name in ('qa/code-review', 'dev/backend'):
             path = root / 'roles/units' / (name + '.md')
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -114,6 +116,74 @@ class ExampleLookupTest(LegacyExamplesFixture):
                 self.assertIn(unknown, read('purple umbrella', 'dev/backend'))
                 self.assertIn('distinct synthetic', read('purple umbrella', 'dev/backend', '--open', unknown))
                 self.assertIn(metadata, read('orchid pattern', 'dev/backend'))
+
+    def test_manifest_authority_and_unreadable_manifest(self):
+        source = HERE.parents[2]
+        manifest = json.loads((source / 'harness-manifest.json').read_text())
+        self.assertIn('qa/code-review', manifest['units'])
+        self.assertIn('dev/backend', manifest['units'])
+        self.assertNotIn('dev/implement', manifest['units'])
+        root = self.iso.root / 'manifest-catalog'
+        root.mkdir()
+        shutil.copytree(source / 'roles/units', root / 'roles/units')
+        mf = root / 'harness-manifest.json'
+        mf.write_text(json.dumps(manifest))
+        qa = self.seed('A synthetic feather compass calibration case with sufficient details.', '--headline',
+                       'Feather compass calibration', '--topic', 'unit:qa/code-review', rtype='personal-example')
+        mixed = self.seed('A distinct synthetic prism mirror alignment case with sufficient details.', '--headline',
+                          'Prism mirror alignment', '--topic', 'unit:dev/backend', '--topic', 'unit:readme/review', rtype='personal-example')
+        unknown = self.seed('A distinct synthetic orchid pattern catalog with sufficient details.', '--headline',
+                            'Orchid pattern catalog', '--topic', 'unit:readme/review', rtype='personal-example')
+        field = self.seed('A distinct synthetic violet archive case with sufficient details.', '--headline',
+                          'Violet archive arrangement', '--topic', 'field:code', rtype='personal-example')
+        code = (f'import sys; sys.path[:0]={str(source / "utilities")!r}, {str(HERE.parent)!r}; '
+                'from pathlib import Path; import memory_work_labels as labels; '
+                'import mem; labels.ROOT=Path(sys.argv.pop(1)); sys.argv[0]="mem"; mem._cli_main()')
+        def read(query, unit, *extra):
+            p = self.iso.run([sys.executable, '-c', code, str(root), 'examples', query,
+                              '--topic', 'unit:' + unit, *extra], cwd=self.proj)
+            self.assertEqual(0, p.returncode, p.stderr)
+            return p.stdout
+        def valid_checks():
+            self.assertIn(qa, read('feather compass', 'qa/code-review'))
+            self.assertIn('synthetic feather', read('feather compass', 'qa/code-review', '--open', qa))
+            self.assertEqual('', read('feather compass', 'dev/backend'))
+            self.assertEqual('', read('feather compass', 'dev/backend', '--open', qa))
+            self.assertIn(mixed, read('prism mirror', 'dev/backend'))
+            self.assertNotIn(mixed, read('prism mirror', 'readme/review'))
+            self.assertEqual('', read('prism mirror', 'readme/review', '--open', mixed))
+            self.assertIn(unknown, read('orchid pattern', 'dev/backend'))
+            self.assertIn('synthetic orchid', read('orchid pattern', 'dev/backend', '--open', unknown))
+        for mode in ('complete', 'metadata', 'missing-family', 'family-file', 'broken-link'):
+            with self.subTest(mode=mode):
+                qa_dir = root / 'roles/units/qa'
+                if mode == 'metadata':
+                    (root / 'roles/units/readme').write_text('ordinary metadata')
+                if mode == 'missing-family':
+                    shutil.rmtree(qa_dir)
+                if mode == 'family-file':
+                    qa_dir.write_text('not a directory')
+                if mode == 'broken-link':
+                    qa_dir.unlink()
+                    qa_dir.mkdir()
+                    (qa_dir / 'code-review.md').symlink_to('missing.md')
+                valid_checks()
+        for contents in (None, '{broken', '{}', '{"units":{}}',
+                         json.dumps({**manifest, 'units': {'qa/code-review': {}}}),
+                         json.dumps({**manifest, 'units': []}),
+                         json.dumps({**manifest, 'capabilities': None}),
+                         json.dumps({**manifest, 'schema_version': 999}),
+                         '{"units":{},"units":{}}'):
+            with self.subTest(manifest=contents):
+                if contents is None:
+                    mf.unlink()
+                else:
+                    mf.write_text(contents)
+                self.assertEqual('', read('feather compass', 'dev/backend', '--open', qa))
+                self.assertEqual('', read('prism mirror', 'readme/review'))
+                self.assertEqual('', read('prism mirror', 'readme/review', '--open', mixed))
+                self.assertEqual('', read('orchid pattern', 'dev/backend', '--open', unknown))
+                self.assertIn(field, read('violet archive', 'dev/backend', '--topic', 'field:code'))
 
     def test_other_routing_identifiers_are_not_content(self):
         body = 'A synthetic private case with enough descriptive details for storage.'
@@ -170,7 +240,7 @@ class ExampleLookupTest(LegacyExamplesFixture):
 
     def test_repeat_forms_share_one_clue_in_both_directions(self):
         for base in ('검사', '평가', '시도', '배포', '주문', '검토', '측정', '편집', '검색', '번역',
-                     '분석', '발행', '신청', '배치', '시험', '정리'):
+                     '분석', '발행', '신청', '배치', '시험', '정리', '업로드', '다운로드', '압축', '복사'):
             with self.subTest(base=base):
                 repeat = '재' + base
                 groups = mem._example_word_groups(f'{base} {repeat} {repeat}했지만 {repeat}를')
@@ -193,7 +263,8 @@ class ExampleLookupTest(LegacyExamplesFixture):
         self.assertEqual('', self.ok('examples', '재산세 기준', '--topic', 'field:lab', '--open', acid).stdout)
         self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body, '--headline',
                                         '교정했고 교정하는', '--topic', 'field:docs').returncode)
-        for title in ('교정했지만 교정하는', '교정했는데 교정하는', '검토 재검토', '재편집하고 편집하는'):
+        for title in ('교정했지만 교정하는', '교정했는데 교정하는', '교정했다고? 다시 교정하는 중',
+                      '검토 재검토', '재편집하고 편집하는', '재업로드하고 업로드하는'):
             self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body, '--headline', title,
                                            '--topic', 'field:docs').returncode)
             repeat = self.seed(body + title, '--headline', title, '--topic', 'field:docs', rtype='personal-example')
@@ -209,11 +280,39 @@ class ExampleLookupTest(LegacyExamplesFixture):
         self.assertIn(scan, self.ok('examples', '기준에 맞춰 스캔했습니다', '--topic', 'field:docs').stdout)
         self.assertIn(scan, self.ok('examples', '기준에 맞춰 스캔했어요', '--topic', 'field:docs').stdout)
         self.assertIn(body, self.ok('examples', '기준에 맞춰 스캔했어요', '--topic', 'field:docs', '--open', scan).stdout)
+        for query in ('기준에 맞춰 스캔했나요', '기준에 맞춰 스캔했다고 적었습니다'):
+            self.assertIn(scan, self.ok('examples', query, '--topic', 'field:docs').stdout)
+            self.assertIn(body, self.ok('examples', query, '--topic', 'field:docs', '--open', scan).stdout)
         verbal = self.seed(body + ' 반대.', '--headline', '자료를 스캔하세요 기준', '--topic', 'field:docs', rtype='personal-example')
         self.assertIn(verbal, self.ok('examples', '스캔 기준', '--topic', 'field:docs').stdout)
         edit = self.seed(body + ' 편집.', '--headline', '표지 편집 일정', '--topic', 'field:docs', rtype='personal-example')
         self.assertIn(edit, self.ok('examples', '표지를 재편집합니다', '--topic', 'field:docs').stdout)
         self.assertIn(body, self.ok('examples', '표지를 재편집합니다', '--topic', 'field:docs', '--open', edit).stdout)
+
+    def test_repeat_actions_with_distinct_clues_in_both_directions(self):
+        body = 'Synthetic workflow case with enough descriptive details for storing.'
+        for base in ('업로드', '다운로드', '압축', '복사', '전송', '편집'):
+            with self.subTest(action=base):
+                repeated = '재' + base
+                title = f'{repeated}하고 {base}하는'
+                self.assertNotEqual(0, self.mem('add', 'durable', 'personal-example', body + base,
+                                               '--headline', title, '--topic', 'field:docs').returncode)
+                old = self.seed(body + ' old ' + base, '--headline', title,
+                                '--topic', 'field:docs', rtype='personal-example')
+                self.assertEqual('', self.ok('examples', title, '--topic', 'field:docs', '--open', old).stdout)
+                for stored, query in ((f'문서 {base} 일정', f'문서를 {repeated}합니다'),
+                                      (f'문서 {repeated} 일정', f'문서를 {base}합니다')):
+                    rid = self.seed(body + stored, '--headline', stored, '--topic', 'field:docs', rtype='personal-example')
+                    self.assertIn(rid, self.ok('examples', query, '--topic', 'field:docs').stdout)
+                    self.assertIn(body, self.ok('examples', query, '--topic', 'field:docs', '--open', rid).stdout)
+                new_body = body + ' New ' + base
+                new_title = f'무대 {base} 기록'
+                saved = self.ok('add', 'durable', 'personal-example', new_body, '--headline', new_title,
+                                '--topic', 'field:docs').stdout
+                rid = json.loads(saved.split('[example] ', 1)[1])['id']
+                query = f'무대를 {repeated}합니다'
+                self.assertIn(rid, self.ok('examples', query, '--topic', 'field:docs').stdout)
+                self.assertIn(new_body, self.ok('examples', query, '--topic', 'field:docs', '--open', rid).stdout)
 
 if __name__ == '__main__':
     unittest.main()
