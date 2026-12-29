@@ -159,7 +159,7 @@ class RuntimeProjectionTest(unittest.TestCase):
                         # passes a live `claude` ancestor (a suite run from Claude Code); it
                         # reports nothing, so only the commands that would are logged.
                         "if sys.argv[1:3]!=['pane','list']:\n"
-                        " with open(os.environ['HERDR_LOG'],'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\nif os.environ.get('HERDR_MODE')=='timeout': time.sleep(.8)\nraise SystemExit(int(os.environ.get('HERDR_EXIT','0')))\n")
+                        " with open(os.environ['HERDR_LOG'],'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\nif sys.argv[1:3]==['agent','list']: print(os.environ.get('HERDR_AGENTS',''))\nif os.environ.get('HERDR_MODE')=='timeout': time.sleep(.8)\nraise SystemExit(int(os.environ.get('HERDR_EXIT','0')))\n")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
         return bindir, log
 
@@ -395,6 +395,23 @@ class RuntimeProjectionTest(unittest.TestCase):
             self.assertIsNotNone(tag)
             self.assertEqual(rows[0][4:], ["herdr:claude", "--display-agent", f"[{tag}] claude",
                                           "--title", f"[{tag}] claude Claude pane title"])
+
+    def test_claude_prompt_reports_a_session_the_start_hook_could_not(self):
+        """12-30: a window whose start hook ran before the runtime was provable stayed without its session, so
+        after a restart Herdr opened it without its conversation."""
+        named = {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": "abcdefgh-claude"}
+        for event, session, reported in (("UserPromptSubmit", None, True), ("UserPromptSubmit", named, False),
+                                         ("Stop", None, False), ("SessionStart", None, False)):
+            with self.subTest(event=event, named=bool(session)), fixture_processes.TemporaryDirectory() as td:
+                pane = {"pane_id": "pane-7", "agent": "claude", **({"agent_session": session} if session else {})}
+                result, rows = self.claude_hook(
+                    Path(td), "abcdefgh-claude", {"session_id": "abcdefgh-claude", "hook_event_name": event},
+                    HERDR_AGENTS=json.dumps({"result": {"agents": [{"pane_id": "pane-8", "agent": "claude"}, pane]}}))
+                self.assertEqual((result.returncode, result.stdout), (0, ""))
+                sent = [row for row in rows if row[1] == "report-agent-session"]
+                self.assertEqual([row[2:9] for row in sent], [[
+                    "pane-7", "--source", "herdr:claude", "--agent", "claude",
+                    "--agent-session-id", "abcdefgh-claude"]] if reported else [], rows)
 
     def test_claude_hook_skips_a_registered_worker(self):
         with tempfile.TemporaryDirectory() as td:
