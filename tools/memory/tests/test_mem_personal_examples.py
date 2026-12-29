@@ -1006,6 +1006,131 @@ class PersonalExampleCaptureTest(CommonRuleCase):
             self.assertFalse(got["added"], got)
             self.assertEqual("example-evidence-unconfirmed", got["rejected"][0]["reason"])
 
+    def test_review2_global_refusal_even_with_scope_evidence(self):
+        said = ("Keep the artifact receipt retry as an example for later. "
+                "Keep it only in this project. Do not use it for all projects.")
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        action = self.proposal(sid, quote="Keep the artifact receipt retry as an example for later.", scope="global",
+                               scope_evidence={"session": sid, "quote": "Keep it only in this project. Do not use it for all projects."})
+        got = self.apply(path, "r2-global-refusal", [action])
+        self.assertFalse(got["added"], got)
+
+    def test_review2_global_scope_partial_refusal_and_nonexclusive_affirmation(self):
+        negative = "Keep the receipt retry as an example. Do not make it available in all projects."
+        path, sid, _ = self.assemble([codex(negative)], harness="codex")
+        action = self.proposal(sid, quote="Keep the receipt retry as an example.", scope="global",
+                               scope_evidence={"session": sid, "quote": "all projects"})
+        self.assertFalse(self.apply(path, "r2-scope-partial", [action])["added"])
+        positive = "Keep the receipt retry as an example. Do not restrict it only in this project; make it available in all projects."
+        path, sid, _ = self.assemble([codex(positive)], harness="codex")
+        action = self.proposal(sid, quote="Keep the receipt retry as an example.", scope="global",
+                               scope_evidence={"session": sid, "quote": "Do not restrict it only in this project; make it available in all projects."})
+        result = self.apply(path, "r2-scope-positive", [action])
+        self.assertEqual(1, len(result["added"]), result)
+
+    def test_two_ordinal_cases_in_one_sentence_are_both_kept(self):
+        said = ("Keep the first manifest inspection as an example and keep the second manifest "
+                "inspection as a separate example for later.")
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        actions = [self.proposal(sid, quote=said, headline=f"{ordinal.title()} manifest inspection",
+                                 body=f"The {ordinal} synthetic receipt review compared checksum totals before publishing.")
+                   for ordinal in ("first", "second")]
+        result = self.apply(path, "r2-ordinal-same-sentence", actions)
+        self.assertEqual(2, len(result["added"]), result)
+
+    def test_project_only_scope_is_not_global_in_korean_or_english(self):
+        cases = [("Keep this case as an example. This project only.", "This project only."),
+                 ("이 기록은 사례로 남겨줘. 이번 프로젝트에만 남겨줘.", "이번 프로젝트에만 남겨줘.")]
+        for n, (said, scope) in enumerate(cases):
+            path, sid, _ = self.assemble([codex(said)], harness="codex")
+            action = self.proposal(sid, quote=said, scope="global",
+                                   scope_evidence={"session": sid, "quote": scope})
+            got = self.apply(path, f"project-only-{n}", [action])
+            self.assertFalse(got["added"], got)
+
+    def test_scope_statement_from_a_different_session_does_not_widen_the_case(self):
+        request = "Keep the artifact receipt retry as an example for later."
+        scope = "Make the other synthetic case available in every project."
+        path, sid, doc = self.assemble([codex(request)], harness="codex")
+        _other, other_sid, other_doc = self.assemble([codex(scope)], harness="codex")
+        doc["sessions"].extend(other_doc["sessions"])
+        path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        action = self.proposal(sid, quote=request, scope="global",
+                               scope_evidence={"session": other_sid, "quote": scope})
+        result = self.apply(path, "r2-cross-session-scope", [action])
+        self.assertFalse(result["added"])
+        self.assertEqual("example-global-unconfirmed", result["rejected"][0]["reason"])
+
+    def test_review2_partial_citation_of_refusal_does_not_save(self):
+        said = "Please do not save the artifact receipt retry as an example for later."
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        got = self.apply(path, "r2-partial-refusal", [self.proposal(
+            sid, quote="save the artifact receipt retry as an example for later.")])
+        self.assertFalse(got["added"], got)
+
+    def test_partial_refusal_is_not_overridden_by_a_different_positive_clause(self):
+        said = ("Do not save the passwords as an example, but keep the artifact receipt retry "
+                "as an example for later.")
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        rejected = self.proposal(sid, quote="save the passwords as an example")
+        result = self.apply(path, "r2-mixed-refusal", [rejected])
+        self.assertFalse(result["added"], result)
+        accepted = self.proposal(sid, quote="keep the artifact receipt retry as an example for later.")
+        result = self.apply(path, "r2-mixed-positive", [accepted])
+        self.assertEqual(1, len(result["added"]), result)
+
+    def test_review2_paired_quotes_and_multibacktick_code_are_not_user_requests(self):
+        quoted = "Keep the artifact receipt retry as an example for later."
+        rows = [f"A colleague wrote «{quoted}» in the synthetic note.",
+                f"The manual shows ``{quoted} This uses `receipt` inside.`` in the synthetic note."]
+        for n, said in enumerate(rows):
+            path, sid, _ = self.assemble([codex(said)], harness="codex")
+            got = self.apply(path, f"r2-quoted-{n}", [self.proposal(sid, quote=quoted)])
+            self.assertFalse(got["added"], got)
+
+    def test_review2_headings_possessives_and_scope_qualified_affirmation(self):
+        request = "Keep the artifact receipt retry as an example for later."
+        rows = ["Outcome: The manifest check caught a missing receipt.\n\n" + request,
+                "The reviewers' checklist caught the receipt mismatch.\n\n" + request,
+                "Don't keep it only in this chat. " + request]
+        for n, said in enumerate(rows):
+            path, sid, _ = self.assemble([codex(said)], harness="codex")
+            quote = said if n == 2 else request
+            got = self.apply(path, f"r2-affirm-{n}", [self.proposal(
+                sid, quote=quote, headline=f"Receipt synthetic case {n}",
+                body=f"The synthetic receipt check number {n} verified the manifest.")])
+            self.assertEqual(1, len(got["added"]), got)
+
+    def test_repeated_request_citation_with_case_in_its_setup_is_one_case(self):
+        said = "This case caught an empty receipt; keep this as an example for later."
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        first = self.proposal(sid, quote=said, headline="Empty receipt case",
+                              body="The synthetic publication lacked a receipt after the first check.")
+        second = self.proposal(sid, quote="keep this as an example for later.", headline="Empty receipt case",
+                               body="A later synthetic audit found the missing publication evidence.")
+        self.assertEqual(1, len(self.apply(path, "case-setup-first", [first])["added"]))
+        self.assertFalse(self.apply(path, "case-setup-repeat", [second])["added"])
+
+    def test_review2_same_request_disjoint_paraphrase_and_two_named_cases(self):
+        said = "Keep the artifact receipt retry as an example for later."
+        path, sid, _ = self.assemble([codex(said)], harness="codex")
+        title = "Artifact receipt retry manifest"
+        bodies = ("Before publishing the receipt retry, compare both checksums in the manifest.",
+                  "At re-release, verify the pair of digests written in the artifact manifest.")
+        for n, body in enumerate(bodies):
+            got = self.apply(path, f"r2-paraphrase-{n}", [self.proposal(sid, quote=said, headline=title, body=body)])
+            self.assertEqual(1 if n == 0 else 0, len(got["added"]), got)
+        both = ("Keep the first manifest inspection as an example for later. "
+                "Keep the second manifest inspection as a separate example for later.")
+        path, sid, _ = self.assemble([codex(both)], harness="codex")
+        actions = [self.proposal(sid, quote=f"Keep the {ordinal} manifest inspection as " +
+                                 ("an example" if ordinal == "first" else "a separate example") + " for later.",
+                                 headline=f"{ordinal.title()} manifest inspection",
+                                 body=f"The {ordinal} synthetic receipt review compared checksum totals before publishing.")
+                   for ordinal in ("first", "second")]
+        got = self.apply(path, "r2-two-cases", actions)
+        self.assertEqual(2, len(got["added"]), got)
+
     def test_missing_labels_and_unconfirmed_global_are_refused(self):
         path, sid, _ = self.assemble([codex(self.SAID_EXAMPLE)], harness="codex")
         for n, change in enumerate(({"topics": []}, {"headline": ""}, {"scope": "global"},

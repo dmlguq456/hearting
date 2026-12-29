@@ -1075,8 +1075,13 @@ def _add_dialogue(chunk: Chunk, texts: list, role: str, text: str, stamp, peer: 
             # an unquoted request in a paragraph, even when another sentence has inline code.
             # Mark only typed rows without peer/paste/markup/speaker framing; the apply checks
             # the exact cited span is outside quotation and code before using this marker.
+            # A heading on one line does not disqualify a later direct request. Keep
+            # structural peer/paste/hook markers fenced for the whole row; the apply
+            # checks the cited line itself for a sender or quoted-line marker.
+            structural = re.compile(r"</?[A-Za-z][\w-]*(?:[\s/>]|$)|^>|<<|\[Pasted |"
+                                    r"\((?:peer|runtime)-from:|— (?:\[[0-9a-f?]{1,2}\]|claude|codex|opencode)")
             if (not _typed_by_hearting(text.strip()) and
-                    all(not _OWN_DOUBT.search(line.strip()) for line in text.splitlines() if line.strip())):
+                    all(not structural.search(line.strip()) for line in text.splitlines() if line.strip())):
                 chunk.example_own.append(len(texts))
     for is_peer, piece in parts:
         if not is_peer:
