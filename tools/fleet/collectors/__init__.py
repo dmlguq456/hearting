@@ -276,12 +276,10 @@ def resolve_parent_edges(sessions, jobs):
         if isinstance(metadata, dict) and registry:
             from dispatch_seat_handover import eligible_row, route_assigned
             if eligible_row(metadata):
-                if (metadata["worker_type"] == "owner" and getattr(j, "status", None) in ("open", "running")
-                        and (parent_harness or not parent_sid)):
-                    # Keep an unreadable answer distinct from a job with only a
-                    # display link. The managed-client and grace joins below
-                    # cannot supply a route's current holder.
-                    j._current_route_holder = (parent_harness, parent_sid)
+                if metadata["worker_type"] == "owner" and getattr(j, "status", None) in ("open", "running"):
+                    # An empty pair records an unknown holder on an open owner row.
+                    # None leaves the legacy display links available for other rows.
+                    j._current_route_holder = (parent_harness, parent_sid) if parent_harness and parent_sid else ("", "")
                 elif parent_sid and route_assigned(metadata, registry, read_context=parent_context):
                     j._route_holder = (parent_harness, parent_sid)
         if not parent_sid:

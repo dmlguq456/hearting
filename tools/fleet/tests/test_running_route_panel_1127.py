@@ -363,6 +363,22 @@ class RunningRoutePanel(unittest.TestCase):
                 wanted = None if conflict else 1
                 self.assertEqual(open_route_count(registry_view(self.jobs), successor[1]), wanted)
 
+    def test_a_parent_sid_without_a_harness_does_not_attach_to_a_same_sid_session(self):
+        parent, unrelated, successor = ("claude", "shared-id"), ("codex", "shared-id"), ("opencode", "next")
+        moved = self.handoff_route("unqualified-moved", ("", parent[1]))
+        kept = self.handoff_route("unqualified-kept", ("", parent[1]))
+        self.write_jobs()
+        for transferred in (False, True):
+            with self.subTest(confirmed_handoff=transferred):
+                if transferred:
+                    self.handoff(parent, successor, ["unqualified-moved"])
+                _view, panels, _snap, fleet = self.handoff_surfaces(unrelated, successor)
+                self.assertEqual([r["id"] for r in panels[unrelated]["routes"]], [])
+                self.assertEqual([r["id"] for r in panels[successor]["routes"]], [moved] if transferred else [])
+                tag = next(r["tag"] for r in fleet.sessions if r["harness"] == successor[0])
+                self.assertCountEqual([(r["id"], r["session_tag"]) for r in fleet.routes if r["current"]],
+                                      [(kept, None), (moved, tag if transferred else None)])
+
     def test_a_route_finished_after_handoff_is_history(self):
         parent, successor = ("claude", "origin"), ("codex", "receiver")
         rid = self.handoff_route("finished", parent)
