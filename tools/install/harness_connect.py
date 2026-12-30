@@ -1,4 +1,4 @@
-"""`hearting connect` / `hearting disconnect`: which agent CLIs Hearting may give work to, and Herdr.
+"""`hearting connect` / `hearting disconnect`: which agent CLIs Hearting may give work to, Herdr, and Cairn.
 
 Connected means one thing, the existing `harnesses.enabled` list. Installed and signed in are
 readings, not settings: `probe` asks the CLIs, and no login value is read. Runtime activation
@@ -6,6 +6,10 @@ asks none, so a first install narrows its new policy file here, after activation
 
 Herdr has a line of its own under the table. Connected there means Hearting's previous-conversation
 key is in Herdr's settings; connecting also has Herdr start at boot.
+
+Cairn (`cairn_register.py` owns its setting and its one pipe) has a line only where its command or a
+setting is. "Connected" is said by `connect cairn` alone, after a trial was received and then listed;
+the table shows the last such check and sends nothing.
 """
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import unicodedata
 
 import dispatch_settings
@@ -30,6 +35,7 @@ LOGIN = {"claude": "claude auth login", "codex": "codex login", "opencode": "ope
 TINT = {"claude": "38;5;173", "codex": "38;5;104", "opencode": "38;5;67"}
 GOOD, BAD, DIM, BOLD = "32", "31", "2", "1"
 COLUMNS = (12, 14, 12)   # both tables, so their columns stand under each other
+CAIRN_LOOK_SECONDS = 2.0   # the table's one `cairn contracts`, asked beside its other readings
 HERDR_INSTALL = "curl -fsSL https://herdr.dev/install.sh | sh"
 
 
@@ -197,23 +203,30 @@ def table(items, t, paint) -> list[str]:
     return lines + [paint("  " + hint, DIM) for hint in (_hint(row, t) for row in items) if hint]
 
 
-def status(files, *, color=False) -> dict:
+def status(files, *, color=False, cairn=True) -> dict:
     t, paint = translator(), painter(color)
-    seen = probe()
-    try:
-        enabled = connected()
-    except Exception as exc:  # noqa: BLE001 -- an unreadable policy is named, not guessed at
-        return _result("connect status", None, "failed", 1, [t("connect.unreadable", reason=str(exc))])
-    items, herdr = rows(seen, enabled, files), herdr_state()
-    lines = [*table(items, t, paint), *herdr_table(herdr, _herdr_hints(herdr, t), t, paint)]
-    return {**_result("connect status", None, "ok", 0, lines), "harnesses": items, "herdr": herdr}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        look = pool.submit(cairn_state) if cairn else None
+        seen = probe()
+        try:
+            enabled = connected()
+        except Exception as exc:  # noqa: BLE001 -- an unreadable policy is named, not guessed at
+            return _result("connect status", None, "failed", 1, [t("connect.unreadable", reason=str(exc))])
+        items, herdr = rows(seen, enabled, files), herdr_state()
+        lines = [*table(items, t, paint), *herdr_table(herdr, _herdr_hints(herdr, t), t, paint)]
+        cairn_row = look.result() if look else None
+    result = _result("connect status", None, "ok", 0, lines)
+    if cairn_row:
+        lines += cairn_table(cairn_row, t, paint)
+        result["cairn"] = cairn_row
+    return {**result, "harnesses": items, "herdr": herdr}
 
 
 def readings(files) -> dict:
     """`status` for the panel's settings window: each CLI's row, its obstacle and the line for it.
     The table has no line for a CLI that is neither here nor connected; `connect` would say one."""
     t, found = translator(), {}
-    for row in status(files).get("harnesses", ()):
+    for row in status(files, cairn=False).get("harnesses", ()):
         name, why = row["harness"], obstacle(row)
         login = LOGIN[name]
         hint = _hint(row, t) or (t("connect.blocked.install", name=name, login=login) if why == "absent" else None)
@@ -453,6 +466,239 @@ def disconnect_herdr(*, color=False) -> dict:
         lines.append(paint("  " + t("disconnect.herdr.file_stays"), DIM))
     return _result("disconnect", "herdr", state, 1 if left else 0, lines,
                    herdr=herdr_state(), history_key=key, autostart=boot)
+
+
+# -- Cairn -------------------------------------------------------------------------------------
+
+def _cairn():
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.append(utilities)
+    import cairn_register
+
+    return cairn_register
+
+
+def cairn_state():
+    """The table's readings of Cairn, or None where there is neither its command nor a setting.
+
+    Nothing is sent: only this computer's own `cairn` is asked, briefly, whether it is on.
+    """
+    try:
+        cairn = _cairn()
+        setting, command = cairn.load(), cairn.find_command()
+        if setting["state"] == "absent" and command is None:
+            return None
+        command = setting.get("cairn_command") or command
+        on = None
+        if command and "cairn_server" not in setting and "inbox_path" not in setting:
+            said = cairn.contracts({"cairn_command": command}, CAIRN_LOOK_SECONDS)
+            on = said["state"] == "on" if said["ok"] else None
+        last = cairn.last_check(setting) if setting["state"] == "valid" else None
+        return {"name": "cairn", "on": on, "setting": setting["state"],
+                "confirmed": None if last is None else last[0], "checked_at": None if last is None else last[1]}
+    except Exception:  # noqa: BLE001 -- the table never fails for Cairn
+        return None
+
+
+def cairn_table(row, t, paint) -> list[str]:
+    yes, no, unknown = paint("✓", GOOD), paint("✕", BAD), paint("—", DIM)
+    on = {True: yes, False: no}.get(row["on"], unknown)
+    setting = {"valid": yes, "invalid": no}.get(row["setting"], paint("○", DIM))
+    checked = {True: yes, False: no}.get(row["confirmed"], unknown)
+    if row["checked_at"] is not None:
+        checked += paint(" (" + time.strftime("%m-%d %H:%M", time.localtime(row["checked_at"])) + ")", DIM)
+    said = " · ".join(f"{t('connect.cairn.' + key)} {mark}" for key, mark in (
+        ("on", on), ("set", setting), ("checked", checked)))
+    hint = [paint("  " + t("connect.cairn.ready"), DIM)] if row["setting"] == "absent" else []
+    return ["", "  " + _pad("cairn", COLUMNS[0]) + said, *hint]
+
+
+def _cairn_why(cairn, why, t, *, server="") -> str:
+    if why in cairn.CALL_REASONS:
+        return t("notice.servers." + why.replace("-", "_"))
+    return t("connect.cairn.why." + why, server=server)
+
+
+def _cairn_way(setting, t) -> str:
+    """What a setting names, for the two values shown when it is another Cairn."""
+    if "cairn_server" in setting:
+        return t("connect.cairn.value.server", server=setting["cairn_server"])
+    if "inbox_path" in setting:
+        return t("connect.cairn.value.inbox", path=setting["inbox_path"])
+    return t("connect.cairn.value.local", root=setting["server_root"])
+
+
+def connect_cairn(*, server=None, color=False) -> dict:
+    """Join Hearting to Cairn and say "connected" only after a trial was received and then listed.
+
+    Where the Cairn is: this computer's `cairn`, else the one registered server that has its own
+    (`server` picks among several). A setting already there is checked as it is, never written over.
+    """
+    t, paint = translator(), painter(color)
+    cairn = _cairn()
+    try:
+        return _connect_cairn(cairn, server, t, paint)
+    except (OSError, cairn.Deferred) as exc:
+        return _result("connect", "cairn", "failed", 1, ["  cairn  " + t("connect.failed", reason=str(exc))])
+
+
+def _connect_cairn(cairn, server, t, paint) -> dict:
+    setting, command = cairn.load(), cairn.find_command()
+    notes: list[str] = []
+
+    def done(status, code, first, *more, **extra):
+        lines = ["  cairn  " + first, *(paint("  " + line, DIM) for line in (*more, *notes))]
+        return _result("connect", "cairn", status, code, lines, **extra)
+
+    def blocked(reason, first, *more):
+        return done("blocked", 3, first, *more, reason=reason)
+
+    def unconfirmed(target, why, reason):
+        """A setting is there and Hearting hands over by it; what is not known is said."""
+        cairn.note_check(target, False)
+        return done("configured", 3, t("connect.cairn.unconfirmed", reason=reason),
+                    t("connect.cairn.unconfirmed_next"), reason=why)
+
+    def other(found):
+        return blocked("other-setting", t("connect.cairn.other"), t("connect.cairn.now", value=_cairn_way(setting, t)),
+                       t("connect.cairn.found", value=found), t("connect.cairn.change"))
+
+    if setting["state"] == "invalid":
+        problem = t("show.cairn.problem." + setting["problem"], key=setting.get("key") or "")
+        return blocked("unreadable-setting", t("connect.cairn.broken", problem=problem, path=setting["path"]),
+                       t("connect.cairn.fix"))
+
+    way, written = None, False
+    if setting["state"] == "valid":     # what is there is checked, never written over
+        if "cairn_server" in setting:
+            if command is not None:
+                return other(t("connect.cairn.value.here", command=command))
+            if server not in (None, setting["cairn_server"]):
+                return other(t("connect.cairn.value.server", server=server))
+            # Asked once, as at the first connect: no trial goes to a Cairn that is off or cannot be asked.
+            said, name = cairn.contracts(setting, cairn.FIND_SECONDS), setting["cairn_server"]
+            if not said["ok"]:
+                return unconfirmed(setting, said["reason"], _cairn_why(cairn, said["reason"], t, server=name))
+            if said["state"] == "off":
+                return unconfirmed(setting, "off", _cairn_why(cairn, "server-off", t, server=name))
+        else:
+            if server is not None:
+                return other(t("connect.cairn.value.server", server=server))
+            if "inbox_path" in setting:
+                if command is not None:
+                    return other(t("connect.cairn.value.here", command=command))
+                # An inbox takes no trial and answers no question: nothing to check now or later.
+                return done("configured", 3, t("connect.cairn.inbox"), reason="inbox")
+            command = command or setting.get("cairn_command")
+            if command is not None:
+                said = cairn.contracts({"cairn_command": command})
+                if not said["ok"]:
+                    return unconfirmed(setting, said["reason"], _cairn_why(cairn, said["reason"], t))
+                if os.path.realpath(said["server_root"]) != os.path.realpath(setting["server_root"]):
+                    return other(t("connect.cairn.value.local", root=said["server_root"]))
+                if said["state"] == "off":
+                    why = _turn_on(cairn, command)
+                    if why:
+                        return blocked("off", t("connect.cairn.not_on", reason=_cairn_why(cairn, why, t)))
+        target = setting
+    elif command is not None:
+        if server is not None:
+            return blocked("local-cairn", t("connect.cairn.local_wins"))
+        said = cairn.contracts({"cairn_command": command})
+        if not said["ok"]:
+            if said["reason"] == "old":
+                return blocked("old", t("connect.cairn.old"))
+            return blocked(said["reason"], t("connect.cairn.silent", reason=_cairn_why(cairn, said["reason"], t)))
+        if said["state"] == "off":
+            why = _turn_on(cairn, command)
+            if not why:
+                said = cairn.contracts({"cairn_command": command})
+                why = None if said["ok"] else said["reason"]
+            if why:
+                return blocked("off", t("connect.cairn.not_on", reason=_cairn_why(cairn, why, t)))
+        way = {"cairn_command": command, "server_root": said["server_root"]}
+    else:
+        host, others = cairn.other_servers()
+        if server is not None and server not in others:
+            return blocked("not-a-server", t("connect.cairn.not_server", server=server))
+        answers = cairn.ask_servers([server] if server else others, host)
+        found = [name for name, said in answers.items() if said["ok"]]
+        for name, said in answers.items():
+            # A server that says it has no Cairn needs no word; one that could not tell does.
+            if not said["ok"] and (server or said["reason"] != "server-no-cairn"):
+                notes.append(t("connect.cairn.note", server=name,
+                               reason=_cairn_why(cairn, said["reason"], t, server=name)))
+        if len(found) > 1:
+            return blocked("several", t("connect.cairn.several", names=", ".join(found)), t("connect.cairn.choose"))
+        if not found:
+            if any(said.get("reason") == "old" for said in answers.values()):
+                return blocked("old", t("connect.cairn.old"))
+            return blocked("none", t("connect.cairn.none"))
+        if answers[found[0]]["state"] == "off":
+            return blocked("off", t("connect.cairn.not_on",
+                                    reason=_cairn_why(cairn, "server-off", t, server=found[0])))
+        way = {"cairn_server": found[0]}
+
+    if way is not None:
+        wrote = cairn.write_setting(way)
+        if not wrote["ok"]:
+            problem = t("show.cairn.problem." + wrote["problem"], key=wrote["key"])
+            return blocked("unusable-setting",
+                           t("connect.cairn.unusable", problem=problem, path=str(cairn.off_path())),
+                           t("connect.cairn.fix"))
+        written, target = True, cairn.load()
+        if wrote["carried"]:
+            notes.insert(0, t("connect.cairn.carried", names=", ".join(wrote["carried"])))
+
+    looked = cairn.try_listed(target, {key: t("connect.cairn.trial." + key) for key in ("title", "body", "reason")})
+    name = target.get("cairn_server")
+    if cairn.load() != target:      # another window changed or put aside the setting that was tried
+        return blocked("setting-changed", t("connect.cairn.changed"))
+    if looked["ok"]:
+        cairn.note_check(target, True)
+        first = t("connect.cairn.connected_server", server=name) if name else t("connect.cairn.connected")
+        return done("connected", 0, paint(first, GOOD), t("connect.cairn.done"))
+    if looked["why"] == "old" and written:
+        # destructive-ok: reason=an older Cairn is not connected; boundary=the setting file this very run created where none was
+        os.unlink(cairn.config_path())
+        return blocked("old", t("connect.cairn.old"))
+    reason = _cairn_why(cairn, looked["why"], t, server=name or "")
+    if looked.get("detail"):
+        reason = t("connect.cairn.detail", reason=reason, detail=looked["detail"])
+    return unconfirmed(target, looked["why"], reason)
+
+
+def _turn_on(cairn, command):
+    """`cairn on` and one look: None when it is on, else why not."""
+    why = cairn.turn_on(command)
+    if why:
+        return why
+    said = cairn.contracts({"cairn_command": command})
+    if not said["ok"]:
+        return said["reason"]
+    return None if said["state"] == "on" else "still-off"
+
+
+def disconnect_cairn(*, color=False) -> dict:
+    """Stop this computer's hand-overs going to Cairn: the setting goes to `.off`. Cairn itself stays as it is."""
+    t, paint = translator(), painter(color)
+    cairn = _cairn()
+    setting = cairn.load()
+    if setting["state"] == "absent":
+        return _result("disconnect", "cairn", "unchanged", 0, ["  cairn  " + t("disconnect.already")])
+    waiting = cairn.waiting_count(setting)
+    try:
+        off = cairn.set_aside()
+    except OSError as exc:
+        return _result("disconnect", "cairn", "failed", 1, ["  cairn  " + t("connect.failed", reason=str(exc))])
+    if off is None:     # another window put it aside first
+        return _result("disconnect", "cairn", "unchanged", 0, ["  cairn  " + t("disconnect.already")])
+    cairn.forget_check()
+    lines = ["  cairn  →  " + t("disconnect.cairn.done"), paint("  " + t("disconnect.cairn.kept"), DIM)]
+    if waiting:
+        lines.append(paint("  " + t("disconnect.cairn.waiting", count=waiting), DIM))
+    return _result("disconnect", "cairn", "disconnected", 0, lines, setting=str(off), waiting=waiting)
 
 
 def _first_herdr(hang_key, t, paint):
