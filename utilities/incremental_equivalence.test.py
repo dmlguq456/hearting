@@ -17,8 +17,7 @@ uses the default, so "a different way of splitting the work gives the same answe
 is compared on every event.
 
 The comparison is exact except for the small allow-list ``ALLOWED``.  There is
-no timing assertion in this file; speed is measured by
-``tools/measure_e2e_latency.py`` and is never a gate here.
+no timing assertion in this file; speed is never a gate here.
 
 A failure message starts with the event id (``E01``..``E29``) and the JSON
 pointer of the first difference, so a falsifier run can tell which event caught
