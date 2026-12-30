@@ -11317,8 +11317,8 @@ def _run_obligations(args, helpers):
                                  for look, due, _n in duty_retry_state.values() if look is not None)])
             if nothing_new is not None:
                 rest = max(share, min(limit, RUNNER_REST_SHARE * took))
-            # A watch's result that waits on bound work is asked again by every answer, so that a longer
-            # rest which answers by itself need not end for it.
+            # A watch's result that waits on bound work is asked again once the look below finds that something
+            # came up (the end of that work does), so that a longer rest need not end for it.
             waits = _watch_readiness_pending(external_snapshot)
             if waits and nothing_new is None:
                 share = rest = min(share, RUNNER_WATCH_REST_LIMIT_S)
@@ -11328,7 +11328,8 @@ def _run_obligations(args, helpers):
             share_until, rest_until = rested + share, rested + rest
             while True:
                 ready_fds, _, _ = select.select(wait_fds, [], [], timeout)
-                if wake_fd in ready_fds:
+                woken = wake_fd in ready_fds
+                if woken:
                     with contextlib.suppress(OSError):
                         while os.read(wake_fd, 4096):
                             pass
@@ -11338,7 +11339,8 @@ def _run_obligations(args, helpers):
                 began = time.monotonic()
                 if began >= rest_until:
                     break
-                answered, waits = True, answer_wake(passed, pass_began)
+                if woken or nothing_new is None or not nothing_new():   # else it only looked, and there is no news
+                    answered, waits = True, answer_wake(passed, pass_began)
                 past = time.monotonic() >= share_until
                 if past and (nothing_new is None or new_work[0] or facts_read[0] != pass_facts or not nothing_new()):
                     break
