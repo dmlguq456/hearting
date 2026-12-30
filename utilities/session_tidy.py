@@ -1892,14 +1892,15 @@ def _pane_repository_map(rows: list[dict], seat: Seat, resolve_gitdir) -> dict[t
             if len(values) == 1 and identity not in conflicts}
 
 
-def _pane_lineage_inputs(harness: str, sid: str, pane: str, cwd: str, *, endpoint=None):
+def _pane_lineage_inputs(harness: str, sid: str, pane: str, cwd: str, *, endpoint=None, resolve_gitdir=None):
     if harness not in HARNESSES or not sid or not pane or not cwd:
         return None
     try:
         tools = str(Path(__file__).resolve().parents[1] / "tools")
         if tools not in sys.path:
             sys.path.insert(0, tools)
-        from fleet.gitinfo import resolve_gitdir
+        if resolve_gitdir is None:
+            from fleet.gitinfo import resolve_gitdir
         resolved = resolve_gitdir(cwd)
         repository = resolved[1] if isinstance(resolved, (list, tuple)) and len(resolved) > 1 else ""
         if not repository:
@@ -1912,7 +1913,7 @@ def _pane_lineage_inputs(harness: str, sid: str, pane: str, cwd: str, *, endpoin
         inputs = [(current, current_rows, current_repositories)]
         if current.endpoint:
             # Endpoint-free keys are legacy only. Never enumerate or scan another endpoint.
-            legacy = Seat("pane", _digest("pane", pane), pane, harness)
+            legacy = _endpoint_free_seat(pane, harness)
             legacy_rows = _read_ledger_lines(legacy)
             legacy_repositories = _pane_repository_map(legacy_rows, legacy, resolve_gitdir)
             if legacy_repositories.get((harness, sid)) == repository:
@@ -2102,6 +2103,29 @@ def _confirmed_predecessors_from(inputs, harness: str, sid: str, repository: str
     return chain
 
 
+def _endpoint_free_seat(pane: str, harness: str = "") -> Seat:
+    return Seat("pane", _digest("pane", pane), pane, harness)
+
+
+def pane_display_paths(pane: str, *, endpoint=None) -> list:
+    """Every state file ``pane_display_ids`` reads for this pane, there or not."""
+    import session_tidy_clear
+    root = state_root()
+    keys = {seat_state_key(seat) for seat in (_pane_seat_of(pane, endpoint=endpoint), _endpoint_free_seat(pane))}
+    return [path for key in sorted(keys) for path in
+            (f"{root}/sessions/{key}.jsonl", session_tidy_clear.reservation_path(key))]
+
+
+def pane_display_ids(harness: str, sid: str, pane: str, cwd: str, *, endpoint=None, resolve_gitdir=None):
+    """``(pane_session_aliases, confirmed_pane_predecessors, whole)`` of this pane from one read of its ledgers;
+    ``whole``: each of its files that is there could be read."""
+    state = _pane_lineage_inputs(harness, sid, pane, cwd, endpoint=endpoint, resolve_gitdir=resolve_gitdir)
+    found = (_aliases_from(state, harness, sid), _confirmed_predecessors_from(
+        state[1], harness, sid, state[0], state[2])) if state is not None else ([], [])
+    return (*found, all(read_bytes(path) is not None or not os.path.lexists(path)
+                        for path in pane_display_paths(pane, endpoint=endpoint)))
+
+
 def confirmed_pane_predecessors(harness: str, sid: str, pane: str, cwd: str, *, endpoint=None) -> list[str]:
     """Return only confirmed same-harness clear/handover predecessors for display."""
     state = _pane_lineage_inputs(harness, sid, pane, cwd, endpoint=endpoint)
@@ -2119,12 +2143,14 @@ def pane_session_aliases(harness: str, sid: str, pane: str, cwd: str, *, endpoin
     notification identity.
     """
     state = _pane_lineage_inputs(harness, sid, pane, cwd, endpoint=endpoint)
-    if state is None:
-        return []
+    return _aliases_from(state, harness, sid) if state is not None else []
+
+
+def _aliases_from(state, harness: str, sid: str) -> list[str]:
     repository, inputs, resolver = state
     compatibility = []
-    for seat, _rows, repositories in inputs:
-        summaries = session_summary(seat)
+    for _seat, rows, repositories in inputs:
+        summaries = _summarize_sessions(rows)
         compatibility.append(sorted(
             ((row["sid"], float(row.get("last_seen", 0) or 0))
              for key, row in summaries.items()
@@ -4224,11 +4250,18 @@ def _notice_groups(seat: Seat, harness: str, sid: str, *, now: float,
                    summary: Optional[dict] = None) -> tuple[list, list[dict]]:
     """The result lines this session's next hook shows: its own and its exact predecessor's."""
     predecessor_seat = None
-    if _native_session_key(harness, sid):
-        predecessor = confirmed_predecessor_identity(seat, harness, sid)
-        if predecessor:
-            predecessor_seat = session_seat(seat, predecessor["harness"], predecessor["sid"])
-    sessions = summary if summary is not None else session_summary(seat)
+
+    def facts():
+        return (confirmed_predecessor_identity(seat, harness, sid) if _native_session_key(harness, sid) else None,
+                summary if summary is not None else session_summary(seat))
+    observation = sys.modules.get("runtime_observation")    # (only a drawing panel has it keep these)
+    own = session_seat(seat, harness, sid)
+    predecessor, sessions = (facts() if observation is None or summary is not None else observation.kept_read(
+        ("notice-facts", seat, harness, sid),
+        [path for one in (seat, own) for path in (_native_ledger_path(one), _physical_ledger_path(one))],
+        facts, also=_read_ledger_lines, keep=lambda found: bool(found[1])))
+    if predecessor:
+        predecessor_seat = session_seat(seat, predecessor["harness"], predecessor["sid"])
     groups = [(seat, pending_notices(seat, harness, sid, now=now, summary=sessions))]
     if predecessor_seat:
         current_notice_state = read_json(_notices_path(seat))

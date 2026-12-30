@@ -206,8 +206,9 @@ class AnswerRowWithoutObservationTest(unittest.TestCase):
             self.assertEqual(set(row["id"] for row in projected["questions"]), {self.signal["id"], other["id"]})
             self.assertEqual(set(row["id"] for row in projected["panel"]["requests"]), set(request_ids))
             self.assertEqual(opened, Counter({path: 1 for path in target_files}))
-            lineage.assert_called_once_with(session_tidy.state_root() / "sessions")
-            compact.assert_not_called()
+            # (12-30: the published relation rows answer the questions too, so no ledger is read for either)
+            compact.assert_called_once()
+            lineage.assert_not_called()
             store.assert_called_once_with(self.f.root)
 
         # An unreadable new generation cannot retain a question's old ownership.
