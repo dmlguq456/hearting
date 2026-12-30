@@ -13,6 +13,7 @@ from .transcript import _table_end, clean, fit_table_columns, split_cells, table
 from ..session_line import wrap_segments, wrap_words
 
 
+_NAMED_RECOMMENDED = re.compile(r"\s*[(\[]\s*(?:권장|추천|recommended)\s*[)\]]\s*$", re.I)
 _DIRECTION_MARKS = re.compile(r"[\u061c\u200e\u200f\u2028\u2029]")
 _TICKS = re.compile(r"`+")
 _DELIMITERS = re.compile(r"\*+|_+|~+")
@@ -393,8 +394,10 @@ def question_preview(text):
 
 def question_label(text, recommendation="", *, muted=False):
     base = "dim" if muted else "loc_repo"
-    parts = [(value, base if key == _key(base) else key)
-             for value, key in _inline(" ".join(_safe(text).splitlines()), base)]
+    words = " ".join(_safe(text).splitlines())
+    if recommendation:      # a name that ends with the same mark says it once
+        words = _NAMED_RECOMMENDED.sub("", words) or words
+    parts = [(value, base if key == _key(base) else key) for value, key in _inline(words, base)]
     if recommendation:
         parts.append((" (" + recommendation + ")", _key(RECOMMENDATION)))
     return parts
