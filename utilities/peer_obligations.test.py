@@ -1532,6 +1532,15 @@ class ObligationStoreTest(unittest.TestCase):
         self.assertNotIn("AGENT_DISPATCH_ATTEMPT_ID", env)   # else the worker's own process count holds its row open
         self.assertEqual(env.get("HEARTING_FIXTURE_KEPT"), "1")
 
+    def test_the_shared_runner_works_in_the_state_folder_not_where_it_was_started(self):
+        # It outlives the call that started it: a worktree held as its working folder could not be removed.
+        self.store.create("message-reconnect", "message", {"session_id": "parent"},
+                          {"ref": "a" * 32})
+        with mock.patch.object(obligations.subprocess, "Popen") as spawn, \
+             mock.patch.object(obligations, "_RUNNERS", []):
+            self.assertTrue(obligations.ensure_runner(self.root))
+        self.assertEqual(spawn.call_args.kwargs["cwd"], str(self.root))
+
     def test_retire_lock_waits_for_legacy_and_releases_after_processing_error(self):
         self.store.root.mkdir(parents=True)
         with (self.store.root / "runner.lock").open("w") as legacy:
