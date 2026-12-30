@@ -6754,6 +6754,54 @@
    "en": "This session now supervises {targets}.",
    "ko": "이제 이 세션이 감독합니다: {targets}."
   },
+  "peer.watch_notice.blocked": {
+   "en": "Window {who} is stopped, waiting for an answer.",
+   "ko": "{who} 창이 답을 기다리며 멈춰 있습니다."
+  },
+  "peer.watch_notice.closed": {
+   "en": "Window {who} has closed.",
+   "ko": "{who} 창이 닫혔습니다."
+  },
+  "peer.watch_notice.not_found": {
+   "en": "Stopped watching window {who}: the window was not found.",
+   "ko": "{who} 창을 찾지 못해 지켜보기를 멈췄습니다."
+  },
+  "peer.watch_notice.released": {
+   "en": "Stopped watching window {who}.",
+   "ko": "{who} 창 지켜보기를 그만뒀습니다."
+  },
+  "peer.watch_notice.replaced": {
+   "en": "Window {who} moved on to a new conversation.",
+   "ko": "{who} 창이 새 대화로 넘어갔습니다."
+  },
+  "peer.watch_notice.superseded": {
+   "en": "A newer watch on window {who} took over this one.",
+   "ko": "{who} 창 지켜보기를 새 지켜보기가 이어받았습니다."
+  },
+  "peer.watch_notice.timed_out": {
+   "en": "Time ran out for watching window {who}.",
+   "ko": "{who} 창을 지켜보는 시간이 다 됐습니다."
+  },
+  "peer.watch_notice.turn_ended": {
+   "en": "Window {who} finished its turn.",
+   "ko": "{who} 창의 차례가 끝났습니다."
+  },
+  "peer.watch_notice.unknown": {
+   "en": "The state of window {who} is unknown.",
+   "ko": "{who} 창의 상태를 알 수 없습니다."
+  },
+  "peer.watch_notice.unreadable": {
+   "en": "Stopped watching window {who}: its state could not be read.",
+   "ko": "{who} 창의 상태를 읽지 못해 지켜보기를 멈췄습니다."
+  },
+  "peer.watch_notice.watcher_closed": {
+   "en": "Stopped watching window {who}: the watching window closed.",
+   "ko": "지켜보던 쪽 창이 닫혀 {who} 창 지켜보기를 멈췄습니다."
+  },
+  "peer.watch_notice.working": {
+   "en": "Window {who} is still working.",
+   "ko": "{who} 창이 아직 일하는 중입니다."
+  },
   "personal_setup.absent": {
    "en": "no personal setup check — which of your own settings this device lacks was not looked at. Name your check command in {path} as {example}, and `hearting verify` shows what it finds.",
    "ko": "개인 설정 점검 없음 — 이 기기에 빠진 개인 설정이 있는지 보지 못했습니다. {path}에 {example}처럼 점검 명령을 적으면 `hearting verify`가 찾은 것을 보여 줍니다."

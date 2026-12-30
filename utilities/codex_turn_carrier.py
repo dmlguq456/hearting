@@ -692,7 +692,8 @@ def watch_receipts(sid: str, *, budget_seconds: float):
 
 def _watch_line(row: dict) -> str:
     agent = row.get("agent") if isinstance(row.get("agent"), dict) else {}
-    return (f"state={row.get('receipt_state') or row.get('state') or 'unknown'} "
+    head = f"{row['notice_head']}\n" if row.get("notice_head") else ""
+    return (f"{head}state={row.get('receipt_state') or row.get('state') or 'unknown'} "
             f"agent={agent.get('harness', '-')} session_id={agent.get('session_id', '-')} "
             f"name={agent.get('name') or row.get('target', '-')} pane={agent.get('pane', '-')} "
             f"watch_id={row.get('watch_id', '-')} receipt={row.get('receipt', '-')}")

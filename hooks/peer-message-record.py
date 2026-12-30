@@ -536,8 +536,9 @@ def _record(args_list, body):
 
 def _typed_watch_line(row):
     agent = row.get("agent") if isinstance(row.get("agent"), dict) else {}
+    head = f"{row['notice_head']}\n" if row.get("notice_head") else ""
     return (
-        f"state={row.get('receipt_state') or 'unknown'} agent={agent.get('harness', '-')} "
+        f"{head}state={row.get('receipt_state') or 'unknown'} agent={agent.get('harness', '-')} "
         f"session_id={agent.get('session_id', '-')} name={agent.get('name') or row.get('target', '-')} "
         f"pane={agent.get('pane', '-')} watch_id={row.get('watch_id', '-')} "
         f"receipt={row.get('receipt', '-')}"

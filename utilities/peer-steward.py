@@ -125,7 +125,7 @@ from peer_steward_watch import (  # noqa: F401
     _watch_timeout_remaining_ms, _WATCH_TRANSITION_LOCK_BUDGET_SEC,
     _WatchCloseEvidence, _WatchDeadlineExpired, _watcher_present, _WatchPaths,
     _WatchTransitionLockBusy, _write_json_atomic, _write_watch_claim, _write_watch_observation,
-    cmd_join as _watch_cmd_join,
+    cmd_join as _watch_cmd_join, watch_head_line,
 )
 from peer_steward_status import (  # noqa: F401
     _arm_steward_facts, _blocking_screen, _codex_location_menu, _CODEX_LOCATION_TOKENS,
@@ -6385,7 +6385,7 @@ def undelivered_watch_rows(entries=None, root=None, *, deadline=None):
             recipient = row.get("recipient") or {}
             if (row["state"] == "receipt" and recipient.get("session_id") == sid
                     and recipient.get("harness") == harness and not _notice_deciding(watch_id, arm, root)):
-                rows.append(row)
+                rows.append(_with_notice_head(row, arm))
     if not rows:
         return rows
     # A queued exact native notice owns the display/ACK path for its receipt.
@@ -6399,6 +6399,13 @@ def undelivered_watch_rows(entries=None, root=None, *, deadline=None):
     if deadline is not None and time.monotonic() >= deadline:
         return []
     return [row for row in rows if f"peer-watch:{row['watch_id']}" not in queued]
+
+
+def _with_notice_head(row, arm):
+    """The status row of a watch with its notice's first line, for a carrier that shows this receipt."""
+    if row["state"] == "receipt":
+        row["notice_head"] = watch_head_line(arm, {"state": row.get("receipt_state"), "agent": row.get("agent")})
+    return row
 
 
 def _notice_deciding(watch_id, arm, root):
@@ -6426,6 +6433,8 @@ def cmd_status(args):
         rows = undelivered_watch_rows(entries, root)
     else:
         rows = [_status_entry(w, a, root) for w, a in entries]
+        if args.watch:  # one watch, asked by the carrier that shows its receipt
+            rows = [_with_notice_head(row, arm) for row, (_w, arm) in zip(rows, entries)]
     peer_rows, peer_omitted, peer_error = [], 0, None
     if not args.watch:
         try:

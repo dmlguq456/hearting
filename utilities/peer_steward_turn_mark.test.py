@@ -918,6 +918,11 @@ class LastNoticeTextTest(unittest.TestCase):
     """(12-09, the 4th live check) A panel watch notices twice; its second notice, the last, says no more come and the
     command that watches the target on. Its first notice and any other watch's read word for word as before."""
 
+    def setUp(self):
+        patched = mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"})
+        patched.start()
+        self.addCleanup(patched.stop)
+
     def body(self, arm, state, more=False):
         """The notice text `_prepare_watch_notice` seals for a watch that ended ``state`` (sealed nowhere: read alone)."""
         import peer_steward_watch
@@ -932,19 +937,24 @@ class LastNoticeTextTest(unittest.TestCase):
         return seen[0]
 
     def test_only_a_panel_watchs_second_notice_says_it_is_the_last(self):
-        head = "[peer-steward] watch_id=w1 state={} target=x-name; exact watch receipt is available"
+        head = {"idle": "Window x-name finished its turn.", "done": "Window x-name finished its turn.",
+                "blocked": "Window x-name is stopped, waiting for an answer.",
+                "timeout": "Time ran out for watching window x-name.", "session-ended": "Window x-name has closed."}
+        mark = "[peer-steward] watch_id=w1 state={} target=x-name"
+
+        def text(state, *lines):
+            return "\n".join([head[state], *lines, mark.format(state)])
         for steward in HARNESSES:
             for harness in HARNESSES:
                 arm = {"steward": {"harness": steward, "session_id": "steward-1"}, "steward_seat": {"kind": "pane", "key": "k"},
                        "agent": {"harness": harness, "session_id": "x-sid", "name": "x-name"}, "target": f"{harness}:x-sid"}
                 with self.subTest(steward=steward, target=harness):
                     for state in ("idle", "done", "blocked"):
-                        self.assertEqual(self.body({**arm, "told": True}, state),
-                                         head.format(state) + "\n" + LAST.format(f"{harness}:x-sid"))
-                    self.assertEqual(self.body({**arm, "again": True}, "idle", more=True), head.format("idle") + "\n" + LINE)
+                        self.assertEqual(self.body({**arm, "told": True}, state), text(state, LAST.format(f"{harness}:x-sid")))
+                    self.assertEqual(self.body({**arm, "again": True}, "idle", more=True), text("idle", LINE))
                     for one, state in (({**arm, "again": True}, "idle"), (arm, "idle"), (arm, "done"),
                                        ({**arm, "told": True}, "timeout"), ({**arm, "told": True}, "session-ended")):
-                        self.assertEqual(self.body(one, state), head.format(state))
+                        self.assertEqual(self.body(one, state), text(state))
 
     def test_an_opencode_stewards_sweep_row_carries_the_same_lines(self):
         """(12-10, rv-2240 🟡1) An OpenCode steward's notice is the plugin's sweep of its undelivered receipts, not a queued
@@ -974,6 +984,99 @@ class LastNoticeTextTest(unittest.TestCase):
                     self.assertEqual(peer_steward_status._status_entry(watch_id, written, Path(root)).get("notice_lines"), lines)
                     self.assertEqual(peer_steward_watch.watch_notice_lines(arm, receipt, more), lines)
                     self.assertFalse(peer_steward._notice_deciding(watch_id, written, Path(root)))
+
+
+# Who did what, per receipt state: (Korean, English), ``{}`` being how the window is named.
+HEADS = {
+    "idle": ("{} 창의 차례가 끝났습니다.", "Window {} finished its turn."),
+    "done": ("{} 창의 차례가 끝났습니다.", "Window {} finished its turn."),
+    "blocked": ("{} 창이 답을 기다리며 멈춰 있습니다.", "Window {} is stopped, waiting for an answer."),
+    "working": ("{} 창이 아직 일하는 중입니다.", "Window {} is still working."),
+    "finalizing": ("{} 창이 아직 일하는 중입니다.", "Window {} is still working."),
+    "unknown": ("{} 창의 상태를 알 수 없습니다.", "The state of window {} is unknown."),
+    "timeout": ("{} 창을 지켜보는 시간이 다 됐습니다.", "Time ran out for watching window {}."),
+    "agent-not-found": ("{} 창을 찾지 못해 지켜보기를 멈췄습니다.", "Stopped watching window {}: the window was not found."),
+    "herdr-unavailable": ("{} 창의 상태를 읽지 못해 지켜보기를 멈췄습니다.",
+                          "Stopped watching window {}: its state could not be read."),
+    "pane-exited": ("{} 창이 닫혔습니다.", "Window {} has closed."),
+    "session-ended": ("{} 창이 닫혔습니다.", "Window {} has closed."),
+    "session-replaced": ("{} 창이 새 대화로 넘어갔습니다.", "Window {} moved on to a new conversation."),
+    "steward-exited": ("지켜보던 쪽 창이 닫혀 {} 창 지켜보기를 멈췄습니다.",
+                       "Stopped watching window {}: the watching window closed."),
+    "superseded": ("{} 창 지켜보기를 새 지켜보기가 이어받았습니다.", "A newer watch on window {} took over this one."),
+    "released": ("{} 창 지켜보기를 그만뒀습니다.", "Stopped watching window {}."),
+}
+
+
+class WatchHeadLineTest(unittest.TestCase):
+    """(12-30) A watch's notice leads with words the person reading the window can act on: who (the window's Fleet
+    number, else its name, else harness and session start) and what happened, in their language."""
+
+    SID = "01a2c66d-9fe1-4f7c-9a53-6f0d1a2b3c4d"
+
+    def setUp(self):
+        import peer_steward_watch
+        self.watch = peer_steward_watch
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        patched = mock.patch.dict(os.environ, {"XDG_STATE_HOME": temporary.name, "FLEET_NOW_LANG": "en"})
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def head(self, state, lang="en", **agent):
+        os.environ["FLEET_NOW_LANG"] = lang
+        agent = {"harness": "claude", "session_id": self.SID, "name": "reviewer", "pane": "w1:p5", **agent}
+        return self.watch.watch_head_line({"target": "reviewer", "agent": agent}, {"state": state, "agent": agent})
+
+    def test_every_state_a_receipt_can_hold_reads_in_both_languages_with_and_without_a_number(self):
+        self.assertEqual(set(HEADS), set(self.watch._WATCH_STATES))
+        number = self.number()
+        for state, (ko, en) in HEADS.items():
+            for lang, words in (("ko", ko), ("en", en)):
+                with self.subTest(state=state, lang=lang):
+                    self.assertEqual(self.head(state, lang), words.format(number))
+                    self.assertEqual(self.head(state, lang, session_id="no-number-sid"), words.format("reviewer"))
+
+    def number(self):
+        """The number Fleet really assigned this session, read back as every other surface reads it."""
+        from fleet import session_tags
+        tag = session_tags.assign_observed("claude", self.SID, pane_id="w1:p5")
+        self.assertRegex(tag or "", r"^[0-9a-f]{2}$")
+        return f"[{tag}]"
+
+    def test_a_name_that_only_repeats_the_session_or_pane_names_nobody(self):
+        for name in ("", "-", self.SID, self.SID[:8], f"claude:{self.SID}", "w1:p5"):
+            with self.subTest(name=name):
+                self.assertEqual(self.head("idle", name=name), "Window claude 01a2c66d finished its turn.")
+        self.assertEqual(self.head("idle", name="", session_id="-", harness="-"), "Window reviewer finished its turn.")
+
+    def test_the_sweep_row_of_each_steward_carries_the_same_first_line(self):
+        """The rows the OpenCode sweep, the Codex turn carrier and the Claude prompt sweep show carry `notice_head`;
+        each carrier puts it above its machine line, which stays as it was."""
+        import codex_turn_carrier
+        with tempfile.TemporaryDirectory(dir="/tmp") as root, \
+                mock.patch.object(self.watch, "_watch_root", return_value=Path(root)):
+            watch_id = "0" * 16
+            agent = {"harness": "claude", "session_id": "x-sid", "name": "x-name", "pane": "w1:p1"}
+            arm = {"watch_id": watch_id, "target": "claude:x-sid", "wake": "opencode", "agent": agent,
+                   "steward": {"harness": "opencode", "session_id": "ses-oc-steward"}}
+            paths = self.watch._watch_paths(watch_id, Path(root))
+            self.watch._write_json_atomic(paths.arm, arm)
+            self.watch._write_json_atomic(paths.receipt, {
+                "watch_id": watch_id, "state": "blocked", "agent": agent, "done_ts": peer_steward._utc_now()})
+            with mock.patch.object(peer_steward, "_current_session_identity",
+                                   return_value=("ses-oc-steward", "opencode")):
+                (row,) = peer_steward.undelivered_watch_rows(root=Path(root))
+        words = "Window x-name is stopped, waiting for an answer."
+        self.assertEqual(row["notice_head"], words)
+        first, machine = codex_turn_carrier._watch_line(row).split("\n")
+        self.assertEqual(first, words)
+        self.assertIn(f"watch_id={watch_id} receipt=", machine)
+        spec = importlib.util.spec_from_file_location(
+            "_head_prompt_sweep", Path(__file__).resolve().parents[1] / "hooks" / "peer-message-record.py")
+        sweep = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sweep)
+        self.assertEqual(sweep._typed_watch_line(row).split("\n")[0], words)
 
 
 class TwiceWatchTest(_Twice, unittest.TestCase):
