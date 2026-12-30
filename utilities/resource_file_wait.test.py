@@ -499,6 +499,11 @@ class FileWaitTest(OwnerLoop):
         self.assertTrue(WAIT.durable_native_session(args))
         self.start("codex", self.register_plan(self.checkpoint))
         self.parked()
+        # An hour on it is still the owner's work, whose row names only its own route: nobody is asked to look at it.
+        import dispatch_supervision
+        seen = dispatch_supervision.update_attempt_stall_observation(
+            self.jobs, self.attempt, persist=False, now=time.time() + 3600)
+        self.assertEqual((seen["state"], seen["reason"]), ("active", "supervised-owner-parked"))
         self.checkpoint.write_bytes(b"weights")
         self.until(self.woken, "the wake")
         self.finish()
@@ -591,7 +596,7 @@ class FileWaitRecordTest(OwnerLoop):
         ledger = WAIT.supervisor().ledger_for(self.route, str(self.jobs))
         FILE_WAIT._point(ledger, {"node": "eval-smoke", "predecessor_kind": "resource",
                                   "predecessor_id": row["run_id"], "resource_registry": str(self.registry)})
-        metadata = {"owner_route_id": self.route["route_id"], "owner_route_hash": self.route["route_hash"]}
+        metadata = dispatch_supervision._rows(self.jobs, {self.attempt})[self.attempt][1]
         self.assertTrue(dispatch_supervision._owner_resource_working(self.jobs, self.attempt, metadata))
         self.write(self.row(status="succeeded"))
         self.assertFalse(dispatch_supervision._owner_resource_working(self.jobs, self.attempt, metadata))
