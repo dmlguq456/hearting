@@ -1306,6 +1306,7 @@ def evaluate(
     status = run(
         ["git", "-C", str(target), "status", "--porcelain=v1", "-z", "--untracked-files=all",
          "--ignored=matching", "--no-renames"],
+        env={**os.environ, **git_optional_locks_env()},
         stdout_errors="surrogateescape",
     ).stdout
     tracked, untracked, ignored = parse_status(status)

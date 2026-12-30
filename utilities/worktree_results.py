@@ -298,7 +298,7 @@ def recreate_command(primary, worktree, branch: str, head: str, *, saved_changes
 
 
 def _restore_command(place: Path, worktree: Path, head: str) -> str:
-    git = shlex.join(["git", "-C", str(worktree)])
+    git = shlex.join(["git", "--no-optional-locks", "-C", str(worktree)])
     archive = shlex.quote(str(place / DRAFT))
     destination = shlex.quote(str(worktree))
     return (
@@ -341,11 +341,17 @@ class Draft:
             stamps.append(info.st_mtime_ns)
         if max(stamps) >= self.cutoff_ns:
             raise StaysError("uncommitted-changes-written-lately")
-        self.status = self.git(worktree, "status", "--porcelain=v1", "--no-renames", "-z",
-                               "--untracked-files=all").stdout
+        self.status = self.read_status(worktree)
 
     def git(self, folder, *args):
         return self.run(["git", "-C", str(folder), *args], stdout_errors="surrogateescape")
+
+    def read_status(self, folder):
+        return self.run(
+            ["git", "--no-optional-locks", "-C", str(folder), "status", "--porcelain=v1",
+             "--no-renames", "-z", "--untracked-files=all"],
+            stdout_errors="surrogateescape",
+        ).stdout
 
     @staticmethod
     def file_info(root, path):
@@ -376,8 +382,7 @@ class Draft:
     def unchanged(self):
         return (
             self.index == self.git(self.worktree, "ls-files", "--stage", "-z").stdout
-            and self.status == self.git(self.worktree, "status", "--porcelain=v1", "--no-renames", "-z",
-                                        "--untracked-files=all").stdout
+            and self.status == self.read_status(self.worktree)
             and self.fingerprint == tuple(self.tree(self.worktree))
         )
 
@@ -407,8 +412,7 @@ class Draft:
                       "--", str(primary), str(restored)])
             self.git(restored, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", self.head)
             self.run(["sh", "-c", _restore_command(made.place, restored, self.head)])
-            status = self.git(restored, "status", "--porcelain=v1", "--no-renames", "-z",
-                              "--untracked-files=all").stdout
+            status = self.read_status(restored)
             index = self.git(restored, "ls-files", "--stage", "-z").stdout
             if (status != self.status or index != self.index
                     or tuple(self.tree(restored, contents=True)) != tuple(self.tree(self.worktree, contents=True))
