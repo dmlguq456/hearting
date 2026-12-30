@@ -7342,6 +7342,10 @@
    "en": "Results it has not read yet are brought to the window on {server}: {work}",
    "ko": "아직 읽지 않은 결과는 {server} 서버로 옮겨 간 창에 전합니다: {work}"
   },
+  "session_move.unsure": {
+   "en": "Nobody can say whether this work still runs. It stays here too; the window is told on {server} when it ends: {work}",
+   "ko": "도는지 알 수 없는 작업도 여기 남습니다. 끝나면 {server} 서버로 옮겨 간 창에 알립니다: {work}"
+  },
   "session_move.watching": {
    "en": "{server} did not start watching the runs these windows wait for. There, run: hearting run resource-observers",
    "ko": "창이 기다리던 실험의 지켜보기를 {server} 서버에서 걸지 못했습니다. 그 서버에서 치세요: hearting run resource-observers"

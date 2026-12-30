@@ -370,9 +370,11 @@ def _waits_on(steward, window):
 def _staying(window, server, t):
     """What becomes of the registered work this window leaves here, each a line; a route is named in one of them."""
     named = set()
-    for key, reason in (("session_move.stays", "registered-process-live"), ("session_move.unread", "registered-delivery-unread"),
-                        ("session_move.rests", "")):
-        names = {work.route_id or work.attempt_id for work in window.stays if not reason or work.reason == reason} - named
+    for key, which in (("session_move.stays", lambda work: work.reason == "registered-process-live"),
+                       ("session_move.unread", lambda work: work.reason == "registered-delivery-unread"),
+                       ("session_move.unsure", lambda work: work.process != "quiescent"),
+                       ("session_move.rests", lambda work: True)):
+        names = {work.route_id or work.attempt_id for work in window.stays if which(work)} - named
         named |= names
         if names:
             yield t(key, server=server, work=", ".join(sorted(names)))
@@ -544,12 +546,17 @@ def _close(steward, window, server, now):
             observation={"phase": "cancelled", "reason": "session-move-stopped"})
         if duty["state"] != "cancelled":  # its exit keys are sent already: it does close
             gone = _until(lambda: _is_free(window), EXIT_SECONDS)
+            if not gone:  # nobody answers a late question of its harness by ending what runs in it
+                duty = steward.peer_obligations.ObligationStore().update(
+                    booked[1], state="cancelled", cleanup="complete", expected_phases={"waiting", "exit-requested"},
+                    observation={"phase": "cancelled", "reason": "session-move-stopped"})
         said += " " + str((duty.get("observation") or {}).get("reason") or "")
     _on_signal(signal.default_int_handler)
     if not gone:
-        kept = re.search(r"retire-declined-background-work stopped-background=(\[.*?\])(?: |$)", said)
-        if kept:  # its harness asked about what still runs in it, and it was left open
-            named = [line for line in json.loads(kept[1]) if " · " in line] or json.loads(kept[1])
+        _, declined, tasks = said.partition("retire-declined-background-work stopped-background=")
+        if declined:  # its harness asked about what still runs in it, and it was left open
+            lines = json.JSONDecoder().raw_decode(tasks)[0]
+            named = [line for line in lines if " · " in line] or lines
             raise _Stopped("%s - %s" % (window.shown, t("session_move.no.programs", programs=", ".join(named))))
         raise _Stopped("%s: %s" % (window.shown, " ".join(said.split())))
     window.live = False

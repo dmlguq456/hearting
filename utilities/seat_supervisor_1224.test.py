@@ -1088,6 +1088,24 @@ class CodexParentTest(Completion, unittest.TestCase):
                     self.assertEqual(self._runner_wakes(meta), [(self.harness, S)] if supervised else [])
 
 
+    def test_the_word_of_a_courier_that_stops_does_not_follow_a_window_that_only_moved(self):
+        import dispatch_supervision
+        import peer_servers
+        meta = self.team("courier", transport="headless", execution_surface="registered-headless", launch_claimed="1",
+                         launch_started="1", unit="_kernel/owner", managed_sealed_batch_id="batch-courier")
+        jobs.peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
+        self.ended(A)
+        for reason, follows in (("parent-session-ended", 0), ("process-unverifiable", 1)):
+            with self.subTest(reason=reason), mock.patch("session_move.left", side_effect=lambda _harness, sid: sid == A), \
+                    mock.patch("dispatch_notice_state.notice_is_current", return_value=True), \
+                    mock.patch("dispatch_batch_obligations.courier_open", return_value=True), \
+                    mock.patch.object(peer_servers, "follow_window") as follow:
+                dispatch_supervision.materialize(self.jobs, {meta["attempt_id"]}, reason=reason)
+                self.runner_sends(meta)
+                jobs.peer_steward._notice_round(jobs.peer_obligations.ObligationStore(self.jobs.parent), {"runner_incarnation": "1:1:1"})
+                self.assertEqual(follow.call_count, follows)
+
+
 class OpenCodeParentTest(Completion, unittest.TestCase):
     harness = "opencode"
 

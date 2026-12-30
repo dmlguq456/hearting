@@ -4013,7 +4013,7 @@ def cmd_retire(args):
         for work in stays or ():  # the runner tells the session of its end from now on
             if (work.told and not peer_obligations.retain_registered_completion(
                     _watch_selected_jobs_path(), work.attempt_id, ident["session_id"])
-                    and work.reason not in peer_obligations.RESTING_WORK):
+                    and not (work.reason in peer_obligations.RESTING_WORK and work.process == "quiescent")):
                 return finish(_retire_send_stopped(store, duty_id, "registered-delivery-unknown", sent), pending=True)
         sent, stop, unknown = _send_retire_keys(store, duty, pane, harness, identity, seat, seen.get("epoch"))
         if stop == "retire-duty-changed":
@@ -9969,7 +9969,9 @@ def _follow_moved_window(duty, store, read_context):
         record = pending.read(root, storage, notice_id)
     else:  # what this session would take at its next prompt, were it still here: a question first, then the end
         records = [one for one in addressed_records(root, parent_completion(harness)["carrier"], sid)[0]
-                   if attempt in (one.get("attempt_ids") or []) and (one.get("receipt") or {}).get("kind") != "notice"]
+                   if attempt in (one.get("attempt_ids") or []) and (one.get("receipt") or {}).get("kind") != "notice"
+                   # (a Codex window's own courier says so as it stops with the window, which only moved)
+                   and (one.get("receipt") or {}).get("reason") != "parent-session-ended"]
         record = min(records, key=lambda one: (not is_human_gate_record(one), not is_completion_record(one)), default=None)
     if (record is None or record["state"] not in pending.OPEN_STATES
             or peer_obligations.undeliverable_due(pending.made_at(record))):

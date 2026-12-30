@@ -263,13 +263,14 @@ class RegisteredWorkObservation:
 class RetireWorkBlocker:
     """Work still held by the parent seat when it asks to retire.
 
-    ``told``: its end reaches the seat's session by itself, as a completion."""
+    ``told``: its end reaches the seat's session by itself, as a completion. ``process``: what was seen of it."""
 
     attempt_id: str
     route_id: str
     state: str
     reason: str
     told: bool = False
+    process: str = "unknown"
 
 
 @dataclass(frozen=True)

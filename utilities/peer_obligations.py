@@ -4567,17 +4567,18 @@ def pane_readiness(
     return completion_readiness(observation, purpose=purpose)
 
 
-# Nothing of it runs and nothing of it waits to be read: a route that was not closed, or cannot be read any more.
+# No process of it was seen and nothing of it waits to be read: a route nobody closed, or that cannot be read any more.
 RESTING_WORK = frozenset({"registered-route-open", "registered-route-unknown"})
 
 
 def without_window(bound) -> tuple[tuple, tuple]:
     """``(held, going)``: the bound work of a window that goes on on another server, split into what still needs the
-    window here and what does not: work that rests, and what runs or left a result, where the session is told of it."""
+    window here and what does not: work that rests, and what runs, may run or left a result, where the session is told
+    of it."""
     told = {work.route_id or work.attempt_id for work in bound if isinstance(work, RetireWorkBlocker) and work.told}
     going = tuple(work for work in bound if isinstance(work, RetireWorkBlocker) and (
-        work.reason in RESTING_WORK or (work.route_id or work.attempt_id) in told
-        and work.reason in {"registered-process-live", "registered-delivery-unread"}))
+        work.reason in RESTING_WORK and work.process == "quiescent" or (work.route_id or work.attempt_id) in told
+        and work.reason in RESTING_WORK | {"registered-process-live", "registered-delivery-unread"}))
     return tuple(work for work in bound if work not in going), going
 
 
@@ -4743,12 +4744,12 @@ def _retire_bound_work(jobs, view, rows):
     for status, metadata in rows:
         attempt = metadata["attempt_id"]
         route = metadata.get("route_id") or metadata.get("owner_route_id", "")
-        holds = partial(RetireWorkBlocker, attempt, route,
-                        told=metadata.get("parent_completion_delivery") in carriers)
         try:
             process = observed_attempt_liveness(status, metadata).process_state
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             process = "unknown"
+        holds = partial(RetireWorkBlocker, attempt, route, process=process,
+                        told=metadata.get("parent_completion_delivery") in carriers)
         if process == "live":
             yield holds("pending", "registered-process-live")
             continue

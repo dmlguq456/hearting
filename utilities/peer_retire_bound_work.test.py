@@ -214,6 +214,17 @@ class RetireBoundWorkTest(unittest.TestCase):
                 self.assertEqual(len(waits) + len(going), len(work))
                 self.assertTrue(work)
 
+    def test_work_whose_process_cannot_be_read_stays_where_its_end_is_told(self):
+        for carrier, goes in (("codex-native-queue", True), ("poll-fallback", False)):
+            with self.subTest(carrier=carrier), patch.object(processes, "_attempt_process_quiescence_impl",
+                    return_value=processes.ProcessQuiescence("unverifiable", "process-identity-missing")):
+                self.write_rows(("open", self.row("unseen", note="-", failure_class="-", parent_completion_delivery=carrier)))
+                with processes.process_table_scan_scope(fresh=True):
+                    work, _state = obligations.bound_work_for_pane(
+                        self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs, retiring=True)
+                self.assertEqual([(item.reason, item.process) for item in work], [("registered-route-open", "unverifiable")])
+                self.assertEqual([len(part) for part in obligations.without_window(work)], [0, 1] if goes else [1, 0])
+
     def test_a_result_nobody_read_stays_only_when_it_is_brought_after_the_window(self):
         for carrier, follows in (("codex-native-queue", True), ("codex-managed-gateway", False)):
             with self.subTest(carrier=carrier):

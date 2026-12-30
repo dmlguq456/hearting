@@ -195,7 +195,7 @@ def steward():
         runs = world().get("runs", {}).get(sid, [])
         blockers += [tuple(one) for one in runs if stays is None]
         if stays is not None:
-            stays += [types.SimpleNamespace(attempt_id=one[0], route_id=one[1], reason=one[2]) for one in runs]
+            stays += [types.SimpleNamespace(attempt_id=one[0], route_id=one[1], reason=one[2], process=(one + ["quiescent"])[3]) for one in runs]
         said = world().get("busy", {}).get(sid, [])[looks.count(sid):]
         looks.append(sid)
         return said[0] if said else "bound-registered-work-pending" if blockers else ""
@@ -205,7 +205,7 @@ looks = []
 session_move._load_steward = steward
 session_move.LOOK_AGAIN_SECONDS = 0.1
 session_move._STEWARD = [home + "/.local/bin/hearting", "run", "peer-steward"]
-session_move.CLOSE_SECONDS, session_move.OPEN_SECONDS = 3, 60
+session_move.CLOSE_SECONDS, session_move.OPEN_SECONDS, session_move.EXIT_SECONDS = 3, 60, 2
 peer_servers.FIND_SECONDS = 30                    # (a busy machine is not a server that is away)
 if cut != "-":                                     # "_send:2:before": killed as the second call of that step begins
     step, number, when = cut.split(":")
@@ -669,11 +669,13 @@ class SessionMoveTest(unittest.TestCase):
 
     def test_registered_work_stays_here_and_its_window_moves(self):
         runs = {BEN: [["att-1", "rt-77", "registered-process-live"], ["att-2", "rt-77", "registered-route-open"],
+                      ["att-7", "rt-82", "registered-route-open", "unverifiable"],
                       ["att-3", "", "registered-process-live"], ["att-4", "rt-80", "registered-route-open"],
                       ["att-5", "rt-81", "registered-route-unknown"], ["att-6", "rt-79", "registered-delivery-unread"]]}
         self.world(self.here, runs=runs)
         line = ("  [b2] Claude  %s\n    맡긴 작업은 여기서 마저 돌고, 끝나면 node-c 서버로 옮겨 간 창에 알립니다: att-3, rt-77\n"
                 "    아직 읽지 않은 결과는 node-c 서버로 옮겨 간 창에 전합니다: rt-79\n"
+                "    도는지 알 수 없는 작업도 여기 남습니다. 끝나면 node-c 서버로 옮겨 간 창에 알립니다: rt-82\n"
                 "    멈춰 있는 작업은 여기 그대로 남습니다. 이어 하려면 이 서버에서 다시 시작합니다: rt-80, rt-81\n") % self.work
         for extra in (("--dry-run",), ()):
             done = self.move("w1:t2", *extra, lang="ko")
@@ -686,10 +688,10 @@ class SessionMoveTest(unittest.TestCase):
         self.world(self.here, programs={BEN: "python3 (34 min)"})
         self.refused("[b2] Claude - commands nobody registered still run in this window: python3 (34 min)")
         # One that only the harness's own question shows as the window closes: it is left open, and says the same.
-        self.world(self.here, programs={}, declines=["The following will stop when you exit:", "shell · make all"])
+        self.world(self.here, programs={}, declines=["The following will stop when you exit:", "shell · until [ -f done ] && true"])
         done = self.move("b2")
         self.assertEqual(done.returncode, 1, done.stdout)
-        self.assertIn("[b2] Claude - commands nobody registered still run in this window: shell · make all", done.stdout)
+        self.assertIn("[b2] Claude - commands nobody registered still run in this window: shell · until [ -f done ] && true", done.stdout)
         self.assertEqual((self.windows(self.here), self.windows(self.there)), (sorted(FILES), []))
 
     def test_the_commands_of_a_conversation_are_told_from_what_waits_for_hearting(self):
@@ -794,12 +796,18 @@ class SessionMoveTest(unittest.TestCase):
         def duty(code):
             return subprocess.run([sys.executable, "-c", store + code], env=env, check=True, capture_output=True, text=True, timeout=60).stdout
 
-        duty("store.create('retire-test', 'retire', %r, {'target': 'w1:p3', 'requester': {}})" % identity)
-        done = self.move("74")
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("agent-working", done.stdout)
-        self.assertEqual(self.windows(self.here), sorted(FILES))
-        self.assertEqual(duty("print(store.get('retire-test')['state'])").strip(), "cancelled")
+        create = "store.create('retire-test', 'retire', %r, {'target': 'w1:p3', 'requester': {}})" % identity
+        asked = "\nstore.claim_phase('retire-test', {'waiting'}, 'exit-requested', state='pending')"
+        for code in (create, create + asked):             # also once its exit keys were sent, and nothing came of them
+            with self.subTest(asked=code != create):
+                for path in self.here.rglob("retire-test.json"):
+                    path.unlink()
+                duty(code)
+                done = self.move("74")
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("agent-working", done.stdout)
+                self.assertEqual(self.windows(self.here), sorted(FILES))
+                self.assertEqual(duty("print(store.get('retire-test')['state'])").strip(), "cancelled")
 
     def test_supervision_is_named_and_does_not_keep_it(self):
         marks = self.here / ".local/state/hearting/dispatch/peer-steward/claude"
