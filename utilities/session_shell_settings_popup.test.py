@@ -791,6 +791,21 @@ require('node:readline').createInterface({input:process.stdin}).on('line',async 
 """
 
 
+class WordsTest(unittest.TestCase):
+    def test_the_window_is_sent_every_word_the_catalog_has_for_it(self):
+        """12-30: "늘 최신" and "따라감" stood as `Newest` and `follow`, for the panel sent the words of a list kept by hand."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from fleet.session_panel import presentation
+        name = "fleet.session_panel."
+        words = {key[len(name):]: said for key, said in json.loads((ROOT / "tools/i18n/messages.json").read_text())["messages"].items()
+                 if key.startswith(name + "gear_")}
+        self.assertGreater(len(words), 80)
+        for declared, lang in (("Korean", "ko"), ("English", "en")):
+            with self.subTest(lang=lang), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": declared}):
+                sent = presentation({}, {}, "claude", "", 40)["labels"]
+                self.assertEqual({key: sent.get(key) for key in words}, {key: said[lang] for key, said in words.items()})
+
+
 class HarnessConnectionTest(unittest.TestCase):
     """The window's connections: the editor itself, its reads and saves answered by the backend's operation
     over a throwaway settings file and stand-in agent CLIs."""
