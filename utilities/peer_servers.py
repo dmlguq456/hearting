@@ -73,8 +73,9 @@ ARRIVE_COMMAND = ('PATH="$HOME/.local/bin:$PATH"; export PATH; '
                   "exec hearting run peer-steward __arrive")
 _ANSWER = "hearting-peer-answer: "
 _ASKED_BYTES = 4 * 1024 * 1024
-# What only a release that takes requests from other servers answers; an older one refuses the word.
-_REQUEST_OPS = ("request", "report", "show")
+# What only a release that knows it answers (requests from other servers, supervision that came along with moved
+# windows); an older one refuses the word.
+_REQUEST_OPS = ("request", "report", "show", "supervise")
 _SERVER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _TAG = re.compile(r"[0-9a-f]{2}")
 _REF = re.compile(r"[0-9a-f]{32}")
@@ -787,6 +788,10 @@ def arrive(steward):
             answer = _take_letter(steward, asked, say)
         elif asked.get("op") in ("report", "show"):
             answer = _record_asked(steward, asked)
+        elif asked.get("op") == "supervise":
+            _session_pair(asked["steward"])
+            steward.supervision_arrives(asked)
+            answer = {"supervised": True}
         elif asked.get("op") == "pass":
             answer = _pass_on(asked)
         else:

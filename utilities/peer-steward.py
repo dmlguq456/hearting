@@ -3062,8 +3062,9 @@ def _retire_followup_successor_pane(duty):
     return _caller_pane()
 
 
-def _release_retired_session(identity, summary=None):
-    """Let go of the roles and supervision watches a retired session still held.
+def _release_retired_session(identity, summary=None, moves=False):
+    """Let go of the roles and supervision watches a retired session still held. (One that only ``moves`` keeps them,
+    as one whose process ended does.)
 
     Returns False only when a transient failure should be retried by the existing
     follow-up; any other outcome is recorded in ``summary`` and never blocks it."""
@@ -3072,7 +3073,7 @@ def _release_retired_session(identity, summary=None):
         return True
     try:
         result = peer_message.release_closed_session(
-            harness, sid, reason="retired", settle_watch=settle_steward_exited_watch)
+            harness, sid, reason="session-ended" if moves else "retired", settle_watch=settle_steward_exited_watch)
     except OSError:
         return False
     except Exception as exc:  # noqa: BLE001 - best effort; the retire itself already ended
@@ -3101,14 +3102,17 @@ def _retire_followup_ready(duty, identity, reason, handover, *,
                 unresolved = True
         except (OSError, ValueError, OpenCodeTransportError):
             unresolved = True
+    # A window that goes on on another server only closed: what it supervises, and who watches it, goes with it or
+    # waits here for it (`supervision_of`, `_goes_on_reopened`).
+    moves = _window_moves(identity.get("harness"), identity.get("session_id"))
     try:
         # No watch can be asked for by a session id this retire never had.
         if (identity.get("session_id") not in (None, "", "-")
-                and _request_watch_terminal(identity, reason) is None):
+                and _request_watch_terminal(identity, "session-ended" if moves else reason) is None):
             unresolved = True
     except Exception:
         unresolved = True
-    if not _release_retired_session(identity, summary):
+    if not _release_retired_session(identity, summary, moves):
         unresolved = True
     return not unresolved
 
@@ -4515,6 +4519,18 @@ def _arm_again(watch_id, arm, heir, seat):
     return new_id
 
 
+def _seat_of_now(harness, sid):
+    """The seat of the window this session is open in, keyed as that window's own hooks key it; None: none is seen."""
+    import peer_address
+    import session_tidy as tidy
+    from peer_steward_native import _own_window_value
+    for row in peer_address.native_sessions():
+        if (row["harness"], row["sid"]) == (harness, sid) and (pane := _own_window_value(peer_address, row, row["pid"])):
+            seat = tidy._pane_seat_of(pane, endpoint=tidy._env_endpoint_scope(row.get("env") or {}))
+            return {**seat.as_dict(), "harness": harness}
+    return None
+
+
 def _goes_on_reopened(watch_id, arm, receipt):
     """A watch that ended only because its target's or its steward's process did (a reboot, a move to another
     server, a closed window) goes on once both sessions are open again and its steward of now holds the target.
@@ -4544,17 +4560,16 @@ def _goes_on_reopened(watch_id, arm, receipt):
     if quiet:
         kept.update(initial_turn=live["turn_mark"], initial_state=live.get("agent_status"))
     _arm_again(watch_id, {**kept, "target": ":".join(target), "agent": {**agent, **now}}, holder,
-               arm.get("steward_seat"))
+               arm.get("steward_seat") or _seat_of_now(*held_by))
     if quiet and handover.acknowledge_watch(watch_id, *held_by, "session-reopened", wait=1.0) in ("created", "already"):
         peer_message.settle_watch_transfers(watch_id, *held_by)
     peer_obligations.ensure_normal_runner(reconciliation_required=True)
     return quiet
 
 
-def session_reopened(harness, sid):
-    """This session is open again: each watch it is one side of, as the target or as the steward of now, goes on
-    if a closed process ended it and no later watch of the pair ended otherwise. Called once an opening
-    (`session_route_resume`)."""
+def _cut_watches(harness, sid):
+    """Each watch this session is one side of, as the target or as the steward of now, that only a closed process
+    ended, no later one of the pair having ended otherwise: ``(target, steward, watch_id, arm, receipt)``."""
     import dispatch_seat_handover as handover
     graph = handover.lineage_graph()  # a steward's /clear hands its watches on
     entries = [(watch_id, arm) for watch_id, arm in _watch_entries(_watch_root()) if isinstance(arm, dict)]
@@ -4565,14 +4580,21 @@ def session_reopened(harness, sid):
         steward = (steward[0], handover._chain_end(graph, *steward)[0])
         if (harness, sid) in (target, steward) and watch_id not in followed:
             pairs.setdefault((target, steward), []).append((arm.get("armed_ts") or "", watch_id))
-    for watches in pairs.values():
+    for (target, steward), watches in pairs.items():
         for _armed, watch_id in sorted(watches, reverse=True):
             paths = _watch_paths(watch_id)
             receipt = _read_json(paths.receipt) or {}
             if receipt.get("reason") not in _CLOSED_PROCESS:
                 break
-            with contextlib.suppress(Exception):  # one that cannot go on keeps none of the others
-                _goes_on_reopened(watch_id, _read_json(paths.arm) or {}, receipt)
+            yield target, steward, watch_id, _read_json(paths.arm) or {}, receipt
+
+
+def session_reopened(harness, sid):
+    """This session is open again: each watch it is one side of goes on if a closed process ended it
+    (`_cut_watches`). Called once an opening (`session_route_resume`)."""
+    for _target, _steward, watch_id, arm, receipt in _cut_watches(harness, sid):
+        with contextlib.suppress(Exception):  # one that cannot go on keeps none of the others
+            _goes_on_reopened(watch_id, arm, receipt)
 
 
 def hand_over_role(predecessor, successor, seat):
@@ -4607,6 +4629,104 @@ def hand_over_role(predecessor, successor, seat):
             _spawn_watch_observer(carried, _read_json(_watch_paths(carried).arm))
     peer_message.release_closed_session(*old, reason="handed-over", settle_watch=functools.partial(
         settle_steward_exited_watch, reason=_TARGET_RELEASED))
+
+
+def _supervises(harness, sid):
+    """``(who, entry)`` for each target of the roles this session holds: who that is now, ``(harness, session id)``, or
+    None for one without an ID and for its own entry as a steward. A role that cannot be read raises."""
+    import dispatch_seat_handover as handover
+    graph = handover.lineage_graph()
+    for role in handover.resolved_steward_relations(harness, sid, strict=True):
+        for entry in role.get("targets") or ():
+            who = entry.get("harness"), entry.get("session_id")
+            yield (who[0], handover._chain_end(graph, *who)[0]) if who[1] else None, entry
+
+
+def supervision_of(steward, others):
+    """What ``steward`` supervises of ``others``, each ``(harness, session id)`` and closed here, for the one server all
+    of them went to (`supervision_arrives`); None when there is nothing.
+
+    Its own entry as a steward goes too, each target under its ID of now and without its window here, and each
+    watch that only the closed windows ended. What cannot be read, or has not ended yet, raises."""
+    import dispatch_seat_handover as handover
+    targets, repository = {}, None
+    for who, entry in _supervises(*steward):
+        if who in others or who is None and peer_message._has_explicit_self_entry({"targets": {"-": entry}}):
+            entry = {key: value for key, value in entry.items()
+                     if key not in ("pane", "server", "namespace", "start_process")}
+            if (entry.get("ts") or "") >= (targets.get(who, {}).get("ts") or ""):
+                targets[who] = {**entry, "session_id": who and who[1]}
+    for role in handover.resolved_steward_relations(*steward, strict=True) if targets else ():
+        origin = role.get("origin") or {}
+        origin = _read_json(peer_message.steward_marker_path(origin.get("harness"), origin.get("sid"))) or {}
+        repository = repository or origin.get("repository")
+    for reference in handover.resolved_watch_references(*steward, strict=True):
+        agent, paths = reference.get("agent") or {}, _watch_paths(reference["watch_id"])
+        if (agent.get("harness"), agent.get("session_id")) in others and paths.arm.exists():
+            settle_steward_exited_watch(reference["watch_id"])
+            deadline = time.monotonic() + _RETIRE_SECONDS
+            while not paths.receipt.exists():  # a live observer writes it
+                if time.monotonic() >= deadline:
+                    raise OSError("watch-not-settled")
+                time.sleep(0.1)
+    here = {"watcher": {}, "steward_seat": None, "server": "default", "steward_server": "default"}  # each is this server's own
+    watches = [[{**arm, **here, "steward": {**arm["steward"], "session_id": steward[1]}}, receipt]
+               for target, holder, _watch_id, arm, receipt in _cut_watches(*steward)
+               if holder == tuple(steward) and target in others]
+    return {"steward": list(steward), "targets": list(targets.values()), "repository": repository,
+            "watches": watches} if targets or watches else None
+
+
+def supervision_arrives(role):
+    """Take up here what `supervision_of` gave on the server its steward and targets came from. A watch lies here as
+    it ended there, and goes on like any that a closed window ended, once both sessions are open. Asked again, it
+    adds nothing."""
+    steward = tuple(role["steward"])
+    for arm, receipt in role["watches"]:
+        if not re.fullmatch(r"\w+", arm["watch_id"]):  # it names files
+            raise ValueError("watch")
+        paths = _watch_paths(arm["watch_id"])
+        if not paths.arm.exists():
+            paths.arm.parent.mkdir(parents=True, exist_ok=True)
+            _write_json_atomic(paths.receipt, receipt)  # an arm without one would be watched at once
+            paths.ack.unlink(missing_ok=True)  # it went from here before (`supervision_left`)
+            _write_json_atomic(paths.arm, arm)
+    if role["targets"]:
+        with peer_message._steward_grant_lock():
+            peer_message._take_targets(*steward, role["targets"], repository=role["repository"])
+    session_reopened(*steward)
+
+
+def supervision_left(role):
+    """The other server holds what `supervision_of` gave, so it ends here: these targets, the role with its last one,
+    and the watches, of which only the acknowledgement stays. Run again, it finishes."""
+    import dispatch_seat_handover as handover
+    steward, held = tuple(role["steward"]), list(_supervises(*role["steward"]))
+    gone = {(entry["harness"], entry["session_id"]) for entry in role["targets"] if entry["session_id"]}
+    if any(who not in gone and not peer_message._has_explicit_self_entry({"targets": {"-": entry}}) for who, entry in held):
+        for target in gone:
+            released = release_steward_target(*steward, *target)
+            if released["status"] == "failed":
+                raise OSError(released["reason"])
+    elif held:
+        with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
+            if peer_message.cmd_release(argparse.Namespace(harness=steward[0], session_id=steward[1])):
+                raise OSError("steward-not-released")
+    for watch_id in (arm["watch_id"] for arm, _receipt in role["watches"]):
+        chain = []  # with the ones it followed: without it, an older one would be the one to go on here
+        while watch_id and (arm := _read_json(_watch_paths(watch_id).arm)):
+            chain.append(watch_id)
+            watch_id = arm.get("followed_from")
+        for watch_id in reversed(chain):
+            holder = (handover.resolve_watch(watch_id, include_acked=True) or {}).get("holder")
+            if holder:
+                holder = holder["harness"], holder["sid"]
+                if handover.acknowledge_watch(watch_id, *holder, "steward-release", wait=1.0) not in ("created", "already"):
+                    raise OSError("watch-not-acknowledged")
+                peer_message.settle_watch_transfers(watch_id, *holder)
+            paths = _watch_paths(watch_id)
+            paths.arm.unlink()  # destructive-ok: reason=the server its two sessions went to holds it; boundary=<dispatch-state-root>/peer-watches/<watch_id>.json
+            paths.receipt.unlink(missing_ok=True)  # destructive-ok: reason=as its arm just above; boundary=<dispatch-state-root>/peer-watches/<watch_id>.receipt.json
 
 
 def _settle_terminal_watch_if_unobserved(watch_id, arm, root=None,

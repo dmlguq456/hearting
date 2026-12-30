@@ -1866,6 +1866,95 @@ class _TargetClear:
         self.assertIn('parent_next=end-turn', out.getvalue())
         self.assertEqual(json.loads(path.read_text())['wake'], 'hook')      # the hook arms from this line
 
+    @contextlib.contextmanager
+    def on_the_other_server(self):
+        """A state of its own; the steward sits there in window w9:p9."""
+        there = self.base / 'there'
+        window = self.tidy._pane_seat_of('w9:p9', endpoint='')
+
+        def processes():
+            return [{'harness': row.harness, 'sid': row.session_id, 'pid': PID_BASE + n, 'binding': None,
+                     'env': {'HERDR_PANE_ID': 'w9:p9'} if row.harness == 'claude' else {}}
+                    for n, row in enumerate(self.rows)]
+        with mock.patch.dict(os.environ, {'AGENT_PEER_LEDGER_ROOT': str(there / 'peer-state'),
+                                          'XDG_STATE_HOME': str(there / 'xdg-state')}), \
+                mock.patch.object(self, 'root', there / 'peer-state/peer-watches'), mock.patch.object(self, 'seat', window), \
+                mock.patch('peer_address.native_sessions', side_effect=processes):
+            yield
+
+    def files(self):
+        return sorted(path.name for path in self.root.iterdir() if not path.name.endswith(('.lock', '.log')))
+
+    def test_4i_a_watch_goes_on_on_the_server_both_sessions_moved_to_and_comes_back(self):
+        steward, target = ('claude', 'a1'), (self.h, 'x')
+        for reason in ('steward-exited', 'session-ended'):       # whichever window closed first
+            with self.subTest(reason=reason), self.marked('turn-now'):
+                self.cut(reason)
+                self.assertIsNone(self.ps.supervision_of(('claude', 'a2'), {steward, target}))
+                self.assertIsNone(self.ps.supervision_of(steward, {('claude', 'a2')}))       # its target did not move
+                role = json.loads(json.dumps(self.ps.supervision_of(steward, {target})))
+                with self.on_the_other_server(), mock.patch.object(self.ps.peer_obligations, 'ensure_normal_runner'):
+                    self.ps.supervision_arrives(role)
+                    self.assertEqual((self.targets_of('a1'), self.open_watches()), ({'x'}, []))
+                    self.reopened('a1', 'claude')
+                    self.assertTrue(self.reopened('x'))
+                    (again, *rest), = self.open_watches()
+                    # Its end wakes the steward in the window it has there.
+                    self.assertEqual(rest, ['a1', 'x', ['idle'], 'none', 'auto', 3600000, self.seat.key, self.first])
+                    self.ps.supervision_arrives(role)            # told again: nothing twice
+                    self.assertEqual([watch[0] for watch in self.open_watches()], [again])
+                self.assertEqual(self.targets_of('a1'), {'x'})   # until then it is all here still
+                for _twice in range(2):
+                    self.ps.supervision_left(role)
+                    self.assertIsNone(self.targets_of('a1'))
+                    self.assertEqual([name for name in self.files() if not name.endswith('.ack.json')], [])
+                self.assertIsNone(self.ps.supervision_of(steward, {target}))
+                self.current = None
+                self.ended = {'x', 'a1'}
+                with self.on_the_other_server():
+                    back = self.ps.supervision_of(steward, {target})     # its open watch ends as it is asked for
+                    self.assertEqual([arm['watch_id'] for arm, _receipt in back['watches']], [again])
+                    self.ps.supervision_left(back)
+                    self.assertIsNone(self.targets_of('a1'))
+                    self.assertEqual([name for name in self.files() if not name.endswith('.ack.json')], [])
+                with mock.patch.object(self.ps, '_seat_of_now', return_value=self.seat.as_dict()):
+                    self.ps.supervision_arrives(back)
+                    self.assertFalse(self.reopened('x'))
+                    self.assertTrue(self.reopened('a1', 'claude'))
+                (watch, *rest), = self.open_watches()
+                self.assertEqual(rest[:2] + rest[-2:], ['a1', 'x', self.seat.key, again])
+                self.assertEqual(self.targets_of('a1'), {'x'})
+                self.first = watch
+
+    def test_4j_a_steward_that_cleared_moves_with_what_it_took_over_and_may_clear_again_there(self):
+        self.steward_clear()
+        self.cut('session-ended', ended={'x', 'a1', 'a2'})
+        self.session('y', self.primary, harness=self.h)
+        self.arm('y', steward='a2')                              # one of its own, which stays
+        role = self.ps.supervision_of(('claude', 'a2'), {(self.h, 'x')})
+        with self.on_the_other_server(), mock.patch.object(self.ps.peer_obligations, 'ensure_normal_runner'), self.marked('turn-now'):
+            self.ps.supervision_arrives(role)
+            self.reopened('a2', 'claude')
+            self.assertTrue(self.reopened('x'))
+            (_again, *rest), = self.open_watches()
+            self.assertEqual((rest[:2], self.targets_of('a2')), (['a2', 'x'], {'x'}))
+            snapshot = self.ho.collect_snapshot_steward(self.seat, 'claude', 'a2')      # what its next /clear hands on
+            self.assertEqual((len(snapshot['roles']), len(snapshot['watches'])), (1, 1))
+        self.ps.supervision_left(role)
+        self.assertEqual({entry['session_id'] for row in f.peer_message.open_roles_of('claude', 'a2')
+                          for entry in row['targets']}, {'y'})
+        self.assertIsNone(self.ps.supervision_of(('claude', 'a2'), {(self.h, 'x')}))
+
+    def test_4k_a_target_that_cleared_goes_under_its_id_of_now(self):
+        self.clear('x', 'x2')                                    # its watch has not followed yet: the entry names X
+        self.assertEqual(self.targets_of('a1'), {'x'})
+        self.ended = {'a1', 'x', 'x2'}
+        self.rows[:] = [row for row in self.rows if row.session_id != 'x2']
+        role = self.ps.supervision_of(('claude', 'a1'), {(self.h, 'x2')})
+        self.assertEqual([entry['session_id'] for entry in role['targets']], ['x2'])
+        self.ps.supervision_left(role)
+        self.assertIsNone(self.targets_of('a1'))
+
     def test_5_after_the_stewards_own_clear_its_successor_holds_the_follow_and_lets_it_go(self):
         self.steward_clear()
         self.clear('x', 'x2')
