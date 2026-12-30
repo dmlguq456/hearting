@@ -7506,6 +7506,10 @@
    "en": "Not moved to {server} ({why}). The conversations are on this server and their windows are open here. Run the same command to try again.",
    "ko": "{server} 서버로 옮기지 못했습니다({why}). 대화는 이 서버에 있고 창도 이쪽에서 엽니다. 다시 하려면 같은 명령을 치세요."
   },
+  "session_move.came": {
+   "en": "This window came from {own} to {server} at {time}; that move is over. The other server's temporary files and the processes that ran behind the window there are not here.",
+   "ko": "이 창은 {time}에 {own} 서버에서 {server} 서버로 옮겨 왔고, 옮기기는 끝났습니다. 앞 서버의 임시 파일과 뒤에서 돌던 프로세스는 여기 없습니다."
+  },
   "session_move.done": {
    "en": "Copied in {seconds} s → closed here → {count} window(s) open on {server} ({time}).",
    "ko": "복사 {seconds}초 → 이쪽 창 닫음 → {server}에서 창 {count}개가 열렸습니다({time})."
@@ -7599,12 +7603,16 @@
    "ko": "멈추라는 신호를 받음"
   },
   "session_move.supervision": {
-   "en": "Supervision that does not go with them: {others}",
-   "ko": "함께 가지 않는 감독 관계: {others}"
+   "en": "Supervision that does not go with them: {others} — requests and reports still go between the servers; watching for a turn's end goes on once both windows are on one server again.",
+   "ko": "함께 가지 않는 감독 관계: {others} — 요청과 보고는 서버를 넘어 오가고, 차례 끝 지켜보기는 두 창이 다시 같은 서버에 있게 되면 이어집니다."
   },
   "session_move.trust": {
    "en": "One thing for you: {window} asks there whether you trust {folder}. Answer it once and the other windows open after it.",
    "ko": "직접 하실 것 하나: 저쪽 {window} 창이 {folder} 폴더를 믿는지 묻습니다. 한 번 누르시면 나머지 창이 이어서 열립니다."
+  },
+  "session_move.uncarried": {
+   "en": "Who supervises whom between these windows has not gone over to {server} completely ({why}). Run the same command to finish it.",
+   "ko": "이 창들 사이의 감독 관계를 {server} 서버로 다 넘기지 못했습니다({why}). 같은 명령을 다시 치면 마저 넘깁니다."
   },
   "session_move.unknown": {
    "en": "Nobody can say whether {server} has taken these: {windows}. They are not opened here. Run the same command once {server} can be reached again.",
