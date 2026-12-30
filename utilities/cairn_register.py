@@ -144,7 +144,8 @@ request (received: nothing is called) and says which of this call's values
 refused copies after seven days, copies a killed command left half made after
 one; records stay. Nothing on this side ever fails `hearting show` or
 `--status`: whatever goes wrong is one line. Received on the server is not
-arrived on the laptop: nothing here says the laptop can open it.
+arrived on the laptop: only `--status` says where the laptop is, from what Cairn
+answers to one question (`ask_reached`, `cairn.reached/v1`).
 
 Hand-overs from before the setting go the same way later (`hearting show
 --earlier`): `foresee` works a registration out by the code that makes it and
@@ -204,8 +205,9 @@ ARRIVAL_SCHEMA = 'cairn.handed-arrival/v1'
 ORIGIN_SCHEMA = 'cairn.registration-origin/v1'
 CONTRACTS_SCHEMA = 'cairn.contracts/v1'     # the answer's schema; `cairn contracts` itself takes no request
 LISTED_SCHEMA = 'cairn.listed/v1'
+REACHED_SCHEMA = 'cairn.reached/v1'
 COMMANDS = {SCHEMA: 'register', ARRIVAL_SCHEMA: 'arrival', ORIGIN_SCHEMA: 'origin',     # what each request is for
-            CONTRACTS_SCHEMA: 'contracts', LISTED_SCHEMA: 'listed'}
+            CONTRACTS_SCHEMA: 'contracts', LISTED_SCHEMA: 'listed', REACHED_SCHEMA: 'reached'}
 # The keys that say which way a setting goes; any other key is the person's and stays when the way is written again.
 WAY_KEYS = ('cairn_command', 'cli_path', 'server_root', 'inbox_path', 'host', 'cairn_server')
 CONTRACTS_SECONDS = 10.0
@@ -213,6 +215,9 @@ ON_SECONDS = 120.0                          # `cairn on` may have to bring the s
 FIND_SECONDS = 15.0                         # asking another server's Cairn, the ssh line included
 TRIAL_SECONDS = 60.0                        # the trial's copy to another server, its registration there included
 TRIAL_KEY = 'hearting-connect-check'        # the trial's own project
+REACHED_SECONDS = 4.0                       # `--status` waits no longer to learn what reached the laptop
+REACHED_MAX = 100                           # registrations in one `reached` question
+APP_ON_SECONDS = 600                        # the laptop's Cairn app counts as on when it asked this recently
 RECORD_SCHEMA = 'hearting-cairn-registration/v1'
 KINDS = ('document', 'drawing', 'research', 'design', 'image', 'logo', 'screenshot', 'report', 'data', 'other')
 ASKS = ('review', 'select', 'approve')
@@ -895,14 +900,17 @@ class Store:
                     known.append((record['created_at'], record['named_by']))
         return max(known)[1] if known else None
 
-    def received_before(self, record: dict) -> bool:
-        """Whether Cairn also received this record's version under another request."""
+    def received_also(self, record: dict):
+        """The other requests Cairn received this record's version under."""
         for name in _names(self.records / artifact_key(record['artifact_id']) / self.key):
             if name.endswith('.json') and not name.startswith('.') and name[:-5] != record['registration_id']:
                 other = self.read(record['artifact_id'], name[:-5])
                 if other and other['version_id'] == record['version_id'] and other['state'] == 'accepted':
-                    return True
-        return False
+                    yield other
+
+    def received_before(self, record: dict) -> bool:
+        """Whether Cairn also received this record's version under another request."""
+        return any(self.received_also(record))
 
     # -- the waiting copy -------------------------------------------------
 
@@ -2450,6 +2458,42 @@ class Turn:
             info = {**info, 'note': self.t('show.cairn.earlier.fix_note' if earlier else 'show.cairn.fix_note')}
         return info
 
+    def ask_reached(self, bundles: list[dict]) -> None:
+        """`--status`: whether the shown pages Cairn received are on the laptop, asked once (`cairn reached`).
+
+        `bundles`, newest first; each one answered gets `reached` in its `info`.
+        Nothing is asked with the laptop copy kept (it says that itself) or
+        through an inbox (no command there). A Cairn that does not answer in
+        time, or does not know the question, adds no line and fails nothing.
+        """
+        if self.store is None or self.keep or self.inbox is not None or self.server and self.server.stalled:
+            return
+        with contextlib.suppress(Exception):
+            asked = {}
+            for bundle in bundles:
+                info = self.info(bundle)
+                if info and info.get('state') == 'accepted':
+                    asked[bundle['token']] = self._numbers(info)
+            ids = list(dict.fromkeys(rid for rids in asked.values() for rid in rids))[:REACHED_MAX]
+            if not ids:
+                return
+            got = exchange(_asking(self.setting), 'reached', {'schema': REACHED_SCHEMA, 'registration_ids': ids},
+                           REACHED_SECONDS)
+            answers = {} if _unanswered(got) else _reached_answers(got['reply'])
+            for token, rids in asked.items():
+                known = [answers[rid] for rid in rids if rid in answers]
+                if known:   # Cairn may know the version only by the number it first received it under
+                    self.shown[token]['reached'] = next((a for a in known if a['status'] != 'unknown'), known[0])
+
+    def _numbers(self, info: dict) -> list[str]:
+        """The registration's own number, then those Cairn also received its version under, the first one first."""
+        rids = [info['registration_id']]
+        with contextlib.suppress(Exception):    # one that cannot be read now: the own number alone
+            record = self.store.read(info['artifact_id'], rids[0])
+            others = sorted(self.store.received_also(record), key=lambda r: r.get('sequence') or 0)
+            rids += [other['registration_id'] for other in others]
+        return rids
+
     def _answer(self, facts: dict) -> dict:
         """This hand-over's line, only from the record of the version and request it worked out."""
         extra = {k: facts[k] for k in ('not_taken', 'skipped', 'skipped_files') if facts.get(k)}
@@ -2535,7 +2579,7 @@ class Turn:
         info = self.info(bundle)
         if not info:
             return []
-        lines = [line(info, self.t)]
+        lines = [line(info, self.t), reached_line(info, self.t)]
         if info.get('stale'):
             lines.append(self.t('show.cairn.stale'))
         if info.get('skipped'):
@@ -2565,7 +2609,8 @@ class Turn:
         said = line(info, self.t) if info else None
         stale = [self.t('show.cairn.stale')] if info and info.get('stale') else []
         if info and info.get('state') == 'accepted':
-            return [received_line(info, self.t, None if listed or info.get('again') else self._section(info))] + stale
+            said = received_line(info, self.t, None if listed or info.get('again') else self._section(info))
+            return [said + (' · ' + self.t('show.person.app_off') if _app_away(info.get('reached')) else '')] + stale
         if not said and self.store is not None:
             said = self.t('show.cairn.no_record')
         return ([head + said] if said else []) + stale + [head + x for x in links]
@@ -2730,6 +2775,17 @@ def contracts(setting: dict, seconds: float | None = None) -> dict:
         return {'ok': False, 'reason': 'unreadable'}
     return {'ok': True, 'state': reply['state'], 'server_root': root,
             'accepts': accepts if isinstance(accepts, list) else []}
+
+
+def _reached_answers(reply: dict) -> dict[str, dict]:
+    """`cairn reached`'s answer by registration ID; nothing from one that is not in its agreed shape."""
+    items, seen = reply.get('items'), reply.get('laptop_seen_at')
+    if reply.get('ok') is not True or not isinstance(items, list) or seen is not None and _ms(seen) is None:
+        return {}
+    return {item['registration_id']: {'status': item['status'],
+                                      'at': item.get('at') if _ms(item.get('at')) is not None else None,
+                                      'laptop_seen_at': seen}
+            for item in items if item.get('status') in ('arrived', 'waiting', 'not-coming', 'unknown')}
 
 
 def turn_on(command: str) -> str | None:
@@ -3032,6 +3088,36 @@ def line(info: dict, t) -> str | None:
     return text + _not_taken(info, t) + _since(info, t)
 
 
+def _clock(stamp: str) -> str:
+    """A time Cairn gave, on this computer's clock."""
+    return time.strftime('%m-%d %H:%M', time.localtime(_ms(stamp) / 1000))
+
+
+def _app_away(reached: dict | None) -> bool:
+    """Waiting for a laptop whose Cairn app has not asked lately, or never."""
+    if not reached or reached['status'] != 'waiting':
+        return False
+    seen = reached['laptop_seen_at']
+    return seen is None or _now_ms() - _ms(seen) > APP_ON_SECONDS * 1000
+
+
+def reached_line(info: dict, t) -> str | None:
+    """Where a received page stands on the way to the laptop (`Turn.ask_reached`); None when Cairn did not tell."""
+    reached = info.get('reached') or {}
+    status = reached.get('status')
+    if status == 'arrived':
+        return t('show.cairn.reached.arrived', when=f" ({_clock(reached['at'])})" if reached['at'] else '')
+    if status == 'not-coming':
+        return t('show.cairn.reached.not-coming')
+    if status != 'waiting':
+        return None
+    seen = reached['laptop_seen_at']
+    if seen is None:
+        return t('show.cairn.reached.waiting_never')
+    return t('show.cairn.reached.waiting_since', when=_clock(seen)) if _app_away(reached) else \
+        t('show.cairn.reached.waiting')
+
+
 def received_line(info: dict, t, section: str | None) -> str:
     """The line a person is given for a received page: its title and version as Cairn shows them.
 
@@ -3152,8 +3238,8 @@ def _unpack(stream, folder: Path) -> dict:
     The request comes first, then the manifest, then the files. Raises on a
     link or anything else that is no regular file, a path that leaves
     `reading/`, a file the manifest does not have or has with other bytes, one
-    that is missing, and more than MAX_BYTES. A notice (`arrival`, `origin`) and a question (`contracts`, `listed`)
-    are their request alone.
+    that is missing, and more than MAX_BYTES. A notice (`arrival`, `origin`) and a question (`contracts`, `listed`,
+    `reached`) are their request alone.
     """
     with tarfile.open(fileobj=stream, mode='r|', bufsize=1 << 20) as archive:
         def listed(name: str) -> dict:
@@ -3165,7 +3251,8 @@ def _unpack(stream, folder: Path) -> dict:
             return json.loads(text)
 
         request = listed(REQUEST)
-        rows = {} if request['schema'] in (ARRIVAL_SCHEMA, ORIGIN_SCHEMA, CONTRACTS_SCHEMA, LISTED_SCHEMA) else \
+        alone = (ARRIVAL_SCHEMA, ORIGIN_SCHEMA, CONTRACTS_SCHEMA, LISTED_SCHEMA, REACHED_SCHEMA)
+        rows = {} if request['schema'] in alone else \
             {f"{READING}/{row['path']}": row for row in listed(MANIFEST)['files']}
         if any({'', '.', '..'} & set(name.split('/')) for name in rows) \
                 or any(type(row['bytes']) is not int or row['bytes'] < 0 for row in rows.values()) \
@@ -3226,8 +3313,9 @@ def arrive() -> int:
             request = _unpack(_Incoming(), folder)
             let_finish()        # the command has its own limit
             command = COMMANDS[request['schema']]
-            asked, rid = (None, '') if command == 'contracts' else (folder / REQUEST, request['registration_id'])
-            way = _asking(setting) if command in ('contracts', 'listed') else setting
+            asked, rid = (None, '') if command == 'contracts' else \
+                (folder / REQUEST, '' if command == 'reached' else request['registration_id'])
+            way = _asking(setting) if command in ('contracts', 'listed', 'reached') else setting
             result = call(way, asked, rid, CALL_SECONDS, command, hear,
                           _trial_environment() if _is_trial(request) else None)
             answer = {'reason': result['reason']} if result.get('reason') in ('launch', 'timeout') else \

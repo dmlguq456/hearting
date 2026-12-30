@@ -669,7 +669,9 @@ server alone prints the preview server's `http://localhost:<port>/<name>-<code>/
 address opens on the server's own screen only, not on the person's laptop, and
 is never handed to the person as a link (`--json` keeps it in `url`). A browser
 request appears there once the person opens the page. These lines are output
-only: nothing waits for them and nothing refuses work because of them.
+only: nothing waits for them and nothing refuses work because of them. With
+Cairn set up, `--status` also says whether each page Cairn received has reached
+the laptop (**Reaching the laptop**, below).
 
 **One server per user, one port.** A session opens no port of its own. It
 registers the folder, and the command that finds the server down starts it
@@ -985,6 +987,24 @@ after one; records stay, and what still waits is never tidied. Received on
 the server is not arrived on the laptop. Without the file nothing above
 changes; a file that cannot be used is one setting-error line, nothing is
 registered or guessed, no laptop copy is made and what waits is left as it is.
+**Reaching the laptop**: received on the server is not arrived on the laptop.
+`--status`, and no other command, asks the Cairn the setting goes to once for
+all the shown pages it received: `cairn reached --request <file>` (contract
+`cairn.reached/v1`, `{"schema": "cairn.reached/v1", "registration_ids":
+[...]}`, at most 100, the newest pages first), waited for at most four seconds;
+a `cli_path` setting is asked through this computer's `cairn` command, as above.
+Each page it answers for gets one line directly under its received line, with
+times on this computer's clock: arrived and when; not fetched yet, and the
+laptop's Cairn app is on (it asked within ten minutes), or when it last asked,
+or that it has never asked; or that the page is not sent down to the laptop. A
+page waiting for an app that has not asked within ten minutes also says so at
+the end of its line for the person. `unknown` adds no line. A version Cairn
+received under another request is asked by that number too, since Cairn may
+know it only by the first. `--json` adds `cairn.reached`: `status`, `at`,
+`laptop_seen_at`. Nothing is asked with `"laptop_copy": "keep"` (the copy says
+it) or through an inbox, and a Cairn that does not answer in time or does not
+know the question (exit 2, or a receiving Hearting from before it) adds no line
+and fails nothing.
 **Keeping the laptop copy beside it**: `"laptop_copy": "keep"` in the same file,
 on a host with a Cairn server or with either way below, leaves the laptop copy
 and its one-page list exactly as they are without the file, and each hand-over
@@ -1094,8 +1114,8 @@ server. It unpacks into a folder of its own, refuses a link, an absolute path,
 one, and more than a bundle may hold, runs the same `register` command as a
 hand-over there, answers with that command's exit code and line, and removes the
 folder however it ends (what a killed one left goes after a day, like any
-half-made copy). `contracts` and `listed`
-cross the same way, as their request alone. The sender judges the answer as its own command's, so a copy
+half-made copy). `contracts`, `listed` and
+`reached` cross the same way, as their request alone. The sender judges the answer as its own command's, so a copy
 whose answer was lost is sent again and is a `duplicate`. The line says why one
 waits: the server does not answer, ssh to it is not open, its Hearting is from
 before it took copies, it has no Cairn setting of its own; after such an answer
