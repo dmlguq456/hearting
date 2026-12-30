@@ -1132,6 +1132,11 @@ unresolved attempts and read-only diagnosis command. The recipient explains the
 blockage and asks for a disposition if evidence cannot resolve it; notification
 acceptance never cancels an attempt or authorizes retry. Gate and supervision
 notices share claim/send/acceptance mechanics, with separate semantic validators.
+The Codex completion observer carries those of the batch it waits for and nothing
+else: an ordinary notice has its own duty and only the common runner carries it.
+While every member's registry row, exact process and route journal stay as its last
+whole round saw them, that observer reads only these, for up to a minute; any
+change starts the next whole round at its next interval.
 A recovery receipt binds the work and parent; its courier proves the current
 connection generation at claim time. Claim counts are audit data, not a delivery
 cutoff. Couriers own backoff, one-wake bounds, and transport no-resend evidence.

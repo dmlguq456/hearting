@@ -207,8 +207,9 @@ class CrossLanguage(unittest.TestCase):
                                            return_value=False), \
                          mock.patch.object(codex_queue_delivery, "send_at_least_once", side_effect=observed):
                         watcher._one(pending.record_path(root, SESSION, record["delivery_id"]))
+                    # An ordinary notice an older watcher queued is only looked for in the history.
                     self.assertEqual([(r["status"], r["already_pending"]) for r in results],
-                                     [("queued", True)])
+                                     [] if kind == "notice" else [("queued", True)])
 
     # -- OpenCode history, Claude's marker-free feedback, a prompt that is the delivery ----
 
