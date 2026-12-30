@@ -2422,7 +2422,8 @@ def job_holders(records, jobs, *, read_context=None) -> list:
         live = {(jobs_key, id(record)) for record in records}
         with _HOLDER_LOCK:
             if _HOLDER_MEMO["answers"] is answers:
-                for key in [key for key in answers if key not in live]:
+                # (of this registry: another one's records are not asked about here)
+                for key in [key for key in answers if key[0] == jobs_key and key not in live]:
                     answers.pop(key, None)
     return out
 
