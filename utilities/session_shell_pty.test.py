@@ -10,7 +10,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
@@ -954,7 +953,10 @@ class SessionShellPTYTest(unittest.TestCase):
         cls.node=shutil.which('node')
         if not cls.node or not shutil.which('npm'):
             raise unittest.SkipTest('native PTY dependency builder needs node/npm')
-        cls.root=Path(tempfile.mkdtemp(prefix='hearting-shell-loop-',dir='/tmp'))
+        sys.path.append(str(ROOT/'tools'))
+        import fixture_processes
+        cls.temporary=fixture_processes.short_temporary_directory('hearting-shell-loop-')
+        cls.root=Path(cls.temporary.name)
         def _cleanup_root():
             # Detached writers of the isolated HOME (stewards the scenarios
             # spawn) can outlive the class and race a plain rmtree into
@@ -962,7 +964,7 @@ class SessionShellPTYTest(unittest.TestCase):
             import shutil as _shutil, time as _time
             for _ in range(60):
                 try:
-                    _shutil.rmtree(cls.root)
+                    cls.temporary.cleanup()
                     return
                 except OSError:
                     _time.sleep(0.25)

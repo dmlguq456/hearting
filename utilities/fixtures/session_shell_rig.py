@@ -327,7 +327,10 @@ term.write(fs.readFileSync(process.argv[1]),()=>{
 
 def _private_root():
     # Short and under /tmp: the shell's socket paths must stay below the 104-byte limit.
-    return tempfile.TemporaryDirectory(prefix="ari-", dir="/tmp")
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.append(str(ROOT / "tools"))
+    import fixture_processes
+    return fixture_processes.short_temporary_directory("ari-")
 
 
 def _end_bound_processes(marker):

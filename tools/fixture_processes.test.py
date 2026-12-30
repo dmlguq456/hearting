@@ -3,6 +3,7 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import importlib.util
 import os
 import json
 import shutil
@@ -415,6 +416,84 @@ class UniqueAttemptIdTest(unittest.TestCase):
         other = subprocess.run([sys.executable, "-c", probe, str(Path(__file__).resolve().parent)],
                                capture_output=True, text=True, check=True).stdout.strip()
         self.assertNotEqual(first, other)
+
+
+class ShortTemporaryDirectoryTest(unittest.TestCase):
+    """Making a window test's folder removes the unused ones killed runs left beside it."""
+
+    def _folder(self, parent, name, hours):
+        folder = parent / name
+        (folder / "home").mkdir(parents=True)
+        (folder / "home/state").write_text("x")
+        changed = time.time() - hours * 3600
+        for path in (folder / "home/state", folder / "home", folder):
+            os.utime(path, (changed, changed))
+        return folder
+
+    def test_only_a_quiet_unused_folder_of_the_same_prefix_goes(self):
+        with tempfile.TemporaryDirectory() as name:
+            parent = Path(name)
+            left = self._folder(parent, "ari-aaaaaaaa", 48)
+            recent = self._folder(parent, "ari-bbbbbbbb", 2)
+            written = self._folder(parent, "ari-cccccccc", 48)
+            (written / "home/state").write_text("later")  # the folder itself still looks old
+            os.utime(written / "home", (time.time() - 48 * 3600,) * 2)
+            other = self._folder(parent, "hsp-aaaaaaaa", 48)
+            named_by_hand = self._folder(parent, "ari-my-notes", 48)
+            target = self._folder(parent, "elsewhere", 48)
+            link = parent / "ari-dddddddd"
+            link.symlink_to(target)
+            held = {how: self._folder(parent, "ari-" + how * 8, 48) for how in "efgh"}
+            code = "import sys,time;f=%s;print('ready',flush=True);time.sleep(60)"
+            plain = [sys.executable, "-c", code % "0"]
+            for argv, options in (
+                    (plain, {"cwd": held["e"] / "home"}),
+                    (plain, {"env": dict(os.environ, FIXTURE_DIR=str(held["f"]))}),
+                    ([*plain, str(held["g"])], {}),
+                    ([sys.executable, "-c", code % "open(sys.stdin.readline().strip())"], {})):
+                proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, **options)
+                self.addCleanup(proc.communicate)
+                self.addCleanup(proc.kill)
+                if not options and argv[-1] != str(held["g"]):
+                    proc.stdin.write(str(held["h"] / "home/state") + "\n")
+                    proc.stdin.flush()
+                self.assertEqual(proc.stdout.readline(), "ready\n")
+
+            made = fixture_processes.short_temporary_directory("ari-", parent=name)
+            self.addCleanup(made.cleanup)
+
+            self.assertFalse(left.exists())
+            for kept in (recent, written, other, named_by_hand, link, target / "home/state", *held.values()):
+                self.assertTrue(kept.exists(), kept)
+            self.assertEqual(Path(made.name).parent, parent)
+            self.assertTrue(Path(made.name).is_dir())
+
+    def test_without_a_process_table_nothing_goes(self):
+        with tempfile.TemporaryDirectory() as name:
+            left = self._folder(Path(name), "ari-aaaaaaaa", 48)
+            with mock.patch.object(fixture_processes.os, "listdir", side_effect=FileNotFoundError):
+                fixture_processes.short_temporary_directory("ari-", parent=name).cleanup()
+            self.assertTrue(left.exists())
+
+    def test_every_window_test_makes_its_folder_here(self):
+        class Asked(Exception):
+            pass
+
+        utilities = Path(__file__).resolve().parents[1] / "utilities"
+        for file, case, prefix in (
+                ("session_shell_pty.test.py", "SessionShellPTYTest", "hearting-shell-loop-"),
+                ("session_shell_popup.test.py", "SessionShellPopupTest", "hsp-"),
+                ("session_shell_route_popup_first_1118.test.py", "RoutePopupFirstTest", "hrpf-"),
+                ("fixtures/session_shell_rig.py", "AnswerReachesIdleShellTest", "ari-")):
+            with self.subTest(file=file), mock.patch.object(sys, "path", list(sys.path)), \
+                    mock.patch.object(shutil, "which", return_value="/bin/true"), \
+                    mock.patch.object(fixture_processes, "short_temporary_directory", side_effect=Asked) as make:
+                spec = importlib.util.spec_from_file_location("window_test_folder", utilities / file)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                with self.assertRaises(Asked):
+                    getattr(module, case).setUpClass()
+                make.assert_called_once_with(prefix)
 
 
 if __name__ == "__main__":
