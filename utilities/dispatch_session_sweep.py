@@ -1553,13 +1553,17 @@ def _ends_run(record: dict) -> bool:
     return _EXPERIMENT_FINAL_KEY_RE.match(key) is not None or key.startswith("compute-run:")
 
 
-def _runs_said(records) -> dict[str, list[dict]]:
-    """Each run's notices that still hold, by run (any other notice is its own): of a run whose end came too, the end
-    alone. "It has been running for two hours" above "it ended" would tell the person the opposite of the text."""
-    runs: dict[str, list[dict]] = {}
-    for record in records:
-        runs.setdefault(_notice_run(record)[0], []).append(record)
-    return {run: [record for record in held if _ends_run(record)] or held for run, held in runs.items()}
+def _overtaken(records) -> set[int]:
+    """The notices, by `id`, that tell of a run on its way when its end came with them: "it has been running for two
+    hours" above "it ended" would tell the person the opposite of the text. No other notice stands in for one."""
+    ended = {_notice_run(record)[0] for record in records if _ends_run(record)}
+    return {id(record) for record in records if not _ends_run(record) and _notice_run(record)[0] in ended}
+
+
+def _event(record: dict) -> str:
+    """What a run's notice tells of, whichever part of it this is: its key less the part and the recipient."""
+    key = str((record.get("receipt") or {}).get("key") or record.get("delivery_id") or id(record))
+    return key.rsplit(":", 3)[0] if key.startswith("experiment:") else key
 
 
 ROUTINE_NAMES_SHOWN = 3
@@ -1782,14 +1786,21 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             notice_lines.append("- " + layout["routine_line"] + "".join(whose)
                                 + "".join("\n" + marker for marker in markers))
         # What the person in front of the window reads first: what happened, before what the agent is told of it.
-        runs = [([layout["places"].get(id(record), (3,)) for record in held], _held_headline(held))
-                for held in _runs_said(record for _root, record in notice_records).values()]
-        first = min(((min(places), headline) for places, headline in runs if headline), default=(None, ""))[1]
+        # The newest of what needs a look, else the newest; never a run that goes well where the one that needs
+        # the look has no line of its own.
+        silent = held | _overtaken([record for _root, record in notice_records])
+        told = [(layout["places"].get(id(record), (3,))[0], record) for _root, record in notice_records
+                if id(record) not in silent]
+        runs = {_notice_run(record)[0] for _rank, record in told}
+        to_look = {_notice_run(record)[0] for rank, record in told if rank == 0}
+        rank, _newest, first = min(((rank, -(record.get("created_at_ns") or 0), _headline(record))
+                                    for rank, record in told if _headline(record)), default=(0, 0, ""))
+        if rank and to_look:
+            first = ""
         if first and len(runs) > 1:
             first = notice_text.text(
                 "notice.headline.batch", "Hearting notices — {count}, {attention} to look at: {headline}", lang,
-                count=len(runs), attention=sum(min(places)[0] == 0 for places, _line in runs),
-                headline=_headline_words(first))
+                count=len(runs), attention=len(to_look), headline=_headline_words(first))
         if notice_lines:
             blocks.append((first + "\n" if first else "")
                           + notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)
@@ -1806,12 +1817,6 @@ def _headline(record: dict) -> str:
     """A run notice's first line (`session_notice.HEADLINE`), as its producer worded it; "" for any other."""
     value = (record.get("receipt") or {}).get("headline")
     return value if isinstance(value, str) else ""
-
-
-def _held_headline(held: list[dict]) -> str:
-    """The first line of one run's notices that hold (`_runs_said`): the newest that has one."""
-    return max(((record["created_at_ns"] if type(record.get("created_at_ns")) is int else 0, _headline(record))
-                for record in held if _headline(record)), default=(0, ""))[1]
 
 
 def _headline_words(headline: str) -> str:
@@ -1970,7 +1975,8 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
     text beside it. ``None`` when any record has no such short form (a human gate, a
     supervision or run notice, a completion without a summary): the whole delivery then goes
     out in its full form, so nothing the person has to decide is shortened away.
-    A run whose notices say what happened in one line (`_held_headline`) shows that line, once."""
+    A run notice that says what happened in one line (`_headline`) shows that line, for every part of it; one its
+    run's end overtook shows none."""
     try:
         import human_wait_state as waits
         import work_intent
@@ -1978,9 +1984,9 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
         t = work_intent.ui_translator()
         answers: list[tuple[tuple, str]] = []
         works: list[tuple[tuple, str]] = []
-        runs = _runs_said(record for _root, records in batches for record in records
-                          if (record.get("receipt") or {}).get("kind") == "notice"
-                          and "answer_binding" not in record["receipt"])
+        notices = [record for _root, records in batches for record in records
+                   if (record.get("receipt") or {}).get("kind") == "notice" and "answer_binding" not in record["receipt"]]
+        overtaken, told = _overtaken(notices), {_event(record) for record in notices if _headline(record)}
         with registry_read_scope():
             for root, records in batches:
                 for record in records:
@@ -1993,12 +1999,12 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
                         return None
                     if receipt.get("kind") == "notice":
                         if "answer_binding" not in receipt:
-                            held = runs.pop(_notice_run(record)[0], None)
-                            headline = _held_headline(held) if held else ""
-                            if held and not headline:
+                            if id(record) in overtaken:
+                                continue
+                            if _headline(record):
+                                works.append((ident, "↳ " + _headline_words(_headline(record))))
+                            elif _event(record) not in told:
                                 return None
-                            if held:
-                                works.append((ident, "↳ " + _headline_words(headline)))
                             continue
                         binding = receipt["answer_binding"]
                         # A secret question's answer never reaches the person's window line.

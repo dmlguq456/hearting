@@ -153,7 +153,39 @@ class HeadlineDelivery(unittest.TestCase):
                         self.assertRegex(sweep.delivery_context(batch, lang="en"), r"^Hearting notices — 2, 0 to look at: ")
                         self.assertEqual(len(sweep.delivery_display_text(batch).splitlines()), 2)
 
-    def test_of_two_looks_at_one_run_the_newer_is_said(self):
+    def test_a_warning_is_not_hidden_by_what_goes_well_beside_it(self):
+        """Two conditions of one run: one far behind its plan, one fine and looked at a second later."""
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}), \
+             mock.patch.object(session_notice, "_run_state", return_value=None):
+            def made(key, words, event="checkpoint", headline=True):
+                value = self.receipt(event=event, headline=headline)
+                value["key"] = f"experiment:r1:{key}:codex:s"
+                if headline:
+                    value["headline"] = value["headline"].replace("has been running", words)
+                return value
+
+            def shown(*receipts):
+                batch = [(Path("/fixture"), [{"delivery_id": f"d{i}", "receipt": value, "created_at_ns": i}
+                                             for i, value in enumerate(receipts, 1)])]
+                return sweep.delivery_context(batch, lang="en").splitlines()[0], sweep.delivery_display_text(batch)
+
+            late, fine = made("attention:arm-a:d:1", "is late, running"), made("checkpoint:arm-b:9:1", "goes well, running")
+            for order in ((late, fine), (fine, late)):
+                first, line = shown(*order)
+                self.assertEqual(first, late["headline"])
+                self.assertEqual(sorted(line.splitlines()), sorted("↳ " + value["headline"].removeprefix("Hearting notice — ")
+                                                                    for value in (late, fine)))
+            # A warning with no line of its own (made before the line was, or with no room for it, or the rest of one).
+            for key in ("attention:arm-a:d:1", "attention:arm-a:d:2"):
+                bare = made(key, "", headline=False)
+                for order in ((bare, fine), (fine, bare)):
+                    with self.subTest(key=key, first=order[0] is bare):
+                        self.assertEqual(shown(*order), (sweep.NOTICE_DELIVERY_HEADER, None))
+            # Both parts of one warning are said once.
+            self.assertEqual(shown(late, made("attention:arm-a:d:2", "", headline=False)),
+                             (late["headline"], "↳ " + late["headline"].removeprefix("Hearting notice — ")))
+
+    def test_of_two_looks_at_one_run_the_newer_is_said_first(self):
         with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}):
             old, new = self.receipt(event="checkpoint"), self.receipt(event="checkpoint")
             new["headline"] = new["headline"].replace("1 h 2 min", "3 h 2 min")
@@ -162,8 +194,6 @@ class HeadlineDelivery(unittest.TestCase):
                            for i, value in enumerate(order)]
                 with mock.patch.object(session_notice, "_run_state", return_value=None):
                     self.assertEqual(sweep.delivery_context([(Path("/fixture"), records)], lang="en").splitlines()[0], new["headline"])
-                    self.assertEqual(sweep.delivery_display_text([(Path("/fixture"), records)]),
-                                     "↳ " + new["headline"].removeprefix("Hearting notice — "))
 
     def test_a_cancelled_run_did_not_finish_well(self):
         """The wrapper writes its exit before it lets go, so a run cancelled in between leaves a 0."""
