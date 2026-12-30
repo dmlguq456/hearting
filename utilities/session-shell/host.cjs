@@ -2527,6 +2527,10 @@ function onlyTimes(file) {
   lookWords.set(file,words);
   return same;
 }
+// The memory store is one file for every project: an exchange between hosts writes it for ten seconds and more on end,
+// and every window redrew all the while. A new record may take its place on the panel within the same pause.
+const MEMORY_STORE=/[\\/]memory\.db(?:-wal)?$/;
+const unhurried=file=>MEMORY_STORE.test(file)||onlyTimes(file);
 // A folder is its device, inode and birth time: one made again at the same path is another
 // folder even when it is given the old inode number again.
 function folderIdentity(directory){try{const s=fs.statSync(directory);return [s.dev,s.ino,s.birthtimeMs].join(':');}catch{return '';}}
@@ -2584,7 +2588,7 @@ function observeFiles(paths) {
         if(hits.length){
           // The native's own turn record is read at once; the rest waits for the projection.
           if(turnRecord&&(changed===turnRecord||!name))readTurnRecord();
-          queueProjection(!!name&&(folder(hits)||onlyTimes(changed)&&TIMES_PAUSE));
+          queueProjection(!!name&&(folder(hits)||unhurried(changed)&&TIMES_PAUSE));
         }
       });
       // Only a folder watched whole stays as failed (its slow, once-a-second remake). A file target's
