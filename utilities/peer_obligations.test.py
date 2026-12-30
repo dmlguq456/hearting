@@ -2549,21 +2549,6 @@ class ObligationStoreTest(unittest.TestCase):
                 self.assertEqual(pending.read(self.jobs.parent, "sid-notice",
                                               record["delivery_id"])["state"], "pending")
 
-    def test_old_duties_yield_to_a_notice_accepted_mid_pass(self):
-        """Each old non-notice duty is followed by the runner's new-notice check."""
-        order = []
-        checker = mock.Mock()
-        checker.advance.side_effect = lambda duty, _store: order.append(duty["id"])
-        store = mock.Mock()
-        store.get.return_value = None
-        duties = [{"id": f"steward-check-{index}", "state": "pending",
-                   "intent": {"kind": "steward-check"}} for index in range(3)]
-        with mock.patch.object(peer_steward, "_steward_check_module", return_value=checker):
-            peer_steward._reconcile_obligations(
-                store, duties, between_duties=lambda: order.append("notice-check"))
-        self.assertEqual(order, ["steward-check-0", "notice-check", "steward-check-1",
-                                 "notice-check", "steward-check-2", "notice-check"])
-
     def test_gone_recipient_terminal_backlog_does_not_starve_a_fresh_notice(self):
         """2026-11-11: terminal notices for gone sessions held a question answer forever.
 
@@ -3012,6 +2997,7 @@ class ObligationStoreTest(unittest.TestCase):
                          mock.patch.object(peer_steward.peer_message, "_read_pending",
                                            side_effect=read_transfer), \
                          mock.patch.object(peer_steward, "_schedule_message_obligation") as schedule, \
+                         mock.patch.object(peer_steward, "_offer_to_window") as offer, \
                          mock.patch.object(peer_steward, "cmd_prompt", side_effect=courier):
                         for _pass in range(3):
                             current = store.list(kinds={"session-notice"})
@@ -3047,6 +3033,9 @@ class ObligationStoreTest(unittest.TestCase):
                     if case in {"queued", "unverified", "pending"}:
                         # Read once on each pass and never sent (12-11: tried, not skipped).
                         self.assertEqual(transfer_reads, [transfer_ref] * 3)
+                    # An unsent one is offered to its window again on each; a sent one never is.
+                    self.assertEqual([call.args[0] for call in offer.call_args_list],
+                                     [transfer_ref] * 3 if case == "pending" else [])
                     if case == "pending":
                         self.assertEqual(schedule.call_count, 3)
                     else:
