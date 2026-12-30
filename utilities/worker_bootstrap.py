@@ -787,7 +787,7 @@ def artifact_context_prompt(environ) -> str:
     return (f"- artifact_cycle_id: {values['AGENT_ARTIFACT_CYCLE_ID']}\n"
             f"- artifact_output_dir: {output}\n"
             f"{runtime_line}"
-            "- Resolve relative artifact paths beneath artifact_output_dir.\n")
+            "- Resolve relative artifact paths beneath artifact_output_dir; write links inside a document relative to that document.\n")
 
 
 class NodeScope(NamedTuple):
