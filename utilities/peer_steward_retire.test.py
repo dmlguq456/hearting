@@ -9730,6 +9730,23 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
         self.assertLess(time.monotonic() - began, 2.0)
         self.assertLessEqual(asked.call_count, 3)
 
+    def test_a_notice_whose_native_submission_is_not_settled_holds_back_no_other(self):
+        import dispatch_pending_delivery as pending
+        fenced, _duty = self.notice("run-notice", "submitted-before")
+        claim = pending.claim(self.tmp_root, "terminal-A", fenced["delivery_id"], claim_owner="another-courier",
+                              lease_seconds=30, require_generation_proof=False, jobs=self.jobs_path)
+        pending.prepare_submission_fence(
+            self.tmp_root, "terminal-A", fenced["delivery_id"], claim_owner="another-courier",
+            expected_identity=pending.submission_fence_identity(claim, "terminal-A"))
+        others = [self.notice("run-notice", "other-%d" % number)[0] for number in range(3)]
+        with self.transport("terminal-A") as native:
+            peer_steward._notice_round(self.store, {"runner_incarnation": "fixture"})
+        self.assertEqual(native.call_count, 1)
+        states = {record["delivery_id"]: pending.read(self.tmp_root, "terminal-A", record["delivery_id"])["state"]
+                  for record in (fenced, *others)}
+        self.assertEqual(states.pop(fenced["delivery_id"]), "claimed", "it is neither sent again nor let go")
+        self.assertEqual(set(states.values()), {"sent-ambiguous"})
+
     def test_a_notice_already_claimed_is_sent_when_the_runner_ends(self):
         import dispatch_recipient_receipt as receipts
         for number in range(2):

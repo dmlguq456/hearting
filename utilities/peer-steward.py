@@ -9306,7 +9306,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks,
                                 return
                         if pending.read_submission_fence(root, storage_sid, fresh["delivery_id"],
                                 expected_identity=pending.submission_fence_identity(fresh, item_sid)) is not None:
-                            return
+                            continue   # handed to a native queue once, never told whether it took it: only this one stays
                         # Only a verified still-pending transfer, one an earlier holder took and
                         # never answered, or a missed answer explains a sent-ambiguous preparation;
                         # native ambiguity stays held, and the rest of the batch goes.
