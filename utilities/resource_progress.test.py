@@ -824,6 +824,26 @@ class DeclaredResourceProgressTest(unittest.TestCase):
 
 
 class ExperimentObservationTest(unittest.TestCase):
+    def test_samples_kept_from_before_a_split_was_read_at_the_end_of_a_tag_still_count(self):
+        kept = [{"epoch": n, "unit": "step", "split": "", "format": "tfevents",
+                 "metrics": {"Loss/valid": 1 / n, "Loss/train": 9.0, "LR": 0.1}} for n in (1, 2, 4)]
+        fresh = [{"epoch": 5, "unit": "step", "split": "valid", "format": "tfevents", "metrics": {"Loss": 0.2}}]
+        self.assertIsNone(progress.metric_summary(kept)["latest"])
+        summary = progress.metric_summary(progress._merge_samples(kept, fresh))
+        self.assertEqual((summary["metric"], summary["latest"]["epoch"], summary["best"]["value"], summary["trend"]),
+                         ("Loss", 5, 0.2, "개선"))
+        self.assertEqual(list(summary["latest_metrics"]), ["Loss"])
+
+    def test_the_stream_a_run_is_followed_by_stays_while_it_is_as_far(self):
+        def row(epoch, split, name):
+            return {"epoch": epoch, "unit": "step", "split": split, "format": "tfevents", "metrics": {name: 1.0}}
+
+        def stream(samples, followed=None):
+            return progress._progress_signal(None, samples, None, {}, None, 100, followed)["stream_id"]
+        samples, rate, loss = [row(7, "", "LR"), row(7, "valid", "Loss")], "tfevents|unknown|step|LR", "tfevents|valid|step|Loss"
+        self.assertEqual((stream(samples), stream(samples, rate), stream(samples, "gone")), (loss, rate, loss))
+        self.assertEqual(stream([*samples, row(8, "valid", "Loss")], rate), loss)   # it stopped before the run did
+
     def test_first_selected_population_drops_unbound_unknown_accumulation(self):
         previous = {"admission_counts": {"admitted": 0, "denied": 0, "unknown": 223},
             "admission_generation": None, "admission_from_at": 10,
