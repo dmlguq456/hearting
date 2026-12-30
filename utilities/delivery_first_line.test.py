@@ -28,6 +28,7 @@ import dispatch_terminal_commit as terminal  # noqa: E402
 import notice_text  # noqa: E402
 import peer_steward_native  # noqa: E402
 import session_notice  # noqa: E402
+import session_tidy  # noqa: E402
 import work_intent  # noqa: E402
 from route_identity import route_hash, route_id_from_hash  # noqa: E402
 
@@ -423,8 +424,14 @@ class ThePersonsWordsStayTheirs(Base):
                         *(sweep.delivery_context(self.batch(one)) for one in (record, check, waiting))]
             for whole in (*sent, *map(notice_text.under_first_line, sent)):
                 for count in (1, 2):
-                    typed = "\n".join([*whole.split("\n")[:count], "이거 무슨 알림이야? 하던 일은 멈춰 줘."])
+                    asked = "이거 무슨 알림이야? 하던 일은 멈춰 줘."
+                    typed = "\n".join([*whole.split("\n")[:count], asked])
                     with self.subTest(lang=lang, count=count, quoted=whole[:50]):
+                        # The one line a panel keeps of it is what was asked, however it stands under the quotation.
+                        for under, shown in ((typed, asked), (typed.replace(asked, "\n" + asked + "\n둘째 줄"), asked)):
+                            self.assertEqual(session_tidy.prompt_first_line(under), shown)
+                        self.assertEqual(session_tidy.prompt_first_line(whole + "\n" + "HEARTING_RECEIPT_V1 delivery-1 " + "a" * 64),
+                                         session_tidy.prompt_first_line(whole.split("\n")[0], received=True))
                         self.assertEqual(work_intent._human_text(typed), typed)
                         self.assertTrue(goal_line.own_words(typed))          # (cut to its own length)
                         self.assertTrue(prompt_recall_query.typed_by_person(typed))
