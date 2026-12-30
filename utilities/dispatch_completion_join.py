@@ -135,6 +135,7 @@ from codex_dispatch_terminal import (  # noqa: E402
     _escape_and_bound,
 )
 from dispatch_degradation import record_degradation  # noqa: E402
+from review_source_subject import settlement_reads  # noqa: E402
 from dispatch_attempt_policy import (  # noqa: E402
     SAME_PROVIDER_REFUSAL, content_refusal, provider_failure_kind, readable_result,
 )
@@ -607,12 +608,13 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str, *,
         if row.metadata.get("workflow_completion") == "runtime-v1":
             from dispatch_terminal_commit import settle_owner_completion
             refused = ""
-            if owner_delivery_admission(jobs, row.status, row.metadata) == "blocked":
-                refused = "admission-blocked"
-            else:
-                settlement = settle_owner_completion(jobs, row.status, row.metadata)
-                if settlement is not None and settlement.result != "completed":
-                    refused = f"settlement-{settlement.result}:{settlement.reason}"
+            with settlement_reads():
+                if owner_delivery_admission(jobs, row.status, row.metadata) == "blocked":
+                    refused = "admission-blocked"
+                else:
+                    settlement = settle_owner_completion(jobs, row.status, row.metadata)
+                    if settlement is not None and settlement.result != "completed":
+                        refused = f"settlement-{settlement.result}:{settlement.reason}"
             if refused:
                 return materialize_pending_delivery(
                     jobs, row.raw.split("\t"), refused=refused, on_reason=on_reason,
@@ -761,36 +763,37 @@ def ensure_completion_record(jobs: Path, attempt_id: str, memo: dict, *,
     """
 
     now = time.monotonic() if now is None else now
-    try:
-        row = current_attempt_row(jobs, attempt_id)
-        if row is None:
-            return RecordOutcome(None, "row-missing", True)
-        metadata = row.metadata
-        if row.status != "done":
-            return RecordOutcome(None, "not-closed", True)
-        if metadata.get("delivery_intent") != "1":
-            return RecordOutcome(None, "no-intent", False)
-        if unpersistable_recipient_kind(metadata):
-            return RecordOutcome(None, "recipient-kind-unknown", False)
-        root = jobs.resolve(strict=False).parent
-        if not materialize_backstop_due(root, metadata.get("parent_sid"),
-                                        metadata.get("delivery_id")):
-            record_file = pending_delivery.record_path(
-                root, metadata["parent_sid"], metadata["delivery_id"])
-            if record_file.is_file():
-                return RecordOutcome(record_file, "record-present", False)
-            return RecordOutcome(None, "record-retired", False)
-        admission = owner_delivery_admission(jobs, row.status, metadata)
-    except (JoinContractError, pending_delivery.PendingDeliveryError, OSError,
-            ImportError, ValueError) as exc:
-        return RecordOutcome(None, f"unreadable:{type(exc).__name__}", True)
-    changed = memo.get("admission") != admission
-    memo["admission"] = admission
-    if not changed and now < memo.get("next_at", 0.0):
-        return RecordOutcome(None, memo.get("reason", "waiting"), True)
-    reasons: list[str] = []
-    path = materialize_after_terminal_close(
-        jobs, attempt_id, on_reason=reasons.append, previous_reason=memo.get("logged"))
+    with settlement_reads():   # the admission asked here and the settlement it may start are one
+        try:
+            row = current_attempt_row(jobs, attempt_id)
+            if row is None:
+                return RecordOutcome(None, "row-missing", True)
+            metadata = row.metadata
+            if row.status != "done":
+                return RecordOutcome(None, "not-closed", True)
+            if metadata.get("delivery_intent") != "1":
+                return RecordOutcome(None, "no-intent", False)
+            if unpersistable_recipient_kind(metadata):
+                return RecordOutcome(None, "recipient-kind-unknown", False)
+            root = jobs.resolve(strict=False).parent
+            if not materialize_backstop_due(root, metadata.get("parent_sid"),
+                                            metadata.get("delivery_id")):
+                record_file = pending_delivery.record_path(
+                    root, metadata["parent_sid"], metadata["delivery_id"])
+                if record_file.is_file():
+                    return RecordOutcome(record_file, "record-present", False)
+                return RecordOutcome(None, "record-retired", False)
+            admission = owner_delivery_admission(jobs, row.status, metadata)
+        except (JoinContractError, pending_delivery.PendingDeliveryError, OSError,
+                ImportError, ValueError) as exc:
+            return RecordOutcome(None, f"unreadable:{type(exc).__name__}", True)
+        changed = memo.get("admission") != admission
+        memo["admission"] = admission
+        if not changed and now < memo.get("next_at", 0.0):
+            return RecordOutcome(None, memo.get("reason", "waiting"), True)
+        reasons: list[str] = []
+        path = materialize_after_terminal_close(
+            jobs, attempt_id, on_reason=reasons.append, previous_reason=memo.get("logged"))
     if path is not None:
         memo.clear()
         return RecordOutcome(path, "created", False)
