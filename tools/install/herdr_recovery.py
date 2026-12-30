@@ -1602,7 +1602,7 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
                 result["record"] = publish_record_for(verified, manifest_digest, f"{identity}/{endpoint}/{gen}", env, mem_cli,
                                                       now=when)
                 cs = {**cs, "published_digest": cs["full_digest"], "published_generation": gen,
-                      "published_at": _iso(when), "pending_since": None}
+                      "published_to": "slot", "published_at": _iso(when), "pending_since": None}
                 _cadence_save(ns, cs)
             except RecoveryError as exc:
                 result.update(_unpublished(exc, cadence))
@@ -1626,7 +1626,9 @@ def _plan_cadence(cs, latest, digest, fingerprint, saved_at, when, policy, publi
     """Decide one tick: ``unchanged`` | ``deferred-burst`` | ``record`` (layout/mapping only) | ``full``."""
     layout_changed = publish_record and digest != cs.get("published_digest")
     # A record whose pointer trails the newest generation (its publication failed once) is republished at once.
-    pointer_behind = publish_record and latest is not None and cs.get("published_generation") != latest[0]
+    # ... and so is one last written as a memory record by an earlier release, so that a reboot finds it kept.
+    pointer_behind = publish_record and latest is not None and (cs.get("published_generation") != latest[0]
+                                                                or cs.get("published_to") != "slot")
     interval = dt.timedelta(minutes=policy["transcript_interval_minutes"])
     first = latest is None
     stale_cs = cs.get("full_generation") != (latest[0] if latest else None)
@@ -1677,8 +1679,8 @@ def _light_record(ns, cs, latest, state, mapping_now, digest, saved_at, source, 
     except RecoveryError as exc:
         result.update(_unpublished(exc, True), ages=_ages(cs, latest, when))
         return result                              # nothing advanced: the last record stays, the next tick retries
-    cs = {**cs, "published_digest": digest, "published_generation": name, "published_at": _iso(when),
-          "pending_since": None, "checked_at": _iso(when)}
+    cs = {**cs, "published_digest": digest, "published_generation": name, "published_to": "slot",
+          "published_at": _iso(when), "pending_since": None, "checked_at": _iso(when)}
     _cadence_save(ns, cs)
     result.update(status="record-published", exit=0, ages=_ages(cs, latest, when))
     return result
@@ -1844,16 +1846,23 @@ def _mem(args, env, mem_cli, timeout=120):
                               env={**env, "MEM_EXCHANGE_SCOPE": "1"}, cwd=cwd, stdin=subprocess.DEVNULL)
 
 
+def _boot_marker() -> str:
+    """This kernel boot's id, kept beside the record so that the last record of an earlier boot is not overwritten."""
+    return _utility("resource_run_registry").boot_identity().get("boot_id", "")
+
+
 def publish_record_for(doc, digest, pointer, env, mem_cli=None, now=None) -> dict:
-    """Write the source-keyed record into the memory exchange. Called only after the generation verified."""
+    """Write the source's record to its overwritten place in the memory store, from where the exchange carries it
+    to the other servers. Called only after the generation verified."""
     body = build_record(doc, digest, pointer).decode("utf-8")
     key = f"herdr-recovery:{doc['producer']['identity']}:{doc['source']['endpoint']}"
     try:
-        done = _mem(["add", "durable", RECORD_TYPE, body, "--scope", "global", "--source", key,
-                     "--headline", f"herdr recovery {doc['producer']['identity']}"], env, mem_cli)
+        done = _mem(["recovery-records", "--put", body, "--boot", _boot_marker()], env, mem_cli)
     except (OSError, subprocess.SubprocessError) as exc:
         raise RecoveryError("record-publish-failed", "memory command did not run") from exc
     if done.returncode != 0:
+        if done.returncode == 2 and ("unrecognized arguments" in (done.stderr or "") or "invalid choice" in (done.stderr or "")):
+            raise RecoveryError("memory-tool-outdated", "the memory tool in use predates this recovery place; update Hearting there")
         if "database is locked" in (done.stderr or ""):
             raise RecoveryError("memory-busy", "another command is writing the memory store")
         raise RecoveryError("record-publish-failed", (done.stderr or done.stdout).strip().splitlines()[-1][:120]
@@ -1884,15 +1893,11 @@ def read_records(env, mem_cli=None) -> tuple[list[dict], str | None]:
     return rows, data.get("last_sync_applied_at")
 
 
-def discover(env, mem_cli=None, *, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, backup_root=None, now=None, fetch=False) -> dict:
-    """Group the local store's recovery records per source; newest valid wins, conflicts are reported.
-
-    ``fetch`` first runs the explicit remote fetch (phase c); its outcome is reported and a failure falls
-    back to what this store already holds."""
-    when = _now(now)
-    fetched = fetch_remote(env, mem_cli) if fetch else {"status": "fetch-skipped"}
-    rows, applied = read_records(env, mem_cli)
+def _source_records(rows: list[dict]) -> tuple[dict, dict, list]:
+    """The rows of `recovery-records` per source: ``({source: [(record, row)]}, newest first;
+    {source: [records of earlier boots]}, newest first; problems)``."""
     by_source: dict[str, list] = {}
+    earlier: dict[str, dict] = {}
     problems = []
     for row in rows:
         try:
@@ -1902,6 +1907,44 @@ def discover(env, mem_cli=None, *, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, back
             by_source.setdefault(doc["source"], []).append((doc, row))
         except RecoveryError as exc:
             problems.append({"id": row.get("id"), "status": exc.code, "detail": exc.detail})
+            continue
+        for body in row.get("earlier") or ():
+            try:
+                old = validate_record(body)
+                if old["source"] != doc["source"]:
+                    raise RecoveryError("record-malformed", "earlier record of another source")
+                earlier.setdefault(doc["source"], {})[body] = old
+            except RecoveryError as exc:
+                problems.append({"id": row.get("id"), "status": exc.code, "detail": exc.detail})
+    order = lambda doc: (doc["captured_at"], doc["generation"])  # noqa: E731
+    for items in by_source.values():
+        items.sort(key=lambda p: order(p[0]), reverse=True)
+    return by_source, {name: sorted(docs.values(), key=order, reverse=True) for name, docs in earlier.items()}, problems
+
+
+def _conversations(doc: dict) -> int:
+    return sum(1 for e in doc["mapping"] if e["status"] == "resume-eligible")
+
+
+def _pointer_state(root: Path | None, root_note, pointer: dict) -> dict:
+    if root is None:
+        return {"status": "bundle-unavailable", "reason": root_note}
+    try:
+        digest = _sha(read_stable(root / pointer["store"] / "manifest.json", STATE_MAX_BYTES)[0])
+    except RecoveryError:
+        return {"status": "bundle-unavailable", "reason": "generation-not-found"}
+    return {"status": "bundle-reachable" if digest == pointer["manifest_sha256"] else "bundle-mismatch"}
+
+
+def discover(env, mem_cli=None, *, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, backup_root=None, now=None, fetch=False) -> dict:
+    """Group the local store's recovery records per source; newest valid wins, conflicts are reported.
+
+    ``fetch`` first runs the explicit remote fetch (phase c); its outcome is reported and a failure falls
+    back to what this store already holds."""
+    when = _now(now)
+    fetched = fetch_remote(env, mem_cli) if fetch else {"status": "fetch-skipped"}
+    rows, applied = read_records(env, mem_cli)
+    by_source, earlier, problems = _source_records(rows)
     try:
         root = resolve_backup_root(backup_root, env)
         root_note = None
@@ -1909,19 +1952,8 @@ def discover(env, mem_cli=None, *, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, back
         root, root_note = None, exc.code
     sources = []
     for name, items in sorted(by_source.items()):
-        items.sort(key=lambda p: (p[0]["captured_at"], p[0]["generation"]), reverse=True)
         doc, row = items[0]
         age = (when - _parse_iso(doc["captured_at"])).total_seconds() / 60
-        pointer, state = doc["pointer"], None
-        if root is None:
-            state = {"status": "bundle-unavailable", "reason": root_note}
-        else:
-            manifest = root / pointer["store"] / "manifest.json"
-            try:
-                digest = _sha(read_stable(manifest, STATE_MAX_BYTES)[0])
-                state = {"status": "bundle-reachable" if digest == pointer["manifest_sha256"] else "bundle-mismatch"}
-            except RecoveryError:
-                state = {"status": "bundle-unavailable", "reason": "generation-not-found"}
         sources.append({"source": name, "generation": doc["generation"], "captured_at": doc["captured_at"],
                         "age_minutes": round(age, 1), "saved_age_minutes": round(age, 1),
                         "transcript_saved_at": doc["transcript_saved_at"],
@@ -1929,10 +1961,14 @@ def discover(env, mem_cli=None, *, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, back
                         "remote": _remote_view(row, when),
                         "remote_confirmed_age_minutes": _remote_view(row, when)["remote_confirmed_age_minutes"],
                         "stale": age > max_age_minutes, "complete": doc["complete"],
-                        "store_updated": row.get("store_updated"), "pointer": state,
+                        "store_updated": row.get("store_updated"), "pointer": _pointer_state(root, root_note, doc["pointer"]),
                         "conflict": len(items) > 1, "record_id": row.get("id"),
-                        "summary": {"agent_panes": len(doc["mapping"]),
-                                    "resume_eligible": sum(1 for e in doc["mapping"] if e["status"] == "resume-eligible")}})
+                        "summary": {"agent_panes": len(doc["mapping"]), "resume_eligible": _conversations(doc)},
+                        "earlier": [{"generation": old["generation"], "captured_at": old["captured_at"],
+                                     "panes": summarize(old)["panes"], "agent_panes": len(old["mapping"]),
+                                     "resume_eligible": _conversations(old),
+                                     "pointer": _pointer_state(root, root_note, old["pointer"])}
+                                    for old in earlier.get(name, [])]})
     return {"sources": sources, "problems": problems, "last_sync_applied_at": applied, "fetch": fetched,
             "backup_path": str(root) if root else None, "backup_root_status": root_note or "ok"}
 
@@ -2081,7 +2117,7 @@ def _live_ids(env) -> set[tuple[str, str]]:
     return out
 
 
-def _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=False):
+def _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=False, generation=None):
     """Unified restore source: ``{state, mapping, origin, bundle_dir, unavailable_reason, ...}``."""
     if bundle:
         _assert_trusted_location(Path(bundle))
@@ -2097,21 +2133,32 @@ def _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=False):
         if found["problems"]:
             raise RecoveryError("record-malformed", f"{len(found['problems'])} record(s) failed validation")
         raise _unavailable("record-missing", f"no recovery record for {record!r} in this memory store (has it synced?)")
-    rows, _ = read_records(env, mem_cli)
-    candidates = []
-    for row in rows:
-        try:
-            doc = validate_record(row["body"])
-        except RecoveryError:
-            continue
-        if doc["source"] == wanted[0]["source"]:
-            candidates.append(doc)
-    doc = max(candidates, key=lambda d: (d["captured_at"], d["generation"]))
+    by_source, earlier, _ = _source_records(read_records(env, mem_cli)[0])
+    doc = by_source[wanted[0]["source"]][0][0]
+    kept = earlier.get(wanted[0]["source"], [])
+    findings = []
+    if generation:
+        # An earlier boot's record is what the name is for; several can point at one generation (a save that wrote
+        # the layout alone), and then the one with the most conversations is meant.
+        named = [old for old in kept if old["generation"] == generation]
+        if named:
+            doc = max(named, key=_conversations)
+        elif doc["generation"] != generation:
+            raise _unavailable("record-generation-missing", f"no record of {wanted[0]['source']!r} names {generation!r} "
+                               "(`recovery list` shows the ones kept)")
+    elif kept and _conversations(best := max(kept, key=_conversations)) > _conversations(doc):
+        findings.append({"code": "earlier-boot-has-more-conversations", "detail":
+                         f"{best['generation']} holds {_conversations(best)} resumable conversations, the newest record "
+                         f"{_conversations(doc)}: `hearting session recovery restore --record {wanted[0]['source']} "
+                         f"--generation {best['generation']} --into NEW_ROOT`"})
     bundle_dir, reason, workflow = None, None, {"status": "not-captured", "reason": "bundle-unavailable"}
     held = {"mapping": doc["mapping"], "members": {}, "damaged": []}
-    state = wanted[0]["pointer"]
+    try:
+        root, root_note = resolve_backup_root(backup_root, env), None
+    except RecoveryError as exc:
+        root, root_note = None, exc.code
+    state = _pointer_state(root, root_note, doc["pointer"])
     if state["status"] == "bundle-reachable":
-        root = resolve_backup_root(backup_root, env)
         try:
             damaged = {}
             manifest, digest = verify_bundle(root / doc["pointer"]["store"], full=True, damaged=damaged)
@@ -2127,7 +2174,7 @@ def _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=False):
     return {"origin": "record", "doc": doc, "state": doc["state"], **held,
             "bundle_dir": bundle_dir, "reason": reason, "generation": doc["generation"],
             "backup_path": str(bundle_dir) if bundle_dir else None, "source": doc["source"], "workflow": workflow,
-            "fetch": found.get("fetch")}
+            "fetch": found.get("fetch"), "findings": findings}
 
 
 def _usable(mapping: list[dict], manifest: dict, damaged: dict) -> dict:
@@ -2160,10 +2207,12 @@ def _join_payloads(record_mapping: list[dict], bundle_mapping: list[dict]) -> li
 
 
 def restore(*, into, bundle=None, record=None, apply=False, enable_native_resume=False, source_fenced=False,
-            backup_root=None, env=None, now=None, mem_cli=None, fetch=False) -> dict:
+            backup_root=None, env=None, now=None, mem_cli=None, fetch=False, generation=None) -> dict:
     env = dict(os.environ if env is None else env)
     if bool(bundle) == bool(record):
         raise RecoveryError("usage", "pass exactly one of --bundle or --record", exit_code=64)
+    if generation and not record:
+        raise RecoveryError("usage", "--generation picks a record of --record", exit_code=64)
     if enable_native_resume != source_fenced:
         raise RecoveryError("usage", "--enable-native-resume and --source-fenced go together: the first turns on "
                             "Herdr's native resume, the second says the source host is stopped, so all that ran there "
@@ -2171,11 +2220,12 @@ def restore(*, into, bundle=None, record=None, apply=False, enable_native_resume
                             exit_code=64)
     if enable_native_resume and not apply:
         raise RecoveryError("usage", "--enable-native-resume only applies with --apply", exit_code=64)
-    view = _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=fetch)
+    view = _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=fetch, generation=generation)
     into = Path(into)
     extra = ([Path(view["backup_path"])] if view["backup_path"] else []) + [*native_roots(env).values(), state_root(env)]
     _guard_target(into, env, extra)
     plan = _plan(view, env, enable_native_resume)
+    plan["findings"] += view.get("findings", [])
     result = {"status": "dry-run" if not apply else "staged", "exit": 0, "origin": view["origin"],
               "source": view["source"], "generation": view["generation"], "backup_path": view["backup_path"],
               "runtime_path": str(into), "native_resume": bool(enable_native_resume), "panes": plan["panes"],
@@ -2399,6 +2449,8 @@ def add_parsers(session_sub, parser_class) -> None:
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--bundle", help="Generation directory in the restricted store")
     group.add_argument("--record", help="Source from `recovery list` (identity/endpoint)")
+    p.add_argument("--generation", help="With --record: restore an earlier boot's record, by the generation name "
+                                        "`recovery list` shows (default: the newest record)")
     p.add_argument("--into", required=True, help="New root to build; it must not exist")
     p.add_argument("--backup-root")
     p.add_argument("--fetch", action=argparse.BooleanOptionalAction, default=True,
@@ -2469,7 +2521,8 @@ def run(args) -> dict:
         else:
             result = restore(into=args.into, bundle=args.bundle, record=args.record, apply=args.apply,
                              enable_native_resume=args.enable_native_resume, source_fenced=args.source_fenced,
-                             backup_root=args.backup_root, env=env, fetch=bool(args.record) and args.fetch)
+                             backup_root=args.backup_root, env=env, fetch=bool(args.record) and args.fetch,
+                             generation=args.generation)
         if noticed:
             result["layout_only_agents"] = layout_only
     except RecoveryError as exc:
@@ -2495,6 +2548,10 @@ def render_lines(cmd: str, r: dict) -> list[str]:
                          f"{s['summary']['resume_eligible']}/{s['summary']['agent_panes']}; "
                          f"store {s['pointer']['status']}{' (conflicting records)' if s['conflict'] else ''}")
             lines.append(f"    transcript_saved_age {s['transcript_saved_age_minutes']} min; {_remote_line(s['remote'])}")
+            for old in s.get("earlier", []):
+                lines.append(f"    earlier boot: {old['generation']}  captured {old['captured_at']}; panes {old['panes']}, "
+                             f"with conversations {old['resume_eligible']}/{old['agent_panes']}; "
+                             f"store {old['pointer']['status']}")
         for p in r.get("problems", []):
             lines.append(f"  record {p['id']}: {p['status']} {p['detail']}")
         if r.get("last_sync_applied_at"):

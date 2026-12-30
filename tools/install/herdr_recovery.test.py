@@ -1551,7 +1551,7 @@ class MemoryExchangeTests(ExchangeFixture):
         self.assertFalse(listed["stale"])
         self.assertIn("age_minutes", listed)
         self.assertIsNotNone(listed["store_updated"])
-        self.assertIsNotNone(found["last_sync_applied_at"])
+        self.assertIsInstance(listed["remote"]["fetched_age_minutes"], float)    # it arrived through the exchange
         # Dry run and apply from the record alone: layout and mapping are exact, conversations are unavailable.
         into = self.host_b["base"] / "rc1"
         dry = rec.restore(into=into, record="host-a/default", env=env_b)
@@ -1764,40 +1764,48 @@ class CadenceTests(ExchangeFixture):
     def mapping_ids(self, record):
         return sorted(e["native_id"] for e in record["mapping"] if e["native_id"])
 
+    def written(self):
+        """When the held record was captured: every write moves it."""
+        return self.stored_record()["captured_at"]
+
     # -- record cadence --------------------------------------------------------------
 
     def test_unchanged_writes_nothing_and_a_changed_layout_or_mapping_writes_exactly_once(self):
         self.edit(lambda st: None)
         first = self.tick(0)
         self.assertEqual((first["mode"], first["status"], first["record"]["status"]), ("full", "partial", "published"))
-        ops, gens = self.ops(), self.gens()
+        ops, gens, wrote = self.ops(), self.gens(), self.written()
         self.assertEqual(len(gens), 1)
         for at in (60, 120):
             idle = self.tick(at)
             self.assertEqual((idle["status"], idle["exit"]), ("unchanged", 0))
             self.assertIsNone(idle["record"])
-        self.assertEqual((self.ops(), self.gens()), (ops, gens))
+        self.assertEqual((self.ops(), self.gens(), self.written()), (ops, gens, wrote))
         # A changed native mapping: one write, no new generation.
         new_id = "44444444-4444-4444-8444-444444444444"
         self.edit(lambda st: st["workspaces"][0]["tabs"][0]["panes"]["3"].update(
             agent_session={"agent": "codex", "kind": "id", "source": "herdr:codex", "value": new_id}))
         moved = self.tick(180)
         self.assertEqual((moved["mode"], moved["status"], moved["record"]["status"]), ("record", "record-published", "published"))
-        self.assertEqual((self.ops(), self.gens()), (ops + 1, gens))
+        self.assertEqual((self.ops(), self.gens()), (ops, gens))
+        self.assertGreater(self.written(), wrote)
         self.assertIn(new_id, self.mapping_ids(self.stored_record()))
+        wrote = self.written()
         self.assertEqual(self.tick(240)["status"], "unchanged")
+        self.assertEqual(self.written(), wrote)
         # A changed layout: one more write.
         self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=0.7))
         self.assertEqual(self.tick(300)["status"], "record-published")
-        self.assertEqual((self.ops(), self.gens()), (ops + 2, gens))
+        self.assertGreater(self.written(), wrote)
         self.assertEqual(self.stored_record()["state"]["workspaces"][0]["tabs"][0]["layout"]["Split"]["ratio"], 0.7)
+        wrote = self.written()
         self.assertEqual(self.tick(360)["status"], "unchanged")
-        self.assertEqual(self.ops(), ops + 2)
+        self.assertEqual((self.written(), self.ops(), self.gens()), (wrote, ops, gens))
 
     def test_a_burst_is_deferred_then_written_once_and_max_deferral_is_honored(self):
         self.edit(lambda st: None)
         self.tick(0)
-        ops = self.ops()
+        ops, wrote = self.ops(), self.written()
         base = 1000
         ratios = iter([0.31, 0.32, 0.33, 0.34])
         # Changes keep arriving: each tick sees a fresh mtime inside the coalesce window.
@@ -1806,21 +1814,22 @@ class CadenceTests(ExchangeFixture):
             burst = self.tick(base + at + 2)
             self.assertEqual((burst["status"], burst["exit"], burst["mode"]), ("deferred-burst", 0, "deferred-burst"))
             self.assertIn("coalesce 30s", burst["detail"])
-        self.assertEqual(self.ops(), ops)
+        self.assertEqual(self.written(), wrote)
         self.assertEqual(self.stored_record()["state"]["workspaces"][0]["tabs"][0]["layout"]["Split"]["ratio"], 0.4)
         settled = self.tick(base + 20 + 31)                 # quiet for longer than the window: the burst is one write
         self.assertEqual(settled["status"], "record-published")
-        self.assertEqual(self.ops(), ops + 1)
+        self.assertGreater(self.written(), wrote)
         self.assertEqual(self.stored_record()["state"]["workspaces"][0]["tabs"][0]["layout"]["Split"]["ratio"], 0.33)
         # A change that never settles is written once the maximum deferral is reached.
-        ops = self.ops()
+        wrote = self.written()
         results = []
         for at in (0, 20, 40, 60, 80, 100):
             self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=0.5 + at / 1000),
                       mtime_at=3000 + at)
             results.append(self.tick(3000 + at + 1, max_defer_seconds=90, transcript_interval_minutes=1000)["status"])
         self.assertEqual(results, ["deferred-burst"] * 5 + ["record-published"])      # written at the bound, not when quiet
-        self.assertEqual(self.ops(), ops + 1)
+        self.assertGreater(self.written(), wrote)
+        self.assertEqual(self.ops(), ops)
 
     def test_full_generation_cadence_is_independent_and_reports_coverage(self):
         self.without_opencode()
@@ -2010,7 +2019,8 @@ class CadenceTests(ExchangeFixture):
         src.write_bytes(saved)
         os.utime(src, ((self.t0 - dt.timedelta(seconds=600)).timestamp(),) * 2)
         retry = self.tick(60)
-        self.assertEqual((retry["status"], self.ops()), ("record-published", ops + 1))
+        self.assertEqual((retry["status"], self.ops()), ("record-published", ops))
+        self.assertEqual(self.stored_record()["state"]["workspaces"][0]["tabs"][0]["layout"]["Split"]["ratio"], 0.55)
         # full mode where the record fails after the generation verified: the generation stays, the old record stays,
         # and the next tick publishes it as a record that points at the newer generation.
         good_record, ops = self.mem("a", "recovery-records").stdout, self.ops()
@@ -2021,7 +2031,7 @@ class CadenceTests(ExchangeFixture):
         self.assertEqual((half["mode"], half["status"], len(self.gens())), ("full", "record-publish-failed", 2))
         self.assertEqual(self.mem("a", "recovery-records").stdout, good_record)
         healed = self.tick(40 * 60 + 60)
-        self.assertEqual((healed["status"], self.ops()), ("record-published", ops + 1))
+        self.assertEqual((healed["status"], self.ops()), ("record-published", ops))
         self.assertEqual(self.stored_record()["generation"], self.gens()[-1].name)
 
     def test_a_store_another_command_is_writing_defers_the_scheduled_record_and_lasting_that_way_goes_stale(self):
@@ -2049,7 +2059,8 @@ class CadenceTests(ExchangeFixture):
         self.assertEqual((by_hand["status"], by_hand["exit"], by_hand["record"]["status"]),
                          ("record-publish-failed", 1, "memory-busy"))
         writer.execute("ROLLBACK")
-        self.assertEqual((self.tick(13 * 60)["status"], self.ops()), ("record-published", ops + 1))
+        self.assertEqual((self.tick(13 * 60)["status"], self.ops()), ("record-published", ops))
+        self.assertNotEqual(self.mem("a", "recovery-records").stdout, good_record)
 
     def test_scheduled_commands_leave_the_failed_upload_notice_for_a_person(self):
         """The notice is said once, on the stderr of a memory command; nobody sees that of the commands run here."""
@@ -2107,6 +2118,290 @@ class CadenceTests(ExchangeFixture):
                               env=dict(host_env, HEARTING_RECOVERY_COALESCE_SECONDS="soon"), text=True, capture_output=True,
                               timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(done.returncode, 64, done.stdout + done.stderr)
+
+
+class RecoveryPlaceTests(ExchangeFixture):
+    """The record's own overwritten place on the exchange: what a reboot must not cost, mixed releases, no growth."""
+
+    REF = "refs/heads/memory-v2-recovery/"
+
+    def setUp(self):
+        super().setUp()
+        self.t0 = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+
+    tick = CadenceTests.tick
+    edit = CadenceTests.edit
+    without_opencode = CadenceTests.without_opencode
+    ops = CadenceTests.ops
+
+    def boot(self, name):
+        registry = rec._utility("resource_run_registry")
+        identity = {"boot_id": name, "boot_host": "0" * 32 + ":host-a"} if name else {}
+        return mock.patch.object(registry, "boot_identity", return_value=identity)
+
+    def bare(self, label):
+        """What Herdr holds just after a reboot: one shell, no agent window."""
+        cwd = str(self.cwd)
+        state = {"version": 3, "active": 0, "selected": 0, "agent_panel_scope": "AllWorkspaces", "sidebar_width": 32,
+                 "sidebar_section_split": 0.5, "collapsed_space_keys": [],
+                 "workspaces": [{"id": "w-new", "custom_name": label, "identity_cwd": cwd, "active_tab": 0,
+                                 "tabs": [{"custom_name": None, "zoomed": False, "focused": 1, "root_pane": 1,
+                                           "layout": pane_node(1), "panes": {"1": {"cwd": cwd}}}]}]}
+        self.edit(lambda st: (st.clear(), st.update(state)))
+
+    def reader(self):
+        env = self.with_store(self.host_b, "b", remote=True)
+        env["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)
+        return env
+
+    def listed(self, env=None, **kw):
+        return rec.discover(env or self.reader(), **kw)["sources"][0]
+
+    def staged(self, into):
+        state, mapping, _ = rec.normalize_state(json.loads((into / "xdg-config" / "herdr" / "session.json").read_text()))
+        return state, mapping
+
+    def test_the_records_of_earlier_boots_stay_selectable_across_two_reboots(self):
+        self.without_opencode()
+        with self.boot("boot-a"):
+            first = self.tick(0)
+            self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=0.6))
+            self.assertEqual(self.tick(30)["status"], "record-published")          # same boot: nothing is kept beside
+        before = self.manifest(first["backup_path"])
+        layout_a, _ = rec.normalize_state(self.state)[:2]
+        self.sync("a", "b")
+        self.assertEqual(self.listed()["earlier"], [])
+        for boot, at in (("boot-b", 60), ("boot-c", 180)):
+            with self.boot(boot):
+                for offset in (0, 60):
+                    self.bare(f"{boot}-{offset}")
+                    self.assertEqual(self.tick(at + offset)["record"]["status"], "published")
+        self.sync("a", "b")
+        source = self.listed()
+        self.assertEqual((source["summary"]["agent_panes"], source["conflict"]), (0, False))
+        self.assertEqual([(old["generation"], old["agent_panes"], old["resume_eligible"], old["pointer"]["status"])
+                          for old in source["earlier"]],
+                         [(first["generation"], 0, 0, "bundle-reachable"),
+                          (first["generation"], 3, 2, "bundle-reachable")])
+        lines = rec.render_lines("list", {**rec.discover(self.reader()), "status": "ok"})
+        self.assertIn(f"    earlier boot: {first['generation']}  captured {source['earlier'][1]['captured_at']}; panes 6, "
+                      "with conversations 2/3; store bundle-reachable", lines)
+        # The default is still the newest record; it says where the conversations are and does not switch by itself.
+        dry = rec.restore(into=self.host_b["base"] / "r0", record="host-a/default", env=self.reader())
+        self.assertEqual((dry["layout"]["agent_panes"], dry["panes"]), (0, []))
+        said = [f["detail"] for f in dry["findings"] if f["code"] == "earlier-boot-has-more-conversations"]
+        self.assertEqual(len(said), 1)
+        self.assertIn(f"--record host-a/default --generation {first['generation']}", said[0])
+        into = self.host_b["base"] / "r1"
+        old = rec.restore(into=into, record="host-a/default", generation=first["generation"], apply=True, env=self.reader())
+        state, mapping = self.staged(into)
+        self.assertEqual(state, layout_a)
+        self.assertEqual(len(mapping), 3)
+        ready = {p["native_id"]: p["payload"] for p in old["panes"]}
+        self.assertEqual(ready, {CLAUDE_ID: "ready", CODEX_ID: "ready", LOST_ID: "conversation-unavailable"})
+        self.assertIn(FINAL["codex"], next((into / "native" / "codex").rglob("*.jsonl")).read_text())
+        self.assertFalse([f for f in old["findings"] if f["code"] == "earlier-boot-has-more-conversations"])
+        self.assertEqual(before["generation"], old["generation"])
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            rec.restore(into=self.host_b["base"] / "r2", record="host-a/default", env=self.reader(),
+                        generation="gen-20000101T000000000000Z-0000")
+        self.assertEqual(ctx.exception.code, "record-generation-missing")
+        # A later full generation after the reboot changes nothing about the earlier ones.
+        with self.boot("boot-c"):
+            self.bare("boot-c-later")
+            later = self.tick(40 * 60)
+        self.assertNotEqual(later["generation"], first["generation"])
+        self.sync("a", "b")
+        self.assertEqual([old["resume_eligible"] for old in self.listed()["earlier"]], [0, 2])
+        # The public command, on the other server.
+        env = self.reader()
+        shown = subprocess.run([str(HARNESS), "session", "recovery", "restore", "--record", "host-a/default",
+                                "--generation", first["generation"], "--into", str(self.host_b["base"] / "vc"), "--json"],
+                               env=env, text=True, capture_output=True, timeout=180)
+        self.assertEqual(shown.returncode, 0, shown.stdout + shown.stderr)
+        self.assertEqual(json.loads(shown.stdout)["layout"]["agent_panes"], 3)
+        # An unreachable remote: the last received values, and it says so.
+        env["MEM_SYNC_REMOTE_URL"] = str(self.root / "no-such-remote.git")
+        down = rec.discover(env, fetch=True)
+        self.assertEqual((down["fetch"]["status"], down["fetch"]["fallback"]), ("fetch-failed", "local-state"))
+        self.assertEqual([old["resume_eligible"] for old in down["sources"][0]["earlier"]], [0, 2])
+        offline = rec.restore(into=self.host_b["base"] / "r3", record="host-a/default", generation=first["generation"],
+                              env=env, fetch=True)
+        self.assertEqual((offline["fetch"]["status"], {p["native_id"]: p["payload"] for p in offline["panes"]}),
+                         ("fetch-failed", ready))
+
+    def test_three_earlier_boots_are_kept_and_an_unknown_boot_adds_none(self):
+        self.without_opencode()
+        kept = lambda: [json.loads(body)["state"]["workspaces"][0]["custom_name"]  # noqa: E731
+                        for body in json.loads(self.mem("a", "recovery-records").stdout)["records"][0].get("earlier", [])]
+        for index, boot in enumerate(("b1", "b2", "b3", "b4", "b5")):
+            with self.boot(boot):
+                self.bare(boot)
+                self.tick(60 * index)
+        self.assertEqual(kept(), ["b4", "b3", "b2"])
+        with self.boot(""):
+            self.bare("unknown")
+            self.tick(600)
+        self.assertEqual(kept(), ["b4", "b3", "b2"])
+        with self.boot("b6"):
+            self.bare("b6")
+            self.tick(660)
+        self.assertEqual(kept(), ["b4", "b3", "b2"])          # what an unknown boot held is not a boot's last record
+
+    def test_the_newer_of_the_two_places_is_given_and_one_in_each_is_no_conflict(self):
+        self.without_opencode()
+        env = self.with_store(self.host, "a")
+        snap = rec.snapshot(backup_root=str(self.backup), env=env)
+        doc, digest = rec.verify_bundle(Path(snap["backup_path"]), full=True)
+        early, late = "2026-12-30T00:00:00.000000Z", "2026-12-30T01:00:00.000000Z"
+
+        def version(endpoint, captured):
+            made = copy.deepcopy(doc)
+            made["source"]["endpoint"], made["captured_at"] = endpoint, captured
+            return made, f"host-a/{endpoint}/{made['generation']}"
+
+        def earlier_release(endpoint, captured):
+            made, pointer = version(endpoint, captured)
+            self.mem("a", "add", "durable", rec.RECORD_TYPE, rec.build_record(made, digest, pointer).decode(), "--scope",
+                     "global", "--source", f"herdr-recovery:host-a:{endpoint}")
+
+        def this_release(endpoint, captured):
+            made, pointer = version(endpoint, captured)
+            ops = self.ops()
+            done = rec.publish_record_for(made, digest, pointer, env)
+            self.assertEqual((done["status"], self.ops()), ("published", ops))
+
+        earlier_release("memory-only", early)
+        this_release("place-only", early)
+        earlier_release("place-newer", early)
+        this_release("place-newer", late)
+        this_release("memory-newer", early)
+        earlier_release("memory-newer", late)
+        want = {"host-a/memory-only": early, "host-a/place-only": early, "host-a/place-newer": late,
+                "host-a/memory-newer": late}
+        self.sync("a", "b")
+        for reading in (env, self.reader()):
+            found = rec.discover(reading)
+            self.assertEqual({s["source"]: s["captured_at"] for s in found["sources"]}, want)
+            self.assertEqual(({s["conflict"] for s in found["sources"]}, found["problems"]), ({False}, []))
+        # A late retry of an older record changes nothing.
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            this_release("place-only", "2026-12-29T00:00:00.000000Z")
+        self.assertEqual(ctx.exception.code, "record-publish-failed")
+        self.assertEqual({s["source"]: s["captured_at"] for s in rec.discover(env)["sources"]}, want)
+        # The exchange branch of the operations holds operations only; this place is outside it.
+        tracked = self.git(self.remote, "ls-tree", "-r", "--name-only", "refs/heads/memory-v2").split()
+        self.assertEqual([name for name in tracked if not name.startswith("protocol/v2/ops/")], [])
+
+    def test_a_bad_file_of_one_device_is_dropped_and_what_it_sent_before_stays(self):
+        self.without_opencode()
+        self.tick(0, remote=True)
+        self.sync("a", "b")
+        held = self.listed()["captured_at"]
+        ref = self.git(self.remote, "for-each-ref", "--format=%(refname)", self.REF).strip()
+        good = self.git(self.remote, "show", f"{ref}:recovery.json")
+        secret = good.replace('\\"hostname\\":\\"', '\\"hostname\\":\\"token=abcdefghijklmnop ')
+        self.assertNotEqual(secret, good)
+        for bad in ("not json", secret, good.replace("hearting-memory-recovery/1", "hearting-memory-recovery/2")):
+            blob = subprocess.run(["git", "--git-dir", str(self.remote), "hash-object", "-w", "--stdin"], input=bad,
+                                  text=True, capture_output=True, check=True).stdout.strip()
+            tree = subprocess.run(["git", "--git-dir", str(self.remote), "mktree"], input=f"100644 blob {blob}\trecovery.json\n",
+                                  text=True, capture_output=True, check=True).stdout.strip()
+            commit = subprocess.run(["git", "--git-dir", str(self.remote), "-c", "user.name=t", "-c", "user.email=t@t.invalid",
+                                     "commit-tree", tree, "-m", "bad"], text=True, capture_output=True, check=True).stdout.strip()
+            self.git(self.remote, "update-ref", ref, commit)
+            self.sync("b")
+            self.assertEqual((self.listed()["captured_at"], rec.discover(self.reader())["problems"]), (held, []), bad[:40])
+        self.git(self.remote, "update-ref", "-d", ref)
+        self.sync("b")
+        self.assertEqual(rec.discover(self.reader())["sources"], [])
+
+    def test_ten_sends_add_no_operation_and_leave_one_parentless_file(self):
+        self.without_opencode()
+        self.tick(0, remote=True)
+        self.sync("a")
+        ops = self.ops()
+        for turn in range(1, 11):
+            self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=0.4 + turn / 100))
+            self.assertEqual(self.tick(60 * turn, remote=True)["record"]["status"], "published")
+            self.sync("a")
+        self.assertEqual(self.ops(), ops)
+        refs = self.git(self.remote, "for-each-ref", "--format=%(refname)", self.REF).split()
+        self.assertEqual(len(refs), 1)
+        self.assertEqual(self.git(self.remote, "rev-list", "--count", refs[0]).strip(), "1")
+        self.assertEqual(self.git(self.remote, "ls-tree", "--name-only", refs[0]).split(), ["recovery.json"])
+        self.assertIn('\\"ratio\\":0.5', self.git(self.remote, "show", f"{refs[0]}:recovery.json"))
+
+    BROKEN_FOLD = """
+import os, sys
+os.environ.pop("DISPATCH_DEFAULTS_CONFIG", None)
+from pathlib import Path
+assert Path(os.environ["MEM_STORE"]).resolve().is_relative_to(Path(%(root)r))
+sys.path.insert(0, %(memory)r)
+import mem
+folds = []
+def broken(*args, **kwargs):
+    folds.append(1)
+    raise mem.sync_v2.SyncInvariantError("injected fold failure")
+mem._ingest_and_fold_snapshot = broken
+"""
+
+    def with_broken_fold(self, name, script):
+        env = self.mem_env(name, remote=True)
+        env["MEM_EXCHANGE_AUTO"] = "inline"
+        head = self.BROKEN_FOLD % {"root": str(self.root), "memory": str(MEM.parent)}
+        done = subprocess.run([sys.executable, "-c", head + script], cwd=self.project, env=env, text=True,
+                              capture_output=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        return json.loads(done.stdout.splitlines()[-1])
+
+    def test_it_travels_while_the_operation_exchange_fails_and_alone_folds_nothing(self):
+        self.without_opencode()
+        env = self.with_store(self.host, "a")
+        snap = rec.snapshot(backup_root=str(self.backup), env=env)
+        doc, digest = rec.verify_bundle(Path(snap["backup_path"]), full=True)
+        body = rec.build_record(doc, digest, f"host-a/default/{doc['generation']}").decode()
+        self.mem("a", "add", "durable", "lesson", "an ordinary record the failing store keeps waiting",
+                 "--headline", "waiting record")
+        result = self.with_broken_fold("a", f"""
+mem._schedule_exchange("write")
+full = len(folds)
+folds.clear()
+mem.put_recovery_record({body!r}, "boot-a")
+mem._exchange_after_command()
+print(__import__("json").dumps({{"full": full, "alone": len(folds)}}))
+""")
+        self.assertEqual(result, {"full": 1, "alone": 0})
+        ref = self.git(self.remote, "for-each-ref", "--format=%(refname)", self.REF).strip()
+        self.assertIn(doc["generation"], self.git(self.remote, "show", f"{ref}:recovery.json"))
+        received = self.with_broken_fold("b", """
+import io, contextlib
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    code = mem.sync(json_output=True)
+status = json.loads(out.getvalue().splitlines()[-1]) if (json := __import__("json")) else None
+print(json.dumps({"code": code, "folds": len(folds), "recovery": status["phases"]["remote-recovery"],
+                  "fold": status["phases"]["remote-fold"]}))
+""")
+        self.assertEqual(received, {"code": 2, "folds": 1, "recovery": "ok", "fold": "failed"})
+        self.assertEqual(self.listed()["generation"], doc["generation"])
+        # A memory write that lands while the file goes alone still gets its full pass from the same worker.
+        later = rec.build_record({**doc, "captured_at": "2099-01-01T00:00:00.000000Z"}, digest,
+                                 f"host-a/default/{doc['generation']}").decode()
+        during = self.with_broken_fold("a", f"""
+alone = mem._exchange_run_recovery
+def write_meanwhile():
+    with mem._exchange_schedule_lock() as held:
+        state = mem._exchange_state_load()
+        state.update(dirty_gen=state["dirty_gen"] + 1, full_wanted=True)
+        mem._exchange_state_save(state)
+    return alone()
+mem._exchange_run_recovery = write_meanwhile
+mem.put_recovery_record({later!r}, "boot-a")
+mem._exchange_after_command()
+print(__import__("json").dumps({{"folds": len(folds)}}))
+""")
+        self.assertEqual(during, {"folds": 1})
 
 
 class ScheduledUnitTests(ExchangeFixture):

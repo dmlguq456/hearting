@@ -8756,15 +8756,38 @@ def log(limit=20, action=None, tier=None, actor=None, json_output=False):
     return 0
 
 
+def put_recovery_record(body, boot):
+    """``mem recovery-records --put``: write this device's recovery record to its own place (D-120), not as a
+    memory record: no operation is made. A record older than the one held changes nothing."""
+    import recovery_slot
+
+    con = get_con()
+    try:
+        status = recovery_slot.write(con, body, boot)
+    except recovery_slot.SlotError as exc:
+        sys.stderr.write(f"[recovery-records] refused: {exc}\n")
+        return 1
+    finally:
+        con.close()
+    if status == "written":
+        _exchange_mark_dirty(recovery=True)
+    print(json.dumps({"status": status}))
+    return 0
+
+
 def recovery_records():
     """Print the reserved Herdr recovery records as JSON (``mem recovery-records``).
 
-    The one reader of this type: routine recall never shows it. No record is changed;
+    The one reader of these records: routine recall never shows them. Nothing is changed;
     the caller (tools/install/herdr_recovery.py) validates each body against its own
-    allowlisted schema. ``last_sync_applied_at`` is this store's newest folded
-    operation, so a record that just arrived is not read as freshly captured.
-    A record of this store still waiting for the remote asks for the read trigger."""
-    rows, applied, exchange, remote = [], None, {}, None
+    allowlisted schema. Per source the newer of the recovery place (D-120) and the memory
+    record an earlier release writes is given, with the records kept from earlier boots.
+    ``last_sync_applied_at`` is this store's newest folded operation, so a record that just
+    arrived is not read as freshly captured. A record of this store still waiting for the
+    remote asks for another send."""
+    import recovery_slot
+
+    records, applied, exchange, remote = [], None, {}, None
     if DB.exists():
         con = get_con()
         try:
@@ -8781,14 +8804,20 @@ def recovery_records():
                 remote = None
             for r in rows:
                 exchange[r[0]] = _recovery_exchange_state(con, r[0])
+            records = recovery_slot.merge_rows(con, [
+                {"id": r[0], "source": r[1], "status": r[2], "store_updated": r[3], "body": r[4],
+                 "exchange": exchange.get(r[0])} for r in rows])
         finally:
             con.close()
     print(json.dumps({
-        "records": [{"id": r[0], "source": r[1], "status": r[2], "store_updated": r[3], "body": r[4],
-                     "exchange": exchange.get(r[0])} for r in rows],
+        "records": records,
         "remote_enabled": remote,
         "last_sync_applied_at": applied}, sort_keys=True, ensure_ascii=False))
-    if any((state or {}).get("outbox_state") not in (None, "confirmed") for state in exchange.values()):
+    waiting = [record for record in records
+               if (record.get("exchange") or {}).get("outbox_state") not in (None, "confirmed")]
+    if any(record["id"].startswith("recovery-slot:") for record in waiting):
+        _exchange_retry_recovery()
+    if any(not record["id"].startswith("recovery-slot:") for record in waiting):
         _exchange_read_trigger()
 
 
@@ -10097,46 +10126,102 @@ def sync(json_output=False):
         }, json_output)
 
 
-def _sync_filing(exchange, replica):
-    """Run the independent filing step after the protected exchange has finished."""
-    import structure
+def _sync_side(exchange, replica, kind, *, max_bytes, error, tips, receive, forget, snapshot, readable,
+               sent=None):
+    """Exchange one kind of per-device file: take the other devices' changed ones, then publish this device's.
 
-    errors = (git_exchange_v2.ExchangeError, structure.FilingError, sqlite3.Error, OSError, UnicodeError)
+    Runs outside the protected exchange; its failure is its own. ``readable(data)`` keeps this device from
+    writing over a file of a newer format it cannot read."""
+    errors = (git_exchange_v2.ExchangeError, error, sqlite3.Error, OSError, UnicodeError)
 
     def read(tip):
-        return exchange.read_filing(tip, max_bytes=structure.FILING_MAX_BYTES)
+        return exchange.read_side(kind, tip, max_bytes=max_bytes)
 
     try:
-        advertised = exchange.filing_tips()
+        advertised = exchange.side_tips(kind)
         with contextlib.closing(get_con()) as con:
             own = advertised.pop(replica, None)
             failed = False
             try:
-                known = structure.filing_tips(con)
+                known = tips(con)
                 changed = {peer: tip for peer, tip in advertised.items() if known.get(peer) != tip}
-                exchange.fetch_filing_tips(changed.values())
+                exchange.fetch_side_tips(changed.values())
                 for peer, tip in changed.items():
                     try:
-                        structure.receive_filing(_this_module(), con, peer, tip, read(tip))
-                    except (git_exchange_v2.ExchangeError, structure.FilingError):
+                        receive(con, peer, tip, read(tip))
+                    except (git_exchange_v2.ExchangeError, error):
                         failed = True
-                structure.forget_filing(con, advertised)
+                forget(con, advertised)
             except errors:
                 failed = True
 
             # Commit the received snapshots first so a refusal to publish cannot lose them.
-            with con:
-                con.execute("BEGIN")
-                data = structure.filing_snapshot(con)
-            commit = exchange.filing_commit(data)
-            if own != commit:
-                if own and not exchange.has_filing_tip(own):
-                    exchange.fetch_filing_tips((own,))
-                if own is None or structure.filing_version(read(own)) <= structure.FILING_VERSION:
-                    exchange.publish_filing(replica, commit, own)
+            data = snapshot(con)
+            if data is not None:
+                commit = exchange.side_commit(kind, data)
+                if own != commit:
+                    if own and not exchange.has_side_tip(own):
+                        exchange.fetch_side_tips((own,))
+                    if own is None or readable(read(own)):
+                        exchange.publish_side(kind, replica, commit, own)
+                        if sent:
+                            sent(con, data)
+                elif sent:
+                    sent(con, data)
         return "failed" if failed else "ok"
     except errors:
         return "failed"
+
+
+def _sync_filing(exchange, replica):
+    """Run the independent filing step after the protected exchange has finished."""
+    import structure
+
+    def snapshot(con):
+        with con:
+            con.execute("BEGIN")
+            return structure.filing_snapshot(con)
+
+    return _sync_side(
+        exchange, replica, "filing", max_bytes=structure.FILING_MAX_BYTES, error=structure.FilingError,
+        tips=structure.filing_tips,
+        receive=lambda con, peer, tip, data: structure.receive_filing(_this_module(), con, peer, tip, data),
+        forget=structure.forget_filing, snapshot=snapshot,
+        readable=lambda data: structure.filing_version(data) <= structure.FILING_VERSION)
+
+
+def _sync_recovery(exchange, replica):
+    """Exchange the Herdr recovery records' own file (D-120); no operation is involved."""
+    try:
+        import recovery_slot
+
+        return _sync_side(
+            exchange, replica, "recovery", max_bytes=recovery_slot.MAX_BYTES, error=recovery_slot.SlotError,
+            tips=recovery_slot.tips, receive=recovery_slot.receive, forget=recovery_slot.forget,
+            snapshot=recovery_slot.own_data,
+            readable=lambda data: recovery_slot.version(data) <= recovery_slot.VERSION, sent=recovery_slot.sent)
+    except Exception:  # noqa: BLE001 -- it runs ahead of the operation exchange and must not stop it
+        return "failed"
+
+
+def _exchange_client(root, remote, ref, dump_repo):
+    return git_exchange_v2.GitExchange(
+        root,
+        remote,
+        ref=ref,
+        forbidden_roots=(*_synchronized_project_roots(), dump_repo),
+        guard_tip=_persistent_remote_guard(ref),
+    )
+
+
+def _exchange_replica(con):
+    con.execute("BEGIN IMMEDIATE")
+    replica = sync_v2.ensure_replica_identity(
+        con,
+        installation_fingerprint=_installation_fingerprint(),
+    )
+    con.commit()
+    return replica
 
 
 def _sync_locked(json_output=False, routine=False, apply_expiry=False,
@@ -10155,12 +10240,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
     """
     identity_con = get_con()
     try:
-        identity_con.execute("BEGIN IMMEDIATE")
-        replica = sync_v2.ensure_replica_identity(
-            identity_con,
-            installation_fingerprint=_installation_fingerprint(),
-        )
-        identity_con.commit()
+        replica = _exchange_replica(identity_con)
         early_policy = sync_v2.remote_policy(_sync_environment(), connection=identity_con)
     finally:
         identity_con.close()
@@ -10281,14 +10361,10 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         return _emit_sync({**common, "status": "hard-failure", "exit_code": 2,
                            "reason": "remote-url-unavailable"}, json_output)
     try:
-        guard_tip = _persistent_remote_guard(ref)
-        exchange = git_exchange_v2.GitExchange(
-            root,
-            remote,
-            ref=ref,
-            forbidden_roots=(*_synchronized_project_roots(), dump_repo),
-            guard_tip=guard_tip,
-        )
+        exchange = _exchange_client(root, remote, ref, dump_repo)
+        # Ahead of the operations, so that nothing that happens to them keeps the recovery records back.
+        phases["remote-recovery"] = _sync_recovery(exchange, replica)
+
         def pending_operations():
             con = get_con()
             try:
@@ -10521,6 +10597,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
 _EXCHANGE_DIRTY_OPS = []      # op ids captured by this process (last few)
 _EXCHANGE_FORCE_DIRTY = False  # a mutation that bypasses the operation funnel
 _EXCHANGE_FILING_DIRTY = False
+_EXCHANGE_RECOVERY_DIRTY = False  # only this device's recovery place changed
 _EXCHANGE_SUPPRESS = False     # this command already ran the exchange itself
 _EXCHANGE_IN_WORKER = False
 
@@ -10529,9 +10606,12 @@ def _exchange_in_worker():
     return _EXCHANGE_IN_WORKER or os.environ.get("MEM_EXCHANGE_WORKER") == "1"
 
 
-def _exchange_mark_dirty(op_id=None, *, filing=False):
+def _exchange_mark_dirty(op_id=None, *, filing=False, recovery=False):
     """Remember that this process changed the store (the funnel calls this)."""
-    global _EXCHANGE_FORCE_DIRTY, _EXCHANGE_FILING_DIRTY
+    global _EXCHANGE_FORCE_DIRTY, _EXCHANGE_FILING_DIRTY, _EXCHANGE_RECOVERY_DIRTY
+    if recovery:
+        _EXCHANGE_RECOVERY_DIRTY = True
+        return
     if filing:
         _EXCHANGE_FILING_DIRTY = True
         return
@@ -10720,16 +10800,22 @@ def _exchange_spawn(window):
         pass
 
 
+def _exchange_recovery_due(state, now):
+    return now - _exchange_num(state, "last_slot_attempt") > EXCHANGE_RECEIVE_RETRY_SECONDS
+
+
 def _schedule_exchange(kind, *, filing_only=False):
-    """Ask for one background exchange: ``write`` (W) or ``read`` (R)."""
+    """Ask for one background exchange: ``write`` (W), ``read`` (R), or one of the recovery place alone
+    (``recovery`` after writing it, ``recovery-retry`` while it still waits for the remote)."""
     if _exchange_mode() == "off" or _exchange_in_worker():
         return
     now = time.time()
-    if kind == "read":
+    due = {"read": _exchange_read_due, "recovery-retry": _exchange_recovery_due}.get(kind)
+    if due:
         # Cheap, lock-free pre-checks first: most reads stop here.
         if not (_exchange_main_session() and DB.exists()):
             return
-        if not _exchange_read_due(_exchange_state_load(), now):
+        if not due(_exchange_state_load(), now):
             return
         try:
             if not sync_v2.remote_policy(_sync_environment()).get("enabled"):
@@ -10745,6 +10831,8 @@ def _schedule_exchange(kind, *, filing_only=False):
         starting = now - _exchange_num(state, "worker_spawned_at") < EXCHANGE_SPAWN_GRACE_SECONDS
         busy = _exchange_run_lock_busy()
         intents = _exchange_repair_intents(state)
+        if due and not due(state, now):
+            return
         if kind == "write":
             dirty = int(_exchange_num(state, "dirty_gen"))
             state["dirty_gen"] = dirty + 1
@@ -10752,19 +10840,23 @@ def _schedule_exchange(kind, *, filing_only=False):
                 state["filing_only_gen"] = dirty + 1
             else:
                 state.pop("filing_only_gen", None)
-            if busy:
-                state["rerun_requested"] = True
-        else:
-            if not _exchange_read_due(state, now):
-                return
+        elif kind == "read":
             state["last_receive_attempt"] = now
+        else:
+            state["slot_gen"] = int(_exchange_num(state, "slot_gen")) + 1
+            state["last_slot_attempt"] = now
+        if kind in ("write", "read"):
+            state["full_wanted"] = True      # the next pass folds; a recovery write alone does not ask for that
+        if busy and kind in ("write", "recovery"):
+            state["rerun_requested"] = True
         # Only a GitHub address can have been renamed (_follow_repository_rename).
-        if not filing_only and caller_project is not None and caller_project.startswith("git:github.com/"):
+        if (kind in ("write", "read") and not filing_only and caller_project is not None
+                and caller_project.startswith("git:github.com/")):
             generation = int(_exchange_num(state, "repair_gen")) + 1
             state["repair_gen"] = generation
             intents[caller_project] = generation
             state["repair_intents"] = intents
-        if kind == "read" and (busy or starting):
+        if due and (busy or starting):
             _exchange_state_save(state)
             return
         if not busy and not starting:
@@ -10772,7 +10864,7 @@ def _schedule_exchange(kind, *, filing_only=False):
             state["worker_spawned_at"] = now
         _exchange_state_save(state)
     if spawn:
-        _exchange_spawn(_exchange_window() if kind == "write" else 0.0)
+        _exchange_spawn(_exchange_window() if kind in ("write", "recovery") else 0.0)
 
 
 def _exchange_after_command():
@@ -10783,6 +10875,16 @@ def _exchange_after_command():
         _schedule_exchange("write")
     elif _EXCHANGE_FILING_DIRTY:
         _schedule_exchange("write", filing_only=True)
+    elif _EXCHANGE_RECOVERY_DIRTY:
+        _schedule_exchange("recovery")
+
+
+def _exchange_retry_recovery():
+    """This device's recovery record still waits for the remote; never raises."""
+    try:
+        _schedule_exchange("recovery-retry")
+    except Exception:
+        pass
 
 
 def _exchange_read_trigger():
@@ -10886,6 +10988,28 @@ def _exchange_run_once(apply_expiry, repair_projects=()):
     return False, status.get("reason") or status.get("status")
 
 
+def _exchange_run_recovery():
+    """A pass for this device's recovery place alone: no operation is fetched or folded.
+
+    True when it went through; None when merely busy."""
+    try:
+        with _sync_process_lock():
+            con = get_con()
+            try:
+                replica = _exchange_replica(con)
+                allowed = sync_v2.remote_policy(_sync_environment(), connection=con).get("allowed")
+            finally:
+                con.close()
+            root, remote, ref, dump_repo = _sync_exchange_config()
+            if not (allowed and remote):
+                return False
+            return _sync_recovery(_exchange_client(root, remote, ref, dump_repo), replica) == "ok"
+    except _SyncLockBusy:
+        return None
+    except Exception:
+        return False
+
+
 def _exchange_ack_repair_intents(snapshot, outcomes):
     by_project = {item.get("project_key"): item for item in outcomes
                   if isinstance(item, dict) and isinstance(item.get("project_key"), str)}
@@ -10928,30 +11052,42 @@ def _exchange_worker_run(window):
             time.sleep(window)
         runs = 0
         while True:
-            runs += 1
             repair_snapshot = {}
             with _exchange_schedule_lock(wait=5.0) as held:
                 state = _exchange_state_load()
                 started_gen = int(_exchange_num(state, "dirty_gen"))
+                started_slot = int(_exchange_num(state, "slot_gen"))
+                # Only the recovery place changed since the last pass: it goes alone, without a fold.
+                alone = started_slot > _exchange_num(state, "slot_done") and not state.get("full_wanted")
                 # Only record writes request working-record expiry. An older
                 # scheduler's generation has no matching filing-only marker.
                 write_triggered = (started_gen > _exchange_num(state, "done_gen")
                                    and started_gen != state.get("filing_only_gen"))
                 if held:
-                    repair_snapshot = _exchange_repair_intents(state)
-                    state["last_receive_attempt"] = time.time()
+                    if not alone:
+                        repair_snapshot = _exchange_repair_intents(state)
+                        state["last_receive_attempt"] = time.time()
+                        state.pop("full_wanted", None)
                     state["rerun_requested"] = False
                     state["worker_spawned_at"] = 0
                     state["run_count"] = int(_exchange_num(state, "run_count")) + 1
                     _exchange_state_save(state)
-            ok, reason = _exchange_run_once(write_triggered, tuple(repair_snapshot))
-            sync_status = _LAST_SYNC_STATUS or {}
-            _exchange_ack_repair_intents(
-                repair_snapshot, sync_status.get("repository_rekeys", ()))
+            if alone:
+                ok, reason = None, None
+                slot_sent = bool(_exchange_run_recovery())
+            else:
+                runs += 1          # the follow-up limit is for passes that fold
+                ok, reason = _exchange_run_once(write_triggered, tuple(repair_snapshot))
+                sync_status = _LAST_SYNC_STATUS or {}
+                slot_sent = (sync_status.get("phases") or {}).get("remote-recovery") == "ok"
+                _exchange_ack_repair_intents(
+                    repair_snapshot, sync_status.get("repository_rekeys", ()))
             again = False
             with _exchange_schedule_lock(wait=5.0) as held:
                 if held:
                     state = _exchange_state_load()
+                    if slot_sent:
+                        state["slot_done"] = max(int(_exchange_num(state, "slot_done")), started_slot)
                     if ok:
                         state["done_gen"] = max(int(_exchange_num(state, "done_gen")),
                                                 started_gen)
@@ -10966,6 +11102,8 @@ def _exchange_worker_run(window):
                                   < EXCHANGE_NOTICE_REPEAT_SECONDS)
                         if not repeat:
                             state["failure_notice"] = {"reason": clean, "at": time.time()}
+                    elif not alone:
+                        state["full_wanted"] = True      # busy: the request stays
                     pending_intents = _exchange_repair_intents(state)
                     new_repair_generation = any(
                         generation > repair_snapshot.get(key, 0)
@@ -10973,6 +11111,10 @@ def _exchange_worker_run(window):
                     again = bool(ok and runs < EXCHANGE_MAX_RUNS
                                  and (int(_exchange_num(state, "dirty_gen")) > started_gen
                                       or new_repair_generation))
+                    # A recovery record written while this pass ran, or anything else asked for while the
+                    # recovery place went alone.
+                    again = (again or int(_exchange_num(state, "slot_gen")) > started_slot
+                             or alone and bool(state.get("full_wanted")))
                     _exchange_state_save(state)
                     if not again:
                         # Free the run lock while still holding the reservation
@@ -13072,7 +13214,9 @@ def _cli_main():
     ac = sub.add_parser("activate", help="Guardedly reactivate a superseded record")
     ac.add_argument("id")
 
-    sub.add_parser("recovery-records", help="Print the reserved Herdr recovery records as JSON")
+    rr = sub.add_parser("recovery-records", help="Print the reserved Herdr recovery records as JSON")
+    rr.add_argument("--put", metavar="BODY", help="Write this device's record (used by `session recovery snapshot`)")
+    rr.add_argument("--boot", default="", help="With --put: the boot the record was taken in")
 
     cf = sub.add_parser("conflicts", help="List unresolved protocol-v2 variants")
     cf.add_argument("--json", dest="json_output", action="store_true")
@@ -13529,6 +13673,8 @@ def _cli_main():
     elif args.cmd == "activate":
         sys.exit(0 if activate(args.id) else 1)
     elif args.cmd == "recovery-records":
+        if args.put is not None:
+            sys.exit(put_recovery_record(args.put, args.boot))
         recovery_records()
     elif args.cmd == "conflicts":
         conflicts(json_output=args.json_output)

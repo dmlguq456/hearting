@@ -1,0 +1,1 @@
+../../../../tools/memory/recovery_slot.py
