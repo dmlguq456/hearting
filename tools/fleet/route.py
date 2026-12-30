@@ -560,7 +560,9 @@ def _route_header(route_file):
     cached = _ROUTE_HEADERS.get(path)
     if cached is not None and cached[0] == generation:
         return cached[1]
-    route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+    held = _CACHE.get(os.path.abspath(path))      # ``load`` holds the document this same file is
+    route = (held[1] if held is not None and held[0] == generation and held[1] is not None
+             else json.loads(Path(route_file).read_text(encoding="utf-8")))
     header = (route.get("route_id"), route.get("artifact_root", ""), route.get("route_id", ""))
     if len(_ROUTE_HEADERS) >= _ROUTE_HEADER_LIMIT and path not in _ROUTE_HEADERS:
         _ROUTE_HEADERS.pop(next(iter(_ROUTE_HEADERS)))
@@ -765,6 +767,20 @@ def _load_uncached(abspath):
     return result
 
 
+def _share_text(record):
+    """Hold the strings that thousands of kept route records repeat only once."""
+    if record is None:
+        return None
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+    try:
+        from runtime_observation import share_text
+    except ImportError:
+        return record
+    return share_text(record)
+
+
 def load(path, expect_hash=None, expect_id=None):
     """record dict | None. Never raises — any failure (missing file, bad json, hash mismatch,
     future schema, malformed nodes[], pipe/record mismatch) is a quiet None → caller falls back
@@ -783,7 +799,7 @@ def load(path, expect_hash=None, expect_id=None):
     if cached is not None and cached[0] == key:
         record = cached[1]
     else:
-        record = _load_uncached(abspath)
+        record = _share_text(_load_uncached(abspath))
         _CACHE[abspath] = (key, record)
     if record is None:
         return None

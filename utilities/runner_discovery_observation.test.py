@@ -147,6 +147,13 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
                 raise PermissionError("fixture lineage enumeration")
             return real_iterdir(path)
 
+        real_names = handover._ledger_names
+
+        def ledger_names(path, opened):
+            if unavailable and failure in {"enumeration", "pending-enumeration"} and path == directory:
+                raise PermissionError("fixture lineage enumeration")
+            return real_names(path, opened)
+
         def read_text(path, *args, **kwargs):
             if unavailable and inventory and path == failed_path:
                 if failure == "pending-read":
@@ -284,6 +291,7 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
                     mock.patch.object(Path, "stat", new=stat),
                     mock.patch.object(Path, "lstat", new=lstat),
                     mock.patch.object(Path, "iterdir", new=iterdir),
+                    mock.patch.object(handover, "_ledger_names", new=ledger_names),
                     mock.patch.object(Path, "read_text", new=read_text),
                     mock.patch.object(handover, "record_recipient", side_effect=recipient),
                     mock.patch.object(steward.peer_obligations.ObligationStore, "create", new=create),

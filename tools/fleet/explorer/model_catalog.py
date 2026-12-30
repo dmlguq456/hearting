@@ -154,6 +154,16 @@ def _row(identifier, family, version, *, visible=True, deprecated=False, efforts
             "upgrade": upgrade, "min_cli": min_cli}
 
 
+def _claude_aliases(document):
+    """Each alias of the list with the model it stands for now."""
+    try:
+        targets = document["catalog"]["config"]["provider_alias_targets"].items()
+        return {alias.strip(): model for alias, target in targets
+                if isinstance(model := target.get("default") if isinstance(target, dict) else target, str)}
+    except (AttributeError, KeyError, TypeError):
+        return {}
+
+
 _CLAUDE_ID = re.compile(r"^claude-([a-z][a-z0-9]*)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$")
 
 
@@ -270,8 +280,12 @@ def _candidates(harness):
                       os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude")
         # One cache per account; the names carry no order, so the most recently written
         # snapshot is the runtime's latest observation. An older one never stands in.
+        # Beside a list the runtime keeps companions, its name with one more word between dots:
+        # `….badges.json` (no aliases), `….headless-failed.json` (no models). None of them is the list.
         written = []
         for path in (config / "cache" / "model-catalog").glob("*.json"):
+            if "." in path.stem:
+                continue
             try:
                 written.append((-path.stat().st_mtime_ns, path.name, path))
             except OSError:
@@ -324,6 +338,7 @@ def read_catalog(harness, *, deadline=None):
             client = document.get("client_version") if isinstance(document, dict) else None
             return ModelCatalog(harness=harness, state="available", source=str(path),
                                 models=models, observed_at=path.stat().st_mtime, rows=rows,
+                                aliases=_claude_aliases(document) if harness == "claude" else {},
                                 client_version=client if isinstance(client, str) else None)
         return ModelCatalog(harness=harness, state="empty", source=str(path),
                             observed_at=path.stat().st_mtime)

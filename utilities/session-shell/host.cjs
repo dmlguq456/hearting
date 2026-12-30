@@ -1139,6 +1139,8 @@ function tableRows(inner){
     return goals.map(goal=>goal.parts);
   }
   if(!t.loaded)return [[{text:t.error?label('popup_unread','could not read'):'⠏',dim:true}]];
+  // 12-30: who else worked on this goal, from the panel's own values, over what was read of it.
+  if(t.kind==='GOAL'){const worked=panelView.goalWorked({goal:goalNamed(t.open),model:panelModel,columns:inner,cellWidth});return worked?[worked,...t.rows]:t.rows;}
   if(listed(t.kind))t.hits=[];
   // 12-09: the file a board item links to (`boardLink`), until it comes a spinner; not opened, the words why and the link.
   if(t.kind==='BOARD'&&t.screen==='link')return t.linkRows||[[{text:t.linkError||'⠏',dim:true}]];

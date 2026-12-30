@@ -169,6 +169,14 @@ def _record_path(request_id, *, create=False):
     return requests_dir(create=create) / (request_id + ".json")
 
 
+def record_path_shown(request_id):
+    """:func:`_record_path` for a display that names many: a panel draw looks at their one directory once."""
+    from runtime_observation import once_a_draw
+    if not isinstance(request_id, str) or not _ID.fullmatch(request_id):
+        raise ValueError("request-id-invalid")
+    return "%s/%s.json" % (once_a_draw("requests-dir", requests_dir), request_id)
+
+
 def index_path(*, create=False):
     """The index file (a cache of each request's two sessions; see the module text)."""
     return requests_dir(create=create) / "index.json"
@@ -366,12 +374,26 @@ def _pair(value):
     return isinstance(value, list) and len(value) == 2 and all(isinstance(k, str) for k in value)
 
 
+def _index_kept(part, read):
+    """``read()`` of the index file, which a drawing panel does again only when that file changed."""
+    from runtime_observation import current_draw, kept_read
+    if current_draw() is None:
+        return read()
+    try:
+        path = str(index_path())
+    except (OSError, ValueError):
+        return read()
+    return kept_read(("request-index", part), [path], read, also=_read_json, keep=bool)
+
+
 def _index_load():
-    parties = _index_data().get("parties")
-    if not isinstance(parties, dict):
-        return {}
-    return {request_id: pair for request_id, pair in parties.items()
-            if isinstance(request_id, str) and _ID.fullmatch(request_id) and _pair(pair)}
+    def read():
+        parties = _index_data().get("parties")
+        if not isinstance(parties, dict):
+            return {}
+        return {request_id: pair for request_id, pair in parties.items()
+                if isinstance(request_id, str) and _ID.fullmatch(request_id) and _pair(pair)}
+    return dict(_index_kept("parties", read))
 
 
 def _index_store(parties, there=None):
@@ -441,12 +463,14 @@ def server_of(row):
 
 def _there_load():
     """``{"rq-…@server": {"parties": [requester key, recipient key], "refs": [...]}}``, or None: not in the file."""
-    there = _index_data().get("there")
-    if not isinstance(there, dict):
-        return None
-    return {name: entry for name, entry in there.items()
-            if isinstance(name, str) and _ID_THERE.fullmatch(name) and isinstance(entry, dict)
-            and _pair(entry.get("parties")) and isinstance(entry.get("refs"), list)}
+    def read():
+        there = _index_data().get("there")
+        if not isinstance(there, dict):
+            return None
+        return {name: entry for name, entry in there.items()
+                if isinstance(name, str) and _ID_THERE.fullmatch(name) and isinstance(entry, dict)
+                and _pair(entry.get("parties")) and isinstance(entry.get("refs"), list)}
+    return _index_kept("there", read)
 
 
 def _there_add(there, row):
@@ -554,7 +578,7 @@ def _letters(name):
     rows = []
     for ref in (entry or {}).get("refs") or ():
         with contextlib.suppress(OSError, ValueError):
-            row = _peer_message_module()._read_pending(ref)
+            row = _peer_message_module().drawn_pending(ref)[0]
             if row and server_of(row) == _ID_THERE.fullmatch(name)[2]:
                 rows.append(row)
     return entry, rows
@@ -918,6 +942,20 @@ def take_place(seal, ended, supervisor, server=""):
 
 def _needs_settlement(record, now):
     return _sending(record) or _discussion_due(record, now) or (unbound(record) and record["revisions"])
+
+
+def _nothing_to_settle(record):
+    """For a drawing panel: whether :func:`settle` would leave ``record`` as it stands, because all it waits for is the session
+    that receives its window request (:func:`_first_receiver`) and its row is not received."""
+    from runtime_observation import current_draw
+    if (current_draw() is None or not unbound(record) or _sending(record) or _guest_open(record) or record.get("topic")
+            or _discussion_due(record, time.time())):
+        return False
+    try:
+        first = revision_of(record, 1)
+        return first is None or (_peer_message_module().drawn_pending(first["transfer_ref"])[0] or {}).get("state") != "received"
+    except Exception:  # noqa: BLE001 - settle then says so itself
+        return False
 
 
 def settle(request_id, *, now=None):
@@ -1611,7 +1649,7 @@ def unconfirmed(record):
 
 # --- reads -----------------------------------------------------------------
 
-def session_requests(harness, sid, *, read_context=None, only=None):
+def session_requests(harness, sid, *, read_context=None, only=None, closed_within=None):
     """``{"out": [...], "in": [...]}`` for a session, including its confirmed
     predecessors' requests, read from the records (the index only narrows which).
 
@@ -1620,31 +1658,71 @@ def session_requests(harness, sid, *, read_context=None, only=None):
     revision has no seal stays listed (state `preparing`, not confirmed).
     The panel can share its lineage observation for the display filters here.
     ``only``: a set of request ids; no other record is read (and it is this
-    session's all the same, or left out)."""
+    session's all the same, or left out). ``closed_within``: a request closed longer ago than
+    these seconds is left out."""
     with _request_lineage(read_context) as context:
-        return _session_requests(harness, sid, context, only)
+        return _session_requests(harness, sid, context, only, closed_within)
 
 
-def _session_requests(harness, sid, read_context, only=None):
+def _session_requests(harness, sid, read_context, only=None, closed_within=None):
     predecessors = _find_predecessors(harness, sid, read_context)
     if read_context is None:
         # One lineage observation answers for every request of this listing.
         from peer_read_context import PeerReadContext
         context = PeerReadContext(compact_lineage=True)
         with context.pinned_lineage():
-            return _listed_requests(harness, sid, predecessors, context, only)
-    return _listed_requests(harness, sid, predecessors, read_context, only)
+            return _listed_requests(harness, sid, predecessors, context, only, closed_within)
+    return _listed_requests(harness, sid, predecessors, read_context, only, closed_within)
 
 
-def _listed_requests(harness, sid, predecessors, read_context, only):
+class _LongClosed(tuple):
+    """Of a request closed longer ago than a listing shows, only its two sessions."""
+
+
+def _listed_record(request_id, closed_within, directory):
+    """:func:`load`, which a drawing panel does again only when the record's file changed
+    (``runtime_observation.KeptReads``); of a request it does not list, it keeps no record."""
+    from runtime_observation import current_draw, kept_read
+
+    def read():
+        record = load(request_id)
+        if closed_within is None or record is None or record["state"] not in _CLOSED_STATES:
+            return record
+        now, updated = time.time(), record.get("updated") or 0
+        if (type(updated) not in (int, float) or now - updated <= closed_within
+                or _guest_open(record) or _needs_settlement(record, now)):
+            return record
+        return _LongClosed((_key(record["requester"]), _key(record["recipient"])))
+    if current_draw() is None or directory is None or not _ID.fullmatch(request_id):
+        return read()
+    return kept_read(("request", request_id, closed_within), [os.path.join(directory, request_id + ".json")], read, also=load)
+
+
+def _listed_requests(harness, sid, predecessors, read_context, only, closed_within=None):
     keys = {f"{h}:{s}" for h, s in [(harness, sid), *predecessors]}
     me = {"harness": harness, "session_id": sid}
-    out, received = [], []
+    out, received, followed = [], [], {}
+    try:
+        directory = str(requests_dir())
+    except (OSError, ValueError):
+        directory = None
+
+    def followed_to_me(endpoint):
+        # One lineage observation answers here, so a session's records ask it once.
+        key = _key(endpoint)
+        if key not in followed:
+            followed[key] = _same(follow(endpoint, read_context=read_context), me)
+        return followed[key]
     for request_id, (requester_key, recipient_key) in sorted(_index().items()):
         if requester_key not in keys and recipient_key not in keys or only is not None and request_id not in only:
             continue
-        record = load(request_id)
-        if record is not None and (_guest_open(record) or _needs_settlement(record, time.time())):
+        record = _listed_record(request_id, closed_within, directory)
+        if isinstance(record, _LongClosed):
+            if record == (requester_key, recipient_key):
+                continue
+            record = load(request_id)       # its index entry is put right below
+        if (record is not None and (_guest_open(record) or _needs_settlement(record, time.time()))
+                and not _nothing_to_settle(record)):
             record = load_settled(request_id)
         if record is None:
             continue
@@ -1657,9 +1735,9 @@ def _listed_requests(harness, sid, predecessors, read_context, only):
                     parties = _index_load()
                     parties[request_id] = actual
                     _index_store(parties)
-        if requester_key in keys and _same(follow(record["requester"], read_context=read_context), me):
+        if requester_key in keys and followed_to_me(record["requester"]):
             out.append(record)
-        if recipient_key in keys and _same(follow(record["recipient"], read_context=read_context), me):
+        if recipient_key in keys and followed_to_me(record["recipient"]):
             received.append(record)
     key = lambda record: (record["state"] not in _OPEN_STATES + ("preparing",),  # noqa: E731
                           -record.get("updated", 0))

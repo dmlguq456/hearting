@@ -682,7 +682,7 @@ const frame={id:'f',title:'셸 다듬기 방향 잡기',kind:'working',state:'wo
 const four=[one,stg,wait,frame];
 const box=rows=>rows.filter(s=>s.startsWith('│ │ ')&&!/^│ │ ─ (direct|dispatch|request) ─+ │ │$/.test(s));// (11-17: the zone rules `─ dispatch ───` are no route's row)
 const r50=draw(four,48,50),who=box(r50).filter(s=>/│ │   [⠋●] /.test(s));
-const whoWant=['  ⠋ owner claude Opus 5.5 xhigh','  ⠋ worker claude Sonnet 5.5 high','  ● owner claude Opus 5.5 xhigh','  ⠋ frame claude Opus 5.5 xhigh'];
+const whoWant=['  ⠋ owner  claude Opus 5.5 xhigh','  ⠋ worker claude Sonnet 5.5 high','  ● owner  claude Opus 5.5 xhigh','  ⠋ frame  claude Opus 5.5 xhigh'];
 const identity=s=>s.slice(4,-4).replace(/ +(?:[━─]+ +)?\d+% *$/,'').trimEnd();
 assert.deepEqual(who.map(identity),whoWant,r50.join('\n'));
 const wide=box(draw(four,64,50)),wideWho=wide.filter(s=>/│ │   [⠋●] /.test(s));
@@ -695,7 +695,7 @@ const unnamed=box(draw([one,{...stg,role:undefined}],48,50));
 assert(unnamed.some(s=>s.startsWith('│ │   ⠋ claude Sonnet 5.5 high'))&&!unnamed.join('').includes('worker'),unnamed.join('\n'));
 // Short of cells effort goes, then the harness; the role and the model stay.
 const r32=box(draw(four,32,50));
-assert(r32.some(s=>s.startsWith('│ │   ⠋ worker Sonnet 5'))&&r32.some(s=>s.startsWith('│ │   ⠋ owner Opus 5.5'))&&!r32.join('').includes('xhigh'),r32.join('\n'));
+assert(r32.some(s=>s.startsWith('│ │   ⠋ worker Sonnet 5'))&&r32.some(s=>s.startsWith('│ │   ⠋ owner  Opus 5.5'))&&!r32.join('').includes('xhigh'),r32.join('\n'));
 // Missing context uses no marker or extra row.
 const waitAt=box(r50).findIndex(s=>s.includes('● owner'));
 assert(!/CTX/.test(box(r50)[waitAt])&&!/CTX/.test(box(r50)[waitAt+1])&&box(r50)[waitAt-2].includes('4/7: host-run'),'an unknown context draws no CTX\n'+r50.join('\n'));
@@ -703,7 +703,7 @@ assert(!box(draw([one,{...frame,elapsed:''}],48,50)).some(s=>/^│ │ +│ │$
 const noNow=box(draw([{...frame,paint:{...frame.paint,now:''}}],48,50));
 assert(box(draw([frame],48,50)).some(s=>/^│ │     framing +│ │$/.test(s))&&!noNow.some(s=>/^│ │     \S/.test(s)&&!/\d\/\d/.test(s))&&!noNow.some(s=>/^│ │ +│ │$/.test(s)),'a session with no NOW has no NOW row\n'+noNow.join('\n'));
 // The order is kind with time, title, identity with context, and NOW.
-const rows=box(r50),at=rows.findIndex(s=>s.includes('⠋ owner claude Opus 5.5 xhigh'));
+const rows=box(r50),at=rows.findIndex(s=>s.includes('⠋ owner  claude Opus 5.5 xhigh'));
 assert(/^│ │ ● code(?: · \d+\/\d+(?:: [\w-]+)?)? +41m │ │$/.test(rows[at-2])&&rows[at-1].includes('│ │   셸 상태·표시 고치기')&&/38% │ │$/.test(rows[at])&&/^│ │     editing host\.cjs +│ │$/.test(rows[at+1]),r50.join('\n'));
 assert(rows.some((s,i)=>/worker claude Sonnet 5\.5 high +12% │ │$/.test(s)&&/^│ │     editing peer-message\.py +│ │$/.test(rows[i+1])&&!/^│ │     staged/.test(rows[i+2])&&rows.some(t=>t.includes('● code · 3/7: execute'))),r50.join('\n'));
 // (b) Fleet's kind word leads the first line (bold, in the body color) and, with it, the stage (`code · 3/7: execute`: where the
@@ -712,7 +712,7 @@ for(const want of ['│ │ ● code ','│ │ ● frame ','│ │ ● code ·
  assert(r50.some(s=>s.includes(want)),want+'\n'+r50.join('\n'));
 assert(!r50.join('').includes('(dev')&&!r50.some(s=>/one-shot/.test(s)),r50.join('\n'));
 const r80=draw(four,80,50).join('\n');
-assert(r80.includes('⠋ owner claude Opus 5.5 xhigh')&&r80.includes('━━─── 38%')&&!r80.includes('38% · 41m')&&r80.includes('editing host.cjs')&&!r80.includes('· Edit')&&r80.includes('3/7: execute · owner Opus 5.5'),r80);
+assert(r80.includes('⠋ owner  claude Opus 5.5 xhigh')&&r80.includes('━━─── 38%')&&!r80.includes('38% · 41m')&&r80.includes('editing host.cjs')&&!r80.includes('· Edit')&&r80.includes('3/7: execute · owner Opus 5.5'),r80);
 // The bottom layout's kind column: the kind leads it (`code · 3/7: execute`) and goes first, before the tool.
 const kindAt=w=>draw([one,stg,wait,{...failed,role:'owner',kind_word:'code'}],w,20,{side:false}).find(s=>s.startsWith('│ │ ')&&s.includes('세션 간'));
 assert(/│ code · 3\/7: execute +(\d+h )?\d+m │ │$/.test(kindAt(140))&&!kindAt(140).includes('>_'),kindAt(140));   // (11-18: no command column)
@@ -1165,7 +1165,7 @@ const w28=draw([unit],28,60);
 assert(first(w28,/● code\(unit\) +17m │ │$/),w28.join('\n'));         // narrow: the same (nothing left to go first)
 // The worker line: the unit's name where a role word stands, then harness, model, effort; the owner route keeps `owner`.
 assert(w44.some(s=>/⠋ code-review claude Opus 5\.5/.test(s)),w44.join('\n'));
-assert(w44.some(s=>/⠋ owner claude/.test(s)),w44.join('\n'));
+assert(w44.some(s=>/⠋ owner  claude/.test(s)),w44.join('\n'));
 assert(!w44.some(s=>/worker/.test(s)),w44.join('\n'));
 // A name too long for the row goes whole, not cut: the row is the bare harness and model.
 const longName={...unit,unit_word:'research-survey-with-a-very-long-name'};

@@ -1596,10 +1596,10 @@ class NativeAcceptanceFixtureTests(unittest.TestCase):
                           "session_generation_supported": "1"}
         notice_identity = pending.received_ack_identity(
             expected_claim, "idle-parent", late["delivery_id"])
-        notice_text = notice_values[0] + "\n" + receipt_marker_for_identity(
-            late["delivery_id"], notice_identity)
+        notice_marker = receipt_marker_for_identity(late["delivery_id"], notice_identity)
+        notice_text = notice_values[0] + "\n" + notice_marker
         self.assertEqual(watcher._native_notice_text(expected_claim, "idle-parent"),
-                         (notice_text, notice_values[0]))
+                         (notice_text, (notice_marker,)))
         native_turn_id = "isolated-native-turn-1"
         native_requests = []
         prepared_fences = []

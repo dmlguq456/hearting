@@ -64,7 +64,7 @@ from dispatch_completion_join import read_supervisor_phase_state, read_join_obse
 from dispatch_subsession_advance import row_is_registered_only  # noqa: E402
 from dispatch_attempt_policy import decide_attempt, terminal_conflict_pending  # noqa: E402
 import dispatch_registry_cache as _dispatch_registry_cache  # noqa: E402
-from runtime_observation import ProjectionCache, retained_size, observe_once  # noqa: E402
+from runtime_observation import ProjectionCache, retained_size, observe_once, share_text  # noqa: E402
 from codex_dispatch_terminal import terminal_envelope_observed  # noqa: E402
 from claude_project_dir import encode_project_dir  # noqa: E402
 from attempt_view import owned_attempt_log_path as _shared_owned_attempt_log_path  # noqa: E402
@@ -184,8 +184,7 @@ def _prime_route_display_rows(paths, scope):
                 if (answer.harness, answer.session_id) in scope["holders"]:
                     chosen[record.order] = record
         for record in chosen.values():
-            meta = record.completion_metadata()
-            scope["routes"].update(meta[key] for key in ("route_id", "owner_route_id") if meta.get(key))
+            scope["routes"].update(_route_display_row(key, record)[1])
         scope["sources"][key] = (view, chosen)
 
 
@@ -200,14 +199,42 @@ def _route_display_rows(path, scope):
                 for record in view.route_alias_candidates(*scope["routes"]):
                     chosen[record.order] = record
             # Retain exact parent history for the existing extinction classifier.
-            parents = {record.completion_metadata().get("parent_attempt_id")
-                       for record in chosen.values()} - {None, ""}
+            parents = {_route_display_row(key, record)[2] for record in chosen.values()} - {None, ""}
             for parent in parents:
                 for record in view.completion_attempt_records(parent):
                     chosen[record.order] = record
-        scope["rows"][key] = tuple((record.order, record.fields, _registry_record_metadata(record))
-                                    for _, record in sorted(chosen.items()))
+        kept = {order: _route_display_row(key, record) for order, record in sorted(chosen.items())}
+        rows = tuple(held[3] for held in kept.values())
+        with _PARSED_REGISTRY_CACHE_LOCK:
+            sources, _old, last = _ROUTE_DISPLAY_KEPT.pop(key, (None, None, None))
+            if (sources == _registry_parse_sources() and len(last) == len(rows)
+                    and all(old is new for old, new in zip(last, rows))):
+                rows = last  # the same rows are the same object, which is how their readers know it
+            _ROUTE_DISPLAY_KEPT[key] = (_registry_parse_sources(), kept, rows)
+            while len(_ROUTE_DISPLAY_KEPT) > _PARSED_REGISTRY_ROWS_LIMIT:
+                _ROUTE_DISPLAY_KEPT.pop(next(iter(_ROUTE_DISPLAY_KEPT)))
+        scope["rows"][key] = rows
     return scope["rows"][key]
+
+
+# {registry path: (parsers, {order: row}, rows)}: what the last display pass selected there. A row
+# is a function of its text and its place, so only a row that is new or changed is parsed.
+_ROUTE_DISPLAY_KEPT = {}
+
+
+def _route_display_row(key, record):
+    """``(fields, route ids, parent attempt, parsed row)`` of one selected registry record."""
+    sources, kept, _rows = _ROUTE_DISPLAY_KEPT.get(key, (None, {}, ()))
+    held = kept.get(record.order)
+    if held is not None and held[0] == record.fields and sources == _registry_parse_sources():
+        return held
+    meta = record.completion_metadata()
+    routes = tuple(meta[name] for name in ("route_id", "owner_route_id") if meta.get(name))
+    parent = meta.get("parent_attempt_id")
+    metadata = _registry_record_metadata(record)
+    if isinstance(metadata, RegistryMetadata):
+        metadata = RegistryMetadata(share_text(metadata._values), metadata._raw_overrides)
+    return record.fields, routes, parent, (record.order, record.fields, metadata)
 
 
 def _pinned_registry_lines(path):
@@ -228,6 +255,15 @@ _COLLECTION_INPUTS = ContextVar("fleet_collection_inputs", default=None)
 _LEDGER_PARSE_CACHE = None
 
 
+def ledger_parse_cache():
+    """The one parse cache of seat ledgers this process's passes share."""
+    import session_tidy
+    global _LEDGER_PARSE_CACHE
+    if _LEDGER_PARSE_CACHE is None:
+        _LEDGER_PARSE_CACHE = session_tidy.LedgerParseCache()
+    return _LEDGER_PARSE_CACHE
+
+
 @contextlib.contextmanager
 def collection_read_scope():
     """Bound ledger and Codex identity reuse to one Fleet collection pass."""
@@ -236,15 +272,11 @@ def collection_read_scope():
     import dispatch_supervision
     from . import codex
     from runtime_observation import observation_read_scope
-    global _LEDGER_PARSE_CACHE
-    if _LEDGER_PARSE_CACHE is None:
-        _LEDGER_PARSE_CACHE = session_tidy.LedgerParseCache()
-
     token = _COLLECTION_INPUTS.set({}) if _COLLECTION_INPUTS.get() is None else None
     try:
         with ExitStack() as stack:
             stack.enter_context(observation_read_scope())
-            stack.enter_context(session_tidy.seat_ledger_read_scope(_LEDGER_PARSE_CACHE))
+            stack.enter_context(session_tidy.seat_ledger_read_scope(ledger_parse_cache()))
             stack.enter_context(codex.daemon_identity_read_scope())
             stack.enter_context(dispatch_supervision.route_attention_read_scope())
             yield
@@ -6175,7 +6207,7 @@ def _observed_legacy_campaign_title(root, campaign, reader):
 def _read_cycle_record(path):
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+            return share_text(json.load(fh))
     except Exception:
         return None
 
@@ -6270,7 +6302,7 @@ def _campaign_labels_read(jobs):
     for path in list(_CYCLE_RECORD_CACHE):
         if os.fspath(path).endswith(os.path.join(".runtime", "artifact-admission", "v1", "index.json")):
             _CYCLE_RECORD_CACHE.pop(path, None)
-    observed = {}
+    observed, campaign_members = {}, {}
     def read_json(path):
         if path not in observed:
             observed[path] = _stat_memo(_CYCLE_RECORD_CACHE, path, _read_cycle_record)
@@ -6299,7 +6331,8 @@ def _campaign_labels_read(jobs):
                 rec = _stat_memo(_CYCLE_RECORD_CACHE, path, _read_cycle_record)
                 if isinstance(rec, dict) and rec.get("route_id") == rid:
                     titles[(root, rid)] = cycle_title(root, rec, read_json,
-                                                    validation_cache=_TITLE_VALIDATION_CACHE)
+                                                    validation_cache=_TITLE_VALIDATION_CACHE,
+                                                    campaign_members=campaign_members)
                     remaining.discard(rid)
                 else:
                     _CYCLE_ROUTE_PATHS.pop((root, rid), None)
@@ -6320,7 +6353,8 @@ def _campaign_labels_read(jobs):
             for rid, (path, rec) in matches.items():
                 _CYCLE_ROUTE_PATHS[(root, rid)] = path
                 titles[(root, rid)] = cycle_title(root, rec, read_json,
-                                                validation_cache=_TITLE_VALIDATION_CACHE)
+                                                validation_cache=_TITLE_VALIDATION_CACHE,
+                                                    campaign_members=campaign_members)
         except (OSError, TypeError, ValueError):
             continue
     for job in jobs:

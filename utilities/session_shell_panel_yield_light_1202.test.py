@@ -100,6 +100,8 @@ const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!
 // 12-01 (the person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까. 하네스까지만 쓰면 될것 같네.."): a request's
 // own row (the mark first) is the one intended difference from the before renderer; the digest compares everything else.
 const REQUEST_ROW=r=>/^│ │ [→←✓✕] /.test(r.map(p=>p.text).join(''));
+// (12-30, the person: owner, worker and frame name their harness alike: so are a doer's own rows, by their role's column and when the gauge goes.)
+const DOER_ROW=r=>/^│ │ +(?:│ +)?(?:↳ )?\S (?:owner|worker) /.test(r.map(p=>p.text).join(''));
 // (12-16: the second tab's new name, `소통` for `요청`, is an intended difference too: it is read as the old name.)
 const renamed=r=>r.map(p=>/^소통( |$)/.test(p.text)?{...p,text:p.text.replace(/^소통/,'요청')}:p);
 const undress=r=>{const out=[];for(let i=0;i<r.length;i++){const p=r[i];
@@ -114,7 +116,7 @@ const maskText=s=>{let r=s.replace(/›/g,'─');
 // (12-26: `picked`, the look of the cells the mouse selected, is no cell of the screen: it is set aside.)
 // (12-22: a request row's press names its request, `popup:MESSAGES:request:<id>`, an intended difference too: it is read as the old press, its place as it is.)
 const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:h.action?.startsWith('popup:MESSAGES:request:')?{...h,action:'popup:MESSAGES'}:h;
-const digest=(v,settings)=>crypto.createHash('sha256').update(JSON.stringify(settings?{...v,picked:undefined,rows:v.rows.map((r,i)=>i?renamed(r):unflag(r)).filter(r=>!REQUEST_ROW(r)),hits:v.hits.filter(h=>h.action!=='steward')}:{rows:v.rows.map((r,i)=>i?renamed(undress(r)):unflag(r)).filter(r=>!REQUEST_ROW(r)).map(r=>maskText(r.map(p=>p.text).join(''))),
+const digest=(v,settings)=>crypto.createHash('sha256').update(JSON.stringify(settings?{...v,picked:undefined,rows:v.rows.map((r,i)=>i?renamed(r):unflag(r)).filter(r=>!REQUEST_ROW(r)),hits:v.hits.filter(h=>h.action!=='steward')}:{rows:v.rows.map((r,i)=>i?renamed(undress(r)):unflag(r)).filter(r=>!REQUEST_ROW(r)&&!DOER_ROW(r)).map(r=>maskText(r.map(p=>p.text).join(''))),
   hits:v.hits.filter(h=>h.action!=='steward').map(normHit),routeArea:v.routeArea||null})).digest('hex');
 // (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
 const draw=a=>{globalThis.__calls=0;const v=pv.render({...a,tabGap:false});return {digest:digest(v,a.settings!==undefined),calls:globalThis.__calls};};

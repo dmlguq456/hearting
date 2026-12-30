@@ -842,6 +842,21 @@ def envelope_bytes(op_id: str, payload: bytes) -> bytes:
     return b'{"op_id":"%s","payload":%s}\n' % (op_id.encode("utf-8"), payload[:-1])
 
 
+# The last history `fold_once` folded, at most one per process. An operation's ID is the digest of
+# its content, so the same IDs are the same history and the same fold.
+_LAST_FOLD: FoldResult | None = None
+
+
+def _kept_operation(raw: bytes) -> ValidatedOperation | None:
+    """The operation of the kept fold with exactly these canonical bytes: it was checked for that fold."""
+    last = _LAST_FOLD
+    if last is None:
+        return None
+    start = len('{"op_id":"')
+    kept = last.classification.operations.get(raw[start:start + 64].decode("ascii", "replace"))
+    return kept if kept is not None and kept.raw == raw else None
+
+
 def validate_operation(operation: ValidatedOperation | Mapping[str, Any] | bytes |
                        bytearray | memoryview | str,
                        path: str | None = None) -> ValidatedOperation:
@@ -855,6 +870,11 @@ def validate_operation(operation: ValidatedOperation | Mapping[str, Any] | bytes
         envelope, raw = dict(operation), canonical_bytes(operation)
     else:
         raw = operation.encode("utf-8") if isinstance(operation, str) else bytes(operation)
+        envelope = None
+    kept = _kept_operation(raw)
+    if kept is not None and path in (None, kept.path):
+        return kept
+    if envelope is None:
         envelope = canonical_loads(raw)
     if not isinstance(envelope, Mapping):
         raise ProtocolError("invalid-envelope", "envelope must be an object")
@@ -1746,6 +1766,26 @@ def fold_operations(operations: Iterable[Any] | Mapping[str, Any] |
     return FoldResult(failed, {}, {}, {}, {}, {}, {}, empty, empty)
 
 
+def fold_once(operations: Iterable[Any] | Mapping[str, Any]) -> FoldResult:
+    """`fold_operations`, except that the history this process folded last is not folded again.
+
+    Every step of an exchange asks for the fold of the whole history, and most steps ask about the
+    same one. The result is shared: nobody may change it. A history with a hard failure is never kept.
+    """
+    global _LAST_FOLD
+    classified = classify_operations(operations)
+    if classified.hard_failures:
+        return fold_operations(classified)
+    if (_LAST_FOLD is not None
+            and _LAST_FOLD.classification.operations.keys() == classified.operations.keys()):
+        return _LAST_FOLD
+    _LAST_FOLD = None   # let go first: two folds are never held at once
+    result = fold_operations(classified)
+    if not result.classification.hard_failures:
+        _LAST_FOLD = result
+    return result
+
+
 def resolved_blocked_by(
     result: Any, *, work_limit: int = MAX_RESOLUTION_WORK
 ) -> dict[str, str]:
@@ -1821,6 +1861,6 @@ __all__ = [
     "PROTOCOL_MAJOR", "ProtocolError",
     "SUPPORTED_SCHEMA_MINORS", "ValidatedOperation", "build_operation",
     "canonical_bytes", "canonical_json_bytes", "canonical_loads",
-    "classify_operations", "fold_operations", "operation_path",
+    "classify_operations", "fold_once", "fold_operations", "operation_path",
     "parse_canonical_json", "resolved_blocked_by", "validate_operation",
 ]
