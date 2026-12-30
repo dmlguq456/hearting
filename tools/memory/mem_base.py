@@ -249,6 +249,27 @@ class _AddressName(str):
 NAMES_TYPE = "convention"
 NAMES_SOURCE = "project-names"
 NAMES_TAG = "reach:search-only:project-names"
+# A problem the person told of, with what was fixed before, is one durable record for every project (``fixed_problems``).
+PROBLEM_TYPE = "convention"
+PROBLEM_SOURCE = "fixed-problem:"       # and the problem's id
+PROBLEM_TAG = "reach:search-only:fixed-problem"
+
+
+def problem_sql(alias):
+    """The predicate of a record that keeps a problem and its fixes; what only its own section shows leaves it out."""
+    return f"({alias}.type='{PROBLEM_TYPE}' AND substr(COALESCE({alias}.source,''),1,{len(PROBLEM_SOURCE)})='{PROBLEM_SOURCE}')"
+
+
+def own_list_sql(alias):
+    """The predicate of a record the runtime keeps for itself, never a memory to show or tidy: the names a project had
+    before, and a problem with its fixes. ``own_list`` says it of one record."""
+    return f"({problem_sql(alias)} OR {alias}.type='{NAMES_TYPE}' AND {alias}.source IS '{NAMES_SOURCE}')"
+
+
+def own_list(rtype, source):
+    return (rtype, source) == (NAMES_TYPE, NAMES_SOURCE) or rtype == PROBLEM_TYPE and str(source or "").startswith(PROBLEM_SOURCE)
+
+
 _NAMES_INTRO = ("This project had the names below before. Their records stay under them and are read here together "
                 "(`mem reattribute --folder --undo` ends that).")
 _NAME_ENDED = "ended: "
