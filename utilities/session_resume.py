@@ -14,6 +14,7 @@ import time
 
 PREFIX = "native-resume-v1:"
 TAIL_BYTES = 512 * 1024
+OWN_TURN_SECONDS = 60       # a Codex start hook runs this soon after the turn it belongs to began
 NEEDS_WAKE = frozenset({"interrupted-turn", "queued-task-result", "open-work"})
 ATTENTION = NEEDS_WAKE | {"open-work-unobserved"}
 FINISHED = frozenset({"completed", "human-wait", "activity-after-resume"})
@@ -126,11 +127,16 @@ def _read_native_state(harness, sid, transcript, *, resumed_at):
         if tools not in sys.path:
             sys.path.insert(0, tools)
         from fleet.collectors.shell_jobs import _codex_payload
-        state, last_end = "unknown", -1
+        state, last_end, own_turn = "unknown", -1, False
         commands, questions = {}, set()
         for index, row in enumerate(rows):
             payload = _codex_payload(row) or {}
             kind = payload.get("type")
+            before = state
+            # Codex starts no hook when a window is reopened, only inside its first turn. That turn is
+            # running, not cut: what counts is how the one before it ended.
+            own_turn = own_turn or (kind in {"task_started", "turn_started"} and
+                                    (_epoch(row.get("timestamp")) or 0) >= resumed_at - OWN_TURN_SECONDS)
             if kind in {"item.started", "item.completed"}:
                 item = payload.get("item") or {}
                 owner = row.get("thread_id") or row.get("session_id") or payload.get("thread_id") or payload.get("session_id")
@@ -167,6 +173,8 @@ def _read_native_state(harness, sid, transcript, *, resumed_at):
                     elif state != "human-wait":
                         state = "completed"
                     last_end = index
+            if own_turn and state == "interrupted-turn":
+                state = before
             if (row.get("type") == "response_item" and payload.get("role") == "assistant"
                     and (_epoch(row.get("timestamp")) or 0) >= resumed_at):
                 return "activity-after-resume"
