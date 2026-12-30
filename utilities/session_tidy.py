@@ -4889,9 +4889,10 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
         notice_block = ""
         if notices:
             t = _ui_translator()
-            notice_block = "\n".join(n["text"] if str(n.get("id")).startswith("came:")  # (`peer_servers.arrive`)
-                                     else t("tidy.notice.result", text=n["text"]) for n in notices)
-            notice_block = _cut_bytes(notice_block, NOTICE_MAX_BYTES)[0]
+            came = [n["text"] for n in notices if str(n.get("id")).startswith("came:")]  # (`peer_servers.arrive`)
+            notice_block = "\n".join(t("tidy.notice.result", text=n["text"]) for n in notices
+                                     if not str(n.get("id")).startswith("came:"))
+            notice_block = "\n".join([*came[-1:], *filter(None, [_cut_bytes(notice_block, NOTICE_MAX_BYTES)[0]])])
             parts.append(notice_block)
         card_seat = seat
         project_fallback = seat.kind == "project" and not _native_session_key(harness, sid)

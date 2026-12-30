@@ -1967,10 +1967,39 @@ class _TargetClear:
         self.assertEqual(self.targets_of('a1'), {'x'})
         self.ended = {'a1', 'x', 'x2'}
         self.rows[:] = [row for row in self.rows if row.session_id != 'x2']
+        self.current = None
+        arm = json.loads(self.ps._watch_paths(self.first, self.root).arm.read_text())
+        self.ps._settle_terminal_watch_if_unobserved(self.first, arm, self.root, reason_override='steward-exited')
         role = self.ps.supervision_of(('claude', 'a1'), {(self.h, 'x2')})
         self.assertEqual([entry['session_id'] for entry in role['targets']], ['x2'])
+        self.assertEqual([(arm['target'], arm['agent']['session_id']) for arm, _receipt in role['watches']], [(f'{self.h}:x2', 'x2')])
+        with self.on_the_other_server(), self.marked('turn-now'):
+            self.ps.supervision_arrives(role)
+            self.session('x2', self.primary, harness=self.h)
+            self.reopened('a1', 'claude')
+            self.current = 'x2'
+            self.assertTrue(self.reopened('x2'))
+            (again, *rest), = self.open_watches()
+            self.assertEqual((rest[:2], self.targets_of('a1')), (['a1', 'x2'], {'x2'}))
+            self.assertEqual(json.loads(self.ps._watch_paths(again, self.root).arm.read_text())['initial_turn'], 'turn-now')
         self.ps.supervision_left(role)
-        self.assertIsNone(self.targets_of('a1'))
+        self.assertEqual((self.targets_of('a1'), [name for name in self.files() if not name.endswith('.ack.json')]), (None, []))
+
+    def test_4l_an_old_id_on_its_own_row_is_not_the_new_one_that_moves(self):
+        self.clear('x', 'x2')
+        second = self.arm('x2')
+        self.x_opened_again()                                    # A supervises both, X in another window
+        self.x2_window_closed()
+        self.current = None
+        self.ended.add('a1')
+        role = self.ps.supervision_of(('claude', 'a1'), {(self.h, 'x2')})
+        self.assertEqual(([entry['session_id'] for entry in role['targets']], [arm['watch_id'] for arm, _receipt in role['watches']]),
+                         (['x2'], [second]))
+        self.ps.supervision_left(role)
+        for _again in range(2):                                  # X is no part of X2's move, then or at the same command again
+            self.assertEqual((self.targets_of('a1'), [watch[0] for watch in self.open_watches()], self.winners()),
+                             ({'x'}, [self.first], {'x': 'a1'}))
+            self.assertIsNone(self.ps.supervision_of(('claude', 'a1'), {(self.h, 'x2')}))
 
     def test_5_after_the_stewards_own_clear_its_successor_holds_the_follow_and_lets_it_go(self):
         self.steward_clear()

@@ -600,32 +600,36 @@ def _why_not(steward, windows, here, there, own, server, t):
 # --- who supervises whom ---------------------------------------------------
 
 def _relate(steward, windows, server):
-    """Fill in who supervises these windows and whom they supervise. The windows at the other end of it that an
-    earlier move brought to that server."""
+    """Fill in who supervises these windows and whom they supervise, told apart as the screen and a release do. The
+    windows at the other end of it that an earlier move brought to that server."""
     import dispatch_seat_handover as handover
-    graph = handover.lineage_graph()
-    by_who = {window.who: window for window in windows}
+    before = {window.who: window for window in _closed_windows(_run(None, _list()).stdout.split(), server)[0]}
+    known = {**before, **{window.who: window for window in windows}}
+    named, graph, sessions = steward._named_among(list(known)), handover.lineage_graph(), peer_address.native_sessions()
     for role in handover.resolved_steward_relations():
-        holder = (role["holder"]["harness"], role["holder"]["sid"])
+        holder = role["holder"]["harness"], role["holder"]["sid"]
+        if holder not in known and peer_address.presence(*holder, sessions=sessions) == "absent":
+            continue  # one that ended supervises nobody
         for entry in role["targets"]:
-            if entry.get("session_id"):
-                target = entry["harness"], handover._chain_end(graph, entry["harness"], entry["session_id"])[0]
-                if holder in by_who:
-                    by_who[holder].under.add(target)
-                if target in by_who:
-                    by_who[target].over.add(holder)
-    others = set().union(*(window.under | window.over for window in windows)) - set(by_who)
-    let_go, _closing, _back = _closed_windows(_run(None, _list()).stdout.split(), server) if others else ((), (), ())
-    before = {window.who: window for window in let_go if window.who in others}
-    for window in before.values():
+            target = named(entry) or (entry.get("harness"), entry.get("session_id"))
+            if target[1] and target not in known and peer_address.presence(*target, sessions=sessions) == "absent":
+                target = target[0], handover._chain_end(graph, *target)[0]
+            if holder in known:
+                known[holder].under.add(target)
+            if target in known:
+                known[target].over.add(holder)
+    moving = {window.who for window in windows}
+    before = [window for who, window in before.items() if who not in moving and moving & (window.under | window.over)]
+    for window in before:
         _locate(steward, window, server)
-    return [window for window in before.values() if window.gone and not window.elsewhere]
+    return [window for window in before if window.gone and not window.elsewhere]
 
 
 def _apart(steward, windows, there):
     """The living sessions here at the other end of these windows' supervision, by name; not the ones ``there``."""
-    others = set().union(*(window.under | window.over for window in windows)) - there
-    return sorted(steward.peer_message.peer_alias(*other) for other in others if peer_address.presence(*other) != "absent")
+    others, sessions = set().union(*(window.under | window.over for window in windows)) - there, peer_address.native_sessions()
+    return sorted(steward.peer_message.peer_alias(*other) for other in others
+                  if other[1] and peer_address.presence(*other, sessions=sessions) != "absent")
 
 
 def _name_started(steward):
@@ -656,8 +660,8 @@ def _hand_role(host, role):
 
 
 def _carry_roles(steward, host, there):
-    """Bring along what these sessions, all on that server now, supervise of each other. Why that did not come
-    through, or ``""``: then it is still here, and the same command brings it."""
+    """Bring along what these sessions, all on that server now, supervise of each other. Why that did not come all
+    the way, or ``""``: the rest of it is still here then, and the same command finishes it."""
     why = ""
     for who in sorted(there):
         try:
@@ -974,7 +978,9 @@ def _survey(steward, targets, server, host, dry_run, t):
     movable = [window for window in windows if window.movable]
     if not dry_run and not _HELD:  # (the process left behind has them already)
         _claim(movable)
-    before = _relate(steward, movable, server)
+    before = []
+    with contextlib.suppress(Exception):  # what cannot be read keeps no window here; `_carry_roles` says so
+        before = _relate(steward, movable, server)
     with concurrent.futures.ThreadPoolExecutor() as pool:
         here, there = pool.map(lambda side: _look(side, movable, before), (None, host))
     why = [t("session_move.no.window", window=target) for target in strangers]
@@ -1143,7 +1149,7 @@ def _move(targets, server, dry_run, say, t):
             for line in _staying(window, server, t):
                 say("    " + line)
         left = _apart(steward, windows, beside | {window.who for window in windows})
-        if left:
+        if left and (dry_run or any(window.asks for window in todo)):  # else it is said once they are there
             say(t("session_move.supervision", others=", ".join(left)))
     asked_within = not why and any(window.asks for window in todo)
     if dry_run:

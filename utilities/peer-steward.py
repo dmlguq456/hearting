@@ -4761,15 +4761,12 @@ def hand_over_role(predecessor, successor, seat):
         settle_steward_exited_watch, reason=_TARGET_RELEASED))
 
 
-def _supervises(harness, sid):
-    """``(who, entry)`` for each target of the roles this session holds: who that is now, ``(harness, session id)``, or
-    None for one without an ID and for its own entry as a steward. A role that cannot be read raises."""
-    import dispatch_seat_handover as handover
-    graph = handover.lineage_graph()
-    for role in handover.resolved_steward_relations(harness, sid, strict=True):
-        for entry in role.get("targets") or ():
-            who = entry.get("harness"), entry.get("session_id")
-            yield (who[0], handover._chain_end(graph, *who)[0]) if who[1] else None, entry
+def _named_among(others):
+    """Which of ``others``, each ``(harness, session id)``, an entry or a watch's agent names now, or None: by the rule
+    of the screen and of a release (`_aims_at`), so what goes is what is let go here."""
+    screens = {}
+    aims = {other: _aims_at(*other, screens, release=True) for other in others}
+    return lambda entry: next((other for other, aimed in aims.items() if aimed(entry)), None)
 
 
 def supervision_of(steward, others):
@@ -4779,20 +4776,21 @@ def supervision_of(steward, others):
     Its own entry as a steward goes too, each target under its ID of now and without its window here, and each
     watch that only the closed windows ended. What cannot be read, or has not ended yet, raises."""
     import dispatch_seat_handover as handover
-    targets, repository = {}, None
-    for who, entry in _supervises(*steward):
-        if who in others or who is None and peer_message._has_explicit_self_entry({"targets": {"-": entry}}):
-            entry = {key: value for key, value in entry.items()
-                     if key not in ("pane", "server", "namespace", "start_process")}
-            if (entry.get("ts") or "") >= (targets.get(who, {}).get("ts") or ""):
-                targets[who] = {**entry, "session_id": who and who[1]}
-    for role in handover.resolved_steward_relations(*steward, strict=True) if targets else ():
+    named, targets, watches, repository = _named_among(others), {}, [], None
+    for role in handover.resolved_steward_relations(*steward, strict=True):
         origin = role.get("origin") or {}
         origin = _read_json(peer_message.steward_marker_path(origin.get("harness"), origin.get("sid"))) or {}
         repository = repository or origin.get("repository")
+        for entry in role.get("targets") or ():
+            who = named(entry)
+            if who or peer_message._has_explicit_self_entry({"targets": {"-": entry}}):
+                entry = {key: value for key, value in entry.items()
+                         if key not in ("pane", "server", "namespace", "start_process")}
+                if (entry.get("ts") or "") >= (targets.get(who, {}).get("ts") or ""):
+                    targets[who] = {**entry, **(dict(zip(("harness", "session_id"), who)) if who else {})}
     for reference in handover.resolved_watch_references(*steward, strict=True):
-        agent, paths = reference.get("agent") or {}, _watch_paths(reference["watch_id"])
-        if (agent.get("harness"), agent.get("session_id")) in others and paths.arm.exists():
+        paths = _watch_paths(reference["watch_id"])
+        if paths.arm.exists() and named(_watch_agent(reference)):
             settle_steward_exited_watch(reference["watch_id"])
             deadline = time.monotonic() + _RETIRE_SECONDS
             while time.monotonic() < deadline:
@@ -4802,11 +4800,18 @@ def supervision_of(steward, others):
             else:
                 raise OSError("watch-not-settled")
     here = {"watcher": {}, "steward_seat": None, "server": "default", "steward_server": "default"}  # each is this server's own
-    watches = [[{**arm, **here, "steward": {**arm["steward"], "session_id": steward[1]}}, receipt]
-               for target, holder, _watch_id, arm, receipt in _cut_watches(*steward)
-               if holder == tuple(steward) and target in others]
+    for target, holder, _watch_id, arm, receipt in _cut_watches(*steward):
+        who = named(_watch_agent(arm)) if holder == tuple(steward) else None
+        if who:
+            arm = {**arm, **here, "steward": {**arm["steward"], "session_id": steward[1]}}
+            if who != target:  # it cleared, and no watch had followed yet: watched as it is found there, as a follow does
+                arm.update(target=":".join(who), agent={**arm["agent"], "harness": who[0], "session_id": who[1]})
+                receipt = {**receipt, "observed_status": "idle"}
+            watches.append([arm, receipt])
+    # The file of a role that was let go already is what a `supervision_left` that was cut off had still to remove.
+    left = peer_message.steward_marker_path(*steward).exists() and not peer_message.open_roles_of(*steward)
     return {"steward": list(steward), "targets": list(targets.values()), "repository": repository,
-            "watches": watches} if targets or watches else None
+            "watches": watches} if targets or watches or left else None
 
 
 def supervision_arrives(role):
@@ -4830,20 +4835,11 @@ def supervision_arrives(role):
 
 
 def supervision_left(role):
-    """The other server holds what `supervision_of` gave, so it ends here: these targets, the role with its last one,
-    and the watches, of which only the acknowledgement stays. Run again, it finishes."""
+    """The other server holds what `supervision_of` gave, so it ends here: the watches, of which only the
+    acknowledgement stays, then these targets, and the role with its last one. In this order: while a watch is left
+    here, the role still names whose it is, so that the same command run again finds it."""
     import dispatch_seat_handover as handover
-    steward, held = tuple(role["steward"]), list(_supervises(*role["steward"]))
-    gone = {(entry["harness"], entry["session_id"]) for entry in role["targets"] if entry["session_id"]}
-    if any(who not in gone and not peer_message._has_explicit_self_entry({"targets": {"-": entry}}) for who, entry in held):
-        for target in gone:
-            released = release_steward_target(*steward, *target)
-            if released["status"] == "failed":
-                raise OSError(released["reason"])
-    elif held:
-        with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
-            if peer_message.cmd_release(argparse.Namespace(harness=steward[0], session_id=steward[1])):
-                raise OSError("steward-not-released")
+    steward = tuple(role["steward"])
     for watch_id in (arm["watch_id"] for arm, _receipt in role["watches"]):
         chain = []  # with the ones it followed: without it, an older one would be the one to go on here
         while watch_id and (arm := _read_json(_watch_paths(watch_id).arm)):
@@ -4859,6 +4855,18 @@ def supervision_left(role):
             paths = _watch_paths(watch_id)
             paths.arm.unlink()  # destructive-ok: reason=the server its two sessions went to holds it; boundary=<dispatch-state-root>/peer-watches/<watch_id>.json
             paths.receipt.unlink(missing_ok=True)  # destructive-ok: reason=as its arm just above; boundary=<dispatch-state-root>/peer-watches/<watch_id>.receipt.json
+    gone = {(entry["harness"], entry["session_id"]) for entry in role["targets"] if entry["session_id"]}
+    named, held = _named_among(gone), [entry for one in handover.resolved_steward_relations(*steward, strict=True)
+                                       for entry in one.get("targets") or ()]
+    if any(not named(entry) and not peer_message._has_explicit_self_entry({"targets": {"-": entry}}) for entry in held):
+        for target in gone:
+            released = release_steward_target(*steward, *target)
+            if released["status"] == "failed":
+                raise OSError(released["reason"])
+    elif peer_message.steward_marker_path(*steward).exists() or held:
+        with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
+            if peer_message.cmd_release(argparse.Namespace(harness=steward[0], session_id=steward[1])):
+                raise OSError("steward-not-released")
 
 
 def _settle_terminal_watch_if_unobserved(watch_id, arm, root=None,

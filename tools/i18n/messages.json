@@ -7571,8 +7571,8 @@
    "ko": "직접 하실 것 하나: 저쪽 {window} 창이 {folder} 폴더를 믿는지 묻습니다. 한 번 누르시면 나머지 창이 이어서 열립니다."
   },
   "session_move.uncarried": {
-   "en": "{server} has not taken over who supervises whom between these windows yet ({why}). It is still kept here; run the same command to bring it.",
-   "ko": "이 창들 사이의 감독 관계를 {server} 서버가 아직 받지 않았습니다({why}). 이쪽에 그대로 있으니 같은 명령을 다시 치면 마저 넘깁니다."
+   "en": "Who supervises whom between these windows has not gone over to {server} completely ({why}). Run the same command to finish it.",
+   "ko": "이 창들 사이의 감독 관계를 {server} 서버로 다 넘기지 못했습니다({why}). 같은 명령을 다시 치면 마저 넘깁니다."
   },
   "session_move.unknown": {
    "en": "Nobody can say whether {server} has taken these: {windows}. They are not opened here. Run the same command once {server} can be reached again.",

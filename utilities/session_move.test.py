@@ -249,6 +249,17 @@ if cut != "-":                                     # "_send:2:before": killed as
             os.kill(os.getpid(), signal.SIGKILL if when == "after" else signal.SIGTERM)
         return done
     setattr(session_move, step, killed)
+if world().get("at_unlink"):                       # [a file's name, "fail" or "kill"]: what becomes of removing it
+    import pathlib
+    unlink = pathlib.Path.unlink
+    def cut_off(path, *args, **kwargs):
+        name, how = world()["at_unlink"]
+        if path.name == name:
+            if how == "kill":
+                os.kill(os.getpid(), signal.SIGKILL)
+            raise OSError("no removing now")
+        return unlink(path, *args, **kwargs)
+    pathlib.Path.unlink = cut_off
 def pausing(step, real):                           # the process left behind waits before the named step
     def paused(*args):
         while world().get("pause") == step:
@@ -1104,6 +1115,7 @@ class SessionMoveTest(unittest.TestCase):
                 self.assertEqual(duty("print(store.get('retire-test')['state'])").strip(), "cancelled")
 
     def test_a_dry_run_says_what_would_be_done(self):
+        self.supervise()
         before, state = self.snapshot(), self.state()
         done = self.move("w1:p3", "--dry-run")
         self.assertEqual(done.returncode, 0)
@@ -1224,7 +1236,7 @@ class SessionMoveTest(unittest.TestCase):
             for extra in (("--dry-run",), ()):
                 done = test.move(moved, *extra, lang="ko")
                 test.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-                test.assertIn("\n함께 가지 않는 감독 관계: [%s] — " % shown, done.stdout)
+                test.assertEqual(done.stdout.count("\n함께 가지 않는 감독 관계: [%s] — " % shown), 1, done.stdout)
                 test.assertEqual(test.marker(test.here, ANN).read_bytes(), before)
                 test.assertEqual(list(test.watches(test.here)), [test.WATCH])
             test.assertEqual((test.supervised(test.there), test.watches(test.there)), (None, {}))
@@ -1275,13 +1287,32 @@ class SessionMoveTest(unittest.TestCase):
             test.ways(how=how, needle="__arrive", skip=1)  # (the first such call looks whether it has Hearting)
             done = test.move("74", "b2")
             test.assertEqual(done.returncode, 3, done.stdout)
-            test.assertIn("node-c has not taken over who supervises whom between these windows yet (%s)." % said, done.stdout)
+            test.assertIn("Who supervises whom between these windows has not gone over to node-c completely (%s)." % said, done.stdout)
             test.assert_there((ANN, BEN))
             test.assertEqual((test.supervised(test.here), test.supervised(test.there)), ([BEN], there))
             test.assertEqual(test.move("74", "b2").returncode, 0)
             test.assert_carried()
 
         self.each(check, [("before", "that server is off or cannot be reached", None), ("after", "the connection broke off", [BEN])])
+
+    def test_what_was_cut_off_while_it_left_here_is_finished_by_the_same_command(self):
+        def check(test, name, how, first):
+            test.supervise()
+            if first:                                     # the one it watches went before; the command names the steward alone
+                test.world(test.here, alive=[ANN])
+                test.assertEqual(test.move(first).returncode, 0)
+            test.world(test.here, alive=[], at_unlink=[name, how])
+            command = ("74",) if first else ("74", "b2")
+            done = test.move(*command)
+            test.assertEqual(done.returncode, 3 if how == "fail" else -signal.SIGKILL, done.stdout)
+            if how == "fail":
+                test.assertIn("has not gone over to node-c completely (", done.stdout)
+            test.world(test.here, at_unlink=None)
+            test.assertEqual(test.move(*command).returncode, 0)
+            test.assert_carried()
+
+        self.each(check, [(name, how, first) for name in (self.WATCH + ".json", ANN + ".json")
+                          for how in ("fail", "kill") for first in ("", "b2")])
 
     def test_a_release_there_that_takes_no_relation_is_named(self):
         self.supervise()
@@ -1310,6 +1341,12 @@ class SessionMoveTest(unittest.TestCase):
                 self.assertRegex(next_words(harness, sid), r"^이 창은 \d\d-\d\d \d\d:\d\d에 node-b 서버에서 node-c 서버로 옮겨 왔고, "
                                  r"옮기기는 끝났습니다\. 앞 서버의 임시 파일과 뒤에서 돌던 프로세스는 여기 없습니다\.\n$")
                 self.assertEqual(next_words(harness, sid), "\n")
+        subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r)\nimport session_tidy as tidy\n"
+                        "for name, text in (('other', 'x' * 500), ('came:1', 'older'), ('came:2', 'it came')):\n"
+                        "    tidy.write_notice(tidy.Seat('project', '', harness='claude', sid=%r), text, author_harness='claude', author_sid=%r, notice_id=name)"
+                        % (str(HERE), ANN, ANN)], check=True, timeout=60, env={"HOME": str(self.there), "PATH": "/usr/bin:/bin", "HEARTING_TEST_ISOLATED": "1"})
+        said = next_words("claude", ANN).splitlines()      # a long line that waits too takes none of its room
+        self.assertEqual((said[0], said[1][:20], len(said)), ("it came", "[tidy result] xxxxxx", 2))
         self.assertEqual(self.move("74", "a1").returncode, 0)                  # and later, after it was said
         self.assertEqual(next_words("claude", ANN), "\n")
         self.assertFalse((self.there / "letters").exists())                    # no turn was opened for it
