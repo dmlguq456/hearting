@@ -7826,6 +7826,10 @@
    "en": "Cairn registration being sent{which} — another command is sending it; see `hearting show --status` for the result",
    "ko": "케언 등록 보내는 중{which} — 다른 명령이 이 등록을 보내고 있음. 결과는 `hearting show --status`에서"
   },
+  "show.cairn.kind_unsaid": {
+   "en": "Cairn shows it only as a document. Next time say what it is with --kind: design (a mockup) · report (results, status) · research (findings, a comparison) · drawing (a diagram) · data (figures)",
+   "ko": "케언에는 유형이 「문서」로만 보입니다. 다음에 건넬 때는 --kind에 맞는 것을 적으세요: 시안 design · 결과나 현황 report · 조사나 비교 research · 구조도 drawing · 수치 data"
+  },
   "show.cairn.no_record": {
    "en": "No Cairn registration is recorded for it",
    "ko": "케언 접수 기록 없음"

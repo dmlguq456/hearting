@@ -882,7 +882,8 @@ own (the campaign, with an ID from the project and the campaign, or the
 project's one unsorted work); the page title (an HTML page's `<title>`; a
 Markdown file's `title` in its leading metadata block, else its first `# `
 heading outside code blocks; else the bundle's name); `--kind` (a document by
-default); and what the person is asked, `--ask review|select|approve` (a new
+default; a page or Markdown file that goes as `document` or `other` gets one line
+telling the agent which kinds there are); and what the person is asked, `--ask review|select|approve` (a new
 result by default) with `--reason` (a default line per kind otherwise;
 `attention.stated` says whether the line sent is the given one);
 `synthetic` is always a boolean. The attention ID follows (project, work,
