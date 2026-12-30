@@ -1132,11 +1132,10 @@ def list_cycle_records(root: Path, *, route_ids=None, prior=None) -> List[Dict[s
             projected, matching = set(), set()
         known = {row.get("cycle_id") for row in rows}
         candidates = (matching | (set(index.cycle_ids) - projected)) - known - {None}
-    for cycle_id in sorted(candidates):
-        record = (read_cycle_record(root, cycle_id) if route_ids is None
-                  else _read_cycle_record_of_route(root, str(directory), cycle_id, route_ids))
-        if record is not None:
-            rows.append(record)
+    rows += [record for record in _read_many(
+        lambda cycle_id: (read_cycle_record(root, cycle_id) if route_ids is None
+                          else _read_cycle_record_of_route(root, str(directory), cycle_id, route_ids)),
+        sorted(candidates)) if record is not None]
     return rows
 
 
