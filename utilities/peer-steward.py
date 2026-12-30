@@ -8726,8 +8726,8 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
 # answer; 12-11: other sessions' unsendable answers and completions held a
 # steward's panel notice).
 NOTICE_SWEEP_LIMIT = 8
-# How long the runner goes without asking again whether a session that was not proven ended has
-# ended: each asking reads the process table, and what waits for the answer is a month old.
+# How long the runner goes without asking again whether a session is gone whose month-old notice it
+# could not close: each asking reads the process table, and there is no hurry.
 LEFT_BEHIND_LOOK_S = 600.0
 
 
@@ -8743,12 +8743,13 @@ def _resume_session_notice_obligations(duties, store, *, read_context=None,
         human_wait_state.flush_message_decisions()
 
 
-def _codex_queue_holds(harness, sid, ref, message):
+def _codex_queue_holds(harness, sid, ref, message, *, runner_gone=bool):
     """Whether a Codex transfer still sits in that thread's native queue (unknown: it does).
 
     An item added behind an interrupted turn stays queued while the person's own turns come and
     go; a later answer started before it would run first. Started or steered input is no longer
-    queued; any other ``native-queue-*`` receipt is checked against ``thread/queue/list``."""
+    queued; any other ``native-queue-*`` receipt is checked against ``thread/queue/list``, within
+    a second for all of its pages, and not at all once the runner has ended."""
     receipt = (message or {}).get("receipt")
     if (harness != "codex" or not isinstance(receipt, str) or not receipt.startswith("native-queue-")
             or receipt == "native-queue-started"):
@@ -8756,7 +8757,10 @@ def _codex_queue_holds(harness, sid, ref, message):
     try:
         import codex_queue_delivery as queue
         from codex_queue_dispatch import resolve_queue_socket
-        items = queue.list_queue(resolve_queue_socket(), sid, timeout=1.0)
+        socket_path = resolve_queue_socket()
+        if runner_gone():
+            return True
+        items = queue.list_queue(socket_path, sid, timeout=1.0, deadline=time.monotonic() + 1.0)
         return bool(queue._pending_item(items, "delivery-peer-" + ref)[0])
     except Exception:  # noqa: BLE001 - an unreadable queue keeps the wait
         return True
@@ -8802,16 +8806,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
     read_context = read_context or PeerReadContext(registry_append_only=True)
     not_ended = {} if selection is None else selection.setdefault("not_ended", {})
     runner_gone = (selection or {}).get("runner_gone", bool)
-
-    @functools.lru_cache(None)
-    def left_behind(harness, sid):
-        if time.monotonic() < not_ended.get((harness, sid), 0.0):
-            return False
-        ended = _left_behind(harness, sid, read_context)
-        if not ended:
-            not_ended[harness, sid] = time.monotonic() + LEFT_BEHIND_LOOK_S
-        return ended
-
+    closed = False
     with read_context.pinned_lineage():
         for duty in duties:
             if runner_gone():
@@ -8877,15 +8872,20 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                     selection.setdefault("recipients", {})[duty["id"]] = pair
                 look = (peer_obligations.settle_handed_answer(
                             store, duty, record, storage_sid, holder=pair,
-                            lifetime=functools.partial(_pass_lifetime, read_context=read_context))
+                            lifetime=functools.partial(_pass_lifetime, read_context=read_context),
+                            runner_gone=runner_gone)
                         if "answer_binding" in (record.get("receipt") or {}) else "")
                 if look == "closed":
                     continue
                 # SessionEnd can be followed by a resume of the same session, so its notices stay
-                # parked for the existing undeliverable grace period.
-                if (peer_obligations.undeliverable_due(duty.get("accepted_at")) and left_behind(*pair)
-                        and _close_left_behind(store, duty, record, *pair)):
-                    continue
+                # parked for the existing undeliverable grace period. A pass closes one: what was
+                # read for it says nothing of the next.
+                if (not closed and peer_obligations.undeliverable_due(duty.get("accepted_at"))
+                        and time.monotonic() >= not_ended.get(pair, 0.0)):
+                    closed = _close_left_behind(store, duty, source, pair, read_context)
+                    if closed:
+                        continue
+                    not_ended[pair] = time.monotonic() + LEFT_BEHIND_LOOK_S
                 if look:
                     looks[duty["id"]] = look
                 elif (harness != "codex" and record.get("claim_authority") in pending.CLAIM_AUTHORITIES
@@ -9032,33 +9032,33 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
             return
 
 
-def _left_behind(harness, sid, read_context):
-    """Whether this session is proven ended with no successor to take its notices on.
+def _close_left_behind(store, duty, source, holder, read_context):
+    """Close a month-old notice whose recipient ended with no successor; whether it did.
 
-    The record of an end can outlive it: a session opened again keeps its id."""
-    from dispatch_seat_handover import seat_way
+    The record of an end can outlive it (a session opened again keeps its id), and a seat can go
+    on at any time. So whether anybody is there to take the notice is read anew, for this one
+    notice, right before its duty is written, and never again from here for another."""
+    import dispatch_pending_delivery as pending
+    from dispatch_seat_handover import record_recipient_binding, seat_way
     from peer_address import presence
     from peer_steward_native import native_lifetime
+    harness, sid = holder
+    source_harness, storage_sid, delivery_id, jobs = source
+    root, observation = store.root.parent.parent.resolve(), duty.get("observation") or {}
     try:
-        return (_pass_lifetime(harness, sid, read_context) == "ended"
-                and len(seat_way(sid, harness) or ()) == 1
-                and native_lifetime(harness, sid) == "ended"
-                and presence(harness, sid) == "absent")
+        if _pass_lifetime(harness, sid, read_context) != "ended":
+            return False
+        record, ref = pending.read(root, storage_sid, delivery_id), observation.get("transfer_ref")
+        if ((record or {}).get("state") not in pending.OPEN_STATES
+                or ref and (peer_message._read_pending(ref, roots=[root], state_root=root) or {}).get(
+                    "state") == "received"   # its receipt settles it
+                or native_lifetime(harness, sid) != "ended" or presence(harness, sid) != "absent"
+                or record_recipient_binding(record, storage_sid, harness=source_harness, jobs=jobs) != holder
+                or len(seat_way(sid, harness) or ()) != 1):
+            return False
     except Exception:  # noqa: BLE001 - what cannot be read proves no end
         return False
-
-
-def _close_left_behind(store, duty, record, harness, sid):
-    """Close the duty of a notice nobody is left to take; False when its receipt is there to settle it,
-    or when a window or a process holds the session now, read last and for each notice by itself."""
-    from peer_address import presence
-    observation = duty.get("observation") or {}
-    root, ref = store.root.parent.parent.resolve(), observation.get("transfer_ref")
-    if ref and (peer_message._read_pending(ref, roots=[root], state_root=root) or {}).get("state") == "received":
-        return False
     answer = (record.get("receipt") or {}).get("answer_binding")
-    if presence(harness, sid) != "absent":
-        return False
     store.update(duty["id"], state="complete", delivery="not-required", cleanup="complete",
         expected_phases={observation.get("phase", "waiting")},
         observation={**observation, "recipient_sid": sid,
@@ -9070,8 +9070,8 @@ def _close_left_behind(store, duty, record, harness, sid):
 def _send_notice_group(store, root, jobs, group_key, group, read_context, looks, *, runner_gone=bool):
     """Try one recipient's group; True once a transfer was prepared or handed to its courier.
 
-    ``runner_gone`` is asked before each transfer and each question to a native queue: none is
-    begun once the runner has ended."""
+    ``runner_gone`` is asked right before each question to a window or a native queue and before
+    the claims of a new transfer: none is begun once the runner has ended."""
     import dispatch_pending_delivery as pending
     from dispatch_notice_state import keep_claim
     from dispatch_seat_handover import record_recipient_binding
@@ -9097,8 +9097,6 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks,
     # and one not told yet (``waiting``) steps aside the same way but keeps its duty.
     transfers, awaiting = {}, {}
     for item in group:
-        if runner_gone():
-            return
         obs = item[0].get("observation") or {}
         ref = obs.get("transfer_ref")
         if not ref or looks.get(item[0]["id"]) == "again":
@@ -9112,7 +9110,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks,
             continue
         since = peer_obligations.handed_over_at(harness, message, obs)
         if (not _prompted_since(harness, recipient_sid, since)
-                or _codex_queue_holds(harness, recipient_sid, ref, message)):
+                or _codex_queue_holds(harness, recipient_sid, ref, message, runner_gone=runner_gone)):
             awaiting = {}
             break
         awaiting[item[0]["id"]] = since
@@ -9138,7 +9136,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks,
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
             pass
     batch = [item for item in group if item[0]["id"] not in awaiting][:NOTICE_BATCH_LIMIT]
-    if not batch or runner_gone():
+    if not batch:
         return
     # Resume needs idle/empty; ordinary notices keep their existing steering
     # policy. An obsolete resume must not hold a useful completion behind it.
@@ -9153,6 +9151,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks,
         deferred = [item for item in batch
                     if not (item[0].get("observation") or {}).get("transfer_ref")
                     and "answer_binding" not in (item[4].get("receipt") or {})]
+        if deferred and runner_gone():
+            return
         if deferred and _codex_turn_in_progress(recipient_sid):
             for item in deferred:
                 store.update(item[0]["id"], state="pending", observation={
@@ -9248,9 +9248,10 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks,
             # Its message duty stays the runner's. This process offers its own transfer again
             # as well, or one a busy window turned away would wait for the runner.
             for message in pending_transfers.values():
+                _schedule_message_obligation(message, target)
+            for message in pending_transfers.values():
                 if runner_gone():
                     return
-                _schedule_message_obligation(message, target)
                 if harness == "codex":
                     _offer_to_codex(message["ref"], recipient_sid, attachment, message.get("original_target"),
                                     sessions=_pass_native_sessions(read_context))
@@ -9258,7 +9259,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks,
                     _offer_to_window(message["ref"], message, harness, recipient_sid, attachment)
             return
         if runner_gone():
-            return
+            return   # before the claims: a notice claimed is on its way, and is sent
         producer_records = []
         refs = []
         # A claim is an effect boundary: the group observes current lineage once,

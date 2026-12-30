@@ -8,6 +8,7 @@ names are unchanged.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import functools
 import importlib.util
 import itertools
 import sys
@@ -9637,14 +9638,119 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
         closed = {duty_id for duty_id in ids if self.store.get(duty_id)["state"] == "complete"}
         self.assertEqual(len(closed), 1)
 
-    def test_no_other_queue_question_begins_once_the_runner_ends_during_one(self):
-        import codex_queue_delivery as queue
-        for number in range(4):   # four notices in one transfer that still waits for its receipt
-            record = _legacy_notice("codex", "sid-codex", key="waits-%d" % number, subject="notice",
-                                    text="waits", jobs=self.jobs_path)
-            self.assertIsNotNone(record)
+    def test_a_seat_that_goes_on_meanwhile_keeps_its_month_old_notices(self):
+        import peer_steward_native
+        edge = functools.partial(SessionNoticeIntegrationCorrectionTest.edge, self, "claude")
+        for goes_on, closed in (("after the first close", 1), ("while the first is looked at", 0)):
+            with self.subTest(goes_on), self.transport("terminal-A") as native:
+                gone, onward = "gone-%d" % closed, "onward-%d" % closed
+                native.host.attach("claude", onward)
+                ids = {self._notice_for(gone, "%s-%d" % (gone, number)) for number in range(2)}
+                for duty_id in ids:
+                    self._month_old(duty_id)
+                update, looks = self.store.update, []
+
+                def closing(duty_id, **changes):
+                    done = update(duty_id, **changes)
+                    if closed and changes.get("state") == "complete" and len(looks) < 3:
+                        edge(gone, onward)
+                    return done
+
+                def ended(*_args, **_kwargs):
+                    looks.append(1)
+                    if not closed and len(looks) == 2:   # the pass has said so, and it is asked anew
+                        edge(gone, onward)
+                    return "ended"
+
+                selection = {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture",
+                             "last_group": None}
+                with mock.patch.object(self.store, "update", side_effect=closing), \
+                     mock.patch.object(peer_steward_native, "native_lifetime", side_effect=ended):
+                    peer_steward._notice_round(self.store, selection)
+                    self.assertEqual(sum(self.store.get(duty_id)["state"] == "complete" for duty_id in ids), closed)
+                    native.assert_not_called()
+                    peer_steward._notice_round(self.store, selection)
+                self.assertEqual(native.call_count, 1, "the others go to the session that took the seat on")
+
+    def test_a_round_closes_one_month_old_notice_and_the_next_rounds_the_others(self):
+        import peer_steward_native
+        ids = {self._notice_for("gone-Z", "old-%d" % number) for number in range(3)}
+        for duty_id in ids:
+            self._month_old(duty_id)
+        with self.transport("terminal-A"), \
+             mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"):
+            left = []
+            for _ in range(3):
+                left.append(len(peer_steward._notice_round(self.store, {"runner_incarnation": "fixture"})[1]))
+        self.assertEqual(left, [2, 1, 0])
+
+    def _waiting_in_a_codex_queue(self, notices):
+        for number in range(notices):   # in one transfer that still waits for its receipt
+            self.assertIsNotNone(_legacy_notice("codex", "sid-codex", key="waits-%d" % number, subject="notice",
+                                                text="waits", jobs=self.jobs_path))
         for duty in self.store.list():
             self.store.update(duty["id"], observation={"transfer_ref": "a" * 32, "phase": "waiting"})
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for patch in (mock.patch.object(peer_steward.peer_message, "_read_pending", return_value={
+                          "state": "queued", "receipt": "native-queue-accepted", "handed_over_at": 1.0}),
+                      mock.patch("codex_queue_dispatch.resolve_queue_socket", return_value="/fixture/queue.sock")):
+            stack.enter_context(patch)
+        return {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture", "last_group": None}
+
+    def test_no_queue_question_begins_when_the_runner_ends_while_the_local_record_is_read(self):
+        import codex_queue_delivery as queue
+        gone, reads = [], []
+
+        def prompted(*_args):
+            reads.append(1)
+            if len(reads) == 2:
+                gone.append(1)
+            return True
+
+        selection = dict(self._waiting_in_a_codex_queue(4), runner_gone=lambda: bool(gone))
+        with mock.patch.object(peer_steward, "_prompted_since", side_effect=prompted), \
+             mock.patch.object(peer_steward, "_codex_turn_in_progress", return_value=False) as turn, \
+             mock.patch.object(queue, "list_queue", return_value=[]) as asked:
+            peer_steward._notice_round(self.store, selection)
+        self.assertEqual((asked.call_count, turn.call_count, len(reads)), (1, 0, 2))
+
+    def test_a_queue_of_many_slow_pages_is_asked_for_a_second_in_all(self):
+        import codex_queue_delivery as queue
+
+        def page(_path, _method, _params, *, timeout, deadline=None, **_kwargs):
+            time.sleep(min(0.4, timeout))
+            return {"data": [], "nextCursor": "more"}
+
+        selection = self._waiting_in_a_codex_queue(1)
+        with mock.patch.object(peer_steward, "_prompted_since", return_value=True), \
+             mock.patch.object(queue, "_rpc", side_effect=page) as asked:
+            began = time.monotonic()
+            peer_steward._notice_round(self.store, selection)
+        self.assertLess(time.monotonic() - began, 2.0)
+        self.assertLessEqual(asked.call_count, 3)
+
+    def test_a_notice_already_claimed_is_sent_when_the_runner_ends(self):
+        import dispatch_recipient_receipt as receipts
+        for number in range(2):
+            self._notice_for("terminal-%s" % "AB"[number], "one-of-two-%d" % number)
+        gone, current = [], receipts.claimed_send_current
+
+        def claimed(*args, **kwargs):
+            gone.append(1)
+            return current(*args, **kwargs)
+
+        with self.transport("terminal-A") as native, \
+             mock.patch.object(receipts, "claimed_send_current", side_effect=claimed):
+            native.host.attach("claude", "terminal-B")
+            peer_steward._notice_round(self.store, {
+                "runner_incarnation": "fixture", "state_root": str(self.tmp_root.resolve()),
+                "last_group": None, "runner_gone": lambda: bool(gone)})
+        self.assertEqual(native.call_count, 1, "the one in hand, and no other")
+
+    def test_no_other_queue_question_begins_once_the_runner_ends_during_one(self):
+        import codex_queue_delivery as queue
+        self._waiting_in_a_codex_queue(4)
         (self.store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME).touch()
         asked = []
 
@@ -9654,11 +9760,8 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
                 os.close(wake_fd)   # the runner ends while the queue is asked
             return []
 
-        with mock.patch.object(peer_steward.peer_message, "_read_pending", return_value={
-                    "state": "queued", "receipt": "native-queue-accepted", "handed_over_at": 1.0}), \
-             mock.patch.object(peer_steward, "_prompted_since", return_value=True), \
+        with mock.patch.object(peer_steward, "_prompted_since", return_value=True), \
              mock.patch.object(peer_steward, "_codex_turn_in_progress", return_value=False) as turn, \
-             mock.patch("codex_queue_dispatch.resolve_queue_socket", return_value="/fixture/queue.sock"), \
              mock.patch.object(queue, "list_queue", side_effect=list_queue):
             gate = threading.Event()
             loop = peer_steward._runner_notice_loop

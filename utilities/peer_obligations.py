@@ -2326,7 +2326,8 @@ def _answer_evidence(root, harness, sid, record, storage, *, since):
             "bindings": bindings, "unanswered": []}
 
 
-def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=True, lifetime=None) -> str:
+def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=True, lifetime=None,
+                         runner_gone=bool) -> str:
     """Settle a person's answer that was typed into a Claude window and whose receipt never came (12-28: the turn it
     began was cut off at once, and the person and the asking session both waited for good).
 
@@ -2346,7 +2347,10 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
 
     A window that took a closed window's question on (``session_notice.answer_taker``) and has ended too is looked at
     whatever its harness: an answer it never got, or that cannot be told of for an hour, is the person's to give again,
-    and the question stands on the open windows' panels as before."""
+    and the question stands on the open windows' panels as before.
+
+    ``runner_gone`` is asked right before each question to a window or a queue: once the runner this look is made
+    for has ended, none is asked and the answer waits for the next one's look."""
     import dispatch_pending_delivery as pending
     import human_wait_state as waits
     from dispatch_recipient_receipt import identity_binding, settle_native_receipt, utc_stamp
@@ -2409,6 +2413,8 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
     expected, found = (delivery_id, identity_binding(identity)), []
     sessions = [to["session_id"]] + ([holder[1]] if holder and holder[0] == harness else [])
     for sid in dict.fromkeys(sessions):
+        if runner_gone():
+            return "waiting"
         evidence = _answer_evidence(root, harness, sid, record, storage, since=since)
         found.append(evidence)
         if evidence and expected in {*evidence["bindings"], *evidence["unanswered"]}:
@@ -2424,6 +2430,8 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
         return "waiting"   # (what a hook gave as context goes again by itself at that session's next hook boundary)
     if harness != "claude":
         return give_back() if time.time() - since >= ANSWER_SETTLE_S else "waiting"
+    if runner_gone():
+        return "waiting"
     seen, rests = found[0], _window_rests("claude", to["session_id"], lifetime)
     if not seen["passed_at"] > utc_stamp(since):
         written = datetime.fromisoformat(seen["last_at"].replace("Z", "+00:00")).timestamp() if seen["last_at"] else 0
@@ -2435,7 +2443,8 @@ def settle_handed_answer(store, duty, record, storage, *, holder=None, resend=Tr
         return "waiting"   # its text may stand in the input box still, and the person may send it
     if late or closed or len(handed) > 1:
         return give_back()
-    return "again" if _window_rests(*(holder or ("claude", to["session_id"])), lifetime) else "waiting"
+    return ("again" if not runner_gone() and _window_rests(*(holder or ("claude", to["session_id"])), lifetime)
+            else "waiting")
 
 
 def close_received_answer(store, duty, record) -> bool:
