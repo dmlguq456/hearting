@@ -2812,6 +2812,7 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
         server = ensure_server(state)
     bundles = _handed(state, ref)[:-11:-1]
     rows = read_log(state)
+    cairn.ask_reached(bundles)      # what reached the laptop, asked of Cairn once for the pages shown
     reports = [describe(b, server['port'], rows, t, cairn=cairn, server_url=True, route=route) for b in bundles]
     person = cairn.head_lines()
     for bundle, report in zip(bundles, reports):     # with several pages, a line that names none says whose it is

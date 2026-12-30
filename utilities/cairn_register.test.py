@@ -121,7 +121,7 @@ if len(modes) > 1:
     open(path, 'w').write(' '.join(modes[1:]))
 opts = dict(zip(args[2::2], args[3::2]))
 request = opts.get('--request', '')
-if args[1] in ('contracts', 'listed', 'on'):     # what `connect` asks; `cairn.json` says how it answers
+if args[1] in ('contracts', 'listed', 'on', 'reached'):     # the questions; `cairn.json` says how it answers
     conf_path = os.path.join(BASE, 'cairn.json')
     conf = json.load(open(conf_path)) if os.path.exists(conf_path) else {}
     with open(os.path.join(BASE, 'ask.log'), 'a') as log:
@@ -133,7 +133,8 @@ if args[1] in ('contracts', 'listed', 'on'):     # what `connect` asks; `cairn.j
             os.replace(path, path + '.off')
         else:
             open(path, 'w').write(written)
-    how = conf.get(args[1]) if args[0] == 'cairn' else 'usage'     # `cli.mjs` has none of the three
+    old = 'usage' if args[1] == 'reached' else None     # a Cairn knows `reached` only when `cairn.json` says how
+    how = conf.get(args[1], old) if args[0] == 'cairn' else 'usage'     # `cli.mjs` has none of the four
     if how == 'silent':
         time.sleep(30)
     if how in ('usage', 'busy', 'error'):
@@ -149,9 +150,17 @@ if args[1] in ('contracts', 'listed', 'on'):     # what `connect` asks; `cairn.j
         if how != 'nothing':
             json.dump({**conf, 'state': 'on'}, open(conf_path, 'w'))
         sys.exit(0)
-    rid = json.loads(open(request).read())['registration_id']
     db_path = os.path.join(opts['--root'], 'db.json')
     seen = json.load(open(db_path))['seen'] if os.path.exists(db_path) else {}
+    if args[1] == 'reached':     # `how`: the answer for every number received here, but those in its `unknown`
+        items = []
+        for one in json.loads(open(request).read())['registration_ids']:
+            knows = one in seen and one not in how.get('unknown', [])
+            items.append({'registration_id': one, 'status': how.get('status', 'waiting') if knows else 'unknown',
+                          'at': how.get('at') if knows else None})
+        print(json.dumps({'ok': True, 'items': items, 'laptop_seen_at': how.get('laptop_seen_at')}))
+        sys.exit(0)
+    rid = json.loads(open(request).read())['registration_id']
     there = rid in seen and how != 'not-listed'
     print(json.dumps({'ok': True, 'status': 'listed' if there else 'not-listed', 'registration_id': rid,
                       'title': 'trial' if there else None}))
@@ -3692,6 +3701,7 @@ was=$(cat "$HOME/hearting-is" 2>/dev/null)
 [ "$was" = hasty ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.IDLE_SECONDS = 1; C.main(['$3'])"
 [ "$was" = before-origin ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.COMMANDS.pop(C.ORIGIN_SCHEMA); C.ORIGIN_SCHEMA = None; C.main(['$3'])"
 [ "$was" = without ] && { echo "harness: no utility named $2 under /srv/hearting/utilities" >&2; exit 2; }
+[ "$was" = before-reached ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.COMMANDS.pop(C.REACHED_SCHEMA); C.REACHED_SCHEMA = None; C.main(['$3'])"
 [ "$was" = before-contracts ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.COMMANDS.pop(C.CONTRACTS_SCHEMA); C.CONTRACTS_SCHEMA = C.LISTED_SCHEMA = None; C.main(['$3'])"
 exec "@PYTHON@" "@HERE@/$2.py" "$3"
 """
@@ -3935,8 +3945,8 @@ class ServerTests(ServerSide):
         self.assertIn('being sent to the server with Cairn', status.stdout)
         self.assertEqual((self.rec()['reason'], len(self.pending()), len(self.ssh_calls())), ('server-sending', 1, 1))
         self.until(lambda: self.rec()['state'] == 'accepted')
+        [call] = self.ssh_calls()      # the one copy; a `--status` after this also asks where the page got to
         self.assertIn('(sequence 1)', self.run_show('--status').stdout)
-        [call] = self.ssh_calls()
         self.assertEqual((set(call['env']) & set(D.WORKER_TAGS), 'HS_TEST_MARKER' in call['env']), (set(), True))
         self.assertEqual((len(self.calls_there()), self.pending(), self.left_there()), (1, [], []))
 
@@ -4606,6 +4616,177 @@ class ConnectServerTests(ConnectSide, ServerSide):
         self.assertEqual(self.hearting('connect', 'cairn'), [
             *CONNECTED, '  앞 설정에서 되살렸습니다: laptop_copy, blocked_folders, note_of_mine'])
         self.assertEqual(self.setting()['blocked_folders'], ['/srv/private'])
+
+
+def stamp(ago: float = 0) -> str:
+    """A time as Cairn writes it, `ago` seconds before now."""
+    return time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(time.time() - ago))
+
+
+def clock(value: str) -> str:
+    return time.strftime('%m-%d %H:%M', time.localtime(C._ms(value) / 1000))
+
+
+class ReachedSide(ConnectSide):
+    """`--status` asking `cairn reached`: what the stand-in answers, and what the command then says."""
+
+    KO = {'FLEET_NOW_LANG': 'ko'}
+    LINE = '노트북의 케언'
+    PERSON = ' · 노트북에는 케언 앱을 켜면 내려받습니다'
+    ASK_NOTHING = 'C.Turn.ask_reached = lambda self, bundles: None'     # the output as it was before
+
+    def reached(self, how, folder: Path | None = None, root: Path | None = None):
+        self.install_cairn(folder, root, reached=how)
+
+    def status(self, *args, extra=None, disk='ok') -> str:
+        done = self.run_show('--status', *args, extra=self.KO if extra is None else extra, disk=disk)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(done.stderr, '')
+        return done.stdout
+
+    def said(self, out: str) -> list[str]:
+        """The reached lines, each checked to stand directly under its page's received line."""
+        lines = out.splitlines()
+        found = [i for i, line in enumerate(lines) if line.startswith('  ' + self.LINE)]
+        for i in found:
+            self.assertIn('케언 서버에 접수됨', lines[i - 1], out)
+        return [lines[i].strip() for i in found]
+
+    def questions(self, folder: Path | None = None) -> list[list[str]]:
+        return [json.loads(call['request'])['registration_ids']
+                for call in self.asked(folder) if call['argv'][1] == 'reached']
+
+
+class ReachedTests(ReachedSide, CairnRegisterTests):
+    """This computer's own Cairn."""
+
+    def setUp(self):
+        super().setUp()
+        self.install_cairn()
+        self.command_setting()
+
+    def command_setting(self, **values):
+        self.set_cairn(json.dumps({'schema_version': 1, 'cairn_command': str(self.bin / 'cairn'),
+                                   'server_root': str(self.server_root), 'synthetic': True, **values}))
+
+    def test_each_answer_is_one_line_under_the_received_line(self):
+        self.show_page()
+        at, old, fresh = '2026-12-29T21:52:07.123Z', stamp(3600 * 20), stamp(60)
+        head = '노트북의 케언: '
+        for case, how, line, away in (
+                ('arrived', {'status': 'arrived', 'at': at, 'laptop_seen_at': old}, f'도착함 ({clock(at)})', False),
+                ('arrived, no time', {'status': 'arrived'}, '도착함', False),
+                ('on', {'laptop_seen_at': fresh}, '아직 받지 않음 — 앱이 켜져 있어 곧 받습니다', False),
+                ('off', {'laptop_seen_at': old},
+                 f'아직 받지 않음 — 앱이 마지막으로 물은 때는 {clock(old)}입니다. 앱을 켜면 받습니다', True),
+                ('never', {}, '아직 받지 않음 — 케언 앱을 켜면 받습니다', True),
+                ('not coming', {'status': 'not-coming', 'laptop_seen_at': old}, '노트북으로 내려가지 않는 산출물입니다', False),
+                ('unknown', {'status': 'unknown', 'laptop_seen_at': old}, None, False)):
+            with self.subTest(case):
+                self.reached(how)
+                out = self.status()
+                self.assertEqual(self.said(out), [head + line] if line else [], out)
+                [person] = self.blocks(out)[1]
+                self.assertEqual((person.endswith(self.PERSON), person.count('케언 앱')), (away, int(away)), person)
+                self.assertIn('실용신안 명세서 v1', person)
+                data = json.loads(self.status('--json'))
+                self.assertEqual(data['bundles'][0]['cairn']['reached'],
+                                 {'status': how.get('status', 'waiting'), 'at': how.get('at'),
+                                  'laptop_seen_at': how.get('laptop_seen_at')})
+                self.assertEqual(data['for_person'][0].endswith(self.PERSON), away)
+        self.assertEqual(self.questions()[-1], [self.rec()['registration_id']])
+
+    def test_the_words_in_english_and_the_time_of_this_computer(self):
+        self.show_page()
+        self.reached({'status': 'arrived', 'at': '2026-12-29T21:52:07.123Z'})
+        self.assertIn('  Cairn on the laptop: arrived (12-30 06:52)\n',
+                      self.status(extra={'FLEET_NOW_LANG': 'en', 'TZ': 'Asia/Seoul'}))
+        self.reached({'laptop_seen_at': '2026-12-29T14:10:00Z'})
+        out = self.status(extra={'FLEET_NOW_LANG': 'en', 'TZ': 'Asia/Seoul'})
+        self.assertIn('  Cairn on the laptop: not fetched yet — the app last asked at 12-29 23:10; it fetches once '
+                      'the app is on\n', out)
+        self.assertIn(' · the laptop downloads it once the Cairn app is on', self.blocks(out)[1][0])
+
+    def test_one_question_holds_the_shown_pages_newest_first(self):
+        self.show_page()
+        first = self.rec()['registration_id']
+        other = self.make_page(self.work / 'second', 'Second', 'x')
+        self.show_page(other)
+        second = self.rec(other)['registration_id']
+        self.reached({'status': 'arrived'})
+        out = self.status()
+        self.assertEqual((self.said(out), self.questions()), (['노트북의 케언: 도착함'] * 2, [[second, first]]), out)
+        out = self.status(disk='py:C.REACHED_MAX = 1')
+        self.assertEqual((self.said(out), self.questions()[-1]), (['노트북의 케언: 도착함'], [second]), out)
+
+    def test_a_version_received_before_is_asked_by_that_number_too(self):
+        self.show_page()
+        first = self.rec()['registration_id']
+        self.show_page(None, '--ask', 'review')        # the same version under another request
+        second = self.rec()['registration_id']
+        self.assertNotEqual(first, second)
+        self.reached({'status': 'arrived', 'unknown': [second]})
+        out = self.status()
+        self.assertEqual((self.said(out), self.questions()), (['노트북의 케언: 도착함'], [[second, first]]), out)
+
+    def test_a_cli_path_setting_asks_through_this_computers_command(self):
+        self.set_cairn()
+        self.show_page()
+        self.reached({'status': 'arrived'})
+        self.assertEqual(self.said(self.status()), ['노트북의 케언: 도착함'])
+
+    def test_the_output_is_unchanged_when_there_is_nothing_to_say(self):
+        self.show_page()
+        before = self.status(disk='py:' + self.ASK_NOTHING)
+        self.assertIn('케언 서버에 접수됨', before)
+        quick = 'py:C.REACHED_SECONDS = 1.0'
+        for case, how in (('an older Cairn', 'usage'), ('busy', 'busy'), ('it fails', 'error'), ('junk', 'junk'),
+                          ('it does not answer', 'silent'), ('no time in it', {'laptop_seen_at': 'yesterday'}),
+                          ('no such day', {'status': 'arrived', 'at': '2026-13-40T00:00:00Z'})):
+            with self.subTest(case):
+                self.reached(how)
+                asked, started = len(self.questions()), time.monotonic()
+                self.assertEqual(self.status(disk=quick), before)
+                self.assertLess(time.monotonic() - started, 20)
+                self.assertGreater(len(self.questions()), asked)       # it was asked, and nothing came of it
+        self.assertLessEqual(C.REACHED_SECONDS, 5)
+
+    def test_nothing_is_asked_without_a_setting_or_with_the_copy_kept(self):
+        self.show_page()
+        self.reached({'status': 'arrived'})
+        for case, change in (('keep', lambda: self.command_setting(laptop_copy='keep')),
+                             ('a setting that cannot be used', lambda: self.command_setting(synthetic='yes')),
+                             ('no setting', (self.config / 'hearting' / 'cairn-register.json').unlink)):
+            with self.subTest(case):
+                change()
+                out = self.status()
+                self.assertEqual((out, self.questions()), (self.status(disk='py:' + self.ASK_NOTHING), []))
+                self.assertNotIn(self.LINE, out)
+
+
+class ReachedServerTests(ReachedSide, ServerSide):
+    """Another server's Cairn: the question crosses the same way as `contracts` and `listed`."""
+
+    def setUp(self):
+        super().setUp()
+        self.reached({'status': 'arrived'}, self.there / '.local', self.there / 'cairn-server')
+
+    def test_the_question_crosses_to_the_other_servers_cairn(self):
+        self.show_page()
+        out = self.status()
+        self.assertEqual((self.said(out), self.questions(self.there / '.local')),
+                         (['노트북의 케언: 도착함'], [[self.rec()['registration_id']]]), out)
+        self.assertEqual(self.left_there(), [])
+
+    def test_an_older_hearting_or_a_line_that_is_down_there_adds_nothing(self):
+        self.show_page()
+        before = self.status(disk='py:' + self.ASK_NOTHING)
+        for case, change in (('older', lambda: (self.there / 'hearting-is').write_text('before-reached')),
+                             ('off', lambda: self.way('off')), ('stuck', lambda: self.way('stuck'))):
+            with self.subTest(case):
+                change()
+                self.assertEqual(self.status(disk='py:C.REACHED_SECONDS = 1.0'), before)
+        self.assertEqual(self.questions(self.there / '.local'), [])
 
 
 class DirectWayUnchangedTests(CairnRegisterTests):
