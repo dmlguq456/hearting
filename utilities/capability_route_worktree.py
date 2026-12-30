@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from hearting_gates import note_same_work_drift
@@ -220,10 +221,24 @@ def _git_common_dir(cwd):
     return value if os.path.isabs(value) else os.path.normpath(os.path.join(str(cwd), value))
 
 
+# Writing a worktree's files one at a time waits for a network folder once per file. Git writes them side by
+# side when asked; past 8 writers a NAS folder got no faster (4,854 files: 18 s with 1, 9 s with 8, 16 or 32).
+_CHECKOUT_WORKERS = ("-c", "checkout.workers=8")
+
+
+def _checkout_options(cwd, args):
+    """The parallel-checkout option for `worktree add`, unless the person set their own number."""
+    if args[:2] != ("worktree", "add"):
+        return ()
+    own = subprocess.run(["git", "-C", str(cwd), "config", "--get", "checkout.workers"],
+                         capture_output=True, timeout=120, check=False)
+    return () if own.returncode == 0 else _CHECKOUT_WORKERS
+
+
 def _worktree_git(cwd, *args):
     """Run one preparation command, retaining stderr for a fail-closed receipt."""
     try:
-        argv = ["git", "-C", str(cwd), *args]
+        argv = ["git", "-C", str(cwd), *_checkout_options(cwd, args), *args]
         raw = subprocess.run(argv, text=False, capture_output=True, timeout=120, check=False)
         encoding = locale.getpreferredencoding(False) or "utf-8"
         result = subprocess.CompletedProcess(
@@ -518,10 +533,12 @@ def _remote_default_base(top):
     tracking = f"refs/remotes/origin/{default}"
     if match and tip and _git(top, "rev-parse", "--verify", f"{tracking}^{{commit}}") == tip.group(1):
         # --missing=print reports absent objects rather than lazily fetching
-        # promised objects. Traverse this exact tip, not every worktree/ref as
-        # fetch's connectivity census can do. A ref alone proves no availability.
+        # promised objects. A ref alone proves no availability, so look for every
+        # file of this exact tip, which is what the new worktree is written from.
+        # Older commits' files are not walked: with the ref already at the tip a
+        # fetch would bring none of them, and the walk cost 10 s in this repository.
         objects = _worktree_git(top, "rev-list", "--objects", "--no-object-names",
-                                "--missing=print", tip.group(1))
+                                "--missing=print", "--no-walk", tip.group(1))
         if objects.returncode == 0 and objects.stdout.strip() and not any(
                 line.startswith("?") for line in objects.stdout.splitlines()):
             return {"branch": default, "sha": tip.group(1)}, None, None
@@ -852,6 +869,10 @@ def prepare_isolated_worktree(cwd, slug, *, artifact_root=None, preparation_key=
             elif branch or os.path.lexists(path):
                 return {"state": "failed", "reason": "preparation-identity-conflict",
                         "path": str(path), "branch": str(branch or "")}
+        # With hundreds of linked worktrees this listing takes seconds and depends on nothing below.
+        listing = ThreadPoolExecutor(max_workers=1)
+        worktrees = listing.submit(_worktree_git, primary, "worktree", "list", "--porcelain")
+        listing.shutdown(wait=False)
         base = retry_base or ({"branch": record.get("remote_default"), "sha": reserved[2]}
                               if reserved is not None else {"branch": None, "sha": None})
         if reserved is None and retry_base is None:
@@ -867,8 +888,7 @@ def prepare_isolated_worktree(cwd, slug, *, artifact_root=None, preparation_key=
         protected.update(value for value in (observed_branch, base.get("branch"),
                            (record or {}).get("remote_default")) if value)
         refs = _branch_namespaces(primary)
-        observation = {"common": common, "refs": refs,
-                       "worktrees": _worktree_git(primary, "worktree", "list", "--porcelain")}
+        observation = {"common": common, "refs": refs, "worktrees": worktrees.result()}
 
         def candidates():
             seen = set()

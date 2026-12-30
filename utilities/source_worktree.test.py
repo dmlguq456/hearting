@@ -926,6 +926,38 @@ class PreparationObservationTest(SourceWorktreeFixture):
         self.assertEqual(sum(a[0] == "fetch" for a in calls), 1)
         self.assertFalse(any(a[:2] == ("worktree", "add") for a in calls))
 
+    def test_a_file_only_an_older_commit_holds_does_not_ask_for_a_fetch(self):
+        # The new worktree is written from the tip alone, and a fetch of a ref already at the tip brings nothing.
+        (self.writer / "remote-tip.txt").write_text("newer tip\n", encoding="utf-8")
+        git(self.writer, "commit", "-qam", "newer tip")
+        git(self.writer, "push", "-q", "origin", "main")
+        git(self.primary, "fetch", "-q", "origin")
+        tip = git(self.writer, "rev-parse", "HEAD")
+        blob = git(self.primary, "rev-parse", self.remote_sha + ":remote-tip.txt")
+        (Path(R._git_common_dir(self.primary)) / "objects" / blob[:2] / blob[2:]).unlink()
+        with patch_split(R, "_worktree_git", wraps=R._worktree_git) as observed:
+            made = R.prepare_isolated_worktree(self.primary, "older-blob", artifact_root=self.artifact_root)
+        self.assertEqual((made["state"], made["base_sha"]), ("created", tip), made)
+        self.assertFalse(any(c.args[1] == "fetch" for c in observed.call_args_list))
+        self.assertEqual((Path(made["path"]) / "remote-tip.txt").read_text(encoding="utf-8"), "newer tip\n")
+
+    def test_the_files_are_written_side_by_side_unless_the_person_set_a_number(self):
+        import capability_route_worktree as P
+        real, seen = P.subprocess.run, []
+
+        def run(argv, *args, **kwargs):
+            if "worktree" in argv and "add" in argv:
+                seen.append(argv)
+            return real(argv, *args, **kwargs)
+
+        for slug, own, wanted in (("side-by-side", None, True), ("own-number", "1", False)):
+            if own:
+                git(self.primary, "config", "checkout.workers", own)
+            with self.subTest(own=own), mock.patch.object(P.subprocess, "run", run):
+                made = R.prepare_isolated_worktree(self.primary, slug, artifact_root=self.artifact_root)
+                self.assertEqual(made["state"], "created", made)
+                self.assertEqual("checkout.workers=8" in seen.pop(), wanted)
+
     def test_unknown_advertised_oid_keeps_existing_fetch_path(self):
         git(self.primary, "fetch", "-q", "origin")
         real = R._worktree_git
