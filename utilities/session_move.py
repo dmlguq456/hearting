@@ -370,14 +370,14 @@ def _waits_on(steward, window):
 def _staying(window, server, t):
     """What becomes of the registered work this window leaves here, each a line; a route is named in one of them."""
     named = set()
-    for key, which in (("session_move.stays", lambda work: work.reason == "registered-process-live"),
-                       ("session_move.unread", lambda work: work.reason == "registered-delivery-unread"),
+    for key, which in (("session_move.stays", lambda work: work.process == "live"),
+                       ("session_move.unread", lambda work: work.delivery),
                        ("session_move.unsure", lambda work: work.process != "quiescent"),
                        ("session_move.rests", lambda work: True)):
-        names = {work.route_id or work.attempt_id for work in window.stays if which(work)} - named
-        named |= names
+        names = sorted({work.route_id or work.attempt_id for work in window.stays if which(work)} - named)
+        named.update(names)
         if names:
-            yield t(key, server=server, work=", ".join(sorted(names)))
+            yield t(key, server=server, work=", ".join(names[:5]) + (" … (%d)" % len(names) if names[5:] else ""))
 
 
 def _programs(window):

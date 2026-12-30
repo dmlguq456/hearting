@@ -193,9 +193,9 @@ def steward():
         sid = identity["session_id"]
         blockers += [tuple(one) for one in world().get("work", {}).get(sid, [])]
         runs = world().get("runs", {}).get(sid, [])
-        blockers += [tuple(one) for one in runs if stays is None]
+        blockers += [tuple(one[:3]) for one in runs if stays is None]
         if stays is not None:
-            stays += [types.SimpleNamespace(attempt_id=one[0], route_id=one[1], reason=one[2], process=(one + ["quiescent"])[3]) for one in runs]
+            stays += [types.SimpleNamespace(attempt_id=one[0], route_id=one[1], process=one[2], delivery=(one + [""])[3]) for one in runs]
         said = world().get("busy", {}).get(sid, [])[looks.count(sid):]
         looks.append(sid)
         return said[0] if said else "bound-registered-work-pending" if blockers else ""
@@ -668,15 +668,14 @@ class SessionMoveTest(unittest.TestCase):
         self.refused("[b2] Claude - work it started is still open: att-2, rt-77")
 
     def test_registered_work_stays_here_and_its_window_moves(self):
-        runs = {BEN: [["att-1", "rt-77", "registered-process-live"], ["att-2", "rt-77", "registered-route-open"],
-                      ["att-7", "rt-82", "registered-route-open", "unverifiable"],
-                      ["att-3", "", "registered-process-live"], ["att-4", "rt-80", "registered-route-open"],
-                      ["att-5", "rt-81", "registered-route-unknown"], ["att-6", "rt-79", "registered-delivery-unread"]]}
+        runs = {BEN: [["att-1", "rt-77", "live"], ["att-2", "rt-77", "quiescent"], ["att-7", "rt-82", "unverifiable"],
+                      ["att-3", "", "live"], ["att-6", "rt-79", "quiescent", "unread"],
+                      *(["att-8%d" % at, "rt-8%d" % at, "quiescent"] for at in range(3, 10))]}
         self.world(self.here, runs=runs)
         line = ("  [b2] Claude  %s\n    맡긴 작업은 여기서 마저 돌고, 끝나면 node-c 서버로 옮겨 간 창에 알립니다: att-3, rt-77\n"
                 "    아직 읽지 않은 결과는 node-c 서버로 옮겨 간 창에 전합니다: rt-79\n"
                 "    도는지 알 수 없는 작업도 여기 남습니다. 끝나면 node-c 서버로 옮겨 간 창에 알립니다: rt-82\n"
-                "    멈춰 있는 작업은 여기 그대로 남습니다. 이어 하려면 이 서버에서 다시 시작합니다: rt-80, rt-81\n") % self.work
+                "    멈춰 있는 작업은 여기 그대로 남습니다. 이어 하려면 이 서버에서 다시 시작합니다: rt-83, rt-84, rt-85, rt-86, rt-87 … (7)\n") % self.work
         for extra in (("--dry-run",), ()):
             done = self.move("w1:t2", *extra, lang="ko")
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)

@@ -4253,8 +4253,8 @@ a result nobody read, is told to the window. This server's runner finds the wind
 a message does, and brings each notice once: the end of a job, or a question it asks meanwhile. The
 notice counts as received here when that server holds it, waits while that server is away, and names no
 command of this server's registry: what is left to fix is given as new work there. A window that came
-back is told here as before. Work that runs, or may, and whose end is told to nobody still keeps the
-window, and so does a closed route whose process or result cannot be read. Supervision does not go with a window yet and is named; a retired steward's own role ends as
+back is told here as before. Three things of registered work still keep the window: work that runs, or
+may, and a result nobody read, where the session is told of neither, and a result that cannot be read. Supervision does not go with a window yet and is named; a retired steward's own role ends as
 at any retire. The new server watches the runs its windows are told about (`resource-observers`).
 Folder trust and logins stay the person's; no login or key is copied. The renamed file here is kept.
 

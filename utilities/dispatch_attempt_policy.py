@@ -263,7 +263,10 @@ class RegisteredWorkObservation:
 class RetireWorkBlocker:
     """Work still held by the parent seat when it asks to retire.
 
-    ``told``: its end reaches the seat's session by itself, as a completion. ``process``: what was seen of it."""
+    ``state`` and ``reason`` are the retire's. The rest are the facts of this one row, which say whether a window that
+    goes on elsewhere needs it (``peer_obligations.without_window``): ``process`` is ``live``, ``quiescent`` or what
+    could not be told, ``delivery`` is ``unread``, ``unknown`` or ``""``, and ``told`` whether its end reaches the
+    seat's session by itself, as a completion."""
 
     attempt_id: str
     route_id: str
@@ -271,6 +274,7 @@ class RetireWorkBlocker:
     reason: str
     told: bool = False
     process: str = "unknown"
+    delivery: str = ""
 
 
 @dataclass(frozen=True)
