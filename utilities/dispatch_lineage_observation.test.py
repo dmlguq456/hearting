@@ -1011,6 +1011,27 @@ class ObservationTest(peer._TmpRootMixin, unittest.TestCase):
             native.assert_not_called()
             self.assertEqual(pending.read(self.tmp_root, old, notice["delivery_id"]), before)
 
+    def test_notices_a_courier_queued_for_an_earlier_holder_hold_back_no_other(self):
+        for many in (1, steward.NOTICE_BATCH_LIMIT):
+            with self.subTest(queued=many):
+                old, current = "queued-%d-A" % many, "queued-%d-B" % many
+                queued = [self.notice(sid=old, key="queued-%d-%d" % (many, one)) for one in range(many)]
+                for notice in queued:
+                    row = pending.claim(self.tmp_root, old, notice["delivery_id"], claim_owner="old-queue",
+                        lease_seconds=1, require_generation_proof=False, jobs=self.jobs_path)
+                    pending.prepare_submission_fence(self.tmp_root, old, notice["delivery_id"],
+                        claim_owner=row["claim_owner"], expected_identity=pending.submission_fence_identity(row, old))
+                new = self.notice(sid=old, key="new-%d" % many)
+                read = lambda notice: pending.read(self.tmp_root, old, notice["delivery_id"])
+                before = list(map(read, queued))
+                self.edge("claude", old, current)
+                duties = [duty for duty in self.duties() if duty["intent"]["identity"]["storage_sid"] == old]
+                with self.transport(current) as native:
+                    steward._resume_session_notice_obligations(duties, self.store())
+                native.assert_called_once()
+                self.assertEqual(read(new)["state"], "sent-ambiguous", "handed to the window of today")
+                self.assertEqual(list(map(read, queued)), before, "neither sent again nor let go")
+
     def test_pending_record_failures_invalidate_mixed_counts_and_recover(self):
         notices = [self.notice(sid=sid, key=sid) for sid in ("dead-A", "dead-B")]
         for sid in ("dead-A", "dead-B"):
