@@ -167,12 +167,25 @@ class NoFileTest(_Start):
                 ("codex", ("-m", "some-model", "read the log"), True),
                 ("opencode", ("--prompt", "read the log"), True),
                 ("opencode", ("--prompt=read",), True),
-                ("opencode", ("a folder",), False),  # its first positional is the project
+                ("opencode", ("read the log",), True),
+                ("opencode", ("시작",), True),
+                ("opencode", ("--model", "some-model"), False),
+                ("opencode", (str(ROOT),), False),  # a project folder is no text
                 ("codex", ("-m", "some-model"), False),
                 ("claude", ("--resume", "01000000-0000-7000-8000-000000000001"), False)):
             with self.subTest(harness=harness, native=native):
                 line = self.start(harness, native=native, sid="s-1")
                 self.assertEqual(line.split(" ")[0], "first_input=delivered" if delivered else "first_input=none", line)
+
+    def test_opencode_gets_a_text_written_last_as_its_prompt(self):
+        """With a second positional beside the project OpenCode leaves at once and says nothing."""
+        for given, sent in ((["read the log"], ["--prompt", "read the log"]),
+                            (["--model", "m", "x", "로그를 읽어라"], ["--model", "m", "x", "--prompt", "로그를 읽어라"]),
+                            (["--prompt", "read the log"],) * 2, (["--model", "some model"],) * 2, ([], [])):
+            with self.subTest(given=given), mock.patch.object(peer, "_start_request", return_value=1) as launch, \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                peer.main(["start", "fresh", "--kind", "opencode", "--pane", self.pane, "--", *given])
+                self.assertEqual(launch.call_args.args[0].agent_args, sent)
 
     def test_an_unreadable_or_empty_file_opens_no_window(self):
         empty = Path(self.home.name) / "empty.md"
@@ -203,7 +216,7 @@ class NoFileTest(_Start):
         out = io.StringIO()
         with self.assertRaises(SystemExit), contextlib.redirect_stdout(out):
             peer.main(["start", "--help"])
-        for words in ("--body-file", '-- "<first text>"', '-- --prompt "<first text>"'):
+        for words in ("--body-file", '-- "<first text>"'):
             self.assertIn(words, out.getvalue())
 
 

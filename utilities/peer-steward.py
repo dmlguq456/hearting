@@ -2072,8 +2072,19 @@ def _argument_refusal_detail(agent_args):
     return f" detail=-- 뒤 인자에 {what}. 첫 글은 --body-file <파일> 로 실으세요"
 
 
+def _opencode_first_text(agent_args):
+    """A first text written last, as for the other harnesses, goes to OpenCode's ``--prompt``. Its one positional
+    is the project, which the start gives: with a second one it leaves at once and says nothing."""
+    text = agent_args[-1] if agent_args else ""
+    if not text or text.startswith("-") or os.path.isdir(text) or any(a.startswith("-") for a in agent_args[-2:-1]):
+        return agent_args
+    return [*agent_args[:-1], "--prompt", text]
+
+
 def cmd_start_cli(args):
     """`start` as typed: the same start, then one stderr line saying what became of the first text."""
+    if args.kind == "opencode":
+        args.agent_args = _opencode_first_text(args.agent_args)
     body = None
     if args.body_file:
         args.body_file, error = os.path.abspath(args.body_file), None
@@ -2108,7 +2119,7 @@ def _first_input_line(args, body, receipt):
                 if args.kind == "codex" and re.search(r" session_id=-(?!\S)", receipt) else ["prompt", args.pane])
     command = shlex.join(command) + " --body-file <파일>"
     if body is None:
-        # A text on the harness's own command line (OpenCode's first positional is the project).
+        # A text on the harness's own command line (OpenCode's: `_opencode_first_text`).
         given = [] if getattr(args, "adopted", False) else args.agent_args
         if any(a == "--prompt" or a.startswith("--prompt=") for a in given) or args.kind != "opencode" and any(
                 not a.startswith("-") and any(c.isspace() for c in a) for a in given):
@@ -13370,7 +13381,7 @@ def build_parser():
         epilog="first input, so the new session does not sit idle (either way):\n"
                "  --body-file <file>    any text, multi-line too; sent once the window is up\n"
                "  -- \"<first text>\"     one line on the harness's own command line, after any other\n"
-               "                        harness argument (OpenCode: -- --prompt \"<first text>\")")
+               "                        harness argument")
     p_start.add_argument("name")
     p_start.add_argument("--kind", required=True, choices=("claude", "codex", "opencode"))
     pane_choice = p_start.add_mutually_exclusive_group()
