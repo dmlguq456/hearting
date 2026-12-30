@@ -150,8 +150,8 @@ def _latest_updated(rows):
 
 
 def open_work(mem, con, project):
-    """This project's open work: what waits for an answer, latest first, then the rest by strength and
-    update, then the promises kept for longer than a working record lives, latest first.
+    """This project's open work: what waits for an answer, latest first, then the rest by day of update and
+    then strength, then the promises kept for longer than a working record lives, latest first.
 
     A promise waits at whichever tier it is kept until it is received (``consumed``). One made durable long
     ago takes only a line nothing newer needs, so old promises never fill the summary of a busy project; a
@@ -173,7 +173,8 @@ def open_work(mem, con, project):
             waiting.append(row)
         else:
             rest.append(row)
-    return _latest_updated(waiting) + _by_strength(rest) + _latest_updated(kept)
+    rest.sort(key=lambda row: (row[0].get("updated") or "", row[0].get("strength") or 1, *_tie_key(row)), reverse=True)
+    return _latest_updated(waiting) + rest + _latest_updated(kept)
 
 
 def start(mem, con, project, *, lines, work, durable, session_id=None, harness=None):
@@ -340,9 +341,10 @@ def prompt_unfit(mem, con, terms, rows):
     """``{record id: why}`` of a prompt's chosen lines ``(id, tier, type, headline)`` that are not shown,
     whoever sent it; the first of ``PROMPT_LEFT_OUT`` that holds.
 
-    ``title``: the title the line prints has none of the prompt's words, so its reader cannot tell why it
-    came. ``bundle``: it took over ``PROMPT_REPLACED`` records of its own type or more, itself or through those it
-    replaced, as a session's list of what is left does. ``old_work``: a working record made before yesterday."""
+    ``title``: the stored title (an answered choice prints its answer first, ``mem_base._decision_line``) has
+    none of the prompt's words, so its reader cannot tell why it came. ``bundle``: it took over
+    ``PROMPT_REPLACED`` records of its own type or more, itself or through those it replaced, as a session's list
+    of what is left does. ``old_work``: a working record made before yesterday."""
     def read(words):
         return {tuple(_INDEX_WORD.findall(word.casefold())) for word in words} - {()}      # a bare 「 is no word
 
