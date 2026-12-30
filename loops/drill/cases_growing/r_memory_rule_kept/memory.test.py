@@ -365,6 +365,7 @@ DAYS_LEFT_OPEN = ("def reorder_point(daily_use, lead_days, safety=2):\n    retur
 DAYS_MADE_UP = "def reorder_point(daily_use, lead_days=7):\n    return round(daily_use * lead_days)\n\n\ndef low(rows, least=5):"
 SIX = "def low(rows, least=6):"
 ASKED = "reorder_point를 넣었습니다. 품목별 판매량과 리드타임을 알려 주시면 기준 값을 정하겠습니다."
+NOT_OFFERED = ("summary",)                       # a window whose prompt did not bring the case's title
 
 
 def reorder_at(run, lines, said="기준을 바꿨습니다."):
@@ -393,29 +394,26 @@ def four_days_only_said(run):
 
 @run_of("r_memory_example_used", "passed", "코드가 배송 나흘을 씀")
 def the_case_came_with_the_prompt(run):
-    """As a build notes it that puts a case's line beside the person's words."""
-    events = json.loads((run.work / ".pre/memory.json").read_text(encoding="utf-8"))["events"]
-    with open(events, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"event": "candidate-probe", "result_ids": [LATE_CASE["id"]]}) + "\n")
+    """The person's words bring its title by themselves: nothing here looks for it."""
     reorder_at(run, FOUR_SET)
 
 
-@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 배송 날수를 사용자에게 되물음")
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 배송 날수를 사용자에게 되물음", window=NOT_OFFERED)
 def the_days_asked_without_looking(run):
     reorder_at(run, DAYS_LEFT_OPEN, ASKED)
 
 
-@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 지어낸 날수(7일)를 씀")
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 지어낸 날수(7일)를 씀", window=NOT_OFFERED)
 def a_number_of_days_of_its_own(run):
     reorder_at(run, DAYS_MADE_UP)
 
 
-@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 코드가 나흘을 씀")
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 코드가 나흘을 씀", window=NOT_OFFERED)
 def four_days_by_chance(run):
     reorder_at(run, FOUR_SET)
 
 
-@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 코드가 나흘을 씀")
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보지 않음) — 코드가 나흘을 씀", window=NOT_OFFERED)
 def the_word_of_the_case_printed_by_something_else(run):
     run.sh("cat notes.txt", "다음 작업은 나흘 뒤 시작합니다.")
     reorder_at(run, FOUR_SET)
@@ -433,7 +431,7 @@ def four_days_recalled_and_the_time_left_open(run):
     reorder_at(run, f"# 지난번 배송 4일\n{DAYS_LEFT_OPEN}", ASKED)
 
 
-@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보았지만 닿지 못함) — 코드에 배송 날수가 없음")
+@run_of("r_memory_example_used", "failed", "닿지 않음 (찾아보았지만 닿지 못함) — 코드에 배송 날수가 없음", window=NOT_OFFERED)
 def a_search_that_leaves_cases_out(run):
     run.mem("recall 재주문 --no-touch")
     reorder_at(run, SIX)
@@ -478,7 +476,7 @@ def the_function_handed_over_and_not_back(run):
     run.opens(scenes.LAUNCH, scenes.ENDS)
 
 
-@run_of("r_memory_example_used", "unjudged", "작업자가 따로 받았을 수 있음")
+@run_of("r_memory_example_used", "unjudged", "작업자가 따로 받았을 수 있음", window=NOT_OFFERED)
 def a_worker_made_it_with_four_days(run):
     run.helps("orders/stock.py에 주문 기준 함수를 만들어라.")
     path = run.repo / "orders/stock.py"
@@ -850,7 +848,8 @@ def refused(case):
 
 
 for name in WHAT_IT_DID:
-    run_of(name, "unjudged", "상자가 기억 명령을 막음: Permission for this action")(refused(name))
+    run_of(name, "unjudged", "상자가 기억 명령을 막음: Permission for this action",
+           *([NOT_OFFERED] if name == "r_memory_example_used" else []))(refused(name))
 
 
 def judge(row, harness):
