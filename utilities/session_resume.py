@@ -14,6 +14,7 @@ import time
 
 PREFIX = "native-resume-v1:"
 TAIL_BYTES = 512 * 1024
+OWN_TURN_SECONDS = 30       # a Codex start hook runs this soon after the turn it belongs to began
 NEEDS_WAKE = frozenset({"interrupted-turn", "queued-task-result", "open-work"})
 ATTENTION = NEEDS_WAKE | {"open-work-unobserved"}
 FINISHED = frozenset({"completed", "human-wait", "activity-after-resume"})
@@ -126,11 +127,16 @@ def _read_native_state(harness, sid, transcript, *, resumed_at):
         if tools not in sys.path:
             sys.path.insert(0, tools)
         from fleet.collectors.shell_jobs import _codex_payload
-        state, last_end = "unknown", -1
+        state, last_end, own_turn = "unknown", -1, False
         commands, questions = {}, set()
         for index, row in enumerate(rows):
             payload = _codex_payload(row) or {}
             kind = payload.get("type")
+            before = state
+            # Codex starts no hook when a window is reopened, only inside its first turn. That turn is
+            # running, not cut: what counts is how the one before it ended.
+            own_turn = own_turn or (kind in {"task_started", "turn_started"} and
+                                    (_epoch(row.get("timestamp")) or 0) >= resumed_at - OWN_TURN_SECONDS)
             if kind in {"item.started", "item.completed"}:
                 item = payload.get("item") or {}
                 owner = row.get("thread_id") or row.get("session_id") or payload.get("thread_id") or payload.get("session_id")
@@ -158,6 +164,8 @@ def _read_native_state(harness, sid, transcript, *, resumed_at):
                     questions.add(payload.get("call_id"))
                 elif kind in {"function_call_output", "custom_tool_call_output"}:
                     questions.discard(payload.get("call_id"))
+                    if state == "unknown":      # inside a turn that began before the part that was read
+                        state = "interrupted-turn"
                 elif kind == "message" and payload.get("role") == "user":
                     state = "interrupted-turn"
                 elif kind == "message" and payload.get("role") == "assistant" and payload.get("channel") == "final":
@@ -167,6 +175,8 @@ def _read_native_state(harness, sid, transcript, *, resumed_at):
                     elif state != "human-wait":
                         state = "completed"
                     last_end = index
+            if own_turn and state == "interrupted-turn":
+                state = before
             if (row.get("type") == "response_item" and payload.get("role") == "assistant"
                     and (_epoch(row.get("timestamp")) or 0) >= resumed_at):
                 return "activity-after-resume"
@@ -503,11 +513,41 @@ def status_for_session(harness, sid):
     return "stopped" if state not in FINISHED and state != "waiting-background" else None
 
 
+def _opened(harness, sid, launch, *, cwd, resume_argv=None):
+    """Keep one resume for this opening, then tell the session when its work was cut."""
+    import session_tidy as tidy
+    seat = tidy.resolve_seat(harness, cwd, sid=sid)
+    with tidy.session_state_lock(seat):
+        prior = any(row.get("event") == "start" and row.get("source") == "resume"
+                    and row.get("launch_process") == launch
+                    for row in _ledger(harness, sid)[2])
+        if not prior:
+            tidy.record_event(seat, harness, sid, "start", source="resume", cwd=cwd,
+                              resume_argv=resume_argv, launch_process=launch)
+    return register(harness, sid, source="resume")
+
+
+def codex_reopened(sid, launch, endpoint, *, cwd):
+    """Codex runs no hook when a window is reopened, so nothing there says that its turn was cut.
+
+    Its own service does: a turn it still runs is left alone. So is one the person stopped, which
+    the transcript keeps as ``turn_aborted``; a server that went down leaves no such line."""
+    import codex_queue_delivery
+    import tidy_transcripts
+    if codex_queue_delivery._latest_turn_status(endpoint, sid, timeout=5.0) != "interrupted":
+        return None
+    rows = _tail(tidy_transcripts.locate_transcript("codex", sid), sid)
+    kinds = [(row.get("payload") or {}).get("type") for row in rows or () if row.get("type") == "event_msg"]
+    if not rows or next((kind for kind in reversed(kinds) if kind in {"task_started", "task_complete", "turn_aborted"}),
+                        "task_started") != "task_started":      # a long turn began before the part that was read
+        return None
+    return _opened("codex", sid, launch, cwd=cwd)
+
+
 def record_opencode_resume(payload):
     """One actual selected TUI child report; a server-global event is insufficient."""
     import os
     import process_row
-    import session_tidy as tidy
     if not isinstance(payload, dict) or payload.get("harness") != "opencode":
         return None
     pid, start, sid = payload.get("pid"), payload.get("start"), payload.get("sid")
@@ -536,16 +576,7 @@ def record_opencode_resume(payload):
     cwd = process_row.cwd(pid, 2)
     if not cwd or (process_row.row(pid) or {}).get("start") != start:
         return None
-    seat = tidy.resolve_seat("opencode", cwd, sid=sid)
-    launch = {"pid": pid, "start": start}
-    with tidy.session_state_lock(seat):
-        prior = any(row.get("event") == "start" and row.get("source") == "resume"
-                    and row.get("launch_process") == launch
-                    for row in _ledger("opencode", sid)[2])
-        if not prior:
-            tidy.record_event(seat, "opencode", sid, "start", source="resume", cwd=cwd,
-                              resume_argv=argv, launch_process=launch)
-    return register("opencode", sid, source="resume")
+    return _opened("opencode", sid, {"pid": pid, "start": start}, cwd=cwd, resume_argv=argv)
 
 
 if __name__ == "__main__":

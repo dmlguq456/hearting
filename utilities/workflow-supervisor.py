@@ -3099,6 +3099,7 @@ def cmd_poll(args):
 
 
 def cmd_watch(args):
+    import dispatch_resource_wait as OWNER_RESOURCE
     route = load_route(args.route)
     ledger = ledger_for(route, getattr(args, "jobs", None))
     ready_fd = getattr(args, "ready_fd", None)
@@ -3108,7 +3109,8 @@ def cmd_watch(args):
         os.write(ready_fd, b"ready\n")
         os.close(ready_fd)
     interval = max(1.0, float(args.interval))
-    deadline = time.monotonic() + max(1.0, float(args.max))
+    began = time.monotonic()
+    deadline = began + max(1.0, float(args.max))
     last = []
     while True:
         last = poll_once(route, ledger)
@@ -3137,7 +3139,7 @@ def cmd_watch(args):
                               "timeout": True,
                               "workflow_state": state, "results": last}, sort_keys=True))
             return 3
-        time.sleep(interval)
+        time.sleep(max(interval, OWNER_RESOURCE.look_pause(time.monotonic() - began)))
     print(json.dumps({"route_id": route["route_id"],
                       **ledger_metadata(getattr(args, "jobs", None), ledger),
                       "timeout": False,
