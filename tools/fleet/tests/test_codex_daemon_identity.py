@@ -579,9 +579,9 @@ class KnownListenerOwnerTest(unittest.TestCase):
 
     def test_one_display_reading_shares_two_walks_and_the_next_one_looks_again(self):
         def panes():
-            """What each pane's reading asks, several times over."""
-            return {codex._daemon_session_for_process(self.pid, self.env, fresh=True) for _ in range(3)} | {
-                self.thread_owner(fresh=True) and ROOT for _ in range(3)}
+            """What each pane's reading asks, several times over, fresh and not."""
+            return {codex._daemon_session_for_process(self.pid, self.env, fresh=fresh) for fresh in (True, False, True)} | {
+                self.thread_owner(fresh=fresh) and ROOT for fresh in (True, False, True)}
         with codex.display_ownership_scope():
             self.assertEqual(panes(), {ROOT})
         self.assertEqual(self.walk.call_count, 2)                        # one first look, one later look

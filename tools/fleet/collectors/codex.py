@@ -134,7 +134,7 @@ def daemon_identity_read_scope():
 
 @contextlib.contextmanager
 def display_ownership_scope():
-    """Let the fresh checks of one display reading share one first look and one later look.
+    """Let the checks of one display reading share one fresh first look and one fresh later look.
 
     A display's reading of which thread each pane shows asks for fresh ownership several times per
     pane. Set only around that reading: a check that permits input always walks for itself. The
@@ -2058,8 +2058,9 @@ def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=Fa
         origins = _daemon_thread_origins(env, fresh=True) if fresh else _daemon_thread_origins(env)
     if origins is None:
         return None
-    shared = (_display_ownership() if fresh else
-              observation if isinstance(observation, DaemonIdentityObservation) else None)
+    shared = _display_ownership()
+    if shared is None and not fresh and isinstance(observation, DaemonIdentityObservation):
+        shared = observation
     if shared is not None:
         scan, recheck = shared.initial_scan, shared.recheck_scan
     else:
@@ -2109,7 +2110,7 @@ def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=
     port, source = row
     if not source or source == "subagent":
         return None
-    shared = _display_ownership() if fresh else None
+    shared = _display_ownership()
     scan = shared.initial_scan if shared is not None else {"fresh": True} if fresh else None
     observed = _tcp_listener_snapshot(port, scan) if port else (frozenset(), frozenset())
     if observed is None:
