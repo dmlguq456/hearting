@@ -261,7 +261,9 @@ class EndedOwnerTest(Owners):
                 self.ends("done", note="dead-worker-blocked")
                 ended, following = self.attempt, unique_attempt_id("att-replacement")
                 self.register(following)
-                with hold_supervisor_lease(self.jobs, following, supervisor_lease_path(self.jobs, following)):
+                import capability_route_worktree
+                with hold_supervisor_lease(self.jobs, following, supervisor_lease_path(self.jobs, following)), \
+                     mock.patch.object(capability_route_worktree, "_current_owner_attempt", return_value=following):
                     self.bind(following, "ses_next" if harness == "opencode" else "0f0f0f0f-0000-7000-8000-00000000000b")
                     code, line, said = self.answer(PARENT)
                     self.assertEqual((code, "reason=owner-ended" in line), (5, True), line)
@@ -362,22 +364,42 @@ class OrdinaryWindowTest(Owners):
 class EarlierReleaseTest(Owners):
     """An owner whose supervisor runs an earlier release binds its session and adds nothing to the index (review F1)."""
 
-    def test_it_is_reached_told_of_and_settled_like_any_other(self):
+    def partial_index(self):
+        self.index().write_text(json.dumps([["att-long-ago", "another-session"]]))
+
+    def test_a_running_one_is_reached_and_known_from_then_on(self):
         for harness in HARNESSES:
             for index in ("there already", "not there"):
                 with self.owner_of(harness, release="earlier", index=index):
                     if index == "there already":
-                        self.index().write_text(json.dumps([["att-long-ago", "another-session"]]))
+                        self.partial_index()
                     self.assertEqual(self.answer(PARENT)[0], 0)
                     self.assertIn(ANSWER, self.owner_reads())
                     self.assertEqual(self.letters(), [])
-                    ref = WaitingLetterTest.old_letter(self)
-                    self.assertEqual(WaitingLetterTest.one_pass(self, ref)[0], "pending", "it still runs")
                     self.ends()
-                    if index == "there already":
-                        self.assertIn("reason=owner-ended", self.answer(PARENT)[1])
-                    self.assertEqual(WaitingLetterTest.one_pass(self, ref), ("cancelled", "recipient-session-ended", True))
-                    self.assertIn("reason=owner-ended", self.answer(PARENT)[1], "the runner's look completed the index")
+                    self.assertIn("reason=owner-ended", self.answer(PARENT)[1])
+                    self.assertEqual(self.letters(), [])
+
+    def test_the_first_letter_after_it_ended_is_answered_before_anything_made_the_index(self):
+        """No index, no runner pass, no new owner yet: only its own input record says whose the session was (review D1)."""
+        for harness in HARNESSES:
+            with self.owner_of(harness, supervised=False, release="earlier"):
+                self.ends()
+                self.assertFalse(self.index().exists())
+                code, line, said = self.answer(PARENT)
+                self.assertEqual((code, "reason=owner-ended" in line), (5, True), line)
+                self.assertIn("correct --attempt-id " + self.attempt, said)
+                self.assertEqual((self.letters(), self.kept()), ([], []))
+
+    def test_the_runner_settles_its_letters_and_completes_the_index(self):
+        for harness in HARNESSES:
+            with self.owner_of(harness, supervised=False, release="earlier"):
+                self.partial_index()
+                ref = WaitingLetterTest.old_letter(self)
+                self.assertEqual(WaitingLetterTest.one_pass(self, ref)[0], "pending", "it still runs")
+                self.ends()
+                self.assertEqual(WaitingLetterTest.one_pass(self, ref), ("cancelled", "recipient-session-ended", True))
+                self.assertIn("reason=owner-ended", self.answer(PARENT)[1])
 
     def test_one_that_resumed_an_ended_owners_session_is_the_one_running_it(self):
         with self.owner_of("claude", supervised=False):
@@ -391,38 +413,82 @@ class EarlierReleaseTest(Owners):
 
 
 class SessionIndexTest(Owners):
-    def test_a_send_never_reads_the_earlier_owners_records(self):
-        """Not on the first send after an install either, when no index is there yet (review F3)."""
-        with self.fresh():
+    PAST = 768
+
+    @contextlib.contextmanager
+    def ended_owners(self, index):
+        """Ended owners of an earlier release that the index lacks, and what a send to a window still does."""
+        with self.fresh(index=index):
             self.harness = "claude"
             folder = self.root / "supervisor-state"
             folder.mkdir()
-            for number in range(1024):
+            for number in range(self.PAST):
                 attempt = "att-earlier-%04d" % number
                 (folder / (attempt + ".input.json")).write_text(json.dumps({
                     "schema_version": 1, "attempt_id": attempt, "thread_id": "old-session-%d" % number, "requests": []}))
-            for number in range(40):
-                self.register("att-earlier-%04d" % number, status="done")
-            here = [{"harness": "claude", "sid": "open-window", "pid": 0, "env": {}, "binding": None}]
-            with mock.patch.object(peer_address, "native_sessions", return_value=here), self.records_read() as opened:
-                for number, window in enumerate(("open-window", "ordinary-window", "ordinary-window")):
-                    self.assertEqual(self.answer(PARENT, to="claude:" + window, text="note %d" % number)[0], 0)
-            self.assertEqual((opened, self.index().exists(), len(self.letters())), ([], False, 3))
-            # What runs in the background lists them once; from then on an address costs the index alone.
+                self.register(attempt, status="done")
+            if index == "partial":
+                self.index().write_text(json.dumps([["att-long-ago", "another-session"]]))
+            yield
+
+    def windows(self):
+        """One window the shell holds, one live native session outside it, and a session no window here holds."""
+        table = [{"harness": "claude", "sid": "outside-the-shell", "pid": 0, "env": {}, "binding": None}]
+        shell = {"harness": "claude", "sid": "in-the-shell", "host_pid": 1, "native_pid": 0}
+        import session_shell
+        return (mock.patch.object(peer_address, "native_sessions", side_effect=lambda: self.walks.append(1) or table),
+                mock.patch.object(session_shell, "exact_binding", side_effect=lambda _harness, sid: (
+                    (shell, "") if sid == "in-the-shell" else (None, ""))),
+                mock.patch.object(session_shell, "deliver_pending", return_value={"ok": False, "reason": "not-idle-empty"}))
+
+    def test_a_send_to_a_window_looks_no_owner_up_and_walks_the_processes_no_more_than_before(self):
+        """Whatever the index holds (reviews F3 and D2)."""
+        for index in ("none", "partial"):
+            with self.ended_owners(index), contextlib.ExitStack() as stack:
+                self.walks = []
+                for patch in (*self.windows(), mock.patch.object(owner_input, "session_owner", create=True,
+                                                                 side_effect=AssertionError("looked up"))):
+                    stack.enter_context(patch)
+                for window, walks in (("in-the-shell", 0), ("outside-the-shell", 1)):
+                    del self.walks[:]
+                    with self.records_read() as opened:
+                        code, line, said = self.answer(PARENT, to="claude:" + window)
+                    self.assertEqual((code, "prompted=queued" in line, opened, len(self.walks)), (0, True, [], walks), line)
+                    self.assertIn("the runtime delivers", said)
+                self.assertEqual(len(self.letters()), 2)
+                self.assertEqual(self.index().exists(), index == "partial")
+
+    def test_a_send_to_a_session_nobody_here_holds_opens_no_ended_owners_record_once_there_is_an_index(self):
+        for index in ("none", "partial"):
+            with self.ended_owners(index), contextlib.ExitStack() as stack:
+                self.walks = []
+                for patch in self.windows():
+                    stack.enter_context(patch)
+                read = []
+                for number in range(3):
+                    with self.records_read() as opened:
+                        code, line, _said = self.answer(PARENT, to="claude:nobodys-session", text="note %d" % number)
+                    self.assertEqual((code, "prompted=queued" in line, len(self.letters())), (0, True, number + 1), line)
+                    read.append(len(opened))
+                # Without an index nothing else tells this session from an ended owner's: they are listed, once.
+                self.assertEqual(read, [self.PAST if index == "none" else 0, 0, 0])
+                self.assertEqual(len(self.walks), 3, "one look at the processes for each send, as before")
+
+    def test_the_runner_reads_each_record_once(self):
+        with self.ended_owners("partial"):
             with self.records_read() as opened:
                 self.assertTrue(owner_input.session_ended(self.jobs, "claude", "old-session-7"))
-            self.assertGreaterEqual(len(opened), 1024)
+            self.assertGreaterEqual(len(opened), self.PAST)
             with self.records_read() as opened:
-                self.assertFalse(owner_input.session_ended(self.jobs, "claude", "ordinary-window"))
+                self.assertFalse(owner_input.session_ended(self.jobs, "claude", "nobodys-session"))
                 self.assertIn("reason=owner-ended", self.answer(PARENT, to="claude:old-session-7")[1])
-                self.assertEqual(self.answer(PARENT, to="claude:ordinary-window", text="another")[0], 0)
             self.assertEqual(set(opened), {"att-earlier-0007.input.json"})
 
-    def test_a_runner_that_starts_lists_them_so_that_the_first_letter_is_answered_right(self):
+    def test_a_runner_pass_completes_it_with_no_letter_waiting(self):
         for harness in HARNESSES:
             with self.owner_of(harness, supervised=False, release="earlier"):
                 self.ends()
-                self.assertFalse(self.index().exists())
+                EarlierReleaseTest.partial_index(self)
                 store = seats.peer_obligations.ObligationStore()
                 store.root.mkdir(parents=True, exist_ok=True)
                 with (store.root / seats.peer_obligations.RUNNER_LOCK_NAME).open("w") as lock:
@@ -440,7 +506,7 @@ class SessionIndexTest(Owners):
 
     def test_no_owner_was_ever_supervised_here(self):
         with self.fresh():
-            self.assertIsNone(owner_input.session_owner(self.jobs, "claude", "some-window", background=True))
+            self.assertIsNone(owner_input.session_owner(self.jobs, "claude", "some-window"))
             self.assertFalse((self.root / "supervisor-state").exists())
 
 

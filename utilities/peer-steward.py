@@ -11151,11 +11151,6 @@ def _run_obligations(args, helpers):
                 _steward_check_module().reconcile_all(store)
             except Exception:
                 pass
-            with contextlib.suppress(Exception):
-                # A send reads no earlier owner's record itself (`_prompt_owner`): they are listed here.
-                import dispatch_owner_input
-                import dispatch_seat_handover
-                dispatch_owner_input.index_owner_sessions(dispatch_seat_handover._default_jobs())
             recover_steward_roles = False
         store.begin_read_pass()
         read_context = PeerReadContext(registry_append_only=True)
@@ -11188,6 +11183,11 @@ def _run_obligations(args, helpers):
                 store, duties, read_context=read_context,
                 retry_state=duty_retry_state,
                 settlement_context=settlement_context)
+        with contextlib.suppress(Exception):
+            # Owners an earlier release's supervisor bound: a send does not read their records (`_prompt_owner`).
+            import dispatch_owner_input
+            import dispatch_seat_handover
+            dispatch_owner_input.index_owner_sessions(dispatch_seat_handover._default_jobs(), append_only=True)
         if service_current:
             retired_for_exec.clear()
             peer_obligations.exec_service_runner(
@@ -11958,16 +11958,13 @@ def _prompt_owner(args, body, harness, sid, *, from_identity, from_name):
 
     Nothing comes to such a session by the peer carriers, so no peer row is made. A running owner takes the text
     where `capability-route correct` puts it; for any other the sender reads here that it was not sent, and to
-    whom the work belongs. A session a window here holds is that window's and is asked for nothing else."""
+    whom the work belongs. The caller has seen that no window here holds the session."""
     import dispatch_owner_input as owner_input
     import dispatch_seat_handover as handover
     import notice_text
-    import peer_address
     jobs = handover._default_jobs()
     try:
-        if jobs is None or any((row["harness"], row["sid"]) == (harness, sid) for row in peer_address.native_sessions()):
-            return None
-        owner = owner_input.session_owner(jobs, harness, sid)
+        owner = owner_input.session_owner(jobs, harness, sid) if jobs is not None else None
     except (OSError, ValueError, RuntimeError):
         return None
     if owner is None:
@@ -12122,6 +12119,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
 
     # A person's or supervisor's own send (no expected recipient, no runtime producer, no relay)
     # may reach a window whose session its first input will make (`peer_address` ``unselected``).
+    window = (None, "")
     first_input_send = expected_recipient is None and producer_binding is None and sender is None
     first_input = None
     if resolved_recipient is not None:
@@ -12152,17 +12150,26 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         if identity is not None and not reason and identity.get("session_id") is None:
             first_input = _window_first_input(identity)
             reason = None if first_input else "target-session-unresolved"
-        if first_input_send and request is None and identity is not None and not reason and identity.get("session_id"):
-            code = _prompt_owner(args, body, identity["harness"], identity["session_id"],
-                                 from_identity=from_identity, from_name=from_name)
-            if code is not None:
-                return code
-        if first_input_send and request is None and not getattr(args, "here", False):
+        if first_input_send and request is None:
             import peer_servers
-            code = peer_servers.prompt(_this_module(), args, body, identity, reason,
-                                       from_identity=from_identity, from_name=from_name)
-            if code is not None:
-                return code
+            table = None
+            if identity is not None and not reason and peer_servers.names_session(args.target):
+                # A session address alone does not say whether a window here holds it. An owner's session has none.
+                window = _current_shell_binding(identity["harness"], identity["session_id"])
+                if window[0] is None:
+                    with contextlib.suppress(Exception):
+                        table = peer_address.native_sessions()   # the one look at the processes; `place` takes it on
+                    if table is not None and (identity["harness"], identity["session_id"]) not in {
+                            (row["harness"], row["sid"]) for row in table}:
+                        code = _prompt_owner(args, body, identity["harness"], identity["session_id"],
+                                             from_identity=from_identity, from_name=from_name)
+                        if code is not None:
+                            return code
+            if not getattr(args, "here", False):
+                code = peer_servers.prompt(_this_module(), args, body, identity, reason, from_identity=from_identity,
+                                           from_name=from_name, **({"sessions": table} if table is not None else {}))
+                if code is not None:
+                    return code
     if identity is None or reason:
         return unresolved_reply(args, body, reason or "target-observation-unavailable",
                                   **unresolved)
@@ -12195,7 +12202,9 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
                       else identity.get("pane"))
     if not effective_pane and t_harness == "codex":
         effective_pane = _proven_pane(t_harness, t_sid)
-    binding, binding_reason = _current_shell_binding(t_harness, t_sid)
+    # (The attachment read above stands for the same session; the write below reads it again.)
+    binding, binding_reason = (window if window[0] is not None and window[0].get("sid") == t_sid
+                               else _current_shell_binding(t_harness, t_sid))
     if binding_reason in {"attachment-ambiguous", "target-identity-changed"}:
         return unresolved_reply(args, body, binding_reason, **unresolved)
     native_owner = None
