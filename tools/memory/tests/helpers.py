@@ -202,6 +202,57 @@ def make_operation(**kwargs: Any) -> dict[str, Any]:
     return envelope(payload_value)
 
 
+
+class EdgeHistory:
+    """Author records and the edges between them, each on the heads and states it is shown."""
+
+    def __init__(self, counters: Iterable[int], replica_id: str = "1" * 32) -> None:
+        self.counters, self.replica_id = iter(counters), replica_id
+        self.heads: dict[str, tuple[str, ...]] = {}
+        self.states: dict[str, Mapping[str, Any]] = {}
+
+    def show(self, folded: Any) -> None:
+        self.heads, self.states = dict(folded.frontiers), dict(folded.records)
+
+    def _author(self, kind: str, *mutations: dict[str, Any]) -> dict[str, Any]:
+        frontiers = {item["record_id"]: self.heads.get(item["record_id"], ()) for item in mutations}
+        built = as_mapping(load_module("protocol_v2").build_operation({
+            "counter": next(self.counters), "frontiers": frontiers, "kind": kind,
+            "mutations": [{"mutation_ordinal": 0, **item} for item in mutations],
+            "parents": sorted({head for heads in frontiers.values() for head in heads}),
+            "project_key": "project-alpha", "protocol_major": 2, "schema_minor": 0,
+            "provenance": {"actor": "stdlib-test", "reason": "fixture"},
+            "replica_id": self.replica_id,
+        }))
+        for item in mutations:
+            self.heads[item["record_id"]] = (built["op_id"],)
+            self.states.pop(item["record_id"], None)
+            if "post_state" in item:
+                self.states[item["record_id"]] = item["post_state"]
+        return built
+
+    def put(self, rid: str, body: str) -> dict[str, Any]:
+        """Write a record; one that was superseded or deleted is active again."""
+        return self._author("put", {"record_id": rid, "post_state": record_post_state(rid, body)})
+
+    def supersede(self, source: str, target: str) -> dict[str, Any]:
+        return self._author("supersede", {
+            "record_id": source, "edge": self._edge(source, target),
+            "post_state": {**self.states[source], "status": "superseded",
+                           "canonical_id": target, "superseded_by": target},
+        }, {"record_id": target, "post_state": self.states[target]})
+
+    def merge(self, target: str, *sources: str) -> dict[str, Any]:
+        return self._author("merge", {
+            "record_id": target, "post_state": {**self.states[target], "body": "merged"},
+        }, *({"record_id": rid, "edge": self._edge(rid, target),
+              "tombstone": tombstone_evidence(rid, prior_state=self.states[rid])} for rid in sources))
+
+    @staticmethod
+    def _edge(source: str, target: str) -> dict[str, str]:
+        return {"source": source, "target": target, "scope": "project-alpha"}
+
+
 def validate_operation(operation: Mapping[str, Any], path: str | None = None) -> Any:
     protocol = load_module("protocol_v2")
     fn = public_callable(protocol, "validate_operation", "parse_operation")
