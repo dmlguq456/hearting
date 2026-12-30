@@ -81,7 +81,7 @@ import sync_v2
 # attribute of `mem` (callers, older releases and tests use them).
 from mem_base import (  # noqa: F401
     _AddressName, _NAMES_SQL, _repository_label, former_names, with_former_names, names_body, names_of_body,
-    NAMES_TYPE, NAMES_SOURCE, NAMES_TAG,
+    NAMES_TYPE, NAMES_SOURCE, NAMES_TAG, own_list, own_list_sql, problem_sql,
     _APID_CAPACITY_REASONS, _apid_set, _APID_SLOTS, _APID_TARGET_SLOTS, _append_inject_line,
     _assistant_text, _candidate_body_enabled, _candidate_body_text, _candidate_title,
     _decision_line, _embedding_enabled,
@@ -4259,6 +4259,7 @@ def _embedding_neighbors_inner(query, exclude_ids, con, *, tier, scope, cwd,
     if within is not None:
         conds.append(_WITHIN_SQL); params.append(within)
     conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
+    conds.append(f"NOT {problem_sql('r')}")
     where = " AND ".join(conds) if conds else "1"
 
     # Table check first: the model (and any download) is only touched when
@@ -4439,8 +4440,9 @@ def _open_under(head, touch):
 
 def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
            full=False, touch=True, json_output=False, topic=None,
-           include_superseded=False, gate_id=None, head=None):
-    """``head``: find only the records under it (memory-system D-107); ``NoSuchHead`` or, with
+           include_superseded=False, gate_id=None, head=None, on_read=None):
+    """``on_read(con)`` hears the open store once the results are read.
+    ``head``: find only the records under it (memory-system D-107); ``NoSuchHead`` or, with
     ``include_superseded``, ``HeadWithSuperseded``, with nothing printed. Without a store no head is read.
     With ``head`` and search words, what the words matched comes first and the head's other records fill
     ``limit`` after it (D-108)."""
@@ -4522,6 +4524,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 # Exclude injection-flagged records across every retrieval path.
                 conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
                 conds.append(_recovery_fence_sql("r"))
+                conds.append(f"NOT {problem_sql('r')}")     # shown in its own section only (memory-system D-119)
                 conds.append(settled)
                 return (" AND ".join(conds) if conds else "1"), p
 
@@ -4700,6 +4703,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                         exclude=[*shown_ids, *(row[0] for row in neighbor_rows)], tier=tier)
                 except Exception:  # noqa: BLE001 - the results never depend on this section
                     related_info = {"rows": [], "more": 0, "saturated": False}
+            if on_read is not None:
+                on_read(con)
         finally:
             if touch:
                 con.close()
@@ -4938,6 +4943,26 @@ def _capsule_hint(command, rtype, source):
     if command in ("add", "note") and not _takes_no_head(rtype, source):
         offers.append("--head <field, unit or part> to put it under a head (mem topics --heads)")
     return f"[capsule] no capsule fields; add {', or '.join(offers)}\n" if offers else ""
+
+
+def _known_problems(con):
+    """``fixed_problems.load``; [] on any failure."""
+    try:
+        import fixed_problems
+        return fixed_problems.load(con)
+    except Exception:  # noqa: BLE001 - the results never depend on it
+        return []
+
+
+def _fixed_before(stream, *, quoted="", asked="", problems=None, touch=True):
+    """After a command's own output, what was fixed before of a problem its text tells of (memory-system D-119): the
+    person's words quoted in ``quoted``, the whole of the search ``asked``."""
+    try:
+        import fixed_problems as fixed
+        texts = [(text, fixed.SAID) for text in fixed.quotes(quoted)]
+        stream.write(fixed.notice(_this_module(), [*texts, (asked, fixed.ASKED)], problems, touch=touch))
+    except Exception:  # noqa: BLE001 - the command's outcome never depends on it
+        pass
 
 
 def heads_to_write(asked, *, rtype, source, scope, cwd_origin=None):
@@ -6577,8 +6602,9 @@ def _delete_rows(con, rid):
         pass
 
 
-def delete_record(rid, quiet=False, force=False):
+def delete_record(rid, quiet=False, force=False, journal=True):
     """Delete one record deterministically from records, FTS, and trigram tables.
+    ``journal=False`` keeps it out of the write journal, as the write of a record no list shows was.
 
     Pending records require consume or force, and all deletions enter graveyard.
     """
@@ -6614,8 +6640,9 @@ def delete_record(rid, quiet=False, force=False):
         _graveyard_flush((graveyard_line,))
         if not quiet:
             print(f"[delete] {rid}")
-        _append_write_event("delete", rid, tier=row[2], scope=row[3], rtype=row[4],
-                            snippet=prior.get("body") or prior.get("headline"))
+        if journal:
+            _append_write_event("delete", rid, tier=row[2], scope=row[3], rtype=row[4],
+                                snippet=prior.get("body") or prior.get("headline"))
         return True
     finally:
         con.close()
@@ -7595,7 +7622,8 @@ def promote_candidates():
     try:
         pkey = project_key(Path.cwd())
         rows = list(db_iter_records(
-            con, f"status='active' AND tier='durable' AND ({_NAMES_SQL} OR scope='global') AND {clean}",
+            con, f"status='active' AND tier='durable' AND ({_NAMES_SQL} OR scope='global') AND {clean} "
+                 f"AND NOT {problem_sql('records')}",
             (_names_json(pkey, con),)))
     finally:
         con.close()
@@ -13224,6 +13252,13 @@ def _cli_main():
     pa.add_argument("aspect", help="Stem '07_coding_convention', number '07', or alias 'coding'")
     pa.add_argument("text", help="One item to append under '## 사용자 수동 메모'")
 
+    fp = sub.add_parser("problems", help="Problems the person told of, with what was fixed before: the list, or those near a text")
+    how = fp.add_mutually_exclusive_group()
+    how.add_argument("text", nargs="?", help="Show the fixed problems near this text")
+    how.add_argument("--file", metavar="JSON", help="Add or change each problem of this list by its id: "
+                     '[{"id","name","about":[…],"says":[…],"fixes":[{"day","what","ref"}],"gap"}] (\'-\': standard input)')
+    how.add_argument("--remove", metavar="ID", help="Take one problem off the list")
+
     sub.add_parser("orphans", help="Show unresolved cwd_origin values (read-only)")
 
     lg = sub.add_parser("log", help="Show the recent write-events journal tail")
@@ -13377,21 +13412,25 @@ def _cli_main():
                 put_under_heads(rid, found, report)
         else:
             put_under_heads(rid, found, report)
+            _fixed_before(sys.stderr, quoted=args.body)
     elif args.cmd == "note":
         found, report = heads_to_write(args.head, rtype=args.type, source=None, scope="project"), {}
         rid = write_record("working", "project", args.type, args.body,
                            requires_consume=args.requires_consume, journal_action="note", maker=_current_maker(),
                            labels=found and found["labels"], report=report)
         put_under_heads(rid, found, report)
+        _fixed_before(sys.stderr, quoted=args.body)
     elif args.cmd == "recall":
         if not str(args.query or "").strip() and not args.topic and args.head is None:
             ap.error("recall needs a query, or --topic or --head without one")
+        problems = []
         try:
             recall(args.query, tier=args.tier, scope=args.scope,
                    cwd=not args.all, sessions=args.sessions, limit=args.limit,
                    full=args.full, touch=not args.no_touch,
                    json_output=args.json_output, topic=args.topic,
-                   include_superseded=args.include_superseded, head=args.head)
+                   include_superseded=args.include_superseded, head=args.head,
+                   on_read=None if args.json_output else lambda con: problems.extend(_known_problems(con)))
         except HeadWithSuperseded as exc:
             ap.error(str(exc))
         except NoSuchHead:
@@ -13402,6 +13441,8 @@ def _cli_main():
                 raise
             sys.stderr.write(f"[recall] read-only lookup failed: {exc}\n")
             sys.exit(2)
+        if problems:
+            _fixed_before(sys.stdout, asked=args.query, problems=problems, touch=not args.no_touch)
     elif args.cmd == "candidates":
         if _PROBE_PROJECT is not None:  # None: git did not answer in time, no candidates
             candidates(args.query, limit=args.limit, max_bytes=args.max_bytes,
@@ -13462,6 +13503,9 @@ def _cli_main():
         except ValueError as exc:
             sys.stderr.write(f"[recall-gate] {exc}\n")
             sys.exit(2)
+    elif args.cmd == "problems":
+        import fixed_problems
+        sys.exit(fixed_problems.run(sys.modules[__name__], args))
     elif args.cmd == "topics" and args.heads:
         import heads
         sys.exit(heads.run(sys.modules[__name__], args))

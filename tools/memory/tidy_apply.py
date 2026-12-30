@@ -119,7 +119,7 @@ import tidy_decisions as td  # noqa: E402
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import structure  # noqa: E402
-from mem_base import _KO_PARTICLES  # noqa: E402
+from mem_base import _KO_PARTICLES, PROBLEM_SOURCE  # noqa: E402
 
 SCHEMA = 1
 ACTOR = td.DECISION_ACTOR
@@ -270,9 +270,9 @@ def _target_problem(mem, con, rid: str, pkey: str) -> str:
     if tier == "working" and expires and expires < mem.today():
         return "expired"
     if rtype == structure.PARTS_TYPE and con.execute(
-            "SELECT 1 FROM records WHERE id=? AND source IN (?,?)",
-            (rid, structure.PARTS_SOURCE, mem.NAMES_SOURCE)).fetchone():
-        return "parts-list-protected"  # the user's own list, or the project's former names; tidy only reads it
+            f"SELECT 1 FROM records r WHERE r.id=? AND (r.source=? OR {mem.own_list_sql('r')})",
+            (rid, structure.PARTS_SOURCE)).fetchone():
+        return "parts-list-protected"  # the user's own list, or one the runtime keeps for itself; tidy only reads it
     return ""
 
 
@@ -549,7 +549,7 @@ def _validate_static(index: int, action, seen_sources: set, groups: list,
     if source not in (None, ""):
         if not isinstance(source, str) or len(source) > SOURCE_MAX:
             return "source-invalid"
-        if source.startswith(td.KEY_PREFIX) or source == structure.PARTS_SOURCE:
+        if source.startswith((td.KEY_PREFIX, PROBLEM_SOURCE)) or source == structure.PARTS_SOURCE:
             return "source-reserved"
         if action.get("type") == "preference":
             pass  # a rule named twice in a batch: each write is ordered against the one before it

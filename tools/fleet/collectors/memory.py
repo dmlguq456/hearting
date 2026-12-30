@@ -345,6 +345,10 @@ def _json_strings(value, limit=80):
                  if isinstance(text, str) and text.strip())[:32]
 
 
+# A list the runtime keeps for itself is no memory to show (``mem_base.own_list_sql``).
+_NOT_OWN_LIST = "source IS NOT 'project-names' AND COALESCE(source,'') NOT GLOB 'fixed-problem:*'"
+
+
 def _repo_label(origin):
     """The project name of a ``cwd_origin``; encoded (``id:``/``root:``/``-…``) origins have none."""
     if not isinstance(origin, str) or not origin or origin.startswith(("id:", "root:", "-")):
@@ -442,7 +446,7 @@ def _read_project_memory(today, journal_ids=(), decisions=DECISIONS_PER_PROJECT,
                 held = ", ".join(f"r.{name}" for name in sorted(columns - {"cwd_origin"}))
                 source = (f"(SELECT {held}, r.rowid, json_extract(n.value, '$[1]') AS cwd_origin FROM json_each(?) n "
                           "JOIN records r ON r.cwd_origin=json_extract(n.value, '$[0]') "
-                          "WHERE r.source IS NOT 'project-names')")
+                          f"WHERE {_NOT_OWN_LIST})")
                 names = (json.dumps(pairs),)
             rows = con.execute(
                 f"SELECT {', '.join(fields)}, kind, total, today_count FROM ("
@@ -632,14 +636,14 @@ def newest_records(repo, limit, whole=False):
                 con.execute("PRAGMA query_only=1")
                 origins = [origin for origin, in con.execute("SELECT DISTINCT cwd_origin FROM records")
                            if repo and _repo_label(origin) == repo]
-                pairs = _names_read(con, origins) if "source" in {
-                    row[1] for row in con.execute("PRAGMA table_info(records)")} else []
+                sourced = "source" in {row[1] for row in con.execute("PRAGMA table_info(records)")}
+                pairs = _names_read(con, origins) if sourced else []
                 origins = [name for name, _origin in pairs] or origins
                 found = con.execute(
                     f"SELECT created, type, tier, scope, substr(body, 1, ?), id{', headline, topics' if whole else ''} FROM records"
                     " WHERE status='active' AND (injection_flag IS NULL OR injection_flag=0)"
                     f" AND type NOT IN ({', '.join('?' for _ in MACHINE_TYPES)})"
-                    f"{' AND source IS NOT ' + repr('project-names') if pairs else ''}"
+                    f"{' AND ' + _NOT_OWN_LIST if sourced else ''}"
                     " AND (scope='global' OR cwd_origin IN (SELECT value FROM json_each(?)))"
                     " ORDER BY created DESC, rowid DESC LIMIT ?",
                     (WHOLE_BODY if whole else 4 * SNIPPET, *MACHINE_TYPES, json.dumps(origins), max(0, int(limit)))).fetchall()
