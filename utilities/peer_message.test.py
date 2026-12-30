@@ -1968,6 +1968,50 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         self.assertTrue(ordinary[0].startswith("ordinary body"))
         self.assertEqual(peer_message._read_pending(ref)["text"], text)
 
+    @contextlib.contextmanager
+    def another_look(self, ref):
+        """Another reader holds the row for a moment, as a window's hook or a second offer does."""
+        looking = threading.Event()
+
+        def look():
+            with peer_message.pending_lock(ref):
+                looking.set()
+                time.sleep(0.1)
+        reader = threading.Thread(target=look)
+        reader.start()
+        self.assertTrue(looking.wait(5))
+        try:
+            yield
+        finally:
+            reader.join()
+
+    def test_a_refused_offer_gives_its_claim_back_while_another_look_holds_the_row(self):
+        # Kept instead, the claim stands as long as its live process, and nobody can send the row.
+        recipient = dict(self.recipient, harness="claude")
+        _text, ref = peer_message.prepare_peer_message("given back", self.sender, recipient, defer=True)
+        for give_back in (peer_message.release_pending_herdr_claim, peer_message.release_unsent_herdr_claim):
+            reserved = peer_message.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
+            with self.another_look(ref):
+                self.assertTrue(give_back(reserved))
+        reserved = peer_message.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
+        writing = peer_message.begin_pending_write(reserved, recipient=recipient, receipt="session-shell-inflight")
+        with self.another_look(ref):
+            self.assertTrue(peer_message.release_unstarted_pending_write(writing))
+        self.assertTrue(peer_message.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight"))
+
+    def test_a_refused_codex_offer_gives_its_claim_back_while_another_look_holds_the_row(self):
+        import codex_queue_delivery as queue
+        _text, ref = self.pending()
+        with contextlib.ExitStack() as looks:
+            def refused(*_args, **_kwargs):
+                looks.enter_context(self.another_look(ref))
+                raise queue.QueueDeliveryError("queue-endpoint-unavailable")
+            with mock.patch.object(queue, "send_at_least_once", side_effect=refused):
+                self.assertEqual(peer_message.deliver_pending_codex(ref)["reason"], "queue-endpoint-unavailable")
+        self.assertIsNone(peer_message._read_pending(ref)["rpc_claim"])
+        with mock.patch.object(queue, "send_at_least_once", return_value={"status": "queued"}):
+            self.assertEqual(peer_message.deliver_pending_codex(ref)["status"], "queued")
+
     def test_unrelated_damaged_row_does_not_block_healthy_prepare_or_drain(self):
         text, ref = self.pending()
         damaged = peer_message._pending_dir() / ("0" * 32 + ".json")

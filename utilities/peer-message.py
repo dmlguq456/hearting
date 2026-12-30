@@ -4446,6 +4446,13 @@ def write_never_started(payload, rc):
     return isinstance(error, dict) and error.get("code") == "herdr-not-started"
 
 
+def _lock_to_give_back(ref):
+    """The row lock for an owner giving its claim back; it waits a moment for another look at the row.
+
+    Given up instead, the claim would stay as long as this process lives, and no one could send the row."""
+    return pending_lock(ref, wait_until=time.monotonic() + _RECEIVE_LOCK_WAIT_S)
+
+
 def release_unstarted_pending_write(row, *, receipt="herdr-not-started"):
     """Return a claimed row to `pending` when the external write never started.
 
@@ -4462,7 +4469,7 @@ def release_unstarted_pending_write(row, *, receipt="herdr-not-started"):
     if claim.get("pid") != current_pid or claim.get("start") != process_start_ticks(current_pid):
         return False
     ref = row.get("ref")
-    with pending_lock(ref):
+    with _lock_to_give_back(ref):
         current = _read_pending(ref)
         if (not current or current.get("state") != "unverified"
                 or current.get("rpc_claim") != claim):
@@ -4536,7 +4543,7 @@ def release_unsent_herdr_claim(row, *, receipt="target-form-open"):
     """Release this exact pending claim only before the external write.
 
     """
-    with pending_lock(row["ref"]):
+    with _lock_to_give_back(row["ref"]):
         current = _read_pending(row["ref"])
         if (not current or current["state"] not in {"pending", "queued"}
                 or current.get("rpc_claim") != row.get("rpc_claim")):
@@ -4550,7 +4557,7 @@ def release_pending_herdr_claim(row, *, receipt="delivery-reservation-released")
     if not isinstance(row, dict) or not isinstance(row.get("rpc_claim"), dict):
         return False
     ref = row.get("ref")
-    with pending_lock(ref):
+    with _lock_to_give_back(ref):
         current = _read_pending(ref)
         if (not current or current.get("state") != "pending"
                 or current.get("rpc_claim") != row.get("rpc_claim")):
@@ -4814,7 +4821,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
     except (QueueDeliveryError, OSError, ValueError, RuntimeError) as exc:
         error = exc
 
-    with pending_lock(ref):
+    with _lock_to_give_back(ref):
         current = _read_pending(ref)
         if not current:
             return {"status": "unverified", "reason": "peer-pending-missing-after-rpc"}

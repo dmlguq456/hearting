@@ -2890,7 +2890,7 @@ print(json.dumps({"queued": bool(queued), "kind": ((duty or {}).get("intent") or
             tree = ast.parse(source)
             parents = {child: parent for parent in ast.walk(tree)
                        for child in ast.iter_child_nodes(parent)}
-            background_backoff = {"cmd_obligation_runner": "delay"}
+            background_backoff = {"_run_obligations": "delay"}
 
             def enclosing_function(node):
                 parent = parents.get(node)

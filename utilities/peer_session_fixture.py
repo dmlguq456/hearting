@@ -8,6 +8,7 @@ this machine's processes or runs a real terminal multiplexer.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 from unittest import mock
@@ -41,3 +42,23 @@ def install(steward):
 
     peer_address.native_sessions = native_sessions
     return native_sessions
+
+
+@contextlib.contextmanager
+def notices_in_step(steward, root):
+    """Run the runner's notice rounds in step with its main loop, one as each pass selects its
+    duties, for a test that counts what a pass does. The runner gives them a thread of their own."""
+    store = steward.peer_obligations.ObligationStore(root)
+    selection = {"state_root": str(store.root.parents[1].resolve()),
+                 "runner_incarnation": "in-step", "last_group": None}
+    discover = steward._discover_session_notice_duties
+
+    def step(*args, **kwargs):
+        try:
+            return discover(*args, **kwargs)
+        finally:
+            steward._notice_round(store, selection)
+
+    with mock.patch.object(steward, "_runner_notice_loop"), \
+            mock.patch.object(steward, "_discover_session_notice_duties", side_effect=step):
+        yield

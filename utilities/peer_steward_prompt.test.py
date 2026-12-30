@@ -3708,7 +3708,8 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
                  mock.patch.object(peer_steward, "_publish_watch_readiness"), \
                  mock.patch.object(peer_steward, "_runner_readiness_fds", return_value=[]), \
                  mock.patch.object(peer_steward.time, "sleep",
-                                   side_effect=stop_after_four_bounded_passes):
+                                   side_effect=stop_after_four_bounded_passes), \
+                 peer_session_fixture.notices_in_step(peer_steward, self.tmp_root):
                 self.assertEqual(peer_steward.cmd_obligation_runner(SimpleNamespace(
                     state_root=self.tmp_root, lock_fd=lock.fileno())), 0)
 
