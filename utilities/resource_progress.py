@@ -471,6 +471,8 @@ def public_run_record(run, *, status=None, observation=None, metrics=None,
         "host": run.get("host") or run.get("compute_host"),
         "output_dir": run.get("output_dir"),
         "status": status or run.get("status"),
+        # With the status it belongs to: the registry row takes both over later, when somebody settles it.
+        "exit_code": run.get("exit_code"),
         "started_at": started_at if started_at is not None else run.get("started_at"),
         "ended_at": ended_at if ended_at is not None else run.get("ended_at"),
         "progress": {"reached": observation.get("reached", progress.get("completed")),
@@ -546,7 +548,7 @@ _ROW_KEYS = ("row_id", "started_at", "ended_at", "clock_scope", "output_dir",
              "eta", "admission", "stagnation", "observed_counters")
 _SKELETON_IDENTITY = ("schema_version", "run_id", "observer_of", "campaign_id", "cycle_id",
                       "route_id", "node", "host", "output_dir", "output_dir_state",
-                      "output_dir_reason", "status", "started_at", "ended_at")
+                      "output_dir_reason", "status", "exit_code", "started_at", "ended_at")
 _SKELETON_STRING_LIMIT = 600
 
 
@@ -1807,7 +1809,9 @@ def _run_headline(run, event_kind, observation, context=None):
     said = {"name": name, "duration": duration(observation.get("elapsed_seconds"))}
     if event_kind == "final":
         code, status = run.get("exit_code"), run.get("status")
-        if code == 0 or code is None and status == "succeeded":
+        if run.get("cancel_requested") is True:     # whatever code it left on its way out
+            return t("resource.head.cancelled", **said)
+        if code == 0 and status != "failed" or code is None and status == "succeeded":
             return t("resource.head.ok", **said)
         if type(code) is int:
             return t("resource.head.failed", code=code, **said)

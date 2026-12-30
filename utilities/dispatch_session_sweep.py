@@ -1547,6 +1547,21 @@ def _notice_run(record: dict) -> tuple[str, str]:
     return str(record.get("delivery_id") or name), name
 
 
+def _ends_run(record: dict) -> bool:
+    receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
+    key = str(receipt.get("key") or "")
+    return _EXPERIMENT_FINAL_KEY_RE.match(key) is not None or key.startswith("compute-run:")
+
+
+def _runs_said(records) -> dict[str, list[dict]]:
+    """Each run's notices that still hold, by run (any other notice is its own): of a run whose end came too, the end
+    alone. "It has been running for two hours" above "it ended" would tell the person the opposite of the text."""
+    runs: dict[str, list[dict]] = {}
+    for record in records:
+        runs.setdefault(_notice_run(record)[0], []).append(record)
+    return {run: [record for record in held if _ends_run(record)] or held for run, held in runs.items()}
+
+
 ROUTINE_NAMES_SHOWN = 3
 # The same experiment attention posted again at a periodic checkpoint (`resource_progress`).
 _ATTENTION_CHECKPOINT_KEY_RE = re.compile(r"^experiment:[^:]+:attention-checkpoint:")
@@ -1585,23 +1600,19 @@ def _notice_layout(notice_records: list[tuple[Path, dict]], lang: str | None = N
         receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
         return str(receipt.get("key") or "")
 
-    def ends(record):
-        key = key_of(record)
-        return session_notice.EXPERIMENT_FINAL_KEY.match(key) is not None or key.startswith("compute-run:")
-
     def flags(record):
         return (kinds[id(record)] == session_notice.ATTENTION
                 or _ATTENTION_CHECKPOINT_KEY_RE.match(key_of(record)) is not None)
 
     failed = {run_of[id(record)] for _root, record in notice_records
-              if kinds[id(record)] == session_notice.ATTENTION and ends(record)}
+              if kinds[id(record)] == session_notice.ATTENTION and _ends_run(record)}
     flagged = {run_of[id(record)] for _root, record in notice_records if flags(record)}
     routine, held = [], []
     for root, record in notice_records:
         if kinds[id(record)] != session_notice.ROUTINE:
             continue
         run = run_of[id(record)]
-        outranked = run in failed or (run in flagged and not ends(record))
+        outranked = run in failed or (run in flagged and not _ends_run(record))
         (held if outranked else routine).append((root, record))
     fold = len(routine) >= 2 or any(session_notice.is_quiet(record.get("receipt"))
                                     for _root, record in routine)
@@ -1771,12 +1782,14 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             notice_lines.append("- " + layout["routine_line"] + "".join(whose)
                                 + "".join("\n" + marker for marker in markers))
         # What the person in front of the window reads first: what happened, before what the agent is told of it.
-        named = [(layout["places"].get(id(record), (3,)), _headline(record)) for _root, record in notice_records if _headline(record)]
-        first = min(named)[1] if named else ""
-        if first and len(notice_records) > 1:
+        runs = [([layout["places"].get(id(record), (3,)) for record in held], _held_headline(held))
+                for held in _runs_said(record for _root, record in notice_records).values()]
+        first = min(((min(places), headline) for places, headline in runs if headline), default=(None, ""))[1]
+        if first and len(runs) > 1:
             first = notice_text.text(
                 "notice.headline.batch", "Hearting notices — {count}, {attention} to look at: {headline}", lang,
-                count=len(notice_records), attention=len(attention), headline=_headline_words(first))
+                count=len(runs), attention=sum(min(places)[0] == 0 for places, _line in runs),
+                headline=_headline_words(first))
         if notice_lines:
             blocks.append((first + "\n" if first else "")
                           + notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)
@@ -1793,6 +1806,12 @@ def _headline(record: dict) -> str:
     """A run notice's first line (`session_notice.HEADLINE`), as its producer worded it; "" for any other."""
     value = (record.get("receipt") or {}).get("headline")
     return value if isinstance(value, str) else ""
+
+
+def _held_headline(held: list[dict]) -> str:
+    """The first line of one run's notices that hold (`_runs_said`): the newest that has one."""
+    return max(((record["created_at_ns"] if type(record.get("created_at_ns")) is int else 0, _headline(record))
+                for record in held if _headline(record)), default=(0, ""))[1]
 
 
 def _headline_words(headline: str) -> str:
@@ -1951,7 +1970,7 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
     text beside it. ``None`` when any record has no such short form (a human gate, a
     supervision or run notice, a completion without a summary): the whole delivery then goes
     out in its full form, so nothing the person has to decide is shortened away.
-    A run notice that says what happened in one line (`_headline`) shows that line."""
+    A run whose notices say what happened in one line (`_held_headline`) shows that line, once."""
     try:
         import human_wait_state as waits
         import work_intent
@@ -1959,6 +1978,9 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
         t = work_intent.ui_translator()
         answers: list[tuple[tuple, str]] = []
         works: list[tuple[tuple, str]] = []
+        runs = _runs_said(record for _root, records in batches for record in records
+                          if (record.get("receipt") or {}).get("kind") == "notice"
+                          and "answer_binding" not in record["receipt"])
         with registry_read_scope():
             for root, records in batches:
                 for record in records:
@@ -1970,11 +1992,14 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
                     if is_human_gate_record(record) or receipt.get("kind") == "supervision":
                         return None
                     if receipt.get("kind") == "notice":
-                        if _headline(record):
-                            works.append((ident, "↳ " + _headline_words(_headline(record))))
-                            continue
                         if "answer_binding" not in receipt:
-                            return None
+                            held = runs.pop(_notice_run(record)[0], None)
+                            headline = _held_headline(held) if held else ""
+                            if held and not headline:
+                                return None
+                            if held:
+                                works.append((ident, "↳ " + _headline_words(headline)))
+                            continue
                         binding = receipt["answer_binding"]
                         # A secret question's answer never reaches the person's window line.
                         secret = _answered_question_secret(binding)

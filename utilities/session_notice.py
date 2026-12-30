@@ -239,12 +239,12 @@ def publish_resource_prompt(harness, session_id, text):
 
 def _within_limit(receipt: dict) -> dict:
     """The valid receipt, the name in its headline cut to what the whole leaves for it; a headline
-    that fits at no length is left out, so it never keeps the notice itself from going."""
+    that is not valid at any length is left out, so it never keeps the notice itself from going."""
     while True:
         try:
             return validate(receipt)
-        except ValueError as exc:
-            if str(exc) != "notice-receipt-too-large" or HEADLINE not in receipt:
+        except ValueError:
+            if HEADLINE not in receipt:
                 raise
         name = re.search(r"(?<=[「‘])[^」’]{9,}?(?=…?[」’])", receipt[HEADLINE])
         if name is None:

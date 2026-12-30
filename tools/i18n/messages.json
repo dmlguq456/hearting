@@ -6854,6 +6854,10 @@
    "en": "{metric} {value} (best {best})",
    "ko": "{metric} {value}(가장 좋은 값 {best})"
   },
+  "resource.head.cancelled": {
+   "en": "Hearting notice — ‘{name}’ was cancelled after {duration}.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 취소됐습니다."
+  },
   "resource.head.ended": {
    "en": "Hearting notice — ‘{name}’ ended after {duration}. Its exit code could not be read.",
    "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 끝났습니다. 종료 코드를 읽지 못했습니다."

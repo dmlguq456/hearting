@@ -1078,7 +1078,7 @@ class ResourceRegistryTest(unittest.TestCase):
                 if code is None:            # gone without a record: still no result
                     self.assertEqual((public["status"], sent), ("unknown", []))
                     continue
-                self.assertEqual(public["status"], status)
+                self.assertEqual((public["status"], public["exit_code"]), (status, code))
                 self.assertRegex(sent[0]["text"], rf"={status}; [^;=]+={code};")
                 receipt = {"schema_version": 1, "kind": "notice", "required_action": "read-notice",
                            **{key: sent[0][key] for key in ("subject", "text", "key", "headline")}}

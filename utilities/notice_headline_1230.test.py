@@ -83,7 +83,8 @@ class HeadlineDelivery(unittest.TestCase):
                                  sweep.delivery_display_text(batch))
             self.assertTrue(session_notice.render_text(value).startswith(value["headline"] + "\n"))
             self.assertEqual(recipient._sent_notice_text(record), session_notice.render_text(value))
-            self.assertIsNone(sweep.delivery_display_text([(Path("/fixture"), [record, {"receipt": self.receipt(headline=False)}])]))
+            other = {"receipt": self.receipt(headline=False, run_id="r2")}       # one with no first line: the whole goes out
+            self.assertIsNone(sweep.delivery_display_text([(Path("/fixture"), [record, other])]))
 
     def test_a_headline_never_keeps_its_notice_from_going(self):
         """A receipt has a limit of its own: the run's name is cut to what the text leaves, then the headline goes."""
@@ -108,6 +109,71 @@ class HeadlineDelivery(unittest.TestCase):
         self.assertTrue(cut)
         for line in cut:
             self.assertRegex(line, "^Hearting 알림 — 「가나다라[가나다라]*…」 실행이 54초 만에 잘 끝났습니다.$")
+
+    def test_a_long_headline_is_shortened_not_the_notice_refused(self):
+        """A line has 200 characters: a long name with a metric and a delay passed that, and the whole warning was refused."""
+        observation = {"elapsed_seconds": 7200, "planned_seconds": 7200, "predicted_total_seconds": 13260,
+                       "summary": {"metric": "validation_signal_distortion_ratio", "latest": {"value": 14.91, "epoch": 8},
+                                   "best": {"value": 14.91, "epoch": 8}}}
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(session_notice, "_retain"), \
+             mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}):
+            jobs = Path(temporary) / "jobs.log"
+            jobs.touch()
+            head = progress._run_headline({"run_id": "r1", "status": "running"}, "attention", observation,
+                                          {"info": {"name": "separate overlapping speakers in a reverberant room " * 3}})
+            self.assertGreater(len(head), 200)
+            sent = session_notice.notify("claude", "s", key="experiment:r1:attention:a:d:1:claude:s", subject="experiment attention (1/1)",
+                                         text="predicted to run over its plan", headline=head, jobs=jobs)
+        self.assertLessEqual(len(sent["receipt"]["headline"]), 200)
+        self.assertRegex(sent["receipt"]["headline"], r"^Hearting notice — ‘separate overlapping .*…’ has been running for 2 h 0 min — "
+                         r"validation_signal_distortion_ratio 14\.91 \(best 14\.91\), 1 h 41 min behind plan\.$")
+        self.assertEqual(sent["receipt"]["text"], "predicted to run over its plan")
+
+    def test_a_run_that_ended_is_not_also_said_to_be_running(self):
+        """Its last checkpoint and its end reached one turn: the first line and the window's line are its end's."""
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}), \
+             mock.patch.object(session_notice, "_run_state", return_value=None), \
+             mock.patch.object(sweep, "_experiment_run_state", return_value=None):
+            end, other = self.receipt(0), self.receipt(event="checkpoint", run_id="r2")
+            for event in ("checkpoint", "attention"):
+                stale = self.receipt(event="checkpoint")
+                stale["key"] = f"experiment:r1:{event}:a:1:claude:s"
+                for order in ((stale, end), (end, stale)):
+                    batch = [(Path("/fixture"), [{"delivery_id": f"d{i}", "receipt": value, "created_at_ns": i}
+                                                 for i, value in enumerate(order)])]
+                    with self.subTest(event=event, order=order[0]["key"]):
+                        text = sweep.delivery_context(batch, lang="en")
+                        self.assertEqual(text.splitlines()[0], end["headline"])
+                        self.assertEqual(sweep.delivery_display_text(batch),
+                                         "↳ " + end["headline"].removeprefix("Hearting notice — "))
+                        # What the agent is told below it is what it was told before.
+                        bare = [(Path("/fixture"), [sweep._without_headline(record) for record in batch[0][1]])]
+                        self.assertEqual(text.split("\n", 1)[1], sweep.delivery_context(bare, lang="en"))
+                        batch[0][1].append({"delivery_id": "d2", "receipt": other, "created_at_ns": 2})
+                        self.assertRegex(sweep.delivery_context(batch, lang="en"), r"^Hearting notices — 2, 0 to look at: ")
+                        self.assertEqual(len(sweep.delivery_display_text(batch).splitlines()), 2)
+
+    def test_of_two_looks_at_one_run_the_newer_is_said(self):
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}):
+            old, new = self.receipt(event="checkpoint"), self.receipt(event="checkpoint")
+            new["headline"] = new["headline"].replace("1 h 2 min", "3 h 2 min")
+            for order in ((old, new), (new, old)):
+                records = [{"delivery_id": f"d{i}", "receipt": value, "created_at_ns": 1 + (value is new)}
+                           for i, value in enumerate(order)]
+                with mock.patch.object(session_notice, "_run_state", return_value=None):
+                    self.assertEqual(sweep.delivery_context([(Path("/fixture"), records)], lang="en").splitlines()[0], new["headline"])
+                    self.assertEqual(sweep.delivery_display_text([(Path("/fixture"), records)]),
+                                     "↳ " + new["headline"].removeprefix("Hearting notice — "))
+
+    def test_a_cancelled_run_did_not_finish_well(self):
+        """The wrapper writes its exit before it lets go, so a run cancelled in between leaves a 0."""
+        for language, words in (("Korean", "취소됐습니다"), ("English", "was cancelled after 54 s")):
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+                for code in (0, 143, None):
+                    run = {"run_id": "r1", "status": "failed", "exit_code": code, "cancel_requested": True}
+                    self.assertIn(words, progress._run_headline(run, "final", {"elapsed_seconds": 54}))
+                self.assertNotIn("잘 끝" if language == "Korean" else "without an error",
+                                 progress._run_headline({"run_id": "r1", "status": "failed", "exit_code": 0}, "final", {"elapsed_seconds": 54}))
 
     def test_a_window_knows_its_own_delivery_by_the_first_words(self):
         """What a window was given is told from a prompt a person typed by its fixed opening (`_delivery_heads`)."""
