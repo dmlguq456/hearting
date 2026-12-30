@@ -892,6 +892,25 @@ class StartTest(_TmpRootMixin, unittest.TestCase):
         self.assertNotEqual(launched[3], "새 세션")
         self.assertIn("name=새 세션", out.getvalue())
 
+    def test_a_refused_argument_says_which_character_and_the_way_that_works(self):
+        def herdr(argv, **kwargs):
+            if argv[1:3] == ["agent", "start"]:
+                return _herdr_json({"error": {"code": "invalid_agent_argument",
+                                              "message": "agent arguments cannot be encoded safely"}})
+            if argv[1:3] == ["agent", "get"]:
+                return _herdr_json({"error": {"code": "agent_not_found"}})
+            return _idle_shell_run(argv, **kwargs)
+
+        for text, words in (("로그를 읽어라\n까닭을 찾아라", "줄바꿈이 있습니다"), ("a\x07b", "제어 문자")):
+            out = io.StringIO()
+            with self.subTest(words=words), mock.patch.object(peer_steward.shutil, "which", return_value="herdr"), \
+                 mock.patch.object(peer_steward.subprocess, "run", side_effect=herdr), \
+                 contextlib.redirect_stdout(out):
+                self.assertEqual(self._start(agent_args=[text]), 1)
+                for expected in ("reason=invalid_agent_argument", words, "--body-file <파일>"):
+                    self.assertIn(expected, out.getvalue())
+                self.assertNotIn(text, out.getvalue())
+
     def _start(self, name="peer-c", kind="claude", pane="w1:pM", permission_mode=None, agent_args=None):
         argv = ["start", name, "--kind", kind, "--pane", pane]
         if permission_mode:
