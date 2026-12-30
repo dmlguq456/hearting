@@ -47,7 +47,10 @@ def _stamp(path):
     try:
         meta = os.lstat(path)
         return (meta.st_dev, meta.st_ino, meta.st_mtime_ns, meta.st_ctime_ns, meta.st_size)
-    except (OSError, TypeError, ValueError):
+    except (FileNotFoundError, NotADirectoryError, TypeError, ValueError):
+        return None
+    except OSError:
+        _note_unread()      # not known to be missing: the answer is the same, and it is not kept
         return None
 
 
@@ -214,11 +217,11 @@ def _route_outcome(route_module, route_file, route_id, route_digest):
         _ROUTE_OUTCOME_CACHE.move_to_end(key)
         return cached[1], cached[2]
     route_record = route_module.load(route_file, route_digest, route_id)
-    outcome = route_module.load_outcome(route_file, route_id, route_digest) if route_record else None
     if route_record:
         finish_path = (Path(route_record.get("artifact_root", "")) / ".runtime" /
                        "inline-finish" / "v1" / str(route_id) / "finish.json")
-        stamps = (_stamp(route_path), _stamp(outcome_path), _stamp(finish_path))
+        stamps = (*stamps[:2], _stamp(finish_path))     # each before its file is read: a change during it is seen
+    outcome = route_module.load_outcome(route_file, route_id, route_digest) if route_record else None
     if route_record is None or not _sidecar_read(stamps[1], outcome):
         _ROUTE_OUTCOME_CACHE.pop(key, None)     # not read this once, or no record: asked for again
         return route_record, outcome
@@ -412,7 +415,10 @@ def _inside(path, root):
     try:
         resolved, base = Path(path).resolve(strict=True), Path(root).resolve(strict=True)
         return resolved.is_relative_to(base) and not Path(path).is_symlink()
-    except (OSError, ValueError):
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        _note_unread()
         return False
 
 
@@ -709,6 +715,7 @@ def _compute_waits(route_key, raw_record, route_record, outcome, path, ledger_ro
     if unread or not _sidecar_read(stamps[1], outcome):
         # What a failed read left out would stand until its file changes. The next pass reads again.
         _WAIT_MEMO.pop(route_key, None)
+        _ROUTE_OUTCOME_CACHE.pop((str(Path(route_key[2]).absolute()), route_key[0], route_key[1]), None)
     elif journal is not None:
         _WAIT_MEMO[route_key] = (str(path), files, stamps, journal, journal_stamp, tuple(reads),
                                  tuple(dict(wait) for wait in waits), judged.get("closed") is True,
