@@ -192,6 +192,37 @@ class BareGitExchangeTest(unittest.TestCase):
                          {operation_path(op["op_id"]) for op in [*held, new]})
         git(self.remote, "fsck", "--strict")
 
+    def test_beside_a_store_only_what_it_lacks_is_read_and_the_tree_is_the_same(self):
+        import git_exchange_v2
+
+        held = [make_operation(replica_id=f"{number + 1:032x}", counter=1, record_id=f"record-held-{number}",
+                               body=f"held {number}") for number in range(40)]
+        files = {operation_path(op["op_id"]): ("100644", canonical_bytes(op)) for op in held}
+        git(self.remote, "update-ref", REF, commit_bare_tree(self.remote, files))
+        store = {op["op_id"]: canonical_bytes(op) for op in held[:-1]}
+        exchange = git_exchange_v2.GitExchange(self.root / "beside.git", self.remote, REF,
+                                               stored=lambda: dict(store))
+        snapshot = exchange.fetch_validate()
+        self.assertEqual(list(snapshot.operations), [held[-1]["op_id"]])
+        self.assertEqual(set(snapshot.files), set(files))
+        self.assertEqual(len(snapshot.classification.operations), 40)
+        store[held[-1]["op_id"]] = canonical_bytes(held[-1])
+        new = self._op(REPLICA_A, "record-new", "new")
+        store[new["op_id"]] = canonical_bytes(new)
+        written, run = [], exchange._run
+        exchange._run = lambda *args, **how: (
+            written.append(how["input_bytes"].count(b"100644 blob")) if args[0] == "mktree" else None
+        ) or run(*args, **how)
+        self.assertEqual(exchange.publish_operations([new]).confirmed, (new["op_id"],))
+        # Files listed again: the sent one twice (render and union) and its own shard's neighbours.
+        neighbours = sum(op["op_id"][:2] == new["op_id"][:2] for op in held)
+        self.assertEqual(sum(written), 2 + neighbours)
+        files[operation_path(new["op_id"])] = ("100644", canonical_bytes(new))
+        whole = commit_bare_tree(self.remote, files)
+        self.assertEqual(git(self.remote, "rev-parse", f"{REF}^{{tree}}"),
+                         git(self.remote, "rev-parse", f"{whole}^{{tree}}"))
+        git(self.remote, "fsck", "--strict")
+
     def test_retry_integration_tip_preserves_prior_committed_ancestry(self):
         import git_exchange_v2
 

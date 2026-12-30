@@ -27,11 +27,11 @@ MAX_HARD_DIAGNOSTICS = 100
 MAX_NESTING = 32
 MAX_STRING_BYTES = 512 * 1024
 MAX_IDENTIFIER_BYTES = 1024
-# These mirror the physical Git exchange-tree admission bounds.  They are not
-# semantic retention/fold limits; every operation admitted by that transport
-# remains eligible for the complete-set fold.
+# This mirrors the physical Git exchange-tree admission bound.  It is not a
+# semantic retention/fold limit; every operation admitted by that transport
+# remains eligible for the complete-set fold.  Bytes are bounded where they are
+# received (one read of the exchange), not over the whole stored set.
 MAX_CLASSIFY_OPERATIONS = 1_000_000
-MAX_CLASSIFY_BYTES = 256 * 1024 * 1024
 # Operations at or below this size use the compact bitset reachability
 # accelerator.  It is a tranche threshold, not a retention or protocol cap.
 MAX_FOLD_OPERATIONS = 4096
@@ -911,7 +911,6 @@ def classify_operations(operations: Iterable[Any] | Mapping[str, Any]) -> Classi
 
     dots: dict[tuple[str, int], str] = {}
     input_count = 0
-    input_bytes = 0
     for item in iterable:
         input_count += 1
         if input_count > MAX_CLASSIFY_OPERATIONS:
@@ -925,12 +924,6 @@ def classify_operations(operations: Iterable[Any] | Mapping[str, Any]) -> Classi
         except ProtocolError as exc:
             add_hard(Diagnostic(exc.code, exc.op_id))
             continue
-        input_bytes += len(op.raw)
-        if input_bytes > MAX_CLASSIFY_BYTES:
-            raise ProtocolError(
-                "classification-byte-limit",
-                f"physical ingress exceeds {MAX_CLASSIFY_BYTES} envelope bytes",
-            )
         prior = validated.get(op.op_id)
         if prior is not None and prior.raw != op.raw:
             add_hard(Diagnostic("immutable-path-mutation", op.op_id))
@@ -1779,7 +1772,7 @@ def fold_once(operations: Iterable[Any] | Mapping[str, Any]) -> FoldResult:
     if (_LAST_FOLD is not None
             and _LAST_FOLD.classification.operations.keys() == classified.operations.keys()):
         return _LAST_FOLD
-    _LAST_FOLD = None   # let go first: two folds are never held at once
+    _LAST_FOLD = None   # let go first: this keeps one fold (a caller may still hold the one before)
     result = fold_operations(classified)
     if not result.classification.hard_failures:
         _LAST_FOLD = result
@@ -1854,7 +1847,7 @@ def resolved_blocked_by(
 
 __all__ = [
     "Classification", "Conflict", "Diagnostic", "Disposition", "FoldResult",
-    "KNOWN_KINDS", "MAX_CLASSIFY_BYTES", "MAX_CLASSIFY_OPERATIONS",
+    "KNOWN_KINDS", "MAX_CLASSIFY_OPERATIONS",
     "MAX_HARD_DIAGNOSTICS",
     "MAX_ENVELOPE_BYTES", "MAX_FOLD_OPERATIONS", "MAX_FOLD_WORK",
     "MAX_RESOLUTION_WORK",

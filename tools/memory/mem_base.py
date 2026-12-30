@@ -2232,8 +2232,8 @@ def _sync_envelopes(con, held=None):
     return envelopes
 
 
-def _ingest_remote_objects(con, snapshot):
-    for op_id, item in sorted(snapshot.operations.items()):
+def _ingest_remote_objects(con, operations):
+    for op_id, item in sorted(operations.items()):
         op = protocol_v2.validate_operation(item)
         payload = protocol_v2.payload_bytes(op.op_id, op.raw)
         prior = con.execute(
