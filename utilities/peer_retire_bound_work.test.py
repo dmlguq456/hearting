@@ -196,12 +196,15 @@ class RetireBoundWorkTest(unittest.TestCase):
         told = {"parent_completion_delivery": "codex-native-queue"}
         owner, stage = self.row("owner", **told), self.row("stage", parent_completion_delivery="parent-runtime-supervised")
         alone = self.row("alone", route=False, route_id="rt-other", **told)
+        working = self.row("working", parent_completion_delivery="parent-runtime-supervised", dispatch_depth="2",
+                           parent_attempt_id=owner["attempt_id"])
         polled = self.row("polled", route=False, parent_completion_delivery="poll-fallback")
         live = lambda *rows: processes.ProcessTableScan(  # noqa: E731
             {row["attempt_id"]: ((424243, "30", "S"),) for row in rows}, {})
         for name, rows, running, held in (
                 ("a running owner and its last stage", (owner, stage), (owner,), ()),
                 ("a route that nothing runs of", (owner, stage), (), ()),
+                ("a stage that runs for its owner", (owner, working), (working,), ()),
                 ("one that runs beside one that rests", (owner, alone), (alone,), ()),
                 ("work whose end is told to nobody", (polled,), (polled,), (polled,))):
             with self.subTest(name):
@@ -256,7 +259,8 @@ class RetireBoundWorkTest(unittest.TestCase):
                             self.outcome_path.unlink(missing_ok=True)
                             self.route_path.write_text(json.dumps(self.route))
                             never = {"launch_claimed": "0"}
-                            carrier = {"parent_completion_delivery": "codex-native-queue" if told else "codex-managed-gateway"}
+                            carrier, other = ({"parent_completion_delivery": name} for name in (
+                                ("codex-native-queue", "codex-managed-gateway")[::1 if told else -1]))
                             row = self.row("this", route=route != "none", **carrier)
                             status = "done" if process == "ended" else "open"
                             if process == "live":
@@ -271,7 +275,7 @@ class RetireBoundWorkTest(unittest.TestCase):
                                 row.update({"route_id": "rt-none", "route_node": "execute"} if route == "none" else {})
                                 row.update(dispatch._delivery_intent_values(self.fields("done", row), row))
                                 self.create_delivery(row).stat()
-                            newer = self.row("newer", **carrier)
+                            newer = self.row("newer", **other)      # what it is told says nothing of this one
                             for key in ("pid", "pid_start", "note", "failure_class"):
                                 del newer[key]
                             rows = [(status, row)] + ([("open", {**newer, **never})] if route == "open, a newer row" else [])

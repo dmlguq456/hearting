@@ -4572,11 +4572,11 @@ def without_window(bound) -> tuple[tuple, tuple]:
     window here and what does not.
 
     Each row is judged by its own facts, not by the reason a retire waits for it. One that runs, or may, and one with
-    a result nobody read go on without the window where its session is told; one whose result cannot be read keeps it.
-    Of any other nothing is lost, whatever its route says."""
-    told = {work.route_id or work.attempt_id for work in bound if isinstance(work, RetireWorkBlocker) and work.told}
+    a result nobody read go on without the window where its session is told of it, or of its owner's end for a stage;
+    one whose result cannot be read keeps it. Of any other nothing is lost, whatever its route says."""
+    told = {work.attempt_id for work in bound if isinstance(work, RetireWorkBlocker) and work.told}
     going = tuple(work for work in bound if isinstance(work, RetireWorkBlocker) and work.delivery != "unknown" and (
-        (work.route_id or work.attempt_id) in told or work.process == "quiescent" and not work.delivery))
+        (work.answers or work.attempt_id) in told or work.process == "quiescent" and not work.delivery))
     return tuple(work for work in bound if work not in going), going
 
 
@@ -4749,6 +4749,7 @@ def _retire_bound_work(jobs, view, rows):
         never_started = all(attempt_row_never_started(list(record.fields))
                             for record in view.completion_attempt_records(attempt))
         facts = {"told": metadata.get("parent_completion_delivery") in carriers,
+                 "answers": _retire_answering_row(view, metadata).get("attempt_id", attempt),
                  "process": "quiescent" if never_started and process != "live" else process,
                  "delivery": ("" if process == "live" else         # (what runs has no result yet)
                               "unread" if attempt in unread else "unknown" if attempt in unknown else "")}
