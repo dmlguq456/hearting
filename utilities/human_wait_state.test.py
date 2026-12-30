@@ -866,6 +866,63 @@ class HumanWaitStateTests(unittest.TestCase):
         self.assertEqual(value["items"], [])
         self.assertGreater(value["observed_at"], 0)
 
+    def test_one_pass_judges_every_source_by_one_look_at_the_lineage(self):
+        import dispatch_seat_handover
+        import human_gate_observation
+        asked = []
+
+        def read(*, jobs_paths, owner_liveness, read_context):
+            asked.append(read_context)
+            dispatch_seat_handover._pass_lineage_graph(read_context)
+            state.signals_with_holders(read_context=read_context)
+            return {"items": [], "complete": True, "health": []}
+        with mock.patch.object(human_gate_observation, "read_answer_waits", side_effect=read), \
+             mock.patch.object(dispatch_seat_handover, "_lineage_signature",
+                               wraps=dispatch_seat_handover._lineage_signature) as looks:
+            state._answer_waits([])
+            looks.reset_mock()                                  # (the first of all also builds the lineage)
+            state._answer_waits([])
+            first = looks.call_count
+            state._answer_waits([])
+        self.assertEqual(looks.call_count, 2 * first)           # the next pass looks again
+        with mock.patch.object(dispatch_seat_handover, "_lineage_signature",
+                               wraps=dispatch_seat_handover._lineage_signature) as alone:
+            dispatch_seat_handover._pass_lineage_graph(asked[0].__class__(one_lineage_look=True))
+        self.assertGreater(first, 0)
+        self.assertEqual(first, alone.call_count)               # and one look serves the whole pass
+        self.assertIsNot(asked[0], asked[1])
+
+    def test_the_heap_is_settled_without_keeping_a_cycle(self):
+        import gc
+        import weakref
+
+        class Node:
+            pass
+
+        def cycle():
+            node = Node()
+            node.self = node
+            return weakref.ref(node), node
+        self.addCleanup(gc.unfreeze)
+        with mock.patch.object(state, "_heap_passes", 0):
+            gone, node = cycle()
+            del node
+            kept, held = cycle()
+            state._settle_heap()
+            self.assertIsNone(gone())                           # what a pass left unreachable is collected
+            self.assertIsNotNone(kept())
+            del held                                            # unreachable only after it was set aside
+            state._settle_heap()
+            self.assertIsNotNone(kept())
+            for _ in range(state._WHOLE_HEAP_PASSES):
+                state._settle_heap()
+            self.assertIsNone(kept())                           # the look through everything finds it
+
+    def test_the_producer_gives_the_collector_back_when_it_ends(self):
+        import gc
+        self._idle_producer(display_returns=False)
+        self.assertTrue(gc.isenabled())
+
     def test_a_lineage_generation_change_mid_read_is_reobserved_once_in_place(self):
         # Another session's ledger lands during the observation: the pass fails with
         # lineage-observation-changed and, unretried, publishes no questions at all.

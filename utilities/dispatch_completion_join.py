@@ -2526,9 +2526,11 @@ def cached_batch_delivery_state(
 
 def acknowledged_attempt_receipt(
     jobs: Path, attempt_id: str, *, recipient_sid: str,
-    parent_completion_delivery: str,
+    parent_completion_delivery: str, read_context=None,
 ) -> dict[str, object] | None:
-    """Read one exact ACKed terminal receipt, including BLOCKED/FAIL outcomes."""
+    """Read one exact ACKed terminal receipt, including BLOCKED/FAIL outcomes.
+
+    ``read_context``: the lineage a display pass already observed; without one it is read fresh."""
     if not attempt_id or not recipient_sid or not parent_completion_delivery:
         return None
     try:
@@ -2543,7 +2545,7 @@ def acknowledged_attempt_receipt(
         if (meta.get("delivery_intent") != "1"
                 or meta.get("parent_completion_delivery") != parent_completion_delivery
                 or not meta.get("parent_sid")
-                or effective_parent(meta, jobs) != recipient_sid
+                or effective_parent(meta, jobs, read_context=read_context) != recipient_sid
                 or terminal_conflict_pending(meta)
                 or not meta.get("delivery_id") or not meta.get("delivery_receipt_digest")
                 or not meta.get("delivery_row_revision")):
