@@ -104,7 +104,6 @@ class NativeStewardProjectionTest(unittest.TestCase):
              mock.patch.object(check,'_agents',return_value=[]), \
              mock.patch.object(check,'_end_observation',return_value=None), \
              mock.patch.object(check,'_session_liveness',return_value='live'), \
-             mock.patch.object(check,'_human_wait_open',return_value=False), \
              mock.patch.object(check,'interval_seconds',return_value=3600), \
              mock.patch.object(check,'_now',return_value=1000.0), \
              mock.patch.object(peer_obligations,'ensure_normal_runner',return_value=False), \
