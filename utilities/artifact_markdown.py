@@ -3,11 +3,55 @@
 from __future__ import annotations
 
 import html
+import os
 import posixpath
 import re
+import stat
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+import artifact_nofollow as nofollow
+
+HIDDEN = frozenset(('_internal', '.runtime', '_scratch'))  # never served by the viewer
+REPORT_FOLDERS = ('.agent_reports', '.claude_reports')
+
+
+def _moved_relative(path: str, root: str) -> str | None:
+    """Where an old absolute `path` lies below the current artifact `root`, or None.
+
+    A moved or copied project keeps its repository folder's name, so the path is
+    read from the last `/<that name>/.agent_reports/` (or `.claude_reports`) in
+    it, and only when the viewer would serve that file from the current root.
+    A `:line` ending stays on the address, as it does on a link inside the root.
+    """
+    repository, folder = posixpath.split(root)
+    name = posixpath.basename(repository)
+    if folder not in REPORT_FOLDERS or not name:
+        return None
+    marks = [(path.rfind(mark), len(mark)) for mark in (f'/{name}/{kind}/' for kind in REPORT_FOLDERS)]
+    start, length = max(marks)
+    if start < 0:
+        return None
+    relative = path[start + length:]
+    try:
+        root_fd = nofollow.open_root(root)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    try:
+        for file in (relative, re.sub(r'(?::[0-9]+){1,2}$', '', relative)):
+            try:
+                fd = nofollow.open_relative(root_fd, file.split('/'), HIDDEN)
+            except (OSError, ValueError):
+                continue
+            try:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    return relative
+            finally:
+                os.close(fd)
+    finally:
+        os.close(root_fd)
+    return None
 
 
 def safe_url(value: str, root: str | Path) -> str | None:
@@ -29,8 +73,11 @@ def safe_url(value: str, root: str | Path) -> str | None:
         decoded = unquote(parts.path)
         normalized = posixpath.normpath(decoded)
         if normalized != root_path and not normalized.startswith(root_path.rstrip('/') + '/'):
-            return None
-        relative = normalized[len(root_path):].lstrip('/')
+            relative = _moved_relative(normalized, root_path)
+            if relative is None:
+                return None
+        else:
+            relative = normalized[len(root_path):].lstrip('/')
         return urlunsplit(('', '', '/' + quote(relative, safe='/'), parts.query, parts.fragment))
     return value
 

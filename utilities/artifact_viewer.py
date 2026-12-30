@@ -20,12 +20,11 @@ from urllib.parse import parse_qs, quote, unquote_to_bytes, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_nofollow as nofollow
-from artifact_markdown import render_markdown
+from artifact_markdown import HIDDEN, render_markdown
 
 PORT = 8765
 PROTOCOL = 'hearting-artifact-viewer/v1'
 PROBE = '/__hearting_viewer__'
-HIDDEN = frozenset(('_internal', '.runtime', '_scratch'))
 CHUNK = 65536
 MAX_MARKDOWN = 2 * 1024 * 1024
 PAGE_SIZE = 200
