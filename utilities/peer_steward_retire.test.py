@@ -6777,6 +6777,61 @@ class NativeReceivingTurnSettlementTests(unittest.TestCase):
             self.assertEqual(duty["state"], "pending")
             self.assertEqual(duty["observation"]["continuation_source_turn"], "turn-exact")
 
+    def _look(self, turn, *, latest="turn-exact", recipient="native-parent", transcript=()):
+        """One look at the delivery ``native-parent`` received in ``turn-exact``: its duty after it, and the send."""
+        import dispatch_completion_join as join
+        import codex_queue_delivery
+        import codex_queue_dispatch
+        import tidy_transcripts
+
+        with tempfile.TemporaryDirectory() as temporary:
+            pending, _jobs, row, duty, exact, *_rest = self._fixture(Path(temporary))
+            kept = Path(temporary) / "rollout-native-parent.jsonl"
+            kept.write_text("".join(json.dumps(line) + "\n" for line in transcript), encoding="utf-8")
+
+            class Store:
+                def update(_self, _duty_id, **changes):
+                    duty.update(changes)
+                    return duty
+
+                def prepare_native_continuation(_self, _duty_id, *, continuation_id, message, **_more):
+                    return duty, {"id": continuation_id, "message": message}
+
+            with mock.patch.object(pending, "read", return_value=exact), \
+                 mock.patch.object(join, "pending_record_identity", return_value=("rt-native-receive", "execute", "-")), \
+                 mock.patch.object(pending, "received_ack_identity", return_value={
+                     "route_id": "rt-native-receive", "route_node": "execute", "parent_attempt_id": "-"}), \
+                 mock.patch.object(join, "completion_followup_text", return_value="approved follow-through"), \
+                 mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=Path(temporary) / "s"), \
+                 mock.patch.object(tidy_transcripts, "locate_transcript", return_value=kept), \
+                 mock.patch.object(codex_queue_delivery, "read_exact_turn", return_value=turn) as read, \
+                 mock.patch.object(codex_queue_delivery, "_latest_turn", return_value={"id": latest}), \
+                 mock.patch.object(codex_queue_delivery, "send_at_least_once", return_value={"status": "queued"}) as send:
+                self.assertTrue(peer_steward._resume_native_receiving_turn(
+                    duty, Store(), row, exact, recipient, "native-parent"))
+            self.assertEqual({call.args[1] for call in read.call_args_list}, {"native-parent"})
+        return duty, send
+
+    def test_a_seat_that_went_on_does_not_keep_what_the_session_before_it_received(self):
+        duty, send = self._look({"id": "turn-exact", "status": "completed", "items": None}, recipient="took-the-seat")
+        self.assertEqual((duty["state"], duty["delivery"]), ("complete", "accepted"))
+        send.assert_not_called()
+
+    def test_an_interrupted_turn_goes_on_only_while_it_is_the_last_and_nobody_stopped_it(self):
+        cut = {"id": "turn-exact", "status": "interrupted", "items": None}
+        stop = {"type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "turn-exact", "reason": "interrupted"}}
+        started = {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-exact"}}
+        for reason, look in (("native-receiving-turn-no-longer-current", {"latest": "turn-later"}),
+                             ("native-receiving-seat-went-on", {"recipient": "took-the-seat"}),
+                             ("native-receiving-turn-stopped", {"transcript": [started, stop]})):
+            with self.subTest(reason=reason):
+                duty, send = self._look(cut, **look)
+                self.assertEqual((duty["state"], duty["observation"]["reason"]), ("complete", reason))
+                send.assert_not_called()
+        duty, send = self._look(cut, transcript=[started])
+        self.assertEqual(duty["state"], "pending")
+        send.assert_called_once()
+
 
 class NativeDispatchReceiptTest(unittest.TestCase):
     def test_peer_courier_settles_only_verified_claude_session_feedback(self):
