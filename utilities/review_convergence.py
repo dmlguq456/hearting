@@ -5,11 +5,12 @@ CONVENTIONS §1.1 and the stage-dispatch PRD "검토 수렴" section (2026-12-16
 report ends with one ``review-ledger`` JSON fence (``roles/worker-types/review.md``)::
 
     {"prior": {"<qualified id>": "closed" | "open" | "regressed"},
-     "findings": [{"id": "F1", "when": "usual", "then": "wrong", "blocking": true,
-                   "origin": "first" | "delta" | "late", "title": "<short>"}]}
+     "findings": [{"id": "F1", "when": "usual", "seen": "<what makes it usual>", "then": "wrong",
+                   "blocking": true, "origin": "first" | "delta" | "late", "title": "<short>"}]}
 
 ``when`` and ``then`` are the review stance's two words (``roles/units/_shared/stance.md``) and
-decide ``blocking``; a ledger written before them is read by its own ``blocking``.
+decide ``blocking``; a ledger written before them is read by its own ``blocking``. ``seen`` is the
+reviewer's ground for ``usual``: kept, never judged here.
 
 The runtime qualifies a report's own ids with its attempt (``<8 hex>.F1``) and hands the open
 and earlier-closed ids to the next round, so a reviewer names the same failure the same way.
@@ -120,6 +121,7 @@ def parse_ledger(text: str) -> dict | None:
                 "blocking": (when, then) in BLOCKS if when and then else item.get("blocking") is True,
                 "when": when,
                 "then": then,
+                "seen": str(item.get("seen") or "")[:200],
                 "origin": origin if origin in ORIGINS else "",
                 "title": str(item.get("title") or "")[:200],
             })

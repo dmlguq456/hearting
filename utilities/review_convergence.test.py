@@ -318,6 +318,13 @@ class TwoWords(Base):
                         self.assertEqual((item["blocking"], item["when"], item["then"]),
                                          ((when, then) in blocks, when, then))
 
+    def test_what_was_seen_is_kept_and_judges_nothing(self):
+        for seen, kept in (("3 of 295 receipts", "3 of 295 receipts"), ("", ""), (None, "")):
+            for when, blocks in (("usual", True), ("made", False)):
+                with self.subTest(seen=seen, when=when):
+                    item = self.ledger({"id": "F1", "when": when, "then": "wrong", "seen": seen})[0]
+                    self.assertEqual((item["seen"], item["blocking"]), (kept, blocks))
+
     def test_a_ledger_without_both_words_reads_as_before(self):
         for words in ({}, {"when": "made"}, {"then": "look"}, {"when": "often", "then": "wrong"}, {"when": 1, "then": None}):
             for written, blocking in ((True, True), (False, False), ("true", False), (None, False)):

@@ -1589,11 +1589,11 @@ class UnitBootstrapPromptTest(unittest.TestCase):
                     with self.subTest(kind=kind, rows=len(rows), harness=harness, unit=unit):
                         text = " ".join(self._render(harness, unit, "code-impl-review", "impl-review", worker_type="review",
                                                      capability="autopilot-code", prompt_text="TASK" + block).split())
-                        for once in ("`usual`: a person or session meets it", "`rare`: uncommon events", "`made`: someone must make it",
+                        for once in ("`usual`: you found it", "`rare`: uncommon events", "`made`: all else", "`seen` — what makes it `usual`",
                                      "`lost`: data or text", "`wrong`: a wrong result", "`slow`, `look`, `rule`:",
                                      "🔴 is only `usual` with `lost` or `wrong`, or `rare` with `lost`"):
                             self.assertEqual(text.count(once), 1, once)
-                        self.assertIn('"when": "usual", "then": "wrong", "blocking": true', text)
+                        self.assertRegex(text, r'"when": "usual", "seen": "<[^>]+>", "then": "wrong", "blocking": true')
                         self.assertNotIn('"requirement"', text)
                         self.assertNotRegex(text, r"Scope(/| or )Done unmet|critical harm|requested behavior in ordinary use")
 
