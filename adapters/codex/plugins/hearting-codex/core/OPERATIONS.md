@@ -4241,9 +4241,13 @@ Request lines print these as `hearting run peer-steward …`; where `hearting` i
 `PATH`, run `~/.local/bin/hearting run …`.
 
 **Moving windows to another registered server.** `hearting session move <window|tab|number …> --to
-<server> [--dry-run]` (`utilities/session_move.py`; no address: the tab it is typed in) closes resting
-Claude and Codex windows here and opens the same conversations in one new tab of the server's usual
-Herdr. The whole file (and Claude's folder beside it) is copied with rsync while the window is open;
+<server> [--dry-run]` (`utilities/session_move.py`; no address: the tab of the window whose session typed
+it, or of the shell) closes resting Claude and Codex windows here and opens the same conversations in one
+new tab of the server's usual Herdr. A window can be told to move the tab it is in: everything below is
+checked at once, and when only its own running turn is left, the command says to end that turn and leaves
+one process that moves the conversations chosen then as soon as it has ended. That process waits 10
+minutes at most and writes no record; if it did not move them, a message in that window says why.
+The whole file (and Claude's folder beside it) is copied with rsync while the window is open;
 then the window makes its normal exit, the file's name here gets the end `.moved-<server>-<number>`,
 the rest is sent, and the other server checks every sha256 and gives its copy the real name with one
 `ln`. A harness opens a conversation only by its real name, so at most one server can, and the names
@@ -4253,7 +4257,8 @@ person ended, or one that runs outside these windows, is not taken for one it cl
 service keeps a closed window's conversation, so `codex archive` makes it let go and `codex unarchive`
 opens it. What prevents a move is said on one screen before a window is closed: the server or its
 Hearting, Herdr, login and account (compared as hashes), the folder, disk space, a conversation of
-that number already there, a window that is not at rest, an undelivered message, an OpenCode window,
+that number already there, a window that is not at rest, a message still being brought to it (an open
+duty here names it; one that nobody brings any more stays here), an OpenCode window,
 a command nobody registered that still runs in the window (by name; one that only Claude's own exit
 question shows is answered with Stay). Registered work does not keep a window. It stays on this server,
 and the screen tells what runs from what rests: what rests is started again here, and what runs, or left

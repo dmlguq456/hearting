@@ -172,6 +172,9 @@ elif argv[2] == "retire":                         # (here alone: the driver send
         os.kill(os.getppid(), signal.SIGTERM); time.sleep(0.3)
     world["panes"].remove(pane); save()
     print("retired=true reason=normal-exit")
+elif argv[2] == "prompt":
+    with open(home + "/letters", "a") as file:
+        file.write(argv[3] + "\n" + sys.stdin.read())
 '''
 
 # The command itself, with what it reads of live processes taken from the world, and a kill at a named step.
@@ -181,18 +184,26 @@ sys.path.insert(0, "@UTIL@")
 import peer_address, peer_servers, session_move
 home, (cut, *argv) = os.environ["HOME"], sys.argv[1:]
 def world(): return json.load(open(home + "/world.json"))
-def seat(pane, *_):
-    found = [one for one in world()["panes"] if one["pane_id"] == pane and one.get("sid")]
-    return ((found[0]["agent"], found[0]["sid"], []), None) if found else (None, "target-session-unresolved")
-peer_address.native_sessions, peer_address.window_seat = lambda: [], seat
+def sessions():                                    # ("born": the number its window had when the process started)
+    return [{"harness": one["agent"], "sid": one["sid"], "pid": 1, "binding": {},
+             "env": {**os.environ, "HERDR_PANE_ID": one.get("born", one["pane_id"])}} for one in world()["panes"] if one.get("sid")]
+peer_address.native_sessions = sessions
 peer_address.presence = lambda h, sid, **_: "present" if sid in world().get("alive", []) or any(
     one.get("sid") == sid for one in world()["panes"]) else "absent"
 session_move._programs = lambda window: world().get("programs", {}).get(window.sid, "")
 load = session_move._load_steward
 def steward():
     module = load()
-    def waits(identity, blockers=None, stays=None):   # ("busy": what each look in turn says, then nothing any more)
-        sid = identity["session_id"]
+    def waits(identity, blockers=None, stays=None):   # (its own turn hides the rest, as in the real one)
+        if identity["session_id"] in world().get("answers", []):
+            return "agent-working-herdr-corroboration"
+        return at_rest(identity["session_id"], blockers, stays)
+    def readiness(pane, state, *, expected_sid, target_observation, stays, **_):
+        assert state == target_observation[0] == "idle"
+        work = []
+        reason = at_rest(expected_sid, work, stays)
+        return types.SimpleNamespace(state="pending" if reason else "ready", reason=reason, blockers=tuple(work))
+    def at_rest(sid, blockers, stays):                # ("busy": what each look in turn says, then nothing any more)
         blockers += [tuple(one) for one in world().get("work", {}).get(sid, [])]
         runs = world().get("runs", {}).get(sid, [])
         blockers += [tuple(one[:3]) for one in runs if stays is None]
@@ -201,12 +212,15 @@ def steward():
         said = world().get("busy", {}).get(sid, [])[looks.count(sid):]
         looks.append(sid)
         return said[0] if said else "bound-registered-work-pending" if blockers else ""
-    module.window_waits_on = waits
+    module.window_waits_on, module._pane_readiness = waits, readiness
+    module._retire_target = lambda pane: ("working", {}, 0, None)
     return module
 looks = []
 session_move._load_steward = steward
 session_move.LOOK_AGAIN_SECONDS = 0.1
 session_move._STEWARD = [home + "/.local/bin/hearting", "run", "peer-steward"]
+session_move._BEHIND = [sys.executable, "-c", sys.orig_argv[2], "-", "--behind"]
+session_move.ANSWER_SECONDS = world().get("patience", 60)
 session_move.CLOSE_SECONDS, session_move.OPEN_SECONDS, session_move.EXIT_SECONDS = 3, 60, 2
 peer_servers.FIND_SECONDS = 30                    # (a busy machine is not a server that is away)
 if cut != "-":                                     # "_send:2:before": killed as the second call of that step begins
@@ -228,6 +242,11 @@ def send(host, window):                            # the open window goes on wri
         with open(home + "/" + window.file, "a") as file:
             file.write('{"type":"meanwhile"}\n')
 session_move._send = send
+if argv[:1] == ["--behind"]:                        # the process that was left: who it is, for the test
+    with open(os.environ["FAKE_ROOT"] + "/behind.new", "w") as file:
+        json.dump({"pid": os.getpid(), "env": dict(os.environ)}, file)
+    os.replace(file.name, os.environ["FAKE_ROOT"] + "/behind.json")
+    sys.exit(session_move._behind(*argv[1:]))
 dry = "--dry-run" in argv
 sys.exit(session_move.move([one for one in argv if one != "--dry-run"], "node-c", dry))
 '''
@@ -292,10 +311,11 @@ class SessionMoveTest(unittest.TestCase):
             path.with_suffix(".new").replace(path)
         return world
 
-    def move(self, *argv, cut="-", lang="en"):
+    def move(self, *argv, cut="-", lang="en", **typed_in):
+        """``typed_in``: the session and the window that the environment names; else a shell with an ended session's."""
         env = {"HOME": str(self.here), "PATH": "%s:%s:/usr/local/bin:/usr/bin:/bin" % (self.root / "bin", self.here / ".local/bin"), "FAKE_ROOT": str(self.root),
                "HEARTING_TEST_ISOLATED": "1", "LANG": "C.UTF-8", "FLEET_NOW_LANG": lang, "PYTHONDONTWRITEBYTECODE": "1",
-               "CLAUDE_CODE_SESSION_ID": AWAY, "HERDR_PANE_ID": "w1:p3"}
+               **(typed_in or {"CLAUDE_CODE_SESSION_ID": AWAY, "HERDR_PANE_ID": "w1:p3"})}
         done = subprocess.run([sys.executable, "-c", DRIVER.replace("@UTIL@", str(HERE)), cut, *argv], env=env,
                               capture_output=True, text=True, timeout=120, cwd=self.root)
         self.assertNotIn("Traceback", done.stderr)
@@ -421,6 +441,107 @@ class SessionMoveTest(unittest.TestCase):
         self.assertIn("node-c did not start watching the runs", done.stdout)
         self.assertEqual(self.world(self.there)["workspaces"][0]["label"], "lab")      # made there, as it was missing
         self.assertEqual(self.world(self.there)["tabs"][0]["label"], "음성 실험")
+
+    # --- typed by the agent in one of the windows ---
+
+    IN_ANN = {"CLAUDE_CODE_SESSION_ID": ANN, "HERDR_PANE_ID": "w1:p3"}
+
+    def until(self, check, seconds=90):
+        end = time.monotonic() + seconds
+        while not check():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.1)
+
+    def behind(self):
+        """The process that was left behind, as it said itself."""
+        self.until((self.root / "behind.json").exists)
+        return json.loads((self.root / "behind.json").read_text())
+
+    def is_over(self, behind):
+        self.until(lambda: not os.path.exists("/proc/%d/cwd" % behind["pid"]))
+
+    def test_a_window_moves_the_tab_it_is_in_once_it_has_answered(self):
+        self.world(self.here, answers=[ANN])
+        before = self.snapshot()
+        done = self.move("--dry-run", **self.IN_ANN)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.endswith("This window is still answering. A move starts once it has ended its answer.\n"), done.stdout)
+        self.assertFalse((self.root / "behind.json").exists())
+        done = self.move(lang="ko", **self.IN_ANN)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("쉬는 창 3개", done.stdout)
+        self.assertIn("\n이 창이 답을 마치면 node-c 서버로 옮깁니다. 지금 차례를 끝내세요.", done.stdout)
+        behind = self.behind()
+        self.assertEqual({"CLAUDE_CODE_SESSION_ID", "HERDR_PANE_ID"} & set(behind["env"]), set())
+        stat = Path("/proc/%d/stat" % behind["pid"]).read_text().rsplit(")", 1)[1].split()
+        self.assertEqual(int(stat[3]), behind["pid"])     # a session of its own, and what started it has ended
+        again = self.move("74", **self.IN_ANN)            # typed again in the same answer: one waits already
+        self.assertEqual(again.returncode, 1, again.stdout)
+        self.assertIn("An earlier move of these windows already waits", again.stdout)
+        time.sleep(1)
+        self.assertEqual(self.snapshot(), before)         # while it answers, nothing is moved
+        panes = self.world(self.here)["panes"]            # a window that came to the tab since then stays
+        self.world(self.here, answers=[], panes=[*panes, {**panes[0], "pane_id": "w1:p8", "sid": AWAY}])
+        self.is_over(behind)
+        self.assert_there()
+        self.assertEqual(self.windows(self.here), [AWAY])
+        self.assertFalse((self.here / "letters").exists())
+
+    def test_what_else_keeps_the_window_that_asks_is_said_right_away(self):
+        self.world(self.here, answers=[ANN], work={ANN: [["att-1", "rt-77", "open"]]})       # its own turn hides it
+        self.refused("[74] Claude - work it started is still open: rt-77", **self.IN_ANN)
+        self.world(self.here, work={}, answers=[ANN, BEN])
+        self.refused("[b2] Claude - not at rest, or something waits in the window (agent-working", **self.IN_ANN)
+        self.world(self.here, answers=[ANN], runs={ANN: [["att-3", "", "live"]]})
+        done = self.move("--dry-run", **self.IN_ANN)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("the window is told on node-c when it ends: att-3", done.stdout)
+
+    def test_the_window_that_asked_is_told_why_it_was_not_moved(self):
+        def check(test, happens, words):
+            test.world(test.here, answers=[ANN], patience=2)
+            test.assertEqual(test.move("74", "b2", **test.IN_ANN).returncode, 0)
+            behind = test.behind()
+            happens(test)
+            test.is_over(behind)
+            address, text = (test.here / "letters").read_text().split("\n", 1)
+            test.assertEqual(address, "claude:" + ANN)
+            test.assertTrue(text.startswith("The move to node-c that was asked for in this window did not come through."), text)
+            test.assertIn(words, text)
+            test.assertEqual((test.windows(test.here), test.windows(test.there)), (sorted(FILES), []))
+
+        self.each(check, [
+            (lambda test: None, "[74] Claude - not at rest, or something waits in the window (agent-working"),  # it goes on
+            (lambda test: test.world(test.here, answers=[], programs={BEN: "make (1 min)"}),
+             "[b2] Claude - commands nobody registered still run in this window: make (1 min)"),
+            (lambda test: (test.ways(how="before", needle="rsync --server"), test.world(test.here, answers=[])),
+             "Not moved to node-c (")])
+
+    def test_this_tab_is_the_one_of_the_session_that_asks(self):
+        panes = self.world(self.here)["panes"]
+        panes[1]["tab_id"] = "w1:t9"                      # the window that once started Codex's shared service
+        self.world(self.here, panes=panes, answers=[COD])
+        for inherited in ("w1:p4", "w1:p1"):              # it is open in another tab, or closed since
+            with self.subTest(inherited):
+                done = self.move("--dry-run", CODEX_THREAD_ID=COD, HERDR_PANE_ID=inherited)
+                self.assertEqual(done.returncode, 0, done.stdout)
+                self.assertIn("  [74] Claude  %s\n  [a1] Codex  %s\n" % (self.work, self.work), done.stdout)
+                self.assertNotIn("[b2]", done.stdout)
+        self.world(self.here, alive=[AWAY])               # a session that lives in no window here has no tab
+        self.refused("claude:%s: no conversation to move was found" % AWAY, argv=(), CLAUDE_CODE_SESSION_ID=AWAY, HERDR_PANE_ID="w1:p4")
+        done = self.move("--dry-run", HERDR_PANE_ID="w1:p4")                          # a plain shell: the tab it is in
+        self.assertIn("1 window(s) at rest", done.stdout)
+        self.assertIn("[b2] Claude", done.stdout)
+
+    def test_a_window_that_was_put_into_another_tab(self):
+        panes = self.world(self.here)["panes"]
+        panes[2].update(born="w7:p1", agent_session={"agent": "codex", "kind": "id", "value": COD})
+        other = {"pane_id": "w7:p1", "tab_id": "w7:t1", "workspace_id": "w7"}         # its old number is another's by now
+        self.world(self.here, panes=[*panes, other])
+        self.refused("w1:p5 Codex: no conversation to move was found", argv=("w1:p5",))
+        self.world(self.here, panes=panes)
+        self.assertEqual(self.move("w1:t2").returncode, 0)
+        self.assert_there()
 
     # --- cut off ---
 
@@ -634,17 +755,18 @@ class SessionMoveTest(unittest.TestCase):
 
     # --- what keeps them here ---
 
-    def refused(self, *words, argv=("w1:t2",)):
+    def refused(self, *words, argv=("w1:t2",), **typed_in):
         """Both the move and its dry run say these words, and nothing is changed."""
         before = self.snapshot()
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            for done in pool.map(lambda extra: self.move(*argv, *extra), ((), ("--dry-run",))):
+            for done in pool.map(lambda extra: self.move(*argv, *extra, **typed_in), ((), ("--dry-run",))):
                 self.assertEqual(done.returncode, 1, done.stdout)
                 self.assertTrue(done.stdout.startswith(
                     "Looking at node-c.\nNot moved. The windows here are as they were.\n"), done.stdout)
                 for word in words:
                     self.assertIn(word, done.stdout)
         self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.root / "behind.json").exists())
 
     def test_every_reason_at_once_and_nothing_changed(self):
         self.world(self.there, login={"claude": "other@example.test", "codex": None}, herdr=False)
@@ -727,6 +849,14 @@ class SessionMoveTest(unittest.TestCase):
                     self.assertEqual(programs(harness, window.pid, sid), said)
                 finally:
                     os.killpg(window.pid, signal.SIGKILL)
+        # The command that asks is itself run by that tool, and is not what keeps its window.
+        for harness, exe, sid in (("claude", claude, ANN), ("codex", codex, COD)):
+            with self.subTest(harness=harness, asks=True):
+                asks = "sh -c ': /home/u/.claude/shell-snapshots/snapshot-zsh-1.sh; \"$@\"; :' sh \"$0\" -c \"$1\" \"$2\" $$ \"$3\"; :"
+                done = subprocess.run([str(exe), "-c", asks, sys.executable, code, harness, sid],
+                                      env={"HOME": str(self.here), "PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1", "CODEX_THREAD_ID": COD},
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual((done.returncode, done.stdout), (0, "\n"), done.stderr)
 
     def test_the_names_say_whether_a_conversation_left(self):
         def left(harness, sid):
@@ -752,14 +882,26 @@ class SessionMoveTest(unittest.TestCase):
                 self.assertFalse(left(harness, sid))
         self.assertFalse(left("opencode", "ses_1"))
 
-    def test_an_undelivered_message_keeps_it(self):
+    def test_a_message_somebody_still_brings_keeps_it(self):
         env = {"HOME": str(self.here), "PATH": os.environ["PATH"], "HEARTING_TEST_ISOLATED": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-        subprocess.run([sys.executable, "-c", (
-            "import importlib.util as u, sys; sys.path.insert(0, %r)\n"
-            "s = u.spec_from_file_location('pm', %r); m = u.module_from_spec(s); sys.modules['pm'] = m; s.loader.exec_module(m)\n"
-            "m.prepare_peer_message('hello', {'harness': 'claude', 'session_id': %r}, {'harness': 'claude', 'session_id': %r}, defer=True)"
-        ) % (str(HERE), str(HERE / "peer-message.py"), AWAY, ANN)], env=env, check=True, capture_output=True, timeout=60)
-        self.refused("[74] Claude - 1 message(s) have not reached it yet")
+
+        def message(code):
+            return subprocess.run([sys.executable, "-c", (
+                "import importlib.util as u, sys; sys.path.insert(0, %r)\n"
+                "import peer_obligations as p; store = p.ObligationStore()\n"
+                "s = u.spec_from_file_location('pm', %r); m = u.module_from_spec(s); sys.modules['pm'] = m; s.loader.exec_module(m)\n%s"
+            ) % (str(HERE), str(HERE / "peer-message.py"), code)], env=env, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+
+        sent = "print(m.prepare_peer_message(%r, {'harness': 'claude', 'session_id': %r}, {'harness': 'claude', 'session_id': %r}, defer=True)[1])"
+        first, second = (message(sent % (body, AWAY, ANN)) for body in ("hello", "a notice"))
+        self.assertEqual(self.move("74", "--dry-run").returncode, 0)                  # nobody brings them any more
+        # A message has a duty of its own, and a notice the one of what it tells about.
+        message("store.create('message-%s', 'message', {}, {'ref': '%s'})" % (first, first))
+        message("store.create('run-notice-1', 'run-notice', {}, {}); store.update('run-notice-1', observation={'transfer_ref': '%s'})" % second)
+        self.refused("[74] Claude - 2 message(s) have not reached it yet")
+        message("[store.update(one, state='complete') for one in ('message-%s', 'run-notice-1')]" % first)
+        self.assertEqual(self.move("74").returncode, 0)
+        self.assert_there((ANN,))
 
     def test_the_other_servers_hearting(self):
         self.world(self.there, old=True)
@@ -884,6 +1026,21 @@ class WordsTest(unittest.TestCase):
         self.assertIs(readiness.call_args.kwargs["stays"], stays)
         self.assertEqual(work, [("att-1", "rt-1", "registered-route-open")])
         self.assertEqual(readiness.call_args.kwargs["purpose"], "retire")
+
+        # The window that asks is in a turn: what else there is to wait on is judged as if that turn were over.
+        import session_move
+        window = session_move._Window("claude", ANN, "w1:p3", "w1:t2", True)
+        observed = ("working", identity, 0, None)
+        for bound, said in (((), ""), ((steward.peer_obligations.RetireWorkBlocker("att-1", "rt-1", "pending", "registered-route-open", delivery="unknown"),), "bound-registered-work-")):
+            with mock.patch.object(steward, "_retire_target", return_value=observed), \
+                    mock.patch.object(steward, "_retire_pane_info", return_value={"shell_pid": os.getpid(), "foreground_processes": []}), \
+                    mock.patch.object(steward.peer_obligations, "bound_work_for_pane", return_value=(bound, "observed")):
+                window.asks = False
+                self.assertEqual(session_move._waits_on(steward, window), ("agent-working-herdr-corroboration", []))
+                window.asks = True
+                reason, work = session_move._waits_on(steward, window)
+            self.assertTrue(reason.startswith(said) if said else reason == "", reason)
+            self.assertEqual([one[0] for one in work], ["att-1"] if bound else [])
 
 
 if __name__ == "__main__":
