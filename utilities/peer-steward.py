@@ -9981,10 +9981,11 @@ def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
         stop_event.wait(1.0 if duties else 2.0)
 
 
-def _follow_moved_windows(store, read_context):
+def _follow_moved_windows(store, read_context, *, runner_gone=bool):
     """Send what registered work of this server has for a window that went on to another one (``session_move.left``):
     the end of a job, or what a job that still runs asks. Only the notice process does, so no settlement holds it up,
-    and a child makes the call (``peer_servers.follow_window``), so no other notice waits for that server."""
+    and a child makes the call (``peer_servers.follow_window``), so no other notice waits for that server.
+    ``runner_gone`` is asked before each job: the call on its way goes on, and the next runner makes the others."""
     left = {}
     for duty in store.list(kinds={"registered-batch"}, fast_active_only=True):
         sid = ((duty.get("intent") or {}).get("identity") or {}).get("session_id") or ""
@@ -9992,6 +9993,8 @@ def _follow_moved_windows(store, read_context):
             left[sid] = any(_window_moves(harness, sid) for harness in ("claude", "codex"))
         if not left[sid]:
             continue
+        if runner_gone():
+            return
         try:
             _follow_moved_window(duty, store, read_context)
         except Exception as exc:  # noqa: BLE001 - the next round looks again
@@ -10095,7 +10098,8 @@ def _notice_round(store, selection, tried=None):
         selection["recipients"] = {duty["id"]: recipients[duty["id"]] for duty in still_open
                                    if duty["id"] in recipients}
     if tried is None:
-        _follow_moved_windows(store, PeerReadContext(registry_append_only=True))
+        _follow_moved_windows(store, PeerReadContext(registry_append_only=True),
+                              runner_gone=selection.get("runner_gone", bool))
     return trying, still_open
 
 
@@ -10105,9 +10109,10 @@ def _runner_notice_loop(state_root, wake_fd):
     One settlement there can take minutes (12-30: an answer waited 232 seconds for one), and a
     thread beside it gets only the turns its computing leaves (12-30: 0.4 seconds of work took 7
     to 36). A new notice shows in one local stat. One that could not go is tried again when the
-    runner is woken, which it says on ``wake_fd``, else after a wait that grows to 15 seconds
-    while nothing about the open notices changes. The pipe closes when the runner ends, however
-    it ends: the notice being sent is sent, and this ends too."""
+    runner is woken, which it says on ``wake_fd``, else after a wait that grows to 14 seconds
+    while nothing about the open notices changes: with the round itself, what only a round for
+    everything sends (``_follow_moved_windows``) goes within 15. The pipe closes when the runner
+    ends, however it ends: the notice being sent is sent, and this ends too."""
     import dispatch_recipient_inbox as inbox
 
     _trust_unchanged_ledgers()
@@ -10150,7 +10155,7 @@ def _runner_notice_loop(state_root, wake_fd):
                         signature, delay = now, 1.0
                         due = at + delay if every else min(due, at + delay)
                     elif every:
-                        delay = min(15.0, delay * 1.7)
+                        delay = min(14.0, delay * 1.7)
                         due = at + delay
             except Exception:  # noqa: BLE001 - the next look reads everything again
                 pass

@@ -9716,6 +9716,32 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
                 else:
                     self.assertGreater(len(others), 1)
 
+    def test_two_rounds_for_everything_are_no_more_than_fifteen_seconds_apart(self):
+        """What only such a round sends, a job's end for a window that moved away, waits no longer."""
+        now, sent = [0.0], []
+
+        class Pipe:
+            def register(self, *_args):
+                pass
+
+            def poll(self, wait):
+                now[0] += wait / 1000
+                return [] if wait or len(sent) < 12 else [(0, peer_steward.select.POLLHUP)]
+
+        def round_(*_args):
+            now[0] += 0.6   # the notices of this server's own windows come first
+            sent.append(now[0])
+            return set(), []
+
+        (self.store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME).touch()
+        with mock.patch.object(peer_steward.select, "poll", Pipe), \
+             mock.patch.object(peer_steward, "_notice_round", side_effect=round_), \
+             mock.patch.object(peer_steward.time, "monotonic", side_effect=lambda: now[0]):
+            peer_steward._runner_notice_loop(self.tmp_root, 0)
+        waits = [after - before for before, after in zip(sent, sent[1:])]
+        self.assertGreater(max(waits), 10, "it grows while nothing changes")
+        self.assertLess(max(waits), 15)
+
     def test_a_notice_goes_soon_after_its_seat_went_on_to_a_session_that_runs_here(self):
         import dispatch_recipient_inbox as inbox
         self._notice_for("A", "seat-goes-on")
