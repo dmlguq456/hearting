@@ -10845,8 +10845,10 @@ def _schedule_exchange(kind, *, filing_only=False):
         else:
             state["slot_gen"] = int(_exchange_num(state, "slot_gen")) + 1
             state["last_slot_attempt"] = now
-        if kind in ("write", "read"):
-            state["full_wanted"] = True      # the next pass folds; a recovery write alone does not ask for that
+        # The next pass folds. A recovery write alone asks for that only when this store has not received for a
+        # while: then an idle server stays current and what failed before is sent again.
+        if kind in ("write", "read") or kind == "recovery" and _exchange_read_due(state, now):
+            state["full_wanted"] = True
         if busy and kind in ("write", "recovery"):
             state["rerun_requested"] = True
         # Only a GitHub address can have been renamed (_follow_repository_rename).

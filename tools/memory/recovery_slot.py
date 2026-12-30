@@ -57,6 +57,11 @@ def _order(entry) -> tuple[str, str]:
     return entry[2]["captured_at"], entry[2]["generation"]
 
 
+def _ahead(captured_at: str) -> bool:
+    """Dated ahead of this clock: taken while a clock was wrong, so the date does not say it is newer."""
+    return captured_at > _now()
+
+
 def version(data: bytes) -> int:
     try:
         schema = json.loads(data)["schema"]
@@ -121,7 +126,8 @@ def _own_sources(data) -> dict:
 
 
 def write(con, body: str, boot: str) -> str:
-    """Put this device's current record. ``written`` | ``unchanged`` | ``stale`` (older than the one held).
+    """Put this device's current record. ``written`` | ``unchanged`` | ``stale`` (older than the one held, unless
+    that one is dated ahead of the clock).
 
     A record of another boot keeps the held one as that boot's last; with either boot unknown nothing is kept."""
     record = _record(_rules(), body)
@@ -136,7 +142,7 @@ def write(con, body: str, boot: str) -> str:
         if held:
             if held[0][:2] == entry[:2]:
                 return "unchanged"
-            if _order(entry) < _order(held[0]):
+            if _order(entry) < _order(held[0]) and not _ahead(held[0][2]["captured_at"]):
                 return "stale"
         earlier = held[1:]
         if held and boot and held[0][0] and held[0][0] != boot:
@@ -230,7 +236,8 @@ def view(con) -> dict:
 
 def merge_rows(con, rows: list[dict]) -> list[dict]:
     """``rows`` of the memory records (`recovery-records`) with this place read along: per source the newer one by
-    ``captured_at``. One record in each place is the ordinary mixed-release state, never two records."""
+    ``captured_at``. One record in each place is the ordinary mixed-release state, never two records. A memory
+    record dated ahead of this clock does not outrank the place's record."""
     held = view(con)
     if not held:
         return rows
@@ -245,7 +252,7 @@ def merge_rows(con, rows: list[dict]) -> list[dict]:
     dropped, added = set(), []
     for source, entry in sorted(held.items()):
         older = known.get(source, [])
-        if older and max(order for _index, order in older) > entry["order"]:
+        if any(order > entry["order"] and not _ahead(order[0]) for _index, order in older):
             for index, _order_ in older:      # an earlier release wrote later than this place holds
                 rows[index]["earlier"] = entry["earlier"]
             continue

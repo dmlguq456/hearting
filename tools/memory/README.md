@@ -219,12 +219,16 @@ resume-ID mapping reach other servers. It only matters while it is the latest on
 (D-120). `mem recovery-records --put` writes it to the `recovery_slot` table of this store, and the exchange
 publishes this device's one file, `recovery.json`, on `<exchange-branch>-recovery/<replica-id>`: one parentless
 commit that replaces the previous one, the same way as the filing file below. Per source the file holds the newest
-record and the last record of each of up to three earlier boots; a record older than the held one changes nothing.
+record and the last record of each of up to three earlier boots; a record older than the held one changes nothing,
+unless the held one is dated ahead of the clock. A memory record so dated does not outrank this place either.
 The record is allowlisted machine data of at most 64 KiB: no transcript, terminal output, argv, environment or
 credential, and no raw Herdr JSON. The same rules are applied when it is written, received and read; a received file
 that breaks them is dropped and what that device sent before stays.
 
-A background pass for a write to this place alone fetches and folds no operation. Every full exchange sends and
+A background pass for a write to this place alone fetches and folds no operation. When the store has not received
+for longer than the read interval (`MEM_SYNC_READ_INTERVAL_SECONDS`, 10 minutes; an unreachable remote is not asked
+again within 120 seconds), that write gets a full pass instead, as a memory write does, without working-record
+expiry. Every full exchange sends and
 receives the file before the operations, so it travels while they fail or are blocked. With no remote configured or
 allowed nothing leaves this store.
 

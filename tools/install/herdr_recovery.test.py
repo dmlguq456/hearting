@@ -2253,7 +2253,7 @@ class RecoveryPlaceTests(ExchangeFixture):
         env = self.with_store(self.host, "a")
         snap = rec.snapshot(backup_root=str(self.backup), env=env)
         doc, digest = rec.verify_bundle(Path(snap["backup_path"]), full=True)
-        early, late = "2026-12-30T00:00:00.000000Z", "2026-12-30T01:00:00.000000Z"
+        early, late = (rec._iso(self.t0 - dt.timedelta(hours=hours)) for hours in (2, 1))
 
         def version(endpoint, captured):
             made = copy.deepcopy(doc)
@@ -2286,7 +2286,7 @@ class RecoveryPlaceTests(ExchangeFixture):
             self.assertEqual(({s["conflict"] for s in found["sources"]}, found["problems"]), ({False}, []))
         # A late retry of an older record changes nothing.
         with self.assertRaises(rec.RecoveryError) as ctx:
-            this_release("place-only", "2026-12-29T00:00:00.000000Z")
+            this_release("place-only", rec._iso(self.t0 - dt.timedelta(days=1)))
         self.assertEqual(ctx.exception.code, "record-publish-failed")
         self.assertEqual({s["source"]: s["captured_at"] for s in rec.discover(env)["sources"]}, want)
         # The exchange branch of the operations holds operations only; this place is outside it.
@@ -2332,7 +2332,90 @@ class RecoveryPlaceTests(ExchangeFixture):
         self.assertEqual(self.git(self.remote, "ls-tree", "--name-only", refs[0]).split(), ["recovery.json"])
         self.assertIn('\\"ratio\\":0.5', self.git(self.remote, "show", f"{refs[0]}:recovery.json"))
 
-    BROKEN_FOLD = """
+    def body(self, doc, digest, **changes):
+        made = {**doc, "captured_at": rec._iso(rec._now()), **changes}
+        return rec.build_record(made, digest, f"host-a/default/{doc['generation']}").decode()
+
+    def generation(self):
+        self.without_opencode()
+        snap = rec.snapshot(backup_root=str(self.backup), env=self.with_store(self.host, "a"))
+        return rec.verify_bundle(Path(snap["backup_path"]), full=True)
+
+    def age(self, name):
+        """As if this store last received, and last tried to, an hour ago."""
+        path = self.root / f"store-{name}" / ".exchange-state.json"
+        state = json.loads(path.read_text()) if path.exists() else {}
+        state.update(last_success_receive=time.time() - 3600, last_receive_attempt=time.time() - 3600)
+        path.write_text(json.dumps(state))
+
+    def stored(self, name, sql, *args):
+        con = sqlite3.connect(self.root / f"store-{name}" / "memory.db")
+        try:
+            return [row[0] for row in con.execute(sql, args)]
+        finally:
+            con.close()
+
+    def test_a_recovery_write_folds_and_receives_only_when_the_store_has_not_received_for_a_while(self):
+        doc, digest = self.generation()
+        self.sync("a")                                                  # this store has just received
+        other = "written on the other server while this one was idle"
+        self.mem("b", "add", "durable", "lesson", other, "--headline", "other server")
+        self.sync("b")
+        held = lambda: self.stored("a", "SELECT COUNT(*) FROM records WHERE body=?", other)  # noqa: E731
+        self.assertEqual(self.inline("a", self.PUT % self.body(doc, digest)), {"folds": 0})
+        self.assertEqual(held(), [0])
+        self.age("a")
+        self.assertGreaterEqual(self.inline("a", self.PUT % self.body(doc, digest))["folds"], 1)
+        self.assertEqual(held(), [1])
+
+    def test_an_operation_a_failed_pass_left_goes_out_with_the_next_recovery_write(self):
+        doc, digest = self.generation()
+        self.mem("a", "add", "durable", "lesson", "left unsent by a pass that failed", "--headline", "unsent")
+        self.inline("a", 'mem._schedule_exchange("write")\nprint("{}")',
+                    MEM_SYNC_REMOTE_URL=str(self.root / "no-such-remote.git"))
+        states = lambda: set(self.stored("a", "SELECT state FROM sync_outbox"))  # noqa: E731
+        self.assertNotIn("confirmed", states())
+        self.age("a")
+        self.inline("a", self.PUT % self.body(doc, digest))
+        self.assertEqual(states(), {"confirmed"})
+
+    def test_a_record_dated_ahead_of_the_clock_holds_nothing_back(self):
+        self.without_opencode()
+        day = 86400
+        ratio = lambda value: self.edit(lambda st: st["workspaces"][0]["custom_name"] != value and  # noqa: E731
+                                        st["workspaces"][0].update(custom_name=value))
+        taken = lambda at: rec._iso(self.t0 + dt.timedelta(seconds=at))  # noqa: E731
+
+        def now_is_listed(at):
+            self.sync("a", "b")
+            for env in (self.with_store(self.host, "a"), self.reader()):
+                self.assertEqual(self.listed(env)["captured_at"], taken(at))
+
+        with self.boot("boot-a"):
+            self.assertEqual(self.tick(day)["record"]["status"], "published")            # the clock is a day ahead
+        with self.boot("boot-b"):
+            self.bare("after reboot")
+            self.assertEqual(self.tick(0)["record"]["status"], "published")              # and right again
+        now_is_listed(0)
+        self.assertEqual(self.listed()["earlier"][0]["captured_at"], taken(day))
+        dry = rec.restore(into=self.host_b["base"] / "r0", record="host-a/default", env=self.reader())
+        self.assertEqual(dry["layout"]["agent_panes"], 0)                               # the newest is this boot's
+        with self.boot("boot-b"):                                                       # the same within one boot
+            ratio("ahead again")
+            self.assertEqual(self.tick(day + 60)["record"]["status"], "published")
+            ratio("right again")
+            self.assertEqual(self.tick(60)["record"]["status"], "published")
+        now_is_listed(60)
+        # An earlier release's memory record dated ahead does not outrank it either.
+        record = json.loads(self.mem("a", "recovery-records").stdout)["records"][0]["body"]
+        self.mem("a", "add", "durable", rec.RECORD_TYPE, record.replace(taken(60), taken(day)), "--scope", "global",
+                 "--source", "herdr-recovery:host-a:default")
+        with self.boot("boot-b"):
+            ratio("beside an old one")
+            self.assertEqual(self.tick(120)["record"]["status"], "published")
+        now_is_listed(120)
+
+    INLINE = """
 import os, sys
 os.environ.pop("DISPATCH_DEFAULTS_CONFIG", None)
 from pathlib import Path
@@ -2340,16 +2423,26 @@ assert Path(os.environ["MEM_STORE"]).resolve().is_relative_to(Path(%(root)r))
 sys.path.insert(0, %(memory)r)
 import mem
 folds = []
-def broken(*args, **kwargs):
+real_fold = mem._ingest_and_fold_snapshot
+def fold(*args, **kwargs):
     folds.append(1)
-    raise mem.sync_v2.SyncInvariantError("injected fold failure")
-mem._ingest_and_fold_snapshot = broken
+    if %(broken)r:
+        raise mem.sync_v2.SyncInvariantError("injected fold failure")
+    return real_fold(*args, **kwargs)
+mem._ingest_and_fold_snapshot = fold
 """
 
-    def with_broken_fold(self, name, script):
+    PUT = """
+mem.put_recovery_record(%r, "boot-a")
+mem._exchange_after_command()
+print(__import__("json").dumps({"folds": len(folds)}))
+"""
+
+    def inline(self, name, script, *, broken=False, **extra):
+        """``script`` after importing this store's memory tool, its exchange running in the same process."""
         env = self.mem_env(name, remote=True)
-        env["MEM_EXCHANGE_AUTO"] = "inline"
-        head = self.BROKEN_FOLD % {"root": str(self.root), "memory": str(MEM.parent)}
+        env.update({"MEM_EXCHANGE_AUTO": "inline", **extra})
+        head = self.INLINE % {"root": str(self.root), "memory": str(MEM.parent), "broken": broken}
         done = subprocess.run([sys.executable, "-c", head + script], cwd=self.project, env=env, text=True,
                               capture_output=True, timeout=120)
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
@@ -2363,7 +2456,7 @@ mem._ingest_and_fold_snapshot = broken
         body = rec.build_record(doc, digest, f"host-a/default/{doc['generation']}").decode()
         self.mem("a", "add", "durable", "lesson", "an ordinary record the failing store keeps waiting",
                  "--headline", "waiting record")
-        result = self.with_broken_fold("a", f"""
+        result = self.inline("a", broken=True, script=f"""
 mem._schedule_exchange("write")
 full = len(folds)
 folds.clear()
@@ -2374,7 +2467,7 @@ print(__import__("json").dumps({{"full": full, "alone": len(folds)}}))
         self.assertEqual(result, {"full": 1, "alone": 0})
         ref = self.git(self.remote, "for-each-ref", "--format=%(refname)", self.REF).strip()
         self.assertIn(doc["generation"], self.git(self.remote, "show", f"{ref}:recovery.json"))
-        received = self.with_broken_fold("b", """
+        received = self.inline("b", broken=True, script="""
 import io, contextlib
 out = io.StringIO()
 with contextlib.redirect_stdout(out):
@@ -2388,7 +2481,7 @@ print(json.dumps({"code": code, "folds": len(folds), "recovery": status["phases"
         # A memory write that lands while the file goes alone still gets its full pass from the same worker.
         later = rec.build_record({**doc, "captured_at": "2099-01-01T00:00:00.000000Z"}, digest,
                                  f"host-a/default/{doc['generation']}").decode()
-        during = self.with_broken_fold("a", f"""
+        during = self.inline("a", broken=True, script=f"""
 alone = mem._exchange_run_recovery
 def write_meanwhile():
     with mem._exchange_schedule_lock() as held:
