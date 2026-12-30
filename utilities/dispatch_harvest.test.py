@@ -723,13 +723,11 @@ class HarvestTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             lines[adapter] = result.stdout.splitlines()
-        named = ("adapter=", "runtime_surface=", "cleanup_command=")
+        named = ("adapter=", "runtime_surface=")
         self.assertEqual([line for line in lines["codex"] if line.startswith(named)], [
-            "adapter=codex", "runtime_surface=codex-dispatch-harvest",
-            "cleanup_command=adapters/codex/bin/preflight.sh worktree-cleanup --check --worktree <path>"])
+            "adapter=codex", "runtime_surface=codex-dispatch-harvest"])
         self.assertEqual([line for line in lines["shared"] if line.startswith(named)], [
-            "adapter=shared", "runtime_surface=dispatch-harvest",
-            "cleanup_command=python3 utilities/worktree-cleanup.py --check --worktree <path>"])
+            "adapter=shared", "runtime_surface=dispatch-harvest"])
         self.assertEqual([line for line in lines["codex"] if not line.startswith(named)],
                          [line for line in lines["shared"] if not line.startswith(named)])
 

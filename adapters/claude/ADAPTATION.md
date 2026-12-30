@@ -600,8 +600,9 @@ verify through the runtime path above.
   root, injects `AGENT_ARTIFACT_ROOT`, and passes that one path through
   `--add-dir`. Shared guards reject worker-local artifact writes.
 - **Parity gap/fallback:** SessionEnd cannot prove merge or push and never
-  deletes worktrees. Main uses `bin/worktree-cleanup.sh` after integrated
-  verification and push.
+  deletes worktrees. The runtime removes finished ones daily
+  (`core/OPERATIONS.md §5.10`); `bin/worktree-cleanup.sh` checks or removes one
+  on request.
 
 ## SD-62 direct headless delegation — realized
 

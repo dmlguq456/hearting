@@ -262,9 +262,9 @@ Additional code-entry gates:
   Recheck the canonical paths, inodes, Git directory links, and any saved filesystem
   and directory-handle identity. Older seals use the saved paths and inodes with
   the live Git common directory link. Live paths must still name the open directories.
-- after main/orchestrator merges, verifies the integrated tree, and pushes the
-  integration ref, invoke the guarded worktree cleanup check/apply path; never
-  infer cleanup eligibility from a runtime session-end event.
+- leave finished worktrees to the runtime's daily removal
+  (`core/OPERATIONS.md` §5.10); never infer cleanup eligibility from a runtime
+  session-end event.
 - when the route seals `entry_execution_scope: complete`, the depth-1 owner has
   capacity to publish only its current task branch (for a replacement owner,
   the branch its predecessor was sealed with), create or update that
