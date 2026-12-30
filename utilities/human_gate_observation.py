@@ -234,7 +234,9 @@ class _Unread(Exception):
 
 
 def _note_unread():
-    """A read failed where a judgment is being made: that judgment is not kept (``_compute_waits``)."""
+    """A read failed where a judgment is being made: neither it (``_compute_waits``) nor a panel's is kept."""
+    from runtime_observation import failed_read
+    failed_read()
     sink = _WAIT_UNREAD.get()
     if sink is not None:
         sink.append(True)
