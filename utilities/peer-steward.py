@@ -1007,11 +1007,12 @@ def _observe_target(payload, target, *, server=None):
     return native_state, current, 0, None
 
 
-def _aims_at(harness, sid, screens=None, *, release=False):
+def _aims_at(harness, sid, screens=None, *, release=False, whole=True):
     """Fleet's one rule naming an entry or a watch's agent this target, the row it shows (`target_aim`: after a person's
     /clear, an old ID with no row of its own is the target's), on the screen's rows read at most once per harness
     (``screens`` shares that read: a panel SAVE's releases; a wait as it begins and under the grant lock), their lineage
-    asked against this target alone. A release also follows confirmed cross-harness handovers."""
+    asked against this target alone. A release also follows confirmed cross-harness handovers. Not ``whole``: the target's
+    own ID and earlier ones alone, never a later ID that a release by an old one lets go too."""
     fleet = peer_message._fleet_steward()
     if fleet is None:  # no Fleet: the target's own ID alone
         aimed = lambda e: isinstance(e, dict) and e.get("harness") == harness and bool(sid) and e.get("session_id") == sid  # noqa: E731
@@ -1019,7 +1020,7 @@ def _aims_at(harness, sid, screens=None, *, release=False):
         return aimed
     screens = {} if screens is None else screens
     return fleet.target_aim(harness, sid, lambda: screens[harness] if harness in screens else screens.setdefault(
-        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), drawn=True, release=release)
+        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), whole, drawn=True, release=release)
 
 
 def _watch_agent(record):
@@ -4707,8 +4708,13 @@ def _cut_watches(harness, sid):
     for watch_id, arm in entries:
         target, steward = (((arm.get(side) or {}).get("harness"), (arm.get(side) or {}).get("session_id"))
                            for side in ("agent", "steward"))
-        steward = (steward[0], handover._chain_end(graph, *steward)[0])
-        if (harness, sid) in (target, steward) and watch_id not in followed:
+        end = (steward[0], handover._chain_end(graph, *steward)[0])
+        if watch_id in followed or (harness, sid) not in (target, steward, end):
+            continue
+        if end != steward:  # its own seat says whose it is: an old ID may run on beside its successor
+            holder = (_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder")
+            steward = (holder["harness"], holder["sid"]) if holder else end
+        if (harness, sid) in (target, steward):
             pairs.setdefault((target, steward), []).append((arm.get("armed_ts") or "", watch_id))
     for (target, steward), watches in pairs.items():
         for _armed, watch_id in sorted(watches, reverse=True):
@@ -4762,11 +4768,20 @@ def hand_over_role(predecessor, successor, seat):
 
 
 def _named_among(others):
-    """Which of ``others``, each ``(harness, session id)``, an entry or a watch's agent names now, or None: by the rule
-    of the screen and of a release (`_aims_at`), so what goes is what is let go here."""
-    screens = {}
-    aims = {other: _aims_at(*other, screens, release=True) for other in others}
-    return lambda entry: next((other for other, aimed in aims.items() if aimed(entry)), None)
+    """Which of ``others``, each ``(harness, session id)``, an entry or a watch's agent names now, or None: the one with
+    its very ID, else one it is an earlier ID of, as the screen tells (`_aims_at`), the end of its lineage first."""
+    import dispatch_seat_handover as handover
+    graph, screens = handover.lineage_graph(), {}
+    aims = {other: _aims_at(*other, screens, release=True, whole=False) for other in sorted(others)}
+
+    def named(entry):
+        own = entry.get("harness"), entry.get("session_id")
+        if own in aims:
+            return own
+        found = [other for other, aimed in aims.items() if aimed(entry)]
+        end = (own[0], handover._chain_end(graph, *own)[0]) if len(found) > 1 else None
+        return end if end in found else found[0] if found else None
+    return named
 
 
 def supervision_of(steward, others):
@@ -4860,7 +4875,7 @@ def supervision_left(role):
                                        for entry in one.get("targets") or ()]
     if any(not named(entry) and not peer_message._has_explicit_self_entry({"targets": {"-": entry}}) for entry in held):
         for target in gone:
-            released = release_steward_target(*steward, *target)
+            released = release_steward_target(*steward, *target, whole=False)  # not a later ID's, which stays here
             if released["status"] == "failed":
                 raise OSError(released["reason"])
     elif peer_message.steward_marker_path(*steward).exists() or held:
@@ -12463,7 +12478,7 @@ def _launch_entries_of(marker, target_harness, target_sid):
 
 
 def release_steward_target(steward_harness, steward_sid, target_harness, target_sid, screens=None, before=None,
-                           taker=None):
+                           taker=None, whole=True):
     """Let go of one target and keep the role: the inverse of `watch` (`peer-steward unwatch`).
 
     This steward's open watches of the target get their end requests first; then, under the
@@ -12483,6 +12498,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     no newer, its watches asked to end under the grant lock: an entry or watch of this steward's on it
     since then keeps them all (``kept`` ``newer``; a follow or re-arm keeps the time it was chosen), and
     so does ``taker`` (that SAVE's marker key) no longer holding the target there (``kept`` ``let-go``).
+    Not ``whole`` (a target that moved to another server): what a later ID of the target holds stays (`_aims_at`).
     Returns ``{"status": released|none|failed, "watches", "marker": removed|kept|absent|failed,
     "reason"}``."""
     import dispatch_seat_handover as handover
@@ -12491,7 +12507,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     me, keys, followed, ending = {"harness": steward_harness, "sid": steward_sid}, [], [], []
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
-    aimed = _aims_at(target_harness, target_sid, screens, release=True)
+    aimed = _aims_at(target_harness, target_sid, screens, release=True, whole=whole)
     newer = lambda ts: before is not None and str(ts or "") > before  # noqa: E731 -- both `%Y-%m-%dT%H:%M:%SZ`
 
     def booked_open(key):

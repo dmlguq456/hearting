@@ -1249,6 +1249,27 @@ class SessionMoveTest(unittest.TestCase):
 
         self.each(check, [("b2", "74", ANN), ("74", "b2", BEN)])
 
+    def test_the_window_a_clear_made_stays_supervised_when_the_old_one_moves(self):
+        # [b2] was cleared in w1:p6, which made [5f] there; [b2] runs again in its own window. [74] supervises [5f] alone.
+        subprocess.run([sys.executable, "-c", "import sys, time; sys.path.insert(0, sys.argv[1])\n"
+                        "import dispatch_seat_handover as handover, session_tidy as tidy, session_tidy_clear as clear\n"
+                        "old, new, seat, cwd = *sys.argv[2:4], tidy._pane_seat_of('w1:p6', endpoint=''), sys.argv[4]\n"
+                        "tidy.record_event(seat, 'claude', old, 'start', source='startup', cwd=cwd, now=time.time() - 9)\n"
+                        "clear._write_reservation({'schema': 1, 'nonce': 'n', 'status': 'reserved', 'created': time.time() - 5, 'seat': seat.as_dict(),\n"
+                        "    'harness': 'claude', 'sid': old, 'observed': {'sid': new, 'harness': 'claude', 'at': time.time()}})\n"
+                        "tidy.record_event(seat, 'claude', new, 'start', source='clear', cwd=cwd, now=time.time())\n"
+                        "with tidy.seat_lock(seat.key):\n"
+                        "    assert tidy._record_tidy_clear_succession_locked(seat, 'claude', new, time.time())\n"
+                        "assert handover.chain_end('claude', old) == (new, 'successor')", str(HERE), BEN, AWAY, str(self.work)], check=True, timeout=60,
+                       env={"HOME": str(self.here), "PATH": "/usr/bin:/bin", "HEARTING_TEST_ISOLATED": "1", "LANG": "C.UTF-8"})
+        self.supervise(targets=(AWAY,), watched=AWAY)
+        self.world(self.here, alive=[AWAY])
+        done = self.move("74", "b2", lang="ko")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(done.stdout.count("\n함께 가지 않는 감독 관계: [5f] — "), 1, done.stdout)
+        self.assertEqual((self.supervised(self.here), self.watches(self.here)), ([AWAY], {self.WATCH: (ANN, AWAY, None)}))
+        self.assertEqual((self.supervised(self.there), self.watches(self.there)), (None, {}))
+
     def test_a_relation_comes_back_with_its_windows(self):
         def check(test, away, back):
             test.supervise(targets=(BEN, AWAY))           # one more, which stays at home

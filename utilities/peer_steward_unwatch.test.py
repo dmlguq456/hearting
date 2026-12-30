@@ -1962,6 +1962,22 @@ class _TargetClear:
                           for entry in row['targets']}, {'y'})
         self.assertIsNone(self.ps.supervision_of(('claude', 'a2'), {(self.h, 'x')}))
 
+    def test_4j2_an_old_and_a_new_steward_each_move_with_their_own_watch(self):
+        for mover, watch in (('a1', 'k' * 16), ('a2', 'x' * 16)):
+            with self.subTest(mover=mover):
+                test = type(self)()
+                test.setUp()
+                try:
+                    test.steward_clear()                         # A2 took over the first watch; A1, open again, has one of its own
+                    test.arm('x', key='k')
+                    test.current, test.ended = None, {'a1', 'a2', 'x'}
+                    for watch_id in ('x' * 16, 'k' * 16):
+                        self.assertTrue(test.ps.settle_steward_exited_watch(watch_id))
+                    role = test.ps.supervision_of(('claude', mover), {(self.h, 'x')})
+                    self.assertEqual([(arm['watch_id'], arm['steward']['session_id']) for arm, _receipt in role['watches']], [(watch, mover)])
+                finally:
+                    test.doCleanups()
+
     def test_4k_a_target_that_cleared_goes_under_its_id_of_now(self):
         self.clear('x', 'x2')                                    # its watch has not followed yet: the entry names X
         self.assertEqual(self.targets_of('a1'), {'x'})
@@ -2000,6 +2016,58 @@ class _TargetClear:
             self.assertEqual((self.targets_of('a1'), [watch[0] for watch in self.open_watches()], self.winners()),
                              ({'x'}, [self.first], {'x': 'a1'}))
             self.assertIsNone(self.ps.supervision_of(('claude', 'a1'), {(self.h, 'x2')}))
+
+    def cleared_and_opened_again(self, *targets):
+        """X's /clear made X2, and X runs again in a window of its own; A1's list and watches name ``targets`` alone."""
+        self.clear('x', 'x2')
+        second = self.arm('x2')
+        self.x_opened_again()
+        for sid in {'x', 'x2'} - set(targets):
+            self.assertEqual(self.unwatch('a1', f'{self.h}:{sid}')[0], 0)
+            if sid == 'x':                                       # (the panel's release by an old ID takes the new one too)
+                second = self.arm('x2', key='n') if 'x2' not in (self.targets_of('a1') or ()) else second
+        self.assertEqual((self.targets_of('a1'), self.winners()), (set(targets), {sid: 'a1' for sid in targets}))
+        return {'x': self.first, 'x2': second}
+
+    def goes(self, *moved):
+        """A1 and ``moved`` close here and go: ``(who stays on its list here, whom an unended watch or one that can go
+        on is of here, the list there, the watches there)``."""
+        self.rows[:] = [row for row in self.rows if row.session_id not in moved]
+        self.current = None
+        self.ended |= {'a1', *moved}
+        role = self.ps.supervision_of(('claude', 'a1'), {(self.h, sid) for sid in moved})
+        there = None, []
+        if role:
+            with self.on_the_other_server():
+                self.ps.supervision_arrives(role)
+                there = self.targets_of('a1'), sorted(arm['agent']['session_id'] for _id, arm in self.ps._watch_entries(self.root))
+            self.ps.supervision_left(role)
+        return (self.targets_of('a1'), sorted(arm['agent']['session_id'] for watch_id, arm in self.ps._watch_entries(self.root)
+                                              if self.receipt_reason(watch_id) != 'target-released'), *there)
+
+    def receipt_reason(self, watch_id):
+        return (self.ps._read_json(self.ps._watch_paths(watch_id, self.root).receipt) or {}).get('reason')
+
+    def test_4m_the_new_id_that_stays_is_not_the_old_one_that_moves(self):
+        self.cleared_and_opened_again('x2')
+        self.assertEqual(self.goes('x'), ({'x2'}, ['x2'], None, []))
+
+    def test_4n_of_an_old_and_a_new_id_each_goes_as_itself(self):
+        for moved, answer in ((('x',), ({'x2'}, ['x2'], {'x'}, ['x'])), (('x2',), ({'x'}, ['x'], {'x2'}, ['x2'])),
+                              (('x', 'x2'), (None, [], {'x', 'x2'}, ['x', 'x2']))):
+            with self.subTest(moved=moved):
+                test = type(self)()
+                test.setUp()
+                try:
+                    test.cleared_and_opened_again('x', 'x2')
+                    self.assertEqual(test.goes(*moved), answer)
+                finally:
+                    test.doCleanups()
+
+    def test_4o_an_id_that_ended_goes_with_the_end_of_its_lineage(self):
+        self.clear('x', 'x2')
+        self.clear('x2', 'x3')                                   # the list and the watch still name X
+        self.assertEqual((self.targets_of('a1'), self.goes('x2', 'x3')), ({'x'}, (None, [], {'x3'}, ['x3'])))
 
     def test_5_after_the_stewards_own_clear_its_successor_holds_the_follow_and_lets_it_go(self):
         self.steward_clear()
