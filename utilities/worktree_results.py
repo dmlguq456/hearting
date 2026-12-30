@@ -33,10 +33,13 @@ import shlex
 import shutil
 import socket
 import stat
+import tarfile
+import tempfile
 import time
 import uuid
 
 RECORD = "moved-worktree.json"
+DRAFT = "uncommitted.tar"
 FOLDER = "worktrees"
 CLAIM = "hearting-cleanup"  # in the worktree's own git directory
 FILE_LIMIT = 100_000      # an entry list longer than this is not one run's results: the folder stays
@@ -60,9 +63,10 @@ class Plan:
     """What would move, and the ignored files that go with the checkout."""
 
     def __init__(self, worktree: Path, place: Path | None, entries: list[str], files: list[dict],
-                 method: str | None, discarded: list[dict], discarded_links: list[dict]):
+                 method: str | None, discarded: list[dict], discarded_links: list[dict], draft=None):
         self.worktree, self.place, self.entries, self.files = worktree, place, entries, files
         self.method, self.discarded, self.discarded_links = method, discarded, discarded_links
+        self.draft = draft
         self.bytes = sum(row["size"] for row in files)
 
 
@@ -196,7 +200,7 @@ def _existing(path: Path) -> Path:
 
 
 def plan(worktree: Path, primary: Path, entries: list[str], *, unused_since: float, is_tracked,
-         left: tuple[Path, dict] | None = None) -> Plan:
+         left: tuple[Path, dict] | None = None, draft=None) -> Plan:
     """Reads only. Raises StaysError with the reason the results, and so the folder, stay: also when one was
     written after `unused_since`, which is all that shows of a training on another server. `left` is what a
     cut-off pass moved (`interrupted`): only a check sees one, a removal puts it back first."""
@@ -206,20 +210,29 @@ def plan(worktree: Path, primary: Path, entries: list[str], *, unused_since: flo
     newest = max(chain(files, links), key=lambda row: row["mtime_ns"], default=None)
     if newest is not None and newest["mtime_ns"] > unused_since * 1e9:
         raise StaysError(f"written-lately: {newest['path']}")
-    if not files and left is None:
+    if draft is not None:
+        # Untracked files are edits even when their names resemble ignored caches.
+        new_files = _walk(worktree, draft.untracked)
+        entries += draft.untracked
+        files = _by_path(chain(files, *new_files.values()))
+        if any(row["mtime_ns"] >= draft.cutoff_ns for rows in new_files.values() for row in rows):
+            raise StaysError("uncommitted-changes-written-lately")
+    if not files and left is None and draft is None:
         return Plan(worktree, None, [], [], None, discarded, links)
     place = place_for(worktree, primary)
     if left is None and os.path.lexists(place):
         raise StaysError(f"place-taken: {place}")
-    if RECORD in entries:
-        raise StaysError(f"name-taken: {RECORD}")
+    reserved = {RECORD, RECORD + ".new"} | ({DRAFT} if draft is not None else set())
+    if reserved.intersection(Path(entry).parts[0] for entry in entries):
+        raise StaysError("name-taken: cleanup record or archive")
     if left is not None:
         here = {row["path"] for row in files}
         files += [row for row in left[1]["files"] if row["path"] not in here]
         entries += [entry for entry in left[1]["entries"] if entry not in entries]
     above = _existing(place)
-    method = "rename" if os.stat(above).st_dev == os.stat(worktree).st_dev else "copy"
-    made = Plan(worktree, place, entries, files, method, discarded, links)
+    # Keep the original dirty checkout intact through preservation and verification.
+    method = "rename" if draft is None and os.stat(above).st_dev == os.stat(worktree).st_dev else "copy"
+    made = Plan(worktree, place, entries, files, method, discarded, links, draft)
     if method == "copy":
         _require_space(made)
     return made
@@ -273,9 +286,134 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def recreate_command(primary, worktree, branch: str, head: str) -> str:
+def recreate_command(primary, worktree, branch: str, head: str, *, saved_changes=False) -> str:
     from_what = [str(worktree), branch] if branch and branch != "detached" else ["--detach", str(worktree), head]
-    return shlex.join(["git", "-C", str(primary), "worktree", "add", *from_what])
+    git = ["git", "-C", str(primary)]
+    recreate = shlex.join([*git, "worktree", "add", *from_what])
+    if saved_changes and branch and branch != "detached":
+        ref = shlex.join([*git, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"])
+        detached = shlex.join([*git, "worktree", "add", "--detach", str(worktree), head])
+        return f'if test "$({ref})" = {shlex.quote(head)}; then {recreate}; else {detached}; fi'
+    return recreate
+
+
+def _restore_command(place: Path, worktree: Path, head: str) -> str:
+    git = shlex.join(["git", "-C", str(worktree)])
+    archive = shlex.quote(str(place / DRAFT))
+    destination = shlex.quote(str(worktree))
+    return (
+        f'(test "$({git} rev-parse --verify HEAD)" = {shlex.quote(head)} && '
+        f'state=$({git} status --porcelain --untracked-files=all) && test -z "$state" && '
+        'tmp=$(mktemp -d) && trap \'rm -rf -- "$tmp"\' EXIT && trap \'exit 1\' HUP INT TERM && '
+        f'tar -xf {archive} -C "$tmp" && '
+        f'{git} apply --allow-empty --whitespace=nowarn --index "$tmp/staged.patch" && '
+        f'{git} apply --allow-empty --whitespace=nowarn "$tmp/unstaged.patch" && '
+        f'cd {shlex.quote(str(place))} && '
+        f'xargs -0 -r cp -an --parents -t {destination} -- < "$tmp/entries")'
+    )
+
+
+class Draft:
+    """Read-only eligibility evidence and an exact replay of an old dirty checkout."""
+
+    def __init__(self, worktree, gitdir, head, tracked, untracked, cutoff, run):
+        self.worktree, self.head, self.tracked, self.untracked = worktree, head, tracked, untracked
+        self.cutoff_ns = int(cutoff * 1e9)
+        self.run = run
+        self.index = self.git(worktree, "ls-files", "--stage", "-z").stdout
+        base = self.git(worktree, "ls-tree", "-r", "-z", head).stdout
+        members = [row.split("\t", 1) for row in chain(self.index.split("\0"), base.split("\0")) if row]
+        if any(meta.startswith("160000 ") for meta, _path in members):
+            raise StaysError("submodule")
+        if any(meta.rsplit(" ", 1)[-1] in {"1", "2", "3"} for meta, _path in members):
+            raise StaysError("unmerged-index")
+        paths = {path for _meta, path in members} | set(tracked)
+        for path in paths:
+            parts = Path(path).parts
+            if any(looks_secret(part, folder=True) for part in parts[:-1]) or looks_secret(parts[-1]):
+                raise StaysError("secret-looking-file")
+        self.paths = sorted(paths | set(untracked))
+        stamps = [item.lstat().st_mtime_ns for item in (worktree, gitdir / "HEAD", gitdir / "index")]
+        for path in tracked:
+            item = worktree / path
+            while (info := self.file_info(worktree, item)) is None:
+                item = item.parent  # the parent's mtime sees an unstaged deletion
+            stamps.append(info.st_mtime_ns)
+        if max(stamps) >= self.cutoff_ns:
+            raise StaysError("uncommitted-changes-written-lately")
+        self.status = self.git(worktree, "status", "--porcelain=v1", "--no-renames", "-z",
+                               "--untracked-files=all").stdout
+
+    def git(self, folder, *args):
+        return self.run(["git", "-C", str(folder), *args], stdout_errors="surrogateescape")
+
+    @staticmethod
+    def file_info(root, path):
+        if not path.is_relative_to(root) or path.parent.resolve() != path.parent:
+            raise StaysError("ambiguous-working-path")
+        try:
+            return path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    def tree(self, root, *, contents=False):
+        for rel in self.paths:
+            path = root / rel
+            info = self.file_info(root, path)
+            if info is None:
+                yield None
+            elif not contents:
+                yield (info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
+            elif stat.S_ISLNK(info.st_mode):
+                yield ("link", os.readlink(path))
+            elif stat.S_ISREG(info.st_mode):
+                yield ("file", bool(info.st_mode & stat.S_IXUSR), _digest(path))
+            elif stat.S_ISDIR(info.st_mode):
+                yield ("directory",)
+            else:
+                raise StaysError("unsupported-working-file")
+
+    def unchanged(self):
+        return (
+            self.index == self.git(self.worktree, "ls-files", "--stage", "-z").stdout
+            and self.status == self.git(self.worktree, "status", "--porcelain=v1", "--no-renames", "-z",
+                                        "--untracked-files=all").stdout
+            and self.fingerprint == tuple(self.tree(self.worktree))
+        )
+
+    def save(self, made, primary):
+        self.fingerprint = tuple(self.tree(self.worktree))
+        with tempfile.TemporaryDirectory(prefix="cleanup-restore-") as scratch:
+            folder = Path(scratch)
+            for label, flags in (("staged", ["--cached", self.head]), ("unstaged", [])):
+                patch = folder / (label + ".patch")
+                if self.tracked:
+                    self.git(self.worktree, "-c", "diff.autoRefreshIndex=false", "--literal-pathspecs",
+                             "diff", "--binary", "--no-renames",
+                             "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+                             f"--output={patch}", *flags, "--", *self.tracked)
+                else:
+                    patch.touch()
+            (folder / "entries").write_bytes(b"".join(os.fsencode(entry) + b"\0" for entry in made.entries))
+            with (made.place / DRAFT).open("xb") as output:
+                with tarfile.open(fileobj=output, mode="w") as archive:
+                    for name in ("staged.patch", "unstaged.patch", "entries"):
+                        archive.add(folder / name, arcname=name)
+                output.flush()
+                os.fsync(output.fileno())
+
+            restored = folder / "restored"
+            self.run(["git", "-c", "core.hooksPath=/dev/null", "clone", "--shared", "--no-checkout",
+                      "--", str(primary), str(restored)])
+            self.git(restored, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", self.head)
+            self.run(["sh", "-c", _restore_command(made.place, restored, self.head)])
+            status = self.git(restored, "status", "--porcelain=v1", "--no-renames", "-z",
+                              "--untracked-files=all").stdout
+            index = self.git(restored, "ls-files", "--stage", "-z").stdout
+            if (status != self.status or index != self.index
+                    or tuple(self.tree(restored, contents=True)) != tuple(self.tree(self.worktree, contents=True))
+                    or not self.unchanged()):
+                raise StaysError("uncommitted-restore-does-not-match")
 
 
 # The claim.
@@ -421,6 +559,20 @@ class Moved:
         self.record.pop("folder_times", None)
         _write(self.plan.place / RECORD, self.record)
 
+    def begin_removal(self) -> None:
+        """Once Git may have deleted tracked files, retain the verified archive on interruption."""
+        self.record["state"] = "removing"
+        _write(self.plan.place / RECORD, self.record)
+        _sync_dir(self.plan.place)
+
+
+def _sync_dir(folder: Path) -> None:
+    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
 
 def _open_place(place: Path, record: dict) -> None:
     """`place` appears together with its record, and never over something that is there."""
@@ -444,8 +596,10 @@ def move(made: Plan, held: Claim, *, primary: Path, branch: str, head: str) -> M
     record = {
         "schema_version": 1, "state": "moving", "worktree": str(made.worktree), "primary_worktree": str(primary),
         "branch": branch, "head": head, "moved_at": _now(), "method": made.method,
-        "recreate": recreate_command(primary, made.worktree, branch, head),
+        "recreate": recreate_command(primary, made.worktree, branch, head, saved_changes=made.draft is not None),
         "entries": made.entries, "folder_times": times, "files": made.files}
+    if made.draft is not None:
+        record["restore"] = _restore_command(made.place, made.worktree, head)
     moved = Moved(made, record, held)
     held.moving_to(made.place)
     try:
@@ -470,9 +624,16 @@ def move(made: Plan, held: Claim, *, primary: Path, branch: str, head: str) -> M
                 _write(made.place / RECORD, record)
         if made.method == "copy":
             _copy(made)
-        _restore_times(made.worktree, times)
+        if made.draft is not None:
+            made.draft.save(made, primary)
+        else:
+            _restore_times(made.worktree, times)
         record["state"] = "moved"
         _write(made.place / RECORD, record)
+        if made.draft is not None:
+            directories = (Path(base) for base, _, _ in os.walk(made.place, topdown=False))
+            for folder in chain(directories, (made.place.parent, made.place.parent.parent)):
+                _sync_dir(folder)
     except BaseException:
         moved.put_back()
         raise
@@ -490,7 +651,7 @@ def _rename(made: Plan) -> None:
 
 def _digest(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
         while chunk := handle.read(_CHUNK):
             digest.update(chunk)
     return digest.hexdigest()
@@ -511,7 +672,7 @@ def _copy(made: Plan) -> None:
             os.symlink(row["link"], target)
             continue
         digest = hashlib.sha256()
-        with source.open("rb") as reading, target.open("xb") as writing:
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), "rb") as reading, target.open("xb") as writing:
             while chunk := reading.read(_CHUNK):
                 digest.update(chunk)
                 writing.write(chunk)
@@ -572,14 +733,17 @@ def put_back(worktree: Path, place: Path, record: dict) -> None:
     gitdir = git_dir(worktree)
     if gitdir is None or not (gitdir / "HEAD").is_file():
         return  # git already took it apart: the results stay in their new place
-    if not os.path.lexists(place):
+    if not os.path.lexists(place) or record.get("state") == "removing":
         return
     if record["method"] == "rename":
         _rename_back(worktree, place, record["entries"])
     else:
         _drop_copies(worktree, place, record["files"])
+    if record.get("restore"):
+        (place / DRAFT).unlink(missing_ok=True)
     _drop_folders(place)
-    _restore_times(worktree, record.get("folder_times") or {})
+    if not record.get("restore"):
+        _restore_times(worktree, record.get("folder_times") or {})
 
 
 # Finding a result again.
@@ -612,10 +776,12 @@ def results_of(worktree) -> Path | None:
 
 
 def removal(worktree, audit: Path) -> dict | None:
-    """How to make a removed worktree again, and where its results are: `{"recreate", "results"}`. From this
-    host's cleanup log, else from the record beside the results; None when neither names the folder."""
+    """Recreation, saved results and optional draft restoration for a removed worktree."""
     place = results_of(worktree)
     results = str(place) if place else ""
+    record = _load(str(place / RECORD)) if place else {}
+    if record.get("restore"):
+        return {"recreate": record["recreate"], "results": results, "restore": record["restore"]}
     try:
         lines = audit.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -626,7 +792,7 @@ def removal(worktree, audit: Path) -> dict | None:
             if row.get("action") == "removed" and row.get("worktree") == str(worktree):
                 return {"recreate": recreate_command(row["primary_worktree"], worktree, row["branch"], row["head"]),
                         "results": results}
-    return {"recreate": _load(str(place / RECORD))["recreate"], "results": results} if place else None
+    return {"recreate": record["recreate"], "results": results} if record else None
 
 
 def moved_path(path: str) -> str:

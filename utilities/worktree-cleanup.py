@@ -3,7 +3,8 @@
 
 A worktree in the place Hearting puts them, `<repository>-wt/<name>`, goes once nothing has used it for three
 days, merged or not: its branch and commits stay in the repository, and ignored results move to the raw
-data folder (`worktree_results.py`). Any other worktree goes only when it is merged, pushed and holds nothing but rebuildable caches."""
+data folder (`worktree_results.py`). Uncommitted changes require fourteen days and a verified recovery
+copy. Any other worktree goes only when it is merged, pushed and holds nothing but rebuildable caches."""
 
 from __future__ import annotations
 
@@ -55,6 +56,7 @@ KEEP_AUDIT_BYTES = 512 * 1024
 OBSERVATION_TIMEOUT = 60
 # The daily pass leaves a checkout alone until this long after its last change.
 UNUSED_AFTER_SECONDS = 3 * 86400
+DIRTY_AFTER_SECONDS = 14 * 86400
 # A route whose attempts all ended this long ago holds no folder any more: work that stopped at a usage
 # limit goes on within a week.
 OVER_AFTER_SECONDS = 14 * 86400
@@ -192,6 +194,7 @@ def run(
     check: bool = True,
     env: dict[str, str] | None = None,
     timeout: float | None = None,
+    stdout_errors: str = "replace",
 ) -> subprocess.CompletedProcess[str]:
     # Fork the small observer after loading the shared lifecycle once. This
     # gives it a private child boundary without interpreter/registry startup
@@ -267,7 +270,7 @@ def run(
             output.seek(0)
             errors.seek(0)
             result = subprocess.CompletedProcess(argv, code,
-                output.read().decode("utf-8", errors="replace"), errors.read().decode("utf-8", errors="replace"))
+                output.read().decode("utf-8", errors=stdout_errors), errors.read().decode("utf-8", errors="replace"))
     finally:
         for signum, previous in handlers.items():
             signal.signal(signum, previous)
@@ -1064,25 +1067,14 @@ MEASURE_FILE_LIMIT = 100_000
 LARGEST_SHOWN = 5
 
 
-def parse_status(raw: str) -> tuple[bool, list[str]]:
-    """(dirty, ignored paths) from `status --porcelain=v1 -z --ignored=matching`."""
-    dirty = False
-    ignored: list[str] = []
-    tokens = raw.split("\0")
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
-        index += 1
-        if not token:
-            continue
-        code, path = token[:2], token[3:]
-        if code == "!!":
-            ignored.append(path)
-            continue
-        dirty = True
-        if "R" in code or "C" in code:
-            index += 1  # a rename/copy is followed by its origin path
-    return dirty, ignored
+def parse_status(raw: str) -> tuple[list[str], list[str], list[str]]:
+    """Tracked changes, new files and ignored entries from porcelain with rename detection disabled."""
+    tracked, untracked, ignored = [], [], []
+    for row in raw.split("\0"):
+        if row:
+            found = {"!!": ignored, "??": untracked}.get(row[:2], tracked)
+            found.append(row[3:])
+    return tracked, untracked, ignored
 
 
 def _has_cache_tag(directory: Path) -> bool:
@@ -1112,7 +1104,7 @@ def hidden_tracked_files(target: Path) -> bool:
     skip-worktree or assume-unchanged (`ls-files -v`: `S`, or a lowercase tag).
     A marked file that is absent (sparse checkout) holds no edits."""
     listing = run(["git", "-C", str(target), "ls-files", "-v", "-z"],
-                  env={**os.environ, **git_optional_locks_env()}).stdout
+                  stdout_errors="surrogateescape").stdout
     for item in listing.split("\0"):
         if item[:1] and (item[0] == "S" or item[0].islower()) and os.path.lexists(target / item[2:]):
             return True
@@ -1313,14 +1305,14 @@ def evaluate(
     # cheap however many files it holds.
     status = run(
         ["git", "-C", str(target), "status", "--porcelain=v1", "-z", "--untracked-files=all",
-         "--ignored=matching"],
-        env={**os.environ, **git_optional_locks_env()},
+         "--ignored=matching", "--no-renames"],
+        stdout_errors="surrogateescape",
     ).stdout
-    dirty, ignored = parse_status(status)
+    tracked, untracked, ignored = parse_status(status)
     # `status` never lists a tracked file marked skip-worktree/assume-unchanged,
     # yet `git worktree remove` deletes it with its edits: that is dirt too.
-    dirty = dirty or hidden_tracked_files(target)
-    if dirty:
+    hidden = hidden_tracked_files(target)
+    if (tracked or untracked or hidden) and (moved is None or moved.plan.draft is None):
         verdict.reasons.append("dirty")
     blocking = [path for path in ignored if not is_rebuildable_cache(path, target)]
     leaving = None
@@ -1334,9 +1326,12 @@ def evaluate(
     if blocking and may_go_unmerged():
         blocking = [path for path in blocking if not is_installed_packages(path, target)]
     if moved is not None:
-        if not worktree_results.still_there(moved.plan, blocking):
+        remaining = blocking + untracked if moved.plan.draft else blocking
+        if not worktree_results.still_there(moved.plan, remaining):
             verdict.reasons.append("ignored-files")
             verdict.stays = "changed-while-moving"
+        if hidden and moved.plan.draft is not None:
+            verdict.reasons.append("dirty")
     elif blocking and not may_go_unmerged():
         verdict.reasons.append("ignored-files")
         if context is None or context.told:
@@ -1494,24 +1489,33 @@ def evaluate(
 
     # Last, because it reads the names and metadata of the remaining ignored files. Only a check can find a
     # move that was cut off: a removal has put it back by now, under its claim.
+    save_draft = moved is None and verdict.reasons == ["dirty"] and not hidden and may_go_unmerged()
     left = None
-    if moved is None and not verdict.reasons and context is not None and context.scratch is not None:
+    if (moved is None and (not verdict.reasons or save_draft)
+            and context is not None and context.scratch is not None):
         left = worktree_results.interrupted(target, worktree_gitdir)
-    if moved is None and not verdict.reasons and (blocking or left):
+    if moved is None and ((not verdict.reasons and (blocking or left)) or save_draft):
         def is_tracked(path):
-            listed = run(["git", "--literal-pathspecs", "-C", str(target), "ls-files", "-z", "--", str(path)])
+            listed = run(["git", "--literal-pathspecs", "-C", str(target), "ls-files", "-z", "--", str(path)],
+                         stdout_errors="surrogateescape")
             return str(path) in listed.stdout.split("\0")
 
         try:
+            draft = worktree_results.Draft(target, worktree_gitdir, verdict.head, tracked, untracked,
+                                           time.time() - DIRTY_AFTER_SECONDS, run) if save_draft else None
             verdict.plan = worktree_results.plan(target, primary, blocking,
                                                  unused_since=time.time() - UNUSED_AFTER_SECONDS,
-                                                 is_tracked=is_tracked, left=left)
+                                                 is_tracked=is_tracked, left=left, draft=draft)
         except worktree_results.StaysError as exc:
-            verdict.reasons.append("ignored-files")
             verdict.stays = str(exc)
-            if context.told:
+            if not save_draft:
+                verdict.reasons.append("ignored-files")
+            if not save_draft and context.told:
                 (verdict.ignored_files, verdict.ignored_bytes,
                  verdict.ignored_largest, verdict.ignored_truncated) = measure_ignored(target, blocking)
+        else:
+            if save_draft:
+                verdict.reasons.remove("dirty")
 
     if fresh_processes:
         # Do the volatile registry/process observation after Git checks so a
@@ -1636,11 +1640,13 @@ def emit(verdict: Verdict, status: str, reconciled: int = 0) -> None:
     print(f"registry_reconciled={reconciled}")
     print("branch_deleted=0")
     print(f"merged={'-' if verdict.merged is None else 'yes' if verdict.merged else 'no'}")
-    if verdict.plan is not None and verdict.plan.files:
+    if verdict.plan is not None and (verdict.plan.files or verdict.plan.draft):
         print(f"results_files={len(verdict.plan.files)}")
         print(f"results_bytes={verdict.plan.bytes}")
         print(f"results_move={verdict.plan.method}")
         print(f"results_to={printable(str(verdict.plan.place))}")
+        if verdict.plan.draft:
+            print("save_uncommitted_changes=1")
     if verdict.stays:
         print(f"stays={printable(verdict.stays)}")
     harvest = "ignored-files" in verdict.reasons
@@ -1686,15 +1692,22 @@ def take_away(target: Path, context: CleanupPass, jobs: Path, integration_ref: s
         claim = worktree_results.claim(target, gitdir)
         verdict = context.before_remove(target, jobs, integration_ref, repository_mode, verdict)
         plan = verdict.plan
-        if verdict.eligible and plan is not None and plan.files:
+        if verdict.eligible and plan is not None and (plan.files or plan.draft):
             moved = worktree_results.move(plan, claim, primary=verdict.primary, branch=verdict.branch,
                                           head=verdict.head)
             verdict = context.before_remove(target, jobs, integration_ref, repository_mode, verdict, moved=moved)
             verdict.plan = plan
+        remove = ["git", "-C", str(verdict.primary), "worktree", "remove"]
+        if verdict.eligible and moved is not None and plan.draft is not None:
+            if plan.draft.unchanged():
+                moved.begin_removal()
+                remove.append("--force")
+            else:
+                verdict.reasons.append("uncommitted-changes-changed")
+                verdict.eligible = False
         if verdict.eligible:
             try:
-                result = run(["git", "-C", str(verdict.primary), "worktree", "remove", str(target)], check=False,
-                             timeout=REMOVE_TIMEOUT)
+                result = run([*remove, str(target)], check=False, timeout=REMOVE_TIMEOUT)
             except UnsettledObservation:
                 unsettled = True  # git may still be deleting: nothing goes back into the folder now
                 raise
@@ -1982,6 +1995,8 @@ def preview(jobs: Path) -> None:
             files, size = files + len(verdict.plan.files), size + verdict.plan.bytes
             line += (f"\t{len(verdict.plan.files)} files, {size_text(verdict.plan.bytes)}"
                      f" -> {printable(str(verdict.plan.place))}")
+        if verdict.plan is not None and verdict.plan.draft:
+            line += f"\tsave uncommitted changes -> {printable(str(verdict.plan.place))}"
         print(line, flush=True)
     print(f"total\tremove {removed}, keep {kept}, move {files} files, {size_text(size)}")
 

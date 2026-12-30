@@ -1407,16 +1407,18 @@ A legacy hash collision is diagnostic
      (including dangling links), directories containing only those links, and
      empty directories. The removal row in `worktree-cleanup.jsonl` lists the paths
      and original targets of discarded links. An internal link counts as a
-     result, and a directory that holds results moves intact. If nothing moves,
-     no raw data directory or move record is created. Run records still hold
+     result, and a directory that holds results moves intact. When there are no
+     results or uncommitted changes to save, cleanup creates no move record
+     or raw data directory. Run records still hold
      their original paths. Reading one resolves a moved path to its new place
      (`utilities/worktree_results.py`).
    - `utilities/worktree-cleanup.py --check --daily` lists what the next pass
      would do, one line per folder in every repository, with the files that
-     would move and where. A check writes nothing in the repository.
+     would move, where they go, and whether uncommitted changes would be saved.
+     A check writes nothing in the repository.
    - The same checks serve one folder on request
      (`utilities/worktree-cleanup.py --check|--apply --worktree <path>`). They
-     block the primary worktree, dirty/untracked state, Git operations, locks,
+     block the primary worktree, Git operations, locks,
      and, for a folder outside `<repo>-wt/` or that changed in the last three
      days, ignored files other than rebuildable caches and HEADs absent from a
      freshly fetched remote default branch. Outside the unused standard
@@ -1428,7 +1430,7 @@ A legacy hash collision is diagnostic
      owner cannot be established, active exact job PIDs or process cwd, and a
      folder named by the `meta.json` of a run on the `compute-hosts` run root
      that is unfinished or ended less than three days ago (an unreadable run
-     root blocks too). Unreadable remote evidence blocks. Removal never uses `--force`.
+     root blocks too). Unreadable remote evidence blocks.
      Explicit local integration refs are checked for target inclusion and a
      freshly fetched configured upstream; explicit remote refs use their
      freshly fetched remote branch directly. A repository with no remote may
@@ -1436,6 +1438,17 @@ A legacy hash collision is diagnostic
      integration ref only, records `integration_upstream=local-only`, weakens no
      other gate, and is not inferred; the daily pass takes the folders of a
      repository without an `origin` as unmerged.
+   - When dirt is the only reason a standard worktree would stay, it can go
+     after its changes and new files have been untouched for more than 14 days.
+     The raw data folder holds one archive for both the staged and unstaged
+     changes, and the new files at their original relative paths, beside any
+     ignored results. The checkout stays intact while cleanup replays the
+     archive in a temporary checkout and compares Git status, index and file
+     contents. Cleanup uses a single `git worktree remove --force` for this
+     verified case after rechecking the original checkout. Other removals use
+     the ordinary clean check. Hidden tracked files, submodules and
+     secret-looking names keep a dirty worktree. The move record and work
+     restart message give the command to restore changes after recreation.
    - `git worktree remove` deletes ignored files with the folder, so the clean
      check also reads them (`status --ignored=matching`, which counts a wholly
      ignored folder as one entry). Only a short fixed list of rebuildable caches

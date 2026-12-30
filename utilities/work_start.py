@@ -3830,7 +3830,9 @@ def work_folder_gone(cwd, jobs) -> str:
     if not removed:
         return WORK_FOLDER_GONE
     results = f" Its results are in {removed['results']}." if removed["results"] else ""
-    return f"{WORK_FOLDER_GONE} To work on that branch again, make the folder with `{removed['recreate']}`.{results}"
+    restore = f" Restore its uncommitted changes with `{removed['restore']}`." if removed.get("restore") else ""
+    return (f"{WORK_FOLDER_GONE} To work on that branch again, make the folder with `{removed['recreate']}`."
+            f"{results}{restore}")
 
 
 def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs):
