@@ -1139,6 +1139,8 @@ function tableRows(inner){
     return goals.map(goal=>goal.parts);
   }
   if(!t.loaded)return [[{text:t.error?label('popup_unread','could not read'):'⠏',dim:true}]];
+  // 12-30: who else worked on this goal, from the panel's own values, over what was read of it.
+  if(t.kind==='GOAL'){const worked=panelView.goalWorked({goal:goalNamed(t.open),model:panelModel,columns:inner,cellWidth});return worked?[worked,...t.rows]:t.rows;}
   if(listed(t.kind))t.hits=[];
   // 12-09: the file a board item links to (`boardLink`), until it comes a spinner; not opened, the words why and the link.
   if(t.kind==='BOARD'&&t.screen==='link')return t.linkRows||[[{text:t.linkError||'⠏',dim:true}]];
@@ -2501,15 +2503,34 @@ function applyLayout() {
 // watched whole (a folder of records may change many times a second) redraws at most once a second:
 // it waits for the second since the last redraw began, and the last change always lands. Any other
 // request keeps the 25 ms wait, and that redraw carries the folder's changes as well.
-function queueProjection(folder=false) {
+// `pause` is that folder's (true), or its own number of milliseconds (`TIMES_PAUSE`), counted the same way.
+function queueProjection(pause=false) {
   if(ended||relay||succeeding)return;
-  const now=Date.now(),delay=folder?Math.min(FOLDER_PAUSE,Math.max(25,projectionStarted+FOLDER_PAUSE-now)):25;
+  const now=Date.now(),wait=pause===true?FOLDER_PAUSE:pause,delay=wait?Math.min(wait,Math.max(25,projectionStarted+wait-now)):25;
   if(projectionTimer){if(projectionDue<=now+delay)return;clearTimeout(projectionTimer);}
   nativeSelectionRevision=-1; // Existing lifecycle/file events may settle a prior observation.
   projectionDue=now+delay;
   projectionTimer=setTimeout(()=>{projectionTimer=undefined;projectionStarted=Date.now();projection();},delay);
 }
 const FOLDER_PAUSE=1000;let projectionDue=0,projectionStarted=0;
+// The usage records and the Git display are shared by every window and written again at every look at them, by any
+// window or launch, nearly always with nothing new but the time of the look. That says nothing the panel shows, so it
+// redraws at most once in this long (what the panel words from an age still follows); a new value redraws as before.
+const TIMES_PAUSE=15000,SHARED_LOOK=/[\\/](?:usage|git-display)[\\/][^\\/]+\.json$/;
+const LOOK_TIMES=/"(?:observed|completed|fetched|attempted)_at":\s*[\d.eE+-]+/g,lookWords=new Map();
+function onlyTimes(file) {
+  if(!SHARED_LOOK.test(file))return false;
+  let words='';
+  try{if(fs.statSync(file).size<=65536)words=fs.readFileSync(file,'utf8').replace(LOOK_TIMES,'');}catch{}
+  const same=!!words&&lookWords.get(file)===words;
+  if(lookWords.size>=64)lookWords.clear();
+  lookWords.set(file,words);
+  return same;
+}
+// The memory store is one file for every project: an exchange between hosts writes it for ten seconds and more on end,
+// and every window redrew all the while. A new record may take its place on the panel within the same pause.
+const MEMORY_STORE=/[\\/]memory\.db(?:-wal)?$/;
+const unhurried=file=>MEMORY_STORE.test(file)||onlyTimes(file);
 // A folder is its device, inode and birth time: one made again at the same path is another
 // folder even when it is given the old inode number again.
 function folderIdentity(directory){try{const s=fs.statSync(directory);return [s.dev,s.ino,s.birthtimeMs].join(':');}catch{return '';}}
@@ -2523,16 +2544,27 @@ function folderIdentity(directory){try{const s=fs.statSync(directory);return [s.
 // made again, and redrawn for, at most once a second, the last change still drawn. A watch on a
 // file target keeps its own way: dropped at the failure, made again as a new watch at the next
 // projection.
+// Every path named is watched, in at most WATCH_FOLDERS folders: a watch costs a folder, not a file. (A limit on
+// the paths left out the last ones: a session with many messages names a pending row for each, and its questions and
+// route states stood after them.)
+const WATCH_FOLDERS=64;
 function observeFiles(paths) {
-  const wanted=new Map();let changed=false;
-  for(const target of (Array.isArray(paths)?paths:[]).slice(0,64)){
+  const wanted=new Map(),standing=new Map();let changed=false;
+  for(const target of Array.isArray(paths)?paths:[]){
     if(typeof target!=='string'||!path.isAbsolute(target)||target.length>4096)continue;
-    let directory=target.endsWith(path.sep)?target.slice(0,-1)||path.sep:path.dirname(target);
-    while(!fs.existsSync(directory)&&path.dirname(directory)!==directory)directory=path.dirname(directory);
-    if(!wanted.has(directory))wanted.set(directory,[]);wanted.get(directory).push(target);
+    const named=target.endsWith(path.sep)?target.slice(0,-1)||path.sep:path.dirname(target);
+    let directory=standing.get(named);
+    if(!directory){
+      for(directory=named;!fs.existsSync(directory)&&path.dirname(directory)!==directory;)directory=path.dirname(directory);
+      standing.set(named,directory);
+    }
+    if(!wanted.has(directory)){if(wanted.size>=WATCH_FOLDERS)continue;wanted.set(directory,new Set());}
+    wanted.get(directory).add(target);
   }
   for(const [directory,row] of watchers)if(!wanted.has(directory)){row.watch.close();watchers.delete(directory);changed=true;}
-  for(const [directory,targets] of wanted){
+  for(const [directory,paths] of wanted){
+    // A different order or a repeated path leaves the same read-before-watch gap.
+    const targets=[...paths].sort();
     const existing=watchers.get(directory),identity=folderIdentity(directory);
     const retried=!!existing?.failed&&existing.identity===identity&&JSON.stringify(existing.targets)===JSON.stringify(targets);
     if(existing&&(existing.failed||existing.identity!==identity)){existing.watch.close();watchers.delete(directory);}
@@ -2556,7 +2588,7 @@ function observeFiles(paths) {
         if(hits.length){
           // The native's own turn record is read at once; the rest waits for the projection.
           if(turnRecord&&(changed===turnRecord||!name))readTurnRecord();
-          queueProjection(!!name&&folder(hits));
+          queueProjection(!!name&&(folder(hits)||unhurried(changed)&&TIMES_PAUSE));
         }
       });
       // Only a folder watched whole stays as failed (its slow, once-a-second remake). A file target's
@@ -2603,7 +2635,7 @@ async function projection() {
     if(turnRecord)readTurnRecord();
     else noteTurn(['idle','working','blocked'].includes(data.native_turn)?data.native_turn:'',asked);
     // Close the read-before-watch gap once when the input set changes.
-    lastWatch=Array.isArray(data.watch)?data.watch.slice(0,64):[];
+    lastWatch=Array.isArray(data.watch)?data.watch:[];
     if(observeFiles([...lastWatch,...statusTargets]))projectionPending=true;
     refreshPopups(data.panel||{});
     observeStatus(data.panel||{});

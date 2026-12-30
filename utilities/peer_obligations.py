@@ -4184,8 +4184,9 @@ class ObligationStore:
                         if tools not in os.sys.path:
                             os.sys.path.insert(0, tools)
                         from fleet.collectors.steward import session_liveness
-                        if session_liveness(effective.get("harness"),
-                                            effective.get("session_id"), agents=()) != "ended":
+                        from peer_steward_native import letter_lifetime
+                        recipient = effective.get("harness"), effective.get("session_id")
+                        if letter_lifetime(message, *recipient, session_liveness(*recipient, agents=())) != "ended":
                             return record
                         import dispatch_seat_handover as handover
                         graph = handover.lineage_graph()
@@ -4481,7 +4482,9 @@ def _ensure_runner(root, *, service_current=None, use_remembered=False,
         process = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            # The runner is a shared service, not the starting worker's descendant: without its attempt tag.
+            # The runner is a shared service, not the starting worker's descendant: without its attempt tag,
+            # and not in its folder, which would stay in use after the worker ended.
+            cwd=str(state_root),
             close_fds=True, pass_fds=(fd,), start_new_session=True, env=governance_environment(child_env),
         )
         end_with_test(process)

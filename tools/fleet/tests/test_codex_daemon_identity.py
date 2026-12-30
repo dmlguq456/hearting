@@ -199,6 +199,57 @@ class CodexDaemonIdentityTest(unittest.TestCase):
             self.threads[ROOT] = (41301, "user")
             self.assertEqual(codex.process_for_thread(ROOT, env), (PID, "778899"))
 
+    def test_a_reopened_window_is_named_to_a_reader_that_read_before_it(self):
+        # The same thread from the window's side: whatever waits for that window to open keeps asking in one process.
+        env = {"CODEX_HOME": "/fake"}
+        with mock.patch.object(codex, "_tcp_listener_snapshot",
+                side_effect=lambda port, *args: self.listener if port == 41301 else (frozenset(), frozenset())):
+            for before in (41302, None):        # the closed window's port, or none: read before the TUI connected
+                with self.subTest(before=before):
+                    codex._DAEMON_ORIGINS.clear()
+                    self.threads[ROOT] = (before, "user")
+                    self.assertIsNone(codex._daemon_session_for_process(PID, env))
+                    self.threads[ROOT] = (41301, "user")
+                    self.assertEqual(codex._daemon_session_for_process(PID, env), ROOT)
+            # Codex still names the closed window (a turn runs): asked once more each time, never in a loop.
+            self.threads[ROOT] = (41302, "user")
+            codex._DAEMON_ORIGINS.clear()
+            for lists in (1, 2):                # a first reading is no held one
+                del self.client.calls[:]
+                self.assertIsNone(codex._daemon_session_for_process(PID, env))
+                self.assertEqual([m for m, _p in self.client.calls].count("thread/loaded/list"), lists)
+            # A window that is named is answered from the held reading, whatever another thread left behind.
+            self.threads.update({ROOT: (41301, "user"), SECOND: (41302, "user")})
+            codex._DAEMON_ORIGINS.clear()
+            codex._daemon_thread_origins(env)
+            del self.client.calls[:]
+            self.assertEqual(codex._daemon_session_for_process(PID, env), ROOT)
+            self.assertEqual([m for m, _p in self.client.calls], ["initialize", "thread/loaded/list"])
+
+    def test_a_running_threads_leftover_origin_is_told_from_every_doubt(self):
+        # A window reopened while its thread's turn runs: Codex 0.180 keeps naming the port of the
+        # window before it, which nobody holds, and names no thread for the new one.
+        env = {"CODEX_HOME": "/fake"}
+        gone, elsewhere = (frozenset(), frozenset()), (frozenset({"881133"}), frozenset({PID + 1}))
+        def listeners(port, *_args):
+            return {41301: self.listener, 41302: gone, 41303: elsewhere}.get(port)
+        for name, threads, expected in (
+                ("leftover", {ROOT: (41302, "user")}, True),
+                ("its subagent is named for this window", {ROOT: (41302, "user"), CHILD: (41301, "subagent")}, True),
+                ("no origin", {ROOT: (None, "user")}, True),
+                ("this window is named", {ROOT: (41301, "user")}, False),
+                ("another window holds it", {ROOT: (41303, "user")}, False),
+                ("this window shows another thread", {ROOT: (41302, "user"), SECOND: (41301, "user")}, False),
+                ("the port could not be read", {ROOT: (41304, "user")}, False),
+                ("a subagent's thread", {ROOT: (41302, "subagent")}, False),
+                ("not loaded", {SECOND: (41302, "user")}, False)):
+            with self.subTest(name), mock.patch.object(codex, "_tcp_listener_snapshot", side_effect=listeners):
+                self.threads.clear()
+                self.threads.update(threads)
+                self.assertIs(codex.thread_unclaimed(ROOT, PID, env), expected)
+        with mock.patch.object(codex, "_daemon_thread_origins", return_value=None):
+            self.assertIs(codex.thread_unclaimed(ROOT, PID, env), False)
+
     def test_thread_to_process_does_not_read_again_for_an_unloaded_thread(self):
         env = {"CODEX_HOME": "/fake"}
         self.assertIsNone(codex.process_for_thread(SECOND, env))
@@ -576,6 +627,43 @@ class KnownListenerOwnerTest(unittest.TestCase):
             self.assertIsNone(codex._daemon_session_for_process(self.pid, self.env, fresh=True))
         self.assertEqual(self.thread_owner(), self.identity)
         self.assertEqual(self.walk.call_count, 3)
+
+    def test_one_display_reading_shares_two_walks_and_the_next_one_looks_again(self):
+        def panes():
+            """What each pane's reading asks, several times over, fresh and not."""
+            return {codex._daemon_session_for_process(self.pid, self.env, fresh=fresh) for fresh in (True, False, True)} | {
+                self.thread_owner(fresh=fresh) and ROOT for fresh in (True, False, True)}
+        with codex.display_ownership_scope():
+            self.assertEqual(panes(), {ROOT})
+        self.assertEqual(self.walk.call_count, 2)                        # one first look, one later look
+        child = self.inherit_listener()
+        self.listener.close()                                            # the thread moved to another process
+        with codex.display_ownership_scope():
+            self.assertIsNone(codex._daemon_session_for_process(self.pid, self.env, fresh=True))
+            self.assertEqual(self.thread_owner(fresh=True)[0], child.pid)
+        self.assertEqual(self.walk.call_count, 4)
+        self.assertEqual(self.thread_owner(fresh=True)[0], child.pid)    # outside, each check looks for itself
+        self.assertEqual(self.walk.call_count, 6)
+
+    def test_a_display_reading_sees_the_thread_a_pane_moved_on_to(self):
+        with codex.display_ownership_scope():
+            self.assertEqual(codex._daemon_session_for_process(self.pid, self.env, fresh=True), ROOT)
+            moved = "01a00000-0000-7000-8000-000000000001"
+            with mock.patch.object(codex, "_daemon_thread_origins", return_value={moved: (self.port, "user")}):
+                self.assertEqual(codex._daemon_session_for_process(self.pid, self.env, fresh=True), moved)
+        self.assertEqual(self.walk.call_count, 2)                        # which thread it is is asked every time
+
+    def test_an_unreadable_look_is_not_shared_with_the_next_pane(self):
+        with codex.display_ownership_scope():
+            with mock.patch.object(codex, "_proc_net_tcp_rows_read", return_value=None):
+                self.assertIsNone(self.thread_owner(fresh=True))
+            self.assertEqual(self.thread_owner(fresh=True), self.identity)
+
+    def test_the_pane_reader_loaded_under_the_other_package_name_shares_the_same_looks(self):
+        import runtime_observation
+        with codex.display_ownership_scope():
+            self.assertIsNotNone(runtime_observation.DISPLAY_OWNERSHIP.get())
+        self.assertIsNone(runtime_observation.DISPLAY_OWNERSHIP.get())
 
     def assert_rejects_sharing_during_recheck(self, lookup):
         def share_before_recheck(_origins):

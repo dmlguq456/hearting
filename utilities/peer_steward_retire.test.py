@@ -1931,6 +1931,35 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual(duty["state"], "cancelled")     # nor does it close by itself later
                 self.assertRegex(duty["observation"]["reason"], "^retire-declined-background-work .*local monitor")
 
+    def test_a_window_that_goes_to_another_server_keeps_who_supervises_whom(self):
+        import session_move
+        message, root = peer_steward.peer_message, peer_steward._watch_root()
+        root.mkdir(parents=True, exist_ok=True)
+        path = message.steward_marker_path("codex", "old-sid")
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        def watch(watch_id, steward, agent):
+            path = peer_steward._watch_paths(watch_id, root).arm
+            path.write_text(json.dumps({
+                "schema_version": 1, "watch_id": watch_id, "target": agent["session_id"], "server": "default", "armed_ts": "then",
+                "agent": agent, "foreground_identity": {"pid": 4242, "start": "800"}, "watcher": {}, "refs": [], "until": ["idle"],
+                "steward": {"harness": "codex", "session_id": steward}}))
+
+        for moves, target_ended in ((True, "session-ended"), (False, "completed-retire")):
+            with self.subTest(moves=moves), mock.patch.object(session_move, "left", return_value=moves):
+                path.write_text(json.dumps({
+                    "schema_version": 2, "harness": "codex", "session_id": "old-sid", "generation": "1" * 32, "seat_key": "ab" * 8, "targets": {
+                        "child": {"harness": "codex", "session_id": "child", "source": "watch", "ts": "2026-12-30T00:00:00Z"}}}))
+                for old in root.glob("w-*"):
+                    old.unlink()
+                watch("w-of-it", "another", {"harness": "codex", "session_id": "old-sid", "name": "old", "pane": "w1:pOld"})
+                watch("w-by-it", "old-sid", {"harness": "codex", "session_id": "child", "name": "child", "pane": "w1:pChild"})
+                rc, line = self.retire(_RetireWorld())
+                self.assertIn("retired=true", line)
+                self.assertEqual(path.exists(), moves)
+                self.assertEqual([json.loads(peer_steward._watch_paths(name, root).receipt.read_text())["reason"]
+                                  for name in ("w-of-it", "w-by-it")], [target_ended, "steward-exited"])
+
     def host_retire(self, world, answer):
         """Retire with a shell seat whose host answers `retire-keys` with `answer`."""
         import session_shell
@@ -2936,9 +2965,8 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
 
     def test_retire_result_is_worded_in_the_language_and_names_a_nameless_window_by_pane(self):
         for language, expected in (
-                ("en", "[retire] w1:pOld normal-exit handover=1 — the retire you booked has completed; "
-                       "continue with the successor seat."),
-                ("ko", "[retire] w1:pOld normal-exit handover=1 — 예약하신 은퇴가 끝났습니다. 후임 자리에서 이어서 진행하세요.")):
+                ("en", "The window ‘w1:pOld’ was closed. This window took over from it."),
+                ("ko", "「w1:pOld」 창을 닫았습니다. 이 창이 이어받았습니다.")):
             with self.subTest(language), tempfile.TemporaryDirectory() as root, \
                  mock.patch.dict(os.environ, {"XDG_STATE_HOME": root, "FLEET_NOW_LANG": language}):
                 store, duty = self.booking(predecessor="opencode", successor="claude")
@@ -2958,7 +2986,55 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
             store, duty = self.booking(predecessor="opencode", successor="claude")
             requester = peer_steward._retire_result_requester(duty, duty["intent"]["identity"])
             peer_steward._retain_retire_result(requester, {"id": duty["id"], "intent": {}}, None)
-            self.assertTrue(self._retire_pending_rows(duty["id"])[0]["text"].startswith("[retire] - normal-exit"))
+            self.assertEqual(self._retire_pending_rows(duty["id"])[0]["text"].splitlines()[0], "The window ‘-’ was closed.")
+
+    def test_the_close_result_names_who_took_over_only_when_someone_did(self):
+        """12-30: 「은퇴가 끝났습니다. 후임 자리에서 이어서 진행하세요」 came for a window nobody took over from."""
+        message = peer_steward.peer_message
+        said = {
+            "ko": {"normal-exit": "「정리 창」 창을 닫았습니다.", "target-already-gone": "「정리 창」 창은 이미 끝나 있었습니다. 따로 닫을 것이 없습니다.",
+                   "held": "「정리 창」 창은 아직 열려 있습니다.", "here": " 이 창이 이어받았습니다.", "other": " [d7] 창이 이어받았습니다."},
+            "en": {"normal-exit": "The window ‘정리 창’ was closed.", "target-already-gone":
+                   "The window ‘정리 창’ had already ended, so there was nothing left to close.",
+                   "held": "The window ‘정리 창’ is still open.", "here": " This window took over from it.", "other": " [d7] took over from it."}}
+        requester = {"harness": "claude", "session_id": "asker-sid", "pane": "w1:pNew"}
+        heirs = {"here": {"harness": "claude", "session_id": "asker-sid"}, "other": {"harness": "codex", "session_id": "heir-sid"}}
+        tools = str(Path(peer_steward.__file__).resolve().parents[1] / "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        from fleet import session_tags
+        number = itertools.count()
+        for language, words in said.items():
+            for outcome in ("normal-exit", "target-already-gone", "held"):
+                for handover, accepted, who in ((None, None, ""), ("none", None, ""), ("skipped:successor-unverified", None, ""),
+                                                ("error", None, ""), ("2", None, "here"), ("0", None, "here"), (None, "here", "here"),
+                                                ("none", "other", "other"), ("2", "other", "other")):
+                    with self.subTest(language=language, outcome=outcome, handover=handover, accepted=accepted), \
+                         mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}), \
+                         mock.patch.object(session_tags, "assigned_tag", side_effect=lambda h, s: "d7" if s == "heir-sid" else None), \
+                         mock.patch.object(message, "pending_delivery_recipient", side_effect=lambda row, **_k: row["to"]):
+                        read = message._read_pending
+                        card = {"to": heirs[accepted], "acceptance": {"read_and_accepted": True}} if accepted else None
+                        duty = {"id": f"retire-words-{next(number)}", "intent": {"identity": {"pane": "w1:pOld"}, **({"handoff_ref": "card"} if card else {})}}
+                        with mock.patch.object(message, "_read_pending", side_effect=lambda ref, **k: card if ref == "card" else read(ref, **k)):
+                            self.assertTrue(peer_steward._retain_retire_result(requester, duty, "정리 창", handover, outcome=outcome))
+                        path, = [path for path in message._pending_dir().glob("*.json")
+                                 if duty["id"] in str(read(path.stem)["refs"]).replace("'", ":").split(":")]
+                        row = read(path.stem)
+                        text = row["text"].splitlines()[0]
+                        if outcome == "held":
+                            self.assertTrue(text.startswith(words["held"]), text)
+                        else:
+                            self.assertEqual(text, words[outcome] + (words[who] if who else ""))
+                        self.assertNotRegex(text, r"normal-exit|target-already-gone|은퇴|\[retire\]|handover|retire|후임")
+                        # A row an earlier release worded is the same result: it is sent on, never told a second time.
+                        before = path.read_bytes()
+                        with mock.patch.object(message, "prepare_peer_message") as again, \
+                             mock.patch.object(message, "_read_pending", side_effect=lambda ref, **k: card if ref == "card" else {
+                                 **read(ref, **k), "text": "[retire] 정리 창 normal-exit — 예약하신 은퇴가 끝났습니다."}):
+                            self.assertTrue(peer_steward._retain_retire_result(requester, duty, "정리 창", handover, outcome=outcome))
+                        again.assert_not_called()
+                        self.assertEqual(path.read_bytes(), before)
 
     def test_booked_retire_result_announced_once_when_completion_reprocessed(self):
         store, duty = self.booking(predecessor="opencode", successor="claude")

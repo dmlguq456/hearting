@@ -643,7 +643,7 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                                         "typed-close", detail="dead-invalid-envelope")
         if terminal.get("review_verdict_conflict"):
             return ContinuationDecision(False, "evidence", "evidence-review-verdict-conflict:" +
-                                        str(terminal["review_verdict_conflict"]), "inspect-recovery", detail="dead-invalid-envelope")
+                                        str(terminal["review_verdict_conflict"]), "typed-close", detail="dead-invalid-envelope")
         return ContinuationDecision(True, "pass")
     if action == "terminal-result":
         reason = facts.get("reason", "")
@@ -2500,12 +2500,13 @@ def require_recovery_grant_addresses(candidate, history, *, route, access=None):
     original = old_permissions.get("execution_access") or {}
     network_allowed = (original.get("network") in {"enforced", "granted-unenforced"}
                        or old_permissions.get("nested_headless_network") is True)
+    owner_network = False
     if candidate.get("harness") == "codex":
         from dispatch_contract import codex_standard_owner_network_enabled
         selected = candidate.get("resolved") or {}
-        # This is the normal standard+ owner's existing dispatch support grant.
-        # Its intensity/depth are already bound to the approved work above.
-        network_allowed = network_allowed or codex_standard_owner_network_enabled(
+        # Every Codex owner's launch carries this grant, whatever its access request says.
+        # Its depth and worker type are already bound to the approved work above.
+        owner_network = codex_standard_owner_network_enabled(
             dispatch_depth=int(selected.get("dispatch_depth") or 0),
             worker_type=selected.get("worker_type", ""),
             intensity=selected.get("intensity", ""), sandbox=selected.get("sandbox", ""))
@@ -2569,7 +2570,7 @@ def require_recovery_grant_addresses(candidate, history, *, route, access=None):
             and grant.get("request_sha256") != original["request_sha256"]):
         raise _contract_error("replacement-input-tuple-mismatch", "execution_access" + _moved_root_note(history))
     if (grant.get("network") in {"enforced", "granted-unenforced"}
-            or applied.get("nested_headless_network") is True) and not network_allowed:
+            or applied.get("nested_headless_network") is True) and not (network_allowed or owner_network):
         raise _contract_error("replacement-input-tuple-mismatch", "execution_access")
     for key in ("writable_roots", "additional_writable_roots", "absorbed_writable_roots"):
         for value in grant.get(key, []):

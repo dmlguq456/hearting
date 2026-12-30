@@ -138,30 +138,7 @@ class QueueDeliveryTest(unittest.TestCase):
                          separators=(",", ":"), ensure_ascii=False) + "\nfollow up\n" +
                          recipient.receipt_marker(record, THREAD))
 
-    def test_native_completion_bodies_accepts_every_match_variant(self):
-        # The match variants grow whenever a shipped wording changes; every one of them (current
-        # first) must stay a candidate body instead of failing an exact-count unpack.
-        import dispatch_pending_delivery as pending
-
-        record = {
-            "delivery_id": "delivery-variants-test", "recipient_kind": "codex-native-queue",
-            "recipient_digest": pending.recipient_digest(THREAD), "attempt_ids": ["att-one"],
-            "receipt": {"kind": "completion", "children": []}, "receipt_digest": "0" * 64,
-            "row_revisions": {}, "session_generation": "", "session_generation_supported": "0",
-        }
-        record["receipt_digest"] = pending._canonical_receipt_digest(record["receipt"])
-        followups = ("current follow-up", "legacy follow-up", "unanswered follow-up",
-                     "Provider failure for att-one was cyberPolicy.\n"
-                     "Retrying with the same harness and model is likely to return the same refusal.")
-        bodies = QUEUE.native_completion_bodies(THREAD, [record], record["receipt"], followups)
-        for followup in followups:
-            self.assertIn(QUEUE.native_completion_body(THREAD, [record], record["receipt"], followup),
-                          bodies)
-        self.assertEqual(bodies[0],
-                         QUEUE.native_completion_body(THREAD, [record], record["receipt"], followups[0]))
-        self.assertEqual(QUEUE.native_completion_bodies(THREAD, [record], record["receipt"], ()), [])
-
-    def test_producer_variants_match_pre_refactor_byte_formulas(self):
+    def test_producer_matches_pre_refactor_byte_formulas(self):
         import dispatch_pending_delivery as pending
         import dispatch_recipient_receipt as recipient
         import dispatch_session_sweep as sweep
@@ -230,50 +207,6 @@ class QueueDeliveryTest(unittest.TestCase):
             THREAD, [row["delivery_id"] for row in records], batch=True), expected_batch_id)
         self.assertEqual(QUEUE.native_batch_unit_body(Path("/tmp"), THREAD, records),
                          expected_batch_body)
-
-        old_followup = (
-            "The requested work is complete, including its declared stages and runtime workflow/route/cycle settlement. "
-            "Continue and complete the original user task itself, preserving every explicit content and output-format "
-            "requirement from that request; this receipt supplements the task and does not replace it with a receipt-only response. "
-            "Read the exact result and perform the already approved parent review/follow-through in this turn, "
-            "or run its existing registered continuation. On the first user-facing close, explain what changed and why, "
-            "the observed before/after, checks actually run (including reused, skipped, and unrun checks), applicable "
-            "commit/PR/deployment/serving state, and limits or remaining work. Do not invent deployment or operating "
-            "results. Receipt, queue consumption and ACK are not execution. No harvest, route restart, or manual "
-            "finalization is required. An automatic repeat of this exact result or a cleanup-only notice after the "
-            "follow-through is handled does not call for the same action or a new user ACK; preserve a new failure, "
-            "conflict, unfinished work, or direct user question."
-        )
-        current_followup = "Original request/format apply.\nContinue with the original request."
-        prior_followup = old_followup + "\nContinue with the original request."
-        singleton = own_records[:1]
-        expected_prior_body = (
-            "AGENT_HARNESS_COMPLETION_V1\n" +
-            json.dumps(own_receipt, sort_keys=True, separators=(",", ":"),
-                       ensure_ascii=False) + "\n" + prior_followup + "\n" +
-            recipient.receipt_marker(singleton[0], THREAD)
-        )
-        self.assertEqual(QUEUE.prior_followup_text(current_followup), prior_followup)
-        # A queue item v4.32.4 wrote carries its own first line; the current one maps back to it.
-        import dispatch_completion_join as JOIN
-        for has_summary, rest in ((True, "\n[완료 요약] x · route rt-x"), (False, "")):
-            self.assertEqual(QUEUE.prior_followup_text(JOIN.RUNTIME_V1_FOLLOWUP_PREFIXES[has_summary] + rest),
-                             JOIN.SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES[has_summary] + rest)
-        self.assertTrue(JOIN.SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES[True].startswith(
-            "Original request/format apply. Review the result and continue approved work"))
-        # PG-35: an open-row line from the previous release named the Codex wrapper.
-        import dispatch_completion_join as JOIN
-        harvest = JOIN.completion_harvest_command("att-q", "complete-open", jobs="/j/jobs.log")
-        bookkeeping = "Completion bookkeeping for the listed attempts:\n" + harvest + "\ntail"
-        self.assertEqual(QUEUE.prior_followup_text(bookkeeping),
-                         "Completion bookkeeping for the listed attempts:\n"
-                         f"{JOIN.ROOT / 'adapters/codex/bin/preflight.sh'} harvest --jobs /j/jobs.log "
-                         "--attempt-id att-q --status open --mark-done\ntail")
-        self.assertIsNone(QUEUE.prior_followup_text("Completion bookkeeping for the listed attempts:\n"
-                                                    "(no harvest command; advance the route)"))
-        self.assertEqual(QUEUE.native_completion_body(
-            THREAD, singleton, own_receipt,
-            QUEUE.prior_followup_text(current_followup)), expected_prior_body)
 
     def test_absolute_deadline_covers_connect_upgrade_and_initialize(self):
         now = [50.0]
@@ -1164,6 +1097,19 @@ class NativePeerObservationTest(unittest.TestCase):
         self.assertEqual(QUEUE.received_texts(endpoint, THREAD, "delivery-" + "b" * 64, labelled=True), [])
         self.assertIn("a peer who quotes " + name, QUEUE.received_texts(endpoint, THREAD, name))
 
+    def test_a_message_whose_turn_failed_is_there_and_was_not_answered(self):
+        name = "delivery-" + "a" * 64
+        entries = [self.entry("turn-1", "item-1", 1, "delivery-peer-1", message="once " + name),
+                   self.entry("turn-1", "item-2", 2, "delivery-peer-2", message="again " + name),
+                   self.entry("turn-2", "item-3", 3, "delivery-peer-3", message="again " + name)]
+        _home, endpoint, _state, history, _rollout = native_fixture(self.root, entries=entries, projected_ordinal=10)
+        self.assertEqual(QUEUE.unanswered_texts(endpoint, THREAD, name), [])
+        with sqlite3.connect(history) as db:
+            db.execute("UPDATE thread_turns SET status = 'failed' WHERE turn_id = 'turn-1'")
+        self.assertEqual(QUEUE.unanswered_texts(endpoint, THREAD, name), ["once " + name])
+        self.assertEqual(len(QUEUE.received_texts(endpoint, THREAD, name)), 3)
+        self.assertEqual(QUEUE.unanswered_texts(endpoint.with_name("nothing-here"), THREAD, name), [])
+
     def test_only_a_group_with_nobody_else_in_it_is_the_users_own(self):
         import grp
         import pwd
@@ -1244,6 +1190,81 @@ class NativePeerObservationTest(unittest.TestCase):
                                                 "queue-peer-history-conflict"):
                         self.send(endpoint)
                     rpc.assert_not_called()
+
+    MARKERS = tuple(f"HEARTING_RECEIPT_V1 delivery-{letter * 32} {letter * 64}" for letter in "ab")
+
+    def test_a_notice_is_known_by_its_markers_and_a_peer_message_by_its_text(self):
+        first, second = self.MARKERS
+        both = f"Any wording.\n{first}\n- the next one\n{second}\nWhat to do."
+        cases = (  # (the text the client id holds, what is asked for, whether it is that message)
+            (both, self.MARKERS, True), (both, (second,), True),
+            (f"Any wording.\n{first}", self.MARKERS, False),
+            (both.replace(second, second[:-1] + "c"), self.MARKERS, False),
+            (both.replace(second, "> " + second), self.MARKERS, False),
+            ("Any wording.", (), False),
+            (both, both, True), (both, "Other words.\n" + "\n".join(self.MARKERS), False),
+        )
+        for index, (text, asked, same) in enumerate(cases):
+            with self.subTest(index=index):
+                _home, endpoint, *_ = native_fixture(
+                    self.root / str(index), entries=[self.entry("turn-1", "item-1", 1, CLIENT_ID, message=text)],
+                    turn_ids=["turn-1"], projected_ordinal=10)
+                seen = QUEUE._observe_peer_message(endpoint, THREAD, CLIENT_ID, timeout=1, expected_message=asked)
+                self.assertEqual((seen.status, seen.reason),
+                                 ("matched", None) if same else ("conflict", "candidate-content-conflict"))
+
+    def test_a_worded_differently_notice_is_not_added_beside_the_one_there(self):
+        waiting = "The wording it went out in.\n" + "\n".join(self.MARKERS)
+
+        def send(endpoint, queued, markers):
+            with mock.patch.object(QUEUE, "list_queue", return_value=queued), \
+                 mock.patch.object(QUEUE, "_rpc", return_value={"queuedSubmission": ITEM}) as rpc:
+                result = QUEUE.send_at_least_once(
+                    endpoint, thread_id=THREAD, client_message_id=CLIENT_ID, allow_restart=False,
+                    message="Its wording now.\n" + "\n".join(self.MARKERS), markers=markers, timeout=3,
+                    retry_ambiguous=False, require_message_match=True)
+            return result, rpc
+        _home, endpoint, *_ = native_fixture(self.root / "waiting", projected_ordinal=10)
+        item = dict(ITEM, input=[{"type": "text", "text": waiting}])
+        result, rpc = send(endpoint, [item], self.MARKERS)
+        self.assertEqual((result["status"], result["already_pending"], result["queued_submission_id"]), ("queued", True, ITEM_ID))
+        rpc.assert_not_called()
+        for markers in ((), (self.MARKERS[0], self.MARKERS[1][:-1] + "c")):
+            with self.subTest(markers=markers), self.assertRaisesRegex(QUEUE.QueueDeliveryError, "queue-peer-pending-mismatch"):
+                send(endpoint, [item], markers)
+        _home, endpoint, *_ = native_fixture(
+            self.root / "read", entries=[self.entry("turn-1", "item-1", 1, CLIENT_ID, message=waiting)],
+            turn_ids=["turn-1"], projected_ordinal=10)
+        result, rpc = send(endpoint, [], self.MARKERS)
+        self.assertEqual((result["status"], result["turn_id"]), ("consumed", "turn-1"))
+        rpc.assert_not_called()
+
+    def test_an_interrupted_thread_is_started_only_on_text_hearting_wrote(self):
+        marker = self.MARKERS[0]
+        now, earlier = f"Its wording now.\n{marker}", f"An earlier wording.\n{marker}"
+        edited = f"Its wording now.\nPlease also summarize what remains.\n{marker}"
+        _home, endpoint, *_ = native_fixture(self.root, projected_ordinal=10)
+        for text, last, starts in ((now, "interrupted", True), (earlier, "interrupted", True),
+                                   (edited, "interrupted", False), (edited, "completed", False), (now, "completed", False)):
+            calls = []
+
+            def rpc(_path, method, params, **_kwargs):
+                calls.append(method)
+                return {"thread/queue/list": {"data": [dict(ITEM, input=[{"type": "text", "text": text}])]},
+                        "thread/turns/list": {"data": [{"id": "turn-1", "status": last}]},
+                        "thread/queue/start": {"turn": {"id": "turn-2"}}}[method]
+
+            with self.subTest(text=text.split("\n")[:2], last=last), mock.patch.object(QUEUE, "_rpc", side_effect=rpc):
+                ours = lambda waiting: waiting[0]["text"] in (now, earlier)
+                result = QUEUE.send_at_least_once(
+                    endpoint, thread_id=THREAD, client_message_id=CLIENT_ID, message=now, markers=(marker,),
+                    own_text=ours, timeout=3, retry_ambiguous=False, require_message_match=True)
+                self.assertEqual((result["status"], result["already_pending"], result["started_after_interrupt"]),
+                                 ("queued", True, starts))
+                polled = QUEUE.poll_owned_item(endpoint, thread_id=THREAD, client_message_id=CLIENT_ID, own_text=ours)
+                self.assertEqual((polled["pending"], polled["started"]), (True, starts))
+                self.assertEqual(calls.count("thread/queue/start"), 2 * starts)
+                self.assertNotIn("thread/queue/add", calls)
 
     def test_sqlite_json5_candidate_that_python_cannot_decode_is_unknown(self):
         json5 = ("{type: 'userMessage', clientId: '" + CLIENT_ID

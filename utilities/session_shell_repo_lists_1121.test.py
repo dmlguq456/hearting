@@ -643,7 +643,9 @@ console.log(JSON.stringify({closed,open:v.fellBack,stands:v.sel===key,folded:[..
         self.assertNotIn("list", answer)
         # (11-26, scheme A) the answer is the board: the head and one short row per item, newest first; a document with no `kind:` line is all TBD
         board = answer["board"]
-        self.assertEqual((board["title"], board["updated"], board["total"], board["sent"], board["cut"]), ("시험용 백로그", "updated 11-21 11:02", 4, 4, False))
+        # (a date of another year carries its year)
+        stamp = "11-21 11:02" if time.localtime().tm_year == 2026 else "2026-11-21 11:02"
+        self.assertEqual((board["title"], board["updated"], board["total"], board["sent"], board["cut"]), ("시험용 백로그", "updated " + stamp, 4, 4, False))
         self.assertEqual(board["counts"], {"fix": 0, "task": 0, "note": 0, "tbd": 4, "discuss": 0, "ready": 0, "waiting": 0})
         self.assertEqual(board["campaigns"], ["2026-11-02_some-campaign", "2026-10-01_other-campaign", "Unassigned"])
         self.assertEqual([row[1:] for row in board["items"]], [["", "2026-11-20", "", "", "일 하나", 0], ["", "", "", "", "일 둘", 0],

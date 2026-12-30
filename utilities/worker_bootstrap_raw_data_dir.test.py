@@ -344,7 +344,7 @@ class RawDataDirCandidateTest(unittest.TestCase):
                     "- runtime_dir: /p/.agent_runtime\n"
                     "- Put environments, caches, external checkouts kept for later work, checkpoints, raw results "
                     f"under runtime_dir (no raw_data_dir{why}); {SCRATCH}; keep reports and provenance in artifacts.\n"
-                    "- Resolve relative artifact paths beneath artifact_output_dir.\n")
+                    "- Resolve relative artifact paths beneath artifact_output_dir; write links inside a document relative to that document.\n")
         base = {"AGENT_ARTIFACT_CYCLE_ID": "cyc_x", "AGENT_ARTIFACT_OUTPUT_DIR": "/a/artifacts",
                 "AGENT_RUNTIME_DIR": "/p/.agent_runtime"}
         for extra in ({}, {"AGENT_RAW_DATA_DIR": ""}, {"AGENT_RAW_DATA_DIR": "/p/.agent_runtime"}):

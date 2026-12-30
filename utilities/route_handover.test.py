@@ -628,6 +628,44 @@ class Cases:
         self.assertEqual(correct(B)[0], 0)
         self.assertEqual(sent, [A, C, B])
 
+    def test_a_letter_to_a_handed_routes_owner_is_taken_from_its_holder_only(self):
+        """`prompt` to the running owner's session asks the same judgment `correct` does, and keeps nothing it refuses."""
+        import dispatch_owner_input
+        from dispatch_contract import hold_supervisor_lease, supervisor_lease_path
+        lease = supervisor_lease_path(self.jobs, "att-letter")
+        meta = self.team("letter", launch_claimed="1", launch_started="1", transport="headless",
+                         execution_surface="registered-headless", fallback_hop="same-harness-headless",
+                         completion_delivery="app-server-supervised" if self.harness == "codex" else
+                                             "session-resume-supervised",
+                         supervisor_lease="flock-v1", supervisor_lease_nonce="d" * 64, supervisor_lease_file=str(lease))
+        owner = "ses_owner999"
+        self.sessions[owner] = self.harness
+
+        def prompt(sid):
+            self.caller, out, err = sid, io.StringIO(), io.StringIO()
+            with self.acting(sid), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = peer_steward.main(["prompt", self.harness + ":" + owner, "one more thing from " + sid])
+            return code, out.getvalue().strip(), err.getvalue().strip()
+
+        def kept():
+            value = dispatch_owner_input.correction_receipt(dispatch_owner_input._path(self.jobs, meta["attempt_id"]))
+            return [item["text"].split("\n")[0] for item in value["requests"]]
+        with hold_supervisor_lease(self.jobs, meta["attempt_id"], lease):
+            dispatch_owner_input.OwnerInput(self.jobs, meta["attempt_id"], owner, self.harness + "-next-turn", lambda _e: None)
+            self.assertEqual((prompt(A)[0], prompt(C)[0]), (0, 0), "an unhanded route takes a relayed text")
+            self.assertEqual(self.hand(B, "rt-letter")[0], 0)
+            waiting = sorted(peer_message._pending_dir().glob("*.json"))
+            for sid in (A, C):
+                code, line, said = prompt(sid)
+                self.assertEqual(code, 5, line)
+                self.assertRegex(line, "^prompted=false .*reason=work-parent-recovery-required holder=%s:%s$" % (
+                    self.harness, B))
+                self.assertIn("not sent, and nothing is kept", said)
+                self.assertIn("Its work belongs to %s:%s" % (self.harness, B), said)
+            self.assertEqual(prompt(B)[0], 0)
+            self.assertEqual(kept(), ["one more thing from " + sid for sid in (A, C, B)])
+            self.assertEqual(sorted(peer_message._pending_dir().glob("*.json")), waiting, "no letter lies there for good")
+
     def test_a_unit_routes_leg_moves_like_any_other_job(self):
         doc, _ = self.route("unit")
         meta = self.row("att-unit", "rt-unit", doc=doc, worker="support", node="unit", capability="unit")
@@ -1545,16 +1583,16 @@ class Native:
             return {"deleted": len(kept) < len(waiting)}
         return {"data": []}
 
-    def codex_reads(self, sid, *, hook=False):
+    def codex_reads(self, sid, *, hook=False, status="inProgress"):
         """The thread goes idle and takes what its queue holds, each into its history. ``hook``: the prompt hook runs
-        for that turn, as it does in Codex; without it, nothing has acknowledged the item yet."""
+        for that turn, as it does in Codex; without it, nothing has acknowledged the item yet. ``status``: the turn's."""
         items = self.queue.pop(sid, [])
         for item in items:
             self.turns += 1
             message = {"type": "userMessage", "clientId": item["clientUserMessageId"],
                        "content": [{"type": "text", "text": item["input"][0]["text"], "text_elements": []}]}
             with sqlite3.connect(self.history) as db:
-                db.execute("INSERT INTO thread_turns VALUES (?, ?, 'inProgress')", (sid, "turn-%d" % self.turns))
+                db.execute("INSERT INTO thread_turns VALUES (?, ?, ?)", (sid, "turn-%d" % self.turns, status))
                 db.execute("INSERT INTO thread_items VALUES (?, ?, ?, ?, 'userMessage', ?)",
                            (sid, "turn-%d" % self.turns, "item-%d" % self.turns, json.dumps(message), self.turns))
         if items and hook:

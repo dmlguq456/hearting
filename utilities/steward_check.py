@@ -546,15 +546,6 @@ def _release_if_window_closed(duty, store, harness: str, session_id: str, now: f
         return False
 
 
-def _human_wait_open(harness: str, session_id: str, now: float) -> bool:
-    try:
-        import human_wait_state
-        return any(holder == (harness, session_id) and not signal.get("stale")
-                   for signal, holder in human_wait_state.signals_with_holders(now=now))
-    except Exception:  # noqa: BLE001 - unreadable signals never block a check
-        return False
-
-
 def _holder_cwd(harness: str, session_id: str):
     """The holder's own single cwd from the collector's session rows, or None."""
     collector = _collector()
@@ -1663,7 +1654,6 @@ def _retire(duty: dict, store, reason: str, *, successor=None, now: float | None
     store.update(duty["id"], state="complete", cleanup="complete",
                  observation={**observation, "phase": "retired", "reason": reason})
     _THROTTLE.pop((duty["id"], "notified"), None)
-    _THROTTLE.pop((duty["id"], "deferred"), None)
     if delivery_id:
         _retire_notice(session_id, delivery_id, duty["id"])
 
@@ -1769,15 +1759,6 @@ def _due_pass(duty, store, observation, harness, session_id, now) -> None:
     if _session_liveness(harness, session_id) == "ended":
         _retire(duty, store, "session-ended", now=now)
         return
-    deferred_at = _THROTTLE.get((duty["id"], "deferred"))
-    if deferred_at is not None and 0 <= now - deferred_at < NOTIFIED_RECHECK_SECONDS:
-        return
-    if _human_wait_open(harness, session_id, now):
-        _THROTTLE[(duty["id"], "deferred")] = now
-        if observation.get("reason") != "human-wait-deferred":
-            store.update(duty["id"], observation={**observation, "reason": "human-wait-deferred"})
-        return
-    _THROTTLE.pop((duty["id"], "deferred"), None)
     # Complete anchored `start` entries before the flag question: an id-less
     # entry alone would otherwise read as no-targets and skip this pass.
     collector = _collector()

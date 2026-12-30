@@ -113,6 +113,18 @@ def original_work_request(text: str) -> str:
     return text or ""
 
 
+def request_subject(text: str) -> str:
+    """The original request's first line as a title: its heading marks and its label (``Intent:``) left out."""
+    for line in original_work_request(text).splitlines():
+        line = re.sub(r"^#{1,6}\s+", "", line.strip())
+        labelled = _HEADER.match(line)
+        if labelled and _label(labelled["label"]):
+            line = (labelled["value"] or "").replace("**", "").strip()
+        if line:
+            return line
+    return ""
+
+
 # How far into a prompt file the header may start: a title or the person's
 # words can precede it, but a label block buried in the body is not a header.
 _HEADER_SEARCH_LINES = 40
@@ -575,6 +587,7 @@ def unconfirmed_start_notice(route, started, jobs, *, writes_source, t=None):
     if not intent:
         return "", {}
     from capability_route_base import atomic_write
+    from route_plan import is_framed_route
     from work_start import _close_command
     t = t or ui_translator()
     folder = started.get("worktree") or {}
@@ -589,8 +602,12 @@ def unconfirmed_start_notice(route, started, jobs, *, writes_source, t=None):
         if git_topology(route["cwd"]) == "primary":
             suffix = " " + t("route.unconfirmed.in_place")
     line = t("route.unconfirmed.start", intent=intent, suffix=suffix)
+    # "Stop" means everything this start set going, a detached run it launched included. A framed
+    # route launches none, and a plain close leaves its stopped legs to a later `start`.
+    everything = () if is_framed_route(route) else ("--stop-resources",)
     guidance = {"close_command": started.get("close_command") or _close_command(
-                    started["route_file"], jobs, "--summary", "Stopped by the user after the start notice."),
+                    started["route_file"], jobs, *everything,
+                    "--summary", "Stopped by the user after the start notice."),
                 "stop_instruction": t("route.unconfirmed.stop")}
     if not record:
         record = {"schema": RECORD_SCHEMA, "route_id": route["route_id"], "original": _task_quotation(route),

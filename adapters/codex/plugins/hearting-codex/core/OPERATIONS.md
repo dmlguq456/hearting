@@ -2159,10 +2159,13 @@ as the runtime join and reconcile, preserving their committed result,
 completion marker, and delivery evidence.
 
 Resource runs are preserved by default, including when they share an agent
-process group. Close returns their exact IDs and states; the existing resource
+process group. Close returns their exact IDs and states, and names for each one
+still going the existing command that ends it; the existing resource
 supervisor records their results without starting successors on the cancelled
 route. The single optional `--stop-resources` flag uses existing resource/compute
-stop only for runs exactly bound to this route. Other routes and shared GPU
+stop only for runs exactly bound to this route. The stop command of an
+unconfirmed start carries it: the person's "stop" there means everything that
+start set going. Other routes and shared GPU
 processes are never targets. Close neither deletes nor moves artifacts, and
 later user deletion of artifacts cannot reopen cancellation or prevent replay.
 There is no artifact protection mechanism, required reason, new command or
@@ -3196,8 +3199,10 @@ The default remains off; Codex keeps native queue delivery.
 Six invariants govern the role:
 
 An already valid steward relation follows a confirmed same-seat session handover through
-the existing seat ledger; a handoff to a new session moves it into that successor's own
-marker and carries its open watches on from their armed baseline. The ledger preserves the original explicit/watch/start evidence,
+the existing seat ledger; an accepted handoff, to a new session in the same seat or to a
+window already open, moves it into that successor's own marker and carries its open watches
+on from their armed baseline, because every handoff closes its predecessor. A peer message
+or request is no handoff and moves neither. The ledger preserves the original explicit/watch/start evidence,
 its generation and exact target, and any unresolved watch identity while resolving the
 current holder and recipient from the confirmed successor chain. Registered parent,
 receipt, signature and storage identities remain anchored to their original
@@ -3240,7 +3245,7 @@ progress or turn unavailable observations into readiness. Only a session that
 Fleet flags as steward (`role_flag`) receives it; marker evidence for a target in another
 repository is communication and yields no request. While that request
 is undelivered no second one is made, a long gap still yields one request and no
-catch-up, and a visible human-answer wait defers it. The carrier's screen check keeps
+catch-up, and a question open on the panel defers nothing. The carrier's screen check keeps
 drafts, open questions and approval forms untouched, and a steward stopped with Esc
 still receives the request; `steward off` in the session holding the role is how a
 steward is stopped. `last_checked`
@@ -3361,7 +3366,7 @@ repository bridge into the current endpoint ledger. Missing or conflicting
 evidence stops expansion. These aliases are outside receipt, wake, ACK, report,
 and peer-message authority.
 
-When the message for a new session is already known, include it at start: `peer-steward start <name> --kind <kind> -- <text>` (OpenCode: `-- --prompt <text>`; its first positional argument is the project path). A start message has no ref, receipt or ACK; send a `prompt` when those are needed.
+When the message for a new session is already known, include it at start: `peer-steward start <name> --kind <kind> -- <text>`. A start message has no ref, receipt or ACK; send a `prompt` when those are needed.
 Starting a peer honors the requested project in the launched runtime: Codex receives
 `--cd`, interactive OpenCode receives its positional project, and Claude changes the
 idle pane shell's cwd before the agent starts. Any cwd or PATH bootstrap waits for an
@@ -4053,7 +4058,9 @@ observed on the next pass, and a deferred unfinished settlement stays in the
 runner's outer signature. The attempt's own
 writes become the generation baseline after it finishes; later input changes
 remain visible to the next consumer. Pending records and current recipient,
-claim, and acknowledgement checks are still read on every pass. This is a
+claim, and acknowledgement checks are still read on every pass, but for a duty
+whose recipient does not run on this server (**Detached watch** names what has
+it looked at again). This is a
 scheduling optimization: it does not
 satisfy delivery, inspection, claim, mutation, or completion authority.
 Missing, unreadable, unstable, or untracked dependencies require a fresh
@@ -4245,6 +4252,11 @@ receipt. Both exit 0: queued is normal acceptance, not a failure to resend;
 a refusal, unresolved address or identity mismatch exits non-zero.
 `hearting run peer-steward prompt <name-or-pane> --body-file <file>` is
 the send path; reply text addressed to another session reaches nobody.
+A registered owner runs without a window, so a `prompt` to its session makes no peer row. A
+running owner takes the text on `correct`'s own path (`via=owner-input`, §5.10a), from the same
+senders as `correct`; `prompted=unverified` there means that its input keeps the text once but
+nothing takes it now. For an ended owner, or a route another session holds, `prompted=false`
+names the end or the holder, and nothing is kept.
 The person reads that message in the receiving window: write a few lines, keep
 the detail in a file and give its path.
 
@@ -4338,8 +4350,16 @@ a message does, and brings each notice once: the end of a job, or a question it 
 notice counts as received here when that server holds it, waits while that server is away, and names no
 command of this server's registry: what is left to fix is given as new work there. A window that came
 back is told here as before. Three things of registered work still keep the window: work that runs, or
-may, and a result nobody read, where the session is told of neither, and a result that cannot be read. Supervision does not go with a window yet and is named; a retired steward's own role ends as
-at any retire. The new server watches the runs its windows are told about (`resource-observers`).
+may, and a result nobody read, where the session is told of neither, and a result that cannot be read.
+Who supervises whom goes along between two windows that are both on the other server after a move, whichever
+of them went first: the steward's flag, its list and its watches for the end of a turn are there before the
+windows open, and none of it stays here. The other server needs a release that takes them; until it holds
+them they stay here, the last lines say so, and the same command brings them. Supervision whose other window
+stays (an OpenCode window too) is kept here and named, in the preview and at the end: requests and reports go
+between the servers, a watch does not, and it goes on once both windows are on one server again.
+The next thing a moved window is told carries one line, once, that it came, from where and when: its
+conversation ends with the move still to come. No turn is opened for it.
+The new server watches the runs its windows are told about (`resource-observers`).
 Folder trust and logins stay the person's; no login or key is copied. The renamed file here is kept.
 
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes
@@ -4556,7 +4576,17 @@ The obligation runner reads native session status once per existing pass, and wh
 between passes, and wakes matching observers. After a pass it rests as long as that pass took,
 at most 30 seconds (5 from when an armed watch's result waits on bound work); a new duty or
 completion record wakes it, and a wake inside that rest runs the new duty, the completions
-recorded since the pass, notices and the messages of running sessions without a whole pass. A meaningful idle/done, blocked, confirmed end, or confirmed successor result
+recorded since the pass, notices and the messages of running sessions without a whole pass.
+After a pass that changed nothing it goes on answering wakes for three times as long as it
+worked, still at most 30 seconds. Past the pass's own length it then looks every two seconds, woken or
+not, for what only a pass starts, and starts one when it comes up: an execution, a watcher, a
+completion courier or a job's wait hook that ended, a registry row or a question written, a session
+opened or closed, a seat that went on, a new duty, or a new release. An open retire, a first input,
+a message kept behind an interrupted Codex turn, or a question or job's end that its session could
+not take yet keeps the shorter rest, and no rest goes past the time something is to be tried again.
+A message or a job's end whose recipient does not run on this server is tried again when a session
+opens or closes, a seat goes on, a supervisor is named or its own records change, by the first pass
+after its hour or its thirty days, else within a minute. A meaningful idle/done, blocked, confirmed end, or confirmed successor result
 writes one receipt; working, unreadable, and unknown states write none. `join`/`status`/`ack`
 report the stored duty and observation; a fulfilled duty allows a new watch. A pane is only a
 location hint, not identity. Shared readiness remains target-bound and cannot settle a watch

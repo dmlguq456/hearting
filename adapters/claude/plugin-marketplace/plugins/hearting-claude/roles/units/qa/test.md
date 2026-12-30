@@ -84,6 +84,7 @@ claim, a declared `stft` window that violates the confirmed per-rate law
 
 ### Rules
 
+- A failed required check is FAIL, never a `rule` note.
 - Do NOT modify any code; read-only verification only.
 - Stop at the first failing newly executed level unless the parent contract explicitly
   requests independent later checks. Preserve an unresolved known FAIL; after a relevant

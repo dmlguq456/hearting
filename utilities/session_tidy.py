@@ -205,12 +205,14 @@ def atomic_write_json(path: Path, value) -> None:
 def read_bytes(path: Path) -> Optional[bytes]:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return None
-    try:
         with os.fdopen(fd, "rb") as handle:
             return handle.read()
+    except FileNotFoundError:
+        return None
     except OSError:
+        observation = sys.modules.get("runtime_observation")    # (only a drawing panel keeps what it read)
+        if observation is not None:
+            observation.failed_read()
         return None
 
 
@@ -903,6 +905,16 @@ def seat_ledger_read_scope(parse_cache=None):
 
 
 @contextlib.contextmanager
+def seat_ledger_parse_scope(parse_cache):
+    """Reuse the parse of a ledger while its file, or the bytes a reader brings, are the ones parsed before."""
+    token = _LEDGER_PARSE_SCOPE.set(parse_cache)
+    try:
+        yield
+    finally:
+        _LEDGER_PARSE_SCOPE.reset(token)
+
+
+@contextlib.contextmanager
 def seat_ledger_readonly_scope():
     """Avoid defensive row copies for trusted readers that only inspect ledger data."""
     token = _LEDGER_READ_ONLY.set(True)
@@ -945,8 +957,31 @@ class _LedgerLines(list):
     usable = True
 
 
+def _shared_lines(rows):
+    """Freshly parsed rows about to be kept, their repeated strings held once."""
+    from runtime_observation import share_text
+    if type(rows) is _LedgerLines:
+        rows[:] = [share_text(row) for row in rows]
+    return rows
+
+
 class LedgerParseCache:
-    """Bounded disposable parses for passive scans; observed bytes stay authoritative."""
+    """Bounded disposable parses for passive scans; observed bytes stay authoritative.
+
+    The bytes themselves are not held beside their rows, only their length and digest: ``(size, whether
+    they end a line, SHA-256)``, or None for a ledger that is not there.
+    """
+
+    @staticmethod
+    def _seen(raw):
+        return None if raw is None else (len(raw), raw.endswith(b"\n"), hashlib.sha256(raw).digest())
+
+    @classmethod
+    def _appended(cls, seen, raw):
+        """The bytes after the ``seen`` ones when ``raw`` only goes on from them, else None."""
+        if seen is None or raw is None or len(raw) <= seen[0] or seen[0] and not seen[1]:
+            return None
+        return raw[seen[0]:] if hashlib.sha256(raw[:seen[0]]).digest() == seen[2] else None
 
     def __init__(self):
         from collections import OrderedDict
@@ -969,18 +1004,22 @@ class LedgerParseCache:
             before = None
         with self.lock:
             held = self.entries.get(key)
-            raw = (held[1] if held is not None and before is not None
-                   and self.generations.get(key) == before else None)
-        if raw is None:
+            current = held is not None and before is not None and self.generations.get(key) == before
+            if current:
+                self.entries.move_to_end(key)
+        if current:
+            seen, rows = held[1], self._answer(held[2], read_only)
+        else:
             raw = reader(path)
-        rows = self.parse(path, raw, parser, read_only=read_only)
+            seen, rows = self._seen(raw), self.parse(path, raw, parser, read_only=read_only)
         try:
             after = generation()
         except OSError:
             after = None
         with self.lock:
             held = self.entries.get(key)
-            if (held is not None and held[0] is parser and held[1] == raw
+            # (a ledger that is there but gave no bytes is a read that failed: the next one reads it again)
+            if (held is not None and held[0] is parser and held[1] == seen and seen is not None
                     and before is not None and before == after):
                 self.generations[key] = before
             else:
@@ -991,31 +1030,36 @@ class LedgerParseCache:
         key = os.fspath(path)
         with self.lock:
             previous = self.entries.get(key)
-        if previous is not None and previous[0] is parser and previous[1] == raw:
+        seen = self._seen(raw)
+        if previous is not None and previous[0] is not parser:
+            previous = None
+        suffix = self._appended(previous[1], raw) if previous is not None else None
+        if previous is not None and previous[1] == seen:
             rows = previous[2]
-        elif (previous is not None and previous[0] is parser
-              and isinstance(raw, bytes) and isinstance(previous[1], bytes)
-              and (not previous[1] or previous[1].endswith(b"\n"))
-              and raw.startswith(previous[1])):
-            suffix = parser(raw[len(previous[1]):])
-            rows = _LedgerLines([*previous[2], *suffix])
-            rows.usable = previous[2].usable and suffix.usable
+        elif suffix is not None:
+            added = _shared_lines(parser(suffix))
+            rows = _LedgerLines([*previous[2], *added])
+            rows.usable = previous[2].usable and added.usable
         else:
-            rows = parser(raw)
-        size = len(raw or b"")
+            rows = _shared_lines(parser(raw))
+        size = seen[0] if seen else 0
         with self.lock:
             old = self.entries.pop(key, None)
-            if old is None or old[0] is not parser or old[1] != raw:
+            if old is None or old[0] is not parser or old[1] != seen:
                 self.generations.pop(key, None)
-            if old is not None:
-                self.bytes -= len(old[1] or b"")
+            if old is not None and old[1]:
+                self.bytes -= old[1][0]
             if size <= 2 * 1024 * 1024:
-                self.entries[key] = (parser, raw, rows)
+                self.entries[key] = (parser, seen, rows)
                 self.bytes += size
             while len(self.entries) > 2048 or self.bytes > 32 * 1024 * 1024:
                 _key, retired = self.entries.popitem(last=False)
                 self.generations.pop(_key, None)
-                self.bytes -= len(retired[1] or b"")
+                self.bytes -= retired[1][0] if retired[1] else 0
+        return self._answer(rows, read_only)
+
+    @staticmethod
+    def _answer(rows, read_only):
         if not read_only:
             return copy.deepcopy(rows)
         # Physical relation joins may extend the list, never its row records.
@@ -1217,10 +1261,10 @@ def _read_ledger_lines(seat: Seat, *, include_physical_relations: bool = True,
         physical_rows = parse(physical)
         if physical.exists():
             entries.usable = entries.usable and physical_rows.usable
-        seen = {json.dumps(row, ensure_ascii=False, sort_keys=True) for row in entries}
-        for row in physical_rows:
-            if row.get("event") not in {"handover", "succession", "steward-release"}:
-                continue
+        relations = [row for row in physical_rows
+                     if row.get("event") in {"handover", "succession", "steward-release"}]
+        seen = {json.dumps(row, ensure_ascii=False, sort_keys=True) for row in entries} if relations else ()
+        for row in relations:
             identity = json.dumps(row, ensure_ascii=False, sort_keys=True)
             if identity not in seen:
                 entries.append(row)
@@ -1332,6 +1376,19 @@ def matching_tidy_claim(seat: Seat, harness: str, sid: str, prompt: str, sequenc
                        or row.get("origin") in ("status-only", "continue") and row.get("sid") == "-")]
     return max(candidates, key=lambda row: (int(row.get("sent_seq", 0) or 0), float(row.get("ts", 0) or 0)),
                default=None)
+
+
+def typed_by_hearting_now(seat: Seat, claim: Optional[dict], sequence: int, now: float) -> bool:
+    """Whether this very prompt is the line Hearting types after it tidied the window.
+
+    ``claim`` is ``matching_tidy_claim``'s. The person can type the same words later, and the old claim
+    still matches them: one that arrived at another prompt, or was sent long ago, is not this prompt."""
+    from session_tidy_clear import CONTINUE_WINDOW_SEC
+    if (not claim or claim.get("origin") not in ("continue", "status-only")
+            or now - float(claim.get("ts", 0) or 0) > CONTINUE_WINDOW_SEC):
+        return False
+    return all(row.get("arrival_seq") in (None, sequence) for row in _read_ledger_lines(seat)
+               if row.get("event") == "tidy-claim" and row.get("claim_id") == claim.get("claim_id"))
 
 
 def real_prompt_frontier(seat: Seat, harness: str, sid: str, *, raw: Optional[bytes] = None) -> Optional[dict]:
@@ -1892,14 +1949,15 @@ def _pane_repository_map(rows: list[dict], seat: Seat, resolve_gitdir) -> dict[t
             if len(values) == 1 and identity not in conflicts}
 
 
-def _pane_lineage_inputs(harness: str, sid: str, pane: str, cwd: str, *, endpoint=None):
+def _pane_lineage_inputs(harness: str, sid: str, pane: str, cwd: str, *, endpoint=None, resolve_gitdir=None):
     if harness not in HARNESSES or not sid or not pane or not cwd:
         return None
     try:
         tools = str(Path(__file__).resolve().parents[1] / "tools")
         if tools not in sys.path:
             sys.path.insert(0, tools)
-        from fleet.gitinfo import resolve_gitdir
+        if resolve_gitdir is None:
+            from fleet.gitinfo import resolve_gitdir
         resolved = resolve_gitdir(cwd)
         repository = resolved[1] if isinstance(resolved, (list, tuple)) and len(resolved) > 1 else ""
         if not repository:
@@ -1912,7 +1970,7 @@ def _pane_lineage_inputs(harness: str, sid: str, pane: str, cwd: str, *, endpoin
         inputs = [(current, current_rows, current_repositories)]
         if current.endpoint:
             # Endpoint-free keys are legacy only. Never enumerate or scan another endpoint.
-            legacy = Seat("pane", _digest("pane", pane), pane, harness)
+            legacy = _endpoint_free_seat(pane, harness)
             legacy_rows = _read_ledger_lines(legacy)
             legacy_repositories = _pane_repository_map(legacy_rows, legacy, resolve_gitdir)
             if legacy_repositories.get((harness, sid)) == repository:
@@ -2102,6 +2160,26 @@ def _confirmed_predecessors_from(inputs, harness: str, sid: str, repository: str
     return chain
 
 
+def _endpoint_free_seat(pane: str, harness: str = "") -> Seat:
+    return Seat("pane", _digest("pane", pane), pane, harness)
+
+
+def pane_display_paths(pane: str, *, endpoint=None) -> list:
+    """Every state file ``pane_display_ids`` reads for this pane, there or not."""
+    import session_tidy_clear
+    root = state_root()
+    keys = {seat_state_key(seat) for seat in (_pane_seat_of(pane, endpoint=endpoint), _endpoint_free_seat(pane))}
+    return [path for key in sorted(keys) for path in
+            (f"{root}/sessions/{key}.jsonl", session_tidy_clear.reservation_path(key))]
+
+
+def pane_display_ids(harness: str, sid: str, pane: str, cwd: str, *, endpoint=None, resolve_gitdir=None):
+    """``(pane_session_aliases, confirmed_pane_predecessors)`` of this pane from one read of its ledgers."""
+    state = _pane_lineage_inputs(harness, sid, pane, cwd, endpoint=endpoint, resolve_gitdir=resolve_gitdir)
+    return (_aliases_from(state, harness, sid), _confirmed_predecessors_from(
+        state[1], harness, sid, state[0], state[2])) if state is not None else ([], [])
+
+
 def confirmed_pane_predecessors(harness: str, sid: str, pane: str, cwd: str, *, endpoint=None) -> list[str]:
     """Return only confirmed same-harness clear/handover predecessors for display."""
     state = _pane_lineage_inputs(harness, sid, pane, cwd, endpoint=endpoint)
@@ -2119,12 +2197,14 @@ def pane_session_aliases(harness: str, sid: str, pane: str, cwd: str, *, endpoin
     notification identity.
     """
     state = _pane_lineage_inputs(harness, sid, pane, cwd, endpoint=endpoint)
-    if state is None:
-        return []
+    return _aliases_from(state, harness, sid) if state is not None else []
+
+
+def _aliases_from(state, harness: str, sid: str) -> list[str]:
     repository, inputs, resolver = state
     compatibility = []
-    for seat, _rows, repositories in inputs:
-        summaries = session_summary(seat)
+    for _seat, rows, repositories in inputs:
+        summaries = _summarize_sessions(rows)
         compatibility.append(sorted(
             ((row["sid"], float(row.get("last_seen", 0) or 0))
              for key, row in summaries.items()
@@ -3351,8 +3431,29 @@ _PROMPT_PASTE_BLOCK = re.compile(
     r'</pasted_content(?: id="(?P=id)")?>', re.DOTALL)
 
 
-def prompt_first_line(text: str) -> str:
-    """Bound display text after source classification; this never decides its source."""
+def _under_a_quoted_delivery(value: str) -> str:
+    """What the person wrote under the first lines of a Hearting delivery they pasted (12-30: 「이거 무슨 알림이야?」):
+    the last paragraph, or the last line where no blank line parts it. Any other text, a whole delivery too, as it is."""
+    if not value.lstrip().startswith(("Hearting ", "AGENT_HARNESS_")):
+        return value
+    tools = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from fleet import refresh_title
+    from notice_text import first_line_of
+    quoted = value.strip()
+    if (not (first_line_of(quoted) or quoted.startswith(refresh_title._DELIVERY_HEADS))
+            or refresh_title._DELIVERY_END.search(quoted) or refresh_title._sent_by_hearting(quoted)):
+        return value
+    above, _blank, last = re.sub(r"(?m)^[ \t]+$", "", quoted.replace("\r\n", "\n")).rpartition("\n\n")
+    return last if above else quoted.splitlines()[-1]
+
+
+def prompt_first_line(text: str, *, received: bool = False) -> str:
+    """Bound display text after source classification; this never decides its source.
+
+    A text the person wrote is told by their own words, not by a delivery they quote above them; one ``received``
+    from another session or the runtime by its first line."""
     import work_intent
     value = text if isinstance(text, str) else ""
     # Display uses the whole-paste grammar accepted by peer-message's reader.
@@ -3408,6 +3509,8 @@ def prompt_first_line(text: str) -> str:
         wrapped = _PROMPT_PASTE_BLOCK.fullmatch(value.strip())
         if wrapped:
             value = wrapped.group("body")
+    if not received:
+        value = _under_a_quoted_delivery(value)
     value = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", value)
     line = next((line.strip() for line in value.splitlines() if line.strip()), "")
     line = "".join(char for char in work_intent.redact_secrets(line) if char.isprintable())
@@ -3434,10 +3537,10 @@ def _received_prompt_line(prompt_text: str, origin: dict, read_payload=None) -> 
                     and (payload.get("descriptor") or {}).get("presentation_mode") != "request-body"):
                 # A request's sealed body is not a preview: the display keeps the
                 # one-line notice the conversation received.
-                return prompt_first_line(payload["body"])
+                return prompt_first_line(payload["body"], received=True)
         except (OSError, ValueError, TypeError, ImportError, AttributeError):
             pass
-    return prompt_first_line(prompt_text)
+    return prompt_first_line(prompt_text, received=True)
 
 
 def _prompt_shape(text: str, lines=None) -> tuple:
@@ -4224,11 +4327,18 @@ def _notice_groups(seat: Seat, harness: str, sid: str, *, now: float,
                    summary: Optional[dict] = None) -> tuple[list, list[dict]]:
     """The result lines this session's next hook shows: its own and its exact predecessor's."""
     predecessor_seat = None
-    if _native_session_key(harness, sid):
-        predecessor = confirmed_predecessor_identity(seat, harness, sid)
-        if predecessor:
-            predecessor_seat = session_seat(seat, predecessor["harness"], predecessor["sid"])
-    sessions = summary if summary is not None else session_summary(seat)
+
+    def facts():
+        return (confirmed_predecessor_identity(seat, harness, sid) if _native_session_key(harness, sid) else None,
+                summary if summary is not None else session_summary(seat))
+    observation = sys.modules.get("runtime_observation")    # (only a drawing panel has it keep these)
+    own = session_seat(seat, harness, sid)
+    predecessor, sessions = (facts() if observation is None or summary is not None else observation.kept_read(
+        ("notice-facts", repr(seat), harness, sid),     # (a native seat holds a dict: it is no key itself)
+        [path for one in (seat, own) for path in (_native_ledger_path(one), _physical_ledger_path(one))],
+        facts, also=_read_ledger_lines, keep=lambda found: bool(found[1])))
+    if predecessor:
+        predecessor_seat = session_seat(seat, predecessor["harness"], predecessor["sid"])
     groups = [(seat, pending_notices(seat, harness, sid, now=now, summary=sessions))]
     if predecessor_seat:
         current_notice_state = read_json(_notices_path(seat))
@@ -4889,9 +4999,15 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
         notice_block = ""
         if notices:
             t = _ui_translator()
-            notice_block = "\n".join(t("tidy.notice.result", text=n["text"]) for n in notices)
-            notice_block = _cut_bytes(notice_block, NOTICE_MAX_BYTES)[0]
+            came = [n["text"] for n in notices if str(n.get("id")).startswith("came:")]  # (`peer_servers.arrive`)
+            notice_block = "\n".join(t("tidy.notice.result", text=n["text"]) for n in notices
+                                     if not str(n.get("id")).startswith("came:"))
+            notice_block = "\n".join([*came[-1:], *filter(None, [_cut_bytes(notice_block, NOTICE_MAX_BYTES)[0]])])
             parts.append(notice_block)
+        with contextlib.suppress(Exception):
+            if event == "prompt" and typed_by_hearting_now(session_seat(seat, harness, sid), self_request, sequence, now):
+                # Every harness records it as typed by the person: without this line the session takes it for their word.
+                parts.append(_ui_translator()("tidy.card.typed"))
         card_seat = seat
         project_fallback = seat.kind == "project" and not _native_session_key(harness, sid)
         own_card = read_latest_card(seat) if project_fallback else None
@@ -4947,7 +5063,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             memory = card.get("memory_refs") if isinstance(card.get("memory_refs"), dict) else None
             taken_rev = int(consumed.get("memory_revision", 0) or 0) if isinstance(consumed, dict) else 0
             memory_due = bool(memory) and eligible and int(memory.get("revision", 0) or 0) > taken_rev
-            used = len(notice_block.encode("utf-8")) + (1 if notice_block else 0)
+            used = sum(len(part.encode("utf-8")) + 1 for part in parts)
             # The verified route and the existing resume command, one line, with the card B receives.
             if handover is not None and (card_due or handed):
                 resume_text = handover.resume_line(seat, harness, sid)

@@ -72,10 +72,11 @@ panel, with what was asked after it. What other sessions send never stands there
 Beside the native area, the work tab reads by goal. When the work of this window points at a goal document (`GOAL-*.md`, named by its path in a
 task), that goal is a heading: `GOAL`, green while a route runs under it, then its end state, the number of the supervisor that holds it, and
 the words you gave. A goal is shown in the window that set it and, for a day, in the windows that launched work for it;
-those windows stand on one row under it (`WORKED BY  [83] [5a]`), counted from the launches, so nobody keeps the list.
+those windows are counted from the launches, so nobody keeps the list, and have no row in the panel.
 When a window hands its seat on, its goals and its open discussion go on in the window that takes it, under that window's number, and
 leave the earlier one; what the earlier one starts later is its own. A goal's routes stand in their usual boxes under it. A route that names no goal goes under the
-window's goal when it has only one, and under `GOAL none` when it has several. Shell commands and schedules keep one box each below the goals, and your discussion one above them. A press on a heading opens the goal document and the work finished for it.
+window's goal when it has only one, and under `GOAL none` when it has several. Shell commands and schedules keep one box each below the goals, and your discussion one above them. A press on a heading opens the goal document and the work finished for it,
+with the other windows that worked on it on the top row (`Also worked on it in the last day  [83] [5a]`).
 A goal stays until its document says it was achieved or stopped (a status line under its title). One that has not moved for two days, one at rest and, for a day,
 an ended one stand last, a row each (`stalled 5d`, `rests to 01-01`, `✓ achieved`, `stopped`); short of rows one row counts them (`Stalled goals 4 ›`). A window without a goal
 looks as it did before.
@@ -83,8 +84,8 @@ looks as it did before.
 In the expanded side ROUTE box, the owner's and workers' context values end in
 one column, inside the workers' right border when the box is closed. From 50
 panel cells the percent has a five-cell gauge. At smaller widths only the
-percent is shown. Effort gives way first, then the runtime, then the model name
-is shortened. A worker's own time ends its NOW row (the value is cut with `…` before it), or stands before its
+percent is shown. Effort gives way first, then the gauge, from every row of that
+route at once, then the runtime, then the model name is shortened. A worker's own time ends its NOW row (the value is cut with `…` before it), or stands before its
 context when there is no NOW. A worker without a context reading keeps its time
 at the end of its first row when it fits. The session's own `MODEL` row above
 the route box ends in its context too, and keeps its gauge (see `MODEL` above).
@@ -225,14 +226,17 @@ why when a choice is not saved. The rows below it only read: install, sign-in, H
 files, and the usage the panel already has. The window asks the CLIs once when it opens and shows
 `Checking` until they answer.
 
-In the same harness, open a profile. Select the model, then its effort. You can also
-set context length and change automatic updates where Fleet offers them. **Fleet** has the
+In the same harness, each profile is one row: Enter selects its model, then its effort, and ←→ sets
+what happens when a newer version comes (`follow`, `keep`, or `restore` an earlier model; `held` means a
+newer version was refused). A name that is always the newest version, such as `opus`, reads `Newest` and
+has nothing to set. You can also set context length. **Fleet** has the
 allocation strategy, recent attempts, usage threshold, headroom exponent, steward check interval
 and supervisors per repository. Both groups use Fleet's settings files.
 
 `▶` marks the cursor, `✓` a saved choice and `*` an unsaved change. Press `s` on a list to save
 all changes. Settings you left alone keep the latest values saved by other windows. Choosing
-a model for a profile keeps its automatic update preference unless you change it too.
+a model for a profile keeps the `follow` or `keep` you set unless you change it too. `held`, and a `keep`
+that came from restoring a model, go with the old model where the profile names its model directly, and that profile follows again.
 Other profiles using the same tier are unaffected. After a partial save, `s` retries only
 the remaining changes. Esc goes back one
 step and cancels unsaved edits at the first list. There, `d` previews panel defaults and restores

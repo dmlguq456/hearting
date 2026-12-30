@@ -601,11 +601,8 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
   head=(f"Round protocol (round {budget.next_round} of route node `{node_id}`; prior attempts: {history}):\n")
   if worker_type=="review":
    body=("- This is an independent first review of the current review subject, not a correction or closure check: "
-         "no blocking verdict is open in this node's lineage. Block (🔴) only reproducible findings that "
-         "(1) leave the task's Scope or Done unmet, (2) break requested behavior in ordinary use, or "
-         "(3) violate a stated user requirement or cause critical harm such as data loss — grouped by cause "
-         "with `file:line` and the reproduction condition. Everything else is 🟡, most important first, "
-         "not blocking.\n"
+         "no blocking verdict is open in this node's lineage. Block (🔴) only what the stance's "
+         "`when` and `then` block, grouped by cause.\n"
          "- Earlier findings are context only; verdict-less attempts provide execution context only.\n")
   else:
    body=("- This is a full execution of the original assigned task and scope, not a correction or closure check.\n"
@@ -627,8 +624,8 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
  if budget.round_kind=="delta-check" and worker_type=="review":
   head=(f"Round protocol (round {budget.next_round} of route node `{node_id}`; prior attempts: {history}):\n"
         "- This is a delta check, not a fresh audit: this lineage's latest verdict passed earlier content, and the content changed since. "
-        "Check the change against the requested behavior in ordinary use and whether any prior finding came back.\n")
-  body=("- A finding in material the change does not affect is `late`: defer it and unconfirmed edge cases as 🟡 `deferred` unless they demonstrably violate a user requirement or cause critical harm. In Markdown, mark it `late` in the review-ledger either way.\n"
+        "Check whether the change brought in a 🔴 by the stance's `when` and `then`, and whether any prior finding came back.\n")
+  body=("- A finding in material the change does not affect is `late`: defer it and unconfirmed edge cases as 🟡 `deferred` unless `when` and `then` make it a 🔴. In Markdown, mark it `late` in the review-ledger either way.\n"
         "- Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review; a PASS of the earlier content is not a PASS of this one.\n")
   passed=next((meta for cols,meta in reversed(rows) if REVIEW_ROUND_CAP.classify_round_row(
       cols[1] if isinstance(cols,(list,tuple)) else cols,meta,worker_type=meta.get("worker_type") or worker_type)=="verdict"),None)
@@ -640,9 +637,9 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
        "- This is a correction round, not a fresh pass. One batched correction must close the whole prior 🔴 list at once; the next check is admitted by what the findings did (closed, still open, came back, new), never by a count alone.\n")
  if worker_type=="review":
   body=("- Apply your unit's Round Protocol for round >= 2: read the prior blocking review first (named below when the runtime recorded it; otherwise the owner assignment names it, or locate the latest `round_{N-1}.md` / `*_fix{M}.md` under the cycle's `_internal/`).\n"
-        "- Decide the verdict by exactly two questions: is every prior 🔴 closed, and did the delta since that review introduce a correctness defect in ordinary use? Report each prior 🔴 as closed/open/regressed with evidence, and in Markdown put the same statuses in the review-ledger `prior`. "
+        "- Decide the verdict by exactly two questions: is every prior 🔴 closed, and did the delta since that review bring in a 🔴? The stance's `when` and `then` decide both. Report each prior 🔴 as closed/open/regressed with evidence, and in Markdown put the same statuses in the review-ledger `prior`. "
         "A changed source subject is that delta, not a new audit.\n"
-        "- A finding that is neither a prior 🔴 nor a delta-introduced defect is `late`: defer it and unconfirmed edge cases as 🟡 `deferred` unless they demonstrably violate a user requirement or cause critical harm and cannot flip the verdict. Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review.\n")
+        "- A finding that is neither a prior 🔴 nor brought in by the delta is `late`: defer it and unconfirmed edge cases as 🟡 `deferred`, which cannot flip the verdict, unless `when` and `then` make it a 🔴. Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review.\n")
   body+=convergence
   body+=closure_materials(rows, worker_type, jobs=jobs, current_manifest=current_manifest, preserve=preserve)
  else:

@@ -6064,12 +6064,12 @@ def _cleanup_releases(keep: set[Path], *, force_prune_unproven: bool = False) ->
     )
 
 
-# Bytecode whose source directory is gone is left this long untouched before it
-# goes (the user's seven-day unused rule for disk cleanup).
-_ORPHAN_PYCACHE_QUIET_SECONDS = 7 * 24 * 3600
-# Deep enough for removed worktrees (/home/<…>/<repo>-wt/<name> is 7 parts) and
-# test roots; deeper per-module gaps inside a live tree are not worth the stats.
-_ORPHAN_PYCACHE_DEPTH = 9
+# Bytecode whose source directory is gone is never read again, so it goes after one
+# quiet hour (long enough for a process still writing there to finish).
+_ORPHAN_PYCACHE_QUIET_SECONDS = 3600
+# Deep enough for removed worktrees (/home/<…>/<repo>-wt/<name> is 7 parts) and the
+# trees tests build under them; deeper gaps inside a live tree are not worth the stats.
+_ORPHAN_PYCACHE_DEPTH = 12
 
 
 def _changed_since(path: Path, threshold: float) -> bool:
@@ -6087,7 +6087,7 @@ def _changed_since(path: Path, threshold: float) -> bool:
         return False
 
 
-# destructive-ok: reason=remove bytecode whose source directory no longer exists after seven quiet days; boundary=non-release subtrees of state_root/pycache, symlinks never followed
+# destructive-ok: reason=remove bytecode whose source directory no longer exists after one quiet hour; boundary=non-release subtrees of state_root/pycache, symlinks never followed
 def _cleanup_orphan_source_pycache(*, now: float | None = None) -> list[Path]:
     """Remove shared-prefix bytecode of source trees that no longer exist.
 

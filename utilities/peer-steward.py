@@ -45,6 +45,7 @@ import functools
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -61,6 +62,7 @@ import tempfile
 import threading
 import secrets
 import time
+import typing
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -124,7 +126,7 @@ from peer_steward_watch import (  # noqa: F401
     _watch_timeout_remaining_ms, _WATCH_TRANSITION_LOCK_BUDGET_SEC,
     _WatchCloseEvidence, _WatchDeadlineExpired, _watcher_present, _WatchPaths,
     _WatchTransitionLockBusy, _write_json_atomic, _write_watch_claim, _write_watch_observation,
-    cmd_join as _watch_cmd_join,
+    cmd_join as _watch_cmd_join, watch_head_line,
 )
 from peer_steward_status import (  # noqa: F401
     _arm_steward_facts, _blocking_screen, _codex_location_menu, _CODEX_LOCATION_TOKENS,
@@ -1006,11 +1008,12 @@ def _observe_target(payload, target, *, server=None):
     return native_state, current, 0, None
 
 
-def _aims_at(harness, sid, screens=None, *, release=False):
+def _aims_at(harness, sid, screens=None, *, release=False, whole=True):
     """Fleet's one rule naming an entry or a watch's agent this target, the row it shows (`target_aim`: after a person's
     /clear, an old ID with no row of its own is the target's), on the screen's rows read at most once per harness
     (``screens`` shares that read: a panel SAVE's releases; a wait as it begins and under the grant lock), their lineage
-    asked against this target alone. A release also follows confirmed cross-harness handovers."""
+    asked against this target alone. A release also follows confirmed cross-harness handovers. Not ``whole``: the target's
+    own ID and earlier ones alone, never a later ID that a release by an old one lets go too."""
     fleet = peer_message._fleet_steward()
     if fleet is None:  # no Fleet: the target's own ID alone
         aimed = lambda e: isinstance(e, dict) and e.get("harness") == harness and bool(sid) and e.get("session_id") == sid  # noqa: E731
@@ -1018,7 +1021,7 @@ def _aims_at(harness, sid, screens=None, *, release=False):
         return aimed
     screens = {} if screens is None else screens
     return fleet.target_aim(harness, sid, lambda: screens[harness] if harness in screens else screens.setdefault(
-        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), drawn=True, release=release)
+        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), whole, drawn=True, release=release)
 
 
 def _watch_agent(record):
@@ -1990,6 +1993,7 @@ def _retain_start_failure(requester, requested, actual, result):
         command += ["--cwd", requested["cwd"]]
     if requested.get("permission_mode"):
         command += ["--permission-mode", requested["permission_mode"]]
+    command += _body_flag(requested.get("body_file"))
     if requested.get("project_workspace") and not pane:
         # Recreate the original project lookup using its existing cwd/pane hint,
         # without turning that hint into physical caller ownership.
@@ -2028,6 +2032,8 @@ def cmd_start(args, *, retain_failure=True):
     if native_args:
         requested["agent_args_sha256"] = hashlib.sha256(json.dumps(native_args).encode()).hexdigest()
         requested["agent_args_count"] = len(native_args)
+    if getattr(args, "body_file", None):
+        requested["body_file"] = args.body_file
     requested.update(server=_HERDR_SESSION or os.environ.get("HERDR_SESSION") or "default",
                      launch_cwd=os.getcwd())
     if not requested["cwd"]:
@@ -2049,6 +2055,138 @@ def cmd_start(args, *, retain_failure=True):
         except (OSError, ValueError, KeyError, TypeError):
             pass  # Preserve the actual start failure when no native carrier is available.
     return code
+
+
+_FIRST_INPUT_RESOLVE_SECONDS = 10  # for a new window's session or seat to show
+_FIRST_INPUT_SEAT_SECONDS = 3  # a new Codex may name no session before its first message
+_FIRST_INPUT_RECEIPT_SECONDS = 5
+
+
+def _body_flag(body_file):
+    return ["--body-file", body_file] if body_file else []
+
+
+def _argument_refusal_detail(agent_args):
+    what = ("줄바꿈이 있습니다" if any("\n" in a or "\r" in a for a in agent_args)
+            else "셸에 그대로 옮길 수 없는 글자(제어 문자 등)가 있습니다")
+    return f" detail=-- 뒤 인자에 {what}. 첫 글은 --body-file <파일> 로 실으세요"
+
+
+def _opencode_first_text(agent_args):
+    """A first text written last, as for the other harnesses, goes to OpenCode's ``--prompt``. Its one positional
+    is the project, which the start gives: with a second one it leaves at once and says nothing."""
+    text = agent_args[-1] if agent_args else ""
+    if not text or text.startswith("-") or os.path.isdir(text) or any(a.startswith("-") for a in agent_args[-2:-1]):
+        return agent_args
+    return [*agent_args[:-1], "--prompt", text]
+
+
+def cmd_start_cli(args):
+    """`start` as typed: the same start, then one stderr line saying what became of the first text."""
+    if args.kind == "opencode":
+        args.agent_args = _opencode_first_text(args.agent_args)
+    body = None
+    if args.body_file:
+        args.body_file, error = os.path.abspath(args.body_file), None
+        try:
+            with open(args.body_file, encoding="utf-8", errors="replace", newline="") as handle:
+                body = handle.read()
+        except OSError:
+            error = "body-file-unreadable"
+        if error or not body.strip():
+            print(f"started=false reason={error or 'empty-body'} agent={args.kind} name={args.name} "
+                  f"pane={args.pane or '-'} detail=첫 글 파일을 읽지 못했거나 비어 있어 창을 열지 않았습니다: {args.body_file}")
+            return 1
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            code = cmd_start(args)
+    finally:
+        sys.stdout.write(output.getvalue())  # the start's own receipt, still its one stdout line
+    if code == 0:
+        sys.stdout.flush()
+        sys.stderr.write(_first_input_line(args, body, output.getvalue()) + "\n")
+    return code
+
+
+def _first_input_line(args, body, receipt):
+    """``first_input=delivered|waiting|none`` for a window `start` has just opened or adopted."""
+    command = ["hearting", "run", "peer-steward"]
+    if _HERDR_SESSION:
+        command += ["--herdr-session", _HERDR_SESSION]
+    # A Codex with no session id yet has no address for `prompt`; `start --pane` adopts that window.
+    command += (["start", args.name, "--kind", args.kind, "--pane", args.pane]
+                if args.kind == "codex" and re.search(r" session_id=-(?!\S)", receipt) else ["prompt", args.pane])
+    command = shlex.join(command) + " --body-file <파일>"
+    if body is None:
+        # A text on the harness's own command line (OpenCode's: `_opencode_first_text`).
+        given = [] if getattr(args, "adopted", False) else args.agent_args
+        if any(a == "--prompt" or a.startswith("--prompt=") for a in given) or args.kind != "opencode" and any(
+                not a.startswith("-") and any(c.isspace() for c in a) for a in given):
+            held = re.search(r" ready=false reason=(\S+)", receipt)
+            return (f"first_input=waiting reason={held[1]} via=launch-args" if held
+                    else "first_input=delivered via=launch-args")
+        return f"first_input=none detail=첫 글이 없어 이 창은 입력을 기다립니다. 일 맡기기: {command}"
+    try:
+        sent = _send_first_input(args, body)
+    except Exception as exc:  # noqa: BLE001 - the window is open; say what did not happen
+        sent = f"prompted=false reason={type(exc).__name__}"
+    verdict, reason, ref = (re.search(pattern, sent) for pattern in
+                            (r"prompted=(\S+)", r" reason=(\S+)", r" ref=([0-9a-f]{32})"))
+    reason, ref = reason[1] if reason else "-", ref[1] if ref else None
+    accepted = bool(verdict) and verdict[1] == "true"
+
+    def look():
+        with contextlib.suppress(OSError, ValueError):
+            return peer_message._read_pending(ref) or {}
+        return {}
+
+    row = look() if ref else {}
+    deadline = time.monotonic() + _FIRST_INPUT_RECEIPT_SECONDS
+    while time.monotonic() < deadline:
+        if not ref or accepted or row.get("state") == "received":
+            break
+        time.sleep(.2)
+        row = look()
+    if accepted or row.get("state") == "received":
+        return f"first_input=delivered ref={ref}"
+    if not ref:
+        return f"first_input=none reason={reason} detail=첫 글이 들어가지 않았습니다. 다시 보내기: {command}"
+    reason = (row.get("held") or {}).get("reason") or reason
+    return (f"first_input=waiting reason={reason} ref={ref} "
+            "detail=첫 글은 보관했고 창이 받을 수 있게 되면 들어갑니다. 다시 보내지 마세요")
+
+
+def _send_first_input(args, body):
+    """The first text through `prompt`'s own path to the new window; the line `prompt` printed."""
+    import peer_address
+    import session_shell
+    found, started = None, time.monotonic()
+    deadline = started + _FIRST_INPUT_RESOLVE_SECONDS
+    while time.monotonic() < deadline:
+        identity, _reason = peer_address.resolve(args.pane, server=_herdr_session(), unselected=True)
+        if identity and identity.get("harness") == args.kind:
+            found = identity
+            break
+        if args.kind == "codex" and time.monotonic() - started >= _FIRST_INPUT_SEAT_SECONDS:
+            seat = session_shell.pane_seat(_retire_pane_info(args.pane), "codex")
+            if seat and seat.get("sid") == "-":
+                found = {"harness": "codex", "session_id": None, "pane": args.pane,
+                         "seat": [seat["native_pid"], seat["native_start"]]}
+                break
+        time.sleep(.2)
+
+    def mark(ref):  # this window was opened for the text, so it may be its first input (`session_shell`)
+        with peer_message.pending_lock(ref):
+            if row := peer_message._read_pending(ref):
+                peer_message._save_pending(dict(row, start_input=True))
+
+    prompt = build_parser().parse_args(["prompt", args.pane])
+    prompt.text = body
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        cmd_prompt(prompt, resolved_recipient=found, on_prepared=mark)
+    return output.getvalue()
 
 
 def _herdr_agent_name(name):
@@ -2200,6 +2338,7 @@ def _start_in_tmux(args, surface):
                     or (pane_cwd and os.path.realpath(str(existing.get("cwd") or "")) != pane_cwd)):
                 return refuse("pane-occupied")
             # The retained-pane reuse command after a late start: adopt, never type.
+            args.adopted = True
             return _tmux_started(args, surface, existing, "observed-pane", cwd_note)
     else:
         opened = terminal_surface.open_pane(
@@ -2246,6 +2385,7 @@ def _start_in_tmux(args, surface):
             retry += ["--cwd", pane_cwd]
         if args.permission_mode:
             retry += ["--permission-mode", args.permission_mode]
+        retry += _body_flag(getattr(args, "body_file", None))
         reason = "tmux-start-failed" if rc else "tmux-start-unobserved"
         omitted = f" agent_args=omitted({len(args.agent_args)})" if getattr(args, "agent_args", None) else ""
         return refuse(reason, " pane_cleanup=retained" + omitted + " reuse_command=" + shlex.quote(shlex.join(retry)))
@@ -2309,6 +2449,7 @@ def _start_in_pane(args):
         # Observe first so a retry never bootstraps or starts over that live agent.
         existing = _observed_start_agent(args, deadline=time.monotonic() + .5)
         if existing is not None:
+            args.adopted = True
             sid = peer_message.usable_session_id((existing.get("agent_session") or {}).get("value"))
             mode = args.permission_mode or _default_permission_mode()
             _mark_started(args, sid, mode)
@@ -2341,6 +2482,7 @@ def _start_in_pane(args):
                 retry += ["--cwd", pane_cwd]
             if args.permission_mode:
                 retry += ["--permission-mode", args.permission_mode]
+            retry += _body_flag(getattr(args, "body_file", None))
             if getattr(args, "agent_args", None):
                 note += f" agent_args=omitted({len(args.agent_args)})"
             note += " reuse_command=" + shlex.quote(shlex.join(retry))
@@ -2539,6 +2681,7 @@ def _start_in_pane(args):
         + (f" start_verify={start_verify}" if start_verify else "")
         + (f" placement=project-workspace workspace={workspace}" if workspace else "")
         + _tidy_after_start(args, started, _herdr_surface())
+        + (_argument_refusal_detail(agent_args) if failure_reason == "invalid_agent_argument" else "")
     )
     return 0 if started else 1
 
@@ -2591,14 +2734,17 @@ def _wrapped_foreground(pane, harness, info, *, allow_unselected=False):
         binding, reason = _pane_shell_binding_result(pane, harness, info=info,
             **({"allow_unselected": True} if allow_unselected else {}))
         reopened = ""
-        if binding is None and not reason and harness == "codex":
-            # A reopened Codex before its first turn: the seat names no thread, Codex does.
-            binding, reason = _pane_shell_binding_result(pane, harness, info=info, allow_unselected=True)
-            reopened = session_shell.codex_reopened_thread(binding) if binding else ""
-            if reopened and not session_shell.codex_reopened_shown(binding, reopened):
+        if (harness == "codex" and not reason and not allow_unselected
+                and (binding is None or binding["sid"] == _UNSELECTED_SEAT)):
+            # A reopened Codex before its first turn: the seat names no thread, Codex does. The
+            # join returns the seat itself when Codex proved no thread for it: its footer may.
+            seat, reason = (binding, reason) if binding is not None else _pane_shell_binding_result(
+                pane, harness, info=info, allow_unselected=True)
+            reopened = session_shell.codex_reopened_thread(seat) if seat else ""
+            if reopened and not session_shell.codex_reopened_shown(seat, reopened):
                 reopened = ""
-            if not reopened:
-                binding = None
+            if reopened:
+                binding = seat
         if binding is None:
             return None, bool(reason)
         observed = True
@@ -2948,7 +3094,7 @@ def _complete_gone_retire(store, duty):
                 and (requester := _retire_result_requester(settled, ident)) is not None):
             try:
                 _retain_retire_result(requester, settled, ident.get("name"), handover,
-                                      outcome="target-already-gone", waited=waited)
+                                      outcome="target-already-gone")
             except (OSError, ValueError, KeyError, TypeError):
                 pass  # The completed duty itself remains the record.
         print(f"retired=true reason=target-already-gone agent={ident.get('harness', '-')} "
@@ -3062,8 +3208,9 @@ def _retire_followup_successor_pane(duty):
     return _caller_pane()
 
 
-def _release_retired_session(identity, summary=None):
-    """Let go of the roles and supervision watches a retired session still held.
+def _release_retired_session(identity, summary=None, moves=False):
+    """Let go of the roles and supervision watches a retired session still held. (One that only ``moves`` keeps them,
+    as one whose process ended does.)
 
     Returns False only when a transient failure should be retried by the existing
     follow-up; any other outcome is recorded in ``summary`` and never blocks it."""
@@ -3072,7 +3219,7 @@ def _release_retired_session(identity, summary=None):
         return True
     try:
         result = peer_message.release_closed_session(
-            harness, sid, reason="retired", settle_watch=settle_steward_exited_watch)
+            harness, sid, reason="session-ended" if moves else "retired", settle_watch=settle_steward_exited_watch)
     except OSError:
         return False
     except Exception as exc:  # noqa: BLE001 - best effort; the retire itself already ended
@@ -3101,14 +3248,17 @@ def _retire_followup_ready(duty, identity, reason, handover, *,
                 unresolved = True
         except (OSError, ValueError, OpenCodeTransportError):
             unresolved = True
+    # A window that goes on on another server only closed: what it supervises, and who watches it, goes with it or
+    # waits here for it (`supervision_of`, `_goes_on_reopened`).
+    moves = _window_moves(identity.get("harness"), identity.get("session_id"))
     try:
         # No watch can be asked for by a session id this retire never had.
         if (identity.get("session_id") not in (None, "", "-")
-                and _request_watch_terminal(identity, reason) is None):
+                and _request_watch_terminal(identity, "session-ended" if moves else reason) is None):
             unresolved = True
     except Exception:
         unresolved = True
-    if not _release_retired_session(identity, summary):
+    if not _release_retired_session(identity, summary, moves):
         unresolved = True
     return not unresolved
 
@@ -3414,8 +3564,35 @@ def _retire_result_requester(duty, identity):
     return requester
 
 
-def _retain_retire_result(requester, duty, retired_name, handover="", *,
-                          outcome="normal-exit", waited=None):
+def _retire_heir_words(duty, requester, handover):
+    """Which window took the closed one's place, in one sentence to the person of ``requester``'s window; "" when none did.
+
+    It is the window that accepted the handoff the close was booked by, else the asking one when it was recorded as
+    the closed session's successor (``_seat_handover``: how many works went over, 0 as well)."""
+    row, ref = None, (duty.get("intent") or {}).get("handoff_ref")
+    with contextlib.suppress(OSError, ValueError):
+        row = peer_message._read_pending(ref) if ref else None
+    if row and (row.get("acceptance") or {}).get("read_and_accepted") is True:
+        heir = peer_message.pending_delivery_recipient(row) or row.get("to") or {}
+    elif str(handover or "").isdigit():
+        heir = requester
+    else:
+        return ""
+    harness, sid = heir.get("harness"), heir.get("session_id")
+    if (harness, sid) == (requester.get("harness"), requester.get("session_id")):
+        return " " + _retire_text("retire.result.taken_here", "This window took over from it.")
+    tag = None
+    with contextlib.suppress(Exception):    # no number read: the name alone
+        tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from fleet.session_tags import assigned_tag
+        tag = assigned_tag(harness, sid)
+    name = (f"[{tag}]" if tag else "") or heir.get("name") or harness
+    return " " + _retire_text("retire.result.taken", "{name} took over from it.", name=name) if name else ""
+
+
+def _retain_retire_result(requester, duty, retired_name, handover="", *, outcome="normal-exit"):
     """Retain the one result message the booked requester will actually receive.
 
     A ledger row alone never enters a resting session's input, so the result
@@ -3423,8 +3600,10 @@ def _retain_retire_result(requester, duty, retired_name, handover="", *,
     deferred pending row addressed to the requester, scheduled on the normal
     message obligation whose runner delivers it into that session. The ref
     key is the retire duty id, so reprocessing the same completion reuses the
-    pending row instead of announcing twice. ``outcome="held"`` reports a booking
-    that stays open on a stale card; it is keyed by that card.
+    pending row instead of announcing twice, however an earlier release worded it.
+    ``outcome="held"`` reports a booking that stays open on a stale card; it is keyed
+    by that card. The text is the person's: what became of the window. The reason, the
+    handover count and the last wait stay on the duty and on the command's own line.
     """
     sid, harness = requester.get("session_id"), requester.get("harness")
     if not peer_message.usable_session_id(sid) or harness not in _PROMPT_HARNESSES:
@@ -3442,30 +3621,25 @@ def _retain_retire_result(requester, duty, retired_name, handover="", *,
                 and (row.get("to") or {}).get("session_id") == sid):
             _schedule_message_obligation(row, "")
             return True
-    tail = f" handover={handover}" if handover else ""
     identity = (duty.get("intent") or {}).get("identity") or {}
     # A window with no name is told by its pane address; "-" only when no pane is known either.
     named = retired_name if retired_name not in (None, "", "-") else identity.get("pane") or "-"
-    body = _retire_text(
-        "notice.retire.result",
-        "[retire] {name} normal-exit{tail} — the retire you booked has completed; "
-        "continue with the successor seat.", name=named, tail=tail)
     receipt = "retire-complete"
-    if outcome != "normal-exit":
-        if outcome == "held":
-            receipt = "retire-held"
-            body = _retire_text(
-                "retire.result.held",
-                "[retire] {name} is still open: it got input after its handoff card "
-                "({waited}), so the retire you booked will not run on that card. Ask it "
-                "for a new handoff, or close its window by hand after reading what it added.",
-                name=named, waited=waited)
-        else:
-            body = _retire_text(
-                "retire.result.gone",
-                "[retire] {name} target-already-gone{tail} — the retire you booked is "
-                "closed: that session had already ended (last wait: {waited}).",
-                name=named, tail=tail, waited=waited or "-")
+    if outcome == "held":
+        receipt = "retire-held"
+        body = _retire_text(
+            "retire.result.held",
+            "The window ‘{name}’ is still open. It got input after its handoff was written, so it "
+            "is not closed on that handoff. Ask it for a new handoff, or read what it added and close "
+            "the window by hand.", name=named)
+    elif outcome == "normal-exit":
+        body = _retire_text("notice.retire.result", "The window ‘{name}’ was closed.", name=named)
+    else:
+        body = _retire_text(
+            "retire.result.gone",
+            "The window ‘{name}’ had already ended, so there was nothing left to close.", name=named)
+    if outcome != "held":
+        body += _retire_heir_words(duty, requester, handover)
     _text, ref = peer_message.prepare_peer_message(
         body, sender, sender, defer=True, refs=[ref_key], receipt=receipt)
     with peer_message.pending_lock(ref):
@@ -3493,8 +3667,7 @@ def _report_held_retire(store, duty_id, identity):
     if requester is None or _handoff_retire_deferral(duty) not in _CARD_STALE_WAITS:
         return
     try:
-        if _retain_retire_result(requester, duty, identity.get("name"),
-                                 outcome="held", waited=reason):
+        if _retain_retire_result(requester, duty, identity.get("name"), outcome="held"):
             store.update(duty_id, expected_phases={"waiting"},
                          observation={**observation, "retire_held_told": card})
     except (OSError, ValueError, KeyError, TypeError):
@@ -4515,6 +4688,18 @@ def _arm_again(watch_id, arm, heir, seat):
     return new_id
 
 
+def _seat_of_now(harness, sid):
+    """The seat of the window this session is open in, keyed as that window's own hooks key it; None: none is seen."""
+    import peer_address
+    import session_tidy as tidy
+    from peer_steward_native import _own_window_value
+    for row in peer_address.native_sessions():
+        if (row["harness"], row["sid"]) == (harness, sid) and (pane := _own_window_value(peer_address, row, row["pid"])):
+            seat = tidy._pane_seat_of(pane, endpoint=tidy._env_endpoint_scope(row.get("env") or {}))
+            return {**seat.as_dict(), "harness": harness}
+    return None
+
+
 def _goes_on_reopened(watch_id, arm, receipt):
     """A watch that ended only because its target's or its steward's process did (a reboot, a move to another
     server, a closed window) goes on once both sessions are open again and its steward of now holds the target.
@@ -4544,17 +4729,16 @@ def _goes_on_reopened(watch_id, arm, receipt):
     if quiet:
         kept.update(initial_turn=live["turn_mark"], initial_state=live.get("agent_status"))
     _arm_again(watch_id, {**kept, "target": ":".join(target), "agent": {**agent, **now}}, holder,
-               arm.get("steward_seat"))
+               arm.get("steward_seat") or _seat_of_now(*held_by))
     if quiet and handover.acknowledge_watch(watch_id, *held_by, "session-reopened", wait=1.0) in ("created", "already"):
         peer_message.settle_watch_transfers(watch_id, *held_by)
     peer_obligations.ensure_normal_runner(reconciliation_required=True)
     return quiet
 
 
-def session_reopened(harness, sid):
-    """This session is open again: each watch it is one side of, as the target or as the steward of now, goes on
-    if a closed process ended it and no later watch of the pair ended otherwise. Called once an opening
-    (`session_route_resume`)."""
+def _cut_watches(harness, sid):
+    """Each watch this session is one side of, as the target or as the steward of now, that only a closed process
+    ended, no later one of the pair having ended otherwise: ``(target, steward, watch_id, arm, receipt)``."""
     import dispatch_seat_handover as handover
     graph = handover.lineage_graph()  # a steward's /clear hands its watches on
     entries = [(watch_id, arm) for watch_id, arm in _watch_entries(_watch_root()) if isinstance(arm, dict)]
@@ -4562,21 +4746,33 @@ def session_reopened(harness, sid):
     for watch_id, arm in entries:
         target, steward = (((arm.get(side) or {}).get("harness"), (arm.get(side) or {}).get("session_id"))
                            for side in ("agent", "steward"))
-        steward = (steward[0], handover._chain_end(graph, *steward)[0])
-        if (harness, sid) in (target, steward) and watch_id not in followed:
+        end = (steward[0], handover._chain_end(graph, *steward)[0])
+        if watch_id in followed or (harness, sid) not in (target, steward, end):
+            continue
+        if end != steward:  # its own seat says whose it is: an old ID may run on beside its successor
+            holder = (_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder")
+            steward = (holder["harness"], holder["sid"]) if holder else end
+        if (harness, sid) in (target, steward):
             pairs.setdefault((target, steward), []).append((arm.get("armed_ts") or "", watch_id))
-    for watches in pairs.values():
+    for (target, steward), watches in pairs.items():
         for _armed, watch_id in sorted(watches, reverse=True):
             paths = _watch_paths(watch_id)
             receipt = _read_json(paths.receipt) or {}
             if receipt.get("reason") not in _CLOSED_PROCESS:
                 break
-            with contextlib.suppress(Exception):  # one that cannot go on keeps none of the others
-                _goes_on_reopened(watch_id, _read_json(paths.arm) or {}, receipt)
+            yield target, steward, watch_id, _read_json(paths.arm) or {}, receipt
+
+
+def session_reopened(harness, sid):
+    """This session is open again: each watch it is one side of goes on if a closed process ended it
+    (`_cut_watches`). Called once an opening (`session_route_resume`)."""
+    for _target, _steward, watch_id, arm, receipt in _cut_watches(harness, sid):
+        with contextlib.suppress(Exception):  # one that cannot go on keeps none of the others
+            _goes_on_reopened(watch_id, arm, receipt)
 
 
 def hand_over_role(predecessor, successor, seat):
-    """A same-seat handoff carries the predecessor's supervision: its role, and its open watches
+    """An accepted handoff carries the predecessor's supervision: its role, and its open watches
     whether or not it holds one.
 
     Each watch ends here only once the successor's own stands, so it is always on one side; a failure
@@ -4607,6 +4803,123 @@ def hand_over_role(predecessor, successor, seat):
             _spawn_watch_observer(carried, _read_json(_watch_paths(carried).arm))
     peer_message.release_closed_session(*old, reason="handed-over", settle_watch=functools.partial(
         settle_steward_exited_watch, reason=_TARGET_RELEASED))
+
+
+def _named_among(others):
+    """Which of ``others``, each ``(harness, session id)``, an entry or a watch's agent names now, or None: the one with
+    its very ID, else one it is an earlier ID of, as the screen tells (`_aims_at`), the end of its lineage first."""
+    import dispatch_seat_handover as handover
+    graph, screens = handover.lineage_graph(), {}
+    aims = {other: _aims_at(*other, screens, release=True, whole=False) for other in sorted(others)}
+
+    def named(entry):
+        own = entry.get("harness"), entry.get("session_id")
+        if own in aims:
+            return own
+        found = [other for other, aimed in aims.items() if aimed(entry)]
+        end = (own[0], handover._chain_end(graph, *own)[0]) if len(found) > 1 else None
+        return end if end in found else found[0] if found else None
+    return named
+
+
+def supervision_of(steward, others):
+    """What ``steward`` supervises of ``others``, each ``(harness, session id)`` and closed here, for the one server all
+    of them went to (`supervision_arrives`); None when there is nothing.
+
+    Its own entry as a steward goes too, each target under its ID of now and without its window here, and each
+    watch that only the closed windows ended. What cannot be read, or has not ended yet, raises."""
+    import dispatch_seat_handover as handover
+    named, targets, watches, repository = _named_among(others), {}, [], None
+    for role in handover.resolved_steward_relations(*steward, strict=True):
+        origin = role.get("origin") or {}
+        origin = _read_json(peer_message.steward_marker_path(origin.get("harness"), origin.get("sid"))) or {}
+        repository = repository or origin.get("repository")
+        for entry in role.get("targets") or ():
+            who = named(entry)
+            if who or peer_message._has_explicit_self_entry({"targets": {"-": entry}}):
+                entry = {key: value for key, value in entry.items()
+                         if key not in ("pane", "server", "namespace", "start_process")}
+                if (entry.get("ts") or "") >= (targets.get(who, {}).get("ts") or ""):
+                    targets[who] = {**entry, **(dict(zip(("harness", "session_id"), who)) if who else {})}
+    for reference in handover.resolved_watch_references(*steward, strict=True):
+        paths = _watch_paths(reference["watch_id"])
+        if paths.arm.exists() and named(_watch_agent(reference)):
+            settle_steward_exited_watch(reference["watch_id"])
+            deadline = time.monotonic() + _RETIRE_SECONDS
+            while time.monotonic() < deadline:
+                if paths.receipt.exists():
+                    break
+                time.sleep(0.1)  # a live observer writes it
+            else:
+                raise OSError("watch-not-settled")
+    here = {"watcher": {}, "steward_seat": None, "server": "default", "steward_server": "default"}  # each is this server's own
+    for target, holder, _watch_id, arm, receipt in _cut_watches(*steward):
+        who = named(_watch_agent(arm)) if holder == tuple(steward) else None
+        if who:
+            arm = {**arm, **here, "steward": {**arm["steward"], "session_id": steward[1]}}
+            if who != target:  # it cleared, and no watch had followed yet: watched as it is found there, as a follow does
+                arm.update(target=":".join(who), agent={**arm["agent"], "harness": who[0], "session_id": who[1]})
+                receipt = {**receipt, "observed_status": "idle"}
+            watches.append([arm, receipt])
+    # The file of a role that was let go already is what a `supervision_left` that was cut off had still to remove.
+    left = peer_message.steward_marker_path(*steward).exists() and not peer_message.open_roles_of(*steward)
+    return {"steward": list(steward), "targets": list(targets.values()), "repository": repository,
+            "watches": watches} if targets or watches or left else None
+
+
+def supervision_arrives(role):
+    """Take up here what `supervision_of` gave on the server its steward and targets came from. A watch lies here as
+    it ended there, and goes on like any that a closed window ended, once both sessions are open. Asked again, it
+    adds nothing."""
+    steward = tuple(role["steward"])
+    for arm, receipt in role["watches"]:
+        if not re.fullmatch(r"\w+", arm["watch_id"]):  # it names files
+            raise ValueError("watch")
+        paths = _watch_paths(arm["watch_id"])
+        if not paths.arm.exists():
+            paths.arm.parent.mkdir(parents=True, exist_ok=True)
+            _write_json_atomic(paths.receipt, receipt)  # an arm without one would be watched at once
+            paths.ack.unlink(missing_ok=True)  # it went from here before (`supervision_left`)
+            _write_json_atomic(paths.arm, arm)
+    if role["targets"]:
+        with peer_message._steward_grant_lock():
+            peer_message._take_targets(*steward, role["targets"], repository=role["repository"])
+    session_reopened(*steward)
+
+
+def supervision_left(role):
+    """The other server holds what `supervision_of` gave, so it ends here: the watches, of which only the
+    acknowledgement stays, then these targets, and the role with its last one. In this order: while a watch is left
+    here, the role still names whose it is, so that the same command run again finds it."""
+    import dispatch_seat_handover as handover
+    steward = tuple(role["steward"])
+    for watch_id in (arm["watch_id"] for arm, _receipt in role["watches"]):
+        chain = []  # with the ones it followed: without it, an older one would be the one to go on here
+        while watch_id and (arm := _read_json(_watch_paths(watch_id).arm)):
+            chain.append(watch_id)
+            watch_id = arm.get("followed_from")
+        for watch_id in reversed(chain):
+            holder = (handover.resolve_watch(watch_id, include_acked=True) or {}).get("holder")
+            if holder:
+                holder = holder["harness"], holder["sid"]
+                if handover.acknowledge_watch(watch_id, *holder, "steward-release", wait=1.0) not in ("created", "already"):
+                    raise OSError("watch-not-acknowledged")
+                peer_message.settle_watch_transfers(watch_id, *holder)
+            paths = _watch_paths(watch_id)
+            paths.arm.unlink()  # destructive-ok: reason=the server its two sessions went to holds it; boundary=<dispatch-state-root>/peer-watches/<watch_id>.json
+            paths.receipt.unlink(missing_ok=True)  # destructive-ok: reason=as its arm just above; boundary=<dispatch-state-root>/peer-watches/<watch_id>.receipt.json
+    gone = {(entry["harness"], entry["session_id"]) for entry in role["targets"] if entry["session_id"]}
+    named, held = _named_among(gone), [entry for one in handover.resolved_steward_relations(*steward, strict=True)
+                                       for entry in one.get("targets") or ()]
+    if any(not named(entry) and not peer_message._has_explicit_self_entry({"targets": {"-": entry}}) for entry in held):
+        for target in gone:
+            released = release_steward_target(*steward, *target, whole=False)  # not a later ID's, which stays here
+            if released["status"] == "failed":
+                raise OSError(released["reason"])
+    elif peer_message.steward_marker_path(*steward).exists() or held:
+        with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
+            if peer_message.cmd_release(argparse.Namespace(harness=steward[0], session_id=steward[1])):
+                raise OSError("steward-not-released")
 
 
 def _settle_terminal_watch_if_unobserved(watch_id, arm, root=None,
@@ -6110,7 +6423,7 @@ def undelivered_watch_rows(entries=None, root=None, *, deadline=None):
             recipient = row.get("recipient") or {}
             if (row["state"] == "receipt" and recipient.get("session_id") == sid
                     and recipient.get("harness") == harness and not _notice_deciding(watch_id, arm, root)):
-                rows.append(row)
+                rows.append(_with_notice_head(row, arm))
     if not rows:
         return rows
     # A queued exact native notice owns the display/ACK path for its receipt.
@@ -6124,6 +6437,13 @@ def undelivered_watch_rows(entries=None, root=None, *, deadline=None):
     if deadline is not None and time.monotonic() >= deadline:
         return []
     return [row for row in rows if f"peer-watch:{row['watch_id']}" not in queued]
+
+
+def _with_notice_head(row, arm):
+    """The status row of a watch with its notice's first line, for a carrier that shows this receipt."""
+    if row["state"] == "receipt":
+        row["notice_head"] = watch_head_line(arm, {"state": row.get("receipt_state"), "agent": row.get("agent")})
+    return row
 
 
 def _notice_deciding(watch_id, arm, root):
@@ -6151,6 +6471,8 @@ def cmd_status(args):
         rows = undelivered_watch_rows(entries, root)
     else:
         rows = [_status_entry(w, a, root) for w, a in entries]
+        if args.watch:  # one watch, asked by the carrier that shows its receipt
+            rows = [_with_notice_head(row, arm) for row, (_w, arm) in zip(rows, entries)]
     peer_rows, peer_omitted, peer_error = [], 0, None
     if not args.watch:
         try:
@@ -6969,9 +7291,14 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False, closed=()):
         return None
 
 
-def _sender_delay_notice_due(row):
+def _sender_delay_s(row):
+    """How long after it was made this message's sender is told that it still waits."""
     from peer_request import codex_queue_hold
-    seconds = 5 * 60 if codex_queue_hold(row) else _FLUSH_STUCK_HOURS * 3600
+    return 5 * 60 if codex_queue_hold(row) else _FLUSH_STUCK_HOURS * 3600
+
+
+def _sender_delay_notice_due(row):
+    seconds = _sender_delay_s(row)
     try:
         return time.time() - float(row.get("created") or time.time()) >= seconds
     except (TypeError, ValueError):
@@ -7322,7 +7649,8 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
                 "pane_id": current["pane"]}, process_proof=first_input, unsubmitted=True)
             if bound is not None:
                 row, native_recipient = bound, peer_message.pending_delivery_recipient(bound)
-    if not native_recipient and first_input is not None and (first_input["harness"] == "opencode" or window_handoff):
+    if not native_recipient and first_input is not None and (
+            first_input["harness"] == "opencode" or window_handoff or row.get("start_input")):
         import session_shell
         result = ({"reason": window_error} if window_error else
                   session_shell.deliver_pending(ref, first_input["harness"], None) or {})
@@ -7406,7 +7734,8 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         checkpoint(state="unknown", observation={"ref": ref, "reason": attachment_reason})
         return
     if attachment is None:
-        lifetime = _pass_lifetime(harness, sid, read_context)
+        from peer_steward_native import letter_lifetime
+        lifetime = letter_lifetime(row, harness, sid, _pass_lifetime(harness, sid, read_context))
         if lifetime == "ended":
             import dispatch_seat_handover
             peer_message.look_again(harness, sid)
@@ -7570,8 +7899,26 @@ def _gate_was_told(jobs, storage, row, record):
     return False
 
 
+def _rewake_module():
+    spec = importlib.util.spec_from_file_location(
+        "_retained_rewake", _UTILITIES_DIR.parent / "hooks/dispatch-owner-rewake.py")
+    rewake = sys.modules.get(spec.name)
+    if rewake is None:
+        rewake = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = rewake
+        spec.loader.exec_module(rewake)
+    return rewake
+
+
+# What the consumer of a registered duty says of a session that runs here and could not take it yet.
+_HELD_HERE = "held-here"
+
+
 def _resume_registered_obligation(duty, store, *, read_context=None):
-    """Wake an exact restored recipient through the existing durable peer courier."""
+    """Wake an exact restored recipient through the existing durable peer courier.
+
+    Returns the ``(harness, session id)`` this waits for when that session does not run on this server
+    now, ``_HELD_HERE`` when it runs and could not take what there is for it, else None."""
     intent = duty.get("intent") or {}
     from harness_capabilities import parent_completion
     identity = intent["identity"]
@@ -7587,13 +7934,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         IDENTITY_KEY, STORAGE_KEY, addressed_records, delivery_context, delivery_display_text,
         is_human_gate_record,
     )
-    spec = importlib.util.spec_from_file_location(
-        "_retained_rewake", _UTILITIES_DIR.parent / "hooks/dispatch-owner-rewake.py")
-    rewake = sys.modules.get(spec.name)
-    if rewake is None:
-        rewake = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = rewake
-        spec.loader.exec_module(rewake)
+    rewake = _rewake_module()
     arm = rewake._read_arm(rewake.arm_path(jobs, identity["attempt_id"]))
     holder = (arm or {}).get("holder") or (duty.get("observation") or {}).get("holder")
     row = current_attempt_row(jobs, identity["attempt_id"], read_context=read_context)
@@ -7658,8 +7999,12 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                        "owner_route_id", "owner_route_hash", "owner_route_node")
 
     def fresh_recipient_row():
+        from peer_read_context import PeerReadContext
         fresh = current_attempt_row(jobs, identity["attempt_id"], registry_append_only=True)
-        fresh_pair = completion_recipient(fresh.metadata, jobs, status=ended) if fresh is not None else ("", "")
+        # A context of its own looks at the seats anew, and reads again only the ledgers that changed.
+        fresh_pair = (completion_recipient(fresh.metadata, jobs, status=ended,
+                                           read_context=PeerReadContext(registry_append_only=True))
+                      if fresh is not None else ("", ""))
         fresh_pair = (fresh_pair[0], fresh_pair[1] or harness)
         if (fresh is None or fresh.status != row.status
                 or fresh_pair != (recipient_sid, recipient_harness)
@@ -7792,7 +8137,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                                          sessions=_pass_native_sessions(read_context))
         if (presence == "absent" and _window_moves(recipient_harness, recipient_sid)
                 and not (record and peer_obligations.undeliverable_due(pending.made_at(record)))):
-            return  # Its window went on to another server, where the notice process brings this (_follow_moved_windows).
+            # Its window went on to another server, where the notice process brings this (_follow_moved_windows).
+            return recipient_harness, recipient_sid
         if presence != "present":
             fresh = fresh_recipient_row()
             if fresh is None:
@@ -7806,7 +8152,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                     if (not current_owner or final_row is None or final_row.status != "done"
                             or any(final_row.metadata.get(key) != row.metadata.get(key)
                                    for key in identity_fields)):
-                        return
+                        return recipient_harness, recipient_sid
                     closed = _closed_registered_route_outcome(final_row, jobs)
                     if closed is not None:
                         # A closed route alone does not settle a completion that is still open:
@@ -7830,7 +8176,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                                 "recipient_pid": final_row.metadata.get("parent_runtime_pid", ""),
                                 "recipient_pid_start": final_row.metadata.get(
                                     "parent_runtime_pid_start", "")}, skip_unchanged=True)
-                            return
+                            return recipient_harness, recipient_sid
                         # Dropping or expiring the notice rests on the parent's absence alone,
                         # and the pass's session table can be a pass old: re-read it fresh here.
                         # A held duty returned above, so it never pays for this fresh read.
@@ -7871,15 +8217,25 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             store.update(duty["id"], observation={"reason": "recipient-unavailable",
                                                   "session_id": recipient_sid},
                          skip_unchanged=True)
-            return
+            return (recipient_harness, recipient_sid) if presence == "absent" else None
         pane = recipient_harness + ":" + recipient_sid
         if transferred_is_current and transferred and transferred.get("state") == "pending":
+            sending = peer_obligations.ObligationStore().get(_message_obligation_id(transfer_ref))
+            if sending and sending.get("state") not in {"complete", "cancelled"}:
+                return  # Its own open duty sends it.
             if fresh_recipient_row() is None:
-                return
+                return _HELD_HERE
             _schedule_message_obligation(transferred, pane)
             return
         if not notice_id and row.status in {"open", "running"}:
-            records, _ = addressed_records(jobs.parent, parent_completion(recipient_harness)["carrier"], recipient_sid)
+            carrier = parent_completion(recipient_harness)["carrier"]
+            read = functools.partial(addressed_records, jobs.parent, carrier, recipient_sid, read_context=read_context)
+            if read_context is not None:
+                # One listing, from the seats the pass has read, serves every running job of this session; what is
+                # sent is read again first.
+                read = functools.partial(
+                    read_context.recipient_census, f"listing:{jobs.parent}:{carrier}:{recipient_sid}", read)
+            records, _ = read()
             # A question first: a notice this pass cannot send must not keep it waiting.
             records = sorted(records, key=lambda r: not is_human_gate_record(r))
             record = next((r for r in records if row.attempt_id in (r.get("attempt_ids") or [])
@@ -7900,10 +8256,10 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         # recipient are read again immediately before claiming the delivery.
         fresh_row = fresh_recipient_row()
         if fresh_row is None:
-            return
+            return _HELD_HERE
         row = fresh_row
         if gate and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid):
-            return  # Its queue would show the question after this turn, answered or not; the rest that follows gets it.
+            return _HELD_HERE  # Its queue would show the question after this turn, answered or not; the rest that follows gets it.
         if recipient_harness == "claude" and (gate or not notice_id and row.status == "done"):
             # A Claude completion or gate is injected only through a resting shell. Anywhere
             # else the record stays pending: holding it under this 30 s claim would
@@ -7912,7 +8268,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             shell, _reason = _current_shell_binding("claude", recipient_sid)
             status = session_shell.control(shell, "status") if shell is not None else {}
             if not (status.get("ok") and status.get("state") == "idle" and status.get("empty")):
-                return
+                return _HELD_HERE
         owner = "retained-rewake:" + duty["id"]
         if record and _sent_by_another_duty(record, owner, store, (recipient_harness, recipient_sid)):
             return
@@ -7928,7 +8284,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         except pending.PendingDeliveryError:
             # Positive holds and claims owned by another carrier leave every
             # obligation open for the runner's existing retry/backoff.
-            return
+            return _HELD_HERE
         from dispatch_recipient_receipt import release_unsubmitted_claim
         def release_members():
             for acquired in claimed_members:
@@ -7948,7 +8304,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                     stored_member, storage_recipient, member_id) != expected_identity or not keep_claim(
                     jobs.parent, storage_recipient, member_id, claimed, claim_owner, jobs=jobs)):
                 release_members()
-                return
+                return _HELD_HERE
             member_receipt = (stored_member.get("receipt") or {})
             stall_notice = (member_receipt.get("kind") == "supervision"
                             and member_receipt.get("reason") == "attempt-stalled")
@@ -7958,7 +8314,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                     for acquired in claimed_members:
                         pending.release_claim(jobs.parent, storage_recipient,
                             acquired["delivery_id"], claim_owner=claim_owner)
-                    return
+                    return _HELD_HERE
             attempt_ids = list(stored_member.get("attempt_ids") or [])
             if not attempt_ids and member_id == delivery_id:
                 attempt_ids = [row.attempt_id]
@@ -7977,7 +8333,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                     and (seed_notice or candidate.metadata.get("delivery_id") == member_id)]
             if len(matching_rows) != 1:
                 release_members()
-                return
+                return _HELD_HERE
             member_row = matching_rows[0]
             if len(claimed_members) == 1 and member_id == delivery_id:
                 member_duty_id, member_duty = duty["id"], duty
@@ -7991,7 +8347,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             if (member_duty is None or (member_duty.get("intent") or {}).get("carrier")
                     != intent["carrier"]):
                 release_members()
-                return
+                return _HELD_HERE
             context_item = {**claimed, STORAGE_KEY: storage_recipient, IDENTITY_KEY: expected_identity,
                             **(supervised_from(member_row.metadata, jobs, (recipient_harness, recipient_sid))
                                if ended == "done" else {})}
@@ -8005,7 +8361,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                 "row": member_row, "duty": member_duty, "record": stored_member})
         if not transfer_members:
             release_members()
-            return
+            return _HELD_HERE
         if (recipient_harness == "claude" and len(transfer_members) == 1
                 and _settle_claude_native_dispatch_receipt(
                     jobs.parent, storage_recipient, transfer_members[0]["row"],
@@ -8025,7 +8381,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                 claim_owner, recipient_harness, recipient_sid, jobs=jobs)
                 for member in claimed_members):
             release_members()
-            return
+            return _HELD_HERE
         first_member = transfer_members[0]
         producer_binding = {
             "schema": peer_message._RUNTIME_PRODUCER_SCHEMA,
@@ -8049,7 +8405,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         if not peer_message._valid_runtime_producer_binding(
                 producer_binding, runtime_sender, producer_binding["recipient"], transfer_refs):
             release_members()
-            return
+            return _HELD_HERE
         # The normal prompt command seals the body, checks the recipient again,
         # and retains it through forms, busy turns and sender/observer exit (#446).
         prepared = []
@@ -8086,7 +8442,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                         for pending_member in transfer_members:
                             pending.release_claim(jobs.parent, storage_recipient,
                                 pending_member["delivery_id"], claim_owner=claim_owner)
-                        return
+                        return _HELD_HERE
             code = cmd_prompt(args, expected_recipient=(recipient_harness, recipient_sid),
                               on_prepared=bind_transfer, producer_binding=producer_binding,
                               **({"display_line": display_line} if display_line else {}))
@@ -8104,6 +8460,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                              delivery="peer-courier", cleanup="pending")
         else:
             release_members()
+            return _HELD_HERE
     finally:
         globals()["_HERDR_SESSION"] = old_server
 
@@ -8347,8 +8704,11 @@ def _session_changed_in_place(harness, sid, expected, pane=None, *, census=None,
     return None, None
 
 
-def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
-    """Read each armed native target once per runner pass and wake its observer."""
+def _publish_watch_readiness(store, snapshot, *, read_context, incarnation, seats=None, agents=None):
+    """Read each armed native target once per runner pass and wake its observer.
+
+    ``seats`` keeps where each target's seat went on to, for a caller that knows nothing moved since;
+    ``agents`` holds the targets a caller has just read, by watch id."""
     root = snapshot.get("watch_root") if isinstance(snapshot, dict) else None
     entries = snapshot.get("watches") if isinstance(snapshot, dict) else None
     if root is None or entries is None:
@@ -8380,17 +8740,25 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
     import dispatch_seat_handover as handover
     import peer_address
     changed, readiness_cache = False, {}
-    census, markers = functools.cache(peer_address.native_sessions), functools.cache(_steward_marker_names)  # once a pass
+    census, markers = (functools.partial(read_context.native_sessions, peer_address.native_sessions),
+                       functools.cache(_steward_marker_names))  # once a pass
 
-    @functools.cache
+    seats = {} if seats is None else seats
+
     def current_target(harness, sid, exact):
-        return handover.resolve_recipient(
-            "cross-harness-successor" if exact else "watch-target",
-            harness=harness, session=sid, read_context=read_context)
+        found = seats.get((harness, sid, exact))
+        if found is None:
+            found = handover.resolve_recipient(
+                "cross-harness-successor" if exact else "watch-target",
+                harness=harness, session=sid, read_context=read_context)
+            if found.state in {"confirmed", "no-handover"}:
+                seats[harness, sid, exact] = found
+        return found
 
     for (server, harness, sid, pane), watches in groups.items():
         try:
-            payload = native_agent(harness, sid, pane=pane, server=server, census=census)
+            payload = (agents or {}).get(watches[0][0]) or native_agent(
+                harness, sid, pane=pane, server=server, census=census)
             observed = (payload or {}).get("result", {}).get("agent") if isinstance(payload, dict) else None
         except Exception:
             observed = None
@@ -8524,6 +8892,44 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
             _wake_watch_observer(_read_json(paths.arm) or arm)
             changed = True
     return changed
+
+
+def _open_watches():
+    """The external snapshot's watches without the ones that are over: what a wake asks about."""
+    root = _watch_root()
+    try:
+        names = {entry.name for entry in os.scandir(root)}
+    except FileNotFoundError:
+        names = ()
+    ids = [name[:-len(".json")] for name in names if name.endswith(".json") and not name.startswith(".")
+           and not name.endswith((".receipt.json", ".ack.json", ".observation.json"))]
+    return {"watch_root": root, "watches": tuple(
+        (watch_id, _read_json(_watch_paths(watch_id, root).arm)) for watch_id in sorted(ids)
+        if watch_id + ".receipt.json" not in names)}
+
+
+def _watches_as_read(snapshot, facts, read_context):
+    """What publishing the armed watches would read now, to publish again only when it changed.
+
+    None when it must be read anyway: a target that is not seen ends, and bound work a result waits
+    on ends, without a change here."""
+    import peer_address
+    root, read = snapshot["watch_root"], []
+    if facts is None or _watch_readiness_pending(snapshot):
+        return None
+    for watch_id, arm in snapshot["watches"]:
+        if not isinstance(arm, dict) or (paths := _watch_paths(watch_id, root)).receipt.exists():
+            continue
+        agent = arm.get("agent") or {}
+        observed = native_agent(
+            agent.get("harness"), agent.get("session_id"), pane=agent.get("pane"),
+            server=arm.get("server") or "default",
+            census=functools.partial(read_context.native_sessions, peer_address.native_sessions))
+        if not isinstance(observed, dict):
+            return None
+        written = dict(_read_json(paths.observation) or {}, observed_ts=None)
+        read.append((watch_id, arm, written, observed))
+    return facts, read
 
 
 @contextlib.contextmanager
@@ -8682,6 +9088,189 @@ def _round_end_observation(read_context):
         return None
 
 
+class _RecipientFacts(typing.NamedTuple):
+    """What decides who an open duty goes to and whether that session runs here."""
+
+    running: frozenset      # the sessions that run on this server now
+    generation: int         # the mark every seat hand-over moves
+    markers: tuple          # the folders of the steward markers
+    messages: Path          # where the open messages lie
+
+
+def _recipient_facts(store, read_context):
+    """``_RecipientFacts`` as they are now, or None when the live sessions cannot all be read: nobody
+    is then known to be away. Taken before the seats themselves are read, so what changes in between
+    shows as a change the next time."""
+    sessions = _pass_native_sessions(read_context)
+    if sessions is None or getattr(sessions, "unread", ()):
+        return None
+    import dispatch_recipient_inbox as inbox
+    try:
+        roots = read_context.transfer_roots(peer_message.steward_marker_roots)
+        return _RecipientFacts(
+            frozenset((row.get("harness"), row.get("sid")) for row in sessions if row.get("sid")),
+            inbox.read_edge_generation(store.root.parents[1].resolve()),
+            tuple(dispatch_batch_obligations._directory_stamp(Path(root) / "peer-steward" / harness)
+                  for root in roots for harness in ("claude", "codex", "opencode")),
+            peer_message._pending_dir())
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
+
+
+def _duty_transfer(duty):
+    """The message an open duty sends or waits on, else None."""
+    intent, observation = duty.get("intent") or {}, duty.get("observation") or {}
+    ref = intent.get("ref") or observation.get("transfer_ref") or observation.get("ref")
+    return ref if isinstance(ref, str) and ref else None
+
+
+def _file_digest(path):
+    """A small record as it is now: rewriting the same words changes nothing."""
+    try:
+        with open(path, "rb") as stream:
+            return hashlib.sha256(stream.read()).digest()
+    except FileNotFoundError:
+        return None
+
+
+def _file_stamp(path):
+    """Which writing of a small record is there (each one is a new file), without opening it."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+# Each open message's record as last read (``records``: its writing and the row), and who it goes to
+# (``rows``), kept while neither that writing nor ``_recipient_facts`` changes.
+_MESSAGE_RECIPIENTS = {"facts": (), "since": -math.inf, "records": {}, "rows": {}}
+# Which sessions ended is itself read once in five seconds (``peer-message._moved_seats``), so nothing
+# read sooner than this after a change is relied on.
+RECIPIENT_FACTS_SETTLE_S = 6.0
+# How long before its minute is over a duty goes with a pass that runs anyway (twice that, with others).
+RETRY_EARLY_S = 15.0
+
+
+def _facts_stand(facts):
+    """Whether what is read now follows from these facts: they are known and have stood long enough."""
+    kept = _MESSAGE_RECIPIENTS
+    if facts != kept["facts"]:
+        kept.update(facts=facts, since=time.monotonic() if kept["facts"] != () else -math.inf, rows={})
+    return facts is not None and time.monotonic() - kept["since"] >= RECIPIENT_FACTS_SETTLE_S
+
+
+def _message_record(ref, facts):
+    """``(writing, row)`` of an open message, opened again only when it was written since; the row is None
+    for a record that is gone. One that cannot be read raises and is read again the next time: what it is
+    checked against (its seal, its body) can come back without a new writing."""
+    folder = facts.messages if facts is not None else peer_message._pending_dir()
+    stamp, kept = _file_stamp(folder / (ref + ".json")), _MESSAGE_RECIPIENTS["records"]
+    held = kept.get(ref)
+    if held is None or held[0] != stamp:
+        held = kept[ref] = stamp, peer_message._read_pending(ref) if stamp is not None else None
+    return held
+
+
+def _message_recipient(duty, facts, read_context):
+    """``((harness, session id), state)`` of an open message's current recipient and its row,
+    ``(None, None)`` when there is none or it cannot be read."""
+    ref, stand, kept = _duty_transfer(duty), _facts_stand(facts), _MESSAGE_RECIPIENTS
+    if ref is None:
+        return None, None
+    try:
+        stamp, row = _message_record(ref, facts)
+        if row is None:
+            return None, None
+        if stand and (held := kept["rows"].get(ref)) and held[0] == stamp:
+            return held[1]
+        to = peer_message.pending_delivery_recipient(row, read_context=read_context) or {}
+    except Exception:  # noqa: BLE001 - a row that cannot be read waits for the next pass
+        return None, None
+    found = (to.get("harness"), to.get("session_id")) if to.get("session_id") else None, row.get("state")
+    if stand and found[0] is not None and _seats_read(read_context):
+        kept["rows"][ref] = stamp, found
+    return found
+
+
+def _unknown_look(duty, facts):
+    """What an unknown duty is tried again for: itself, and for a message whose address found nobody
+    the sessions that run here."""
+    message = (duty.get("intent") or {}).get("kind") == "message"
+    return _obligation_retry_fingerprint(duty), facts if message else None
+
+
+def _away_look(duty, facts, read_context):
+    """Everything a duty whose recipient does not run here is tried again for: the duty, its message
+    or completion record, its job's registry row and ``facts``. None when one cannot be read."""
+    fingerprint = _obligation_retry_fingerprint(duty)
+    if facts is None or fingerprint is None:
+        return None
+    intent, ref, records = duty.get("intent") or {}, _duty_transfer(duty), []
+    try:
+        if intent.get("kind") == "registered-batch":
+            import dispatch_pending_delivery as pending
+            jobs = Path(intent["identity"]["jobs"])
+            row, _error = read_context.registry_view(jobs).completion_attempt(intent["identity"]["attempt_id"])
+            job = row.completion_metadata()
+            delivery_id = intent.get("notice_delivery_id") or job.get("delivery_id")
+            records += [row.raw, _file_digest(pending.record_path(
+                jobs.parent, job.get("parent_sid", ""), delivery_id)) if delivery_id else None]
+        records.append(_file_digest(facts.messages / (ref + ".json")) if ref else None)
+    except Exception:  # noqa: BLE001 - what cannot be read is looked at by every pass
+        return None
+    return fingerprint, tuple(records), facts
+
+
+def _until_its_time(duty, facts, read_context):
+    """Seconds until time alone brings this duty on: its sender is told that it waits, or its thirty
+    days are over and it may close. ``inf`` when neither is still to come."""
+    intent, month = duty.get("intent") or {}, peer_obligations._UNDELIVERABLE_NS / 1e9
+    if intent.get("kind") == "registered-batch":
+        import dispatch_pending_delivery as pending
+        jobs = Path(intent["identity"]["jobs"])
+        row = read_context.registry_view(jobs).completion_attempt(intent["identity"]["attempt_id"])[0]
+        job = row.completion_metadata()
+        delivery_id = intent.get("notice_delivery_id") or job.get("delivery_id")
+        record = pending.read(jobs.parent, job.get("parent_sid", ""), delivery_id) if delivery_id else None
+        ends = [since + month for since in (duty["accepted_at"], pending.made_at(record or {})) if since is not None]
+    else:
+        _stamp, row = _message_record(_duty_transfer(duty), facts)
+        ends = [duty["accepted_at"] + month, row["created"] + _sender_delay_s(row)]
+    now = time.time()
+    return min((end - now for end in ends if end > now), default=math.inf)
+
+
+def _seats_read(read_context):
+    """Whether the seats can be read in this look: whose recipient is asked while they cannot be
+    stays with the session it names, which says nothing of where it goes."""
+    import dispatch_seat_handover as handover
+
+    def read():
+        try:
+            handover._pass_lineage_graph(read_context)
+            return True
+        except Exception:  # noqa: BLE001 - whatever keeps them from being read
+            return False
+    return read_context.recipient_census("listing:seats-read", read)
+
+
+def _waits_for_one_away(duty, away, facts, read_context):
+    """Whether this duty, just tried, waits only for a session that does not run here now.
+    ``away``: whom the consumer of a registered duty found so."""
+    if (not _facts_stand(facts) or duty.get("state") not in {"pending", "unknown"}
+            or not _seats_read(read_context)):
+        return False
+    intent = duty.get("intent") or {}
+    if intent.get("kind") == "registered-batch":
+        return isinstance(away, tuple) and away not in facts.running
+    if (intent.get("kind") != "message" or duty["state"] != "pending" or intent.get("handoff_acceptance")
+            or peer_obligations.closed_as_undeliverable(duty)):
+        return False   # (a closed one waits for its sender to be told)
+    recipient, _state = _message_recipient(duty, facts, read_context)
+    return recipient is not None and recipient not in facts.running
+
+
 def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state=None,
                            notice_selection=None, runner_incarnation=None,
                            settlement_context=None):
@@ -8717,6 +9306,11 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
                     store.update(duty["id"], observer_error=cause)
                 except Exception:
                     pass
+    facts = _recipient_facts(store, read_context) if len(notice_duties) < len(duties) else None
+    # What has come down to once a minute goes together: with the pass shortly before one's time, and so
+    # do those that would need a pass of their own soon after it.
+    soonest = min((due for _look, due, tries in retry_state.values() if tries > 6), default=math.inf)
+    early = 2 * RETRY_EARLY_S if soonest - time.monotonic() <= RETRY_EARLY_S else 0.0
     # Recover an accepted card onto a legacy retire before that duty can send
     # keys. This uses the handoff replays already selected for this pass.
     for duty in sorted(duties, key=lambda row: not (row.get("intent") or {}).get("handoff_acceptance")):
@@ -8725,19 +9319,19 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
         if kind in _NOTICE_KINDS:
             retry_state.pop(duty_id, None)
             continue
-        fingerprint = _obligation_retry_fingerprint(duty)
         # These duties observe authority outside their own bytes: registry rows
         # for batches, and confirmed lineage/current recipients for notices.
-        # Their bounded consumers must see that authority on every runner pass.
-        retryable = (duty.get("state") == "unknown" and fingerprint is not None
-                     and kind != "registered-batch")
-        if retryable:
-            prior = retry_state.get(duty_id)
-            if (prior is not None and prior[0] == fingerprint
-                    and time.monotonic() < prior[1]):
+        # Their bounded consumers must see that authority on every runner pass, but for one
+        # whose recipient does not run here: that authority is part of its look (_away_look).
+        retryable = (duty.get("state") == "unknown" and kind != "registered-batch"
+                     and _obligation_retry_fingerprint(duty) is not None)
+        prior = retry_state.get(duty_id)
+        tried = (_unknown_look(duty, facts) if retryable else
+                 _away_look(duty, facts, read_context) if kind in {"message", "registered-batch"} else None)
+        if prior is not None and tried is not None and prior[0] == tried:
+            if time.monotonic() < prior[1] - (early if prior[2] > 6 else 0.0):
                 continue
-        else:
-            retry_state.pop(duty_id, None)
+        away = None
         try:
             if kind == "message" or duty.get("id", "").startswith(("message-", "delay-")):
                 closing = _resume_message_obligation(duty, store, read_context=read_context)
@@ -8751,7 +9345,7 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
                             duty, store, read_context=read_context,
                             persist_followup=True, runner_lock_held=True)
             elif kind == "registered-batch":
-                _resume_registered_obligation(duty, store, read_context=read_context)
+                away = _resume_registered_obligation(duty, store, read_context=read_context)
             elif kind == "steward-check":
                 observation = _round_end_observation(read_context)
                 if observation is None:
@@ -8765,22 +9359,34 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
             except Exception:
                 pass
         _release_freed_memory()
-        if retryable:
+        look = None
+        if retryable or facts is not None and kind in {"message", "registered-batch"}:
             try:
                 latest = store.get(duty_id)
             except Exception:
                 latest = None
-            if latest and latest.get("state") == "unknown":
-                latest_fingerprint = _obligation_retry_fingerprint(latest)
-                prior = retry_state.get(duty_id)
-                attempts = (prior[2] if prior is not None
-                            and prior[0] == latest_fingerprint else 0)
-                retry_state[duty_id] = (
-                    latest_fingerprint,
-                    time.monotonic() + min(60.0, 2.0 ** min(attempts, 6)),
-                    attempts + 1)
-            else:
-                retry_state.pop(duty_id, None)
+            if latest and retryable and latest.get("state") == "unknown":
+                look = _unknown_look(latest, facts)
+            elif latest and _waits_for_one_away(latest, away, facts, read_context):
+                # Put off only as the try itself saw it: what was written meanwhile, by it or by
+                # another carrier, is for the next pass to look at.
+                look = tried if _away_look(latest, facts, read_context) == tried else None
+        moment = math.inf
+        if look is not None and kind in {"message", "registered-batch"}:
+            try:
+                moment = _until_its_time(latest, facts, read_context)
+            except Exception:  # noqa: BLE001 - an away one whose time cannot be told is every pass's
+                look = look if retryable else None
+        if away == _HELD_HERE:
+            retry_state[duty_id] = None, time.monotonic(), 0   # its next try is due at once
+        elif look is None:
+            retry_state.pop(duty_id, None)
+        else:
+            # A look at one whose recipient is away names all that could change its answer, and what time
+            # brings (its hour, its thirty days) has its moment: the first pass after it tries again.
+            attempts = prior[2] if prior is not None and prior[0] == look else (0 if retryable else 6)
+            wait = min(60.0, 2.0 ** min(attempts, 6), moment)
+            retry_state[duty_id] = look, time.monotonic() + wait, attempts + 1
     if undeliverable:
         try:
             _close_undeliverable(undeliverable, store, read_context=read_context)
@@ -9211,7 +9817,16 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks,
                 expected_phases={obs.get("phase", "waiting")}, skip_unchanged=True)
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
             pass
-    batch = [item for item in group if item[0]["id"] not in awaiting][:NOTICE_BATCH_LIMIT]
+
+    def handed_over(item):
+        """Whether a courier put it into a native queue itself, for this holder or an earlier one, and was never told
+        that the queue took it. It is not sent again and takes no other's place."""
+        try:
+            return not (item[0].get("observation") or {}).get("transfer_ref") and pending.read_submission_fence(
+                root, item[2], item[4]["delivery_id"]) is not None
+        except (OSError, pending.PendingDeliveryError):
+            return False   # the claim below reads it again
+    batch = [item for item in group if item[0]["id"] not in awaiting and not handed_over(item)][:NOTICE_BATCH_LIMIT]
     if not batch:
         return
     # Resume needs idle/empty; ordinary notices keep their existing steering
@@ -9977,6 +10592,11 @@ def _steward_relation_pass():
         return contextlib.nullcontext()
 
 
+# The readiness thread rests this many times the CPU a look took, so that it takes no more than a tenth of a core: one
+# finished attempt whose row stayed open cost it half a second a look, every second, for four days (12-31).
+READINESS_REST = 9
+
+
 def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
     """Keep attempt projections independent of slow obligation reconciliation."""
     from peer_read_context import PeerReadContext
@@ -9988,6 +10608,7 @@ def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
     while not stop_event.is_set():
         if not _runner_lock_current(store, lock_fd):
             return
+        began = time.thread_time()
         store.begin_read_pass()
         try:
             duties = store.list(kinds={shared_readiness.DUTY_KIND},
@@ -10006,7 +10627,9 @@ def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
             duties = ()
         finally:
             store.end_read_pass()
-        stop_event.wait(1.0 if duties else 2.0)
+        # A dear look rests in proportion, within the age at which a projection is written again.
+        stop_event.wait(max(1.0 if duties else 2.0, min(
+            shared_readiness.MAX_AGE_SECONDS / 3, READINESS_REST * (time.thread_time() - began))))
 
 
 def _follow_moved_windows(store, read_context, *, runner_gone=bool):
@@ -10234,6 +10857,13 @@ def _trust_unchanged_ledgers():
 # bound work: only a pass sees that work end, so no wake would cut the rest short.
 RUNNER_REST_LIMIT_S = 30.0
 RUNNER_WATCH_REST_LIMIT_S = 5.0
+# After a pass that changed nothing the runner rests this many times as long as it worked, on the pass
+# and on the wakes it answers meanwhile; past the pass's own length it looks this often by itself for
+# what only a pass starts.
+RUNNER_REST_SHARE = 3
+RUNNER_REST_LOOK_S = 2.0
+# How long a message with no session to go to counts as the first input of a window that is just opening.
+NEW_WINDOW_S = 600.0
 # How often the notice process looks for a new notice: one stat of a local folder.
 RUNNER_NOTICE_LOOK_S = 0.25
 # After a wake that found nobody here to take what is open, the next one waits this many times the
@@ -10262,37 +10892,133 @@ def _main_thread_duties(duties):
             if (duty.get("intent") or {}).get("kind") not in _NOTICE_KINDS]
 
 
-def _woken_duties(store, passed, since, read_context):
+def _woken_duties(store, passed, since, read_context, retry_state=None):
     """The duties a wake between passes can be about; ``passed`` ran in the last pass,
-    which began at ``since``.
+    which began at ``since``, and ``retry_state`` holds those that wait for a session not here.
 
     A wake names no duty. It comes from the producer of a new duty, from the close that
     made an attempt's completion record, or for a message whose recipient may take it now.
     Any other duty the last pass ran waits for the next one."""
     duties = _main_thread_duties(_runner_duties(store, store.list(fast_active_only=True)))
-    sessions = _pass_native_sessions(read_context)
+    facts, sessions = _recipient_facts(store, read_context), _pass_native_sessions(read_context)
     running = None if sessions is None else {
         (row.get("harness"), row.get("sid")) for row in sessions}
 
     def may_go_now(duty):
-        intent, observation = duty.get("intent") or {}, duty.get("observation") or {}
-        ref = intent.get("ref") or observation.get("transfer_ref") or observation.get("ref")
-        if intent.get("kind") != "message" or not isinstance(ref, str) or not ref:
+        kind = (duty.get("intent") or {}).get("kind")
+        if kind == "registered-batch":
+            observation = duty.get("observation") or {}
+            waited_for = observation.get("session_id") or observation.get("recipient_sid")
+            return _completion_since(duty, since, read_context) or bool(
+                waited_for and running and (retry_state or {}).get(duty["id"], (None,))[0]
+                and any(sid == waited_for for _harness, sid in running))
+        if kind != "message":
             return False
-        try:
-            row = peer_message._read_pending(ref)
-            recipient = peer_message.pending_delivery_recipient(row, read_context=read_context)
-        except Exception:  # noqa: BLE001 - a row that cannot be read waits for the next pass
-            return False
-        return bool(recipient and row.get("state") == "pending" and (
-            running is None or (recipient.get("harness"), recipient.get("session_id")) in running))
+        recipient, state = _message_recipient(duty, facts, read_context)
+        return bool(recipient and state == "pending" and (running is None or recipient in running))
 
     with read_context.pinned_lineage():
-        return [duty for duty in duties
-                if duty["id"] not in passed
-                or (duty.get("intent") or {}).get("kind") == "registered-batch"
-                and _completion_since(duty, since, read_context)
-                or may_go_now(duty)]
+        woken = [duty for duty in duties if duty["id"] not in passed or may_go_now(duty)]
+    open_refs = set(map(_duty_transfer, duties))
+    for kept in (_MESSAGE_RECIPIENTS["records"], _MESSAGE_RECIPIENTS["rows"]):
+        for closed in kept.keys() - open_refs:
+            del kept[closed]
+    return woken
+
+
+def _only_a_pass_moves(duties, retry_state, facts):
+    """Whether an open duty goes on only by the next pass: a retire's next step (or what follows its end), the first
+    input of a new window that has no session yet, a message a Codex window keeps behind an interrupted turn, an
+    accepted handoff not settled yet, or the end of a job that a session running here is not told yet by a message on
+    its way. (What else a session running here could not take yet is due at once in ``retry_state``.) What waits for
+    nobody here is not among them: a session that opens changes ``facts``, and one end left over for a session long
+    gone would keep every rest short."""
+    if facts is None:
+        return True   # nobody is known to be away
+    from dispatch_seat_handover import completion_recipient
+    from peer_read_context import PeerReadContext
+    from peer_request import codex_queue_hold
+    read_context = PeerReadContext(registry_append_only=True)
+
+    def next_step(duty):
+        intent = duty.get("intent") or {}
+        kind = intent.get("kind")
+        if kind == "retire" or duty["id"] in retry_state:
+            return kind == "retire"
+        if kind not in {"message", "registered-batch"}:
+            return False
+        recipient, state = _message_recipient(duty, facts, read_context)
+        if kind == "message":
+            if duty.get("state") != "pending" or recipient is None:
+                return duty.get("state") == "pending" and time.time() - duty["accepted_at"] < NEW_WINDOW_S
+            _stamp, row = _message_record(_duty_transfer(duty), facts)
+            return bool(codex_queue_hold(row) or intent.get("handoff_acceptance")
+                        and (row.get("acceptance") or {}).get("read_and_accepted"))
+        if state in {"pending", "queued", "unverified"}:
+            return False
+        jobs = Path(intent["identity"]["jobs"])
+        row = read_context.current_attempt_row(jobs, intent["identity"]["attempt_id"])
+        if row is None or row.status != "done":
+            return False
+        sid, harness = completion_recipient(
+            row.metadata, jobs, status="" if intent.get("notice_delivery_id") else "done", read_context=read_context)
+        return (harness or intent["identity"].get("harness"), sid) in facts.running
+
+    with read_context.pinned_lineage():
+        return any(next_step(duty) for duty in duties)
+
+
+def _left_to_a_pass(snapshot, since, service_current=None):
+    """What the pass that began at ``since`` leaves to the next one and no wake tells of, as a check that none of it
+    came up: a registry row, a courier's record or a record for the parent of a running job (a question) was written,
+    something that ran when ``snapshot`` was read has ended (an execution, a pass settles it; a watcher or a courier,
+    it starts them again; the hook that carries a job's word to its parent, it carries that itself), or a new
+    release was installed. Read before the pass settles and starts anything."""
+    import dispatch_pending_delivery as pending
+    from dispatch_contract import supervisor_lease_is_held
+    from peer_read_context import PeerReadContext
+
+    batches, checks = snapshot.get("batches") or {}, []
+    registries = [Path(key) for key in snapshot.get("jobs_stamps") or {}]
+    written = [*registries, *(batches.get("roots_by_jobs") or {}).values()]
+    release, rewake = peer_obligations._code_root().resolve(), _rewake_module()
+    view = PeerReadContext(registry_append_only=True).registry_view(registries[0]) if registries else None
+    processes = [arm.get("watcher") for watch_id, arm in snapshot.get("watches") or ()
+                 if isinstance(arm, dict) and not _watch_paths(watch_id, snapshot["watch_root"]).receipt.exists()]
+    processes += [(_read_json(path) or {}).get("observer") for paths in (batches.get("paths_by_jobs") or {}).values()
+                  for path in paths or ()]
+    for record in view.records if view is not None else ():   # the one registry a pass settles
+        if record.status not in {"open", "running"}:
+            continue
+        row = record.completion_metadata()
+        if row.get("supervisor_lease_file"):
+            checks.append(functools.partial(supervisor_lease_is_held, registries[0], row))
+        processes.append(row)
+        if row.get("parent_sid"):
+            written.append(pending.record_directory(registries[0].parent, row["parent_sid"]))
+        holder = (rewake._read_arm(rewake.arm_path(registries[0], row.get("attempt_id") or "-")) or {}).get("holder")
+        for carrier in (holder, [row.get(key, "") for key in (
+                "parent_runtime_pid", "parent_runtime_pid_start", "parent_runtime_ns")]):
+            if isinstance(carrier, list) and all(carrier):
+                checks.append(functools.partial(rewake._holder_alive, carrier))
+    checks += [functools.partial(_pid_identity_ok, one.get("pid"), one.get("pid_start"))
+               for one in processes if isinstance(one, dict)]
+    running = [check for check in checks if check()]
+
+    def untouched(path):
+        try:
+            return os.stat(path).st_mtime < since
+        except FileNotFoundError:
+            return True
+
+    def nothing_new():
+        try:
+            return (all(untouched(path) for path in dict.fromkeys(written)) and all(check() for check in running)
+                    and (not service_current
+                         or peer_obligations.active_service_root(service_current) in (None, release)))
+        except Exception:  # noqa: BLE001 - what cannot be read is the next pass's to say
+            return False
+    return nothing_new
 
 
 def _owner_scan_proofs(settlement_context, owner_scan):
@@ -10391,17 +11117,27 @@ def _run_obligations(args, helpers):
         helpers.stop()
         settlement_context.close()
 
-    duty_retry_state = {}
+    duty_retry_state, took = {}, 0.0
+    # The recipient facts last read; what the last publish of the watches read (`_watches_as_read`), and
+    # where their targets' seats went on to under those facts.
+    facts_read, watches_read, watch_seats, state_roots = [None], [None], {}, [()]
+    new_work = [False]   # whether an answer found work that no pass has seen
 
-    def publish_watches(snapshot):
-        """One complete readiness pass over the armed watches."""
+    def publish_watches(snapshot, sessions=None, agents=None):
+        """One complete readiness pass over the armed watches; ``sessions`` is a wake's own table and
+        ``agents`` the targets it has read. Whether it went through."""
         if not runner_incarnation:
-            return
+            return False
         try:
             # Service work may have changed jobs.log. Pin this publish's own
             # generation before selecting rows so every owner gate in it sees
             # the same full view.
             readiness_context = PeerReadContext(registry_append_only=True)
+            if sessions is None:
+                watch_seats.clear()   # a pass reads all of it again
+                watches_read[0] = None
+            else:
+                readiness_context.native_sessions(lambda: sessions)
             # One lineage observation serves every pane of this publish
             # pass (each pane otherwise re-stats every seat ledger).
             # ... and one /proc walk for the liveness of every pane's bound work
@@ -10410,18 +11146,27 @@ def _run_obligations(args, helpers):
                     _observation_process_scope():
                 _publish_watch_readiness(
                     store, snapshot, read_context=readiness_context,
-                    incarnation=runner_incarnation)
-        except Exception:
-            pass
+                    incarnation=runner_incarnation, seats=watch_seats, agents=agents)
+            return True
+        except Exception:  # noqa: BLE001 - the next wake or pass asks again
+            return False
 
     def answer_wake(passed, since):
         """Run what a wake can be about, so that the rest it interrupted can go on.
 
         True when an armed watch's result now waits on bound work."""
         store.begin_read_pass()
+        read_context = PeerReadContext(registry_append_only=True)
+        if state_roots[0]:
+            read_context.transfer_roots(lambda: (state_roots[0], "last-pass"))
         try:
-            read_context = PeerReadContext(registry_append_only=True)
-            woken = _woken_duties(store, passed, since, read_context)
+            facts = _recipient_facts(store, read_context)
+            if facts is None or facts != facts_read[0]:
+                watch_seats.clear()
+            facts_read[0] = facts
+            woken = _woken_duties(store, passed, since, read_context, duty_retry_state)
+            new_work[0] |= any(duty["id"] not in passed or (duty.get("intent") or {}).get("kind") != "message"
+                               for duty in woken)
             if woken:
                 _reconcile_obligations(
                     store, woken, read_context=read_context, retry_state=duty_retry_state)
@@ -10430,9 +11175,13 @@ def _run_obligations(args, helpers):
         finally:
             store.end_read_pass()
         with contextlib.suppress(Exception):
-            root = _watch_root()
-            snapshot = {"watch_root": root, "watches": tuple(_watch_entries(root))}
-            publish_watches(snapshot)
+            snapshot = _open_watches()
+            read = _watches_as_read(snapshot, facts_read[0], read_context)
+            if read is None or read != watches_read[0]:
+                watches_read[0] = None
+                agents = {watch_id: observed for watch_id, _arm, _written, observed in (read or (None, ()))[1]}
+                if publish_watches(snapshot, _pass_native_sessions(read_context), agents):
+                    watches_read[0] = read
             return _watch_readiness_pending(snapshot)
         return False
 
@@ -10472,6 +11221,14 @@ def _run_obligations(args, helpers):
                 duties.append(duty)
         duties = _main_thread_duties(_runner_duties(store, duties))
         passed = {duty["id"] for duty in duties}
+        pass_facts = facts_read[0] = _recipient_facts(store, read_context)
+        # What comes down to its minute before the pass after this one could reach it goes with this one.
+        reached = time.monotonic() + 3 * took
+        for duty_id, (look, due, tries) in list(duty_retry_state.items()):
+            if tries > 6 and due < reached:
+                duty_retry_state[duty_id] = look, pass_started, tries
+        state_roots[0] = () if pass_facts is None else read_context.transfer_roots(
+            peer_message.steward_marker_roots)
         # One lineage observation serves every duty of this pass (each registered duty otherwise
         # re-stats every seat ledger). A seat handed over meanwhile is seen by the next pass; the
         # checks right before a send read lineage without this context.
@@ -10480,6 +11237,11 @@ def _run_obligations(args, helpers):
                 store, duties, read_context=read_context,
                 retry_state=duty_retry_state,
                 settlement_context=settlement_context)
+        with contextlib.suppress(Exception):
+            # Owners an earlier release's supervisor bound: a send does not read their records (`_prompt_owner`).
+            import dispatch_owner_input
+            import dispatch_seat_handover
+            dispatch_owner_input.index_owner_sessions(dispatch_seat_handover._default_jobs(), append_only=True)
         if service_current:
             retired_for_exec.clear()
             peer_obligations.exec_service_runner(
@@ -10492,6 +11254,9 @@ def _run_obligations(args, helpers):
                 settlement_context = _runner_settlement_context(store)
                 helpers.start(runner_incarnation)
         external_snapshot = _external_obligation_snapshot()
+        nothing_new = None
+        with contextlib.suppress(Exception):   # else the rest stays the pass's own length
+            nothing_new = _left_to_a_pass(external_snapshot, pass_began, service_current)
         with _shared_revision_pass():
             _reconcile_external_obligations(
                 store, service_current=service_current, snapshot=external_snapshot,
@@ -10568,7 +11333,8 @@ def _run_obligations(args, helpers):
         signature = (notice_discovery_observed,
                      _runner_duty_signature(current_duties), external_signature, owner_scan,
                      _owner_scan_proofs(settlement_context, owner_scan))
-        if previous_signature is None or signature != previous_signature:
+        settled = signature == previous_signature
+        if not settled:
             delay = 1.0
         else:
             active_readiness = any(
@@ -10585,23 +11351,68 @@ def _run_obligations(args, helpers):
         if wake_fd is not None:
             # Rest at least as long as this pass took: nearly all of a long pass finds
             # what the last one found. A wake during that share is answered by itself;
-            # after it (at once, when the pass was short) a wake starts the next pass.
-            share = min(RUNNER_REST_LIMIT_S, time.monotonic() - pass_started)
-            if share > RUNNER_WATCH_REST_LIMIT_S and _watch_readiness_pending(external_snapshot):
-                share = RUNNER_WATCH_REST_LIMIT_S
-            rest_until = time.monotonic() + share
-            ready_fds, _, _ = select.select(wait_fds, [], [], max(delay, share))
-            while wake_fd in ready_fds:
-                with contextlib.suppress(OSError):
-                    while os.read(wake_fd, 4096):
-                        pass
-                helpers.retry_notices()
-                if time.monotonic() >= rest_until:
+            # after it (at once, when the pass was short) a wake starts the next pass, unless
+            # this one changed nothing: then wakes go on being answered (`RUNNER_REST_SHARE`),
+            # and what no wake tells of still starts the next pass when it comes up.
+            open_ids = {duty["id"] for duty in current_duties}
+            for closed in duty_retry_state.keys() - open_ids:
+                del duty_retry_state[closed]
+            try:
+                if not (settled and nothing_new and nothing_new()) or _only_a_pass_moves(
+                        current_duties, duty_retry_state, pass_facts):
+                    nothing_new = None
+            except Exception:  # noqa: BLE001 - the rest stays the pass's own length
+                nothing_new = None
+            new_work[0] = False
+            rested = time.monotonic()
+            took = rested - pass_started
+            # A rest is over in time for a pass as long as this one to try again what is due: for what
+            # this pass put off, even one no longer than the pass (it took longer than the last one).
+            in_time = max(0.0, min((due for _look, due, tries in duty_retry_state.values()
+                                    if tries > 6 and pass_started < due < pass_started + 60.0),
+                                   default=math.inf) - rested - took)
+            share = rest = min(RUNNER_REST_LIMIT_S, took, in_time)
+            limit = min([RUNNER_REST_LIMIT_S, *(due - rested - took for _look, due, _n in duty_retry_state.values())])
+            idle = min([delay, *(max(1.0, due - rested - took)
+                                 for look, due, _n in duty_retry_state.values() if look is not None)])
+            if nothing_new is not None:
+                rest = max(share, min(limit, RUNNER_REST_SHARE * took))
+            # A watch's result that waits on bound work is asked again once the look below finds that something
+            # came up (the end of that work does), so that a longer rest need not end for it.
+            waits = _watch_readiness_pending(external_snapshot)
+            if waits and nothing_new is None:
+                share = rest = min(share, RUNNER_WATCH_REST_LIMIT_S)
+            timeout, answered = max(min(idle, in_time), share), False
+            if waits:
+                timeout = min(timeout, RUNNER_WATCH_REST_LIMIT_S)
+            share_until, rest_until = rested + share, rested + rest
+            while True:
+                ready_fds, _, _ = select.select(wait_fds, [], [], timeout)
+                woken = wake_fd in ready_fds
+                if woken:
+                    with contextlib.suppress(OSError):
+                        while os.read(wake_fd, 4096):
+                            pass
+                    helpers.retry_notices()
+                elif ready_fds or not (answered or waits and nothing_new):
+                    break   # a rest without a wake is over as soon as before
+                began = time.monotonic()
+                if began >= rest_until:
                     break
-                if answer_wake(passed, pass_began):
-                    rest_until = min(rest_until, time.monotonic() + RUNNER_WATCH_REST_LIMIT_S)
-                ready_fds, _, _ = select.select(
-                    wait_fds, [], [], max(0.0, rest_until - time.monotonic()))
+                if woken or nothing_new is None or not nothing_new():   # else it only looked, and there is no news
+                    answered, waits = True, answer_wake(passed, pass_began)
+                past = time.monotonic() >= share_until
+                if past and (nothing_new is None or new_work[0] or facts_read[0] != pass_facts or not nothing_new()):
+                    break
+                now = time.monotonic()
+                if nothing_new is not None:   # an answer is work too, and earns its own rest
+                    rest_until = max(share_until, min(
+                        rested + limit, rest_until + (1 + RUNNER_REST_SHARE) * (now - began)))
+                elif waits:
+                    rest_until = min(rest_until, now + RUNNER_WATCH_REST_LIMIT_S)
+                timeout = max(0.0, (rest_until if past else min(share_until, rest_until)) - now)
+                if past or waits and nothing_new:
+                    timeout = min(timeout, RUNNER_REST_LOOK_S)
         elif wait_fds:
             select.select(wait_fds, [], [], delay)
         else:
@@ -11198,6 +12009,82 @@ def _prompt_unresolved(args, body, reason, *, from_identity, from_name, from_har
     return 5
 
 
+def _prompt_owner(args, body, harness, sid, *, from_identity, from_name):
+    """Answer a prompt whose recipient is a registered owner that runs without a window, else None.
+
+    Nothing comes to such a session by the peer carriers, so no peer row is made. A running owner takes the text
+    where `capability-route correct` puts it; for any other the sender reads here that it was not sent, and to
+    whom the work belongs. The caller has seen that no window here holds the session."""
+    import dispatch_owner_input as owner_input
+    import dispatch_seat_handover as handover
+    import notice_text
+    jobs = handover._default_jobs()
+    try:
+        owner = owner_input.session_owner(jobs, harness, sid) if jobs is not None else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if owner is None:
+        return None
+    started, kind = time.monotonic(), _prompt_message_kind(body)
+    from_sid, from_harness, _project = from_identity
+    holder_sid, holder_harness = handover._effective(owner.metadata, jobs)
+    holds, holder = bool(from_sid) and holder_sid == from_sid, f"{holder_harness}:{holder_sid}" if holder_sid else ""
+    _harness, alias, name = peer_message._sender_display_parts(from_harness, from_sid, from_name)
+    said = peer_message._sender_sentence(
+        "", " ".join(part for part in (_harness, alias, name) if part),
+        {"harness": from_harness, "session_id": from_sid}, always=True)
+    if not holds and from_sid != sid:
+        said += notice_text.text("notice.peer.sender_not_parent", " It does not run your route: weigh this as a "
+                                 "message from another session, not as a correction from your parent.")
+    moved = f"{harness}:{owner.session}" if owner.running and owner.session not in (None, sid) else ""
+    try:
+        owner, refusal, receipt = ((owner, {"reason": "owner-session-changed"}, None) if moved else
+                                   owner_input.send_letter(jobs, owner, f"{body}\n\n{said}"))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        refusal, receipt = {"reason": "owner-input-unconfirmed:" + type(exc).__name__}, {}
+    head = f"target={args.target} to_harness={harness} to_alias={peer_message.peer_alias(harness, sid)} kind={kind}"
+    tail = f"attempt={owner.attempt} ms={int((time.monotonic() - started) * 1000)}"
+    correct = (f"hearting run capability-route correct --attempt-id {owner.attempt} --message-file "
+               + (shlex.quote(args.body_file) if args.body_file else "<file>"))
+    if receipt is None:
+        ended = not owner.running
+        reason = "owner-ended" if ended else str(refusal.get("reason") or "owner-input-refused")
+        holder = refusal.get("holder") or holder
+        _prompt_failure_ledger(args.target, reason, [], kind=kind, ref=args.ref,
+                               from_identity=from_identity, from_name=from_name)
+        print(f"prompted=false {head} {tail} reason={reason}" + (f" holder={holder}" if holder else ""))
+        line = "not sent, and nothing is kept: " + (
+            "this worker has ended" if ended else f"this worker runs, but refused it ({reason})")
+        if moved:
+            line += f". It goes on in {moved}; write to that session"
+        elif ended and holds:
+            line += f". To give its work more to do: {correct}"
+        elif holder and not holds:
+            line += f". Its work belongs to {holder}; write to that session"
+        elif refusal.get("retry_when"):
+            line += f". {refusal['retry_when']}"
+        print("next: " + line, file=sys.stderr)
+        return 5
+    recovery = str(receipt.get("consumer_recovery") or refusal and refusal["reason"] or "unknown")
+    taken = recovery in {"live", "respawned"}
+    outcome = "queued" if taken else "unverified"
+    reason = receipt["delivery_timing"] if taken else "owner-" + recovery.removeprefix("not-started:")
+    _record(to_harness=harness, to_name=args.target, kind=kind, summary_text=body, to_session_id=sid, ref=args.ref,
+            status=_PROMPT_LEDGER_STATUS[outcome], from_identity=from_identity, from_name=from_name,
+            receipt=f"owner-input:{receipt.get('request_id', '-')}:{reason}",
+            surface="codex-queue" if harness == "codex" else harness + "-native")
+    print(f"prompted={outcome} {head} request_id={receipt.get('request_id', '-')} via=owner-input {tail} reason={reason}")
+    if taken:
+        words = owner_input.TIMING_WORDS[reason] + (owner_input.ONE_SHOT_WORDS if receipt["one_shot"] else "")
+        line = f"nothing to resend - this running worker takes it as a correction. {words}"
+    else:
+        line = ("not delivered yet - this worker is open, but nothing of it takes input now; its input keeps the text "
+                "once. " + receipt["next_step"] if receipt else "not confirmed - look at its receipts before sending again.")
+        line += " Receipts: " + correct.partition(" --message-file")[0]
+    print("next: " + line, file=sys.stderr)
+    return _PROMPT_EXIT[outcome]
+
+
 def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_binding=None,
                handoff=None, resolved_recipient=None, sender=None, request=None, display_line=None,
                private_body=False, transfer_ref=None):
@@ -11288,6 +12175,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
 
     # A person's or supervisor's own send (no expected recipient, no runtime producer, no relay)
     # may reach a window whose session its first input will make (`peer_address` ``unselected``).
+    window = (None, "")
     first_input_send = expected_recipient is None and producer_binding is None and sender is None
     first_input = None
     if resolved_recipient is not None:
@@ -11318,12 +12206,27 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         if identity is not None and not reason and identity.get("session_id") is None:
             first_input = _window_first_input(identity)
             reason = None if first_input else "target-session-unresolved"
-        if first_input_send and request is None and not getattr(args, "here", False):
+        if first_input_send and request is None:
             import peer_servers
-            code = peer_servers.prompt(_this_module(), args, body, identity, reason,
-                                       from_identity=from_identity, from_name=from_name)
-            if code is not None:
-                return code
+            table = None
+            if (identity is not None and not reason and identity.get("session_id")
+                    and peer_servers.names_session(args.target)):
+                # A session address alone does not say whether a window here holds it. An owner's session has none.
+                window = _current_shell_binding(identity["harness"], identity["session_id"])
+                if window[0] is None:
+                    with contextlib.suppress(Exception):
+                        table = peer_address.native_sessions()   # the one look at the processes; `place` takes it on
+                    if table is not None and (identity["harness"], identity["session_id"]) not in {
+                            (row["harness"], row["sid"]) for row in table}:
+                        code = _prompt_owner(args, body, identity["harness"], identity["session_id"],
+                                             from_identity=from_identity, from_name=from_name)
+                        if code is not None:
+                            return code
+            if not getattr(args, "here", False):
+                code = peer_servers.prompt(_this_module(), args, body, identity, reason, from_identity=from_identity,
+                                           from_name=from_name, **({"sessions": table} if table is not None else {}))
+                if code is not None:
+                    return code
     if identity is None or reason:
         return unresolved_reply(args, body, reason or "target-observation-unavailable",
                                   **unresolved)
@@ -11356,7 +12259,9 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
                       else identity.get("pane"))
     if not effective_pane and t_harness == "codex":
         effective_pane = _proven_pane(t_harness, t_sid)
-    binding, binding_reason = _current_shell_binding(t_harness, t_sid)
+    # (The attachment read above stands for the same session; the write below reads it again.)
+    binding, binding_reason = (window if window[0] is not None and window[0].get("sid") == t_sid
+                               else _current_shell_binding(t_harness, t_sid))
     if binding_reason in {"attachment-ambiguous", "target-identity-changed"}:
         return unresolved_reply(args, body, binding_reason, **unresolved)
     native_owner = None
@@ -12202,7 +13107,7 @@ def _launch_entries_of(marker, target_harness, target_sid):
 
 
 def release_steward_target(steward_harness, steward_sid, target_harness, target_sid, screens=None, before=None,
-                           taker=None):
+                           taker=None, whole=True):
     """Let go of one target and keep the role: the inverse of `watch` (`peer-steward unwatch`).
 
     This steward's open watches of the target get their end requests first; then, under the
@@ -12222,6 +13127,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     no newer, its watches asked to end under the grant lock: an entry or watch of this steward's on it
     since then keeps them all (``kept`` ``newer``; a follow or re-arm keeps the time it was chosen), and
     so does ``taker`` (that SAVE's marker key) no longer holding the target there (``kept`` ``let-go``).
+    Not ``whole`` (a target that moved to another server): what a later ID of the target holds stays (`_aims_at`).
     Returns ``{"status": released|none|failed, "watches", "marker": removed|kept|absent|failed,
     "reason"}``."""
     import dispatch_seat_handover as handover
@@ -12230,7 +13136,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     me, keys, followed, ending = {"harness": steward_harness, "sid": steward_sid}, [], [], []
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
-    aimed = _aims_at(target_harness, target_sid, screens, release=True)
+    aimed = _aims_at(target_harness, target_sid, screens, release=True, whole=whole)
     newer = lambda ts: before is not None and str(ts or "") > before  # noqa: E731 -- both `%Y-%m-%dT%H:%M:%SZ`
 
     def booked_open(key):
@@ -12470,7 +13376,12 @@ def build_parser():
     p_wait.add_argument("--ref", action="append", default=[])
     p_wait.set_defaults(func=cmd_wait)
 
-    p_start = sub.add_parser("start")
+    p_start = sub.add_parser(
+        "start", formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="first input, so the new session does not sit idle (either way):\n"
+               "  --body-file <file>    any text, multi-line too; sent once the window is up\n"
+               "  -- \"<first text>\"     one line on the harness's own command line, after any other\n"
+               "                        harness argument")
     p_start.add_argument("name")
     p_start.add_argument("--kind", required=True, choices=("claude", "codex", "opencode"))
     pane_choice = p_start.add_mutually_exclusive_group()
@@ -12478,7 +13389,9 @@ def build_parser():
     pane_choice.add_argument("--beside", help="default: the calling pane (HERDR_PANE_ID)")
     p_start.add_argument("--cwd", default=None, help="default for a new pane: the calling cwd")
     p_start.add_argument("--permission-mode", choices=("bypass", "inherit"), default=None)
-    p_start.set_defaults(func=cmd_start)
+    p_start.add_argument("--body-file", default=None,
+                         help="file with the new session's first input; multi-line is fine")
+    p_start.set_defaults(func=cmd_start_cli)
 
     p_retire = sub.add_parser("retire")
     p_retire.add_argument("target")

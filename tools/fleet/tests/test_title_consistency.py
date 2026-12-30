@@ -431,7 +431,8 @@ class TitleConsistencyTest(_ConfigHomeMixin, unittest.TestCase):
         self.assertEqual(rt._origin_text(raw, "claude", latest=True), "제목을 한국어로 맞춰줘")
         codex = [{"type":"response_item", "payload":{"type":"message", "role":"user",
                   "content":[{"type":"input_text", "text":text}]}}
-                 for text in ("제목을 한국어로 맞춰줘", "AGENT_HARNESS_COMPLETION_V1\n{}")]
+                 for text in ("제목을 한국어로 맞춰줘",
+                              "AGENT_HARNESS_COMPLETION_V1\n{}\nHEARTING_RECEIPT_V1 delivery-1 " + "a" * 64)]
         self.assertEqual(rt._origin_text("\n".join(json.dumps(row, ensure_ascii=False)
                                                  for row in codex), "codex", latest=True),
                          "제목을 한국어로 맞춰줘")
@@ -593,16 +594,18 @@ class TitleConsistencyTest(_ConfigHomeMixin, unittest.TestCase):
             for target in node.targets if isinstance(target, ast.Name)
             and target.id in {"COMPLETION_DELIVERY_HEADER", "NOTICE_DELIVERY_HEADER"}
         }
+        def whole(heading):
+            return heading + "\n- a line of it\nHEARTING_RECEIPT_V1 delivery-1 " + "a" * 64
         automated = ("[notice] Your peer message ref abc is still pending",
-                     "Hearting runtime delivery (SD-111 durable pending records)",
-                     constants["COMPLETION_DELIVERY_HEADER"], constants["NOTICE_DELIVERY_HEADER"],
-                     "Hearting notice about work you started (a remote run ended)",
-                     "Hearting human gate awaiting your decision (SD-123/129)",
-                     "Hearting supervision needs attention. This is not workflow completion. reason=join-deadline owner=att-example.",
+                     whole("Hearting runtime delivery (SD-111 durable pending records)"),
+                     whole(constants["COMPLETION_DELIVERY_HEADER"]), whole(constants["NOTICE_DELIVERY_HEADER"]),
+                     whole("Hearting notice about work you started (a remote run ended)"),
+                     whole("Hearting human gate awaiting your decision (SD-123/129)"),
+                     whole("Hearting supervision needs attention. This is not workflow completion. reason=join-deadline owner=att-example."),
                      "/quit", "<system-reminder>Hook output</system-reminder>",
                      "<hook-output>English output</hook-output>",
                      "Peer task\n(peer-from: codex [ab] peer ; ref=12345678)",
-                     *(entry["ko"] for key, entry in json.loads(
+                     *(whole(entry["ko"]) for key, entry in json.loads(
                          (producer.parents[1] / "tools/i18n/messages.json").read_text(encoding="utf-8")
                      )["messages"].items() if key in {
                          "notice.header.notice", "notice.header.gate", "notice.header.completion",

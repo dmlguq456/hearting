@@ -140,6 +140,24 @@ class StartReceiptTest(unittest.TestCase):
                 self.assertIn('parent_next=bounded-wait', text)
                 self.assertEqual(subprocess.run(cmd, env=env, input=payload, text=True, capture_output=True).stdout, '')
 
+    def test_a_subagent_call_neither_reads_nor_spends_the_receipt_of_its_window(self):
+        # A subagent's tool call carries its window's session id and its own agent_id. "End this
+        # turn" is said to the window: a subagent that read it stopped with its work unfinished.
+        env = {**os.environ, 'AGENT_HOME': str(ROOT), 'AGENT_DISPATCH_JOBS': str(self.jobs),
+               'XDG_STATE_HOME': self.tmp.name}
+        for harness in ('claude', 'codex'):
+            with self.subTest(harness=harness):
+                self.save(harness)
+                cmd = [sys.executable, str(ROOT/'hooks/start-receipt-context.py')]
+                if harness == 'codex': cmd.append('--codex')
+                def call(**extra):
+                    payload = json.dumps({'hook_event_name': 'PostToolUse', 'session_id': 'own', **extra})
+                    proc = subprocess.run(cmd, env=env, input=payload, text=True, capture_output=True)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    return proc.stdout
+                self.assertEqual(call(agent_id='agent-1', agent_type='Explore'), '')
+                self.assertIn('parent_next=bounded-wait', call())
+
     def test_installed_hook_copy_and_opencode_callback_keep_receipt_visible(self):
         self.save('claude')
         env = {**os.environ, 'AGENT_HOME': str(ROOT), 'AGENT_DISPATCH_JOBS': str(self.jobs),

@@ -504,6 +504,32 @@ else:
                     f.doCleanups()
 
     def test_a_running_claude_turn_gets_the_correction_at_its_next_tool_end_and_only_there(self):
+        def correct(f, attempt, message, _session):
+            sent = subprocess.run([sys.executable, str(ROOT/'utilities/capability-route.py'), 'correct',
+                '--attempt-id', attempt, '--jobs', str(f.jobs), '--message-file', str(message)],
+                text=True, capture_output=True, env=f.child_env())
+            self.assertEqual(sent.returncode, 0, sent.stdout+sent.stderr)
+            receipt = json.loads(sent.stdout)
+            self.assertEqual(receipt['requests'][0]['state'], 'queued')
+            self.assertEqual((receipt['owner_phase'], receipt['delivery_timing']), ('running-turn', 'active-turn'))
+            self.assertIn('tool call', receipt['delivery_notice'])
+        self.running_claude_turn(correct)
+
+    def test_a_reply_typed_as_a_letter_to_the_owners_session_goes_the_same_way(self):
+        """`peer-steward prompt claude:<session>`, the command the owner's own letter shows (12-30: it waited for good)."""
+        def prompt(f, attempt, message, session):
+            env = {key: value for key, value in f.child_env(AGENT_DISPATCH_JOBS=str(f.jobs)).items()
+                   if not key.startswith(('HERDR_', 'CODEX_', 'OPENCODE_'))}
+            sent = subprocess.run([sys.executable, str(ROOT/'utilities/peer-steward.py'), 'prompt',
+                'claude:'+session, '--body-file', str(message)], text=True, capture_output=True,
+                env={**env, 'CLAUDE_CODE_SESSION_ID': '11111111-2222-4333-8444-555555555555'})
+            self.assertEqual(sent.returncode, 0, sent.stdout+sent.stderr)
+            self.assertRegex(sent.stdout, r'^prompted=queued .*via=owner-input attempt=%s .*reason=active-turn' % attempt)
+            self.assertIn('when its current tool call ends', sent.stderr)
+        self.running_claude_turn(prompt)
+
+    def running_claude_turn(self, send):
+        """A real supervised Claude owner in a tool call; ``send(fixture, attempt, message file, session)`` writes to it."""
         fixture = load('owner_input_turn_fixture', ROOT/'utilities/claude_session_supervisor.test.py')
         f = fixture.ClaudeSessionSupervisorTest('test_no_child_finishes_without_resume')
         f.setUp()
@@ -553,14 +579,7 @@ print(json.dumps({'type':'result','is_error':False,'result':'artifact: -\\nverdi
             self.assertTrue((f.base/'turn-ready').exists())
             message = f.base/'message.md'
             message.write_text('stop waiting; write it down as not measured')
-            sent = subprocess.run([sys.executable, str(ROOT/'utilities/capability-route.py'), 'correct',
-                '--attempt-id', fixture.PARENT, '--jobs', str(f.jobs), '--message-file', str(message)],
-                text=True, capture_output=True, env=f.child_env())
-            self.assertEqual(sent.returncode, 0, sent.stdout+sent.stderr)
-            receipt = json.loads(sent.stdout)
-            self.assertEqual(receipt['requests'][0]['state'], 'queued')
-            self.assertEqual((receipt['owner_phase'], receipt['delivery_timing']), ('running-turn', 'active-turn'))
-            self.assertIn('tool call', receipt['delivery_notice'])
+            send(f, fixture.PARENT, message, I.inspect(f.jobs, fixture.PARENT)['thread_id'])
             (f.base/'turn-release').touch()
             out, err = process.communicate(timeout=60)
             self.assertEqual(process.returncode, 0, out+err)

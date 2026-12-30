@@ -3029,6 +3029,9 @@ def main():
                 if outcome.get("state")=="cancelled" and outcome.get("owner_attempt_id"):
                     # The close stopped this route's running owner; its worktree is left as it was.
                     print("stopped_owner="+outcome["owner_attempt_id"],file=sys.stderr)
+                for run in outcome.get("still_running") or ():
+                    print(f"still_running={run['run_id']}: closing kept this detached run going. "
+                          f"To end it too: {run['stop_command']}",file=sys.stderr)
                 from work_start import pin_handoff_continuation
                 outcome=pin_handoff_continuation(route, a.route, route_parent_close.jobs_path(),
                                                 {**outcome,"summary":a.summary or outcome.get("summary")})
@@ -3052,8 +3055,9 @@ def main():
             if outcome.get("terminal_gate_proven") is False:
                 reasons={node_id:row.get("reason") for node_id,row in
                          (outcome.get("terminal_gates") or {}).items() if not row.get("passed")}
-                print(f"capability-route: terminal-gate-unproven route_id={outcome['route_id']} "
-                      f"reasons={json.dumps(reasons,sort_keys=True)}",file=sys.stderr)
+                # The route is closed (exit 0). The line opens with that: the code alone reads as a refusal.
+                print(f"capability-route: closed route_id={outcome['route_id']} with no passing finish on record "
+                      f"(terminal-gate-unproven reasons={json.dumps(reasons,sort_keys=True)})",file=sys.stderr)
         else:
             node=next((x for x in route["nodes"] if x["id"]==a.node),None)
             if not node: raise SystemExit("unknown route node")

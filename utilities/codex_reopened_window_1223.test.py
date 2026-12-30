@@ -50,6 +50,7 @@ class ReopenedSeat(unittest.TestCase):
         self.asked = 0                 # readings of the app-server
         self.footer = self.sid         # the thread the footer names; None: the footer cannot be read
         self.daemon = True             # the TUI is attached to the shared app-server
+        self.left = False              # Codex still names the window before this one, which is gone
         self.socket = self.home.name + "/herdr.sock"
         self.codex_home = Path(self.home.name) / ".codex"
         self.save(self.sid)
@@ -77,6 +78,7 @@ class ReopenedSeat(unittest.TestCase):
                     else {self.shown})),
                 (codex, "process_for_thread", lambda sid, *_a, **_k: (
                     (native, self.native["start"]) if self.daemon and sid == self.shown else None)),
+                (codex, "thread_unclaimed", lambda sid, *_a, **_k: self.left and sid == self.sid),
                 (session_shell, "control", self.control)):
             mock.patch.object(target, name, value).start()
         mock.patch("fleet.process_identity.process_identity", side_effect=lambda *_a, **_k: observed(self.sole())).start()
@@ -139,6 +141,15 @@ class ReopenedWindow(ReopenedSeat):
         for shown, footer in ((both, OTHER), (OTHER, OTHER), (both, None), (OTHER, None), (self.sid, OTHER), (None, None)):
             with self.subTest(shown=shown, footer=footer):
                 self.shown, self.footer = shown, footer
+                self.assertEqual(self.read(), (None,) * 3)
+
+    def test_a_window_reopened_during_a_turn_is_named_by_its_footer(self):
+        # Measured on Codex 0.180.0: a thread whose turn runs keeps the origin of the window before.
+        self.shown, self.left = (), True
+        self.assertEqual(self.read(), (self.sid,) * 3)
+        for footer in (OTHER, None):
+            with self.subTest(footer=footer):
+                self.footer = footer
                 self.assertEqual(self.read(), (None,) * 3)
 
     def test_without_the_app_server_only_the_footer_confirms_the_number(self):

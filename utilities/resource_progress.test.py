@@ -824,6 +824,26 @@ class DeclaredResourceProgressTest(unittest.TestCase):
 
 
 class ExperimentObservationTest(unittest.TestCase):
+    def test_samples_kept_from_before_a_split_was_read_at_the_end_of_a_tag_still_count(self):
+        kept = [{"epoch": n, "unit": "step", "split": "", "format": "tfevents",
+                 "metrics": {"Loss/valid": 1 / n, "Loss/train": 9.0, "LR": 0.1}} for n in (1, 2, 4)]
+        fresh = [{"epoch": 5, "unit": "step", "split": "valid", "format": "tfevents", "metrics": {"Loss": 0.2}}]
+        self.assertIsNone(progress.metric_summary(kept)["latest"])
+        summary = progress.metric_summary(progress._merge_samples(kept, fresh))
+        self.assertEqual((summary["metric"], summary["latest"]["epoch"], summary["best"]["value"], summary["trend"]),
+                         ("Loss", 5, 0.2, "개선"))
+        self.assertEqual(list(summary["latest_metrics"]), ["Loss"])
+
+    def test_the_stream_a_run_is_followed_by_stays_while_it_is_as_far(self):
+        def row(epoch, split, name):
+            return {"epoch": epoch, "unit": "step", "split": split, "format": "tfevents", "metrics": {name: 1.0}}
+
+        def stream(samples, followed=None):
+            return progress._progress_signal(None, samples, None, {}, None, 100, followed)["stream_id"]
+        samples, rate, loss = [row(7, "", "LR"), row(7, "valid", "Loss")], "tfevents|unknown|step|LR", "tfevents|valid|step|Loss"
+        self.assertEqual((stream(samples), stream(samples, rate), stream(samples, "gone")), (loss, rate, loss))
+        self.assertEqual(stream([*samples, row(8, "valid", "Loss")], rate), loss)   # it stopped before the run did
+
     def test_first_selected_population_drops_unbound_unknown_accumulation(self):
         previous = {"admission_counts": {"admitted": 0, "denied": 0, "unknown": 223},
             "admission_generation": None, "admission_from_at": 10,
@@ -1353,6 +1373,33 @@ class ExperimentObservationTest(unittest.TestCase):
         # A plan of ten such steps gives the first one its time before any step is seen.
         self.assertEqual(self._stall_notice_times(increases=increases, until=last + 4 * 3600,
                                                   planned=10 * step), [last + 1.5 * step])
+
+    def test_the_time_to_the_first_value_is_the_step_until_a_second_one_comes(self):
+        # Metrics written once per epoch of two and a half hours: nothing new for two hours is no stop.
+        epoch = 150 * 60
+
+        def told_at(written, started_at=0, first_look=0):
+            tracker = None
+            for now in range(first_look, written[-1] + 4 * epoch, 300):
+                samples = [{"epoch": 21 + n, "unit": "step", "split": "valid", "format": "tfevents",
+                            "metrics": {"Loss": 1.0}} for n, at in enumerate(written) if at <= now]
+                signal = progress._progress_signal(None, samples, None, {}, None, now)
+                tracker, _, result = progress._advance_progress_tracker(tracker, signal, now, None, started_at)
+                if result and result["stagnation"]:
+                    return now
+        self.assertEqual(told_at([epoch, 2 * epoch, 3 * epoch]), 3 * epoch + 1.5 * epoch)
+        self.assertEqual(told_at([epoch]), epoch + 1.5 * epoch)             # one that did stop is told
+        self.assertEqual(told_at([epoch], started_at=None), epoch + 7200)   # its start is not known
+        # Seen first after three epochs, it is judged by their mean, not by all the time it ran before.
+        self.assertEqual(told_at([epoch, 2 * epoch, 3 * epoch], first_look=3 * epoch), 3 * epoch + 1.5 * epoch)
+        # A counter says how many it did; one still at zero has shown no step, however long it ran.
+        for rises, told in (((epoch,), epoch + 1.5 * epoch), ((), epoch + 300)):
+            looks = self._epoch_run(rises=rises, total=None, start=epoch, until=3 * epoch, poll=300)
+            self.assertEqual(next(now for now, look in looks.items() if look["stagnation"]["state"] == "stagnant"), told)
+        # The longer of the plan's step and this one stands, and a step seen replaces both.
+        threshold = progress._stagnation_seconds
+        self.assertEqual([threshold({"total": 10}, 78000, 9000), threshold({"total": 10}, 78000, 60),
+                          threshold({"total": 10, "longest_quiet_seconds": 7800}, None, 20000)], [13500, 11700, 11700])
 
     def test_admission_waits_keep_the_two_hour_grace_and_the_episode_they_had(self):
         # Only the threshold changed: the grace after an admission wait is still two hours and still

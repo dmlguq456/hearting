@@ -81,16 +81,14 @@ not peel one layer per pass.
 
 - **Look first**, in round 1 and in every later change, for a deleted or inverted test
   assertion that guarded a user decision (it cites a decision number or the decision file).
-  Unless the task text or the decision file has newer words from the user, that is 🔴 (stated
-  requirement violated). This line judges no other removed assertion. Work that kept a
-  decision over the task text and reports it is not Scope unmet.
-- **Round 1.** Block (🔴) only reproducible findings that (1) leave Scope/Done unmet,
-  (2) break requested behavior in ordinary use, or (3) violate a stated requirement or
-  cause critical harm (data loss) — by cause, with `file:line` + reproduction, follow-on
-  gaps named. All else 🟡, most important first, not blocking. The 5–7 cap applies to 🟡 only.
+  Unless the task text or the decision file has newer words from the user, that is 🔴
+  (`usual`, `wrong`). This line judges no other removed assertion. Work that kept a
+  decision over the task text and reports it is not a 🔴.
+- **Round 1.** Block (🔴) only what the stance's two words block, by cause, follow-on gaps
+  named. The 5–7 cap applies to 🟡 only.
 - **Round ≥ 2 — closure check, not a fresh audit.** This is a new session: read the prior 🔴
-  list from the prior review file first, not from memory. The verdict asks (1) is every prior 🔴 closed, and (2) did this change break the
-  requested behavior in ordinary use? Report each as `closed` / `open` / `regressed` with evidence.
+  list from the prior review file first, not from memory. The verdict asks (1) is every prior 🔴
+  closed, and (2) did this change bring in a 🔴? Report each as `closed` / `open` / `regressed` with evidence.
   Anything else is `late` (stance) or 🟡 `deferred`. Do not re-audit unchanged material.
 - **Delta check** (the lineage passed earlier content): judge the change, what it
   affects, and whether a closed finding came back.
@@ -106,7 +104,7 @@ definitions:
   **Change summary** (1–2 sentences): describe the changed subject from its source description and distinguishing condition, then include the original identifier as a reference. Preserve document/revision context when it affects the meaning; leave unexplained keys unresolved.
 - Sections: 🔴 Must-fix issues / 🟡 Suggested improvements / 🟢 What is already solid
 - Item id: **file:line**
-- Item fields: Why it matters / Suggested fix
+- Item fields: `when`, `then` / Why it matters / Suggested fix
 
 Verdict tokens: `✅ No issues`, `🔴 N issues (M major)`, `🟡 N suggestions`.
 Unless told `Final verdict:`, add the heading `## Verdict: PASS` or `## Verdict: FAIL` (any 🔴).

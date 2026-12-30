@@ -154,7 +154,17 @@ def parse_arm(payload: dict[str, Any]) -> tuple[str, str, Path] | None:
     return watch_id, str(entry.get("target") or "-"), Path(watch_root)
 
 
-def notice(watch_id: str, target: str, line: str, *, rearmed: int) -> str:
+def head_line(watch_id: str) -> str:
+    """Who did what, in words (`watch_head_line`, from the utility's status row); empty when it cannot be read."""
+    status = _run("status", "--watch", watch_id, "--json")
+    try:
+        head = json.loads(status.stdout)["watches"][0]["notice_head"]
+    except (AttributeError, ValueError, TypeError, KeyError, IndexError):
+        return ""
+    return head if isinstance(head, str) else ""
+
+
+def notice(watch_id: str, target: str, line: str, *, rearmed: int, head: str = "") -> str:
     fields = _fields(line)
 
     def one(key: str, default: str = "-") -> str:
@@ -167,7 +177,8 @@ def notice(watch_id: str, target: str, line: str, *, rearmed: int) -> str:
     )
     if rearmed:
         message += f" rearmed={rearmed}"
-    return f"{message} — {NOTICE}"
+    message = f"{message} — {NOTICE}"
+    return f"{head}\n{message}" if head else message
 
 
 def emit(message: str) -> int:
@@ -242,7 +253,8 @@ def _wait(watch_id: str, target: str, watch_root: Path, locks: ExitStack) -> int
             # permanently disarm the prompt-sweep fallback (review M2). A release
             # is the steward's own act, already in its `unwatch` output: no wake.
             released = _single(_fields(joined.stdout), "state") == "released"
-            result = 0 if released else emit(notice(watch_id, target, joined.stdout, rearmed=rearmed))
+            result = 0 if released else emit(notice(watch_id, target, joined.stdout, rearmed=rearmed,
+                                                    head=head_line(watch_id)))
             _run("ack", watch_id, "--carrier", "claude-async-rewake")
             return result
 

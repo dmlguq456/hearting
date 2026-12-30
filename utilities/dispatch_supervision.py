@@ -748,8 +748,8 @@ def _resource_handed_to(jobs, attempt_id, metadata, run) -> bool:
     """
     try:
         from dispatch_resource_wait import current_responsibility
-        route = {"route_id": metadata.get("owner_route_id") or "",
-                 "route_hash": metadata.get("owner_route_hash") or ""}
+        route = {"route_id": metadata.get("owner_route_id") or metadata.get("route_id") or "",
+                 "route_hash": metadata.get("owner_route_hash") or metadata.get("route_hash") or ""}
         return current_responsibility(run, route=route, owner_attempt_id=attempt_id,
                                       session_id=None, jobs=str(jobs)) is not None
     except Exception:  # an unread lineage is unconfirmed, never a crash of the pass
@@ -764,14 +764,15 @@ def _owner_resource_working(jobs, attempt_id, metadata) -> bool:
     resource wait and parent close read); the run registry's exact identity says whether
     one still runs. The run is this owner's when it launched it or a verified handoff
     moved it here. A missing, finished, foreign, or unreadable run is not running.
+    An owner launched on its route's own node (``one-shot``) names it only as ``route_id``.
     """
-    route_id = metadata.get("owner_route_id") or ""
+    route_id = metadata.get("owner_route_id") or metadata.get("route_id") or ""
     if not route_id:
         return False
     try:
         from workflow_state import WorkflowLedger
         from resource_run_registry import FILE_WAIT_POLICY, classify_identity
-        root = WorkflowLedger(route_id, metadata.get("owner_route_hash") or "", jobs=jobs).root
+        root = WorkflowLedger(route_id, metadata.get("owner_route_hash") or metadata.get("route_hash") or "", jobs=jobs).root
         armed = root / "armed"
         registries = {}
         for watch_file in [*sorted([*armed.glob("*.json"), *armed.glob("resource-runs/**/*.json")])[:64],
@@ -1905,6 +1906,17 @@ def _residue_text(receipt: dict) -> str:
 
 # The fixed opening of a needs-attention notice; a reader can tell Hearting's own text by it.
 NEEDS_ATTENTION_HEAD = "Hearting supervision needs attention. This is not workflow completion. "
+# Words only one kind of its text has: what the text's first line tells it by (`delivery_first_line`).
+CLEANUP_ONLY_WORDS = "This notice retains cleanup observation only"
+SETTLING_HEAD = ("Hearting supervision: the worker ended normally, but a process it started is still running "
+                 "-- not a blockage, and not finished either. ")
+_GOES_ON = ("This session's runtime scheduled the route's start", "The same route will try to continue",
+            "The route parent has an armed start for the remaining replacement work.")
+
+
+def goes_on_words() -> tuple[str, ...]:
+    return _GOES_ON + notice_text.forms("notice.continuing_unchanged_failure",
+        "The owner ended FAIL without changing source. The route is continuing once.")
 
 
 def _printed(name: str) -> str:
@@ -2130,7 +2142,7 @@ def _cleanup_only_result(receipt: dict) -> dict | None:
 def _cleanup_only_text(receipt: dict, completed: dict) -> str:
     attempts = ", ".join(receipt["monitored_attempt_ids"])
     text = (f"The exact settled completion for {attempts} was already received by the current parent. "
-            "This notice retains cleanup observation only; the process cleanup is still live or unknown "
+            f"{CLEANUP_ONLY_WORDS}; the process cleanup is still live or unknown "
             "under the existing controller. Do not restart the goal, repeat completed follow-through, "
             "or ask the user whether to wait or cancel. This notice grants no process signal, registry "
             "rewrite, retry, or cancellation. Preserve any new failure, conflict, unfinished work, or "
@@ -2314,9 +2326,8 @@ def _settling_text(receipt: dict, settled: list[tuple[str, str]]) -> str:
     residue = _residue_text(receipt)   # a sealed residue already names its pids
     pids = [] if residue else _live_pids(receipt, running)
     named = f" (pid {', '.join(map(str, pids))})" if pids else ""
-    return ("Hearting supervision: the worker ended normally, but a process it started is still running "
-            "-- not a blockage, and not finished either. "
-            f"reason=supervisor-exited owner={receipt['owner_attempt_id']}. "
+    return (SETTLING_HEAD
+            + f"reason=supervisor-exited owner={receipt['owner_attempt_id']}. "
             f"{', '.join(attempts)} finished with PASS; {', '.join(running)} still has a running "
             f"process{named}. It may be Hearting's own cleanup or work the worker started. Do not report "
             "the work as finished while it runs; if it is the user's work, tell the user it is still "

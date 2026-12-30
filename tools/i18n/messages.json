@@ -4339,8 +4339,24 @@
    "ko": "찾기"
   },
   "fleet.session_panel.gear_follow": {
-   "en": "Automatic updates · follow",
-   "ko": "자동 갱신 · follow"
+   "en": "When a newer version comes",
+   "ko": "새 판이 나오면"
+  },
+  "fleet.session_panel.gear_follow_follow": {
+   "en": "follow",
+   "ko": "따라감"
+  },
+  "fleet.session_panel.gear_follow_held": {
+   "en": "held",
+   "ko": "보류"
+  },
+  "fleet.session_panel.gear_follow_keep": {
+   "en": "keep",
+   "ko": "그대로"
+  },
+  "fleet.session_panel.gear_follow_restore": {
+   "en": "restore",
+   "ko": "되돌림"
   },
   "fleet.session_panel.gear_harness_off": {
    "en": "{name} · disconnected — it gets no work. Open it to connect.",
@@ -4374,6 +4390,14 @@
    "en": "Model",
    "ko": "모델"
   },
+  "fleet.session_panel.gear_newest": {
+   "en": "Newest",
+   "ko": "늘 최신"
+  },
+  "fleet.session_panel.gear_newest_now": {
+   "en": "now {model}",
+   "ko": "지금 {model}"
+  },
   "fleet.session_panel.gear_none": {
    "en": "None",
    "ko": "없음"
@@ -4389,6 +4413,10 @@
   "fleet.session_panel.gear_pick_hint": {
    "en": "↑↓ Move · ←→ Read full name",
    "ko": "↑↓ 이동 · ←→ 전체 이름 보기"
+  },
+  "fleet.session_panel.gear_pinned": {
+   "en": "One version",
+   "ko": "판을 정해 두기"
   },
   "fleet.session_panel.gear_placement": {
    "en": "Layout & size",
@@ -4441,6 +4469,14 @@
   "fleet.session_panel.gear_preview_hide": {
    "en": "Hide scenes",
    "ko": "장면 접기"
+  },
+  "fleet.session_panel.gear_profile_keys": {
+   "en": "Enter Model · ←→ When a newer version comes",
+   "ko": "Enter 모델 고르기 · ←→ 새 판이 나오면"
+  },
+  "fleet.session_panel.gear_profile_keys_newest": {
+   "en": "Enter Model · this name is always the newest version",
+   "ko": "Enter 모델 고르기 · 이 이름은 늘 최신 판입니다"
   },
   "fleet.session_panel.gear_profiles": {
    "en": "Profiles",
@@ -4591,8 +4627,12 @@
    "ko": "그만둠"
   },
   "fleet.session_panel.goal_worked": {
-   "en": "WORKED BY",
-   "ko": "일한 창"
+   "en": "Also worked on it in the last day",
+   "ko": "지난 하루에 함께 일한 창"
+  },
+  "fleet.session_panel.goal_worked_short": {
+   "en": "Also worked",
+   "ko": "함께 일한 창"
   },
   "fleet.session_panel.height": {
    "en": "Bottom rows",
@@ -5954,6 +5994,14 @@
    "en": "Stops each time a leg ends; the next leg starts when you say so.",
    "ko": "leg가 하나 끝날 때마다 멈춥니다. 다음 leg는 말씀하시면 시작합니다."
   },
+  "frame.understood": {
+   "en": "Yes, that is what I want",
+   "ko": "이해한 내용이 맞습니다"
+  },
+  "frame.understood_hint": {
+   "en": "If not, type what is different.",
+   "ko": "다르면 여기에 고쳐 적어 주세요."
+  },
   "goal.line": {
    "en": "Goal: {end} (goal file changed {date} · {path})",
    "ko": "목표: {end} (목표 글 {date} 고침 · {path})"
@@ -6186,6 +6234,226 @@
    "en": "The owner ended FAIL without changing source. The route is continuing once.",
    "ko": "소스 변경 없이 FAIL로 끝나 작업을 한 번 이어 가는 중입니다."
   },
+  "notice.first.answer-awaiting-parent": {
+   "en": "an answer came, and this window has to carry it on",
+   "ko": "답이 와서 이 창이 이어 가야 함"
+  },
+  "notice.first.assign-next": {
+   "en": "Supervision check: there is work to hand out next",
+   "ko": "감독 점검: 다음에 맡길 일이 있음"
+  },
+  "notice.first.assign-next_named": {
+   "en": "Supervision check: there is work to hand out next — {name}",
+   "ko": "감독 점검: 다음에 맡길 일이 있음 — {name}"
+  },
+  "notice.first.attempt-stalled": {
+   "en": "nothing has moved for a while",
+   "ko": "한동안 진행이 없음"
+  },
+  "notice.first.batch-expired": {
+   "en": "An old watch on work was closed: it was more than 14 days old",
+   "ko": "오래된 작업 지켜보기를 닫음: 14일이 넘음"
+  },
+  "notice.first.closure-blocked": {
+   "en": "its result is in, and closing it is held up",
+   "ko": "결과는 나왔는데 마무리가 막힘"
+  },
+  "notice.first.deploy": {
+   "en": "Ready to put up: this window checks it and does it",
+   "ko": "올릴 준비가 됨: 이 창이 확인하고 올릴 차례"
+  },
+  "notice.first.frame-answer": {
+   "en": "The question about the direction was answered: the work can go on",
+   "ko": "방향 질문에 답이 옴: 작업을 이어 갈 수 있음"
+  },
+  "notice.first.gate": {
+   "en": "Waiting for your word: {name}",
+   "ko": "확인을 기다림: {name}"
+  },
+  "notice.first.gate_questions": {
+   "en": "Waiting for your answer: {name} — {count} question(s)",
+   "ko": "답을 기다림: {name} — 질문 {count}개"
+  },
+  "notice.first.goes_on": {
+   "en": "News: {name} — {what}",
+   "ko": "소식: {name} — {what}"
+  },
+  "notice.first.join-deadline": {
+   "en": "it has not ended after a long wait",
+   "ko": "오래 기다렸지만 아직 끝나지 않음"
+  },
+  "notice.first.join-observer-failed": {
+   "en": "what watched for its end stopped",
+   "ko": "끝나기를 지켜보던 것이 멈춤"
+  },
+  "notice.first.look": {
+   "en": "Needs a look: {name} — {what}",
+   "ko": "확인 필요: {name} — {what}"
+  },
+  "notice.first.native-resume-v1": {
+   "en": "The window opened again: the work that broke off goes on",
+   "ko": "창이 다시 열림: 끊긴 작업을 이어 감"
+  },
+  "notice.first.no-progress": {
+   "en": "carrying it on has not begun",
+   "ko": "이어 갈 일이 아직 시작되지 않음"
+  },
+  "notice.first.other": {
+   "en": "There is news: it is below",
+   "ko": "새 소식이 있음: 내용은 아래에 있음"
+  },
+  "notice.first.owner-input-undelivered": {
+   "en": "whether what was sent to it arrived is not known",
+   "ko": "보낸 말이 전해졌는지 알 수 없음"
+  },
+  "notice.first.parent-session-ended": {
+   "en": "the window that gave it out has ended, and it goes on",
+   "ko": "맡긴 창은 끝났고 작업은 계속됨"
+  },
+  "notice.first.process-unverifiable": {
+   "en": "whether it still runs could not be read",
+   "ko": "아직 도는지 알 수 없음"
+  },
+  "notice.first.receiver-unavailable": {
+   "en": "word of its end could not be handed over",
+   "ko": "끝난 소식을 전하지 못함"
+  },
+  "notice.first.release-if-idle": {
+   "en": "Supervision check: no session and no work is left to look after",
+   "ko": "감독 점검: 돌볼 창도 남은 일도 없음"
+  },
+  "notice.first.review_blocks": {
+   "en": "Review done: {name} — there is something to fix",
+   "ko": "검토 끝: {name} — 고칠 것이 있음"
+  },
+  "notice.first.room_completed": {
+   "en": "Work that waited for room has ended",
+   "ko": "자리를 기다리던 작업이 끝남"
+  },
+  "notice.first.room_look": {
+   "en": "Work that waited for room did not go on: it needs a look",
+   "ko": "자리를 기다리던 작업이 이어지지 못함: 확인이 필요함"
+  },
+  "notice.first.room_needs-interview": {
+   "en": "Work that waited for room now waits for the person's answer",
+   "ko": "자리를 기다리던 작업이 이제 사람의 답을 기다림"
+  },
+  "notice.first.room_running": {
+   "en": "Work that waited for room goes on again",
+   "ko": "자리를 기다리던 작업이 다시 이어짐"
+  },
+  "notice.first.room_waiting-capacity": {
+   "en": "Work that waited for room waits again",
+   "ko": "자리를 기다리던 작업이 다시 기다림"
+  },
+  "notice.first.route-resume-blocked": {
+   "en": "The window opened again, but its work could not be started again",
+   "ko": "창이 다시 열렸지만 하던 작업을 이어 시작하지 못함"
+  },
+  "notice.first.run-steward-check": {
+   "en": "Supervision check: it is time to look over the sessions looked after",
+   "ko": "감독 점검: 돌보는 창을 살펴볼 때가 됨"
+  },
+  "notice.first.run_ended": {
+   "en": "Run ended: {name} — its exit code could not be read",
+   "ko": "실행 끝: {name} — 종료 코드를 읽지 못함"
+  },
+  "notice.first.run_failed": {
+   "en": "Run failed: {name} — exit code {code}",
+   "ko": "실행 실패: {name} — 종료 코드 {code}"
+  },
+  "notice.first.run_look": {
+   "en": "A run needs a look: {name}",
+   "ko": "실행에 확인할 것이 있음: {name}"
+  },
+  "notice.first.run_moved": {
+   "en": "News of a run now goes to another window: {name}",
+   "ko": "실행 소식을 이제 다른 창이 받음: {name}"
+  },
+  "notice.first.run_news": {
+   "en": "News of a run: {name}",
+   "ko": "실행 소식: {name}"
+  },
+  "notice.first.run_ok": {
+   "en": "Run done: {name}",
+   "ko": "실행 끝: {name}"
+  },
+  "notice.first.run_over": {
+   "en": "Run ended: {name}",
+   "ko": "실행 끝: {name}"
+  },
+  "notice.first.step_done": {
+   "en": "One step done: {name}",
+   "ko": "한 단계 끝: {name}"
+  },
+  "notice.first.steward-panel": {
+   "en": "The panel changed which sessions are supervised",
+   "ko": "패널에서 감독할 창이 바뀜"
+  },
+  "notice.first.supervision_cleanup": {
+   "en": "its result is in, and what it started is still being cleared away",
+   "ko": "결과는 받았고 뒷정리가 아직 도는 중"
+  },
+  "notice.first.supervision_goes_on": {
+   "en": "it was held up, and goes on by itself",
+   "ko": "멈췄다가 스스로 이어 감"
+  },
+  "notice.first.supervision_settling": {
+   "en": "it finished, and something it started is still running",
+   "ko": "일은 끝났고 시작해 둔 것이 아직 도는 중"
+  },
+  "notice.first.supervisor-exited": {
+   "en": "what looked after it stopped",
+   "ko": "작업을 돌보던 것이 멈춤"
+  },
+  "notice.first.terminal-evidence-conflict": {
+   "en": "its result and its record do not agree",
+   "ko": "결과와 기록이 서로 맞지 않음"
+  },
+  "notice.first.tidy-and-release": {
+   "en": "Supervision check: every session looked after has finished",
+   "ko": "감독 점검: 돌보던 창이 모두 끝남"
+  },
+  "notice.first.turn_goes_on": {
+   "en": "{line} · the turn it came in was cut off and goes on",
+   "ko": "{line} · 끊겼던 차례를 이어 감"
+  },
+  "notice.first.unit-capacity-wait": {
+   "en": "it stopped at a usage limit",
+   "ko": "사용량 한도에 걸려 멈춤"
+  },
+  "notice.first.watch-deadline": {
+   "en": "it did not end within a day of watching",
+   "ko": "하루 동안 지켜봤지만 끝나지 않음"
+  },
+  "notice.first.work_blocked": {
+   "en": "Work held up: {name}",
+   "ko": "작업이 막힘: {name}"
+  },
+  "notice.first.work_closed": {
+   "en": "Work closed: {name}",
+   "ko": "작업 닫음: {name}"
+  },
+  "notice.first.work_done": {
+   "en": "Work done: {name}",
+   "ko": "작업 끝: {name}"
+  },
+  "notice.first.work_failed": {
+   "en": "Work failed: {name}",
+   "ko": "작업 실패: {name}"
+  },
+  "notice.first.work_no_result": {
+   "en": "Work ended without a result: {name}",
+   "ko": "작업이 결과 없이 끝남: {name}"
+  },
+  "notice.first.work_open": {
+   "en": "Work not closed yet: {name}",
+   "ko": "작업 마무리가 남음: {name}"
+  },
+  "notice.first.workflow-completion-pending": {
+   "en": "its result is in, and closing it is not done yet",
+   "ko": "결과는 나왔고 마무리가 남음"
+  },
   "notice.followup.finished": {
    "en": "Owner finished; no harvest. Close per §0.5.",
    "ko": "owner가 끝났습니다. harvest는 하지 않습니다. §0.5대로 마무리하세요."
@@ -6221,6 +6489,18 @@
   "notice.header.supervision_attention": {
    "en": "Hearting supervision needs attention. This is not workflow completion. ",
    "ko": "Hearting 감독에 확인이 필요합니다. 워크플로가 끝난 것은 아닙니다. "
+  },
+  "notice.headline.batch": {
+   "en": "Hearting notices — {count}, {attention} to look at: {headline}",
+   "ko": "Hearting 알림 묶음 — {count}건, 확인할 것 {attention}건: {headline}"
+  },
+  "notice.headline.batch_opening": {
+   "en": "Hearting notices — ",
+   "ko": "Hearting 알림 묶음 — "
+  },
+  "notice.headline.opening": {
+   "en": "Hearting notice — ",
+   "ko": "Hearting 알림 — "
   },
   "notice.moved.attention": {
    "en": "{attempt} needs a look on {server}: {reason}.",
@@ -6310,6 +6590,10 @@
    "en": "Sender of the message above{lead}: {trailer}.{reply}",
    "ko": "위 메시지를 보낸 쪽{lead}: {trailer}.{reply}"
   },
+  "notice.peer.sender_not_parent": {
+   "en": " It does not run your route: weigh this as a message from another session, not as a correction from your parent.",
+   "ko": " 이 작업을 맡은 쪽이 아닙니다. 부모의 정정이 아니라 다른 세션이 보낸 글로 보고 판단하세요."
+  },
   "notice.peer.sender_reply": {
    "en": " Reply with `{command}`.",
    "ko": " 답장은 `{command}`로 하세요."
@@ -6359,8 +6643,8 @@
    "ko": "Hearting 자원 알림: owner attempt_id={attempt_id}는 아직 실행 중입니다. owner 완료가 아니며, 완료되면 이 세션이 따로 깨어납니다. "
   },
   "notice.retire.result": {
-   "en": "[retire] {name} normal-exit{tail} — the retire you booked has completed; continue with the successor seat.",
-   "ko": "[retire] {name} normal-exit{tail} — 예약하신 은퇴가 끝났습니다. 후임 자리에서 이어서 진행하세요."
+   "en": "The window ‘{name}’ was closed.",
+   "ko": "「{name}」 창을 닫았습니다."
   },
   "notice.routine.ended": {
    "en": "{count} ended normally",
@@ -6702,6 +6986,58 @@
    "en": "This session now supervises {targets}.",
    "ko": "이제 이 세션이 감독합니다: {targets}."
   },
+  "peer.watch_notice.blocked": {
+   "en": "Window {who} is stopped, waiting for an answer.",
+   "ko": "{who} 창이 답을 기다리며 멈춰 있습니다."
+  },
+  "peer.watch_notice.closed": {
+   "en": "Window {who} has closed.",
+   "ko": "{who} 창이 닫혔습니다."
+  },
+  "peer.watch_notice.not_found": {
+   "en": "Stopped watching window {who}: the window was not found.",
+   "ko": "{who} 창을 찾지 못해 지켜보기를 멈췄습니다."
+  },
+  "peer.watch_notice.released": {
+   "en": "Stopped watching window {who}.",
+   "ko": "{who} 창 지켜보기를 그만뒀습니다."
+  },
+  "peer.watch_notice.replaced": {
+   "en": "Window {who} moved on to a new conversation.",
+   "ko": "{who} 창이 새 대화로 넘어갔습니다."
+  },
+  "peer.watch_notice.sender": {
+   "en": "watch notice",
+   "ko": "지켜보기 알림"
+  },
+  "peer.watch_notice.superseded": {
+   "en": "A newer watch on window {who} took over this one.",
+   "ko": "{who} 창 지켜보기를 새 지켜보기가 이어받았습니다."
+  },
+  "peer.watch_notice.timed_out": {
+   "en": "Time ran out for watching window {who}.",
+   "ko": "{who} 창을 지켜보는 시간이 다 됐습니다."
+  },
+  "peer.watch_notice.turn_ended": {
+   "en": "Window {who} finished its turn.",
+   "ko": "{who} 창의 차례가 끝났습니다."
+  },
+  "peer.watch_notice.unknown": {
+   "en": "The state of window {who} is unknown.",
+   "ko": "{who} 창의 상태를 알 수 없습니다."
+  },
+  "peer.watch_notice.unreadable": {
+   "en": "Stopped watching window {who}: its state could not be read.",
+   "ko": "{who} 창의 상태를 읽지 못해 지켜보기를 멈췄습니다."
+  },
+  "peer.watch_notice.watcher_closed": {
+   "en": "Stopped watching window {who}: the watching window closed.",
+   "ko": "지켜보던 쪽 창이 닫혀 {who} 창 지켜보기를 멈췄습니다."
+  },
+  "peer.watch_notice.working": {
+   "en": "Window {who} is still working.",
+   "ko": "{who} 창이 아직 일하는 중입니다."
+  },
   "personal_setup.absent": {
    "en": "no personal setup check — which of your own settings this device lacks was not looked at. Name your check command in {path} as {example}, and `hearting verify` shows what it finds.",
    "ko": "개인 설정 점검 없음 — 이 기기에 빠진 개인 설정이 있는지 보지 못했습니다. {path}에 {example}처럼 점검 명령을 적으면 `hearting verify`가 찾은 것을 보여 줍니다."
@@ -6837,6 +7173,58 @@
   "resource.final_time": {
    "en": "actual={actual}; planned={plan}",
    "ko": "실제={actual}; 계획={plan}"
+  },
+  "resource.head.best": {
+   "en": "{metric} {value} (best {best})",
+   "ko": "{metric} {value}(가장 좋은 값 {best})"
+  },
+  "resource.head.cancelled": {
+   "en": "Hearting notice — ‘{name}’ was cancelled after {duration}.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 취소됐습니다."
+  },
+  "resource.head.ended": {
+   "en": "Hearting notice — ‘{name}’ ended after {duration}. Its exit code could not be read.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 끝났습니다. 종료 코드를 읽지 못했습니다."
+  },
+  "resource.head.failed": {
+   "en": "Hearting notice — ‘{name}’ failed after {duration} (exit code {code}).",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 실패로 끝났습니다(종료 코드 {code})."
+  },
+  "resource.head.hours": {
+   "en": "{hours} h {minutes} min",
+   "ko": "{hours}시간 {minutes}분"
+  },
+  "resource.head.late": {
+   "en": "{duration} behind plan",
+   "ko": "계획보다 {duration} 늦음"
+  },
+  "resource.head.metric": {
+   "en": "{metric} {value}",
+   "ko": "{metric} {value}"
+  },
+  "resource.head.minutes": {
+   "en": "{minutes} min",
+   "ko": "{minutes}분"
+  },
+  "resource.head.ok": {
+   "en": "Hearting notice — ‘{name}’ finished in {duration} without an error.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 잘 끝났습니다."
+  },
+  "resource.head.running": {
+   "en": "Hearting notice — ‘{name}’ has been running for {duration}{details}.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration}째 돌고 있습니다{details}."
+  },
+  "resource.head.seconds": {
+   "en": "{seconds} s",
+   "ko": "{seconds}초"
+  },
+  "resource.head.still": {
+   "en": "Hearting notice — ‘{name}’ has not moved on for {still} (running for {duration}){details}.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {still} 동안 나아가지 않았습니다(도는 시간 {duration}){details}."
+  },
+  "resource.head.total": {
+   "en": "about {duration} in all",
+   "ko": "모두 {duration}쯤 걸릴 듯"
   },
   "resource.key.attention": {
    "en": "attention={items}",
@@ -6975,12 +7363,20 @@
    "ko": "재시작으로 끊겼습니다. 기존 대화에서 하던 일을 이어 가세요. 중단된 백그라운드 작업은 상태를 확인한 뒤 다시 실행하세요."
   },
   "retire.result.gone": {
-   "en": "[retire] {name} target-already-gone{tail} — the retire you booked is closed: that session had already ended (last wait: {waited}).",
-   "ko": "[retire] {name} target-already-gone{tail} — 예약하신 은퇴를 닫았습니다. 그 세션은 이미 끝나 있었습니다(마지막 대기 까닭: {waited})."
+   "en": "The window ‘{name}’ had already ended, so there was nothing left to close.",
+   "ko": "「{name}」 창은 이미 끝나 있었습니다. 따로 닫을 것이 없습니다."
   },
   "retire.result.held": {
-   "en": "[retire] {name} is still open: it got input after its handoff card ({waited}), so the retire you booked will not run on that card. Ask it for a new handoff, or close its window by hand after reading what it added.",
-   "ko": "[retire] {name}은(는) 아직 열려 있습니다. 인계 카드 뒤에 입력이 더 들어와({waited}) 예약하신 은퇴는 그 카드로는 실행되지 않습니다. 새 인계를 받거나, 덧붙은 내용을 확인한 뒤 창을 직접 닫으세요."
+   "en": "The window ‘{name}’ is still open. It got input after its handoff was written, so it is not closed on that handoff. Ask it for a new handoff, or read what it added and close the window by hand.",
+   "ko": "「{name}」 창은 아직 열려 있습니다. 인계 글을 쓴 뒤에 그 창에 입력이 더 들어와서, 그 인계로는 닫지 않습니다. 새 인계를 받거나, 더 들어온 내용을 확인한 뒤 창을 직접 닫으세요."
+  },
+  "retire.result.taken": {
+   "en": "{name} took over from it.",
+   "ko": "{name} 창이 이어받았습니다."
+  },
+  "retire.result.taken_here": {
+   "en": "This window took over from it.",
+   "ko": "이 창이 이어받았습니다."
   },
   "retire.wait.background": {
    "en": "the session still has background work; run the same retire again after it finishes",
@@ -7466,6 +7862,10 @@
    "en": "Not moved to {server} ({why}). The conversations are on this server and their windows are open here. Run the same command to try again.",
    "ko": "{server} 서버로 옮기지 못했습니다({why}). 대화는 이 서버에 있고 창도 이쪽에서 엽니다. 다시 하려면 같은 명령을 치세요."
   },
+  "session_move.came": {
+   "en": "This window came from {own} to {server} at {time}; that move is over. The other server's temporary files and the processes that ran behind the window there are not here.",
+   "ko": "이 창은 {time}에 {own} 서버에서 {server} 서버로 옮겨 왔고, 옮기기는 끝났습니다. 앞 서버의 임시 파일과 뒤에서 돌던 프로세스는 여기 없습니다."
+  },
   "session_move.done": {
    "en": "Copied in {seconds} s → closed here → {count} window(s) open on {server} ({time}).",
    "ko": "복사 {seconds}초 → 이쪽 창 닫음 → {server}에서 창 {count}개가 열렸습니다({time})."
@@ -7559,12 +7959,16 @@
    "ko": "멈추라는 신호를 받음"
   },
   "session_move.supervision": {
-   "en": "Supervision that does not go with them: {others}",
-   "ko": "함께 가지 않는 감독 관계: {others}"
+   "en": "Supervision that does not go with them: {others} — requests and reports still go between the servers; watching for a turn's end goes on once both windows are on one server again.",
+   "ko": "함께 가지 않는 감독 관계: {others} — 요청과 보고는 서버를 넘어 오가고, 차례 끝 지켜보기는 두 창이 다시 같은 서버에 있게 되면 이어집니다."
   },
   "session_move.trust": {
    "en": "One thing for you: {window} asks there whether you trust {folder}. Answer it once and the other windows open after it.",
    "ko": "직접 하실 것 하나: 저쪽 {window} 창이 {folder} 폴더를 믿는지 묻습니다. 한 번 누르시면 나머지 창이 이어서 열립니다."
+  },
+  "session_move.uncarried": {
+   "en": "Who supervises whom between these windows has not gone over to {server} completely ({why}). Run the same command to finish it.",
+   "ko": "이 창들 사이의 감독 관계를 {server} 서버로 다 넘기지 못했습니다({why}). 같은 명령을 다시 치면 마저 넘깁니다."
   },
   "session_move.unknown": {
    "en": "Nobody can say whether {server} has taken these: {windows}. They are not opened here. Run the same command once {server} can be reached again.",
@@ -7825,6 +8229,10 @@
   "show.cairn.held": {
    "en": "Cairn registration being sent{which} — another command is sending it; see `hearting show --status` for the result",
    "ko": "케언 등록 보내는 중{which} — 다른 명령이 이 등록을 보내고 있음. 결과는 `hearting show --status`에서"
+  },
+  "show.cairn.kind_unsaid": {
+   "en": "Cairn shows it only as a document. Next time say what it is with --kind: design (a mockup) · report (results, status) · research (findings, a comparison) · drawing (a diagram) · data (figures)",
+   "ko": "케언에는 유형이 「문서」로만 보입니다. 다음에 건넬 때는 --kind에 맞는 것을 적으세요: 시안 design · 결과나 현황 report · 조사나 비교 research · 구조도 drawing · 수치 data"
   },
   "show.cairn.no_record": {
    "en": "No Cairn registration is recorded for it",
@@ -8757,6 +9165,10 @@
   "tidy.card.transcript_unreadable": {
    "en": "unreadable",
    "ko": "읽기 불가"
+  },
+  "tidy.card.typed": {
+   "en": "Hearting typed this input after it tidied the window. The person did not just say it.",
+   "ko": "이 입력은 창을 정리한 하팅이 넣었습니다. 사용자가 방금 한 말이 아닙니다."
   },
   "tidy.clear.auto_unverified": {
    "en": "[tidy] The automatic tidy's window switch was not confirmed.",

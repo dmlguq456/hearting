@@ -2026,7 +2026,9 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward, replay=Fa
 
     if relation is None and not source_gone:
         raise ValueError("handoff-source-not-holder")
-    if relation is not None and context.get("same_seat") and not acceptance.get("supervision_moved"):
+    if relation is not None and not acceptance.get("supervision_moved"):
+        # Every handoff closes its predecessor, a new window in its seat or one already open, so the
+        # supervision goes too; a request or a delegation is no handoff and reaches nothing here.
         # Once per acceptance: what a predecessor that goes on working takes up later is its own. The work
         # has moved now (False), the role below has not (True): a replay for the role moves no work again.
         acceptance["supervision_moved"] = False
@@ -2040,6 +2042,7 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward, replay=Fa
         except (OSError, ValueError, RuntimeError, st.StateError) as exc:
             raise ValueError("handoff-role-unsettled") from exc  # replayed like an unread registry
         acceptance["supervision_moved"] = True
+        peer._save_pending(row)  # said before the reply and the retire, either of which can stop here
     if source_gone:
         if (relation is not None and completed != "normal-exit" and not acceptance.get("settled")
                 and not _handoff_window_gone(successor, steward)):

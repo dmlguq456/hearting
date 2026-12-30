@@ -250,6 +250,14 @@ names that same thread: a repaint between the two reads (same rows and input
 epoch, only the revision advanced), and a membership lookup that returns
 nothing. An empty lookup does not tell a TUI without a daemon from a failed
 observation, so it is never the ground; the independent native proof is.
+One window has neither proof: while a thread's turn runs, its hooks included,
+Codex 0.180 does not move the thread's origin, so a window reopened with it then
+is never named and the origin stays a port nobody holds. A complete reading that
+says so, the thread ID in the command that reopened the window and the same
+footer in both reads together select it, a repaint between them included. A
+second window reopened with that thread, another ID in the footer, or a footer
+that cannot be read leaves it unknown. No start hook runs in such a window: the
+first prompt or stop that proves its thread selects the `-` seat.
 This reuses the existing attachment and selection event; projected status text,
 model/context telemetry and an arbitrary screen UUID never supply authority.
 Unknown, conflicting, worker, remote or changed evidence grants no attachment or input.
@@ -627,8 +635,9 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   (`DIRECT`, `DISPATCH`, and a route's direction check in its line's place) stand under it as they are drawn anywhere (a box's count is what stands
   in it, an empty box is not drawn). A heading is `GOAL` (green and bold while a route runs under it, dim otherwise), the goal
   document's end state in bold on up to two rows, the supervisor's number its title names (`[74]`) at the right end, and one dim row of the person's
-  words (`「…」`). Under them, where other windows launched work for the goal in the last day, their row: `일한 창  [83] [5a]` (`WORKED BY`), the latest
-  first, each number as PEERS draws it, the last ones counted (`+2`) where the cells are short; the one that set it is on the heading already. Routes of no goal stand under
+  words (`「…」`). The other windows that launched work for the goal in the last day have no row in the panel: they are the top row of the goal's popup
+  (below), `지난 하루에 함께 일한 창  [83] [5a]` (`Also worked on it in the last day`), the latest first, each number in its harness's color; short of cells
+  the words shorten first (`함께 일한 창`), then the last numbers are counted (`+2`); the one that set it is on the heading already. Routes of no goal stand under
   `GOAL 없음` (`GOAL none`), there only with a route under it. The discussion with the person stands over the headings, and `SHELL` and `SCHEDULED` after them all with an empty
   row between, one box each as in a window with no goal: which goal a command is for is not known. A window with no goal of its own keeps its route
   boxes without a heading; with no goal anywhere the tab is exactly what it was.
@@ -636,7 +645,8 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   windows that launched work for it. One whose title names no number stands in the windows that launched work for it alone: who set it is not known, and
   is not guessed. Who works on a goal is counted from the launches the registry already holds and is declared nowhere (12-26, the person: "근데 팀은
   유동적이고 바뀔수 있는데 팀이라는 개념을 패널에 기록해두는것이 좋은건지 모르곘는데?", then 「일한 창을 세어 보이기」: the team a supervisor used to record was, that
-  same day, five windows where three had worked), so a window comes and goes by itself; what a window did for a goal without launching work is not counted. A window
+  same day, five windows where three had worked; 12-30, of the row they then had under the heading: "패널 목표에 일한 창이라고 따로 한줄 더 먹는게 굳이
+  필요한가... 싶은데..", then 「빼고 목표 창으로 옮기기」: they are counted as before and stand in the popup), so a window comes and goes by itself; what a window did for a goal without launching work is not counted. A window
   that received a request naming the goal, or shares its folder, does not have it, and nothing lists the goals of other windows.
   A window that took a seat on is read as the window before it (12-29, the person: "인계를 해도 패널에 뜨는건 다 안넘어온 느낌인데?"): what the
   earlier one launched until it handed the seat on counts for the one that holds the seat now (`dispatch_seat_handover.seats_moved`, from the
@@ -652,11 +662,11 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   not kept alike by the three runtimes). A goal leaves only by its status line, whatever time passes (12-29, the person: "애초에 목표는 명시적으로 닫는게 아닌이상 닫으면 안되지"; `goal_line.standing`): one that has not moved for two days, one at rest and, for a day, an ended one stand under all the headings and boxes, a row each (`GOAL <its first words>…   5일째 멈춤  [74]`), found in the project's artifact folder. A document that is gone or cannot be read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
   document until it changes, and reads the registry back only to the newest row it knows. A first reading that takes long goes on behind the panel,
   which stands without headings until then.
-  Short of rows the headings give way before any box: the empty rows between them and before `SHELL`, the person's words, the end state's second row, then who
-  worked on it; then, `SHELL` and `SCHEDULED` having given theirs, the still goals' rows but one that counts them (`멈춘 목표 4 ›`, a press lists them); then the boxes' own steps. A window of the routes takes
+  Short of rows the headings give way before any box: the empty rows between them and before `SHELL`, the person's words, the end state's second
+  row; then, `SHELL` and `SCHEDULED` having given theirs, the still goals' rows but one that counts them (`멈춘 목표 4 ›`, a press lists them); then the boxes' own steps. A window of the routes takes
   the running ones first, whichever goal they stand under, each goal's lower border counting its own hidden ones. An own goal keeps its one row to
   the last, and one whose running routes no box shows says how many run (`도는 2`). A press on a heading opens it in a
-  popup (`GOAL`, no section of the ←→ cycle): the work that finished for it in the last seven days, a row each, and the document whole.
+  popup (`GOAL`, no section of the ←→ cycle): who else worked on it, the work that finished for it in the last seven days, a row each, and the document whole.
   **Direction check box** (12-16, the person: "사용자와 직접 토론하는 라우팅도 있잖아? 그건 작업에 떠야할거고", "토론은 그냥 프롬프트 창에서 해도 상관없지?"):
   a framed route's direction check (`frame-review`) stands above the route boxes in the discussions' box, `╭─ 1 DISCUSSION ── 답 필요 ›─╮`:
   `⇄ <title>`, `frame · 물을 것 N` with the route's time, and, only while a question of that route is answered in this window, `◑ 답 필요:
@@ -981,7 +991,8 @@ box's top line the routes popup, the table; a request row the MESSAGES popup, on
   (the second ending in `…`), then the owner two cells in (the mark, the doer's recorded role as a dim label, then harness,
   model and effort). In the expanded side panel (11-30: a unit route's worker and a frame leg too, no `CTX` row of its own for any doer), the owner's and workers' CTX values end in one column at the right edge of
   the workers' content, inside the border of a closed box. At 50 panel cells and wider the percent has a five-cell gauge.
-  Narrower panels show the percent alone. Short of cells, effort goes first, then the harness, then the model is shortened.
+  Narrower panels show the percent alone. Short of cells, effort goes first, then the gauge, from every row of that route at once (12-30: where one of
+  them holds its harness beside its model only without it), then the harness, then the model is shortened.
   Under it the session's NOW stands on one row
   four cells in (the value Fleet's session rows carry for that session, handed over by the cache producer from the job it already
   read: no read of its own; a word wider than the row is cut by cells so no row is wider than the box; the row
@@ -1003,14 +1014,16 @@ box's top line the routes popup, the table; a request row the MESSAGES popup, on
   only the top line and the left side, `none` the stage row and the workers hung by `↳` four cells in (their NOW eight
   cells in), as before. A route with no workers has no box: its stage text is on its first line (`· 3/6: execute`) where the name has room there, and where it does not (the default width among them) its stage row `staged 3/6: execute` stands under the owner (11-18, round 5); a frame route's legs have none either. Where the closed
   box's text would be under 24 cells wide it is the open one; short of rows its closing line goes first. A frame route has no owner yet: `● frame → ??`, its two legs (`frame`,
-  `frame-alt`) hung straight under it two cells in, and, once both are done and the direction
+  `alt`) straight under it where an owner's row stands, with no arrow (12-30, the person: "일반 라우팅의 owner, worker 표시와 frame에서의 frame 쪽 하네스 표시
+  방식이 좀 다른것 같네?", then 「둘 다 이대로 바꾸기」), and, once both are done and the direction
   is asked for, `◑ frame → ?? · waiting for direction` (not blinking); the person's choice
   continues the same route in the same place (`frame ✓ → code(standard)`), no new route stands
   beside it. Exactly one thing blinks per route, on Fleet's beat: the current stage's name while a
-  stage line stands (so no `●` follows it), else the first row's mark. The role column is the
-  route's own width. Short of cells the values go from the back, whole: the chain behind, then the
+  stage line stands (so no `●` follows it), else the first row's mark. The role column is six
+  cells (`worker`) in every route, so the harness starts at one place after the role; a route that records no role has no such column, and a unit
+  route's is as wide as its unit's name. Short of cells the values go from the back, whole: the chain behind, then the
   intensity (`● code`), the stage line's word `staged` (`3/7: execute`), effort, the
-  harness. Short of rows, the closed box's closing line goes first, then each NOW's row (11-30: a route's and a worker's NOW is one row at
+  gauge, the harness. Short of rows, the closed box's closing line goes first, then each NOW's row (11-30: a route's and a worker's NOW is one row at
   every height, and its context stands on the identity row beside the model, so no second NOW row and no `CTX` row is given back);
   owner and worker lines then take their existing one-row form with its percent and time columns. A unit route's row gives up its values in
   one order at every height (11-30, review of #2028): from the gauge's five cells to the bare number before each step, then the effort,
@@ -1543,7 +1556,12 @@ window and the selected row scrolls into view. Panel placement does not select a
 The first list groups panel layout and appearance, one model row per harness, and Fleet's
 allocation and steward controls. Tab moves between groups, / finds nested fields, and Enter
 opens a group or selects a model and then its effort. The picker uses Fleet's choices, including
-OpenCode variants. Context length and eligible follow cells use Fleet's same targets and setters.
+OpenCode variants. A profile is one row (12-30, the person: "claude쪽은 프로필 수정이 안되네? 자동 갱신? 이런것도 없는것 같고?", then
+「둘 다 이대로 바꾸기」): its model, and beside it what a newer version does to it (`새 판이 나오면`: `따라감`, `그대로`, `보류` or `되돌림`),
+set with ←→; no separate list holds these. A name that stands for the newest model (`opus`) says `늘 최신` and has nothing to set.
+Profiles that read one shared line show and change its one state. Where the state column does not fit beside every profile's whole name,
+the selected row's state comes first in the description under the rows.
+Context length and eligible follow cells use Fleet's same targets and setters.
 The panel groups preview Hearting's existing session-shell policy:
 side/bottom layout, panel position (right, the default, or left), side width,
 narrow-window behavior, auxiliary detail, theme, shade, `route line`

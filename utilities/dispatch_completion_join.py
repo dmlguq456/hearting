@@ -1697,7 +1697,7 @@ def _receipt_has_blocked_owner(jobs: str, children) -> bool:
     """True when the receipt holds a done owner child that ended dead-worker-blocked.
 
     A BLOCKED owner's notice body predates the blocker line and delivery
-    recovery matches already-sent bytes against completion_match_followups,
+    recovery matches already-sent bytes against COMPLETION_MATCH_VARIANTS,
     whose legacy variant omits that body; adding any blocker line would leave
     no variant equal to what main delivered. The suppression is therefore
     receipt-wide, not per child: a sibling's line in a mixed receipt (say a
@@ -2043,7 +2043,8 @@ def ended_review_followup(row: ChildRow | None, route, *, jobs, resume, agent_ho
                f"command:\n{resume}" if verdict == "FAIL" else ""))
 
 
-# Current body first. The remaining variants are only for exact delivery matching.
+# Current body first. The remaining variants are only for exact delivery matching, where a message
+# has no id of Hearting's (OpenCode) or a person may have edited it (a waiting Codex item).
 # ``legacy_refusal_tail`` reproduces the body main delivered before the refused-review tail
 # changed: the provider line is present, but the tail is the pre-refusal wording. The network
 # cause line and the ended review's own next step are newer still, so that older body has neither.
@@ -2059,23 +2060,6 @@ def with_sent_wordings(texts) -> tuple[str, ...]:
     texts = tuple(texts)
     sent = (text.replace(_BLOCKED_OWNER_STEP, _SENT_BLOCKED_OWNER_STEP) for text in texts)
     return tuple(dict.fromkeys((*texts, *sent)))
-
-
-def completion_match_followups(receipt: dict, *, jobs: str, current: str | None = None) -> tuple[str, ...]:
-    """Keep the current send body first and render the other match variants."""
-    if current is None:
-        current = completion_followup_text(receipt, jobs=jobs)
-    rendered = (current, *(completion_followup_text(receipt, jobs=jobs, **options)
-                           for options in COMPLETION_MATCH_VARIANTS[1:]))
-    rendered = with_sent_wordings(rendered)
-    # A sent body may have been worded in another language than this reader's: only the
-    # follow-up's first line differs, so swap it instead of reading the registry again.
-    swapped = []
-    for has_summary in RUNTIME_V1_FOLLOWUP_PREFIXES:
-        forms = runtime_v1_followup_forms(has_summary)
-        swapped.extend(text.replace(sent, other, 1) for text in rendered
-                       for sent in forms if sent in text for other in forms if other != sent)
-    return (*rendered, *(text for text in dict.fromkeys(swapped) if text not in rendered))
 
 
 def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failure: bool = True,
@@ -2527,9 +2511,11 @@ def cached_batch_delivery_state(
 
 def acknowledged_attempt_receipt(
     jobs: Path, attempt_id: str, *, recipient_sid: str,
-    parent_completion_delivery: str,
+    parent_completion_delivery: str, read_context=None,
 ) -> dict[str, object] | None:
-    """Read one exact ACKed terminal receipt, including BLOCKED/FAIL outcomes."""
+    """Read one exact ACKed terminal receipt, including BLOCKED/FAIL outcomes.
+
+    ``read_context``: the lineage a display pass already observed; without one it is read fresh."""
     if not attempt_id or not recipient_sid or not parent_completion_delivery:
         return None
     try:
@@ -2544,7 +2530,7 @@ def acknowledged_attempt_receipt(
         if (meta.get("delivery_intent") != "1"
                 or meta.get("parent_completion_delivery") != parent_completion_delivery
                 or not meta.get("parent_sid")
-                or effective_parent(meta, jobs) != recipient_sid
+                or effective_parent(meta, jobs, read_context=read_context) != recipient_sid
                 or terminal_conflict_pending(meta)
                 or not meta.get("delivery_id") or not meta.get("delivery_receipt_digest")
                 or not meta.get("delivery_row_revision")):

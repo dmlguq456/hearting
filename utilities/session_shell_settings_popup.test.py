@@ -62,13 +62,15 @@ ui.save(s,async(op,payload)=>{console.log(JSON.stringify(payload));return {ok:fa
             self.assertIn(latest, [backup.read_bytes() for backup in path.parent.glob("*.backup-*")])
 
     @contextmanager
-    def shared_tier(self):
+    def shared_tier(self, cells=({"harness": "codex", "cells": [
+            {"target": "tier/deep", "model": "original", "state": "follow", "followable": True}]},)):
+        """``cells=None``: the states as the product reads them from the table, no model list being there."""
         import model_config
-        cells = [{"harness": "codex", "cells": [
-            {"target": "tier/deep", "model": "original", "state": "follow", "followable": True}]}]
+        lists = {} if cells else {h: model_catalog.ModelCatalog(h, state="unavailable", source="fixture", observed_at=1)
+                                  for h in shell.HARNESSES}
         with tempfile.TemporaryDirectory() as tmp, fixture_env.patched_environment(Path(tmp), ROOT), \
-             mock.patch.object(model_catalog, "read_catalogs", return_value={}), \
-             mock.patch.object(focus, "_read_follow", return_value=cells):
+             mock.patch.object(model_catalog, "read_catalogs", return_value=lists), \
+             mock.patch.object(focus, "_read_follow", **({"return_value": list(cells)} if cells else {"side_effect": focus._read_follow})):
             path = model_config.user_path("codex")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(shared_tier_codex_table(), encoding="utf-8")
@@ -101,6 +103,153 @@ s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');
             self.assertEqual(saved["profile_target"]["codex"]["balanced-deep"], "tier/deep")
             self.assertEqual(saved["profile_map"]["codex"]["balanced-deep"], view["profiles"]["balanced-deep"])
             self.assertEqual([p.read_bytes() for p in path.parent.glob("models.conf.bak*")], [original])
+
+    def test_the_second_profile_of_a_shared_line_takes_its_own_state_with_its_model(self):
+        """The state a row shows is the one saved for it, whichever of the line's profiles it is: a model and a state chosen on
+        `balanced-deep` were saved as `deep`'s state."""
+        import model_follow_mark
+        pick = """
+const on=name=>{s.index=ui.items(s).findIndex(r=>r.profile&&r.name===name);};
+const row=name=>ui.items(s).find(r=>r.profile&&r.name===name),state=name=>s.value[row(name).follow];
+const model=(name,id)=>{on(name);key('\\r');s.index=ui.items(s).findIndex(r=>r.name===id);key('\\r');
+  s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');};
+const back=name=>{const [id,effort]=s.base['codex/profile/'+name];on(name);key('\\r');s.index=ui.items(s).findIndex(r=>r.name===id);
+  key('\\r');s.index=ui.items(s).findIndex(r=>r.name===effort);key('\\r');};
+const said=(...want)=>{const got=['deep','balanced-deep'].map(state);if(String(got)!==String(want))throw new Error(got+' for '+want);};
+"""
+        for edit, shown, kept, items in (
+                # its model, then its state: the shared line stays as it was
+                ("model('balanced-deep',MODEL);said('follow','follow');on('balanced-deep');key('+');", ("follow", "keep"),
+                 {"CFG_MODEL_PROFILE_BALANCED_DEEP"}, 2),
+                # its state first, which both rows show, then its model: the state goes with the row it was set on
+                ("on('balanced-deep');key('+');said('keep','keep');model('balanced-deep',MODEL);", ("follow", "keep"),
+                 {"CFG_MODEL_PROFILE_BALANCED_DEEP"}, 2),
+                # a state set on the other row stays there too: no row changes what it says when a model is picked
+                ("on('deep');key('+');model('balanced-deep',MODEL);", ("keep", "keep"),
+                 {"CFG_TIER_DEEP_MODEL", "CFG_MODEL_PROFILE_BALANCED_DEEP"}, 3),
+                # both leave the line, one with a state of its own
+                ("model('deep',MODEL);model('balanced-deep',MODEL);on('deep');key('+');", ("keep", "follow"),
+                 {"CFG_MODEL_PROFILE_DEEP"}, 3),
+                # back at its old model a row reads the shared line again
+                ("model('balanced-deep',MODEL);on('balanced-deep');key('+');back('balanced-deep');said('follow','follow');"
+                 "on('deep');key('+');", ("keep", "keep"), {"CFG_TIER_DEEP_MODEL"}, 1)):
+            with self.subTest(edit=edit), self.shared_tier(cells=None) as path:
+                view = shell.panel_model_settings()["models"]["codex"]
+                self.assertEqual(view["follow"]["tier/deep"]["profiles"], ["deep", "balanced-deep"])
+                chosen = next(name for name, _ in view["choices"] if name != view["profiles"]["deep"][0])
+                payload = self.popup_payload(shell.DISPLAY_DEFAULTS, "ui.loaded(s,'models',{ok:true,models:{codex:"
+                                             + json.dumps(view) + "}});s.page='codex';" + pick
+                                             + edit.replace("MODEL", json.dumps(chosen)) + "said(%s,%s);" % tuple(map(json.dumps, shown)))
+                self.assertEqual(len(payload), items, payload)
+                answer = shell.panel_model_settings(payload)
+                self.assertTrue(answer["ok"], answer)
+                marks = model_follow_mark.read_marks(path.read_text())
+                self.assertEqual({key for key, mark in marks.items() if mark["kind"] == "keep"}, kept)
+                after = shell.panel_model_settings()["models"]["codex"]
+                states = {name: cell["state"] for cell in after["follow"].values() for name in cell["profiles"]}
+                self.assertEqual((states["deep"], states["balanced-deep"]), shown)
+                self.assertEqual({name: after["profiles"][name] == [chosen, "high"] for name in ("deep", "balanced-deep")},
+                                 {name: "model(%r" % name in edit and "back(" not in edit for name in ("deep", "balanced-deep")})
+
+    def test_a_state_can_be_kept_while_no_model_list_is_read(self):
+        """The window offers every state it shows: `follow` beside a model no list tells of was refused on save."""
+        import model_follow_mark
+        with self.shared_tier() as path:
+            cells = [{"harness": "codex", "cells": [
+                {"target": "tier/deep", "model": "original", "state": "follow", "why": "no-catalog", "followable": None}]}]
+            with mock.patch.object(focus, "_read_follow", return_value=cells):
+                self.assertEqual(shell.panel_model_settings()["models"]["codex"]["follow"]["tier/deep"]["state"], "follow")
+                answer = shell.panel_model_settings([["codex", "follow", "tier/deep", "keep", "deep"]])
+            self.assertEqual((answer["ok"], answer["saved"]), (True, [0]))
+            self.assertEqual(model_follow_mark.read_marks(path.read_text())["CFG_TIER_DEEP_MODEL"]["kind"], "keep")
+
+    def test_a_narrow_window_says_the_state_it_has_no_column_for(self):
+        """At 32 cells the arrows still set the state: what they set is first under the rows, the model to put back in its row."""
+        view = {"codex": {"profiles": {"deep": ["gpt-6.2-sol", "max"], "light": ["gpt-6-luna", "low"]}, "choices": [], "clearable": [],
+                          "context": 600000, "windows": [], "newest": {}, "aliases": {},
+                          "follow": {"profile/deep": {"profile": "deep", "profiles": ["deep"], "state": "follow", "undo": "gpt-6.1-sol@max"}}}}
+        script = r"""
+const assert=require('node:assert/strict'),dir=process.argv[1],v=require(dir+'/panel-view.cjs'),ui=require(dir+'/settings-popup.cjs');
+for(const language of ['ko','en'])for(const side of [true,false]){
+ const labels=Object.fromEntries(Object.entries(require(dir+'/../../tools/i18n/messages.json').messages)
+  .filter(([k])=>k.startsWith('fleet.session_panel.')).map(([k,x])=>[k.split('.').pop(),x[language]]));
+ const s=ui.create({...v.defaults},labels);ui.loaded(s,'models',{ok:true,models:JSON.parse(process.argv[2])});
+ s.page='codex';s.index=ui.items(s).findIndex(r=>r.name==='deep');
+ const drawn=()=>v.render({settings:s,width:32,height:34,side,model:{labels}}).rows.map(r=>r.map(p=>p.text).join(''));
+ const has=(...words)=>{const lines=drawn();for(const w of words)assert(lines.some(x=>x.includes(w)),w+'\n'+lines.join('\n'));};
+ const states=['follow','restore','keep'].map(w=>labels['gear_follow_'+w]);
+ has('▶  deep  gpt-6.2-sol@max','│ '+states[0]+' · ');
+ ui.key(s,'\x1b[C');assert.equal(s.value['codex/follow/profile/deep'],'gpt-6.1-sol@max');
+ has('▶* deep  gpt-6.1-sol@max','│ → '+states[1]+' gpt-6.1');
+ ui.key(s,'\x1b[C');assert.equal(s.value['codex/follow/profile/deep'],'keep');
+ has('▶* deep  gpt-6.2-sol@max','│ → '+states[2]);
+}
+"""
+        done = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell"), json.dumps(view)],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_each_profile_says_beside_its_model_what_a_newer_version_does(self):
+        """12-30: one row for a profile. A name for the newest model of its family has nothing to follow or keep; the profiles
+        that read one shared line show its one state, and `←→` on either changes it."""
+        catalogs = {"claude": model_catalog.ModelCatalog(
+            "claude", models=("opus", "sonnet", "claude-opus-9-9", "claude-sonnet-9-9"), state="available", source="fixture",
+            observed_at=1, aliases={"opus": "claude-opus-9-9", "sonnet": "claude-sonnet-9-9"})}
+        with self.shared_tier(), mock.patch.object(model_catalog, "read_catalogs", return_value=catalogs):
+            table = shell.panel_model_settings()["models"]
+        claude = {name: pair[0] for name, pair in table["claude"]["profiles"].items() if pair}
+        self.assertEqual(table["claude"]["newest"], {name: "claude-%s-9-9" % model for name, model in claude.items()
+                                                     if model in ("opus", "sonnet")})
+        self.assertIn("deep", table["claude"]["newest"])
+        self.assertEqual(table["codex"]["newest"], {})
+        self.assertEqual(table["codex"]["follow"]["tier/deep"]["profiles"], ["deep", "balanced-deep"])
+        script = r"""
+const assert=require('node:assert/strict'),dir=process.argv[1],v=require(dir+'/panel-view.cjs'),ui=require(dir+'/settings-popup.cjs');
+const labels=Object.fromEntries(Object.entries(require(dir+'/../../tools/i18n/messages.json').messages)
+ .filter(([k])=>k.startsWith('fleet.session_panel.')).map(([k,x])=>[k.split('.').pop(),x.ko]));
+const s=ui.create({...v.defaults},labels),enter='\r',esc='\x1b',right='\x1b[C',up='\x1b[A';
+ui.loaded(s,'models',{ok:true,models:JSON.parse(process.argv[2])});
+const drawn=(width=120)=>v.render({settings:s,width,height:34,side:true,model:{labels}}).rows.map(r=>r.map(p=>p.text).join(''));
+const row=(name,width)=>drawn(width).find(x=>new RegExp('│ ... ?'+name+' ').test(x))||'';
+const to=(page,name)=>{s.page=page;s.index=ui.items(s).findIndex(r=>r.profile&&r.name===name);assert(s.index>=0,name);};
+to('claude','deep');
+assert.match(row('deep'),/ opus@\w+ +늘 최신 +│/);assert(!row('deep').includes('‹'),row('deep'));
+assert(drawn().some(x=>x.includes('프로필 ─')&&x.includes('새 판이 나오면')),drawn().join('\n'));
+ui.key(s,right);assert.deepEqual(ui.edits(s),[],'nothing to set beside a name for the newest');
+// Its own list has the name it holds, first, with the model it is now; the versions stand apart under it.
+ui.key(s,enter);
+const list=drawn(),at=w=>list.findIndex(x=>x.includes(w));
+assert(at('늘 최신 ─')<at('지금 claude-opus-9-9')&&at('지금 claude-opus-9-9')<at('판을 정해 두기 ─'),list.join('\n'));
+assert.match(list[at('지금 claude-opus-9-9')],/ opus +지금 claude-opus-9-9 +✓ /);
+assert.deepEqual(ui.items(s).map(r=>[r.name,r.group]),[['opus','newest'],['sonnet','newest'],['claude-opus-9-9','pinned'],['claude-sonnet-9-9','pinned']]);
+// A version chosen in its place is not called the newest, before it is saved either; the name chosen again is.
+const pick=name=>{s.index=ui.items(s).findIndex(r=>r.name===name);ui.key(s,enter);ui.key(s,enter);};
+pick('claude-opus-9-9');assert(row('deep').includes('claude-opus-9-9')&&!row('deep').includes('늘 최신'),row('deep'));
+ui.key(s,enter);pick('sonnet');assert.match(row('deep'),/ sonnet@\w+ +늘 최신 +│/);
+ui.key(s,enter);pick('opus');
+// Two profiles on one line: one state, set from either row.
+to('codex','balanced-deep');
+for(const name of ['deep','balanced-deep'])assert.match(row(name),/‹ 따라감 +›/);
+ui.key(s,right);
+for(const name of ['deep','balanced-deep'])assert.match(row(name),/‹ 그대로 +›/);
+assert.deepEqual(ui.edits(s),['codex/follow/tier/deep']);
+assert.equal(drawn().filter(x=>x.includes('Codex deep · balanced-deep · 새 판이 나오면   따라감 → 그대로')).length,1,drawn().join('\\n'));
+// The column stands only where every profile's name is whole beside it, in both languages.
+for(const language of ['ko','en']){
+ Object.assign(labels,Object.fromEntries(Object.entries(require(dir+'/../../tools/i18n/messages.json').messages)
+  .filter(([k])=>k.startsWith('fleet.session_panel.')).map(([k,x])=>[k.split('.').pop(),x[language]])));
+ for(let width=32;width<=120;width+=4){
+  const lines=drawn(width),all=lines.join('\\n'),column=lines.some(x=>x.includes(labels.gear_profiles)&&x.includes(labels.gear_follow));
+  for(const line of lines)assert([...line].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0)<=width,line);
+  assert.equal(lines.filter(x=>x.includes('‹ '+labels.gear_follow_keep)).length,column?2:0,width+all);
+  if(column)for(const name of ['deep','balanced-deep','balanced'])assert(lines.some(x=>x.includes(' '+name+' ')),width+all);
+  assert(width<48||column,width+all);
+ }
+}
+"""
+        done = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell"), json.dumps(table)],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_model_only_keeps_the_shared_tiers_update_preference(self):
         import model_config
@@ -412,7 +561,7 @@ key(down);assert.equal(ui.edits(s).length,1);key(esc);assert.equal(active().name
 for(let i=0;i<16;i++)key(right);assert(plain(draw(38,24)).includes('END'));
 key(enter);key(down);key(enter);assert.deepEqual(s.value['codex/profile/deep'],[long,'slow']);
 assert.equal(ui.edits(s).length,2);assert(plain(draw()).includes('미저장 2'));
-key('\t');assert.equal(active().target,'tier/top');key(right);assert.equal(s.value[active().key],'old@high');
+key('\x1b[A');assert.equal(active().target,'tier/top');key(right);assert.equal(s.value[active().follow],'old@high');
 key('\t');key(right);assert.equal(s.value[active().key],1000000);
 key(esc);key('d');assert.equal(s.value.steward_interval,7200);assert.equal(s.value.side_width,40);
 assert.equal(s.value['codex/profile/deep'][1],'slow');key('/');key('간격');key(enter);key('-');
@@ -640,6 +789,21 @@ require('node:readline').createInterface({input:process.stdin}).on('line',async 
   try{say({value:await eval('(async()=>{'+got.js+'})()')??null});}catch(e){say({error:String(e.stack)});}
 });
 """
+
+
+class WordsTest(unittest.TestCase):
+    def test_the_window_is_sent_every_word_the_catalog_has_for_it(self):
+        """12-30: "늘 최신" and "따라감" stood as `Newest` and `follow`, for the panel sent the words of a list kept by hand."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from fleet.session_panel import presentation
+        name = "fleet.session_panel."
+        words = {key[len(name):]: said for key, said in json.loads((ROOT / "tools/i18n/messages.json").read_text())["messages"].items()
+                 if key.startswith(name + "gear_")}
+        self.assertGreater(len(words), 80)
+        for declared, lang in (("Korean", "ko"), ("English", "en")):
+            with self.subTest(lang=lang), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": declared}):
+                sent = presentation({}, {}, "claude", "", 40)["labels"]
+                self.assertEqual({key: sent.get(key) for key in words}, {key: said[lang] for key, said in words.items()})
 
 
 class HarnessConnectionTest(unittest.TestCase):

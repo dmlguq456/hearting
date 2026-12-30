@@ -157,6 +157,21 @@ def native_lifetime(harness, session_id, *, pid=None, pid_start=None, pid_namesp
         return "unknown"
 
 
+def letter_lifetime(row, harness, session_id, native):
+    """``native`` (``native_lifetime``) for an ordinary letter's recipient, or ``ended`` for a registered owner whose
+    attempt is over: its transcript lies in its own worker home, so the native reading cannot tell. Requests and
+    reports keep the native word."""
+    if native != "unknown" or row.get("request"):
+        return native
+    try:
+        from dispatch_owner_input import session_ended
+        from dispatch_seat_handover import _default_jobs
+        jobs = _default_jobs()
+        return "ended" if jobs is not None and session_ended(jobs, harness, session_id) else native
+    except Exception:  # noqa: BLE001 - a registry that cannot be read proves no end
+        return native
+
+
 def native_gone(harness, session_id, *, observation=None):
     """Whether a session whose end cannot be told is gone from this server: no process holds it
     under a complete reading and its conversation is not here under any name.
@@ -293,9 +308,14 @@ def _resume_native_receiving_turn(duty, store, row, record, recipient_sid, stora
             store.update(duty["id"], state="unknown", delivery="pending",
                          observation={**observation, "reason": "native-receipt-body-unavailable"})
             return True
+        import delivery_first_line
         from dispatch_completion_join import completion_followup_text
+        from dispatch_registry_cache import registry_read_scope
         encoded = json.dumps(receipt, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-        followup = completion_followup_text(receipt, jobs=str(jobs_path))
+        with registry_read_scope():     # the text and its first line read the registry once
+            followup = completion_followup_text(receipt, jobs=str(jobs_path))
+            first_line = delivery_first_line.turn_goes_on(
+                delivery_first_line.receipt_first_line(receipt, followup, jobs_path))
         request_context = observation.get("native_request_context")
         original_request = None
         request_reference = None
@@ -346,7 +366,7 @@ def _resume_native_receiving_turn(duty, store, row, record, recipient_sid, stora
             source_record = {"source": "unavailable", "status": "unavailable",
                              "reason": source_reason}
         message = _native_continuation_message(
-            thread_id=recipient_sid, turn_id=turn_id, source_turn_id=source_turn_id,
+            first_line=first_line, thread_id=recipient_sid, turn_id=turn_id, source_turn_id=source_turn_id,
             receipt_text=encoded,
             followup=followup, source_messages=source_messages,
             original_request=original_request,
@@ -445,8 +465,9 @@ def _native_user_message_sources(turn):
 def _native_continuation_message(*, thread_id, turn_id, source_turn_id,
                                  receipt_text, followup, source_messages,
                                  original_request=None, request_reference=None,
-                                 source_unavailable_reason=None):
+                                 source_unavailable_reason=None, first_line=""):
     import codex_queue_delivery
+    import notice_text
 
     prefix = ("AGENT_HARNESS_COMPLETION_V1\n" + receipt_text + "\n" + followup
               + f"\nThe exact receiving turn {turn_id} was interrupted. Continue its approved follow-through "
@@ -474,11 +495,11 @@ def _native_continuation_message(*, thread_id, turn_id, source_turn_id,
         source_body = ""
     full = prefix + source_header + source_body
     if len(full.encode("utf-8")) <= _NATIVE_QUEUE_MESSAGE_LIMIT:
-        return full
+        return notice_text.with_first_line(first_line, full, _NATIVE_QUEUE_MESSAGE_LIMIT)
     if original_request is not None and request_reference:
         bounded = prefix + request_reference
         if len(bounded.encode("utf-8")) <= _NATIVE_QUEUE_MESSAGE_LIMIT:
-            return bounded
+            return notice_text.with_first_line(first_line, bounded, _NATIVE_QUEUE_MESSAGE_LIMIT)
     references = ", ".join(item["item_id"] for item in source_messages)
     if not references:
         raise codex_queue_delivery.QueueDeliveryError(
@@ -490,7 +511,7 @@ def _native_continuation_message(*, thread_id, turn_id, source_turn_id,
     if len(bounded.encode("utf-8")) > _NATIVE_QUEUE_MESSAGE_LIMIT:
         raise codex_queue_delivery.QueueDeliveryError(
             "native-continuation-message-over-limit")
-    return bounded
+    return notice_text.with_first_line(first_line, bounded, _NATIVE_QUEUE_MESSAGE_LIMIT)
 
 
 def _settle_claude_native_dispatch_receipt(root, storage_recipient, row,
@@ -551,9 +572,9 @@ def _holds_back(outcome, root, storage, record, harness, sid) -> bool:
 
 def received_by_a_holder(root, storage, record, jobs) -> bool:
     """Whether this record must not be sent (again): a session that held its job has it. It is settled once that
-    session's model has answered. A notice or a question is looked for in its present recipient's conversation, and a
-    run's end its supervisor is about to take also where it was before: the session it is kept for and those its seat
-    went on to.
+    session's model has answered. A notice or a question is looked for in its present recipient's conversation and in
+    those it may have reached before that one (``dispatch_seat_handover.notice_sessions``): a window can read it and
+    close before anything settles it.
 
     The record is looked for where that session keeps its own, by its harness and not the asking carrier's: a
     receiver, of any harness, may look before the session that handed the route on does. A copy its Codex queue
@@ -561,21 +582,21 @@ def received_by_a_holder(root, storage, record, jobs) -> bool:
     very moment counts as there, and the next look finds it read. What cannot be looked up proves nothing.
     """
     from dispatch_completion_join import JoinContractError, current_attempt_row
-    from dispatch_seat_handover import (SUPERVISED_KEY, completion_recipient, job_sessions, record_recipient_binding,
-                                        seat_way, supervised_end, supervision_owners)
+    from dispatch_seat_handover import (completion_recipient, job_sessions, notice_sessions, record_recipient_binding,
+                                        supervision_owners)
     from dispatch_session_sweep import _recipient_harness, is_completion_record
     if not is_completion_record(record):
         try:
+            from peer_read_context import PeerReadContext
+            context = PeerReadContext()         # whose it is and was, from one look at the seats and the processes
             kept = _recipient_harness(record.get("recipient_kind") or "") or ""
-            pair = record_recipient_binding(record, storage, jobs=jobs, harness=kept)
+            pair = record_recipient_binding(record, storage, jobs=jobs, harness=kept, read_context=context)
             if pair is None:
                 return False
             if pair[0] != "codex" and _has_completion(root, storage, None, record, jobs, *pair):
                 return True
-            taken = supervised_end(record, pair)        # {} unless ``pair`` takes it as a supervisor
-            return bool(taken) and any(
-                _has_completion(root, storage, None, record, jobs, *one)
-                for one in {*(seat_way(storage, kept) or ()), tuple(taken[SUPERVISED_KEY].split(":", 1))})
+            return any(_has_completion(root, storage, None, record, jobs, *one)
+                       for one in sorted(notice_sessions(record, storage, kept, pair, jobs, read_context=context)))
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             return False
     try:
@@ -614,6 +635,9 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
         texts = codex_queue_delivery.received_texts(socket, sid, record["delivery_id"])
         evidence = {"harness": harness, "session_id": sid, "source": SOURCE_BY_HARNESS[harness],
                     "bindings": delivered_in(texts, record, storage)}
+        if evidence["bindings"] and (failed := codex_queue_delivery.unanswered_texts(socket, sid, record["delivery_id"])):
+            evidence["bindings"] = delivered_in([text for text in texts if text not in failed], record, storage)
+            evidence["unanswered"] = delivered_in(failed, record, storage)
     else:
         evidence = conversation_evidence(harness, sid, record, storage)
     outcome = settle_native_receipt(root, storage, harness, sid, record, evidence,

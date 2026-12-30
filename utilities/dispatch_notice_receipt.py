@@ -32,7 +32,19 @@ def gateway_delivery_id(receipt: dict) -> str:
 def context(receipt: dict, delivery_id: str, lang: str | None = None) -> dict:
     # Only a supervision notice is worded at render time; the others carry their stored words.
     options = {"lang": lang} if lang and receipt.get("kind") == "supervision" else {}
-    return codec(receipt).context(receipt, delivery_id, **options)
+    import delivery_first_line
+    import human_gate_receipt
+    import notice_text
+    from dispatch_registry_cache import registry_read_scope
+    with registry_read_scope():         # the text and its line read the registry once
+        value = codec(receipt).context(receipt, delivery_id, **options)
+        # The person reads first what happened. A session notice has no such part: its text is matched as its receipt words it.
+        for part in (value.get("additionalContext") or {}).values():
+            if isinstance(part, dict) and isinstance(part.get("value"), str):
+                part["value"] = notice_text.with_first_line(
+                    delivery_first_line.receipt_first_line(receipt, part["value"], lang=lang), part["value"],
+                    human_gate_receipt.MAX_CONTEXT_BYTES)
+    return value
 
 
 class NativeTextError(ValueError):

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 from dispatch_contract import process_start_ticks
 from parent_next_directive import steward_fields
+import notice_text
 import peer_obligations
 import shared_readiness
 
@@ -145,8 +146,47 @@ def _watch_paths(watch_id, root=None):
     )
 
 
+# The first line of a watch's notice, by receipt state: (`peer.watch_notice.<key>`, its English form).
+_WATCH_HEAD_UNKNOWN = ("unknown", "The state of window {who} is unknown.")
+_WATCH_HEADS = {
+    **dict.fromkeys(("idle", "done"), ("turn_ended", "Window {who} finished its turn.")),
+    "blocked": ("blocked", "Window {who} is stopped, waiting for an answer."),
+    **dict.fromkeys(("working", "finalizing"), ("working", "Window {who} is still working.")),
+    **dict.fromkeys(("session-ended", "pane-exited"), ("closed", "Window {who} has closed.")),
+    "session-replaced": ("replaced", "Window {who} moved on to a new conversation."),
+    "timeout": ("timed_out", "Time ran out for watching window {who}."),
+    "steward-exited": ("watcher_closed", "Stopped watching window {who}: the watching window closed."),
+    "superseded": ("superseded", "A newer watch on window {who} took over this one."),
+    "herdr-unavailable": ("unreadable", "Stopped watching window {who}: its state could not be read."),
+    "agent-not-found": ("not_found", "Stopped watching window {who}: the window was not found."),
+    "released": ("released", "Stopped watching window {who}."),
+}
+
+
+def _watch_who(arm, receipt):
+    """The watched window as a person knows it: its Fleet number, else its name, else harness and session start."""
+    agent = (receipt or {}).get("agent") or (arm or {}).get("agent") or {}
+    harness, sid, name = (str(agent.get(key) or "") for key in ("harness", "session_id", "name"))
+    sid = "" if sid == "-" else sid
+    number = peer_message.peer_alias(harness, sid)
+    if number != "[?]":
+        return number
+    # A "name" that only repeats the session id or the pane names nobody.
+    if name not in ("", "-", agent.get("pane")) and not (sid and (sid in name or sid.startswith(name))):
+        return peer_message._clean_display(name)
+    if sid and harness not in ("", "-"):
+        return f"{harness} {sid[:8]}"
+    return str((arm or {}).get("target") or "unknown")
+
+
+def watch_head_line(arm, receipt):
+    """Who did what, in the person's language: the line every harness's window shows for a watch's receipt."""
+    key, english = _WATCH_HEADS.get(str((receipt or {}).get("state")), _WATCH_HEAD_UNKNOWN)
+    return notice_text.text("peer.watch_notice." + key, english, who=_watch_who(arm, receipt))
+
+
 def watch_notice_lines(arm, receipt, more=False):
-    """What a watch's notice adds under its receipt line, one text for the three harnesses (a queued notice's body,
+    """What a watch's notice adds under its first line, one text for the three harnesses (a queued notice's body,
     the OpenCode sweep's row): a panel watch's first says one more comes (``more``: its second watch stands), and
     that second one (`told`), the last armed by itself, says no more come and how to watch on (12-09)."""
     if more:
@@ -181,9 +221,13 @@ def _prepare_watch_notice(watch_id, arm, receipt, more=False):
         return None
     agent = (receipt or {}).get("agent") or (arm or {}).get("agent") or {}
     target = agent.get("name") or agent.get("session_id") or (arm or {}).get("target") or "unknown"
-    body = "\n".join([f"[peer-steward] watch_id={watch_id} state={(receipt or {}).get('state', 'unknown')} "
-                      f"target={target}; exact watch receipt is available", *lines])
-    sender = {"harness": harness, "session_id": sid}
+    # Words first, for the person reading the window; the marker last, for the code that reads the notice back.
+    body = "\n".join([watch_head_line(arm, receipt), *lines,
+                      f"[peer-steward] watch_id={watch_id} state={(receipt or {}).get('state', 'unknown')} "
+                      f"target={target}"])
+    # The text ends with its sender's number, here the reader's own window: the name says what it is.
+    sender = {"harness": harness, "session_id": sid,
+              "name": notice_text.text("peer.watch_notice.sender", "watch notice")}
     if steward.get("project"):
         sender["project"] = steward["project"]
     recipient = {"harness": harness, "session_id": sid}

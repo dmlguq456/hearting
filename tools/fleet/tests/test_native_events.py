@@ -62,6 +62,29 @@ class NativeEventTests(unittest.TestCase):
         self.assertTrue(self.events.wait_changed(2.0))       # cleared dirty does not hide events
         self.assertFalse(self.events.take_changed())
 
+    def test_a_stream_is_told_apart_from_everything_else(self):
+        stream, registry = self.root / 'stream', self.root / 'registry'
+        stream.write_text('one'); registry.write_text('one')
+        self.events.configure((str(stream), str(registry)), streams=(str(stream),))
+        self.assertTrue(self.events.ready.wait(2)); self.events.take_changed()
+        stream.write_text('two')
+        self.assertTrue(self.events.wait_changed(2)); self.assertTrue(self.events.only_streams())
+        registry.write_text('two')
+        self.assertTrue(self.events.wait_changed(2)); self.assertFalse(self.events.only_streams())
+        self.events.wait_changed(.1); self.events.only_streams()
+        stream.write_text('three')
+        self.assertTrue(self.events.wait_changed(2)); self.assertTrue(self.events.only_streams())
+
+    def test_a_file_opened_for_writing_and_closed_unwritten_is_no_change(self):
+        path = self.root / 'registry'; path.write_text('one')
+        self.watch([path])
+        with path.open('a'):
+            pass                        # as a writer does to hold its lock
+        self.assertFalse(self.events.wait_changed(.3))
+        with path.open('a') as handle:
+            handle.write('two')
+        self.assertTrue(self.events.wait_changed(2))
+
     def test_a_missing_parent_is_followed_when_it_appears(self):
         path = self.root / 'new' / 'nested' / 'feed'
         self.watch([path])
@@ -70,6 +93,19 @@ class NativeEventTests(unittest.TestCase):
         self.assertTrue(self.events.ready.wait(2)); self.events.take_changed()
         path.write_text('later')
         self.assertTrue(self.events._dirty.wait(2), 'new parent was not watched after creation')
+
+    def test_a_parent_made_while_the_watch_is_installed_is_still_followed(self):
+        path = self.root / 'new' / 'feed'
+        look = native_events.NativeDisplayEvents._directories
+        def made_after_the_look(*sources):
+            found = look(*sources)
+            path.parent.mkdir(exist_ok=True)
+            return found
+        with mock.patch.object(native_events.NativeDisplayEvents, '_directories',
+                               side_effect=made_after_the_look):
+            self.watch([path])
+        path.write_text('created')
+        self.assertTrue(self.events._dirty.wait(2), 'the watch stayed on the old ancestor')
 
     def test_directory_permission_changes_invalidate_private_sources(self):
         path = self.root / 'feed'; path.write_text('value')
@@ -161,7 +197,7 @@ class NativeDisplayLoopTest(unittest.TestCase):
                 return details.DetailSnapshot(details.state_key(source), value)
         class Feed:
             def __init__(self, *_a, **_kw):
-                pass
+                self.results = {}
             def update(self, *_a):
                 return None, False
             def stop(self):
@@ -204,3 +240,7 @@ class NativeDisplayLoopTest(unittest.TestCase):
         self.assertEqual(samples[30], samples[10], 'idle UI clock ticks started source reads')
         self.assertEqual(samples[40], samples[30] + 1, 'source event was not consumed once')
         self.assertEqual(samples[70], samples[40], 'source reads continued after the event')
+
+
+if __name__ == "__main__":
+    unittest.main()

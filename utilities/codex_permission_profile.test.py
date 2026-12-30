@@ -169,6 +169,31 @@ class PermissionProfileTest(unittest.TestCase):
         self.assertEqual(body["filesystem"][str(artifact.resolve())], "write")
         self.assertEqual(body["filesystem"][str(self.dispatch_state.resolve())], "write")
 
+    def test_recordish_profile_of_a_home_cwd_keeps_only_its_own_runtime_folder(self):
+        # The launch gives a worker in the home folder a runtime folder under the managed state,
+        # which is inside that home. Dropped as source, every write there failed with EROFS.
+        from worker_bootstrap import runtime_dir_candidate
+        home = self.base / "home"
+        artifact = home / ".agent_reports"
+        artifact.mkdir(parents=True)
+        route_file = self.base / "home-route.json"
+        route_file.write_text(json.dumps({"cwd": str(home), "artifact_root": str(artifact),
+                                          "source_commit": "unversioned"}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HOME": str(home), "XDG_STATE_HOME": str(home / ".local/state")}), \
+             split_patch("dispatch_contract.launch_repository_identity",
+                         return_value=(str(home), "non-git")), \
+             mock.patch.object(profiles, "named_profiles_available", return_value=True):
+            for name in ("AGENT_RUNTIME_DIR", "HARNESS_STATE_ROOT"):
+                os.environ.pop(name, None)
+            runtime = runtime_dir_candidate(artifact, repository_kind="non-git", source_root=home)
+            self.assertIn(home.resolve(), Path(runtime).parents)
+            foreign = str(Path(runtime).with_name("0" * 64))
+            source = str(home / "documents")
+            config = profiles.recordish_profile_config(
+                str(home), [str(home), str(artifact), runtime, foreign, source], str(route_file))
+        filesystem = config["permissions"][profiles.RECORDISH_PROFILE_NAME]["filesystem"]
+        self.assertEqual(filesystem, {str(artifact.resolve()): "write", runtime: "write"})
+
     def test_recordish_profile_carves_user_cwd_out_of_ancestor_artifact_root(self):
         artifact = self.base / ".agent-workspace"
         cwd = artifact / "documents"

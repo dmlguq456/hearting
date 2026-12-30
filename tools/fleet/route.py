@@ -526,11 +526,16 @@ def _outcome_path(route_file):
     return str(p.with_name(p.stem + ".outcome.json"))
 
 
+_UNREAD = object()   # a file that is there and could not be read this once: never kept for its generation
+
+
 def _load_outcome_uncached(path):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except OSError:
+        return _UNREAD
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     if not isinstance(data, dict):
         return None
@@ -560,7 +565,9 @@ def _route_header(route_file):
     cached = _ROUTE_HEADERS.get(path)
     if cached is not None and cached[0] == generation:
         return cached[1]
-    route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+    held = _CACHE.get(os.path.abspath(path))      # ``load`` holds the document this same file is
+    route = (held[1] if held is not None and held[0] == generation and held[1] is not None
+             else json.loads(Path(route_file).read_text(encoding="utf-8")))
     header = (route.get("route_id"), route.get("artifact_root", ""), route.get("route_id", ""))
     if len(_ROUTE_HEADERS) >= _ROUTE_HEADER_LIMIT and path not in _ROUTE_HEADERS:
         _ROUTE_HEADERS.pop(next(iter(_ROUTE_HEADERS)))
@@ -589,7 +596,10 @@ def load_outcome(route_file, expect_id=None, expect_hash=None):
             outcome = cached[1]
         else:
             outcome = _load_outcome_uncached(path)
-            _OUTCOME_CACHE[path] = (key, outcome)
+            if outcome is _UNREAD:
+                outcome = None
+            else:
+                _OUTCOME_CACHE[path] = (key, outcome)
     finish_pending = None
     try:
         route_id, artifact_root, pending_route_id = _route_header(route_file)
@@ -695,7 +705,9 @@ def _load_uncached(abspath):
     try:
         with open(abspath, encoding="utf-8") as f:
             record = json.load(f)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except OSError:
+        return _UNREAD
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     if not isinstance(record, dict):
         return None
@@ -765,6 +777,20 @@ def _load_uncached(abspath):
     return result
 
 
+def _share_text(record):
+    """Hold the strings that thousands of kept route records repeat only once."""
+    if record is None:
+        return None
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+    try:
+        from runtime_observation import share_text
+    except ImportError:
+        return record
+    return share_text(record)
+
+
 def load(path, expect_hash=None, expect_id=None):
     """record dict | None. Never raises — any failure (missing file, bad json, hash mismatch,
     future schema, malformed nodes[], pipe/record mismatch) is a quiet None → caller falls back
@@ -784,6 +810,9 @@ def load(path, expect_hash=None, expect_id=None):
         record = cached[1]
     else:
         record = _load_uncached(abspath)
+        if record is _UNREAD:
+            return None
+        record = _share_text(record)
         _CACHE[abspath] = (key, record)
     if record is None:
         return None

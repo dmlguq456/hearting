@@ -20,6 +20,7 @@ this module never scans unrelated session directories and never reads ``jobs.log
 
 from __future__ import annotations
 
+import functools
 import json
 import hashlib
 import os
@@ -1547,6 +1548,25 @@ def _notice_run(record: dict) -> tuple[str, str]:
     return str(record.get("delivery_id") or name), name
 
 
+def _ends_run(record: dict) -> bool:
+    receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
+    key = str(receipt.get("key") or "")
+    return _EXPERIMENT_FINAL_KEY_RE.match(key) is not None or key.startswith("compute-run:")
+
+
+def _overtaken(records) -> set[int]:
+    """The notices, by `id`, that tell of a run on its way when its end came with them: "it has been running for two
+    hours" above "it ended" would tell the person the opposite of the text. No other notice stands in for one."""
+    ended = {_notice_run(record)[0] for record in records if _ends_run(record)}
+    return {id(record) for record in records if not _ends_run(record) and _notice_run(record)[0] in ended}
+
+
+def _event(record: dict) -> str:
+    """What a run's notice tells of, whichever part of it this is: its key less the part and the recipient."""
+    key = str((record.get("receipt") or {}).get("key") or record.get("delivery_id") or id(record))
+    return key.rsplit(":", 3)[0] if key.startswith("experiment:") else key
+
+
 ROUTINE_NAMES_SHOWN = 3
 # The same experiment attention posted again at a periodic checkpoint (`resource_progress`).
 _ATTENTION_CHECKPOINT_KEY_RE = re.compile(r"^experiment:[^:]+:attention-checkpoint:")
@@ -1585,23 +1605,19 @@ def _notice_layout(notice_records: list[tuple[Path, dict]], lang: str | None = N
         receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
         return str(receipt.get("key") or "")
 
-    def ends(record):
-        key = key_of(record)
-        return session_notice.EXPERIMENT_FINAL_KEY.match(key) is not None or key.startswith("compute-run:")
-
     def flags(record):
         return (kinds[id(record)] == session_notice.ATTENTION
                 or _ATTENTION_CHECKPOINT_KEY_RE.match(key_of(record)) is not None)
 
     failed = {run_of[id(record)] for _root, record in notice_records
-              if kinds[id(record)] == session_notice.ATTENTION and ends(record)}
+              if kinds[id(record)] == session_notice.ATTENTION and _ends_run(record)}
     flagged = {run_of[id(record)] for _root, record in notice_records if flags(record)}
     routine, held = [], []
     for root, record in notice_records:
         if kinds[id(record)] != session_notice.ROUTINE:
             continue
         run = run_of[id(record)]
-        outranked = run in failed or (run in flagged and not ends(record))
+        outranked = run in failed or (run in flagged and not _ends_run(record))
         (held if outranked else routine).append((root, record))
     fold = len(routine) >= 2 or any(session_notice.is_quiet(record.get("receipt"))
                                     for _root, record in routine)
@@ -1680,16 +1696,26 @@ def _notice_layout(notice_records: list[tuple[Path, dict]], lang: str | None = N
     return {"places": places, "routine": folded, "routine_line": line, "attached": attached}
 
 
-def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True,
-                     ignore_answer: bool = False, legacy_refusal_tail: bool = False,
-                     lang: str | None = None) -> str:
+def delivery_context(batches: list[tuple[Path, list[dict]]], *, first_line: bool = True,
+                     lang: str | None = None, **options) -> str:
     """The one text a parent receives for its delivered records, whichever runtime carries it.
 
     ``batches`` pairs each state root with the records claimed there. Gate notices are
     answered, completions are consumed, so they get separate instructions. Headings are in ``lang``
     (default: the declared language); receipt lines are the same bytes in every language.
+    Its first line tells the person what happened (`delivery_first_line`); without ``first_line`` it is
+    the text under that line, as releases before it sent the whole. ``options``: an earlier release's
+    wording, for a reader of sent text (``COMPLETION_MATCH_VARIANTS``).
     """
+    from dispatch_registry_cache import registry_read_scope
+    with registry_read_scope():         # the text and its line read the registry once
+        text = _delivery_text(batches, lang=lang, **options)
+        return _under_its_line(batches, text, lang) if first_line else text
 
+
+def _delivery_text(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True,
+                   ignore_answer: bool = False, legacy_refusal_tail: bool = False,
+                   lang: str | None = None) -> str:
     lang = lang or notice_text.language()
     gate_lines: list[tuple[str, str]] = []
     notice_records: list[tuple[Path, dict]] = []
@@ -1709,7 +1735,7 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             return text
 
     def bound_notice_text(root, record):
-        text = _notice_text(root, record, run_state_cache) + _supervised_line(record, lang)
+        text = _notice_text(root, _without_headline(record), run_state_cache) + _supervised_line(record, lang)
         storage_key = record.get(STORAGE_KEY)
         if not isinstance(storage_key, str) or not storage_key:
             return text
@@ -1770,8 +1796,25 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             whose = dict.fromkeys(_supervised_line(record, lang) for _root, record in layout["routine"])
             notice_lines.append("- " + layout["routine_line"] + "".join(whose)
                                 + "".join("\n" + marker for marker in markers))
+        # What the person in front of the window reads first: what happened, before what the agent is told of it.
+        # The newest of what needs a look, else the newest; never a run that goes well where the one that needs
+        # the look has no line of its own.
+        silent = held | _overtaken([record for _root, record in notice_records])
+        told = [(layout["places"].get(id(record), (3,))[0], record) for _root, record in notice_records
+                if id(record) not in silent]
+        runs = {_notice_run(record)[0] for _rank, record in told}
+        to_look = {_notice_run(record)[0] for rank, record in told if rank == 0}
+        rank, _newest, first = min(((rank, -(record.get("created_at_ns") or 0), _headline(record))
+                                    for rank, record in told if _headline(record)), default=(0, 0, ""))
+        if rank and to_look:
+            first = ""
+        if first and len(runs) > 1:
+            first = notice_text.text(
+                "notice.headline.batch", "Hearting notices — {count}, {attention} to look at: {headline}", lang,
+                count=len(runs), attention=len(to_look), headline=_headline_words(first))
         if notice_lines:
-            blocks.append(notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)
+            blocks.append((first + "\n" if first else "")
+                          + notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)
                           + "\n" + "\n".join(notice_lines))
     if lines:
         blocks.append(notice_text.text("notice.header.completion", COMPLETION_DELIVERY_HEADER, lang)
@@ -1779,6 +1822,29 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             f"- {line}" for _delivery_id, line in sorted(lines))
                       + "".join("\n" + follow for follow in followups))
     return "\n\n".join(blocks)
+
+
+def _under_its_line(batches, text: str, lang: str | None = None) -> str:
+    """``text`` of these records under the line that says what happened."""
+    import delivery_first_line
+    return notice_text.with_first_line(delivery_first_line.first_line(batches, text, lang), text)
+
+
+def _headline(record: dict) -> str:
+    """A run notice's first line (`session_notice.HEADLINE`), as its producer worded it; "" for any other."""
+    value = (record.get("receipt") or {}).get("headline")
+    return value if isinstance(value, str) else ""
+
+
+def _headline_words(headline: str) -> str:
+    """The same line less the opening it is known by, for a line that says elsewhere whose it is."""
+    return next((headline[len(opening):] for opening in notice_text.forms("notice.headline.opening", "Hearting notice — ")
+                 if headline.startswith(opening)), headline)
+
+
+def _without_headline(record: dict) -> dict:
+    return {**record, "receipt": {key: value for key, value in record["receipt"].items() if key != "headline"}} \
+        if _headline(record) else record
 
 
 MOVED_TEXT_CHARS = 12_000       # it is kept on the runner's duty, whose record has its own limit
@@ -1804,7 +1870,7 @@ def moved_delivery_text(root: Path, record: dict, server: str, *, lang: str | No
                                  lang, **of) if record.get(CONTINUED_KEY) else
                 notice_text.text("notice.moved.attention", "{attempt} needs a look on {server}: {reason}.", lang, **of))
     else:
-        line = _bounded_receipt_text({**record, "attempts": 1}, lang)
+        line = _bounded_receipt_text({**_without_headline(record), "attempts": 1}, lang)
     if is_human_gate_record(record):
         rest = notice_text.text(
             "notice.moved.gate", "It waits for the person's answer on {server}: in the panel or Fleet there, "
@@ -1814,7 +1880,8 @@ def moved_delivery_text(root: Path, record: dict, server: str, *, lang: str | No
     where = notice_text.text(
         "notice.moved.where", "This work is on {server}, which this window has left: commands that name it work only "
         "there. Give what is left to fix or to do as new work.", lang, server=server)
-    return "\n".join(filter(None, [head, "- " + line, receipt_marker(record, record[STORAGE_KEY]), rest, where]))
+    text = "\n".join(filter(None, [head, "- " + line, receipt_marker(record, record[STORAGE_KEY]), rest, where]))
+    return _under_its_line([(root, [record])], text, lang)
 
 
 def split_carried(batches: list[tuple[Path, list[dict]]], text: str) -> tuple[list, set[int], str]:
@@ -1902,6 +1969,15 @@ def _answered_question_secret(binding) -> bool:
     return _answered_question_info(binding)[0]
 
 
+def answered_line(binding, t) -> str:
+    """The window's line for an answer; a secret question's answer never reaches it."""
+    import human_wait_state as waits
+    if _answered_question_secret(binding):
+        return t("delivery_line.answered", answer=SECRET_ANSWER_LINE)
+    shown, question_head = _answer_line(waits.message_answer_body(binding), t), _answered_question_info(binding)[1]
+    return t("delivery_line.answered", answer=f"{shown} ({question_head})" if question_head else shown)
+
+
 def delivery_holds_secret_answer(batches: list[tuple[Path, list[dict]]]) -> bool:
     """Whether the delivery carries the answer to a question asked as a secret one (or one whose
     secrecy cannot be read: :func:`_answered_question_secret` hides a doubtful one). Its body then
@@ -1924,14 +2000,18 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
     the work's own completion summary). The agent still receives ``delivery_context``'s whole
     text beside it. ``None`` when any record has no such short form (a human gate, a
     supervision or run notice, a completion without a summary): the whole delivery then goes
-    out in its full form, so nothing the person has to decide is shortened away."""
+    out in its full form, so nothing the person has to decide is shortened away.
+    A run notice that says what happened in one line (`_headline`) shows that line, for every part of it; one its
+    run's end overtook shows none."""
     try:
-        import human_wait_state as waits
         import work_intent
         from dispatch_registry_cache import registry_read_scope
         t = work_intent.ui_translator()
         answers: list[tuple[tuple, str]] = []
         works: list[tuple[tuple, str]] = []
+        notices = [record for _root, records in batches for record in records
+                   if (record.get("receipt") or {}).get("kind") == "notice" and "answer_binding" not in record["receipt"]]
+        overtaken, told = _overtaken(notices), {_event(record) for record in notices if _headline(record)}
         with registry_read_scope():
             for root, records in batches:
                 for record in records:
@@ -1944,17 +2024,14 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
                         return None
                     if receipt.get("kind") == "notice":
                         if "answer_binding" not in receipt:
-                            return None
-                        binding = receipt["answer_binding"]
-                        # A secret question's answer never reaches the person's window line.
-                        secret = _answered_question_secret(binding)
-                        shown = (SECRET_ANSWER_LINE if secret
-                                 else _answer_line(waits.message_answer_body(binding), t))
-                        if not secret:
-                            question_head = _answered_question_info(binding)[1]
-                            if question_head:
-                                shown = f"{shown} ({question_head})"
-                        answers.append((ident, t("delivery_line.answered", answer=shown)))
+                            if id(record) in overtaken:
+                                continue
+                            if _headline(record):
+                                works.append((ident, "↳ " + _headline_words(_headline(record))))
+                            elif _event(record) not in told:
+                                return None
+                            continue
+                        answers.append((ident, answered_line(receipt["answer_binding"], t)))
                         continue
                     lines = [work_intent.completion_line(summary, t)
                              for summary in work_intent.split_completion_summaries(_followup(root, record))]
@@ -2059,7 +2136,7 @@ def overflow_pointer(text: str, root: Path, max_size: int, *, measure=len,
                      keep_last_lines: int = 0) -> str:
     """A text over the inline limit as a head excerpt plus the path of its whole copy.
 
-    The receipt markers stay inline, so the recipient still sees what it is
+    The first line and the receipt markers stay inline, so the recipient still sees what it is
     consuming; the body it cannot see inline is one ``Read`` away instead of
     silently cut by the runtime. Without a writable copy the whole text is
     returned unchanged (the runtime's own spill is then the only fallback).
@@ -2080,9 +2157,10 @@ def overflow_pointer(text: str, root: Path, max_size: int, *, measure=len,
     if keep_last_lines > 0:
         markers.extend(line for line in lines[-keep_last_lines:] if line not in markers)
     tail = f"\n[... {len(text)} characters in all; full text: {path}]\n" + "\n".join(markers)
-    header = notice_text.text("notice.header.overflow", OVERFLOW_HEADER)
+    body = notice_text.under_first_line(text)
+    header = text[:len(text) - len(body)] + notice_text.text("notice.header.overflow", OVERFLOW_HEADER)
     head_budget = max(0, max_size - measure(header + "\n") - measure(tail))
-    head = text[:head_budget]
+    head = body[:head_budget]
     while head and measure(head) > head_budget:
         head = head[:max(0, len(head) - max(1, (measure(head) - head_budget) // 3 + 1))]
     return header + "\n" + head + tail
@@ -2095,13 +2173,22 @@ def fit(batches, render, max_size: int, *, measure=len):
     only what it contains whole is ACKed, and the rest stays pending for the
     next boundary. The first unit is always chosen so a single large receipt
     still moves; :func:`fit_inline` handles that unit for a hard native limit.
+    The first line of a delivery takes no record's room: it goes on where it fits.
     """
     units = _units(batches)
     if not units:
         return "", [], []
+    lined = render is delivery_context
+    if lined:
+        render = functools.partial(delivery_context, first_line=False)
+
+    def finished(text, chosen):
+        shown = _under_its_line(chosen, text) if lined else text
+        return shown if measure(shown) <= max_size or measure(text) > max_size else text
+
     whole = render(_batches(units))
     if measure(whole) <= max_size or len(units) == 1:
-        return whole, _batches(units), []
+        return finished(whole, _batches(units)), _batches(units), []
     best_n, best_text = 1, render(_batches(units[:1]))
     lo, hi = 2, len(units) - 1
     while lo <= hi:
@@ -2111,7 +2198,8 @@ def fit(batches, render, max_size: int, *, measure=len):
             best_n, best_text, lo = mid, text, mid + 1
         else:
             hi = mid - 1
-    return best_text, _batches(units[:best_n]), _batches(units[best_n:])
+    chosen = _batches(units[:best_n])
+    return finished(best_text, chosen), chosen, _batches(units[best_n:])
 
 
 def fit_inline(batches, max_size: int, *, measure=len, render=None):
@@ -2543,12 +2631,14 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
             # with this exact body. Compare whole messages under the existing bindings.
             from dispatch_completion_join import COMPLETION_MATCH_VARIANTS, with_sent_wordings
             # Every variant in every language it may have been sent in is an exact match
-            # candidate. The prior-delivery derivations are built from the English
-            # no-provider-line legacy body: earlier releases sent English only.
+            # candidate, with the text under its first line or, from a release before that line, alone:
+            # the conversation holds the whole either way. The prior-delivery derivations are built from the
+            # English no-provider-line legacy body: earlier releases sent English only.
+            sent = {native_text, notice_text.under_first_line(native_text)}
             exact = (form for language in notice_text.LANGUAGES for options in COMPLETION_MATCH_VARIANTS
-                     for form in with_sent_wordings((delivery_context(batches, lang=language, **options),)))
-            if native_text not in exact and native_text not in _opencode_prior_delivery_bodies(
-                    delivery_context(batches, lang="en", **COMPLETION_MATCH_VARIANTS[1]), selected):
+                     for form in with_sent_wordings((delivery_context(batches, lang=language, first_line=False, **options),)))
+            if not any(form in sent for form in exact) and native_text not in _opencode_prior_delivery_bodies(
+                    delivery_context(batches, lang="en", first_line=False, **COMPLETION_MATCH_VARIANTS[1]), selected):
                 continue
         candidate = _opencode_expected_message(native_text, identities)
         key = (candidate["text"], tuple(candidate["bindings"]))

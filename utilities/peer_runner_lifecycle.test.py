@@ -160,6 +160,21 @@ class RunnerWaitSignalTest(unittest.TestCase):
         self.assertIsNone(proc._PROCESS_TABLE_SCAN.get(), "nothing outlives the round")
         return len(walks)
 
+    def test_a_dear_look_of_the_readiness_thread_rests_in_proportion(self):
+        waiting = [{"id": "readiness-one"}]
+        for took, duties, rest in ((0.02, waiting, 1.0), (0.3, waiting, 2.7), (3.0, waiting, 5.0), (0.02, [], 2.0)):
+            with self.subTest(took=took, duties=len(duties)), tempfile.TemporaryDirectory() as temporary:
+                clock, rests = iter((7.0, 7.0 + took)), []
+                root = Path(temporary)
+                peer_steward.peer_obligations.ObligationStore(root).ensure_directory()
+                with mock.patch.object(peer_steward, "_runner_lock_current", return_value=True), \
+                        mock.patch.object(peer_steward.peer_obligations.ObligationStore, "list", return_value=duties), \
+                        mock.patch.object(peer_steward, "_reconcile_readiness_observations"), \
+                        mock.patch.object(peer_steward.time, "thread_time", side_effect=lambda: next(clock)):
+                    peer_steward._runner_readiness_loop(root, -1, "incarnation", SimpleNamespace(
+                        is_set=lambda: bool(rests), wait=rests.append))
+                self.assertAlmostEqual(rests[0], rest, places=6)
+
     def _attempt_row(self, pid, attempt_id):
         import dispatch_contract_process as proc
         return {"attempt_id": attempt_id, "pid": str(pid), "pgid": str(pid),

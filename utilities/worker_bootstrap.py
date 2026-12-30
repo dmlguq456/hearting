@@ -787,7 +787,7 @@ def artifact_context_prompt(environ) -> str:
     return (f"- artifact_cycle_id: {values['AGENT_ARTIFACT_CYCLE_ID']}\n"
             f"- artifact_output_dir: {output}\n"
             f"{runtime_line}"
-            "- Resolve relative artifact paths beneath artifact_output_dir.\n")
+            "- Resolve relative artifact paths beneath artifact_output_dir; write links inside a document relative to that document.\n")
 
 
 class NodeScope(NamedTuple):
@@ -2042,11 +2042,14 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
     node that declares a training output) left, when this route's cycle is bound, its declared smoke attestation
     passes the runner's `verify` with an execution environment, no sealed config may exist — or exactly one sealed
     manifest matches this attestation by the runner's own comparison — and the registry holds no run of this node as
-    the runner matches it, or only failed ones (then the next `__a<N>` attempt); else `("", why)`."""
+    the runner matches it, or only failed ones (then the next `__a<N>` attempt); else `("", why)`. A GPU-free host
+    node has no attestation or sealed config: its bound cycle and its earlier runs alone decide."""
     import importlib.util
-    from resource_run_registry import route_registry_path
+    from gpu_execution_sandbox import host_payload_nodes
     if not output_dir or not route.get("cwd"):
         return "", "its resource-runner.py start needs this route's bound cycle (run registry and log path)"
+    if node["id"] in host_payload_nodes(route):
+        return _resource_start_line(route, route_file, node, output_dir, f"{route['route_id']}-{node['id']}", [])
     name = next((n for n in node.get("inputs") or () if isinstance(n, str)
                  and (n == "smoke-attestation" or Path(n).name == "smoke-attestation.json")), None)
     source, target = (node.get("input_sources") or {}).get(name), (node.get("part_io") or {}).get(name, name)
@@ -2072,10 +2075,17 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
         if sealed_config_may_exist(route, route_file, output_dir):
             return "", ("if a sealed config manifest exists, make the smoke again bound to that manifest, then start "
                         "with its run id as `--run-id` and `--config-manifest <that manifest>`")
-        manifest_path, run_id = None, f"{route['route_id']}-{node['id']}"
+        manifest_args, run_id = [], f"{route['route_id']}-{node['id']}"
     else:
         manifest_path, manifest = matched
-        run_id = manifest["run_id"]
+        manifest_args, run_id = ["--config-manifest", str(manifest_path)], manifest["run_id"]
+    return _resource_start_line(route, route_file, node, output_dir, run_id,
+                                ["--smoke-attestation", str(attestation), *manifest_args])
+
+
+def _resource_start_line(route, route_file, node, output_dir, run_id, proof) -> tuple[str, str]:
+    """`resource_start_command` once `proof` (its attestation arguments) and `run_id` are known."""
+    from resource_run_registry import route_registry_path
     registry = route_registry_path(output_dir)
     runner = ["python3", entrypoint(_REPO_ROOT, "utilities/resource-runner.py"), "--registry", str(registry)]
     try:
@@ -2100,9 +2110,7 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
                     "start nothing new")
     argv = [*runner, "start", "--run-id", run_id, "--cwd", str(route["cwd"]), "--log",
             str(Path(output_dir) / "logs" / f"{run_id}.log"), "--route", str(route_file), "--node",
-            str(node["id"]), "--smoke-attestation", str(attestation)]
-    if manifest_path is not None:
-        argv += ["--config-manifest", str(manifest_path)]
+            str(node["id"]), *proof]
     from resource_progress import OUTPUT_FOLDER_PLACE, declares_training_output
     if declares_training_output(node):
         return (shlex.join([*argv, "--output-dir", OUTPUT_FOLDER_PLACE]) + " -- <approved command>",
@@ -2130,7 +2138,7 @@ def file_wait_step(route, route_file, node) -> str:
 
 def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
     """One line for a step the owner runs itself (a resource start, a stage it closes): its exact command when this
-    route's own context fixes every argument, else what is missing; "" for any other node and a GPU-free host node.
+    route's own context fixes every argument, else what is missing; "" for any other node.
     A ship deploy with a parent deploy request beside `jobs` (the registry the caller resolved, else the one
     `complete` defaults to) points at that request's handback, which prints its completion.
     A stage completion read by whoever renders it, not only the owner (`owner=False`), in a session with no attempt
@@ -2138,9 +2146,8 @@ def human_run_step(route, route_file, node, jobs=None, owner=False) -> str:
     `complete --inline` writes its marker where its environment points whatever `--jobs` says, but checks a deploy
     request beside `--jobs`."""
     try:
-        from gpu_execution_sandbox import host_payload_nodes
         node_id, resource = node["id"], node.get("kind") == "resource-runner"
-        if not resource and not owner_run_stage(node) or resource and node_id in host_payload_nodes(route):
+        if not resource and not owner_run_stage(node):
             return ""
         if resource and str(route.get("reason") or "").startswith("owner-pin-handoff:"):
             from capability_route_continuation import _continuation_source_jobs

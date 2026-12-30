@@ -5317,8 +5317,8 @@ class NextLegReceiptTest(unittest.TestCase):
         receipt_only = "Receipt received. The queue was consumed and ACKed."
         self.assertFalse(all(part in receipt_only for part in required))
         repo = Path(JOIN.__file__).resolve().parents[1]
-        contract = ("Close material work with the §0.5 contract: result in one or two sentences",
-                    "keep requested output", "A receipt, queue entry or ACK is not execution")
+        contract = ("For material work, follow §0.5. Give the result in one or two sentences.",
+                    "Keep requested output.", "A receipt, queue entry or ACK is not execution")
         for bootstrap in ("adapters/claude/CLAUDE.md", "adapters/codex/AGENTS.md", "adapters/opencode/AGENTS.md"):
             flat = " ".join((repo / bootstrap).read_text(encoding="utf-8").split())
             missing = [part for part in contract if part not in flat]
@@ -6440,20 +6440,24 @@ class RouteCompletionEvidenceReviewConflictTest(unittest.TestCase):
         artifact, reason = JOIN.route_completion_evidence(
             self.metadata(worker_type="review"), worktree=str(self.worktree))
         self.assertIsNone(artifact)
-        self.assertEqual(
-            reason, "evidence-review-verdict-conflict:artifact-fail-envelope-pass")
+        self.assertEqual(reason, "evidence-not-pass")
 
-    def test_join_keeps_conflicting_review_open_and_never_runs_completion(self):
-        self.artifact.write_text("## 평결: FAIL\n", encoding="utf-8")
-        metadata = {**self.metadata(worker_type="review"), "route_file": "/unused", "route_node": "review"}
-        child = JOIN.ChildRow(0, "open", "review", "att-review", "2026\topen\t/repo\t" + str(self.worktree) + "\treview\t", metadata)
-        with mock.patch.object(JOIN, "settle_exited_owner_terminal", return_value=None), \
-             mock.patch.object(JOIN, "_close_invalid_envelope_child") as close, \
-             mock.patch.object(JOIN, "complete_route_with_budget") as execute:
-            reason = JOIN.close_finished_child(child, jobs=self.base / "jobs.log")
-        self.assertEqual(reason, "evidence-review-verdict-conflict:artifact-fail-envelope-pass")
-        close.assert_not_called()
-        execute.assert_not_called()
+    def test_join_closes_a_pass_over_its_own_reports_refusal_and_never_runs_completion(self):
+        for said, note, why in (("FAIL", "completed-review-blocking", "typed-review-blocking"),
+                                ("BLOCKED", "dead-invalid-envelope",
+                                 "evidence-review-verdict-conflict:artifact-blocked-envelope-pass")):
+            with self.subTest(report=said):
+                self.artifact.write_text(f"## 평결: {said}\n", encoding="utf-8")
+                metadata = {**self.metadata(worker_type="review"), "route_file": "/unused", "route_node": "review"}
+                child = JOIN.ChildRow(0, "open", "review", "att-review",
+                                      "2026\topen\t/repo\t" + str(self.worktree) + "\treview\t", metadata)
+                with mock.patch.object(JOIN, "settle_exited_owner_terminal", return_value=None), \
+                     mock.patch.object(JOIN, "_close_invalid_envelope_child", return_value=True) as close, \
+                     mock.patch.object(JOIN, "complete_route_with_budget") as execute:
+                    reason = JOIN.close_finished_child(child, jobs=self.base / "jobs.log")
+                self.assertEqual(reason, "", "closed, so its parent is told")
+                self.assertEqual((close.call_args.kwargs["note"], close.call_args.kwargs["reason"]), (note, why))
+                execute.assert_not_called()
 
     def test_agreement_and_non_review_workers_are_untouched(self):
         self.artifact.write_text("## 평결: PASS\n", encoding="utf-8")
@@ -7177,6 +7181,13 @@ class SettlementBackoffTest(unittest.TestCase):
         self.assertGreater(gaps[3], gaps[2], gaps)
 
 
+def sent_followups(receipt, jobs):
+    """Every wording a matcher that goes by the text accepts, the current one first (`COMPLETION_MATCH_VARIANTS`)."""
+    import notice_text
+    return JOIN.with_sent_wordings(JOIN.completion_followup_text(receipt, jobs=str(jobs), lang=lang, **options)
+                                   for lang in notice_text.languages() for options in JOIN.COMPLETION_MATCH_VARIANTS)
+
+
 class WorkContinuationReceiptTest(unittest.TestCase):
     def setUp(self):
         from route_identity import route_hash, route_id_from_hash
@@ -7276,7 +7287,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
 
     def test_blocked_owner_delivered_body_without_blocker_line_stays_a_match_variant(self):
         # Delivery recovery matches an already-sent body against
-        # completion_match_followups. A BLOCKED owner's delivered body (the
+        # COMPLETION_MATCH_VARIANTS. A BLOCKED owner's delivered body (the
         # blocked_owner_followup text) predates the blocker line added for
         # depth-2 children; the line must not push that body out of the
         # variants, or recovery cannot recognize it (duplicate injection,
@@ -7294,7 +7305,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
                                         artifact_root=str(reports), log_file=str(log))
         delivered = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
         self.assertNotIn("Blocker reported by", delivered)
-        variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        variants = sent_followups(receipt, self.jobs)
         self.assertIn(delivered, variants)
         self.assertEqual(variants[0], delivered)
         # Answered (a correction is retained): the delivered unanswered body
@@ -7302,7 +7313,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         # current body carries no blocker line either.
         with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
             answered_current = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
-            answered_variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+            answered_variants = sent_followups(receipt, self.jobs)
         self.assertNotIn("Blocker reported by", answered_variants[0])
         self.assertIn(answered_current, answered_variants)
         self.assertIn(delivered, answered_variants)
@@ -7329,7 +7340,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         # What the earlier release put on each carrier, before anyone answered.
         single = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
         self.assertIn("\n" + line + "\n", single)
-        batch = codex_queue_delivery.native_batch_unit_bodies(root, session, [view])[0]
+        batch = codex_queue_delivery.native_batch_unit_body(root, session, [view])
         history = sweep.delivery_context([(root, [view])])
         single, batch, history = (text.replace(line, sent_line) for text in (single, batch, history))
         for text in (single, batch, history):
@@ -7341,10 +7352,12 @@ class WorkContinuationReceiptTest(unittest.TestCase):
                  mock.patch("dispatch_replacement._retained_corrections", return_value=kept):
                 current = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
                 self.assertEqual(line in current, not answered)
-                variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+                variants = sent_followups(receipt, self.jobs)
                 self.assertEqual(variants[0], current)
                 self.assertIn(single, variants)
-                self.assertIn(batch, codex_queue_delivery.native_batch_unit_bodies(root, session, [view]))
+                self.assertTrue(codex_queue_delivery.wholly_ours(
+                    root, session, codex_queue_delivery.native_client_message_id(session, [record["delivery_id"]], batch=True),
+                    [{"type": "text", "text": batch}]))
                 self.assertEqual(
                     [item["text"] for item in sweep._opencode_delivery_expectations(
                         [root], "opencode-turn", session, messages)], [history])
@@ -7371,7 +7384,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
                      mock.patch("dispatch_replacement._retained_corrections", return_value=kept):
                     self.assertNotIn(shipped.splitlines()[-1],
                                      JOIN.completion_followup_text(receipt, jobs=str(self.jobs)))
-                    self.assertIn(shipped, JOIN.completion_match_followups(receipt, jobs=str(self.jobs)))
+                    self.assertIn(shipped, sent_followups(receipt, self.jobs))
 
     def test_mixed_blocked_owner_receipt_delivered_body_stays_a_match_variant(self):
         # The suppression above is per child: a sibling BLOCKED frame in the
@@ -7425,13 +7438,13 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         delivered = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
         self.assertNotIn("Blocker reported by", delivered)
         self.assertIn("ended BLOCKED", delivered)
-        variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        variants = sent_followups(receipt, self.jobs)
         self.assertIn(delivered, variants)
         self.assertNotIn("Blocker reported by", "\n".join(variants))
         # Answered (a correction is retained): the delivered body must still
         # match, through the ignore_answer variant, both with and without it.
         with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
-            answered_variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+            answered_variants = sent_followups(receipt, self.jobs)
         self.assertIn(delivered, answered_variants)
         self.assertNotIn("Blocker reported by", "\n".join(answered_variants))
 

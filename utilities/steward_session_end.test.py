@@ -528,5 +528,156 @@ class SessionEndTest(f.GrantFixture):
             if child.poll() is None: child.kill()
             child.wait()
 
+
+class OpenAgainTest(f.GrantFixture):
+    """What was written about a session's last window says nothing once a window shows it again (12-30: one of 23 open
+    windows, a Codex one, read as ended for 39 hours by the word its earlier window left)."""
+
+    HARNESSES = ('claude', 'codex', 'opencode')
+
+    def setUp(self):
+        super().setUp()
+        from fleet.collectors import codex
+        import session_shell
+        self.shown, self.tuis, self.held = {}, {}, set()   # Hearting windows, threads Codex names a TUI for, rollouts
+        self.looks = []
+        for patch in (
+                mock.patch.object(session_shell, 'bindings', side_effect=self.bindings),
+                mock.patch.object(codex, 'process_for_thread', side_effect=self.owner),
+                mock.patch.object(codex, 'open_rollout_sessions', side_effect=lambda pids=None: {
+                    'complete': True, 'open': frozenset(self.held)}),
+                mock.patch.object(codex, 'rollout_exists_for_session_id', return_value=True),
+                mock.patch.object(f.fleet_steward, '_peer_message_module', return_value=f.peer_message)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def bindings(self, *, harness=None, sid=None, **_how):
+        self.looks.append('windows')
+        return [{'harness': h, 'sid': s, 'native_pid': pid} for pid, (h, s) in self.shown.items()
+                if harness in (None, h) and sid in (None, s)]
+
+    def owner(self, sid, *_env, **_how):
+        self.looks.append(sid)
+        return (self.tuis[sid], '1') if sid in self.tuis else None
+
+    def holder(self, harness, sid):
+        """A session that holds the role, as its grant left it."""
+        self.session(sid, self.primary, harness)
+        f.peer_message.grant_steward(harness, sid, f.EXPLICIT_TO, 'explicit', f.TS, source='explicit', steward_seat=None)
+        return f.peer_message.steward_marker_path(harness, sid)
+
+    def leaves(self, path, **left):
+        marker = {key: value for key, value in json.loads(path.read_text()).items()
+                  if key not in ('session_end', 'session_process')}
+        path.write_text(json.dumps({**marker, **left}))
+
+    def ends(self):
+        """Every word an earlier window may have left, by the way the session came back."""
+        gone = dict(f.peer_message._steward_process_context(), pid=2 ** 22 + 1, pid_start='1')
+        return (('opened again after it was closed', {'session_end': {'reason': 'thread-unloaded', 'at': 1.0}}),
+                ('opened again in another window', {'session_end': {'reason': 'tui-exited', 'at': 1.0, 'process': gone}}),
+                ('recovered after a reboot', {'session_process': dict(gone, boot_id='previous-boot')}),
+                ('attached again after its window died', {'session_process': gone}))
+
+    def verdicts(self, harness, sid):
+        return (f.fleet_steward.session_liveness(harness, sid, agents=()),
+                f.peer_message.steward_session_end_proof(harness, sid),
+                f.fleet_steward.role_flag(harness, sid, sessions=self.rows))
+
+    def test_a_session_its_window_shows_has_not_ended_whatever_was_written_before(self):
+        for harness in self.HARNESSES:
+            for way, left in self.ends():
+                with self.subTest(harness=harness, way=way):
+                    sid = harness + '-back'
+                    path = self.holder(harness, sid)
+                    self.leaves(path, **left)
+                    self.assertEqual(self.verdicts(harness, sid), ('ended', 'ended', False))
+                    self.shown = {4242: (harness, sid)}
+                    self.assertEqual(self.verdicts(harness, sid), ('live', 'live', True))
+                    self.shown = {4242: (harness, '-')}         # the window is there and shows none
+                    self.assertEqual(self.verdicts(harness, sid), ('ended', 'ended', False))
+                    self.shown = {}
+
+    def test_nor_by_the_registry_record_of_its_last_process(self):
+        """No role and no marker: the record its last process left, or no record at all."""
+        from fleet import session_registry
+        for harness in ('codex', 'opencode'):
+            for record in (None, {'pid': 2 ** 22 + 1, 'procStart': '1', 'sessionId': 'plain', 'status': 'exited'}):
+                with self.subTest(harness=harness, record=bool(record)), \
+                     mock.patch.object(f.fleet_steward, '_process_proof', return_value='ended'), \
+                     mock.patch.object(f.fleet_steward, '_registry_record', return_value=record):
+                    self.shown = {}
+                    self.assertEqual(f.fleet_steward.session_liveness(harness, 'plain', agents=()), 'ended')
+                    self.shown = {4242: (harness, 'plain')}
+                    self.assertEqual(f.fleet_steward.session_liveness(harness, 'plain', agents=()), 'live')
+
+    def test_a_codex_window_outside_hearting_counts_too(self):
+        path = self.holder('codex', 'thread')
+        for _way, left in self.ends():
+            self.leaves(path, **left)
+            self.tuis = {'thread': 99}
+            self.assertEqual(self.verdicts('codex', 'thread'), ('live', 'live', True))
+            self.tuis = {}
+        from fleet.collectors import codex, procscan
+        with mock.patch.object(procscan, '_visible_pids', return_value=[99]), \
+             mock.patch.object(codex, '_live_tui_start', return_value='1'), \
+             mock.patch.object(codex, 'threads_of_process', return_value={'thread'}):   # one with no app-server
+            self.held = {'thread'}
+            self.assertEqual(self.verdicts('codex', 'thread'), ('live', 'live', True))
+
+    def test_a_conversation_the_codex_service_still_holds_stays_ended(self):
+        path = self.holder('codex', 'old')
+        self.leaves(path, session_end={'reason': 'tui-exited', 'at': 1.0})
+        self.held = {'old'}
+        self.assertEqual(self.verdicts('codex', 'old'), ('ended', 'ended', False), 'its window is closed')
+        # ``/new``: the TUI is named for the one it left too.
+        self.tuis = {'old': 99, 'new': 99}
+        self.held = {'old', 'new'}
+        self.shown = {99: ('codex', 'new')}
+        self.assertEqual(self.verdicts('codex', 'old'), ('ended', 'ended', False), 'its window shows another')
+        self.shown = {}
+        import dispatch_seat_handover as handover
+        with mock.patch.object(handover, 'chain_end', return_value=('new', 'successor')):
+            self.assertEqual(self.verdicts('codex', 'old'), ('ended', 'ended', False), 'outside Hearting: it was replaced')
+        self.assertEqual(self.verdicts('codex', 'old'), ('live', 'live', True), 'opened again beside another one')
+
+    def test_a_claude_window_whose_conversation_went_on_does_not_bring_the_old_one_back(self):
+        import claude_process_identity
+        import recipient_lifetime
+        path = self.holder('claude', 'old')
+        self.leaves(path, session_end={'reason': 'resume', 'at': 1.0})
+        self.shown = {4242: ('claude', 'old')}
+        with mock.patch.object(claude_process_identity, 'claude_session_census', return_value=(True, {'new'}, set())), \
+             mock.patch.object(recipient_lifetime, '_has_native_existence_evidence', return_value=True):
+            self.assertEqual(self.verdicts('claude', 'old'), ('ended', 'ended', False))
+
+    def test_the_start_hook_of_a_session_opened_again_still_takes_the_old_word_off(self):
+        for harness in self.HARNESSES:
+            for way, left in self.ends():
+                if way == 'recovered after a reboot':
+                    continue                    # another boot was always written anew
+                with self.subTest(harness=harness, way=way):
+                    path = self.holder(harness, harness + '-hook')
+                    self.leaves(path, **left)
+                    self.shown = {4242: (harness, harness + '-hook')}
+                    here = dict(f.peer_message._steward_process_context(), pid=os.getpid(), pid_start='7')
+                    with mock.patch.object(f.peer_message, '_steward_process_evidence', return_value=here):
+                        f.peer_message.observe_steward_resume(harness, harness + '-hook')
+                    marker = json.loads(path.read_text())
+                    self.assertNotIn('session_end', marker)
+                    self.assertEqual(marker['session_process'], here)
+
+    def test_one_round_reads_the_windows_once(self):
+        sids = ['gone-%d' % n for n in range(5)]
+        for sid in sids:
+            self.leaves(self.holder('codex', sid), session_end={'reason': 'thread-unloaded', 'at': 1.0})
+        self.looks.clear()
+        round_ = f.fleet_steward.end_observation()
+        for _again in range(3):
+            self.assertEqual({f.fleet_steward.session_liveness('codex', sid, agents=(), observation=round_)
+                              for sid in sids}, {'ended'})
+        self.assertEqual(sorted(self.looks), sorted(['windows', *sids]))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -31,6 +31,7 @@ if sys.argv[1:2] == ["status"]:
         "watch_id": "%(watch)s", "state": "receipt", "receipt_state": "idle", "target": "worker",
         "agent": {"harness": "codex", "session_id": "s2", "name": "worker", "pane": "p1"},
         "notice_lines": json.loads(os.environ.get("STUB_NOTICE_LINES") or "[]"),
+        "notice_head": "Window worker finished its turn.",
         "receipt": "/r/%(watch)s.receipt.json"}]
     print(json.dumps({"watch_root": watches, "watches": rows}))
 elif sys.argv[1:2] == ["ack"]:
@@ -153,9 +154,10 @@ class OpenCodeWatchWakeTest(unittest.TestCase):
         self.assertEqual([call["argv"] for call in acks], [["ack", WATCH, "--carrier", "opencode-turn"]])
         self.assertTrue(all(call["session"] == SID and call["harness"] == "opencode" for call in self.calls()))
 
-    def test_the_lines_a_watch_notice_adds_follow_its_receipt_line(self):
+    def test_a_watch_notice_leads_with_its_words_and_ends_with_its_receipt_line(self):
         """(12-10, rv-2240 🟡1) A panel watch's notice adds lines (`notice_lines` of its status row, made where the other
-        harnesses' notices are made): the prompt carries them under that watch's receipt line, word for word."""
+        harnesses' notices are made): the prompt carries its first line, then them, then that watch's receipt line, word for
+        word."""
         self.arm_receipt()
         added = ["No more notices come on their own; to keep watching the target, run "
                  "`hearting run peer-steward watch codex:s2`."]
@@ -163,7 +165,7 @@ class OpenCodeWatchWakeTest(unittest.TestCase):
         self.assertEqual(len(result["prompts"]), 1)
         lines = result["prompts"][0]["body"]["parts"][0]["text"].splitlines()
         receipt = next(index for index, line in enumerate(lines) if f"watch_id={WATCH}" in line)
-        self.assertEqual(lines[receipt + 1:receipt + 2], added)
+        self.assertEqual(lines[receipt - 2:receipt], ["Window worker finished its turn.", *added])
 
     def test_a_receipt_written_after_the_session_went_idle_wakes_it_on_the_timer(self):
         """RV-PR1645-R2-1115 follow-up 1: the timer ran the completion carrier first, which holds the

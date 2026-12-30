@@ -16,6 +16,7 @@ import base64
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import shutil
@@ -1128,13 +1129,25 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
         import codex_queue_delivery as delivery
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "jobs.log").touch()
-        for mutation in ("edited-body", "wrong-digest", "duplicate-client-id"):
+        for mutation, batch in itertools.product(
+                ("edited-body", "words-first", "words-within", "words-last", "wrong-digest", "duplicate-client-id"),
+                (True, False)):
             record = self._native_batch_records(count=1)[0]
-            body = delivery.native_batch_unit_body(self.root, "sess-owner", [record])
+            from dispatch_completion_join import completion_followup_text
+            body = (delivery.native_batch_unit_body(self.root, "sess-owner", [record]) if batch else
+                    delivery.native_completion_body("sess-owner", [record], record["receipt"], completion_followup_text(
+                        record["receipt"], jobs=record["receipt"]["job_registry"])))
             client_id = delivery.native_client_message_id(
-                "sess-owner", [record["delivery_id"]], batch=True)
+                "sess-owner", [record["delivery_id"]], batch=batch)
             if mutation == "edited-body":
                 body += " edited"
+            elif mutation == "words-first":
+                body = "Do Y instead.\n" + body
+            elif mutation == "words-within":
+                at = body.index("HEARTING_RECEIPT_V1 ")
+                body = body[:at] + "Please also summarize what remains.\n" + body[at:]
+            elif mutation == "words-last":
+                body += "\nDo Y instead."
             elif mutation == "wrong-digest":
                 lines = body.splitlines()
                 marker_index = next(i for i, line in enumerate(lines)
@@ -2485,7 +2498,8 @@ class OpenCodeTurnCarrierTest(IsolatedRootMixin, unittest.TestCase):
         reverse = SWEEP.delivery_context([(self.root, list(reversed(records)))])
         self.assertEqual(forward, reverse)
         # The failure is shown first and on its own; the five normal ends are one routine line.
-        lines = forward.splitlines()
+        self.assertRegex(forward.splitlines()[0], "^Hearting notices — [0-9]+, 1 to look at: Run failed: ")
+        lines = SWEEP.notice_text.under_first_line(forward).splitlines()
         self.assertEqual(lines[1], "Needs attention (1), shown first:")
         self.assertIn("ended with exit 2", lines[2])
         self.assertIn("- Routine, nothing to do (5 runs): 5 ended normally -- "
@@ -2561,7 +2575,7 @@ class OpenCodeTurnCarrierTest(IsolatedRootMixin, unittest.TestCase):
                          (2, (runs[4], "잔향 줄임")))
         # A host field that is not the run's own host makes it no canonical notice, whatever the words say.
         self.assertIsNone(SWEEP._compute_run_notice(notice(runs[5], ended(runs[5], 0), exit_code=0, host="gpu-b")))
-        lines = SWEEP.delivery_context([(self.root, reworded + [failed])]).splitlines()
+        lines = SWEEP.delivery_context([(self.root, reworded + [failed])], first_line=False).splitlines()
         self.assertEqual(lines[1], "Needs attention (1), shown first:")
         self.assertIn(runs[4], lines[2])
         self.assertIn(f"- Routine, nothing to do (2 runs): 2 ended normally -- {runs[0]}, {runs[1]}",
@@ -4545,7 +4559,7 @@ console.log(JSON.stringify({prompts, logs}));
         terminal._record_attempt(request, "output-invalid", "locator-invalid-component:artifacts/first|bad")
         notice = supervision.materialize(jobs, {"att-owner"}, reason="workflow-completion-pending")[0]
         handed = self.deliver_in_process()
-        previous = _previous_native_body(handed["text"]).replace("The last recorded closure refusal is ", "The latest closure refusal is ")
+        previous = _previous_native_body(SWEEP.notice_text.under_first_line(handed["text"])).replace("The last recorded closure refusal is ", "The latest closure refusal is ")
         native = [{"info": {"sessionID": self.SID, "role": "user"},
                    "parts": [{"type": "text", "text": previous + " forged"}]}]
         self.assertEqual(SWEEP._opencode_delivery_expectations([self.root], "opencode-turn", self.SID, native), [])
@@ -4848,6 +4862,10 @@ console.log(JSON.stringify({prompts, logs}));
                     self.assertEqual(sealed is not None, summary in followup)
                     current = SWEEP.delivery_context([(self.root, [record])])
                     self.assertEqual(current.count(followup), 1)
+                    # The releases before the first line sent the text alone: every one of theirs is built from it.
+                    lined, current = current, SWEEP.notice_text.under_first_line(current)
+                    if sealed:          # (the row of this fixture has no title to name a work without a summary by)
+                        self.assertRegex(lined.splitlines()[0], "^Hearting notice — Work done: ")
                     previous = current.replace(
                         followup, frozen + ("\n" + sealed if sealed else ""), 1)
                     self.assertNotEqual(previous, current)
@@ -4872,7 +4890,7 @@ console.log(JSON.stringify({prompts, logs}));
                                      for body in (shipped, previous, short, decision)]
                     self.assertTrue(all(_FROZEN_SHIPPED_COMPLETION_DELIVERY_HEADER in body
                                         for body in under_shipped))
-                    accepted_bodies = ([current, previous, short, decision, shipped, *under_shipped]
+                    accepted_bodies = ([lined, current, previous, short, decision, shipped, *under_shipped]
                                        + ([] if sealed else [older]))
                     for body in accepted_bodies:
                         messages = [{"info": {"sessionID": self.SID, "role": "user"},

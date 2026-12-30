@@ -52,6 +52,18 @@ def _session(pid, cwd, managed_dir, app_server=False):
                    slug=os.path.basename(cwd.rstrip("/")))
 
 
+class ManagedDirTest(unittest.TestCase):
+    def test_only_an_argument_with_the_folder_is_searched(self):
+        for args, found in (("codex --listen unix:///s/managed-sessions/a1/app-server.sock", "/s/managed-sessions/a1"),
+                            ("codex --remote unix:///s/managed-sessions/a1/t.sock --cd /w", "/s/managed-sessions/a1"),
+                            ("/s/managed-sessions/a1/t.sock", "/s/managed-sessions/a1"),
+                            ("codex /s/managed-sessions/a1", None), ("codex exec /a/b/c", None), ("", None), (None, None)):
+            self.assertEqual(procscan._managed_dir(args), found, args)
+        with mock.patch.object(procscan, "_MANAGED_DIR_RE") as pattern:
+            self.assertIsNone(procscan._managed_dir("codex exec " + "/a/long/prompt " * 2000))
+        pattern.search.assert_not_called()
+
+
 class _FdStub:
     """Serve /proc/<pid>/fd from a pid -> [paths] map; every other path hits the real os."""
 

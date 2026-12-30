@@ -344,7 +344,7 @@ class ProducerLoopTest(Base):
             published.append((read_at, set(self.fleet_ids())))
             return ok
 
-        rest = lambda delay, generation, ready_at: time.sleep(max(0.0, ready_at - time.monotonic()))
+        rest = lambda delay, generation, ready_at, *_stream: time.sleep(max(0.0, ready_at - time.monotonic()))
         with mock.patch.object(state, "_refresh_cache", slow_pass), \
              mock.patch.object(state, "_sleep_until_registry_change", rest), \
              mock.patch.object(state, "_follow_installed_release", lambda fd: None), \

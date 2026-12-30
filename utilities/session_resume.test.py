@@ -369,6 +369,48 @@ class ResumeStatusTest(_ResumeFixture):
             self.notices.assert_not_called()
             self.assertIsNone(resume.status_for_session('claude','waiting-human'))
 
+    CUT={'type':'assistant','message':{'stop_reason':'tool_use','content':[]}}
+    ENDED={'type':'assistant','message':{'stop_reason':'end_turn','content':[]}}
+
+    def waits_on(self,sid,*sources):
+        """Publish what the panel lists for this session: a registered question for real, the others as rows."""
+        import time
+        import human_gate_observation as observation
+        import human_wait_state as waits
+        rows=[]
+        if 'question' in sources:
+            seat=st.resolve_seat('claude',env={},sid=sid)
+            with mock.patch.object(waits,'_request_producer'),mock.patch.object(waits,'_notify_item'):
+                signal=waits.register_message('claude',sid,seat,'Which one?',choices=['one','two'],
+                    sequence=st.read_prompt_seq(seat),cwd=str(self.cwd))
+            rows.append(observation._signal_wait(signal,('claude',sid)))
+        for source,kind in (('S1','approval'),('S2','human_gate')):
+            if source in sources:
+                rows.append({'id':source+':'+sid,'source':source,'kind':kind,'since':time.time(),
+                             'owner':{'harness':'claude','session_id':sid},'stale':False})
+        self.assertTrue(waits.publish_cache({'items':rows,'observed_at':time.time(),'complete':True}))
+        self.assertEqual(len(waits.cached_view(request=False)['by_session'][('claude',sid)]),len(rows))
+
+    def resumed(self,sid,row):
+        import session_resume as resume
+        self.notices.reset_mock()
+        self.hook(sid,[row])
+        source=str(self.iso.root/(sid+'.jsonl'))
+        return (resume.observation('claude',sid,{'ts':1793936400,'transcript':source}),self.notices.call_count)
+
+    def test_a_registered_question_leaves_the_last_turn_to_decide(self):
+        self.waits_on('asked-cut','question')
+        self.assertEqual(self.resumed('asked-cut',self.CUT),('interrupted-turn',1))
+        self.waits_on('asked-ended','question')
+        self.assertEqual(self.resumed('asked-ended',self.ENDED),('completed',0))
+
+    def test_an_approval_or_a_route_waiting_for_the_person_still_holds_the_resume(self):
+        for number,sources in enumerate((('S1',),('S2',),('S1','question'),('S2','question'))):
+            with self.subTest(sources=sources):
+                sid='held-%d'%number
+                self.waits_on(sid,*sources)
+                self.assertEqual(self.resumed(sid,self.CUT),('human-wait',0))
+
     def test_open_registered_work_retains_a_notice_after_a_terminal_reply(self):
         with mock.patch('session_resume.open_work',return_value=True):
             self.hook('open-work',[{'type':'assistant','message':{'stop_reason':'end_turn','content':[]}}])

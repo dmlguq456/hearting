@@ -117,6 +117,26 @@ class MetricSourcesTest(unittest.TestCase):
         self.assertIn((8, "valid", ("content", 3.5)), values)
         self.assertEqual(paths, [str(path)])
 
+    def test_a_metric_name_that_says_its_split_first_or_last_is_read_as_that_split(self):
+        tags = ("Loss/valid", "Loss_VAD/valid", "Pres_acc/Validation", "Loss/train", "valid/L_se", "val_loss",
+                "LR", "Grad_norm/max", "loss/validity", "/valid", "valid/")
+        (self.root / "tensorboard").mkdir()
+        (self.root / "tensorboard" / "events.out.tfevents.fixture").write_bytes(b"".join(
+            metrics.encode_tfrecord(event(3, tag, field(5, 5, struct.pack("<f", 0.5)))) for tag in tags))
+        (self.root / "logs").mkdir()
+        (self.root / "logs" / "epochs.jsonl").write_text(
+            '{"epoch": 1, "train_loss": 0.4, "val_loss": 0.6, "lr": 0.1}\n'
+            '{"epoch": 2, "split": "test", "val_loss": 0.7}\n')
+        value = metrics.read_sources(self.root)
+        read = {(row["format"], row["epoch"], row["split"], name, round(number, 3))
+                for row in value["samples"] for name, number in row["metrics"].items()}
+        self.assertEqual(read, {
+            *(("tfevents", 3, "valid", name, 0.5) for name in ("Loss", "Loss_VAD", "Pres_acc", "L_se", "loss")),
+            ("tfevents", 3, "train", "Loss", 0.5),
+            *(("tfevents", 3, "", name, 0.5) for name in ("LR", "Grad_norm/max", "loss/validity", "/valid", "valid/")),
+            ("epochs-jsonl", 1, "train", "loss", 0.4), ("epochs-jsonl", 1, "valid", "loss", 0.6),
+            ("epochs-jsonl", 1, "unknown", "lr", 0.1), ("epochs-jsonl", 2, "test", "val_loss", 0.7)})
+
     def test_crc_bad_record_and_symlinked_source_are_reported(self):
         directory = self.root / "tensorboard"
         directory.mkdir()

@@ -1091,8 +1091,13 @@ def resolve_route_argument(value, jobs=None):
     except ValueError:
         pass
     named = [canonical_route_path(root, text) for root in roots if root]
+    for path in named:
+        if Path(path).is_file():
+            return Path(path)
     try:
         for line in Path(jobs or _compose_default_jobs()).read_text(encoding="utf-8").splitlines():
+            if text not in line:
+                continue
             fields = line.split("\t")
             if len(fields) == 6:
                 meta = parse_registry_metadata(fields[5])

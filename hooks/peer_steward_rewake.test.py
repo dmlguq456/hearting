@@ -302,9 +302,12 @@ class DeliveryTest(_HookMixin, unittest.TestCase):
         armed = self._arm(mode="held")
         watch_id = self._fields(armed)["watch_id"]
         self._release()
-        proc = self._run_hook(self._payload(armed))
+        proc = self._run_hook(self._payload(armed), env={**self._env(), "FLEET_NOW_LANG": "ko"})
 
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        # Who did what comes first, in the person's language; the machine line follows.
+        self.assertRegex(proc.stderr.splitlines()[0], r"^.+ 창의 차례가 끝났습니다\.$")
+        self.assertIn(f"[peer-steward-rewake] watch_id={watch_id}", proc.stderr.splitlines()[1])
         self.assertIn(f"[peer-steward-rewake] watch_id={watch_id}", proc.stderr)
         self.assertIn("state=idle", proc.stderr)
         self.assertIn("target=peer-a", proc.stderr)
@@ -536,6 +539,7 @@ class SubprocessTimeoutContractTest(unittest.TestCase):
                     "recipient": {"harness": "claude", "session_id": "sid-fixture"},
                     "receipt": str(receipt),
                     "target": "peer-a",
+                    "notice_head": "Window peer-a finished its turn.",
                 }],
             }
             payload = {
@@ -591,10 +595,13 @@ class SubprocessTimeoutContractTest(unittest.TestCase):
         ])
         self.assertEqual(calls[1][1], remaining_seconds + module.BUDGET_MARGIN_SECONDS)
         self.assertGreater(calls[1][1], short_cap)
-        self.assertEqual(calls[2][0], [
+        # The words of the wake come from one more status read, under the short cap, before the ack.
+        self.assertEqual(calls[2], (["status", "--watch", watch_id, "--json"], short_cap))
+        self.assertEqual(calls[3][0], [
             "ack", watch_id, "--carrier", "claude-async-rewake"
         ])
-        self.assertEqual(calls[2][1], short_cap)
+        self.assertEqual(calls[3][1], short_cap)
+        self.assertEqual(hook_sys.stderr.getvalue().splitlines()[0], "Window peer-a finished its turn.")
 
 
 if __name__ == "__main__":

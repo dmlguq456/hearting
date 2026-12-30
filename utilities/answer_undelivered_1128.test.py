@@ -487,7 +487,7 @@ class AnswerUndeliveredTest(unittest.TestCase):
                 if harness == "claude":
                     self.assertEqual(calls, [])
                     context = self.f.claude_boundary(sid, mode="prompt")
-                    self.assertEqual(context.count("original-value"), 1)
+                    self.assertEqual(context.count("\noriginal-value\n"), 1)     # its own line; the first line quotes it
                     self.assertNotIn("original-value", self.f.claude_boundary(sid, mode="prompt"))
                 else:
                     self.assertEqual(len(calls), 1)

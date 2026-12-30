@@ -7,7 +7,7 @@ control call checks current process births and the connected peer again.
 from __future__ import annotations
 
 import fnmatch
-from functools import partial
+from functools import partial, wraps
 import hashlib
 import contextlib
 import json
@@ -418,12 +418,17 @@ def _model_controls(data):
     following = follow.Follow.read(data, None)
     controls = {}
     for harness, profiles in data["profile_map"].items():
-        cells = {}
+        cells, newest = {}, {}
+        aliases = ((data.get("catalog_sources") or {}).get(harness) or {}).get("aliases") or {}
         for profile in data["profiles"]:
-            cell = following.cell(harness, profile) if following else None
+            named = (profiles.get(profile) or ("",))[0]
+            if named in aliases:       # a name for the newest of its family: nothing to follow or keep
+                newest[profile] = aliases[named]
+                continue
+            cell = following.settable(harness, profile) if following else None
             if cell:
-                cells.setdefault(cell["target"], {"profile": profile, "state": cell["state"],
-                                                  "undo": follow.undo_request(cell)})
+                cells.setdefault(cell["target"], {"profile": profile, "profiles": [], "state": cell["state"],
+                                                  "undo": follow.undo_request(cell)})["profiles"].append(profile)
         names = data["model_choices"].get(harness, ())
         controls[harness] = {
             "profiles": {key: profiles.get(key) for key in data["profiles"]},
@@ -432,6 +437,8 @@ def _model_controls(data):
             "context": data["context"].get(harness),
             "windows": [data["token_units"][k] for k in models.CONTEXT_CHOICES if k in data["token_units"]],
             "follow": cells,
+            "newest": newest,
+            "aliases": {name: model for name, model in aliases.items() if name in names},
         }
     return controls
 
@@ -490,7 +497,7 @@ def panel_model_settings(updates=None):
         if kind in ("profile", "profile-off") and (harness, name) in marks:
             mark_index, source, preference = marks[harness, name]
             if (kind != "profile" or preference not in ("keep", "follow")
-                    or view["follow"].get(source, {}).get("profile") != name):
+                    or name not in view["follow"].get(source, {}).get("profiles", ())):
                 continue
             profile_mark = (source, preference)
             indices.append(mark_index)
@@ -1181,12 +1188,18 @@ def _close_first_input(peer, ref, harness, session_id, *, by_window=False):
     return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
 
 
+def _opened_for(row) -> bool:
+    """Whether Hearting opened the row's window for it: a typed handoff, or `start`'s first text."""
+    return isinstance(row.get("handoff"), dict) or row.get("start_input") is True
+
+
 def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
     """A row bound to a window with no session yet: its first input.
 
     Only the native process that held the window when the row was sealed takes it (the row's
-    ``first_input_process``: same pid and birth). Codex admits only a typed handoff in its
-    untouched startup seat. On OpenCode it also takes only the home round it was sealed in (the
+    ``first_input_process``: same pid and birth). Codex admits only a typed handoff, or the first
+    text of the `start` that opened the window, in its untouched startup seat.
+    On OpenCode it also takes only the home round it was sealed in (the
     seat's ``round``). While that native's seat is in that round its host submits one row through
     the ordinary ``inject`` (idle, empty composer, no other first input of the round in flight): the
     earliest sealed of the round's waiting rows, so a request sent first is the first input. The
@@ -1202,7 +1215,7 @@ def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
     is never submitted here."""
     proof = peer.pending_first_input_process(row) if row else None
     if (proof is None or proof["harness"] != harness
-            or harness != "opencode" and not (harness == "codex" and isinstance(row.get("handoff"), dict))):
+            or harness != "opencode" and not (harness == "codex" and _opened_for(row))):
         return {"ok": False, "reason": "target-session-unresolved", "not_started": True}
     if row.get("first_input_closed"):
         return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
@@ -1223,7 +1236,11 @@ def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
     if seat["sid"] != "-":
         if harness == "codex":
             # The typed handoff courier uses the native queue if the SID was
-            # observed before submission. An input already sent waits for ACK.
+            # observed before submission. An input already sent waits for ACK. A `start`'s
+            # first text is bound to that session here and leaves by the same queue.
+            if row.get("start_input") and peer._first_input_process_is_current(proof, seat["sid"]):
+                peer.bind_pending_recipient(ref, {"harness": harness, "session_id": seat["sid"],
+                    "pane_id": proof["pane_id"]}, process_proof=proof, unsubmitted=True)
             return {"ok": False, "reason": FIRST_INPUT_WAIT, "not_started": True}
         peer.bind_window_rows(proof, {"harness": harness, "session_id": seat["sid"]}, rows)
         current = peer._read_pending(ref)
@@ -1390,8 +1407,13 @@ def _codex_selected_root(binding):
     # of several roots retained by a shared daemon after /resume. A TUI with no
     # daemon (--no-daemon) has no membership; there the exact process-native
     # proof of the same thread corroborates it instead.
-    member = codex.process_for_thread(selected, environ=procscan.read_environ(pid), fresh=True)
-    if member != (pid, birth) and not (member is None and native_sid == selected):
+    env = procscan.read_environ(pid)
+    member = codex.process_for_thread(selected, environ=env, fresh=True)
+    # A window reopened while its thread's turn ran has neither: Codex keeps naming the window
+    # before it. There the command that reopened this window corroborates its footer.
+    reopened = (member is None and not native_sid
+                and codex_reopened_owner(selected, env) == (pid, birth))
+    if member != (pid, birth) and not (member is None and native_sid == selected) and not reopened:
         return {"selected_sid": None}
     latest_native = codex.session_id_of_process(pid, fresh=True)
     if latest_native and latest_native != selected:
@@ -1403,10 +1425,15 @@ def _codex_selected_root(binding):
     if later != frame:
         # Only a repaint (a working turn's spinner) between the reads: the same
         # selection and no input. That is no stable observation, so the
-        # independent native proof decides, as when no frame is available.
+        # independent native proof decides, as when no frame is available. A
+        # reopened window has no such proof and its first event comes in a working
+        # turn: there the same rows read twice, in the same input epoch, stand.
         repaint = (type(later.get("revision")) is int and later["revision"] > frame["revision"]
                    and {**later, "revision": frame["revision"]} == frame)
-        return None if repaint else {"selected_sid": None}
+        if not repaint:
+            return {"selected_sid": None}
+        if not reopened:
+            return None
     return {"selected_sid": selected, "native_revision": frame["revision"], "native_epoch": frame["epoch"]}
 
 
@@ -1466,13 +1493,30 @@ def codex_reopened_thread(binding) -> str:
     return codex_launch_thread(binding) if (binding or {}).get("sid") == "-" else ""
 
 
+def codex_reopened_owner(sid, env, *, expected_service=None):
+    """``(pid, birth)`` of the one window reopened with ``sid`` that Codex names no window for, else None.
+
+    A thread whose turn runs when its window is reopened keeps the origin of the window before it
+    (``codex.thread_unclaimed``), so the new one has no membership. Its command alone is no proof,
+    as it may have moved on: the caller joins it to the footer."""
+    from fleet.collectors import codex
+    rows = [row for row in bindings(harness="codex")
+            if row["sid"] == sid or row["sid"] == "-" and codex_launch_thread(row) == sid]
+    if len(rows) != 1 or codex_launch_thread(rows[0]) != sid:
+        return None
+    pid, birth = rows[0]["native_pid"], rows[0]["native_start"]
+    return ((pid, birth) if codex.thread_unclaimed(sid, pid, env, expected_service=expected_service)
+            else None)
+
+
 def codex_reopened_shown(binding, sid) -> bool:
     """Whether that window still shows ``sid``, by Codex's own answer; every doubt is False.
 
     A window that moved on before its first turn (/new, /fork, /resume) keeps its command
     line. Its app-server then names the other thread beside or instead of ``sid``, and the
     footer, when it can be read, must name ``sid`` too. A TUI without that app-server keeps
-    the old conversation file open after /new, so there only the footer can confirm it."""
+    the old conversation file open after /new, so there only the footer can confirm it. The
+    footer also confirms a window its app-server names no thread for (`codex_reopened_owner`)."""
     from fleet.collectors import codex, procscan
     if not sid or codex_reopened_thread(binding) != sid:
         return False
@@ -1481,7 +1525,8 @@ def codex_reopened_shown(binding, sid) -> bool:
     home = env.get("CODEX_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".codex")
     if not codex.rollout_exists_for_session_id(sid, homes=[home]):
         return False
-    if codex.session_id_of_process(pid, fresh=True) != sid:
+    native = codex.session_id_of_process(pid, fresh=True)
+    if native != sid and (native or codex_reopened_owner(sid, env) != (pid, birth)):
         return False
     selected = _codex_selected_root(binding)
     if (selected.get("selected_sid") != sid if selected is not None
@@ -1573,8 +1618,9 @@ def _lifecycle_owner(harness: str, sid: str, env: dict):
         if harness != "codex":
             return None
         from fleet.collectors import codex, procscan
-        selected = codex.process_for_thread(sid, environ=env,
-                                           expected_service=(owner[0], str(owner[5])))
+        daemon = (owner[0], str(owner[5]))
+        selected = (codex.process_for_thread(sid, environ=env, expected_service=daemon)
+                    or codex_reopened_owner(sid, env, expected_service=daemon))
         if selected is None:
             return None
         pid, birth = selected
@@ -1632,14 +1678,28 @@ def lifecycle(harness: str, event: str, sid: str, *, env=None, source: str = "",
         req["native_model"] = native_model
     if event == "start" and source in {"startup", "resume", "clear", "compact"}:
         req["source"] = source
+    if (_report(endpoint, req).get("reason") != "selection-changed" or harness != "codex"
+            or not any(row["native_pid"] == me["pid"] and row["native_start"] == me["start"]
+                       for row in bindings(harness="codex", sid="-"))):
+        return
+    # The seat still names no thread: Codex runs no start hook for a window reopened while its
+    # thread's turn ran, and a start may have come while the footer could not be read. This
+    # event's thread was proved the window's current one above, so it is selected first.
+    _report(endpoint, {**req, "event": "select"})
+    _report(endpoint, {**req, "seq": seq + 1})
+
+
+def _report(endpoint, req) -> dict:
+    """The host's answer to one lifecycle event; ``{}`` when there is none."""
     try:
         with socket.socket(socket.AF_UNIX) as stream:
             stream.settimeout(0.5)
             stream.connect(endpoint)
             stream.sendall((json.dumps(req) + "\n").encode())
-            stream.recv(MAX_RECORD_BYTES)
+            answer = json.loads(stream.recv(MAX_RECORD_BYTES))
     except (OSError, ValueError):
-        pass
+        return {}
+    return answer if isinstance(answer, dict) else {}
 
 
 def publish_binding(value: dict) -> bool:
@@ -1930,6 +1990,12 @@ _REQUEST_VIEWS = 24
 PAST_SECONDS = 7 * 86400      # how long a closed request stays one this window can read again
 
 
+def _pending_row(peer, ref):
+    """``(the pending row of ref, its path)``: the panel's shared reading of it, where this ledger reader has one."""
+    drawn = getattr(peer, "drawn_pending", None)
+    return drawn(ref) if drawn is not None else (peer._read_pending(ref), str(peer._pending_path(ref)))
+
+
 def _request_deliveries(peer, record, watched, *more):
     """The pending rows of a request's own messages (its revisions, its answers, the cancel notice and ``more`` refs), by ref."""
     refs = [revision["transfer_ref"] for revision in record["revisions"]]
@@ -1941,8 +2007,8 @@ def _request_deliveries(peer, record, watched, *more):
         if not isinstance(ref, str) or not ref:
             continue
         try:
-            rows[ref] = peer._read_pending(ref)
-            watched[str(peer._pending_path(ref))] = None
+            rows[ref], path = _pending_row(peer, ref)
+            watched[path] = None
         except Exception:
             rows[ref] = None
     return rows
@@ -2022,7 +2088,7 @@ def _add_discussion_groups(peer_request, views, watched, now):
             for view in group:
                 view["group"] = records
             for item in records:
-                watched[str(peer_request._record_path(item["id"]))] = None
+                watched[peer_request.record_path_shown(item["id"])] = None
 
 
 def _topic_rounds(views, discussions):
@@ -2042,7 +2108,7 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
     ``errors`` (the panel keeps it beside its content, never on screen)."""
     try:
         import peer_request
-        listing = peer_request.session_requests(harness, sid, read_context=read_context)
+        listing = peer_request.session_requests(harness, sid, read_context=read_context, closed_within=PAST_SECONDS)
     except Exception as exc:  # noqa: BLE001 - a display read never stops the panel
         if errors is not None:
             errors.append("%s: %s" % (type(exc).__name__, str(exc)[:96]))
@@ -2073,7 +2139,7 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
                 sent = current["followups"][-1]
             rows = _request_deliveries(peer, record, watched, sent)
             with contextlib.suppress(Exception):
-                watched[str(peer_request._record_path(record["id"]))] = None
+                watched[peer_request.record_path_shown(record["id"])] = None
             gone = False
             if side == "out" and not closed and sent:
                 try:
@@ -2293,6 +2359,41 @@ def block_labels(editor: int) -> dict:
     return labels
 
 
+_PANEL_READS = None     # what this backend's one window read and shows (``runtime_observation.KeptReads``)
+
+
+def _one_draw(projection):
+    """One look at what every read of a projection shares, and each reading of the last one kept while the files
+    it came from are the same (12-30: all windows are woken together by files they share, mostly with nothing new
+    of their own)."""
+    @wraps(projection)
+    def draw(*args, **options):
+        global _PANEL_READS
+        registry_root()
+        from runtime_observation import KeptReads
+        if _PANEL_READS is None:
+            _PANEL_READS = KeptReads()
+        with _PANEL_READS.draw():
+            return projection(*args, **options)
+    return draw
+
+
+def _display_reads():
+    """The question reads of one draw, over the one lineage observation its other readers share."""
+    import human_wait_state
+    from peer_read_context import PeerReadContext
+    from runtime_observation import current_draw
+    lineage = PeerReadContext(compact_lineage=True, one_lineage_look=True)
+    draw = current_draw()
+    if draw is not None:
+        draw.lineage = lineage
+    with contextlib.suppress(Exception):    # (a reader that needs it looks again and says so itself)
+        import dispatch_seat_handover
+        dispatch_seat_handover._pass_lineage_graph(lineage, reuse_compact=True)
+    return human_wait_state.PanelQuestionReads(lineage)
+
+
+@_one_draw
 def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=None,
                      columns=100, rows=30, state="unknown", expanded=True, native_context=None,
                      native_badges=None, retained_questions=(), pane_binding=None, answer_busy=False,
@@ -2303,7 +2404,6 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     registry_root()
     import human_wait_state
     import session_tidy
-    from peer_read_context import PeerReadContext
     from fleet.prompt_line import last_input
     from fleet.session_tags import assigned_tag
     from fleet.session_line import line_segments
@@ -2316,7 +2416,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     from fleet.session_panel import MEMORY_ITEMS, discussion_rows, presentation, request_rows, resource_rows, resource_summary, usage_rows
     from fleet.session_line import peer_message_rows
     read_sid, read_pid, read_start, parked = _panel_read_target(harness, sid, native_pid, native_start)
-    display_reads = human_wait_state.PanelQuestionReads(PeerReadContext())
+    display_reads = _display_reads()
     elsewhere, request_errors = [], []
     with display_reads.lineage.pinned_lineage():
         counts, route = human_wait_state.cached_statusline(harness, read_sid, display_reads=display_reads)
@@ -2547,7 +2647,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     def pending_of(ref):
         peer = _peer_message()
         watched.append(str(peer._pending_path(ref)))
-        return peer._read_pending(ref)
+        return _pending_row(peer, ref)[0]
     panel["messages"] = peer_message_rows(received_plain, sent_plain, assigned_tag, limit=8, own=(harness, sid),
                                           pending_of=pending_of)
     panel["messages_new"] = messages_since_input(panel["messages"], display)
@@ -2572,7 +2672,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # (a discussion that is a round of it stands in that box alone: `topic` on its request row, and no box of its own in the requests tab)
     from fleet.discussion_record import box as talk_box, with_talk
     talk, talk_paths = talk_box(harness, read_sid, time.time(), _topic_rounds(request_views, panel["discussions"]), seats)
-    watched[:0] = talk_paths        # (first: the host watches the first 64)
+    watched[:0] = talk_paths
     if talk and talk.get("rounds"):
         panel["discussions"] = [row for row in panel["discussions"] if row["id"] not in talk["rounds"]]
         panel["requests"] = [{**row, "topic": True} if row.get("discussion") in talk["rounds"] else row for row in panel["requests"]]
@@ -4189,7 +4289,7 @@ def _backend_operation(request: dict) -> dict:
         first_input = bool(
             isinstance(claim, dict) and claim.get("first_input") is True and sid == "-"
             and first_owner
-            and (harness != "codex" or isinstance(row.get("handoff"), dict))
+            and (harness != "codex" or _opened_for(row))
             and claim.get("recipient") == {"harness": harness, "session_id": None,
                                            "pane_id": proof["pane_id"]})
         if (not row or row.get("state") != "pending" or row.get("no_trailer")

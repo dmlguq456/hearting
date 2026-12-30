@@ -471,6 +471,8 @@ def public_run_record(run, *, status=None, observation=None, metrics=None,
         "host": run.get("host") or run.get("compute_host"),
         "output_dir": run.get("output_dir"),
         "status": status or run.get("status"),
+        # With the status it belongs to: the registry row takes both over later, when somebody settles it.
+        "exit_code": run.get("exit_code"),
         "started_at": started_at if started_at is not None else run.get("started_at"),
         "ended_at": ended_at if ended_at is not None else run.get("ended_at"),
         "progress": {"reached": observation.get("reached", progress.get("completed")),
@@ -546,7 +548,7 @@ _ROW_KEYS = ("row_id", "started_at", "ended_at", "clock_scope", "output_dir",
              "eta", "admission", "stagnation", "observed_counters")
 _SKELETON_IDENTITY = ("schema_version", "run_id", "observer_of", "campaign_id", "cycle_id",
                       "route_id", "node", "host", "output_dir", "output_dir_state",
-                      "output_dir_reason", "status", "started_at", "ended_at")
+                      "output_dir_reason", "status", "exit_code", "started_at", "ended_at")
 _SKELETON_STRING_LIMIT = 600
 
 
@@ -896,8 +898,10 @@ def _observation_state_path(run, registry, row_key, *, create=True):
 def _merge_samples(previous, incoming, limit=4096):
     precedence = {"override": 0, "epoch-json-files": 1, "epochs-jsonl": 2, "tfevents": 3}
     by_key = {}
-    for row in [*(previous if isinstance(previous, list) else []),
-                *(incoming if isinstance(incoming, list) else [])]:
+    split_row = __import__("resource_metric_sources").split_row   # a sample kept from before it knew `Loss/valid`
+    kept = [part for row in (previous if isinstance(previous, list) else [])
+            if isinstance(row, dict) and isinstance(row.get("metrics"), dict) for part in split_row(row)]
+    for row in [*kept, *(incoming if isinstance(incoming, list) else [])]:
         if not isinstance(row, dict) or not isinstance(row.get("metrics"), dict):
             continue
         for name, value in row["metrics"].items():
@@ -985,7 +989,7 @@ def _admission_roots(run, registry, metric_root):
     return roots
 
 
-def _progress_signal(progress, samples, metric_root, run, decision_metric, now):
+def _progress_signal(progress, samples, metric_root, run, decision_metric, now, followed=None):
     """Choose one comparable counter or one exact metric stream.
 
     A valid value older than `PROGRESS_FRESH_SECONDS` is still the same stream's last value: it keeps
@@ -1052,7 +1056,7 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now):
     run_started = run.get("started_at") if isinstance(run, dict) else None
     run_started = (float(run_started) if isinstance(run_started, (int, float))
                    and not isinstance(run_started, bool) and math.isfinite(float(run_started)) else None)
-    streams = {}
+    streams, recorded = {}, {}
     for sample in samples if isinstance(samples, list) else []:
         if not isinstance(sample, dict) or type(sample.get("epoch")) is not int \
                 or sample["epoch"] < 0 or not isinstance(sample.get("metrics"), dict):
@@ -1072,6 +1076,7 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now):
             if not isinstance(metric, str) or (decision_key and metric != decision_key):
                 continue
             key = (fmt, split, unit, metric)
+            recorded.setdefault(key, set()).add(sample["epoch"])
             prior = streams.get(key)
             if prior is None or sample["epoch"] > prior["completed"]:
                 streams[key] = {"completed": sample["epoch"], "total": None,
@@ -1085,7 +1090,10 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now):
     # step counts from unrelated metrics or validation splits.
     chosen = min(streams, key=lambda key:
         (0 if key[1].lower() in {"valid", "validation", "val"} else 1, key))
-    return streams[chosen]
+    # The stream this run is followed by stays while it is as far: another would start the comparison anew.
+    chosen = next((key for key, stream in streams.items() if stream["stream_id"] == followed
+                   and stream["completed"] >= streams[chosen]["completed"]), chosen)
+    return {**streams[chosen], "recorded": len(recorded[chosen])}
 
 
 def _step_seconds(value):
@@ -1097,19 +1105,28 @@ def _step_seconds(value):
     return seconds if 0 < seconds < math.inf else None
 
 
-def _stagnation_seconds(tracker, planned_seconds=None):
+def _first_step_seconds(tracker, signal, started_at):
+    """The run's time per value it had recorded when this comparison first saw it, or None: all that is
+    known of its step before a second value comes (an epoch of two and a half hours is no stop)."""
+    first, began = _number(tracker.get("first_observed_at")), _number(started_at)
+    values = signal.get("recorded", signal.get("completed"))
+    return _step_seconds((first - began) / values) if first is not None and began is not None and values else None
+
+
+def _stagnation_seconds(tracker, planned_seconds=None, first_step=None):
     """Two hours, or 1.5x (the time rule's own margin) the longest stretch this comparison already
-    went without an increase before one came; before any, the plan's time per unit (planned / total).
+    went without an increase before one came; before any, the longer of the plan's time per unit
+    (planned / total) and the run's own so far (`_first_step_seconds`).
     Never shorter than two hours, and two hours whenever the stretched value is not finite."""
     step, plan = _step_seconds(tracker.get("longest_quiet_seconds")), _step_seconds(planned_seconds)
     total = _step_seconds(tracker["total"]) if type(tracker.get("total")) is int else None
-    if step is None and plan and total:
-        step = plan / total
+    if step is None:
+        step = max(plan / total if plan and total else 0.0, first_step or 0.0)
     threshold = ETA_ATTENTION_RATIO * step if step else 0.0
     return threshold if STAGNATION_SECONDS < threshold < math.inf else STAGNATION_SECONDS
 
 
-def _advance_progress_tracker(previous, signal, now, planned_seconds=None):
+def _advance_progress_tracker(previous, signal, now, planned_seconds=None, started_at=None):
     if not isinstance(signal, dict):
         return None, None, None
     value = signal.get("completed")
@@ -1192,7 +1209,7 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None):
     if not isinstance(anchor, (int, float)) or isinstance(anchor, bool):
         anchor, anchor_kind = tracker.get("first_observed_at"), "first-observation"
     stagnation = None
-    threshold = _stagnation_seconds(tracker, planned_seconds)
+    threshold = _stagnation_seconds(tracker, planned_seconds, _first_step_seconds(tracker, signal, started_at))
     if isinstance(anchor, (int, float)) and not isinstance(anchor, bool):
         seconds = float(now) - float(anchor)
         if seconds >= 0:
@@ -1779,6 +1796,60 @@ def _value_text(value):
         return value
 
 
+def _run_headline(run, event_kind, observation, context=None):
+    """What the person in front of the window reads first: which run, and what became of it (12-30, the
+    person, of a notice that began with orders to the agent: 「이거 무슨 알림이야?」). It is not a part of the
+    notice's own text, whose length and parts stay as they were."""
+    t = _ui_translator()
+    name = ((context or {}).get("info") or {}).get("name")
+    route = run.get("route") or run.get("route_file")
+    if not name and isinstance(route, str) and route:
+        import goal_line
+        name = goal_line._asked_for(route)
+    name = " ".join(re.sub("[「」‘’]", "", str(name or run.get("run_id") or "unknown")).split())
+    name = name if len(name) <= 80 else name[:79].rstrip() + "…"
+
+    def number(value):
+        return value if type(value) in (int, float) and math.isfinite(value) else None
+
+    def duration(value):
+        if number(value) is None:
+            return t("resource.unknown_duration")
+        minutes, seconds = divmod(max(0, int(value)), 60)
+        if not minutes:
+            return t("resource.head.seconds", seconds=seconds)
+        return (t("resource.head.hours", hours=minutes // 60, minutes=minutes % 60) if minutes >= 60
+                else t("resource.head.minutes", minutes=minutes))
+
+    said = {"name": name, "duration": duration(observation.get("elapsed_seconds"))}
+    if event_kind == "final":
+        code, status = run.get("exit_code"), run.get("status")
+        if run.get("cancel_requested") is True:     # whatever code it left on its way out
+            return t("resource.head.cancelled", **said)
+        if code == 0 and status != "failed" or code is None and status == "succeeded":
+            return t("resource.head.ok", **said)
+        if type(code) is int:
+            return t("resource.head.failed", code=code, **said)
+        return t("resource.head.ended", **said)
+    summary, details = observation.get("summary") or {}, []
+    latest, best = summary.get("latest"), summary.get("best")
+    if summary.get("metric") and isinstance(latest, dict):
+        shown = {"metric": str(summary["metric"])[:36], "value": _value_text(latest.get("value"))}
+        details.append(t("resource.head.best", best=_value_text(best["value"]), **shown)
+                       if isinstance(best, dict) and number(best.get("value")) is not None
+                       else t("resource.head.metric", **shown))
+    planned, predicted = number(observation.get("planned_seconds")), number(observation.get("predicted_total_seconds"))
+    if planned and predicted and predicted - planned >= 60:
+        details.append(t("resource.head.late", duration=duration(predicted - planned)))
+    elif predicted and not planned:
+        details.append(t("resource.head.total", duration=duration(predicted)))
+    said["details"] = " — " + ", ".join(details) if details else ""
+    stagnation = observation.get("stagnation") or {}
+    if stagnation.get("state") == "stagnant" and number(stagnation.get("seconds_since_anchor")) is not None:
+        return t("resource.head.still", still=duration(stagnation["seconds_since_anchor"]), **said)
+    return t("resource.head.running", **said)
+
+
 def _decision_mark(context, samples):
     """What a notice has told about the catalog's deciding metric: its latest point plus a digest of
     every validation evaluation of that metric, so a first evaluation of an earlier epoch that arrives
@@ -2261,11 +2332,11 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         plan = planned_seconds if planned_seconds is not None else _declared_plan(run)
         declared = run.get("observation") if isinstance(run.get("observation"), dict) else {}
         decision_metric = run.get("decision_metric", declared.get("decision_metric"))
-        progress_signal = _progress_signal(progress, samples, metric_root, run,
-                                           decision_metric, now)
         old_tracker = previous.get("progress_tracker")
+        progress_signal = _progress_signal(progress, samples, metric_root, run, decision_metric, now,
+                                           old_tracker.get("stream_id") if isinstance(old_tracker, dict) else None)
         progress_tracker, next_progress, tracker_result = _advance_progress_tracker(
-            old_tracker, progress_signal, now, plan)
+            old_tracker, progress_signal, now, plan, started)
         # A progress source this observer was tracking can no longer be read: progress cannot be
         # judged. Keep the tracker (its last-increase clock survives a gap) and say so; the observer
         # does not vouch for such a run (`refresh_due` below), so its record turns stale.
@@ -2461,7 +2532,12 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                 said, record_locator, sources or previous.get("sources", []),
                 _experiment_lines(experiment(), first=first_notice, final=event_kind == "final"),
                 _experiment_optional(experiment(), first=first_notice, final=event_kind == "final"))
+            try:
+                headline = _run_headline({**run, "status": status or run.get("status")}, event_kind, said, experiment())
+            except Exception:  # noqa: BLE001 -- a title never keeps a notice from going
+                headline = None
             outbox.append({"key": event_key, "kind": event_kind,
+                           **({"headline": headline} if headline else {}),
                            "recipients": _notice_targets(run),
                            "texts": notice_texts, "text": notice_texts[0],
                            "quiet": _quiet_event(event_kind, observation, status)})
@@ -2616,6 +2692,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                                     key=f"experiment:{run_id}:{event['key']}:{part_index}:{harness}:{session_id}",
                                     subject=subject,
                                     text=part_text, route_id=run.get("route_id") or "route-free",
+                                    **({"headline": event["headline"]} if part_index == 1 and event.get("headline") else {}),
                                     required_action="read-notice", lineage=lineage,
                                     jobs=(run.get("jobs")
                                           or (run.get("owner_wait") or {}).get("jobs")
@@ -2964,12 +3041,13 @@ def _read(path: Path, root: Path):
         raise ValueError("path-traversal")
     relative = path.relative_to(root)
     parents = []
-    current = root
-    for part in (None, *relative.parts):
+    current = os.fspath(root)       # (every run is read each pass: a string per component, not a Path)
+    last = len(relative.parts)
+    for depth, part in enumerate((None, *relative.parts)):
         if part is not None:
-            current = current / part
-        if current == path:
-            info = current.lstat()
+            current = os.path.join(current, part)
+        if depth == last:
+            info = path.lstat()
             device, inode, mode = info.st_dev, info.st_ino, info.st_mode
         else:
             device, inode, mode = passive_parent_identity(current)
@@ -2982,7 +3060,7 @@ def _read(path: Path, root: Path):
         if reused is not None:
             # Same bytes; the closing parent check still observes this pass.
             for parent, device, inode in parents:
-                current_info = parent.lstat()
+                current_info = Path(parent).lstat()
                 if stat.S_ISLNK(current_info.st_mode) or (current_info.st_dev, current_info.st_ino) != (device, inode):
                     raise ValueError("progress-path-changed")
             return reused
@@ -2997,7 +3075,7 @@ def _read(path: Path, root: Path):
             or _signature(last) != _signature(path.stat()):
         raise ValueError("progress-changed-during-read")
     for parent, device, inode in parents:
-        info = parent.lstat()
+        info = Path(parent).lstat()
         if stat.S_ISLNK(info.st_mode) or (info.st_dev, info.st_ino) != (device, inode):
             raise ValueError("progress-path-changed")
     _generation_store(key, _signature(last), (data, last.st_mtime))

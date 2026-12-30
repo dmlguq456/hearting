@@ -134,7 +134,13 @@ if argv[1] == "resource-observers":
 if argv[2] == "__arrive":
     if world.get("old"):
         sys.exit("peer-steward: error: argument cmd: invalid choice: '__arrive'")
-    sid = json.load(sys.stdin)["session"][1]
+    asked = json.load(sys.stdin)
+    if asked["op"] in ("supervise", "came"):       # the real command takes it over, in the state of this home
+        if world.get("before_supervision"):        # (a release that does not know the word)
+            print("hearting-peer-answer: " + json.dumps({"prompted": "false", "reason": "arrival-refused:ValueError"})); sys.exit()
+        import subprocess
+        sys.exit(subprocess.run([sys.executable, "@UTIL@/peer-steward.py", "__arrive"], input=json.dumps(asked), text=True).returncode)
+    sid = asked["session"][1]
     if world.get("asks", 0) and any(pane.get("asked") == sid for pane in world["panes"]):
         world["asks"] -= 1                        # the person has not answered the folder question yet
         for pane in world["panes"]:
@@ -243,6 +249,17 @@ if cut != "-":                                     # "_send:2:before": killed as
             os.kill(os.getpid(), signal.SIGKILL if when == "after" else signal.SIGTERM)
         return done
     setattr(session_move, step, killed)
+if world().get("at_unlink"):                       # [the end of a file's path, "fail" or "kill"]: what becomes of removing it
+    import pathlib
+    unlink = pathlib.Path.unlink
+    def cut_off(path, *args, **kwargs):
+        name, how = world()["at_unlink"]
+        if str(path).endswith(name):
+            if how == "kill":
+                os.kill(os.getpid(), signal.SIGKILL)
+            raise OSError("no removing now")
+        return unlink(path, *args, **kwargs)
+    pathlib.Path.unlink = cut_off
 def pausing(step, real):                           # the process left behind waits before the named step
     def paused(*args):
         while world().get("pause") == step:
@@ -281,7 +298,7 @@ class SessionMoveTest(unittest.TestCase):
         self.program(self.root / "bin/ssh", SSH)
         self.ways()
         for home in (self.here, self.there):
-            for name, text in (("herdr", HERDR), ("codex", CODEX), ("claude", CLAUDE), ("hearting", HEARTING)):
+            for name, text in (("herdr", HERDR), ("codex", CODEX), ("claude", CLAUDE), ("hearting", HEARTING.replace("@UTIL@", str(HERE)))):
                 self.program(home / ".local/bin" / name, text)
             # One network disk on both servers, and room enough unless a test says otherwise.
             self.program(home / ".local/bin/df", 'import os, sys\nhome = os.environ["HOME"]\n'
@@ -338,6 +355,18 @@ class SessionMoveTest(unittest.TestCase):
         self.assertNotIn("Traceback", done.stderr)
         self.one_home()
         return done
+
+    def from_there(self):
+        """The next command is typed on the other server: the two folders change places."""
+        for path in (self.here / ".config", self.there / ".config"):
+            shutil.rmtree(path)
+        self.here.rename(self.root / "x"), self.there.rename(self.here), (self.root / "x").rename(self.there)
+        for home in (self.here, self.there):
+            (home / ".config/hearting").mkdir(parents=True)
+            (home / ".config/hearting/compute-hosts.yaml").write_text(
+                "schema_version: 1\nrun_root: /tmp/runs\nhosts:\n" + "".join(
+                    "  %s:\n    ssh_host: %s\n    ssh_user: u\n" % (one, "local" if one == home.name else one + ".test")
+                    for one in ("node-b", "node-c")))
 
     def openable(self, home, sid):
         """The names that make a server the home of this conversation."""
@@ -406,16 +435,7 @@ class SessionMoveTest(unittest.TestCase):
         self.assertEqual(self.move("74", "a1").returncode, 0)
         self.assert_there((ANN, COD))
         self.assertEqual(self.windows(self.here), [BEN])
-        # The same command typed there: the two folders change places.
-        for path in (self.here / ".config", self.there / ".config"):
-            shutil.rmtree(path)
-        self.here.rename(self.root / "x"), self.there.rename(self.here), (self.root / "x").rename(self.there)
-        for home in (self.here, self.there):
-            (home / ".config/hearting").mkdir(parents=True)
-            (home / ".config/hearting/compute-hosts.yaml").write_text(
-                "schema_version: 1\nrun_root: /tmp/runs\nhosts:\n" + "".join(
-                    "  %s:\n    ssh_host: %s\n    ssh_user: u\n" % (one, "local" if one == home.name else one + ".test")
-                    for one in ("node-b", "node-c")))
+        self.from_there()
         done = self.move("claude:" + ANN, "codex:" + COD)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(self.windows(self.there), sorted((ANN, BEN, COD)))
@@ -565,11 +585,11 @@ class SessionMoveTest(unittest.TestCase):
         self.world(self.here, answers=[ANN], work={ANN: [["att-1", "rt-77", "open"]]})       # its own turn hides it
         self.refused("[74] Claude - work it started is still open: rt-77", **self.IN_ANN)
         self.world(self.here, work={}, answers=[ANN, BEN])
-        self.refused("[b2] Claude - not at rest, or something waits in the window (agent-working", **self.IN_ANN)
+        self.refused("[b2] Claude - not at rest, or something waits in the window (the session is still in a turn or waiting for an answer)", **self.IN_ANN)
         for turn in ("working", "blocked"):               # a form or a draft in it is no part of the turn
-            for shows in ("form-open", "draft"):
+            for shows, words in (("form-open", "a choice or confirmation dialog is open"), ("draft", "the input box holds unsent text")):
                 self.world(self.here, answers=[ANN], turn=turn, screen={"w1:p3": shows})
-                self.refused("[74] Claude - not at rest, or something waits in the window (%s)" % shows, **self.IN_ANN)
+                self.refused("[74] Claude - not at rest, or something waits in the window (%s)" % words, **self.IN_ANN)
         self.world(self.here, answers=[ANN], screen={}, runs={ANN: [["att-3", "", "live"]]})
         done = self.move("--dry-run", **self.IN_ANN)
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -589,7 +609,7 @@ class SessionMoveTest(unittest.TestCase):
             test.assertEqual((test.windows(test.here), test.windows(test.there)), (sorted(FILES), []))
 
         self.each(check, [
-            (lambda test: None, "[74] Claude - not at rest, or something waits in the window (agent-working"),  # it goes on
+            (lambda test: None, "[74] Claude - not at rest, or something waits in the window (the session is still in a turn"),  # it goes on
             (lambda test: test.world(test.here, answers=[], programs={BEN: "make (1 min)"}),
              "[b2] Claude - commands nobody registered still run in this window: make (1 min)"),
             (lambda test: (test.ways(how="before", needle="rsync --server"), test.world(test.here, answers=[])),
@@ -878,16 +898,21 @@ class SessionMoveTest(unittest.TestCase):
         self.refused("Claude on node-c is logged in with another account. Run `claude auth login` there",
                      "Codex is not logged in on node-c. Run `codex login` there", "Herdr is not running on node-c",
                      "Not enough free space on node-c (0.0 GB left)", "%s is missing on node-c, or it is another" % self.work,
-                     "[74] Claude - not at rest, or something waits in the window (agent-working-herdr)",
+                     "[74] Claude - not at rest, or something waits in the window (the session is still in a turn or waiting for an answer)",
                      "OpenCode windows cannot be moved yet", "[b2] Claude: no conversation to move was found")
 
     def test_a_state_that_could_not_be_seen_is_looked_at_again(self):
         unseen = "registered-bindings-unavailable"
         self.world(self.here, busy={ANN: [unseen] * 3})   # still so at the third look
-        self.refused("[74] Claude - not at rest, or something waits in the window (%s)" % unseen, argv=("74",))
-        for known in ("draft", "agent-working-herdr", "bound-registered-work-pending"):
+        self.refused("[74] Claude - not at rest, or something waits in the window (the work assigned to this session could not be read)",
+                     argv=("74",))
+        for known, words in (("draft", "the input box holds unsent text"), ("bound-registered-work-pending", "work registered on that window is still open"),
+                             ("agent-working-herdr", "the session is still in a turn or waiting for an answer"),
+                             ("target-identity-changed", "target-identity-changed")):      # (nobody has words for this one)
             self.world(self.here, busy={ANN: [known]})    # what is known is said at once
-            self.refused("(%s)" % known, argv=("74",))
+            self.refused("(%s)\n" % words, argv=("74",))
+        self.world(self.here, busy={ANN: ["draft"]})
+        self.assertIn("  [74] Claude - 쉬는 중이 아니거나 창에서 기다리는 것이 있습니다(입력창에 쓰던 글이 있습니다)\n", self.move("74", lang="ko").stdout)
         self.world(self.here, busy={ANN: [unseen] * 2})
         self.assertEqual(self.move("74").returncode, 0)
         self.assert_there((ANN,))
@@ -1089,20 +1114,8 @@ class SessionMoveTest(unittest.TestCase):
                 self.assertEqual(self.windows(self.here), sorted(FILES))
                 self.assertEqual(duty("print(store.get('retire-test')['state'])").strip(), "cancelled")
 
-    def test_supervision_is_named_and_does_not_keep_it(self):
-        marks = self.here / ".local/state/hearting/dispatch/peer-steward/claude"
-        marks.mkdir(parents=True)
-        (marks / (AWAY + ".json")).write_text(json.dumps({"schema_version": 1, "harness": "claude", "session_id": AWAY, "targets": {
-            ANN: {"harness": "claude", "session_id": ANN, "source": "start", "ts": "2026-12-30T00:00:00Z"}}}))
-        self.assertNotIn("감독", self.move("74", "--dry-run", lang="ko").stdout)          # that one has ended
-        self.world(self.here, alive=[AWAY])
-        self.assertIn("함께 가지 않는 감독 관계: [5f]", self.move("74", "--dry-run", lang="ko").stdout)
-        self.assertNotIn("Supervision", self.move("b2", "--dry-run").stdout)
-        done = self.move("74")
-        self.assertEqual(done.returncode, 0)
-        self.assertTrue(done.stdout.endswith("Supervision that does not go with them: [5f]\n"), done.stdout)
-
     def test_a_dry_run_says_what_would_be_done(self):
+        self.supervise()
         before, state = self.snapshot(), self.state()
         done = self.move("w1:p3", "--dry-run")
         self.assertEqual(done.returncode, 0)
@@ -1120,6 +1133,250 @@ class SessionMoveTest(unittest.TestCase):
 
     def test_addresses_that_name_nothing(self):
         self.refused("w7:p1: no conversation to move was found", argv=("74", "w7:p1"))
+
+
+    # --- who supervises whom ---
+
+    STATE = ".local/state/hearting/dispatch"
+    WATCH = "5a" * 8
+
+    def supervise(self, steward=ANN, targets=(BEN,), watched=BEN):
+        """``steward`` (Claude) has these on its list, and watches one of them, which was last seen at rest."""
+        def entry(sid, harness="claude"):
+            return {"harness": harness, "session_id": sid, "name": sid[:8], "kind": "watch", "source": "watch",
+                    "ts": "2026-12-30T00:00:00Z", "pane": "w1:p4", "server": "default"}
+
+        path = self.marker(self.here, steward)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schema_version": 2, "harness": "claude", "session_id": steward, "since": "2026-12-30T00:00:00Z",
+            "generation": "0" * 32, "seat_key": "ab" * 8, "repository": "/lab/.git", "updated": "2026-12-30T00:00:00Z",
+            "targets": {sid: entry(sid, "opencode" if sid.startswith("ses_") else "claude") for sid in targets}}))
+        if watched:
+            watches = self.here / self.STATE / "peer-watches"
+            watches.mkdir(parents=True, exist_ok=True)
+            (watches / (self.WATCH + ".json")).write_text(json.dumps({
+                "schema_version": 1, "watch_id": self.WATCH, "target": "claude:" + watched, "server": "default",
+                "armed_ts": "2026-12-30T00:00:00Z", "refs": [], "until": ["idle"], "timeout": None, "wake": "none",
+                "wake_requested": "none", "steward": {"harness": "claude", "session_id": steward, "project": "lab"},
+                "steward_seat": {"kind": "pane", "key": "ab" * 8, "pane": "w1:p3"},
+                "agent": {"harness": "claude", "session_id": watched, "name": watched[:8], "pane": "w1:p4"}}))
+            (watches / (self.WATCH + ".observation.json")).write_text(json.dumps(
+                {"watch_id": self.WATCH, "state": "armed", "observed_status": "idle"}))
+
+    def marker(self, home, sid):
+        return home / self.STATE / "peer-steward/claude" / (sid + ".json")
+
+    def supervised(self, home, sid=ANN):
+        """The sessions on that steward's list on this server, or None: it is no steward there."""
+        path = self.marker(home, sid)
+        return sorted(json.loads(path.read_text())["targets"]) if path.exists() else None
+
+    def watches(self, home):
+        """``{watch: (its steward, its target, why it ended)}`` on this server."""
+        found = {}
+        for path in (home / self.STATE / "peer-watches").glob("*.json"):
+            if path.name.count(".") == 1 and not path.name.startswith("."):
+                arm, receipt = json.loads(path.read_text()), path.with_name(path.stem + ".receipt.json")
+                found[path.stem] = (arm["steward"]["session_id"], arm["agent"]["session_id"],
+                                    json.loads(receipt.read_text())["reason"] if receipt.exists() else None)
+        return found
+
+    def assert_carried(self):
+        """[74]'s list and its watch of [b2] are there, once, and none of it is left here."""
+        self.assertEqual((self.supervised(self.there), self.supervised(self.here)), ([BEN], None))
+        self.assertEqual((self.watches(self.there), self.watches(self.here)), ({self.WATCH: (ANN, BEN, "steward-exited")}, {}))
+        marker = json.loads(self.marker(self.there, ANN).read_text())
+        entry = marker["targets"][BEN]
+        self.assertEqual((entry["ts"], entry["source"], marker["repository"]), ("2026-12-30T00:00:00Z", "watch", "/lab/.git"))
+        self.assertFalse({"pane", "server"} & set(entry))   # its window has another number there
+        self.assertNotIn("seat_key", marker)
+
+    def test_a_steward_and_the_window_it_supervises_move_with_their_relation(self):
+        self.supervise()
+        done = self.move("74", "b2", lang="ko")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("감독", done.stdout)
+        self.assert_carried()
+        self.assert_there((ANN, BEN))
+        self.assertEqual(self.move("74", "b2").returncode, 0)      # typed once more
+        self.assert_carried()
+
+    def test_a_steward_that_asks_for_the_move_itself_keeps_its_list(self):
+        self.supervise()
+        self.world(self.here, answers=[ANN])
+        self.assertEqual(self.move("74", "b2", **self.IN_ANN).returncode, 0)
+        behind = self.behind()
+        self.assertEqual((self.supervised(self.here), self.supervised(self.there)), ([BEN], None))
+        self.world(self.here, answers=[])
+        self.is_over(behind)
+        self.assertFalse((self.here / "letters").exists())
+        self.assert_carried()
+
+    def test_only_what_moved_leaves_the_list_here(self):
+        other = "ses_4e4e"                                # an OpenCode window, which cannot move yet
+        self.supervise(targets=(BEN, AWAY, other))
+        self.world(self.here, alive=[other])              # (AWAY has ended: nobody needs to hear of it)
+        tags = self.here / ".local/state/agent-fleet/tag-assignments.json"
+        rows = json.loads(tags.read_text())
+        rows["assignments"].append({**rows["assignments"][0], "harness": "opencode", "session_id": other, "tag": "0c"})
+        tags.write_text(json.dumps(rows))
+        line = "함께 가지 않는 감독 관계: [0c] — 요청과 보고는 서버를 넘어 오가고, 차례 끝 지켜보기는 두 창이 다시 같은 서버에 있게 되면 이어집니다.\n"
+        for extra in (("--dry-run",), ()):
+            done = self.move("74", "b2", *extra, lang="ko")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertTrue(done.stdout.endswith(line), done.stdout)
+        self.assertEqual((self.supervised(self.here), self.supervised(self.there)), (sorted((AWAY, other)), [BEN]))
+
+    def test_a_relation_whose_other_end_stays_is_kept_and_named(self):
+        def check(test, moved, shown, stays):
+            test.supervise()
+            test.world(test.here, alive=[stays])
+            before = test.marker(test.here, ANN).read_bytes()
+            for extra in (("--dry-run",), ()):
+                done = test.move(moved, *extra, lang="ko")
+                test.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                test.assertEqual(done.stdout.count("\n함께 가지 않는 감독 관계: [%s] — " % shown), 1, done.stdout)
+                test.assertEqual(test.marker(test.here, ANN).read_bytes(), before)
+                test.assertEqual(list(test.watches(test.here)), [test.WATCH])
+            test.assertEqual((test.supervised(test.there), test.watches(test.there)), (None, {}))
+            # The other one follows: now both are there, and so is what is between them.
+            test.world(test.here, alive=[])
+            done = test.move({"74": "b2", "b2": "74"}[moved], lang="ko")
+            test.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            test.assertNotIn("감독", done.stdout)
+            test.assert_carried()
+
+        self.each(check, [("b2", "74", ANN), ("74", "b2", BEN)])
+
+    def test_the_window_a_clear_made_stays_supervised_when_the_old_one_moves(self):
+        # [b2] was cleared in w1:p6, which made [5f] there; [b2] runs again in its own window. [74] supervises [5f] alone.
+        subprocess.run([sys.executable, "-c", "import sys, time; sys.path.insert(0, sys.argv[1])\n"
+                        "import dispatch_seat_handover as handover, session_tidy as tidy, session_tidy_clear as clear\n"
+                        "old, new, seat, cwd = *sys.argv[2:4], tidy._pane_seat_of('w1:p6', endpoint=''), sys.argv[4]\n"
+                        "tidy.record_event(seat, 'claude', old, 'start', source='startup', cwd=cwd, now=time.time() - 9)\n"
+                        "clear._write_reservation({'schema': 1, 'nonce': 'n', 'status': 'reserved', 'created': time.time() - 5, 'seat': seat.as_dict(),\n"
+                        "    'harness': 'claude', 'sid': old, 'observed': {'sid': new, 'harness': 'claude', 'at': time.time()}})\n"
+                        "tidy.record_event(seat, 'claude', new, 'start', source='clear', cwd=cwd, now=time.time())\n"
+                        "with tidy.seat_lock(seat.key):\n"
+                        "    assert tidy._record_tidy_clear_succession_locked(seat, 'claude', new, time.time())\n"
+                        "assert handover.chain_end('claude', old) == (new, 'successor')", str(HERE), BEN, AWAY, str(self.work)], check=True, timeout=60,
+                       env={"HOME": str(self.here), "PATH": "/usr/bin:/bin", "HEARTING_TEST_ISOLATED": "1", "LANG": "C.UTF-8"})
+        self.supervise(targets=(AWAY,), watched=AWAY)
+        self.world(self.here, alive=[AWAY])
+        done = self.move("74", "b2", lang="ko")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(done.stdout.count("\n함께 가지 않는 감독 관계: [5f] — "), 1, done.stdout)
+        self.assertEqual((self.supervised(self.here), self.watches(self.here)), ([AWAY], {self.WATCH: (ANN, AWAY, None)}))
+        self.assertEqual((self.supervised(self.there), self.watches(self.there)), (None, {}))
+
+    def test_a_relation_comes_back_with_its_windows(self):
+        def check(test, away, back):
+            test.supervise(targets=(BEN, AWAY))           # one more, which stays at home
+            test.assertEqual(test.move(*away).returncode, 0)
+            home, there = (sorted((BEN, AWAY)), None) if len(away) == 1 else ([AWAY], [BEN])
+            test.assertEqual((test.supervised(test.here), test.supervised(test.there)), (home, there))
+            test.from_there()
+            test.assertEqual(test.move(*back).returncode, 0)
+            test.assertEqual((test.supervised(test.there), test.supervised(test.here)), (sorted((BEN, AWAY)), None))
+            (watch, (steward, target, why)), = test.watches(test.there).items()
+            test.assertEqual((watch, steward, target), (test.WATCH, ANN, BEN))
+            test.assertIn(why, ("steward-exited", None))  # (None: this stand-in's windows end no watch themselves)
+            test.assertFalse((test.there / test.STATE / "peer-watches" / (test.WATCH + ".ack.json")).exists())
+            test.assertEqual(test.watches(test.here), {})
+
+        both = "claude:" + ANN, "claude:" + BEN
+        self.each(check, [(both, both), (both[:1], both[:1]), (both[1:], both[1:]), (both, both[::-1])])
+
+    def test_a_move_that_was_cut_off_brings_the_relation_once(self):
+        def check(test, cut):
+            test.supervise()
+            test.assertEqual(test.move("74", "b2", cut=cut).returncode, -signal.SIGKILL)
+            if cut not in ("_carry_roles:1:after", "_start:1:after"):  # not known to be there: it is all here still
+                test.assertEqual((test.supervised(test.here), list(test.watches(test.here))), ([BEN], [test.WATCH]))
+            test.assertEqual(test.move("74", "b2").returncode, 0)
+            test.assert_carried()
+            test.assert_there((ANN, BEN))
+
+        self.each(check, [(cut,) for cut in (
+            "_close:2:before", "_let_go:2:before", "_hand_over:1:after", "_carry_roles:1:before", "_hand_role:1:before",
+            "_hand_role:1:after", "_carry_roles:1:after", "_start:1:after")])
+
+    def test_a_relation_the_other_server_did_not_confirm_stays_here_and_is_said(self):
+        def check(test, how, said, there):
+            test.supervise()
+            test.ways(how=how, needle="__arrive", skip=1)  # (the first such call looks whether it has Hearting)
+            done = test.move("74", "b2")
+            test.assertEqual(done.returncode, 3, done.stdout)
+            test.assertIn("Who supervises whom between these windows has not gone over to node-c completely (%s)." % said, done.stdout)
+            test.assert_there((ANN, BEN))
+            test.assertEqual((test.supervised(test.here), test.supervised(test.there)), ([BEN], there))
+            test.assertEqual(test.move("74", "b2").returncode, 0)
+            test.assert_carried()
+
+        self.each(check, [("before", "that server is off or cannot be reached", None), ("after", "the connection broke off", [BEN])])
+
+    def test_what_was_cut_off_while_it_left_here_is_finished_by_the_same_command(self):
+        def check(test, name, how, first):
+            test.supervise()
+            if first:                                     # the one it watches went before; the command names the steward alone
+                test.world(test.here, alive=[ANN])
+                test.assertEqual(test.move(first).returncode, 0)
+            test.world(test.here, alive=[], at_unlink=[name, how])
+            command = ("74",) if first else ("74", "b2")
+            done = test.move(*command)
+            test.assertEqual(done.returncode, 3 if how == "fail" else -signal.SIGKILL, done.stdout)
+            if how == "fail":
+                test.assertIn("has not gone over to node-c completely (", done.stdout)
+            test.world(test.here, at_unlink=None)
+            test.assertEqual(test.move(*command).returncode, 0)
+            test.assert_carried()
+
+        self.each(check, [(name, how, first) for name in ("peer-watches/%s.json" % self.WATCH, "peer-steward/claude/%s.json" % ANN)
+                          for how in ("fail", "kill") for first in ("", "b2")])
+
+    def test_a_release_there_that_takes_no_relation_is_named(self):
+        self.supervise()
+        self.world(self.there, before_supervision=True)
+        done = self.move("74", "b2")
+        self.assertEqual(done.returncode, 3, done.stdout)
+        self.assertIn("(the Hearting on that server has to be updated first)", done.stdout)
+        self.assertEqual((self.supervised(self.here), self.supervised(self.there)), ([BEN], None))
+        self.world(self.there, before_supervision=False)
+        self.assertEqual(self.move("74", "b2").returncode, 0)
+        self.assert_carried()
+
+    def test_the_next_thing_a_moved_window_is_told_says_once_that_it_came(self):
+        tell = ("import sys; sys.path.insert(0, %r)\nimport session_tidy\nsaid = []\n"
+                "session_tidy.run_hook(sys.argv[1], 'prompt', sys.argv[2], cwd=sys.argv[3], prompt_text='next', emit=said.append)\n"
+                "print('\\n'.join(said))" % str(HERE))
+
+        def next_words(harness, sid):
+            return subprocess.run([sys.executable, "-c", tell, harness, sid, str(self.work)], capture_output=True, text=True, timeout=60,
+                                  env={"HOME": str(self.there), "PATH": "/usr/bin:/bin", "HEARTING_TEST_ISOLATED": "1", "LANG": "C.UTF-8"}).stdout
+
+        self.assertEqual(self.move("74", "a1", lang="ko").returncode, 0)
+        self.assertEqual(self.move("74", "a1", lang="ko").returncode, 0)       # typed once more
+        for harness, sid in (("claude", ANN), ("codex", COD)):
+            with self.subTest(harness):
+                self.assertRegex(next_words(harness, sid), r"^이 창은 \d\d-\d\d \d\d:\d\d에 node-b 서버에서 node-c 서버로 옮겨 왔고, "
+                                 r"옮기기는 끝났습니다\. 앞 서버의 임시 파일과 뒤에서 돌던 프로세스는 여기 없습니다\.\n$")
+                self.assertEqual(next_words(harness, sid), "\n")
+        subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r)\nimport session_tidy as tidy\n"
+                        "for name, text in (('other', 'x' * 500), ('came:1', 'older'), ('came:2', 'it came')):\n"
+                        "    tidy.write_notice(tidy.Seat('project', '', harness='claude', sid=%r), text, author_harness='claude', author_sid=%r, notice_id=name)"
+                        % (str(HERE), ANN, ANN)], check=True, timeout=60, env={"HOME": str(self.there), "PATH": "/usr/bin:/bin", "HEARTING_TEST_ISOLATED": "1"})
+        said = next_words("claude", ANN).splitlines()      # a long line that waits too takes none of its room
+        self.assertEqual((said[0], said[1][:20], len(said)), ("it came", "[tidy result] xxxxxx", 2))
+        self.assertEqual(self.move("74", "a1").returncode, 0)                  # and later, after it was said
+        self.assertEqual(next_words("claude", ANN), "\n")
+        self.assertFalse((self.there / "letters").exists())                    # no turn was opened for it
+
+    def test_a_steward_closes_before_the_windows_it_watches(self):
+        self.supervise(steward=BEN, targets=(ANN, COD), watched=None)
+        self.assertEqual(self.move("w1:t2").returncode, 0)
+        closed = [line.split()[-1] for line in (self.here / "log").read_text().splitlines() if " retire " in line]
+        self.assertEqual(closed, ["w1:p4", "w1:p3", "w1:p5"])      # [b2] first: the end of [74] would have woken it
 
 
 class WordsTest(unittest.TestCase):

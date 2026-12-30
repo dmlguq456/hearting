@@ -3117,7 +3117,11 @@ def main(argv=None) -> int:
     parser.add_argument('--ask', choices=cairn_register.ASKS,
                         help='what the person is asked about it (Cairn); a new result to look at when left out')
     parser.add_argument('--reason', help='one line on why the person should look (Cairn)')
-    parser.add_argument('--kind', choices=cairn_register.KINDS, help='what it is (Cairn); document when left out')
+    parser.add_argument('--kind', choices=cairn_register.KINDS,
+                        help='what it is, shown beside its title in Cairn: design (a mockup, a look to choose), '
+                             'report (results, status), research (findings, a comparison), drawing (a diagram), '
+                             'image, logo, '
+                             'screenshot, data (figures, a table); document only when none fits (the default)')
     parser.add_argument('--summary', help='one line on what was done (Cairn). Defaults to the item\'s description '
                                           'or the title of its work.')
     parser.add_argument('--serve', type=int, help=argparse.SUPPRESS)

@@ -610,7 +610,7 @@ class DispatchOwnerRewakeTest(unittest.TestCase):
         # The no-waiting rule is every adapter bootstrap's; the receipt does not repeat it.
         self.assertNotIn("re-arm Background Bash", message)
         bootstrap = (Path(__file__).resolve().parents[1] / "adapters/claude/CLAUDE.md").read_text(encoding="utf-8")
-        self.assertIn("Do not build your own waiting: no sleep or poll loops, background watchers", bootstrap)
+        self.assertIn("No sleep or poll loops, background watchers or self-scheduled wake-ups", bootstrap)
         self.assertIn("required_action=inspect-done-failure", message)
         self.assertIn("state=attention", message)
         self.assertIn("Hearting dispatch requires attention", message)

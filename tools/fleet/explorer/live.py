@@ -836,19 +836,24 @@ def _route_subject(rid, record, view, owner, result, chain_nodes):
     )
     if exact_owner and subject(_get(owner, "title")):
         return subject(_get(owner, "title"))
+    if attempt and expected not in (None, "-", attempt):
+        # A retry or a new owner carries the route on. The summary its first owner earned names the same work.
+        from .. import titles
+        for harness in ("claude", "codex", "opencode"):
+            if first := subject(titles.last_title(titles.attempt_sid(expected), harness=harness)):
+                return first
     request = _get(record.get("work_request"), "text")
     if isinstance(request, str):
-        # A sealed request's own first line is a literal fallback, not a model
-        # summary or an extraction from accumulated session conversation.
+        # A sealed request's own first line (its label left out) is a literal fallback, not a
+        # model summary or an extraction from accumulated session conversation.
         # Fleet starts with tools/ alone on sys.path (also in installed layouts).
         import sys
         from pathlib import Path
         utilities = str(Path(__file__).resolve().parents[3] / "utilities")
         if utilities not in sys.path:
             sys.path.insert(0, utilities)
-        from work_intent import original_work_request
-        first = next((line.strip() for line in original_work_request(request).splitlines() if line.strip()), "")
-        return subject(re.sub(r"^#{1,6}\s+", "", first))
+        from work_intent import request_subject
+        return subject(request_subject(request))
     return None
 
 

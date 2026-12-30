@@ -31,6 +31,7 @@ callers that go through this module. `split_module_fixture.patch_split` and
 """
 import argparse, contextlib, datetime, fcntl, functools, hashlib, io, json, math, os, re, select, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, types
 from collections import Counter, namedtuple
+from dataclasses import dataclass
 from pathlib import Path
 
 # Before the package imports below: under load their time counts toward the
@@ -8756,15 +8757,47 @@ def log(limit=20, action=None, tier=None, actor=None, json_output=False):
     return 0
 
 
+def put_recovery_record(body, boot):
+    """``mem recovery-records --put``: write this device's recovery record to its own place (D-120), not as a
+    memory record: no operation is made. A record older than the one held changes nothing."""
+    import recovery_slot
+
+    con = get_con()
+    try:
+        status = recovery_slot.write(con, body, boot)
+    except recovery_slot.SlotError as exc:
+        sys.stderr.write(f"[recovery-records] refused: {exc}\n")
+        return 1
+    finally:
+        con.close()
+    if status == "written":
+        _exchange_mark_dirty(recovery=True)
+    print(json.dumps({"status": status}))
+    return 0
+
+
+def fetch_recovery_records():
+    """``mem recovery-records --fetch``: exchange the recovery files (D-120) now, and nothing else. The records an
+    earlier release still writes as memory arrive with the operations, whose exchange is only started."""
+    outcome = _exchange_run_recovery()
+    _exchange_read_trigger()
+    print(json.dumps({"status": outcome}))
+    return 0 if outcome in ("ok", "not-configured") else 1
+
+
 def recovery_records():
     """Print the reserved Herdr recovery records as JSON (``mem recovery-records``).
 
-    The one reader of this type: routine recall never shows it. No record is changed;
+    The one reader of these records: routine recall never shows them. Nothing is changed;
     the caller (tools/install/herdr_recovery.py) validates each body against its own
-    allowlisted schema. ``last_sync_applied_at`` is this store's newest folded
-    operation, so a record that just arrived is not read as freshly captured.
-    A record of this store still waiting for the remote asks for the read trigger."""
-    rows, applied, exchange, remote = [], None, {}, None
+    allowlisted schema. Per source the newer of the recovery place (D-120) and the memory
+    record an earlier release writes is given, with the records kept from earlier boots.
+    ``last_sync_applied_at`` is this store's newest folded operation, so a record that just
+    arrived is not read as freshly captured. A record of this store still waiting for the
+    remote asks for another send."""
+    import recovery_slot
+
+    records, applied, exchange, remote = [], None, {}, None
     if DB.exists():
         con = get_con()
         try:
@@ -8781,14 +8814,20 @@ def recovery_records():
                 remote = None
             for r in rows:
                 exchange[r[0]] = _recovery_exchange_state(con, r[0])
+            records = recovery_slot.merge_rows(con, [
+                {"id": r[0], "source": r[1], "status": r[2], "store_updated": r[3], "body": r[4],
+                 "exchange": exchange.get(r[0])} for r in rows])
         finally:
             con.close()
     print(json.dumps({
-        "records": [{"id": r[0], "source": r[1], "status": r[2], "store_updated": r[3], "body": r[4],
-                     "exchange": exchange.get(r[0])} for r in rows],
+        "records": records,
         "remote_enabled": remote,
         "last_sync_applied_at": applied}, sort_keys=True, ensure_ascii=False))
-    if any((state or {}).get("outbox_state") not in (None, "confirmed") for state in exchange.values()):
+    waiting = [record for record in records
+               if (record.get("exchange") or {}).get("outbox_state") not in (None, "confirmed")]
+    if any(record["id"].startswith("recovery-slot:") for record in waiting):
+        _exchange_retry_recovery()
+    if any(not record["id"].startswith("recovery-slot:") for record in waiting):
         _exchange_read_trigger()
 
 
@@ -9233,6 +9272,16 @@ def doctor(json_output=False):
         policy = sync_v2.remote_policy(_sync_environment(), connection=con)
         sync_snapshot = sync_v2.sync_status(con, policy=policy)
         stale_line = _exchange_stale_line(con)
+        waiting_note = (_exchange_waiting_note(con)
+                        if sync_snapshot.get("reason") == "unconfirmed-outbox" else "")
+        if "sync_fold_checkpoint" in sync_v2._table_names(con):
+            repaired = con.execute(
+                "SELECT repaired_at FROM sync_fold_checkpoint WHERE singleton=1"
+            ).fetchone()
+            if repaired and repaired[0] is not None:
+                when = datetime.datetime.fromtimestamp(repaired[0], datetime.timezone.utc).isoformat()
+                _doctor_check(results, "exchange-fold-audit", "WARN",
+                              f"full replay repaired the saved exchange fold at {when}")
         # ① PRAGMA integrity_check
         rows = con.execute("PRAGMA integrity_check").fetchall()
         verdict = rows[0][0] if rows else "unknown"
@@ -9393,7 +9442,7 @@ def doctor(json_output=False):
             _doctor_check(results, "dump-freshness", "OK", f"dump max(updated)={dump_max}")
 
     sync_level = int(sync_snapshot.get("exit_code", 2))
-    sync_message = f"{sync_snapshot.get('status')}: {sync_snapshot.get('reason') or 'ok'}"
+    sync_message = f"{sync_snapshot.get('status')}: {sync_snapshot.get('reason') or 'ok'}{waiting_note}"
     if stale_line:
         sync_message += f" | {stale_line}"
     _doctor_check(
@@ -9776,6 +9825,9 @@ def _materialize_fold_state(con, rid, source):
 
 
 def _apply_fold(con, result, remote_tip, remote_ref, *, record_peer=True):
+    if isinstance(result, _CarriedFold):
+        _apply_carried_fold(con, result, remote_tip, remote_ref, record_peer=record_peer)
+        return
     if result.classification.hard_failures:
         raise sync_v2.SyncInvariantError(
             "protocol hard failure: " + ",".join(
@@ -9818,9 +9870,27 @@ def _apply_fold(con, result, remote_tip, remote_ref, *, record_peer=True):
     for op_id, disposition in sorted(result.classification.dispositions.items()):
         con.execute("UPDATE sync_objects SET classification=? WHERE op_id=?",
                     (disposition, op_id))
-    resolved_blocked = _resolved_blocked_map(result)
-    for op_id in result.accepted:
-        diagnostic = result.blocked.get(op_id)
+    _apply_fold_operations(
+        con, {op_id: result.classification.operations[op_id] for op_id in result.accepted},
+        result.blocked, _resolved_blocked_map(result),
+    )
+    for op_id, diagnostic in sorted(result.quarantined.items()):
+        raw = con.execute(
+            "SELECT payload_bytes FROM sync_objects WHERE op_id=?", (op_id,)
+        ).fetchone()
+        con.execute(
+            "INSERT INTO sync_quarantine(op_id,classification,diagnostic_id,detail_code,"
+            "payload_bytes) VALUES(?,?,?,?,?)",
+            (op_id, "quarantined-unsupported", diagnostic.diagnostic_id,
+             diagnostic.code, sqlite3.Binary(bytes(raw[0])) if raw else None),
+        )
+    if record_peer:
+        _record_fold_peer(con, result, remote_tip, remote_ref)
+
+
+def _apply_fold_operations(con, operations, blocked, resolved_blocked):
+    for op_id in operations:
+        diagnostic = blocked.get(op_id)
         resolved_by = resolved_blocked.get(op_id) if diagnostic else None
         applied_result = (
             f"blocked-resolved:{diagnostic.code}:{resolved_by}"
@@ -9834,9 +9904,8 @@ def _apply_fold(con, result, remote_tip, remote_ref, *, record_peer=True):
             (op_id, applied_result,
              diagnostic.diagnostic_id if diagnostic else None),
         )
-    for op_id in result.accepted:
-        op = result.classification.operations[op_id]
-        effective = int(op_id not in result.blocked)
+    for op_id, op in operations.items():
+        effective = int(op_id not in blocked)
         for mutation in op.payload["mutations"]:
             tombstone = mutation.get("tombstone")
             if tombstone is None:
@@ -9850,10 +9919,9 @@ def _apply_fold(con, result, remote_tip, remote_ref, *, record_peer=True):
                 (op_id, mutation["record_id"],
                  sqlite3.Binary(protocol_v2.canonical_bytes(tombstone)), effective),
             )
-    for op_id in result.accepted:
-        if op_id in result.blocked:
+    for op_id, op in operations.items():
+        if op_id in blocked:
             continue
-        op = result.classification.operations[op_id]
         if op.payload["kind"] != "restore":
             continue
         for mutation in op.payload["mutations"]:
@@ -9862,59 +9930,315 @@ def _apply_fold(con, result, remote_tip, remote_ref, *, record_peer=True):
                 "WHERE destructive_op_id=? AND record_id=?",
                 (op_id, mutation["target_op_id"], mutation["record_id"]),
             )
-    for op_id, diagnostic in sorted(result.quarantined.items()):
-        raw = con.execute(
-            "SELECT payload_bytes FROM sync_objects WHERE op_id=?", (op_id,)
+
+def _record_fold_peer(con, result, remote_tip, remote_ref):
+    state = "quarantined" if result.quarantined else (
+        "deferred" if result.deferred else (
+            "conflict" if result.conflicts else "folded"))
+    con.execute(
+        "INSERT INTO sync_peer_state(peer_id,remote_ref,fetched_tip,folded_tip,"
+        "object_set_digest,materialized_digest,status,fetched_at,folded_at) "
+        "VALUES('origin',?,?,?,?,?,?,datetime('now'),datetime('now')) "
+        "ON CONFLICT(peer_id) DO UPDATE SET remote_ref=excluded.remote_ref,"
+        "fetched_tip=excluded.fetched_tip,folded_tip=excluded.folded_tip,"
+        "object_set_digest=excluded.object_set_digest,"
+        "materialized_digest=excluded.materialized_digest,status=excluded.status,"
+        "fetched_at=excluded.fetched_at,folded_at=excluded.folded_at,"
+        "updated_at=datetime('now')",
+        (remote_ref, remote_tip, remote_tip, result.accepted_set_digest,
+         result.materialized_digest, state),
+    )
+
+
+def _fold_record_row(rid, heads, project, state, tombstone, edge, blocked):
+    return (rid, " ".join(heads), project,
+            sync_v2.record_fingerprint(state) if state is not None else None,
+            state["last_accessed"] if state is not None else None, tombstone, edge, int(blocked))
+
+
+def _full_fold_rows(result):
+    operations = result.classification.operations
+    blocked_records = {mutation["record_id"] for op_id in result.blocked
+                       for mutation in operations[op_id].payload["mutations"]}
+    return {
+        rid: _fold_record_row(
+            rid, heads, operations[heads[0]].payload["project_key"],
+            None if rid in result.conflicts else result.records.get(rid),
+            result.tombstones.get(rid), result.supersession_graph.get(rid), rid in blocked_records,
+        )
+        for rid, heads in result.frontiers.items()
+    }
+
+
+def _fold_blob_ids(raw):
+    return git_exchange_v2.GitExchange._blob_id(raw, 40) + git_exchange_v2.GitExchange._blob_id(raw, 64)
+
+
+def _save_fold_checkpoint(con, checkpoint, rows, operations, *, replace=False):
+    if replace:
+        con.execute("DELETE FROM sync_fold_records")
+    con.executemany("INSERT OR REPLACE INTO sync_fold_records VALUES(?,?,?,?,?,?,?,?)", rows.values())
+    con.executemany(
+        "UPDATE sync_objects SET fold_blobs=? WHERE op_id=?",
+        ((_fold_blob_ids(op.raw), op_id) for op_id, op in operations.items()),
+    )
+    con.execute(
+        "INSERT OR REPLACE INTO sync_fold_checkpoint VALUES(1,?,?,?,?,?,?,?,?)",
+        (sync_v2.FOLD_CHECKPOINT_VERSION, checkpoint.object_count,
+         checkpoint.dependencies_complete, checkpoint.aliases, checkpoint.accepted_set_digest,
+         checkpoint.materialized_digest, checkpoint.audited_at, checkpoint.repaired_at),
+    )
+
+
+@dataclass(frozen=True)
+class _CarriedFold:
+    checkpoint: sync_v2.FoldCheckpoint
+    operations: dict
+    heads: dict
+    rows: dict
+    conflicts: bool
+    deferred = ()
+    quarantined = ()
+
+    @property
+    def accepted_set_digest(self):
+        return self.checkpoint.accepted_set_digest
+
+    @property
+    def materialized_digest(self):
+        return self.checkpoint.materialized_digest
+
+
+def _checkpoint_rows(con):
+    return {row[0]: row for row in con.execute(
+        "SELECT record_id,heads,project_key,row_digest,wire_last_accessed,tombstone,edge_target,"
+        "has_blocked_history FROM sync_fold_records"
+    )}
+
+
+def _carry_fold(con, checkpoint, checked, *, verify=False):
+    classified = sync_v2.classify_fold_append(con, checked)
+    if classified is None:
+        return None
+    operations, aliases = classified
+    if not operations and not verify:
+        conflicted = con.execute(
+            "SELECT 1 FROM sync_conflicts WHERE resolved_by IS NULL LIMIT 1"
         ).fetchone()
+        return _CarriedFold(checkpoint, {}, {}, {}, bool(conflicted))
+    graph = sync_v2.fold_graph(con)
+    extension = sync_v2.append_fold(con, operations, graph)
+    if extension is None:
+        return None
+    heads, edges = extension
+    graph.update(edges)
+    changed = {}
+    records = {state["id"]: state for state in sync_v2.serving_records(con, RECORD_COLS)
+               if state["id"] not in heads}
+    previous = _checkpoint_rows(con)
+    for rid, head in heads.items():
+        state = protocol_v2._state(head, rid)
+        tombstone = head.op_id if protocol_v2._has_tombstone(head, rid) else None
+        changed[rid] = _fold_record_row(rid, (head.op_id,), head.payload["project_key"],
+                                        state, tombstone, graph.get(rid), False)
+    # Untouched records have already been verified by readiness. Check their
+    # row fingerprints here as well before using them for the canonical digest.
+    if records.keys() != {rid for rid, row in previous.items() if row[3] is not None and rid not in heads}:
+        return None
+    for rid, state in records.items():
+        if sync_v2.record_fingerprint(state) != previous[rid][3]:
+            return None
+        state["last_accessed"] = previous[rid][4]
+    for rid, head in heads.items():
+        state = protocol_v2._state(head, rid)
+        if state is not None:
+            records[rid] = state
+    projected = previous | changed
+    frontiers = {rid: tuple(row[1].split()) for rid, row in projected.items()}
+    tombstones = {rid: row[5] for rid, row in projected.items() if row[5] is not None}
+    variants: dict[str, dict] = {}
+    provisional = {}
+    for rid, op_id, selected, variant in con.execute(
+        "SELECT record_id,op_id,provisional,variant_bytes FROM sync_conflicts WHERE resolved_by IS NULL"
+    ):
+        variants.setdefault(rid, {})[op_id] = json.loads(variant)
+        if selected:
+            provisional[rid] = op_id
+    if variants.keys() != provisional.keys():
+        return None
+    conflicts = {rid: protocol_v2.Conflict(rid, options, provisional[rid])
+                 for rid, options in variants.items()}
+    for rid, conflict in conflicts.items():
+        records[rid] = conflict.variants[conflict.provisional_op_id]
+    blocked_codes = dict(con.execute(
+        "SELECT op_id,result FROM sync_applied WHERE result LIKE 'blocked:%' "
+        "OR result LIKE 'blocked-resolved:%'"
+    ))
+    blocked_codes = {op_id: result.split(":", 2)[1] for op_id, result in blocked_codes.items()}
+    accepted = (op_id for (op_id,) in con.execute("SELECT op_id FROM sync_objects"))
+    accepted_digest = protocol_v2._canonical_string_array_digest(accepted)
+    materialized = protocol_v2.materialized_digest(
+        frontiers, records, conflicts, blocked_codes, tombstones, graph,
+    )
+    after = sync_v2.FoldCheckpoint(
+        checkpoint.object_count + len(operations), True, json.dumps(aliases, sort_keys=True),
+        accepted_digest, materialized, checkpoint.audited_at, checkpoint.repaired_at,
+    )
+    return _CarriedFold(after, operations, heads, changed, bool(conflicts))
+
+
+def _apply_carried_fold(con, carried, remote_tip, remote_ref, *, record_peer):
+    for rid, head in sorted(carried.heads.items()):
+        con.execute("DELETE FROM sync_frontier WHERE record_id=?", (rid,))
         con.execute(
-            "INSERT INTO sync_quarantine(op_id,classification,diagnostic_id,detail_code,"
-            "payload_bytes) VALUES(?,?,?,?,?)",
-            (op_id, "quarantined-unsupported", diagnostic.diagnostic_id,
-             diagnostic.code, sqlite3.Binary(bytes(raw[0])) if raw else None),
+            "INSERT INTO sync_frontier(project_key,record_id,op_id,source) VALUES(?,?,?,'folded')",
+            (protocol_v2.serving_project(head.payload), rid, head.op_id),
         )
+        state = protocol_v2._state(head, rid)
+        if state is not None:
+            _materialize_fold_state(con, rid, state)
+        elif con.execute("SELECT 1 FROM records WHERE id=?", (rid,)).fetchone():
+            _delete_rows(con, rid)
+    if carried.operations:
+        con.executemany("UPDATE sync_objects SET classification='accepted' WHERE op_id=?",
+                        ((op_id,) for op_id in carried.operations))
+        _apply_fold_operations(con, carried.operations, {}, {})
+        _save_fold_checkpoint(con, carried.checkpoint, carried.rows, carried.operations)
     if record_peer:
-        state = "quarantined" if result.quarantined else (
-            "deferred" if result.deferred else (
-                "conflict" if result.conflicts else "folded"))
-        con.execute(
-            "INSERT INTO sync_peer_state(peer_id,remote_ref,fetched_tip,folded_tip,"
-            "object_set_digest,materialized_digest,status,fetched_at,folded_at) "
-            "VALUES('origin',?,?,?,?,?,?,datetime('now'),datetime('now')) "
-            "ON CONFLICT(peer_id) DO UPDATE SET remote_ref=excluded.remote_ref,"
-            "fetched_tip=excluded.fetched_tip,folded_tip=excluded.folded_tip,"
-            "object_set_digest=excluded.object_set_digest,"
-            "materialized_digest=excluded.materialized_digest,status=excluded.status,"
-            "fetched_at=excluded.fetched_at,folded_at=excluded.folded_at,"
-            "updated_at=datetime('now')",
-            (remote_ref, remote_tip, remote_tip, result.accepted_set_digest,
-             result.materialized_digest, state),
-        )
+        _record_fold_peer(con, carried, remote_tip, remote_ref)
 
 
-def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
-                              cutover_authority=False):
-    """Ingest briefly, fold without a writer lock, then apply optimistically."""
-
+def _store_operations(operations, *, cutover_authority=False):
+    """Add received operations to this device's store in one transaction."""
     con = get_con()
     if cutover_authority:
         sync_v2.register_writer_functions(con, protocol_major=2,
                                           cutover_authority=True)
     try:
         con.execute("BEGIN IMMEDIATE")
-        _ingest_remote_objects(con, snapshot)
+        if "sync_fold_checkpoint" not in sync_v2._table_names(con):
+            sync_v2.ensure_sync_schema(con)
+        _ingest_remote_objects(con, operations)
         con.commit()
     finally:
         con.close()
+
+
+def _stored_envelopes():
+    """The envelope of every operation this device's store holds, by ID."""
+    con = get_con()
+    try:
+        return {op_id: sync_v2.stored_envelope(op_id, payload) for op_id, payload
+                in con.execute("SELECT op_id,payload_bytes FROM sync_objects")}
+    finally:
+        con.close()
+
+
+def _stored_blob_index():
+    with contextlib.closing(get_con()) as con:
+        con.execute("BEGIN")
+        if sync_v2.fold_checkpoint(con) is None:
+            return None
+        blobs = dict(con.execute(
+            "SELECT op_id,fold_blobs FROM sync_objects WHERE fold_blobs IS NOT NULL"
+        ))
+        for op_id, payload in con.execute(
+            "SELECT op_id,payload_bytes FROM sync_objects WHERE fold_blobs IS NULL"
+        ):
+            blobs[op_id] = _fold_blob_ids(sync_v2.stored_envelope(op_id, payload))
+        return blobs
+
+
+def _classify_exchange_append(operations, *, included=None):
+    with contextlib.closing(get_con()) as con:
+        con.execute("BEGIN")
+        classified = sync_v2.classify_fold_append(con, operations, included=included)
+        return classified[0] if classified is not None else None
+
+
+def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
+                              cutover_authority=False, audit=False):
+    """Ingest briefly, fold without a writer lock, then apply optimistically."""
+
+    _store_operations(snapshot.operations, cutover_authority=cutover_authority)
+    # Validated already, by the exchange that read or judged them.
+    judged = getattr(snapshot, "classification", None)
+    checked = judged.operations if judged else {
+        op_id: op for op_id, op in snapshot.operations.items()
+        if isinstance(op, protocol_v2.ValidatedOperation)
+    }
     for _attempt in range(3):
+        now = int(time.time())
         con = get_con()
         if cutover_authority:
             sync_v2.register_writer_functions(con, protocol_major=2,
                                               cutover_authority=True)
         try:
-            envelopes = _sync_envelopes(con)
+            con.execute("BEGIN")
+            count = con.execute("SELECT COUNT(*) FROM sync_objects").fetchone()[0]
+            checkpoint = sync_v2.fold_checkpoint(con)
+            verify = bool(audit and checkpoint and checkpoint.audit_due(now))
+            carried = (_carry_fold(con, checkpoint, checked, verify=verify)
+                       if checkpoint and not cutover_authority else None)
+            if carried is None or verify:
+                envelopes = _sync_envelopes(con, checked, verify_hashes=verify)
+            if verify:
+                audited_rows = _checkpoint_rows(con)
+                touched = carried.heads if carried else {}
+                actual_heads = set(con.execute(
+                    "SELECT record_id,op_id FROM sync_frontier WHERE source='folded'"
+                ))
+                projected_heads = {(rid, head) for rid, row in audited_rows.items()
+                                   if rid not in touched for head in row[1].split()}
+                frontier_drift = ({pair for pair in actual_heads if pair[0] not in touched}
+                                  != projected_heads) if carried else False
+                # What was saved speaks for the operations folded so far, not for
+                # the ones still waiting: compare it with those alone.
+                folded = ({op_id for (op_id,) in con.execute(
+                    "SELECT op_id FROM sync_objects WHERE fold_blobs IS NOT NULL")}
+                    if count != checkpoint.object_count else None)
         finally:
             con.close()
-        result = protocol_v2.fold_operations(envelopes)
+        full = carried is None or verify
+        if full:
+            result = (protocol_v2.fold_operations(envelopes) if verify
+                      else protocol_v2.fold_once(envelopes))
+            operations = result.classification.operations
+            rows = _full_fold_rows(result)
+            aliases = {}
+            protocol_v2.extend_project_aliases(aliases, operations)
+            repaired_at = checkpoint.repaired_at if checkpoint else None
+            if verify:
+                saved = result if folded is None else protocol_v2.fold_operations(
+                    [op for op_id, op in operations.items() if op_id in folded])
+                expected = result if carried else saved
+                prior = carried.checkpoint if carried else checkpoint
+                expected_aliases = aliases
+                if expected is not result:
+                    expected_aliases = {}
+                    protocol_v2.extend_project_aliases(expected_aliases, expected.classification.operations)
+                if carried:
+                    audited_rows.update(carried.rows)
+                drifted = (
+                    frontier_drift
+                    or (carried is None and folded is None and checkpoint.dependencies_complete)
+                    or checkpoint.accepted_set_digest != saved.accepted_set_digest
+                    or checkpoint.materialized_digest != saved.materialized_digest
+                    or prior.aliases != json.dumps(expected_aliases, sort_keys=True)
+                    or prior.object_count != len(expected.classification.operations)
+                    or prior.accepted_set_digest != expected.accepted_set_digest
+                    or prior.materialized_digest != expected.materialized_digest
+                    or audited_rows != (rows if expected is result else _full_fold_rows(expected))
+                )
+                repaired_at = now if drifted else None
+            after = sync_v2.FoldCheckpoint(
+                len(operations), not (result.deferred or result.quarantined),
+                json.dumps(aliases, sort_keys=True), result.accepted_set_digest,
+                result.materialized_digest, now if verify or checkpoint is None else checkpoint.audited_at,
+                repaired_at,
+            )
+        else:
+            result = carried
         con = get_con()
         if cutover_authority:
             sync_v2.register_writer_functions(con, protocol_major=2,
@@ -9924,16 +10248,12 @@ def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
             current_count = int(
                 con.execute("SELECT COUNT(*) FROM sync_objects").fetchone()[0]
             )
-            if current_count != len(envelopes):
+            if current_count != count:
                 con.rollback()
                 continue
-            _apply_fold(
-                con,
-                result,
-                snapshot.tip,
-                remote_ref,
-                record_peer=record_peer,
-            )
+            _apply_fold(con, result, snapshot.tip, remote_ref, record_peer=record_peer)
+            if full:
+                _save_fold_checkpoint(con, after, rows, operations, replace=True)
             con.commit()
             return result
         finally:
@@ -10097,46 +10417,124 @@ def sync(json_output=False):
         }, json_output)
 
 
-def _sync_filing(exchange, replica):
-    """Run the independent filing step after the protected exchange has finished."""
-    import structure
+def _sync_side(exchange, replica, kind, *, max_bytes, error, tips, receive, forget, snapshot, readable,
+               take_back=None, sent=None):
+    """Exchange one kind of per-device file: take the other devices' changed ones, then publish this device's.
 
-    errors = (git_exchange_v2.ExchangeError, structure.FilingError, sqlite3.Error, OSError, UnicodeError)
+    Runs outside the protected exchange; its failure is its own. ``readable(data)`` keeps this device from
+    writing over a file of a newer format it cannot read. ``take_back(con, data)`` sees this device's file on the
+    remote before it is replaced, for a kind whose remote copy may hold what this store has lost."""
+    errors = (git_exchange_v2.ExchangeError, error, sqlite3.Error, OSError, UnicodeError)
 
     def read(tip):
-        return exchange.read_filing(tip, max_bytes=structure.FILING_MAX_BYTES)
+        return exchange.read_side(kind, tip, max_bytes=max_bytes)
 
     try:
-        advertised = exchange.filing_tips()
+        advertised = exchange.side_tips(kind)
         with contextlib.closing(get_con()) as con:
             own = advertised.pop(replica, None)
             failed = False
             try:
-                known = structure.filing_tips(con)
+                known = tips(con)
                 changed = {peer: tip for peer, tip in advertised.items() if known.get(peer) != tip}
-                exchange.fetch_filing_tips(changed.values())
+                exchange.fetch_side_tips(changed.values())
                 for peer, tip in changed.items():
                     try:
-                        structure.receive_filing(_this_module(), con, peer, tip, read(tip))
-                    except (git_exchange_v2.ExchangeError, structure.FilingError):
+                        receive(con, peer, tip, read(tip))
+                    except (git_exchange_v2.ExchangeError, error):
                         failed = True
-                structure.forget_filing(con, advertised)
+                forget(con, advertised)
             except errors:
                 failed = True
 
+            def current():
+                data = snapshot(con)
+                return data, None if data is None else exchange.side_commit(kind, data)
+
             # Commit the received snapshots first so a refusal to publish cannot lose them.
-            with con:
-                con.execute("BEGIN")
-                data = structure.filing_snapshot(con)
-            commit = exchange.filing_commit(data)
-            if own != commit:
-                if own and not exchange.has_filing_tip(own):
-                    exchange.fetch_filing_tips((own,))
-                if own is None or structure.filing_version(read(own)) <= structure.FILING_VERSION:
-                    exchange.publish_filing(replica, commit, own)
+            data, commit = current()
+            if own and own != commit:
+                if not exchange.has_side_tip(own):
+                    exchange.fetch_side_tips((own,))
+                published = read(own)
+                if not readable(published):
+                    data = None
+                elif take_back:
+                    take_back(con, published)
+                    data, commit = current()
+            if data is not None:
+                if own != commit:
+                    exchange.publish_side(kind, replica, commit, own)
+                if sent:
+                    sent(con, data)
         return "failed" if failed else "ok"
     except errors:
         return "failed"
+
+
+def _sync_filing(exchange, replica):
+    """Run the independent filing step after the protected exchange has finished."""
+    import structure
+
+    def snapshot(con):
+        with con:
+            con.execute("BEGIN")
+            return structure.filing_snapshot(con)
+
+    return _sync_side(
+        exchange, replica, "filing", max_bytes=structure.FILING_MAX_BYTES, error=structure.FilingError,
+        tips=structure.filing_tips,
+        receive=lambda con, peer, tip, data: structure.receive_filing(_this_module(), con, peer, tip, data),
+        forget=structure.forget_filing, snapshot=snapshot,
+        readable=lambda data: structure.filing_version(data) <= structure.FILING_VERSION)
+
+
+def _sync_recovery(replica):
+    """Exchange the Herdr recovery records' own file (D-120). None when this store uses no remote.
+
+    It carries no operation, so nothing about the operations is asked: not their readiness, fences or last
+    confirmed state, and nothing is folded. The stated intent to use a remote and its address decide."""
+    try:
+        if not sync_v2.remote_policy(_sync_environment()).get("enabled"):
+            return None
+        root, remote, ref, dump_repo = _sync_exchange_config()
+        if not remote:
+            return None
+        import recovery_slot
+
+        return _sync_side(
+            _exchange_client(root, remote, ref, dump_repo), replica, "recovery",
+            max_bytes=recovery_slot.MAX_BYTES, error=recovery_slot.SlotError,
+            tips=recovery_slot.tips, receive=recovery_slot.receive, forget=recovery_slot.forget,
+            snapshot=recovery_slot.own_data,
+            readable=lambda data: recovery_slot.version(data) <= recovery_slot.VERSION,
+            take_back=recovery_slot.take_back, sent=recovery_slot.sent)
+    except Exception:  # noqa: BLE001 -- it runs ahead of the operation exchange and must not stop it
+        return "failed"
+
+
+def _exchange_client(root, remote, ref, dump_repo, guard_tip=None):
+    return git_exchange_v2.GitExchange(
+        root,
+        remote,
+        ref=ref,
+        forbidden_roots=(*_synchronized_project_roots(), dump_repo),
+        guard_tip=guard_tip,
+        stored=_stored_envelopes,
+        receive=_store_operations,
+        stored_blobs=_stored_blob_index,
+        classify_append=_classify_exchange_append,
+    )
+
+
+def _exchange_replica(con):
+    con.execute("BEGIN IMMEDIATE")
+    replica = sync_v2.ensure_replica_identity(
+        con,
+        installation_fingerprint=_installation_fingerprint(),
+    )
+    con.commit()
+    return replica
 
 
 def _sync_locked(json_output=False, routine=False, apply_expiry=False,
@@ -10155,12 +10553,13 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
     """
     identity_con = get_con()
     try:
-        identity_con.execute("BEGIN IMMEDIATE")
-        replica = sync_v2.ensure_replica_identity(
-            identity_con,
-            installation_fingerprint=_installation_fingerprint(),
-        )
-        identity_con.commit()
+        replica = _exchange_replica(identity_con)
+    finally:
+        identity_con.close()
+    # Ahead of everything else: neither a failed local step nor a blocked operation exchange keeps it back.
+    recovery = _sync_recovery(replica)
+    identity_con = get_con()
+    try:
         early_policy = sync_v2.remote_policy(_sync_environment(), connection=identity_con)
     finally:
         identity_con.close()
@@ -10193,6 +10592,9 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         "remote-push": "pending",
         "remote-confirm": "pending",
     }
+    operation_phases = tuple(name for name in phases if name.startswith("remote-"))
+    if recovery is not None:
+        phases["remote-recovery"] = recovery     # its own outcome: no state of the operations changes it
 
     def expire_working():
         if phases["lifecycle"] != "not-reached":
@@ -10251,27 +10653,24 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
               "warning": policy.get("warning"), "migration_count": n,
               "transport": "v2", "dump_push": False, "phases": phases,
               "repository_rekeys": _repository_rekey_status(repair_outcomes)}
-    if any(outcome == "failed" for outcome in phases.values()):
+    if any(outcome == "failed" for name, outcome in phases.items() if name != "remote-recovery"):
         return local_phase_failed(status)
     if not policy["enabled"] and policy.get("reason"):
-        for phase in phases:
-            if phase.startswith("remote-"):
-                phases[phase] = "blocked"
+        for phase in operation_phases:
+            phases[phase] = "blocked"
         status.update(common, status="hard-failure", reason=policy["reason"],
                       exit_code=2)
         return _emit_sync(status, json_output)
     if not policy["enabled"]:
-        for phase in phases:
-            if phase.startswith("remote-"):
-                phases[phase] = "disabled"
+        for phase in operation_phases:
+            phases[phase] = "disabled"
         status.update(common)
         if int(status.get("exit_code", 0)) == 0:
             status.update(status="local-only", reason=None, exit_code=0)
         return _emit_sync(status, json_output)
     if not policy["allowed"]:
-        for phase in phases:
-            if phase.startswith("remote-"):
-                phases[phase] = "blocked"
+        for phase in operation_phases:
+            phases[phase] = "blocked"
         status.update(common)
         return _emit_sync(status, json_output)
 
@@ -10281,22 +10680,19 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         return _emit_sync({**common, "status": "hard-failure", "exit_code": 2,
                            "reason": "remote-url-unavailable"}, json_output)
     try:
-        guard_tip = _persistent_remote_guard(ref)
-        exchange = git_exchange_v2.GitExchange(
-            root,
-            remote,
-            ref=ref,
-            forbidden_roots=(*_synchronized_project_roots(), dump_repo),
-            guard_tip=guard_tip,
-        )
+        exchange = _exchange_client(root, remote, ref, dump_repo, guard_tip=_persistent_remote_guard(ref))
+
         def pending_operations():
             con = get_con()
             try:
+                con.execute("BEGIN")
+                checkpoint = sync_v2.fold_checkpoint(con)
                 return [
-                    {"op_id": op_id,
-                     "payload": protocol_v2.canonical_loads(bytes(payload))}
-                    for op_id, payload in con.execute(
-                        "SELECT o.op_id,o.payload_bytes FROM sync_outbox b "
+                    (sync_v2.read_folded_operation(op_id, bytes(payload))
+                     if checkpoint and blobs is not None and classification == "accepted"
+                     else protocol_v2.validate_operation(sync_v2.stored_envelope(op_id, payload)))
+                    for op_id, payload, blobs, classification in con.execute(
+                        "SELECT o.op_id,o.payload_bytes,o.fold_blobs,o.classification FROM sync_outbox b "
                         "JOIN sync_objects o ON o.op_id=b.op_id "
                         "WHERE b.state<>'confirmed' ORDER BY b.queued_at,o.op_id")
                 ]
@@ -10317,7 +10713,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
             phases["remote-commit"] = "not-applicable"
         snapshot = exchange.fetch_validate()
         phases["remote-fetch-validate"] = "ok"
-        result = _ingest_and_fold_snapshot(snapshot, ref)
+        result = _ingest_and_fold_snapshot(snapshot, ref, audit=routine)
         phases["remote-fold"] = "ok"
         expire_working()
         if phases["lifecycle"] == "failed":
@@ -10389,8 +10785,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
             )
         phases["remote-fetch-validate"] = "ok"
         confirmed = {
-            envelope["op_id"] for envelope in pending
-            if envelope["op_id"] in final_snapshot.operations
+            op.op_id for op in pending if op.path in final_snapshot.files
         }
         if pending:
             # Publish returns the same fresh authoritative snapshot used for
@@ -10421,8 +10816,8 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         con = get_con()
         try:
             con.execute("BEGIN IMMEDIATE")
-            for envelope in pending:
-                op_id = envelope["op_id"]
+            for op in pending:
+                op_id = op.op_id
                 row = con.execute(
                     "SELECT state FROM sync_outbox WHERE op_id=?", (op_id,)
                 ).fetchone()
@@ -10521,6 +10916,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
 _EXCHANGE_DIRTY_OPS = []      # op ids captured by this process (last few)
 _EXCHANGE_FORCE_DIRTY = False  # a mutation that bypasses the operation funnel
 _EXCHANGE_FILING_DIRTY = False
+_EXCHANGE_RECOVERY_DIRTY = False  # only this device's recovery place changed
 _EXCHANGE_SUPPRESS = False     # this command already ran the exchange itself
 _EXCHANGE_IN_WORKER = False
 
@@ -10529,9 +10925,12 @@ def _exchange_in_worker():
     return _EXCHANGE_IN_WORKER or os.environ.get("MEM_EXCHANGE_WORKER") == "1"
 
 
-def _exchange_mark_dirty(op_id=None, *, filing=False):
+def _exchange_mark_dirty(op_id=None, *, filing=False, recovery=False):
     """Remember that this process changed the store (the funnel calls this)."""
-    global _EXCHANGE_FORCE_DIRTY, _EXCHANGE_FILING_DIRTY
+    global _EXCHANGE_FORCE_DIRTY, _EXCHANGE_FILING_DIRTY, _EXCHANGE_RECOVERY_DIRTY
+    if recovery:
+        _EXCHANGE_RECOVERY_DIRTY = True
+        return
     if filing:
         _EXCHANGE_FILING_DIRTY = True
         return
@@ -10720,16 +11119,22 @@ def _exchange_spawn(window):
         pass
 
 
+def _exchange_recovery_due(state, now):
+    return now - _exchange_num(state, "last_slot_attempt") > EXCHANGE_RECEIVE_RETRY_SECONDS
+
+
 def _schedule_exchange(kind, *, filing_only=False):
-    """Ask for one background exchange: ``write`` (W) or ``read`` (R)."""
+    """Ask for one background exchange: ``write`` (W), ``read`` (R), or one of the recovery place alone
+    (``recovery`` after writing it, ``recovery-retry`` while it still waits for the remote)."""
     if _exchange_mode() == "off" or _exchange_in_worker():
         return
     now = time.time()
-    if kind == "read":
+    due = {"read": _exchange_read_due, "recovery-retry": _exchange_recovery_due}.get(kind)
+    if due:
         # Cheap, lock-free pre-checks first: most reads stop here.
         if not (_exchange_main_session() and DB.exists()):
             return
-        if not _exchange_read_due(_exchange_state_load(), now):
+        if not due(_exchange_state_load(), now):
             return
         try:
             if not sync_v2.remote_policy(_sync_environment()).get("enabled"):
@@ -10745,6 +11150,8 @@ def _schedule_exchange(kind, *, filing_only=False):
         starting = now - _exchange_num(state, "worker_spawned_at") < EXCHANGE_SPAWN_GRACE_SECONDS
         busy = _exchange_run_lock_busy()
         intents = _exchange_repair_intents(state)
+        if due and not due(state, now):
+            return
         if kind == "write":
             dirty = int(_exchange_num(state, "dirty_gen"))
             state["dirty_gen"] = dirty + 1
@@ -10752,19 +11159,25 @@ def _schedule_exchange(kind, *, filing_only=False):
                 state["filing_only_gen"] = dirty + 1
             else:
                 state.pop("filing_only_gen", None)
-            if busy:
-                state["rerun_requested"] = True
-        else:
-            if not _exchange_read_due(state, now):
-                return
+        elif kind == "read":
             state["last_receive_attempt"] = now
+        else:
+            state["slot_gen"] = int(_exchange_num(state, "slot_gen")) + 1
+            state["last_slot_attempt"] = now
+        # The next pass folds. A recovery write alone asks for that only when this store has not received for a
+        # while: then an idle server stays current and what failed before is sent again.
+        if kind in ("write", "read") or kind == "recovery" and _exchange_read_due(state, now):
+            state["full_wanted"] = True
+        if busy and kind in ("write", "recovery"):
+            state["rerun_requested"] = True
         # Only a GitHub address can have been renamed (_follow_repository_rename).
-        if not filing_only and caller_project is not None and caller_project.startswith("git:github.com/"):
+        if (kind in ("write", "read") and not filing_only and caller_project is not None
+                and caller_project.startswith("git:github.com/")):
             generation = int(_exchange_num(state, "repair_gen")) + 1
             state["repair_gen"] = generation
             intents[caller_project] = generation
             state["repair_intents"] = intents
-        if kind == "read" and (busy or starting):
+        if due and (busy or starting):
             _exchange_state_save(state)
             return
         if not busy and not starting:
@@ -10772,7 +11185,7 @@ def _schedule_exchange(kind, *, filing_only=False):
             state["worker_spawned_at"] = now
         _exchange_state_save(state)
     if spawn:
-        _exchange_spawn(_exchange_window() if kind == "write" else 0.0)
+        _exchange_spawn(_exchange_window() if kind in ("write", "recovery") else 0.0)
 
 
 def _exchange_after_command():
@@ -10783,6 +11196,16 @@ def _exchange_after_command():
         _schedule_exchange("write")
     elif _EXCHANGE_FILING_DIRTY:
         _schedule_exchange("write", filing_only=True)
+    elif _EXCHANGE_RECOVERY_DIRTY:
+        _schedule_exchange("recovery")
+
+
+def _exchange_retry_recovery():
+    """This device's recovery record still waits for the remote; never raises."""
+    try:
+        _schedule_exchange("recovery-retry")
+    except Exception:
+        pass
 
 
 def _exchange_read_trigger():
@@ -10791,6 +11214,26 @@ def _exchange_read_trigger():
         _schedule_exchange("read")
     except Exception:
         pass
+
+
+def _age_seconds(raw):
+    when = datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    return (datetime.datetime.now(datetime.timezone.utc) - when).total_seconds()
+
+
+def _exchange_waiting_note(con):
+    """`` (3 waiting, oldest 2 min)``: how much has not gone out, and since when."""
+    try:
+        count, oldest = con.execute(
+            "SELECT COUNT(*), MIN(queued_at) FROM sync_outbox WHERE state<>'confirmed'").fetchone()
+        minutes = max(0, int(_age_seconds(oldest) // 60))
+    except (sqlite3.Error, ValueError):
+        return ""
+    age = (f"{minutes} min" if minutes < 60 else
+           f"{minutes // 60} h" if minutes < 48 * 60 else f"{minutes // 1440} days")
+    return f" ({count} waiting, oldest {age})"
 
 
 def _exchange_stale_line(con):
@@ -10811,14 +11254,8 @@ def _exchange_stale_line(con):
             "SELECT confirmed_at FROM sync_peer_state WHERE peer_id='origin'"
         ).fetchone()
 
-        def _age_days(raw):
-            when = datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-            if when.tzinfo is None:
-                when = when.replace(tzinfo=datetime.timezone.utc)
-            return (datetime.datetime.now(datetime.timezone.utc) - when).total_seconds() / 86400
-
-        waiting = _age_days(oldest)   # a write queued just now is not a stall
-        since = _age_days(peer[0]) if peer and peer[0] else waiting
+        waiting = _age_seconds(oldest) / 86400   # a write queued just now is not a stall
+        since = _age_seconds(peer[0]) / 86400 if peer and peer[0] else waiting
         if waiting < 1 or since < EXCHANGE_STALE_DAYS:
             return None
         state = _exchange_state_load()
@@ -10865,14 +11302,34 @@ def _exchange_consume_notice():
         pass
 
 
+def _exchange_unsent():
+    """The operations of this store the remote has not confirmed."""
+    con = get_con()
+    try:
+        return {row[0] for row in con.execute(
+            "SELECT op_id FROM sync_outbox WHERE state<>'confirmed'")}
+    finally:
+        con.close()
+
+
 def _exchange_run_once(apply_expiry, repair_projects=()):
-    """One routine pass. Returns ``(ok, reason)``; ok is None when merely busy."""
+    """One routine pass. Returns ``(ok, reason)``; ok is None when merely busy.
+
+    ``(True, "unconfirmed-outbox")``: everything written before the pass went out, and
+    what another process wrote while it ran still waits for the next one.
+    """
     global _LAST_SYNC_STATUS
     _LAST_SYNC_STATUS = None
     try:
         with _sync_process_lock():
+            before = _exchange_unsent()
             _sync_locked(json_output=True, routine=True, apply_expiry=apply_expiry,
                          routine_projects=repair_projects)
+            status = _LAST_SYNC_STATUS or {}
+            if (status.get("reason") == "unconfirmed-outbox"
+                    and (status.get("phases") or {}).get("remote-confirm") == "ok"
+                    and before.isdisjoint(_exchange_unsent())):
+                return True, "unconfirmed-outbox"
     except _SyncLockBusy:
         return None, "local sync busy"
     except (OSError, sync_v2.SyncError) as exc:
@@ -10884,6 +11341,24 @@ def _exchange_run_once(apply_expiry, repair_projects=()):
     if int(status.get("exit_code", 2)) == 0:
         return True, None
     return False, status.get("reason") or status.get("status")
+
+
+def _exchange_run_recovery():
+    """A pass for the recovery place alone: no operation is fetched or folded.
+
+    ``ok`` | ``failed`` | ``busy`` (another exchange of this store is running) | ``not-configured`` (no remote)."""
+    try:
+        with _sync_process_lock():
+            con = get_con()
+            try:
+                replica = _exchange_replica(con)
+            finally:
+                con.close()
+            return _sync_recovery(replica) or "not-configured"
+    except _SyncLockBusy:
+        return "busy"
+    except Exception:
+        return "failed"
 
 
 def _exchange_ack_repair_intents(snapshot, outcomes):
@@ -10928,30 +11403,42 @@ def _exchange_worker_run(window):
             time.sleep(window)
         runs = 0
         while True:
-            runs += 1
             repair_snapshot = {}
             with _exchange_schedule_lock(wait=5.0) as held:
                 state = _exchange_state_load()
                 started_gen = int(_exchange_num(state, "dirty_gen"))
+                started_slot = int(_exchange_num(state, "slot_gen"))
+                # Only the recovery place changed since the last pass: it goes alone, without a fold.
+                alone = started_slot > _exchange_num(state, "slot_done") and not state.get("full_wanted")
                 # Only record writes request working-record expiry. An older
                 # scheduler's generation has no matching filing-only marker.
                 write_triggered = (started_gen > _exchange_num(state, "done_gen")
                                    and started_gen != state.get("filing_only_gen"))
                 if held:
-                    repair_snapshot = _exchange_repair_intents(state)
-                    state["last_receive_attempt"] = time.time()
+                    if not alone:
+                        repair_snapshot = _exchange_repair_intents(state)
+                        state["last_receive_attempt"] = time.time()
+                        state.pop("full_wanted", None)
                     state["rerun_requested"] = False
                     state["worker_spawned_at"] = 0
                     state["run_count"] = int(_exchange_num(state, "run_count")) + 1
                     _exchange_state_save(state)
-            ok, reason = _exchange_run_once(write_triggered, tuple(repair_snapshot))
-            sync_status = _LAST_SYNC_STATUS or {}
-            _exchange_ack_repair_intents(
-                repair_snapshot, sync_status.get("repository_rekeys", ()))
+            if alone:
+                ok, reason = None, None
+                slot_sent = _exchange_run_recovery() == "ok"
+            else:
+                runs += 1          # the follow-up limit is for passes that fold
+                ok, reason = _exchange_run_once(write_triggered, tuple(repair_snapshot))
+                sync_status = _LAST_SYNC_STATUS or {}
+                slot_sent = (sync_status.get("phases") or {}).get("remote-recovery") == "ok"
+                _exchange_ack_repair_intents(
+                    repair_snapshot, sync_status.get("repository_rekeys", ()))
             again = False
             with _exchange_schedule_lock(wait=5.0) as held:
                 if held:
                     state = _exchange_state_load()
+                    if slot_sent:
+                        state["slot_done"] = max(int(_exchange_num(state, "slot_done")), started_slot)
                     if ok:
                         state["done_gen"] = max(int(_exchange_num(state, "done_gen")),
                                                 started_gen)
@@ -10966,13 +11453,20 @@ def _exchange_worker_run(window):
                                   < EXCHANGE_NOTICE_REPEAT_SECONDS)
                         if not repeat:
                             state["failure_notice"] = {"reason": clean, "at": time.time()}
+                    elif not alone:
+                        state["full_wanted"] = True      # busy: the request stays
                     pending_intents = _exchange_repair_intents(state)
                     new_repair_generation = any(
                         generation > repair_snapshot.get(key, 0)
                         for key, generation in pending_intents.items())
                     again = bool(ok and runs < EXCHANGE_MAX_RUNS
-                                 and (int(_exchange_num(state, "dirty_gen")) > started_gen
+                                 and (reason   # written while the pass ran
+                                      or int(_exchange_num(state, "dirty_gen")) > started_gen
                                       or new_repair_generation))
+                    # A recovery record written while this pass ran, or anything else asked for while the
+                    # recovery place went alone.
+                    again = (again or int(_exchange_num(state, "slot_gen")) > started_slot
+                             or alone and bool(state.get("full_wanted")))
                     _exchange_state_save(state)
                     if not again:
                         # Free the run lock while still holding the reservation
@@ -13072,7 +13566,11 @@ def _cli_main():
     ac = sub.add_parser("activate", help="Guardedly reactivate a superseded record")
     ac.add_argument("id")
 
-    sub.add_parser("recovery-records", help="Print the reserved Herdr recovery records as JSON")
+    rr = sub.add_parser("recovery-records", help="Print the reserved Herdr recovery records as JSON")
+    rr.add_argument("--put", metavar="BODY", help="Write this device's record (used by `session recovery snapshot`)")
+    rr.add_argument("--boot", default="", help="With --put: the boot the record was taken in")
+    rr.add_argument("--fetch", action="store_true",
+                    help="Exchange the recovery files with the remote now (used by `session recovery list`)")
 
     cf = sub.add_parser("conflicts", help="List unresolved protocol-v2 variants")
     cf.add_argument("--json", dest="json_output", action="store_true")
@@ -13529,6 +14027,10 @@ def _cli_main():
     elif args.cmd == "activate":
         sys.exit(0 if activate(args.id) else 1)
     elif args.cmd == "recovery-records":
+        if args.put is not None:
+            sys.exit(put_recovery_record(args.put, args.boot))
+        if args.fetch:
+            sys.exit(fetch_recovery_records())
         recovery_records()
     elif args.cmd == "conflicts":
         conflicts(json_output=args.json_output)

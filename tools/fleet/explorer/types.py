@@ -31,6 +31,8 @@ class ModelCatalog:
     # (id, family, version, visible, deprecated, efforts, cost, upgrade, min_cli).
     rows: Tuple[Mapping[str, object], ...] = field(default=(), compare=False)
     client_version: Optional[str] = field(default=None, compare=False)
+    # A name that stands for the newest model of a family -> the model it is now (Claude's `opus`).
+    aliases: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

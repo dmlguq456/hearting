@@ -28,7 +28,8 @@ import threading
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from runtime_observation import ProjectionCache, retained_size, observe_once as _observe_once
+from runtime_observation import (ProjectionCache, current_draw, kept_read, once_a_draw, retained_size,
+                                 observe_once as _observe_once)
 
 
 def _peer_message_module():
@@ -52,10 +53,32 @@ def read_markers():
         roots = _pm._state_roots()
     except Exception:
         roots = None
-    try:
+    def read():
         return mod.read_steward_markers(roots or None) or {}
+    try:
+        return read() if current_draw() is None or not roots else kept_read(
+            "steward-markers", _marker_files(roots), read, also=mod.read_steward_markers)
     except Exception:
         return {}
+
+
+def _marker_files(roots):
+    """Every folder and marker file ``read_steward_markers`` reads under ``roots``, there or not."""
+    paths = []
+    for root in roots:
+        base = os.path.join(root, 'peer-steward')
+        paths.append(base)
+        try:
+            names = sorted(os.listdir(base))
+        except FileNotFoundError:
+            continue
+        for name in names:
+            folder = os.path.join(base, name)
+            if name in {'obligations', 'runner-duties'} or not os.path.isdir(folder):
+                continue
+            paths.append(folder)
+            paths.extend(os.path.join(folder, entry) for entry in sorted(os.listdir(folder)) if entry.endswith('.json'))
+    return paths
 
 
 _RELATIONS_OBSERVATION = None
@@ -108,6 +131,10 @@ def _trusts_unchanged_ledgers():
 
 def read_relations():
     from . import dispatch
+    if current_draw() is not None:
+        drawn = once_a_draw('steward-relations', _drawn_relations)
+        if drawn is not None:
+            return drawn
     if dispatch._COLLECTION_INPUTS.get() is None and not _trusts_unchanged_ledgers():
         return _read_relations_uncached()
     global _RELATIONS_OBSERVATION
@@ -127,6 +154,17 @@ def read_relations():
     except (ImportError, OSError, TypeError, ValueError):
         pass
     return value
+
+
+def _drawn_relations():
+    """The panel's relations, resolved again only when their markers or ledger rows differ; None: read as anyone does."""
+    mod = _peer_message_module()
+    try:
+        handover = _utility('dispatch_seat_handover')
+        # (`resolved_steward_relations` asks the peer reader for its markers; they are the ones `read_markers` holds)
+        return handover.drawn_steward_relations(read_markers()) if mod is not None else None
+    except Exception:
+        return None
 
 
 def _read_relations_uncached():
@@ -544,7 +582,7 @@ def _repository_key(cwd):
     if scope is not None and key in scope:
         return scope[key]
     try:
-        value = resolve_gitdir(cwd)[1] if cwd else None
+        value = once_a_draw(('gitdir', cwd), lambda: resolve_gitdir(cwd))[1] if cwd else None
     except (OSError, ValueError, TypeError):
         value = None
     if scope is not None:
@@ -600,6 +638,38 @@ def _registry_sessions():
     return rows
 
 
+def _drawn_pane_ids(harness, sid, pane, cwd):
+    """``(pane_session_aliases, _clear_gpu_session_aliases)`` of one pane for the panel draw under way, read again only
+    when one of the pane's own ledgers, its booking or the repository of a folder it names differs; None outside a draw."""
+    if current_draw() is None:
+        return None
+    if harness not in {"claude", "codex", "opencode"} or not sid or not pane or not cwd:
+        return [], []
+    from ..gitinfo import resolve_gitdir
+
+    def repository(folder):
+        return once_a_draw(('gitdir', folder), lambda: resolve_gitdir(folder))
+    asked = {}
+
+    def resolve(folder):
+        asked[folder] = None        # (stays so where it cannot be told: it is then asked again)
+        asked[folder] = repository(folder)
+        return asked[folder]
+    try:
+        tidy = _utility('session_tidy')
+
+        def read():
+            asked.clear()
+            return (*tidy.pane_display_ids(harness, sid, pane, cwd, resolve_gitdir=resolve), dict(asked))
+        found = kept_read(('pane-ids', harness, sid, pane, cwd), tidy.pane_display_paths(pane), read,
+                          also=(tidy._read_ledger_lines, resolve_gitdir))
+        if any(repository(folder) != value for folder, value in found[2].items()):
+            found = read()
+        return list(found[0]), list(found[1])
+    except Exception:
+        return None
+
+
 def _projection_sessions():
     """Read the same native/herdr metadata as Fleet, without a process/role probe."""
     from . import herdr
@@ -614,11 +684,13 @@ def _projection_sessions():
             native = herdr.pane_session_metadata(harness, pane, cwd)
             sid = native.get("sid") if native else None
         if harness and cwd:
+            drawn = _drawn_pane_ids(harness, sid, pane, cwd)
+            aliases, earlier = drawn if drawn is not None else (
+                herdr.pane_session_aliases(harness, sid, pane, cwd),
+                herdr._clear_gpu_session_aliases(harness, sid, pane, cwd))
             rows.append(SimpleNamespace(harness=harness, session_id=sid, cwd=cwd,
                                         _herdr_name=agent.get("name"),
-                                        session_aliases=herdr.pane_session_aliases(harness, sid, pane, cwd),
-                                        _gpu_session_aliases=herdr._clear_gpu_session_aliases(
-                                            harness, sid, pane, cwd)))
+                                        session_aliases=aliases, _gpu_session_aliases=earlier))
     registry_rows = _registry_sessions()
     live_keys = {(str(getattr(row, "harness", "") or "").lower(),
                   getattr(row, "session_id", None))
@@ -1074,6 +1146,16 @@ def _registry_record(harness, session_id, observation=None):
     return None
 
 
+def _utility(name):
+    """A module of ``utilities/``, which this package does not have on its path by itself."""
+    import importlib
+    import sys
+    utilities = str(_utilities_dir())
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+    return importlib.import_module(name)
+
+
 class _EndObservation:
     """One pass's reading of the live Claude/Codex/OpenCode session holders, taken lazily
     and at most once per harness, so a pass whose holders all have herdr rows reads no
@@ -1091,14 +1173,7 @@ class _EndObservation:
         return self._seen[harness]
 
     def claude(self):
-        def read():
-            import sys
-            utilities = str(_utilities_dir())
-            if utilities not in sys.path:
-                sys.path.insert(0, utilities)
-            import recipient_lifetime
-            return recipient_lifetime.RecipientCensus()
-        return self._once("claude", read)
+        return self._once("claude", lambda: _utility("recipient_lifetime").RecipientCensus())
 
     def codex(self):
         from . import codex
@@ -1129,6 +1204,45 @@ class _EndObservation:
             import recipient_lifetime
             return recipient_lifetime.conversation_absent(harness, session_id)
         return self._once(("gone", harness, session_id), read) is True
+
+    def windows(self, harness):
+        """``{native pid: sid}``: the conversation each open Hearting window of this harness shows now."""
+        def read():
+            return {row["native_pid"]: row["sid"] for row in _utility("session_shell").bindings(harness=harness)
+                    if row["sid"] != "-"}       # "-": it shows none yet
+        return self._once(("windows", harness), read) or {}
+
+    def window(self, harness, session_id):
+        """Whether an open window shows this conversation now.
+
+        A Hearting window says itself which one it shows, for every harness; a Claude window whose conversation went
+        on under another id still names the old one, which the Claude census tells. A Codex TUI in no such window is
+        named by the app-server for each thread it opened (``codex.process_for_thread``), so the one its ``/new`` left
+        counts no more once a confirmed replacement of it is there too."""
+        def read():
+            windows = self.windows(harness)
+            if session_id in windows.values():
+                census = self.claude() if harness == "claude" else None
+                return census is None or census.state("claude", session_id) != "ended"
+            if harness != "codex":
+                return False
+            from . import codex
+            owner = codex.process_for_thread(session_id)
+            if owner is None:
+                return session_id in (self.codex() or {}).get("open", ()) and session_id in self.codex_tuis()
+            if owner[0] in windows:             # that window shows another one
+                return False
+            replaced_by, state = _utility("dispatch_seat_handover").chain_end(harness, session_id)
+            return state != "successor" or codex.process_for_thread(replaced_by) != owner
+        return self._once(("window", harness, session_id), read) is True
+
+    def codex_tuis(self):
+        """The conversations Codex TUIs without an app-server hold open themselves."""
+        def read():
+            from . import codex, procscan
+            return {sid for pid in procscan._visible_pids() or () if codex._live_tui_start(pid)
+                    for sid in codex.threads_of_process(pid, None)}
+        return self._once("codex-tuis", read) or set()
 
     def registry(self, harness):
         def read():
@@ -1193,6 +1307,14 @@ def _process_proof(harness, session_id, observation):
     except Exception:
         pass
     return "unknown"
+
+
+def window_shows(harness, session_id, *, observation=None):
+    """Whether an open window shows this conversation now, whatever was written about it before.
+
+    A window Hearting does not run is its process's, for Claude and OpenCode: ``other_session_process_live`` and
+    ``_process_proof`` read that one."""
+    return (end_observation() if observation is None else observation).window(harness, session_id)
 
 
 def other_session_process_live(harness, session_id, ended_process, *, observation=None):
@@ -1266,14 +1388,15 @@ def other_session_process_live(harness, session_id, ended_process, *, observatio
 
 
 def session_liveness(harness, session_id, *, agents=None, observation=None):
-    """``"live"`` | ``"ended"`` | ``"unknown"``. Only proof of exit says ``ended``:
-    a herdr row means live; Claude, Codex and OpenCode then answer from the processes that
-    hold the session (``_process_proof``); otherwise the registry record's process is checked
-    (dead pid, recycled pid, or an ``exited`` status). Anything unobserved is
-    ``unknown``; the per-repository count takes only ``live``."""
+    """``"live"`` | ``"ended"`` | ``"unknown"``. Only proof of exit says ``ended``, and never of a
+    session an open window shows (``window_shows``): a herdr row means live; Claude, Codex and
+    OpenCode then answer from the processes that hold the session (``_process_proof``); otherwise
+    the registry record's process is checked (dead pid, recycled pid, or an ``exited`` status).
+    Anything unobserved is ``unknown``; the per-repository count takes only ``live``."""
     harness = str(harness or "").lower()
     if not session_id:
         return "unknown"
+    observation = end_observation() if observation is None else observation
     mod = _peer_message_module()
     end_proof = getattr(mod, "steward_session_end_proof", None)
     if end_proof is not None:
@@ -1292,12 +1415,11 @@ def session_liveness(harness, session_id, *, agents=None, observation=None):
                 and identity.get("value") == session_id):
             return "live"
     if harness in ("claude", "codex", "opencode"):
-        observation = end_observation() if observation is None else observation
         proof = _process_proof(harness, session_id, observation)
         if proof == "live":
             return "live"
         if proof == "ended" and _registry_record(harness, session_id, observation) is None:
-            return "ended"
+            return "live" if window_shows(harness, session_id, observation=observation) else "ended"
     try:
         record = _registry_record(harness, session_id, observation)
         if record is None:
@@ -1305,13 +1427,12 @@ def session_liveness(harness, session_id, *, agents=None, observation=None):
         pid = record.get("pid")
         if isinstance(pid, bool) or not isinstance(pid, int):
             return "unknown"
-        if record.get("status") == "exited":
-            return "ended"
         from . import liveness
         alive, match = liveness._proc_evidence(pid, record.get("procStart"))
     except Exception:
         return "unknown"
-    return "ended" if (not alive or match is False) else "live"
+    ended = record.get("status") == "exited" or not alive or match is False
+    return "live" if not ended or window_shows(harness, session_id, observation=observation) else "ended"
 
 
 def repository_for_session(harness, session_id, *, sessions=None, _cwds_by_session=None):

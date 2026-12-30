@@ -73,8 +73,9 @@ ARRIVE_COMMAND = ('PATH="$HOME/.local/bin:$PATH"; export PATH; '
                   "exec hearting run peer-steward __arrive")
 _ANSWER = "hearting-peer-answer: "
 _ASKED_BYTES = 4 * 1024 * 1024
-# What only a release that takes requests from other servers answers; an older one refuses the word.
-_REQUEST_OPS = ("request", "report", "show")
+# What only a release that knows it answers (requests from other servers, moved windows and their supervision); an
+# older one refuses the word.
+_REQUEST_OPS = ("request", "report", "show", "supervise", "came")
 _SERVER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _TAG = re.compile(r"[0-9a-f]{2}")
 _REF = re.compile(r"[0-9a-f]{32}")
@@ -267,20 +268,26 @@ def _reasons(without):
     return ", ".join("%s (%s)" % (server, words(reason)) for server, reason in without.items())
 
 
-def place(target, identity, reason):
+def names_session(target):
+    """Whether this address is a session's number or id, which says nothing of a window that holds it."""
+    return isinstance(target, str) and _SESSION_ADDRESS.fullmatch(target) is not None
+
+
+def place(target, identity, reason, *, sessions=None):
     """Where a send to ``target`` goes when this server's own answer does not settle it, by one rule for
     a message and a request. ``identity``, ``reason``: what this server's records said of it.
 
     None keeps that local answer: the session is here, the address is ambiguous or unreadable here or
     names a window of this server, no other server is registered, or none knows it. Else one of
     ``{"here": address}`` (its ``@<server>`` is this one), ``{"unregistered": name}``,
-    ``{"several": [(typed, session)]}`` and ``{"server", "host", "address", "expect", "found", "own"}``."""
+    ``{"several": [(typed, session)]}`` and ``{"server", "host", "address", "expect", "found", "own"}``.
+    ``sessions``: the live sessions here, when the caller has just read them."""
     session = None
     if identity is not None and not reason:
-        if not identity.get("session_id") or not _SESSION_ADDRESS.fullmatch(target):
+        if not identity.get("session_id") or not names_session(target):
             return None  # a name or a window was found on a session that is live here
         session = [identity["harness"], identity["session_id"]]
-        if peer_address.presence(*session) != "absent":
+        if peer_address.presence(*session, **({} if sessions is None else {"sessions": sessions})) != "absent":
             return None
     elif reason not in _NOT_HERE or not isinstance(target, str) or not target:
         return None
@@ -324,9 +331,9 @@ def say_several(head, target, choices):
              str(there[key]) for key in ("harness", "name") if there.get(key))) for typed, there in choices))
 
 
-def prompt(steward, args, body, identity, reason, *, from_identity, from_name):
+def prompt(steward, args, body, identity, reason, *, from_identity, from_name, sessions=None):
     """Send ``body`` to a session on another registered server, or None to go on here (:func:`place`)."""
-    placed = place(args.target, identity, reason)
+    placed = place(args.target, identity, reason, sessions=sessions)
     if placed is None:
         return None
     if "here" in placed:
@@ -787,6 +794,17 @@ def arrive(steward):
             answer = _take_letter(steward, asked, say)
         elif asked.get("op") in ("report", "show"):
             answer = _record_asked(steward, asked)
+        elif asked.get("op") == "supervise":
+            _session_pair(asked["steward"])
+            steward.supervision_arrives(asked)
+            answer = {"supervised": True}
+        elif asked.get("op") == "came":
+            import session_tidy
+            for harness, sid, when, line in asked["came"]:
+                _session_pair([harness, sid])
+                session_tidy.write_notice(session_tidy.Seat("project", "", harness=harness, sid=sid), line, level="done",
+                                          author_harness=harness, author_sid=sid, notice_id="came:" + when)
+            answer = {"came": True}
         elif asked.get("op") == "pass":
             answer = _pass_on(asked)
         else:

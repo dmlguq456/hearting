@@ -103,16 +103,18 @@ _SYNTHETIC_NATIVE_TITLE_RE = re.compile(
 class DaemonIdentityObservation:
     """Short-lived socket-owner snapshots shared by one multi-PID observation."""
 
-    __slots__ = ("initial_scan", "recheck_scan")
+    __slots__ = ("initial_scan", "recheck_scan", "fresh")
 
-    def __init__(self):
-        self.initial_scan = {}
-        self.recheck_scan = {}
+    def __init__(self, *, fresh=False):
+        self.fresh = {"fresh": True} if fresh else {}
+        self.initial_scan = dict(self.fresh)
+        self.recheck_scan = dict(self.fresh)
 
     def invalidate(self):
         """Discard both snapshots after any identity evidence changes."""
-        self.initial_scan.clear()
-        self.recheck_scan.clear()
+        for scan in (self.initial_scan, self.recheck_scan):
+            scan.clear()
+            scan.update(self.fresh)
 
 
 _DAEMON_IDENTITY_SCOPE = contextvars.ContextVar("codex_daemon_identity_scope", default=None)
@@ -128,6 +130,28 @@ def daemon_identity_read_scope():
         yield _DAEMON_IDENTITY_SCOPE.get()
     finally:
         _DAEMON_IDENTITY_SCOPE.reset(token)
+
+
+@contextlib.contextmanager
+def display_ownership_scope():
+    """Let the checks of one display reading share one fresh first look and one fresh later look.
+
+    A display's reading of which thread each pane shows asks for fresh ownership several times per
+    pane. Set only around that reading: a check that permits input always walks for itself. The
+    variable lives beside the shared readers because this module is loaded under two package names
+    (``fleet`` and ``tools.fleet``), and the pane reader asks the other one.
+    """
+    from runtime_observation import DISPLAY_OWNERSHIP
+    token = DISPLAY_OWNERSHIP.set(DaemonIdentityObservation(fresh=True))
+    try:
+        yield
+    finally:
+        DISPLAY_OWNERSHIP.reset(token)
+
+
+def _display_ownership():
+    from runtime_observation import DISPLAY_OWNERSHIP
+    return DISPLAY_OWNERSHIP.get()
 
 
 @dataclass
@@ -1385,6 +1409,8 @@ def _rollout_fd_paths(pid):
         except OSError:
             partial = True
             continue
+        if not path.startswith("/"):
+            continue        # a socket, a pipe: no file
         real = os.path.realpath(path)
         if sessions_marker in real and _sid(real):
             paths.append(real)
@@ -2023,38 +2049,53 @@ def threads_of_process(pid, origins):
     return {_sid(path)} if path else set()
 
 
-def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=False, origins=None):
+def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=False, origins=None, again=False):
     """The root threads whose codex_tui listener belongs to this live TUI PID, or None unread."""
     from . import procscan
     start = _live_tui_start(pid)
     if not start:
         return None
+    held, left = set(), False  # threads answered from an earlier reading; whether one of them names no listener now
     if origins is None:
+        if not fresh and not again:
+            held = {thread_id for cache in _DAEMON_ORIGINS.values() for thread_id in cache}
         env = environ if isinstance(environ, dict) else procscan.read_environ(pid)
         origins = _daemon_thread_origins(env, fresh=True) if fresh else _daemon_thread_origins(env)
     if origins is None:
         return None
-    if not fresh and isinstance(observation, DaemonIdentityObservation):
-        scan, recheck = observation.initial_scan, observation.recheck_scan
+    shared = _display_ownership()
+    if shared is None and not fresh and isinstance(observation, DaemonIdentityObservation):
+        shared = observation
+    if shared is not None:
+        scan, recheck = shared.initial_scan, shared.recheck_scan
     else:
         scan, recheck = {"fresh": fresh}, {"fresh": fresh}
     listeners = {}
     candidates = set()
     for thread_id, (port, source) in origins.items():
-        if not port or not source or source == "subagent":
+        if not source or source == "subagent":
+            continue
+        if not port:
+            left = left or thread_id in held
             continue
         observed = listeners.get(port)
         if observed is None:
             observed = _tcp_listener_snapshot(port, scan)
             if observed is None:
                 _invalidate_origins(origins)
-                if isinstance(observation, DaemonIdentityObservation):
-                    observation.invalidate()
+                if shared is not None:
+                    shared.invalidate()
                 return None
             listeners[port] = observed
         inodes, owners = observed
         if inodes and owners == {int(pid)}:
             candidates.add(thread_id)
+        left = left or not inodes and thread_id in held
+    if not candidates and left:
+        # As in ``process_for_thread``: a loaded thread moves to the window reopened with it without leaving the
+        # loaded list, so a long-lived reader would name no thread for that window as long as it stays loaded.
+        _invalidate_origins(origins)
+        return _daemon_threads_for_process(pid, environ, observation, again=True)
     if not candidates:
         return candidates
     if (not _daemon_endpoint_current(origins)
@@ -2062,8 +2103,8 @@ def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=Fa
                    for port, observed in listeners.items())
             or procscan.read_proc_start(pid) != start):
         _invalidate_origins(origins)
-        if isinstance(observation, DaemonIdentityObservation):
-            observation.invalidate()
+        if shared is not None:
+            shared.invalidate()
         return None
     return candidates
 
@@ -2083,10 +2124,13 @@ def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=
     port, source = row
     if not source or source == "subagent":
         return None
-    scan = {"fresh": True} if fresh else None
+    shared = _display_ownership()
+    scan = shared.initial_scan if shared is not None else {"fresh": True} if fresh else None
     observed = _tcp_listener_snapshot(port, scan) if port else (frozenset(), frozenset())
     if observed is None:
         _invalidate_origins(origins)
+        if shared is not None:
+            shared.invalidate()
         return None
     inodes, owners = observed
     if not inodes and not fresh:
@@ -2102,13 +2146,35 @@ def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=
     start = _live_tui_start(pid)
     if not start:
         return None
-    recheck = {"fresh": True} if fresh else None
+    recheck = shared.recheck_scan if shared is not None else {"fresh": True} if fresh else None
     if (not _daemon_endpoint_current(origins)
             or not _listener_unchanged(port, observed, recheck)
             or procscan.read_proc_start(pid) != start):
         _invalidate_origins(origins)
+        if shared is not None:
+            shared.invalidate()
         return None
     return pid, start
+
+
+def thread_unclaimed(thread_id, pid, environ=None, *, expected_service=None):
+    """Whether Codex names no live window for this loaded root thread, and no thread for the TUI ``pid``.
+
+    While a thread's turn runs, its hooks included, Codex does not move the thread's ``codex_tui``
+    origin: a window reopened with it then is never named, and the origin stays a listener nobody
+    holds (measured on Codex 0.180.0). True only for a complete fresh reading that says so; a server
+    that did not answer, a thread another process holds and every doubt are False. It names nobody:
+    it tells a leftover from a failed reading, and the caller proves the window by other evidence.
+    """
+    env = dict(environ or os.environ)
+    origins = _daemon_thread_origins(env, expected_service=expected_service, fresh=True)
+    row = origins.get(thread_id) if origins else None
+    if not row or row[1] != "user":
+        return False
+    observed = _tcp_listener_snapshot(row[0], {"fresh": True}) if row[0] else (frozenset(), frozenset())
+    if observed is None or observed[0]:
+        return False
+    return _daemon_threads_for_process(pid, fresh=True, origins=origins) == set()
 
 
 def session_id_of_process(pid, live_codex=None, *, observation=None, fresh=False):
@@ -2387,8 +2453,9 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
     pane_ids = {}
     if direct_tuis:
         from . import herdr, procscan
-        pane_ids = herdr.codex_pane_sessions(
-            direct_tuis, force_current=True, wait_timeout=wait_timeout)
+        with display_ownership_scope():
+            pane_ids = herdr.codex_pane_sessions(
+                direct_tuis, force_current=True, wait_timeout=wait_timeout)
         current_ids = dict(pane_ids)
         unresolved = [s for s in direct_tuis if s.pid not in current_ids and s.pid not in paths]
         if unresolved:
@@ -2508,6 +2575,32 @@ def _tail_token_count(path, chunk=65536, *, raise_unread=False):
         if '"token_count"' in ln:
             last = ln
     return last
+
+
+# {rollout: (generation, offset)}: the last answers, for a rollout nothing was written to since.
+_USER_MESSAGE_OFFSETS = OrderedDict()
+
+
+def _kept_user_message_offset(path):
+    """``_latest_user_message_offset``, read again once the file's generation differs."""
+    def generation():
+        info = os.stat(path)
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    try:
+        before = generation()
+        held = _USER_MESSAGE_OFFSETS.get(path)
+        if held is not None and held[0] == before:
+            return held[1]
+        offset = _latest_user_message_offset(path)
+        # No message and a read that failed look the same: only a found one is kept.
+        if offset is not None and generation() == before:
+            _USER_MESSAGE_OFFSETS[path] = (before, offset)
+            _USER_MESSAGE_OFFSETS.move_to_end(path)
+            while len(_USER_MESSAGE_OFFSETS) > 256:
+                _USER_MESSAGE_OFFSETS.popitem(last=False)
+        return offset
+    except (OSError, TypeError):
+        return _latest_user_message_offset(path)
 
 
 def _latest_user_message_offset(path, chunk=_SUMMARY_BOUNDARY_SCAN):
@@ -3029,7 +3122,7 @@ def enrich(sess, tick=None):
             sess.runtime_name = None
         sess.summary, sess.summary_ts = titles.fresh_summary_with_ts(
             sess.session_id, harness="codex",
-            after_offset=_latest_user_message_offset(path),
+            after_offset=_kept_user_message_offset(path),
         )
         runtime_home = _rollout_home(path) or home
         subagent_index = (

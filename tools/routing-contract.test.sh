@@ -66,7 +66,7 @@ need adapters/claude/CLAUDE.md 'Other work starts with:' 'Claude uses compose fo
 need adapters/claude/CLAUDE.md  'headless worker dispatch'         'Claude bootstrap delegation-surface 실현'
 need adapters/codex/AGENTS.md 'handle one reversible outcome inline' 'Codex main session judges one local completion unit'
 need adapters/codex/AGENTS.md 'Other work starts with:' 'Codex uses compose for other new work'
-need adapters/codex/AGENTS.md   'never silently extends'           'Codex bootstrap delegation-surface 실현'
+need adapters/codex/AGENTS.md 'never silently extends to registered' 'Codex bootstrap delegation-surface 실현'
 need adapters/opencode/AGENTS.md 'handle one reversible outcome inline' 'OpenCode main session judges one local completion unit'
 need adapters/opencode/AGENTS.md 'Other work starts with:' 'OpenCode uses compose for other new work'
 

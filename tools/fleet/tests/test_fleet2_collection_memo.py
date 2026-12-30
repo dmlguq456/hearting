@@ -156,6 +156,46 @@ class Fleet2CollectionMemoTest(unittest.TestCase):
             self.path.unlink()
             self.assertFalse(scan().usable)
 
+    def test_display_joins_leave_the_kept_ledger_rows_as_they_were(self):
+        import session_resume
+        from fleet.collectors import herdr
+        pane = "w1:p1"
+        seat = session_tidy._pane_seat_of(pane)
+        repository = Path(__file__).resolve().parents[3]
+        rows = [{"harness": "claude", "sid": "old", "event": "start", "source": "startup", "ts": 1, "cwd": str(repository)},
+                {"harness": "claude", "sid": "new", "event": "handover", "source": "clear", "from": "old", "ts": 2,
+                 "cwd": str(repository), "bindings": []},
+                {"harness": "claude", "sid": "new", "event": "start", "source": "resume", "ts": 3, "session_seq": 1,
+                 "prompt_seq": 0, "cwd": str(repository)}]
+        with self._state_root():
+            for one in (seat, session_tidy.session_seat(seat, "claude", "new")):
+                path = session_tidy._native_ledger_path(one)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            cache = session_tidy.LedgerParseCache()
+            with session_tidy.seat_ledger_read_scope(cache):
+                plain = session_tidy.pane_session_aliases("claude", "new", pane, str(repository))
+                before = json.dumps([list(entry[2]) for entry in cache.entries.values()])
+                self.assertTrue(cache.entries)
+                self.assertEqual(herdr.pane_session_aliases("claude", "new", pane, str(repository)), plain)
+                herdr._clear_gpu_session_aliases("claude", "new", pane, str(repository))
+                with session_tidy.seat_ledger_readonly_scope():
+                    session_resume.status_for_session("claude", "new")
+                after = json.dumps([list(entry[2]) for entry in cache.entries.values()][:json.loads(before).__len__()])
+        self.assertEqual(after, before)
+
+    def test_a_ledger_read_that_failed_once_is_read_again(self):
+        cache = session_tidy.LedgerParseCache()
+        answers = [None]
+
+        def reader(path):
+            return answers.pop() if answers else path.read_bytes()
+        look = lambda: [row['sid'] for row in cache.read(self.path, reader, session_tidy._parse_ledger_lines)]  # noqa: E731
+        self.assertEqual([look(), look(), look()], [[], ['first'], ['first']])
+        self.path.write_text(json.dumps({'sid': 'changed'}) + '\n')
+        answers.append(None)
+        self.assertEqual([look(), look()], [[], ['changed']])
+
     def test_passive_ledger_cache_reuses_bytes_and_append_but_returns_isolated_rows(self):
         cache = session_tidy.LedgerParseCache()
         with self._state_root(), mock.patch.object(session_tidy, '_parse_ledger_lines',

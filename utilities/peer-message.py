@@ -1259,7 +1259,9 @@ def handoff_accept_command(ref):
 
 
 def _body_reference_envelope(body, payload_path, raw_size, sender, ref, *, command="", prepared_trailer=None):
-    lines = body.splitlines()
+    # A delivery's first line tells the person what happened: it stays first, above what the agent is told of the rest.
+    lead = notice_text.first_line_of(body) if sender.get("harness") == "runtime" else ""
+    lines = (notice_text.under_first_line(body) if lead else body).splitlines()
     first_line = lines[0] if lines else ""
     path = str(payload_path)
     trailer = prepared_trailer if prepared_trailer is not None else peer_trailer(
@@ -1268,14 +1270,15 @@ def _body_reference_envelope(body, payload_path, raw_size, sender, ref, *, comma
     for preview_bytes in range(_BODY_REFERENCE_PREVIEW_BYTES, -1, -16):
         preview = _truncate_utf8(first_line, preview_bytes) or "(empty first line)"
         envelope = (
-            f"Long peer message ({raw_size} UTF-8 bytes). Preview only; do not act on it:\n"
+            (lead + "\n" if lead else "")
+            + f"Long peer message ({raw_size} UTF-8 bytes). Preview only; do not act on it:\n"
             f"{preview}\nRead the complete original before acting: `{path}`\n"
             "The original may contain later constraints; read through its final line."
         )
         if command:
             envelope += "\nAfter reading the complete original and referenced documents, accept with:\n" + command
         wire = envelope + "\n\n" + trailer
-        if len(wire.encode("utf-8")) <= _BODY_REFERENCE_ENVELOPE_BYTES:
+        if len(wire.encode("utf-8")) <= _BODY_REFERENCE_ENVELOPE_BYTES + len(lead.encode("utf-8")):
             return envelope
     return None
 
@@ -1293,10 +1296,11 @@ def _secret_answer_note():
 
 
 def _private_body_envelope(body, payload_path):
-    """The window text for a ``private_body`` delivery: the header, the private payload's path and
-    the body's receipt lines (``HEARTING_RECEIPT_V1``, read by its carriers and Codex's recovery)."""
+    """The window text for a ``private_body`` delivery: its first line (where a secret answer is ``•••``), the
+    header, the private payload's path and the body's receipt lines (``HEARTING_RECEIPT_V1``, read by its carriers
+    and Codex's recovery)."""
     markers = [line for line in body.splitlines() if line.startswith("HEARTING_RECEIPT_V1 ")]
-    return "\n".join([_PRIVATE_BODY_HEADER, f"`{payload_path}`", *markers])
+    return "\n".join([*filter(None, [notice_text.first_line_of(body)]), _PRIVATE_BODY_HEADER, f"`{payload_path}`", *markers])
 
 
 def _body_reference_descriptor_valid(descriptor, ref):
@@ -2201,6 +2205,46 @@ def _pending_target_matches(row, recipient):
         return False
     original = row.get("to") or {}
     return not _valid_pane_bound_endpoint(original) or target.get("pane_id") == original.get("pane_id")
+
+
+def pending_read_inputs():
+    """``(what identifies the directories, files_of)``: everything ``_read_pending`` reads of a row,
+    for a display that asks again only when it changed. ``files_of(ref)`` names the row first, then its
+    transfer and its body under every root they may be in, there or not."""
+    def identity(path):
+        try:
+            info = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return info.st_dev, info.st_ino, info.st_mode, info.st_uid
+
+    pending = str(_pending_dir())
+    homes = [os.path.join(str(root), "peer-messages") for root in _peer_payload_roots()]
+    folders = [(os.path.join(home, "transfers"), os.path.join(home, "payloads")) for home in homes]
+    also = tuple((path, identity(path)) for path in [pending, *homes, *(path for pair in folders for path in pair)])
+
+    def files_of(ref):
+        return [os.path.join(pending, ref + ".json"),
+                *(path for transfers, payloads in folders
+                  for path in (os.path.join(transfers, ref + ".json"), os.path.join(payloads, ref + ".txt")))]
+    return also, files_of
+
+
+def drawn_pending(ref):
+    """``(the row of ref, its path)``: ``_read_pending``, which a drawing panel does again only when one of the
+    files that row is read from changed (``runtime_observation.KeptReads``). The row is shared: read, never written."""
+    from runtime_observation import current_draw, kept_read, once_a_draw
+    if current_draw() is not None and isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{32}", ref):
+        try:
+            also, files_of = once_a_draw("pending-inputs", pending_read_inputs)
+            files = files_of(ref)
+        except Exception:  # noqa: BLE001 -- read as any other caller reads it
+            pass
+        else:
+            # (a pane loads this module under two names: each reader keeps its own. Nothing read is "no row", which stands.)
+            return kept_read(("pending", ref, _read_pending), files, lambda: _read_pending(ref), also=also,
+                             keep=lambda _row: True), files[0]
+    return _read_pending(ref), str(_pending_path(ref))
 
 
 class UnsupportedPendingSchema(ValueError):
@@ -5678,9 +5722,9 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                         graph, effective.get("harness"), effective.get("session_id"))
                     if disposition != ("successor" if replaced else "self"):
                         return "changed" if disposition in {"self", "successor"} else "unknown"
-                    from peer_steward_native import native_lifetime
-                    if native_lifetime(effective.get("harness"),
-                                       effective.get("session_id")) != "ended":
+                    from peer_steward_native import letter_lifetime, native_lifetime
+                    recipient = effective.get("harness"), effective.get("session_id")
+                    if letter_lifetime(current, *recipient, native_lifetime(*recipient)) != "ended":
                         return "unknown"
                 except Exception:
                     return "unknown"
@@ -7398,6 +7442,16 @@ def mark_steward(harness, session_id, to, kind, ts, source=None):
 _SEAT_UNRESOLVED = object()
 
 
+def _first_to_leave(targets):
+    """The entries of a marker over its limit, the first to drop in front: sessions proved to have ended, then the
+    rest, oldest first. (12-30: a day of short windows pushed out the two that a steward still had. One that went on
+    to another server is not known to have ended, though nothing holds it here.)"""
+    from human_gate_observation import _session_liveness_probe
+    state = _session_liveness_probe()
+    return sorted(targets, key=lambda k: (state(targets[k].get("harness"), targets[k].get("session_id")) != "ended",
+                                          targets[k].get("ts") or ""))
+
+
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
                   steward_seat=_SEAT_UNRESOLVED, admit=None, chosen=None, same=None):
     """Raise (or extend) the session's steward marker with one evidence entry.
@@ -7509,8 +7563,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                              if entry.get(field) and not (entry.get("session_id") and to.get("pane")
                                                           and entry.get("pane") != to["pane"])})
         if len(targets) > _STEWARD_TARGETS_MAX:
-            oldest = sorted(targets, key=lambda k: targets[k].get("ts") or "")
-            for k in oldest[: len(targets) - _STEWARD_TARGETS_MAX]:
+            for k in _first_to_leave(targets)[: len(targets) - _STEWARD_TARGETS_MAX]:
                 targets.pop(k, None)
         data["targets"] = targets
         data["updated"] = ts
@@ -7712,19 +7765,31 @@ def kept_targets(marker):
 def _iter_marker_files(base):
     """Yield ``(harness, path, data)`` for every ``peer-steward/<harness>/*.json`` under
     the dispatch state root ``base``; ``data`` is None when the file is unreadable."""
+    from runtime_observation import failed_read
     root = Path(base) / "peer-steward"
     try:
         harness_dirs = sorted(root.iterdir())
+    except FileNotFoundError:
+        return
     except OSError:
+        failed_read()
         return
     for hdir in harness_dirs:
         # Duty stores share the marker root but contain no harness markers.
         if hdir.name in {"obligations", "runner-duties"} or not hdir.is_dir():
             continue
-        for f in sorted(hdir.glob("*.json")):
+        try:
+            files = sorted(f for f in hdir.iterdir() if f.name.endswith(".json"))
+        except OSError:
+            failed_read()
+            continue
+        for f in files:
             try:
                 with open(f, encoding="utf-8") as fh:
                     data = json.load(fh)
+            except OSError:
+                failed_read()
+                data = None
             except Exception:
                 data = None
             yield hdir.name, f, data if isinstance(data, dict) else None
@@ -8009,12 +8074,42 @@ def open_roles_of(harness, session_id):
             if me in (row.get("origin"), row.get("holder"))]
 
 
+def _take_targets(harness, session_id, entries, *, seat=None, repository=None):
+    """Join entries of a role that moved here to this session's own marker, with their evidence and times; one it
+    names already stays as it is. No new grant: the repository census is not asked. Under the grant lock."""
+    import session_tidy as tidy
+    if not _check_on(harness, session_id):
+        raise OSError("steward-check-registration-failed")
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    path = steward_marker_path(harness, session_id)
+    marker = tidy.read_json(path)
+    if not isinstance(marker, dict):
+        marker = {"harness": harness, "session_id": session_id, "since": now, "generation": os.urandom(16).hex()}
+    targets = kept_targets(marker)
+    for entry in entries:
+        targets.setdefault(entry.get("session_id") or entry.get("name") or "-", dict(entry))
+    marker.update(targets=targets, updated=now)
+    if not is_steward_marker(marker):
+        targets["-"] = {"harness": "unknown", "session_id": None, "name": "-",
+                        "kind": "explicit", "ts": now, "source": "explicit"}
+    marker["schema_version"] = 2 if all(entry.get("source") for entry in targets.values()) else 1
+    if seat is not None:
+        marker["seat_key"] = seat.key
+    if repository:
+        marker.setdefault("repository", repository)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
+    # destructive-ok: reason=atomic publish of the marker a role moved to (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+    os.replace(tmp, path)
+
+
 def hand_over_steward(harness, session_id, successor_harness, successor_id, *, seat=None):
-    """Carry the roles this session holds into its same-seat successor's own marker.
+    """Carry the roles this session holds into its handoff successor's own marker.
 
     The predecessor closes, so its place moves: this is no new grant and asks the repository census
-    for none. Targets keep their evidence and times; the two sessions of the seat are no targets of
-    it. The caller lets the predecessor's roles go afterwards (`release_closed_session`), so a crash
+    for none. Targets keep their evidence and times; the two sessions of the handoff are no targets
+    of it. The caller lets the predecessor's roles go afterwards (`release_closed_session`), so a crash
     in between loses none and a rerun finishes it. False when there is no role to carry; a role that
     cannot be read raises, it is not "none"."""
     import dispatch_seat_handover as handover
@@ -8026,36 +8121,14 @@ def hand_over_steward(harness, session_id, successor_harness, successor_id, *, s
         held = handover.resolved_steward_relations(harness, session_id, strict=True)
         if not held:
             return False
-        if not _check_on(successor_harness, successor_id):
-            raise OSError("steward-check-registration-failed")
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        path = steward_marker_path(successor_harness, successor_id)
-        marker = tidy.read_json(path)
-        if not isinstance(marker, dict):
-            marker = {"harness": successor_harness, "session_id": successor_id, "since": now,
-                      "generation": os.urandom(16).hex()}
-        targets = kept_targets(marker)
         ends = {(harness, session_id), (successor_harness, successor_id)}
-        for entry in (entry for role in held for entry in role.get("targets") or ()):
-            if (entry.get("harness"), entry.get("session_id")) not in ends:
-                targets.setdefault(entry.get("session_id") or entry.get("name") or "-", dict(entry))
-        marker.update(targets=targets, updated=now)
-        if not is_steward_marker(marker):
-            targets["-"] = {"harness": "unknown", "session_id": None, "name": "-",
-                            "kind": "explicit", "ts": now, "source": "explicit"}
-        marker["schema_version"] = 2 if all(entry.get("source") for entry in targets.values()) else 1
-        if seat is not None:
-            marker["seat_key"] = seat.key
-        for role in held:  # the census reads the repository of the role it came from
-            origin = role.get("origin") or {}
-            origin = tidy.read_json(steward_marker_path(origin.get("harness"), origin.get("sid")))
-            if isinstance(origin, dict) and origin.get("repository"):
-                marker.setdefault("repository", origin["repository"])
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
-        # destructive-ok: reason=atomic publish of the successor's steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
-        os.replace(tmp, path)
+        origins = [role.get("origin") or {} for role in held]  # the census reads the repository of the role it came from
+        origins = [tidy.read_json(steward_marker_path(origin.get("harness"), origin.get("sid"))) for origin in origins]
+        _take_targets(successor_harness, successor_id,
+                      [entry for role in held for entry in role.get("targets") or ()
+                       if (entry.get("harness"), entry.get("session_id")) not in ends],
+                      seat=seat, repository=next((origin["repository"] for origin in origins
+                                                  if isinstance(origin, dict) and origin.get("repository")), None))
         if not all(role.get("seat_key") for role in held):
             # A role on a marker without a seat has no ledger to record its release: the marker is all of it.
             # destructive-ok: reason=role carried to the successor's marker just above; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
@@ -8271,7 +8344,7 @@ def observe_steward_resume(harness, session_id):
         try:
             context = _steward_process_context()
             same_context = all(marker["session_process"].get(k) == v for k, v in context.items())
-            if same_context and steward_session_end_proof(harness, session_id) != "ended":
+            if same_context and _written_end(marker)[0] != "ended":
                 return
         except OSError:
             pass
@@ -8282,40 +8355,46 @@ def observe_steward_resume(harness, session_id):
         pass
 
 
-def steward_session_end_proof(harness, session_id, *, observation=None):
-    """Ended only from native SessionEnd or an exact, locally fenced process birth."""
-    marker = _steward_marker(harness, session_id) or {}
+def _written_end(marker):
+    """``("ended" | "unknown", process)``: what this marker alone says, by its end receipt or by the exact, locally
+    fenced birth of the process it names."""
     receipt = marker.get("session_end")
     process = receipt.get("process") if isinstance(receipt, dict) else marker.get("session_process")
-
-    def ended_unless_other_holder():
-        # A census can refute exit; it adds nothing when this birth is still live.
-        if harness != "codex":
-            fleet = _fleet_steward()
-            if fleet and fleet.other_session_process_live(harness, session_id, process,
-                                                          observation=observation):
-                return "live"
-        return "ended"
-
     if receipt:
-        return ended_unless_other_holder()
+        return "ended", process
     if (not isinstance(process, dict) or not all(process.get(key) for key in
             ("host", "boot_id", "pid_namespace", "pid", "pid_start"))
             or type(process.get("pid")) is not int or process["pid"] <= 1):
-        return "unknown"
+        return "unknown", process
     try:
         context = _steward_process_context()
         if process.get("host") != context["host"]:
-            return "unknown"
+            return "unknown", process
         if process.get("boot_id") != context["boot_id"]:
-            return ended_unless_other_holder()
+            return "ended", process
         if process.get("pid_namespace") != context["pid_namespace"]:
-            return "unknown"
+            return "unknown", process
         from dispatch_contract import process_identity_disposition
         verdict = process_identity_disposition(int(process["pid"]), str(process["pid_start"]))
-        return ended_unless_other_holder() if verdict == "dead" else "unknown"
+        return ("ended" if verdict == "dead" else "unknown"), process
     except (OSError, KeyError, TypeError, ValueError):
-        return "unknown"
+        return "unknown", process
+
+
+def steward_session_end_proof(harness, session_id, *, observation=None):
+    """Ended only from native SessionEnd or an exact, locally fenced process birth, and only until a window has the
+    session open again: what was written about its last window says nothing of this one."""
+    state, process = _written_end(_steward_marker(harness, session_id) or {})
+    if state != "ended":
+        return state
+    # A census can refute exit; it adds nothing when this birth is still live. Codex's own service holds a
+    # conversation long after its window closed, so there only a window counts.
+    fleet = _fleet_steward()
+    if fleet and (fleet.window_shows(harness, session_id, observation=observation)
+                  or harness != "codex" and fleet.other_session_process_live(harness, session_id, process,
+                                                                            observation=observation)):
+        return "live"
+    return "ended"
 
 
 def release_closed_session(harness, session_id, *, reason, settle_watch=None):
