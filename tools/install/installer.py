@@ -171,13 +171,15 @@ def build_parser():
 
     # Which agent CLIs Hearting may give work to: `harnesses.enabled`, by name.
     p_connect = sub.add_parser(
-        "connect", help="Show each agent CLI's install, sign-in and connection, and Herdr's, or connect one")
-    p_connect.add_argument("harness", nargs="?", choices=[*RUNTIMES, "herdr"])
+        "connect", help="Show each agent CLI's install, sign-in and connection, and Herdr's, or connect one, or Cairn")
+    p_connect.add_argument("harness", nargs="?", choices=[*RUNTIMES, "herdr", "cairn"])
+    p_connect.add_argument("--server", help="cairn: the registered server whose Cairn to use, when several have one")
     p_connect.add_argument("--first", nargs="+", choices=RUNTIMES, help=argparse.SUPPRESS)  # the release installer's last step
     p_connect.add_argument("--json", action="store_true")
     p_disconnect = sub.add_parser(
-        "disconnect", help="Stop giving new work to one agent CLI, or take Hearting's key and boot start out of Herdr")
-    p_disconnect.add_argument("harness", choices=[*RUNTIMES, "herdr"])
+        "disconnect", help="Stop giving new work to one agent CLI, take Hearting's key and boot start out of Herdr, "
+                           "or stop handing pages to Cairn")
+    p_disconnect.add_argument("harness", choices=[*RUNTIMES, "herdr", "cairn"])
     p_disconnect.add_argument("--json", action="store_true")
 
     # Memory exchange policy: one portable file every adapter reads, plus the
@@ -1948,18 +1950,24 @@ def connect_harness(name, *, color=False):
 
 def cmd_connect(args):
     files = installed_runtimes("global")
+    if args.server and args.harness != "cairn":
+        build_parser().error("--server goes with `connect cairn`")
     if args.first:
         return harness_connect.first(args.first, files, hang_key=_hang_herdr_history_key, color=_color(args))
     if args.harness is None:
         return harness_connect.status(files, color=_color(args))
     if args.harness == "herdr":
         return harness_connect.connect_herdr(_hang_herdr_history_key, color=_color(args))
+    if args.harness == "cairn":
+        return harness_connect.connect_cairn(server=args.server, color=_color(args))
     return connect_harness(args.harness, color=_color(args))
 
 
 def cmd_disconnect(args):
     if args.harness == "herdr":
         return harness_connect.disconnect_herdr(color=_color(args))
+    if args.harness == "cairn":
+        return harness_connect.disconnect_cairn(color=_color(args))
     return harness_connect.disconnect(args.harness, color=_color(args))
 
 
