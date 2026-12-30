@@ -9166,6 +9166,10 @@
    "en": "unreadable",
    "ko": "읽기 불가"
   },
+  "tidy.card.typed": {
+   "en": "Hearting typed this input after it tidied the window. The person did not just say it.",
+   "ko": "이 입력은 창을 정리한 하팅이 넣었습니다. 사용자가 방금 한 말이 아닙니다."
+  },
   "tidy.clear.auto_unverified": {
    "en": "[tidy] The automatic tidy's window switch was not confirmed.",
    "ko": "[정리] 자동 정리의 창 전환을 확인하지 못했습니다."
