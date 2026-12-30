@@ -9559,7 +9559,7 @@ def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_char
             waiting = meta.get("delivery_state") == "pending"
             pending = f"[pending:{rid}] " if waiting else ""
             tail = _read_first(rid) if waiting else structure.short_handle(rid)
-            text = f"- {pending}{label(meta)}{(_decision_line(body) or _first_line(body))[:chars]}"
+            text = f"- {pending}{label(meta)}{(_decision_line(body, question_chars=40) or _first_line(body))[:chars]}"
             _append_inject_line(entries, f"{text} {tail}".rstrip(), rid)
         if more:
             _append_inject_line(entries, f"(+{more} {more_label})")

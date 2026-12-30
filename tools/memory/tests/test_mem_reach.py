@@ -602,9 +602,12 @@ class AnsweredChoiceTest(ReachCase):
                 answer = " / ".join(" ".join(a.split()) for a in answers) + (" · 메모: after the release" if note else "")
                 if len(answer) > 60:
                     answer = answer[:59] + "…"
-                whole = f"[결정] 고른 답: {answer} — 질문: {' '.join(question.split())}"
+                asked = ' '.join(question.split())
+                head = f"[결정] 고른 답: {answer} — 질문: "
+                # only the summary cuts the question at 40; the title and the list line keep their own limits
                 self.assertEqual((summary, title.rstrip(), listed.rstrip()),
-                                 (whole[:100], whole[:80].rstrip(), whole[:160].rstrip()))
+                                 ((head + asked[:40].rstrip())[:100], (head + asked)[:80].rstrip(),
+                                  (head + asked)[:160].rstrip()))
 
     def test_a_decision_without_a_chosen_answer_keeps_its_lines(self):
         plain = "[결정] quokka what we settled in words\n\n출처: 대화 · 2026-12-30"

@@ -342,8 +342,9 @@ def prompt_unfit(mem, con, terms, rows):
     whoever sent it; the first of ``PROMPT_LEFT_OUT`` that holds.
 
     ``title``: the stored title (an answered choice prints its answer first, ``mem_base._decision_line``) has
-    none of the prompt's words, so its reader cannot tell why it came. ``bundle``: it took over ``PROMPT_REPLACED`` records of its own type or more, itself or through those it
-    replaced, as a session's list of what is left does. ``old_work``: a working record made before yesterday."""
+    none of the prompt's words, so its reader cannot tell why it came. ``bundle``: it took over
+    ``PROMPT_REPLACED`` records of its own type or more, itself or through those it replaced, as a session's list
+    of what is left does. ``old_work``: a working record made before yesterday."""
     def read(words):
         return {tuple(_INDEX_WORD.findall(word.casefold())) for word in words} - {()}      # a bare 「 is no word
 

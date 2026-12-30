@@ -1225,9 +1225,10 @@ def _utf8_prefix(value, max_bytes):
 DECISION_ANSWER_CHARS = 60
 
 
-def _decision_line(body):
+def _decision_line(body, question_chars=None):
     """``[결정] 고른 답: <답> — 질문: <질문>`` of an answered decision body (``tidy_decisions.decision_body``),
-    the chosen answer and any memo within ``DECISION_ANSWER_CHARS``; else None, and the line stays as it is."""
+    the chosen answer and any memo within ``DECISION_ANSWER_CHARS``; else None, and the line stays as it is.
+    ``question_chars`` cuts the question, without a mark."""
     text = (body or "").strip()
     if not text.startswith("[결정] "):
         return None
@@ -1242,7 +1243,7 @@ def _decision_line(body):
     answer += f" · 메모: {memo}" if memo else ""
     if len(answer) > DECISION_ANSWER_CHARS:
         answer = answer[:DECISION_ANSWER_CHARS - 1] + "…"
-    return f"[결정] 고른 답: {answer} — 질문: {question}"
+    return f"[결정] 고른 답: {answer} — 질문: {question[:question_chars].rstrip()}"
 
 
 def _candidate_title(headline):
