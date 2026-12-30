@@ -2982,16 +2982,28 @@ def record_recipient(record: dict, storage_key: str, *, harness: str,
 
 
 def _notice_recipient_binding(lineage, jobs, source_harness, *, read_context=None):
-    """A run's own notice goes with its attempt; any other with the seat of the session it was kept for."""
-    if lineage.get("kind") == "provenance":
-        try:
-            sid, harness = session_successor(lineage["session_id"], harness=lineage["harness"], read_context=read_context)
-        except OSError:
-            return None
-        return (harness, sid) if sid else (lineage["harness"], lineage["session_id"])
-    result = resolve_recipient(lineage.get("kind"), metadata=lineage, jobs=jobs,
-        session=lineage.get("session_id", ""), harness=source_harness or "", read_context=read_context)
-    return (result.harness, result.session_id) if result.state != "unreadable" and result.session_id else None
+    """A run's own notice goes with its attempt; any other with the seat of the session it was kept for.
+
+    A handover names the jobs it takes on, not one that is over, and the run such a job left going still has news:
+    once the session that had the job last has ended, its notice goes where that seat went (12-30)."""
+    try:
+        if lineage.get("kind") == "provenance":
+            holder = lineage["harness"], lineage["session_id"]
+            sid, harness = session_successor(holder[1], harness=holder[0], read_context=read_context)
+        else:
+            result = resolve_recipient(lineage.get("kind"), metadata=lineage, jobs=jobs,
+                session=lineage.get("session_id", ""), harness=source_harness or "", read_context=read_context)
+            if result.state == "unreadable" or not result.session_id:
+                return None
+            holder = result.harness, result.session_id
+            if lineage.get("kind") != "attempt-parent":
+                return holder
+            from human_gate_observation import _session_liveness_probe
+            sid, harness = session_successor(holder[1], harness=holder[0], after_end=True, read_context=read_context,
+                                             liveness=_session_liveness_probe(read_context=read_context))
+    except OSError:
+        return None
+    return (harness, sid) if sid else holder
 
 
 def _resource_prompt_recipient(lineage, jobs, source_harness, storage_key, read_context):
