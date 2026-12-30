@@ -18,8 +18,9 @@ wholesale.
 - **Adapter realization:** dispatch injects `AGENT_ARTIFACT_ROOT` and merges
   exact canonical-root allow patterns into `OPENCODE_CONFIG_CONTENT` while
   preserving other settings. Shared guards reject worker-local artifact writes.
-- **Parity gap/fallback:** `session.idle` never deletes worktrees. Main uses
-  `preflight.sh worktree-cleanup` after integrated verification and push.
+- **Parity gap/fallback:** `session.idle` never deletes worktrees. The runtime
+  removes finished ones daily (`core/OPERATIONS.md §5.10`);
+  `preflight.sh worktree-cleanup` checks or removes one on request.
 
 ## Worker bootstrap realization (2026-07-16)
 

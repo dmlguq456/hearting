@@ -821,6 +821,42 @@ the Cairn server of the same host with one command, `node <cli_path> register --
 only PATH, HOME, LANG, LC_*, TZ, TMPDIR and, when the caller has it,
 CAIRN_WORK_HOME_ALLOW_SYNTHETIC), and makes no laptop copy over ssh: Cairn
 alone brings files to the laptop, so no laptop line or link is printed.
+The same way has a second form, `{"schema_version": 1, "cairn_command":
+"<absolute path of the `cairn` command>", "server_root": "<from `cairn
+contracts`>"}`: the call is `<cairn_command> register --request <file>`, and
+everything kept by `server_root` carries over, so what an earlier `cli_path`
+setting of the same folder received stays received. This form may hold
+`blocked_folders`, unused: nothing leaves this host, and they stay for the way
+that sends elsewhere.
+**Connecting** is `hearting connect cairn` (`hearting disconnect cairn` undoes
+it). It takes this computer's `cairn` command; without one it asks the
+registered servers over ssh and takes the one whose own setting names a Cairn
+(`--server <name>` picks among several) as `cairn_server`. It asks `cairn
+contracts` (`cairn.contracts/v1`: `state`, `server_root`, `accepts`), runs
+`cairn on` when the state is `off`, writes the setting, and then says
+"connected" only when two looks succeed: a trial page (`"synthetic": true`, its
+own project and work, the server's name and the time in it, so no two are the
+same) is registered as `stored`, and `cairn listed` (`cairn.listed/v1`) answers
+`listed` for it. Cairn takes the trial away by itself. `contracts` and `listed`
+are the `cairn` command's alone, so a `cli_path` setting is asked through that
+command when the computer has one. A shared inbox takes no trial: such a setting
+is said to be set up and not checkable, and left as it is. Short of both, the
+setting stays and the line says it is set up and what is not known. Exit 2 is
+called an older Cairn only when `contracts`, asked again, shows it; hand-overs
+never ask `contracts`. A setting already there is checked as it is and never
+written over: one naming another Cairn is shown and left, and one that cannot be
+read is to be fixed where it is. A `cairn_server` setting is asked `contracts`
+first, and no trial goes while that Cairn is off or cannot be asked. When the
+setting is no longer the one tried, "connected" is not said. `disconnect` moves
+it to `cairn-register.json.off` in one step (an earlier one is kept beside it),
+turns nothing off, and leaves records and waiting copies; connecting again
+brings back the person's own values (`laptop_copy`, `blocked_folders`, unknown
+keys). A `.off` that cannot be read is never taken as empty: nothing is written
+and it is named. Without a `.off`, a computer that copies hand-overs to a laptop
+gets `"laptop_copy": "keep"`, so the copy goes on. `hearting connect` shows one
+Cairn line, on or off, set up, and the last check, only where the command or a
+setting is, and how to connect where the command is without a setting; it sends
+nothing.
 **What goes** is the whole file bundle for a folder with no HTML pages. A
 single file carries what its references reach. An HTML folder includes what
 its entry page reaches and what its reached scripts name, including their
@@ -1058,7 +1094,8 @@ server. It unpacks into a folder of its own, refuses a link, an absolute path,
 one, and more than a bundle may hold, runs the same `register` command as a
 hand-over there, answers with that command's exit code and line, and removes the
 folder however it ends (what a killed one left goes after a day, like any
-half-made copy). The sender judges the answer as its own command's, so a copy
+half-made copy). `contracts` and `listed`
+cross the same way, as their request alone. The sender judges the answer as its own command's, so a copy
 whose answer was lost is sent again and is a `duplicate`. The line says why one
 waits: the server does not answer, ssh to it is not open, its Hearting is from
 before it took copies, it has no Cairn setting of its own; after such an answer

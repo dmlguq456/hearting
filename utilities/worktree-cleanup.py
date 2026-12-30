@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
@@ -21,6 +22,7 @@ import importlib.util
 import signal
 import uuid
 import threading
+import time
 import resource
 
 
@@ -45,6 +47,8 @@ OPEN_STATES = {"open", "running"}
 MAX_AUDIT_BYTES = 1024 * 1024
 KEEP_AUDIT_BYTES = 512 * 1024
 OBSERVATION_TIMEOUT = 60
+# The daily pass leaves a checkout alone until this long after its last change.
+UNUSED_AFTER_SECONDS = 3 * 86400
 
 
 # Plain mutable classes, not @dataclass: this module is hyphenated (loaded
@@ -281,10 +285,43 @@ def known_exists(path):
         return False
 
 
+class RunRecords:
+    """meta.json of every run on the shared compute-hosts run root (any server) that is unfinished or
+    ended less than UNUSED_AFTER_SECONDS ago. A later call reads only the runs that appeared since."""
+
+    def __init__(self):
+        self.seen, self.held = set(), []
+
+    def uses(self, target: Path) -> bool:
+        """Raises when this host is set up with a run root that cannot be read."""
+        observers = importlib.import_module("resource-observers")
+        compute = observers.load_tool("compute-hosts")
+        try:
+            config = compute.load_config()
+            compute._refuse_namespace_self(config, "worktree-cleanup")
+        except compute.ConfigError as exc:
+            if exc.status == "template" or not os.path.lexists(compute.config_path()):
+                return False  # this host uses no run root
+            raise
+        for run_dir in observers.run_directories(config["run_root"], skip=self.seen):
+            try:
+                held = time.time() - (run_dir / "exit_code").stat().st_mtime < UNUSED_AFTER_SECONDS
+            except FileNotFoundError:
+                held = True
+            if held:
+                text = (run_dir / "meta.json").read_text(encoding="utf-8")
+                self.held.append(json.dumps(json.loads(text), ensure_ascii=False))
+            self.seen.add(run_dir.name)
+        # The whole path only: `<repo>-wt/a` is not named by `<repo>-wt/ab`.
+        named = re.compile(re.escape(str(target)) + r"""(?![^/\\\s"'`:;,=&|<>()\[\]{}])""")
+        return any(named.search(meta) for meta in self.held)
+
+
 class CleanupPass:
     """Stable observations for one check/apply call, never removal authority."""
 
-    def __init__(self, repo: Path, jobs: Path):
+    def __init__(self, repo: Path, jobs: Path, runs: RunRecords | None = None):
+        self.runs = runs or RunRecords()
         self.entries = worktree_entries(repo)
         if not self.entries:
             raise RuntimeError("git reported no registered worktrees")
@@ -818,11 +855,16 @@ def _has_cache_tag(directory: Path) -> bool:
         return False
 
 
+def _is_pyc_name(name: str) -> bool:
+    """*.pyc, or the `*.pyc.<number>` Python leaves when a write of one is cut off."""
+    return name.endswith(".pyc") or re.search(r"\.pyc\.[0-9]+\Z", name) is not None
+
+
 def _only_pyc_files(directory: Path) -> bool:
-    """One level only: every entry is a plain *.pyc file."""
+    """One level only: every entry is a plain bytecode file."""
     try:
         with os.scandir(directory) as entries:
-            return all(item.name.endswith(".pyc") and item.is_file(follow_symlinks=False)
+            return all(_is_pyc_name(item.name) and item.is_file(follow_symlinks=False)
                        for item in entries)
     except OSError:
         return False
@@ -845,7 +887,8 @@ def is_rebuildable_cache(path: str, target: Path) -> bool:
     worktree `target`. It is a cache when it, or a directory above it, is a
     tool cache folder holding CACHEDIR.TAG (a tool's own `.gitignore` of `*`
     makes git list the folder's contents instead of the folder), when it is a
-    `__pycache__/` of only *.pyc files, or when it is a single *.pyc file."""
+    `__pycache__/` of only bytecode files, or when it is a single *.pyc file
+    (or a cut-off write of one inside `__pycache__/`)."""
     parts = path.rstrip("/").split("/")
     is_dir = path.endswith("/")
     for depth in range(len(parts) if is_dir else len(parts) - 1):
@@ -853,7 +896,7 @@ def is_rebuildable_cache(path: str, target: Path) -> bool:
             return True
     if is_dir:
         return parts[-1] == PYCACHE_DIR and _only_pyc_files(target.joinpath(*parts))
-    return path.endswith(".pyc")
+    return path.endswith(".pyc") or (parts[-2:-1] == [PYCACHE_DIR] and _is_pyc_name(parts[-1]))
 
 
 def measure_ignored(target: Path, paths: list[str]) -> tuple[int, int, list[tuple[int, str]], bool]:
@@ -976,6 +1019,16 @@ def evaluate(
         verdict.reasons.append("process-scan-unavailable")
     if registry_duty(jobs, target, rows):
         verdict.reasons.append("retained-work")
+    runs = context.runs if context else RunRecords()
+
+    def check_runs():
+        try:  # the process scan below sees only this host
+            if runs.uses(target):
+                verdict.reasons.append("active-run")
+        except (OSError, RuntimeError, ValueError):
+            verdict.reasons.append("run-scan-unavailable")
+
+    check_runs()
     if verdict.reasons:
         return verdict
 
@@ -1150,6 +1203,7 @@ def evaluate(
             verdict.reasons.append("locked")
         if git_operation(target) != "none":
             verdict.reasons.append("git-operation-changed")
+        check_runs()  # a run started during the Git checks still keeps the folder
     verdict.eligible = not verdict.reasons
     return verdict
 
@@ -1280,6 +1334,171 @@ def registered_job_worktrees(jobs: Path, repo: Path, *, context: CleanupPass | N
     return found
 
 
+def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
+               integration_ref: str | None, repository_mode: str, apply: bool) -> tuple[int, Path | None]:
+    """Check one worktree and, with `apply`, remove it when eligible; prints the verdict.
+
+    Returns (failures, the primary checkout of the folder when it was removed)."""
+    try:
+        verdict = evaluate(target, jobs, integration_ref, repository_mode, context=context)
+    except (OSError, RuntimeError, ValueError) as e:
+        if isinstance(e, UnsettledObservation):
+            raise
+        print("status=blocked")
+        print(f"worktree={target}")
+        print("reasons=evidence-error")
+        print(f"detail={e}")
+        return 1, None
+
+    if not verdict.eligible:
+        emit(verdict, "blocked")
+        return 1, None
+    if not apply:
+        emit(verdict, "eligible")
+        return 0, None
+
+    try:
+        verdict = context.before_remove(target, jobs, integration_ref, repository_mode, verdict)
+        if not verdict.eligible:
+            emit(verdict, "blocked")
+            return 1, None
+        result = run(
+            ["git", "-C", str(verdict.primary), "worktree", "remove", str(target)],
+            check=False,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        if isinstance(exc, UnsettledObservation):
+            raise
+        verdict.reasons.append("fresh-evidence-or-remove-error")
+        emit(verdict, "blocked")
+        print(f"detail={exc}")
+        return 1, None
+    if result.returncode != 0:
+        verdict.reasons.append("remove-failed")
+        emit(verdict, "blocked")
+        if result.stderr.strip():
+            print(f"detail={result.stderr.strip()}")
+        return 1, None
+    # Successful removal is audited even if registry reconciliation fails.
+    failed = 0
+    reconciled = 0
+    reconciliation_error = None
+    try:
+        reconciled = reconcile_registry(jobs, target)
+    except (OSError, RuntimeError, ValueError) as exc:
+        reconciliation_error = str(exc)
+        failed = 1
+    record = {
+        "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "action": "removed",
+        "worktree": str(target),
+        "primary_worktree": str(verdict.primary),
+        "integration_ref": verdict.integration_ref,
+        "integration_upstream": verdict.upstream,
+        "integration_commit": verdict.integration_commit,
+        "repository_mode": verdict.repository_mode,
+        "head": verdict.head,
+        "branch": verdict.branch,
+        "branch_deleted": False,
+        "registry_reconciled": reconciled,
+        "artifact_harvest_required": False,
+    }
+    if reconciliation_error:
+        record["registry_reconciliation_error"] = reconciliation_error
+    append_audit(audit, record)
+    emit(verdict, "removed", reconciled)
+    print(f"audit_log={audit}")
+    return failed, verdict.primary
+
+
+def made_worktrees(jobs: Path) -> dict[Path, list[tuple[Path, Path]]]:
+    """{shared git directory: [(folder, its git directory)]} for the linked worktrees Hearting made:
+    a job in this host's registry, live or archived, names the folder, and it sits where Hearting
+    puts its worktrees, `<repository>-wt/<name>`."""
+    from dispatch_registry_archive import archived_rows
+    named = [(fields[3], metadata) for fields, metadata in registry_rows(jobs)]
+    for raw in archived_rows(jobs):
+        fields = raw.split("\t")
+        if len(fields) == 6:
+            named.append((fields[3], parse_registry_metadata(fields[5])))
+    found: dict[Path, list[tuple[Path, Path]]] = {}
+    seen = set()
+    for path, metadata in named:
+        target = lexical(path)
+        if target in seen or not metadata.get("attempt_id"):
+            continue
+        try:
+            validate_attempt_metadata(metadata)
+            link = (target / ".git").read_text(encoding="utf-8")
+        except (DispatchContractError, OSError, UnicodeError):
+            continue  # not a current attempt, not a linked worktree, or already gone
+        if not link.startswith("gitdir: "):
+            continue
+        gitdir = Path(os.path.normpath(target / link[len("gitdir: "):].strip()))
+        common = gitdir.parent.parent
+        primary = common.parent
+        if (gitdir.parent.name != "worktrees" or common.name != ".git"
+                or target.parent != primary.parent / f"{primary.name}-wt"):
+            continue
+        seen.add(target)
+        found.setdefault(common, []).append((target, gitdir))
+    return found
+
+
+def unused(target: Path, gitdir: Path, now: float) -> bool:
+    """Nothing changed the checkout for UNUSED_AFTER_SECONDS: neither its folder (an entry added or
+    removed) nor the HEAD and index git rewrites on a checkout, commit or reset. An edit that left no
+    such trace shows as `dirty` or `ignored-files` instead. Unreadable means in use."""
+    try:
+        changed = max(os.lstat(path).st_mtime for path in (target, gitdir / "HEAD", gitdir / "index"))
+    except OSError:
+        return False
+    return now - changed > UNUSED_AFTER_SECONDS
+
+
+def sweep(jobs: Path) -> None:
+    """The daily pass: remove, one at a time, the unused worktrees Hearting made that pass every
+    check `--apply` makes. Branches stay, and nothing is pruned: `git worktree remove` drops its own
+    registration, and a prune would also drop folders that this host merely cannot see."""
+    state = dispatch_state_root(jobs)
+    audit = state / "worktree-cleanup.jsonl"
+    with (state / "worktree-cleanup.sweep.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # the previous pass is still working
+        runs = RunRecords()
+        for found in made_worktrees(jobs).values():
+            context = main = None
+            for target, gitdir in found:
+                if not unused(target, gitdir, time.time()):
+                    continue
+                if context is None:
+                    try:
+                        context = CleanupPass(target, jobs, runs)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        if isinstance(exc, UnsettledObservation):
+                            raise
+                        continue
+                    heads = {entry.path: entry.head for entry in context.entries}
+                # Work not yet on main costs one fetch per repository, not a full check per folder.
+                try:
+                    if main is None:
+                        main = context.fetched("origin", context.default_branch("origin"))
+                    if context.graph("merge-base", "--is-ancestor", heads.get(target, ""), main).returncode:
+                        continue
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if isinstance(exc, UnsettledObservation):
+                        raise
+                    continue
+                # A pass can run for long: compare each folder with main as it is now.
+                context.remote_defaults.clear()
+                context.remote_commits.clear()
+                context.remote_urls.clear()
+                remove_one(target, context, jobs, audit, integration_ref=None,
+                           repository_mode="remote", apply=True)
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     action = p.add_mutually_exclusive_group()
@@ -1344,83 +1563,11 @@ def main(argv: list[str]) -> int:
         for index, target in enumerate(targets):
             if index:
                 print()
-            try:
-                verdict = evaluate(
-                    target, jobs, args.integration_ref, args.repository_mode, context=context
-                )
-            except (OSError, RuntimeError, ValueError) as e:
-                if isinstance(e, UnsettledObservation):
-                    raise
-                print("status=blocked")
-                print(f"worktree={target}")
-                print("reasons=evidence-error")
-                print(f"detail={e}")
-                blocked += 1
-                continue
-
-            if not verdict.eligible:
-                emit(verdict, "blocked")
-                blocked += 1
-                continue
-            if not apply:
-                emit(verdict, "eligible")
-                continue
-
-            try:
-                verdict = context.before_remove(target, jobs, args.integration_ref,
-                                                args.repository_mode, verdict)
-                if not verdict.eligible:
-                    emit(verdict, "blocked")
-                    blocked += 1
-                    continue
-                result = run(
-                    ["git", "-C", str(verdict.primary), "worktree", "remove", str(target)],
-                    check=False,
-                )
-            except (OSError, RuntimeError, ValueError) as exc:
-                if isinstance(exc, UnsettledObservation):
-                    raise
-                verdict.reasons.append("fresh-evidence-or-remove-error")
-                emit(verdict, "blocked")
-                print(f"detail={exc}")
-                blocked += 1
-                continue
-            if result.returncode != 0:
-                verdict.reasons.append("remove-failed")
-                emit(verdict, "blocked")
-                if result.stderr.strip():
-                    print(f"detail={result.stderr.strip()}")
-                blocked += 1
-                continue
-            removed_primaries.add(verdict.primary)
-            # Successful removal is audited even if registry reconciliation fails.
-            reconciled = 0
-            reconciliation_error = None
-            try:
-                reconciled = reconcile_registry(jobs, target)
-            except (OSError, RuntimeError, ValueError) as exc:
-                reconciliation_error = str(exc)
-                blocked += 1
-            record = {
-                "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "action": "removed",
-                "worktree": str(target),
-                "primary_worktree": str(verdict.primary),
-                "integration_ref": verdict.integration_ref,
-                "integration_upstream": verdict.upstream,
-                "integration_commit": verdict.integration_commit,
-                "repository_mode": verdict.repository_mode,
-                "head": verdict.head,
-                "branch": verdict.branch,
-                "branch_deleted": False,
-                "registry_reconciled": reconciled,
-                "artifact_harvest_required": False,
-            }
-            if reconciliation_error:
-                record["registry_reconciliation_error"] = reconciliation_error
-            append_audit(audit, record)
-            emit(verdict, "removed", reconciled)
-            print(f"audit_log={audit}")
+            failed, primary = remove_one(target, context, jobs, audit, integration_ref=args.integration_ref,
+                                         repository_mode=args.repository_mode, apply=apply)
+            blocked += failed
+            if primary is not None:
+                removed_primaries.add(primary)
 
     except UnsettledObservation as exc:
         unsettled = True
@@ -1447,4 +1594,15 @@ if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "_observe":
         OBSERVATION_TIMEOUT = float(sys.argv[2])
         raise SystemExit(observe_command(json.loads(sys.argv[3])))
+    if len(sys.argv) == 3 and sys.argv[1] == "_sweep":
+        # Private entry of the peer obligation runner: fork so that it reaps this child at once.
+        if os.fork():
+            os._exit(0)
+        with contextlib.suppress(OSError):
+            os.nice(10)
+        # An inherited repository override would point every check at another repository.
+        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+            os.environ.pop(name, None)
+        sweep(normalize(sys.argv[2]))
+        raise SystemExit(0)
     raise SystemExit(main(sys.argv))

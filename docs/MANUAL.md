@@ -60,6 +60,13 @@ repeat.
   including `research/`, `analysis_project/`, `documents/`, `spec/`, `plans/`,
   and `experiments/`. Code work separates the current blueprint in `spec/`
   from individual work cycles in `plans/<date>_<slug>/`.
+- **Seeing results in Cairn (optional):** run `hearting connect cairn` once on
+  the computer you sit at. It uses this computer's `cairn` command, or else the
+  registered server that has its own Cairn (`--server <name>` when several do),
+  and says "connected" only after a trial page was received and then listed
+  there. `hearting disconnect cairn` stops the hand-overs; the setting stays in
+  `cairn-register.json.off`, and Cairn and its data are left as they are.
+  Hearting works the same without Cairn.
 - **Follow-up changes:** in a spec-backed project, first inspect the existing
   artifacts and check spec drift, then route implementation through
   `autopilot-code` instead of applying an ungrounded edit.

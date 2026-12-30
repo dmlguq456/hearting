@@ -1344,35 +1344,38 @@ A legacy hash collision is diagnostic
    - **Fleet owner-lineage projection under SD-97:** Fleet projects the same verified current owner generation; two real successors or unverifiable lineage stay the typed `multiple-owner-routes` ambiguity, and timestamp ordering or "latest route" heuristics are forbidden. Display-parent resolution consumes the exact managed-session binding before classifying a missing visible thread as orphan; the collector owns that decision and rendering consumes it without changing completion delivery identity.
    - **Declared runtime requirements and lifecycle evidence under SD-97:** a node may declare only registry-known `runtime_requirements`; `loopback-listen` means localhost bind and connect with outbound network and broad Unix sockets denied. Sealed lab HTML verification and the `code-execute`/`code-test` stages derive that same scope without resealing old routes; Codex adds only the localhost table to the stage's current approved profile. Review source stays read-only; canonical verdicts and required spec-read markers remain writable before optional sinks. Use the existing headless shell without broad Unix-socket access. A runtime that cannot realize it refuses a declared or lab requirement as `loopback-only-unsupported`, while a code stage proceeds with network off and records the unmet fact in its effective grant; Claude and OpenCode are not recorded as enforcing it.
    - On Linux, standalone Codex `qa/test` and `qa/code-review` add private TCP loopback to their existing profile. See [unit verification](../capabilities/unit.md#local-verification).
-3. **Merge and cleanup belong to main or the orchestrator:** merge only after an explicit user signal or while harvesting a background job that main dispatched. Do not self-merge the current turn's substantive branch; finish with the branch and a concise report while preserving main unless the user has already authorized integration. Review `git diff main...<branch>`, skip regressions or duplicated work, resolve conflicts by interpreting both intents rather than choosing a side automatically, stop when ambiguity would revert an established result, and verify the integrated build. “Merge everything” means merge all valid work selectively, not blindly accept every diff.
-   - After merge, integrated verification, and a successful push of the
-     integration ref, main automatically runs
-     `utilities/worktree-cleanup.py --check --worktree <path>` and then the
-     same command with `--apply` when eligible. The state machine blocks the
-     primary worktree, dirty/untracked state, ignored files other than
-     rebuildable caches, Git operations, locks, unmerged
-     HEADs absent from a freshly fetched remote default branch, local
-     integration commits not present in that remote tip, a worktree whose
-     owner cannot be established, and active exact job
-     PIDs or process cwd. A local integration branch may be behind the remote
-     tip; cleanup does not require switching to or updating that branch. If
-     remote evidence cannot be refreshed, cleanup blocks instead of trusting a
-     cached remote-tracking ref. It never uses `--force`, and the branch is
-     retained as a rollback point.
+3. **Merge belongs to main or the orchestrator, cleanup to the runtime:** merge only after an explicit user signal or while harvesting a background job that main dispatched. Do not self-merge the current turn's substantive branch; finish with the branch and a concise report while preserving main unless the user has already authorized integration. Review `git diff main...<branch>`, skip regressions or duplicated work, resolve conflicts by interpreting both intents rather than choosing a side automatically, stop when ambiguity would revert an established result, and verify the integrated build. “Merge everything” means merge all valid work selectively, not blindly accept every diff.
+   - **Worktrees are removed without anyone remembering to.** Once a day the
+     peer obligation runner's maintenance pass removes, one at a time and in
+     its own low-priority process, the worktrees Hearting made that nothing has
+     changed for three days and that pass the checks below. Hearting made it
+     when a job in this host's dispatch registry, live or archived, names the
+     folder and it is `<repo>-wt/<name>`; each host looks only at its own.
+     A folder that a running experiment uses, on any server, stays. Branches,
+     PRs and reports stay.
+   - The same checks serve one folder on request
+     (`utilities/worktree-cleanup.py --check|--apply --worktree <path>`). They
+     block the primary worktree, dirty/untracked state, ignored files other than
+     rebuildable caches, Git operations, locks, HEADs absent from a freshly
+     fetched remote default branch, local integration commits not present in
+     that remote tip (a local branch merely behind it is fine), a worktree whose
+     owner cannot be established, active exact job PIDs or process cwd, and a
+     folder named by the `meta.json` of a run on the `compute-hosts` run root
+     that is unfinished or ended less than three days ago (an unreadable run
+     root blocks too). Unreadable remote evidence blocks. Removal never uses `--force`.
      Explicit local integration refs are checked for target inclusion and a
      freshly fetched configured upstream; explicit remote refs use their
-     freshly fetched remote branch directly.
-     A repository with no remote may instead pass the explicit
-     `--repository-mode local-only`; this checks the selected local integration
-     ref without remote evidence and records `integration_upstream=local-only`.
-     It does not infer local-only from a missing upstream and does not weaken
-     clean, merged, inactive-process, lock, or Git-operation gates.
+     freshly fetched remote branch directly. A repository with no remote may
+     pass `--repository-mode local-only`, which checks the selected local
+     integration ref only, records `integration_upstream=local-only`, weakens no
+     other gate, and is not inferred, so the daily pass leaves such folders.
    - `git worktree remove` deletes ignored files with the folder, so the clean
      check also reads them (`status --ignored=matching`, which counts a wholly
      ignored folder as one entry). Only a short fixed list of rebuildable caches
      does not count, and each is recognised by what it holds: a `__pycache__/`
-     whose entries (one level down) are all plain `*.pyc` files, a single
-     `*.pyc`, and `.pytest_cache/`, `.mypy_cache/` or `.ruff_cache/` carrying the
+     whose entries (one level down) are all plain `*.pyc` files (or the
+     `*.pyc.<number>` a cut-off write leaves), a single `*.pyc`, and
+     `.pytest_cache/`, `.mypy_cache/` or `.ruff_cache/` carrying the
      `CACHEDIR.TAG` those tools write (the tool's own `.gitignore` of `*` makes
      git list the folder's contents, so an entry under such a folder counts too);
      names that can hold results (`build/`, `dist/`, `node_modules/`, `.venv/`,

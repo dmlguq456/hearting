@@ -4411,6 +4411,52 @@ class CompletionWatchTest(unittest.TestCase):
             self.root / "artifacts", "here-1")
         self.assertEqual(record["status"], "finished")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
+    def test_a_training_launched_without_a_folder_is_found_by_the_curve_file_it_holds_open(self):
+        """12-30: a 70-hour training that declared no folder was missing from every list of experiments."""
+        module = load_module()
+        import resource_progress
+        patched = mock.patch.object(module, "load_config", return_value={
+            "run_root": self.root / "runs", "hosts": {"here": {"ssh_host": module.LOCAL}}})
+        patched.start()
+        self.addCleanup(patched.stop)
+        def training(name, run_id="here-1"):
+            events = self.root / name / "tensorboard" / "events.out.tfevents.1.here"
+            events.parent.mkdir(parents=True)
+            child = subprocess.Popen([sys.executable, "-c", "import sys; f = open(sys.argv[1], 'w'); print(flush=True); sys.stdin.read()",
+                                      str(events)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     env={**os.environ, "HEARTING_COMPUTE_RUN_ID": run_id})
+            self.addCleanup(child.wait)
+            self.addCleanup(child.stdin.close)
+            self.addCleanup(child.stdout.close)
+            child.stdout.readline()
+        folder = str(self.root / "curves")
+        training("another-run", run_id="here-10")
+        self.meta.update(gpus="0", output_dir=None)
+        self.assertIsNone(module._open_curve_folder(self.meta))
+        training("curves")
+        self.assertEqual(module._open_curve_folder(self.meta), folder)
+        self.assertIsNone(module._open_curve_folder({**self.meta, "output_dir": "/declared"}))     # what it says wins
+        self.assertIsNone(module._open_curve_folder({**self.meta, "gpus": None}))
+
+        self.meta["started_at"] = "1970-01-01T00:00:00+00:00"
+        (self.run_dir / "meta.json").write_text(json.dumps(self.meta))
+        before, clock, seen = (self.run_dir / "meta.json").read_bytes(), [0.0], []
+        def sleep(_seconds):
+            clock[0] += module.CURVE_LOOK_SECONDS
+            seen.append(resource_progress.read_public_run_record(self.root / "artifacts", "here-1")["output_dir"])
+            (self.run_dir / "exit_code").write_text("0\n")
+        state = self.root / "runtime" / "observation.json"
+        state.parent.mkdir()
+        with mock.patch.object(resource_progress, "_observation_state_path", return_value=state), \
+                mock.patch("session_notice.notify", return_value={"state": "pending"}):
+            module.cmd_watch_run(SimpleNamespace(run_dir=str(self.run_dir)), sleep=sleep, now=lambda: clock[0])
+        record = resource_progress.read_public_run_record(self.root / "artifacts", "here-1")
+        self.assertEqual((seen, record["output_dir"], record["status"]), ([folder], folder, "finished"))
+        self.assertEqual((self.run_dir / "meta.json").read_bytes(), before)      # completion receipts bind its hash
+        training("second")
+        self.assertIsNone(module._open_curve_folder(self.meta))                  # two folders: not one answer
+
     def test_rootless_compute_observation_uses_exact_admission_and_shared_summary(self):
         module = load_module()
         import hashlib
