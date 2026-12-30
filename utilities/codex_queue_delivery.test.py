@@ -324,32 +324,48 @@ class QueueDeliveryTest(unittest.TestCase):
         rpc.assert_called_once()
         self.assertEqual(rpc.call_args.kwargs["timeout"], 0.5)
 
-    def test_read_exact_turn_confirms_native_turn_id_from_thread_history(self):
+    @contextlib.contextmanager
+    def _long_thread(self, turns):
+        """A thread as Codex answers for it: what all its turns hold does not fit one message."""
+        def rpc(_path, method, params, *, timeout, session=None):
+            self.assertEqual((method, params["threadId"], params["sortDirection"]), ("thread/turns/list", THREAD, "desc"))
+            asked.append((params["itemsView"], params["limit"]))
+            at = int(params.get("cursor") or 0)
+            page = turns[at:at + params["limit"]]
+            if params["itemsView"] == "full" and (len(page) > 1 or page and page[0].get("large")):
+                raise QUEUE.QueueDeliveryError("queue-websocket-message-oversized")
+            if params["itemsView"] == "notLoaded":
+                page = [{**turn, "items": []} for turn in page]
+            following = at + params["limit"]
+            return {"data": page, "nextCursor": str(following) if following < len(turns) else None}
+        asked = []
+        with mock.patch.object(QUEUE, "_rpc", side_effect=rpc):
+            yield asked
+
+    def test_a_turn_of_a_long_conversation_is_read_by_its_status_alone(self):
+        turns = [{"id": "turn-%d" % n, "status": "completed", "items": [{"type": "reasoning"}]} for n in range(250)]
+        with self._long_thread(turns) as asked:
+            self.assertEqual(QUEUE.read_exact_turn(SOCKET, THREAD, "turn-140"),
+                             {"id": "turn-140", "status": "completed", "items": None})
+            self.assertIsNone(QUEUE.read_exact_turn(SOCKET, THREAD, "message-id-alias"))
+        self.assertEqual({view for view, _limit in asked}, {"notLoaded"})
+
+    def test_an_interrupted_turn_brings_what_it_was_asked(self):
         items = [{"id": "item-user-exact", "type": "userMessage",
                   "content": [{"type": "text", "text": "original requested task"}]}]
-        turn = {"id": "turn-native-exact", "status": "inProgress", "items": items}
-        with mock.patch.object(QUEUE, "_rpc", side_effect=[{"data": [turn]}, {"data": [turn]}]) as rpc:
-            self.assertEqual(QUEUE.read_exact_turn(SOCKET, THREAD, "turn-native-exact"),
-                             {"id": "turn-native-exact", "status": "inProgress", "items": items})
-            self.assertIsNone(QUEUE.read_exact_turn(SOCKET, THREAD, "message-id-alias"))
-        self.assertEqual(rpc.call_args_list[0].args[1], "thread/turns/list")
-        self.assertEqual(rpc.call_args_list[0].args[2]["threadId"], THREAD)
-        self.assertEqual(rpc.call_args_list[0].args[2]["itemsView"], "full")
+        for at in (0, 3, 100, 130):
+            with self.subTest(at=at):
+                turns = [{"id": "turn-%d" % n, "status": "completed", "items": []} for n in range(150)]
+                turns[at] = {"id": "turn-cut", "status": "interrupted", "items": items}
+                with self._long_thread(turns) as asked:
+                    self.assertEqual(QUEUE.read_exact_turn(SOCKET, THREAD, "turn-cut"),
+                                     {"id": "turn-cut", "status": "interrupted", "items": items})
+                self.assertEqual([one for one in asked if one[0] == "full"], [("full", 1)])
 
-    def test_read_exact_turn_accepts_codex_0163_full_view_with_empty_items(self):
-        # Shape copied from the recorded first-turn-before-crash.json replay
-        # fixture for Codex 0.163; the native hook later observes interruption.
-        turn = {
-            "completedAt": None, "durationMs": None, "error": None,
-            "id": "turn-empty-native", "items": [], "itemsView": "full",
-            "rootTurnId": "turn-empty-native", "startedAt": 1792389273,
-            "status": "inProgress",
-        }
-        with mock.patch.object(QUEUE, "_rpc", return_value={"data": [turn]}) as rpc:
-            observed = QUEUE.read_exact_turn(SOCKET, THREAD, "turn-empty-native")
-        self.assertEqual(observed, {
-            "id": "turn-empty-native", "status": "inProgress", "items": []})
-        self.assertEqual(rpc.call_args.args[2]["itemsView"], "full")
+    def test_an_interrupted_turn_too_large_to_read_is_still_known_as_interrupted(self):
+        with self._long_thread([{"id": "turn-cut", "status": "interrupted", "items": [{}], "large": True}]):
+            self.assertEqual(QUEUE.read_exact_turn(SOCKET, THREAD, "turn-cut"),
+                             {"id": "turn-cut", "status": "interrupted", "items": None})
 
     def test_rpc_server_request_id_collision_is_not_mistaken_for_a_reply(self):
         client = QUEUE._WebSocket.__new__(QUEUE._WebSocket)
@@ -574,7 +590,7 @@ class QueueHistoryBoundTest(unittest.TestCase):
              mock.patch.object(QUEUE, "_rpc", return_value={"data": [], "nextCursor": "older"}) as rpc:
             self.assertIsNone(QUEUE.find_turn_by_client_message_id(SOCKET, THREAD, CLIENT_ID))
         self.assertEqual(rpc.call_count, 2)
-        self.assertTrue(all(c.args[2]["itemsView"] == "full" for c in rpc.call_args_list))
+        self.assertTrue(all(c.args[2]["itemsView"] == "summary" for c in rpc.call_args_list))
 
 
 class PeerQueuePolicy(unittest.TestCase):

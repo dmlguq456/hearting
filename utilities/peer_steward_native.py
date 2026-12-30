@@ -157,6 +157,18 @@ def native_lifetime(harness, session_id, *, pid=None, pid_start=None, pid_namesp
         return "unknown"
 
 
+def _turn_stopped(sid, turn_id):
+    """Whether this Codex conversation says that somebody stopped the turn; a service that went down says nothing.
+    It raises when it cannot be read: that is no word that nobody did."""
+    import session_resume
+    import tidy_transcripts
+    rows = session_resume._tail(tidy_transcripts.locate_transcript("codex", sid), sid)
+    if rows is None:
+        raise RuntimeError("codex-transcript-unreadable")
+    return any(row.get("type") == "event_msg" and row["payload"].get("type") == "turn_aborted"
+               and row["payload"].get("turn_id") == turn_id for row in rows)
+
+
 def _resume_native_receiving_turn(duty, store, row, record, recipient_sid, storage_recipient):
     """Settle or resume one ACKed Codex hook turn through the existing queue."""
     from dispatch_completion_join import current_attempt_row
@@ -172,8 +184,8 @@ def _resume_native_receiving_turn(duty, store, row, record, recipient_sid, stora
                      observation={**observation, "reason": "native-receiving-turn-binding-unknown"})
         return True
     delivery_id = row.metadata.get("delivery_id", "")
-    if (binding.get("thread_id") != recipient_sid
-            or binding.get("recipient_sid") != recipient_sid
+    thread = binding.get("thread_id")   # the one that received it, whoever holds its seat now
+    if (not thread or binding.get("recipient_sid") != thread
             or binding.get("storage_recipient") != storage_recipient
             or binding.get("delivery_id") != delivery_id
             or binding.get("receipt_digest") != row.metadata.get("delivery_receipt_digest")
@@ -208,19 +220,19 @@ def _resume_native_receiving_turn(duty, store, row, record, recipient_sid, stora
         turn_id = source_turn_id
         try:
             source_turn = codex_queue_delivery.read_exact_turn(
-                endpoint, recipient_sid, source_turn_id, timeout=5.0)
+                endpoint, thread, source_turn_id, timeout=5.0)
         except codex_queue_delivery.QueueDeliveryError:
             source_turn = None
         current_turn = source_turn
         continuation_id = observation.get("continuation_id")
         if continuation_id:
             continuation = codex_queue_delivery.find_turn_by_client_message_id(
-                endpoint, recipient_sid, continuation_id, timeout=5.0)
+                endpoint, thread, continuation_id, timeout=5.0)
             if continuation is not None:
                 current_turn = continuation
                 turn_id = continuation.get("id")
             elif any(item.get("clientUserMessageId") == continuation_id for item in
-                     codex_queue_delivery.list_queue(endpoint, recipient_sid, timeout=5.0)):
+                     codex_queue_delivery.list_queue(endpoint, thread, timeout=5.0)):
                 store.update(duty["id"], state="pending", delivery="native-continuation-accepted",
                              observation={**observation, "reason": "native-continuation-still-queued"})
                 return True
@@ -243,10 +255,17 @@ def _resume_native_receiving_turn(duty, store, row, record, recipient_sid, stora
                          observation={**observation, "reason": "native-receiving-turn-status-unknown",
                                       "receiving_turn_status": status})
             return True
-        latest = codex_queue_delivery._latest_turn(endpoint, recipient_sid, timeout=5.0)
-        if not isinstance(latest, dict) or latest.get("id") != turn_id:
-            store.update(duty["id"], state="unknown", delivery="pending",
-                         observation={**observation, "reason": "native-receiving-turn-no-longer-current"})
+        # Its text is in that conversation: one that went on has it, one whose seat went on passed it over,
+        # and a turn that was stopped is not started again.
+        latest = codex_queue_delivery._latest_turn(endpoint, thread, timeout=5.0)
+        if latest is None:
+            raise codex_queue_delivery.QueueDeliveryError("queue-turn-history-changed")
+        over = ("native-receiving-seat-went-on" if thread != recipient_sid else
+                "native-receiving-turn-no-longer-current" if latest.get("id") != turn_id else
+                "native-receiving-turn-stopped" if _turn_stopped(thread, turn_id) else "")
+        if over:
+            store.update(duty["id"], state="complete", delivery="accepted",
+                         observation={**observation, "reason": over, "receiving_turn_status": status})
             return True
         try:
             source_messages = _native_user_message_sources(source_turn)
@@ -349,6 +368,7 @@ def _resume_native_receiving_turn(duty, store, row, record, recipient_sid, stora
                     or fresh_receiving_turn.get("status") != "interrupted"
                     or fresh_receiving_turn.get("id") != turn_id
                     or not isinstance(newest, dict) or newest.get("id") != turn_id
+                    or _turn_stopped(thread, turn_id)
                     or not latest_record or latest_record.get("state") != "acked"
                     or pending.received_ack_identity(latest_record, storage_recipient, delivery_id)
                         != ack_identity):
