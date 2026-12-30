@@ -139,6 +139,26 @@ class ResumeFactsTest(_ResumeFixture):
                 path=self.transcript(sid,before+opened+[said('assistant',4)])
                 self.assertEqual(resume.native_state('codex',sid,path,resumed_at=now),'activity-after-resume')
 
+    def test_a_cut_codex_turn_is_told_when_its_window_opens(self):
+        import session_resume as resume
+        event=lambda kind: {'type':'event_msg','payload':{'type':kind}}
+        ran={'type':'response_item','payload':{'type':'function_call_output','call_id':'c1'}}
+        for name,rows,status,expected in (('cut',[event('task_started'),ran],'interrupted',1),
+                                          ('cut-long',[ran],'interrupted',1),
+                                          ('still-running',[event('task_started'),ran],'inProgress',0),
+                                          ('person-stopped',[event('task_started'),event('turn_aborted')],'interrupted',0),
+                                          ('rested',[event('task_started'),event('task_complete')],'completed',0)):
+            with self.subTest(name):
+                sid='codex-open-'+name; path=self.transcript(sid,rows); count=self.notices.call_count
+                with mock.patch('codex_queue_delivery._latest_turn_status',return_value=status), \
+                     mock.patch('tidy_transcripts.locate_transcript',return_value=Path(path)):
+                    for _ in range(2):   # the same opening twice
+                        resume.codex_reopened(sid,{'pid':4242,'start':'7'},Path('/none'),cwd=str(self.cwd))
+                    self.assertEqual(self.notices.call_count-count,expected)
+                    st.run_hook('codex','start',sid,source='resume',transcript=path,cwd=str(self.cwd),render_context=False)
+                    if name!='person-stopped':
+                        self.assertLessEqual(self.notices.call_count-count,max(expected,int(name=='still-running')))
+
     def test_opencode_uses_existing_exact_native_observation(self):
         import session_resume as resume
         for message,expected in [({'type':'assistant','completed':123},'completed'),
