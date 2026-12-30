@@ -1675,9 +1675,16 @@ class UnconfirmedStartTest(unittest.TestCase):
         self.assertIn("already finished", guidance["stop_instruction"])
         self.assertIn("close --route", guidance["close_command"])
         self.assertIn("Stopped by the user after the start notice.", guidance["close_command"])
+        self.assertIn(" --stop-resources ", guidance["close_command"])   # "stop" ends a run it launched too
         self.assertEqual(WI.read_original(self.route), "Read settings from YAML, please.")
         self.assertEqual(WI.read_start_notice(self.route)["intent"], "add a settings reader")
         self.assertEqual(self.observe(), ("", {}))
+
+    def test_a_framed_start_keeps_the_plain_stop_that_a_later_start_can_undo(self):
+        with mock.patch("route_plan.is_framed_route", return_value=True):
+            _line, guidance = self.observe()
+        self.assertIn("close --route", guidance["close_command"])
+        self.assertNotIn("--stop-resources", guidance["close_command"])
 
     def test_exact_korean_notice_when_the_launched_folder_is_the_project(self):
         import owner_write_advisory

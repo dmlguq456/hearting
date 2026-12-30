@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -3294,8 +3295,32 @@ class ParentCloseTest(unittest.TestCase):
                     self.assertEqual(gpu.poll() is None, not stop)
                     self.assertIsNone(unrelated.poll())
                     self.assertEqual(result["resources"][0]["preserved"], not stop)
+                    if stop:
+                        self.assertNotIn("still_running", result)
+                    else:
+                        # What it kept is named with the command that ends it, and that command does.
+                        [left] = result["still_running"]
+                        self.assertEqual(left["run_id"], "fixture-run")
+                        subprocess.run(shlex.split(left["stop_command"]), check=True, timeout=30,
+                                       capture_output=True)
+                        self.assertIsNotNone(gpu.wait(timeout=10))
                 finally:
                     child.doCleanups()
+
+    def test_the_close_command_says_in_words_that_a_detached_run_goes_on(self):
+        owner, run = self.process("att-owner"), self.process("att-owner")
+        self.row("att-owner", process=owner)
+        self.resource(run)
+        done = subprocess.run([sys.executable, str(HERE / "capability-route.py"), "close", "--route", str(self.path)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("still_running=fixture-run: closing kept this detached run going. To end it too: ", done.stderr)
+        self.assertIn("resource-runner.py", done.stderr)
+        self.assertIsNone(run.poll())
+        # A handoff keeps its runs for the successor: nothing says to end them.
+        value = {"summary": "owner-pin-handoff", "resources": [{"kind": "resource", "run_id": "r", "registry": "/r"}]}
+        kept = {"resources": [{"kind": "resource", "run_id": "r", "preserved": True, "state": "working"}]}
+        self.assertEqual(CLOSE._with_running_left(value, kept), kept)
 
     def test_parent_completion_cancel_is_delivered_without_failure_prompt(self):
         owner = self.process("att-owner")

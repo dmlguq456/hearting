@@ -2096,10 +2096,13 @@ as the runtime join and reconcile, preserving their committed result,
 completion marker, and delivery evidence.
 
 Resource runs are preserved by default, including when they share an agent
-process group. Close returns their exact IDs and states; the existing resource
+process group. Close returns their exact IDs and states, and names for each one
+still going the existing command that ends it; the existing resource
 supervisor records their results without starting successors on the cancelled
 route. The single optional `--stop-resources` flag uses existing resource/compute
-stop only for runs exactly bound to this route. Other routes and shared GPU
+stop only for runs exactly bound to this route. The stop command of an
+unconfirmed start carries it: the person's "stop" there means everything that
+start set going. Other routes and shared GPU
 processes are never targets. Close neither deletes nor moves artifacts, and
 later user deletion of artifacts cannot reopen cancellation or prevent replay.
 There is no artifact protection mechanism, required reason, new command or
