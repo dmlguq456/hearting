@@ -35,6 +35,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import dataclasses
+import fcntl
 import glob
 import hashlib
 import importlib.util
@@ -70,6 +71,7 @@ SPARE_KB = 1 << 20   # what stays free there beside the conversations
 
 _STEWARD = [sys.executable, str(_HERE / "peer-steward.py")]
 _BEHIND = [sys.executable, str(Path(__file__).resolve())]
+_HELD = []  # in the process left behind: the locks that say it is the one for these conversations (`_leave_behind`)
 _WHOSE = re.compile(r"_(SESSION|THREAD|PANE|TAB)_ID$|^TMUX_PANE$")  # what says of a process which window it belongs to
 # Where each harness keeps a conversation, below the home folder. `%s` is its session id.
 _KEPT = (
@@ -435,13 +437,14 @@ def _staying(window, server, t):
 
 
 def _beside(line, below):
-    """What else runs in the shell of this very command (``line``: from the command up to that shell), less what only
-    reads what the command prints (``| tail``): that ends with it."""
+    """What else runs in the shell of this very command (``line``: from the command up to that shell, which may have
+    become the command by ``exec``), less what only reads what the command prints (``| tail``): that ends with it."""
     def pipe(pid, end):
         link = process_row._linux_link(pid, "fd/%d" % end) or ""
         return {link} if link.startswith("pipe:") else set()
 
-    beside = [pid for above in line[1:] for pid in below.get(above, ()) if pid not in line]
+    beside = [pid for above in line for pid in below.get(above, ()) if pid not in line
+              and (process_row.row(pid) or {"state": "Z"})["state"] != "Z"]  # (the look's own `ps` has ended by now)
     printed = pipe(line[0], 1) | pipe(line[0], 2)
     while readers := [pid for pid in beside if pipe(pid, 0) & printed]:
         printed = printed.union(*(pipe(pid, 1) for pid in readers))
@@ -457,19 +460,21 @@ def _programs(window):
     peer_address._tools_path()
     from fleet.collectors import procscan
     tree = procscan.proc_tree()
-    below = procscan.children_index(tree)
+    below, line = procscan.children_index(tree), [os.getpid()]
+    while line[-1] in tree:
+        line.append(tree[line[-1]][0])
     if window.harness == "claude":
         own = [pid for row in peer_address.native_sessions() if (row["harness"], row["sid"]) == ("claude", window.sid)
-               for pid in below.get(row["pid"], ()) if any("/shell-snapshots/" in word for word in procscan._read_argv(pid) or ())]
+               for pid in below.get(row["pid"], ())
+               if pid in line or any("/shell-snapshots/" in word for word in procscan._read_argv(pid) or ())]
     else:  # the shared service runs the commands of every window; each command knows its conversation
         own = [pid for pid, (parent, _age, comm) in tree.items()
                if parent in tree and tree[parent][2].startswith("codex") and not procscan._exec_is_helper(pid, comm)
                and procscan.read_environ(pid).get("CODEX_THREAD_ID") == window.sid]
-    names, line = [], [os.getpid()]
-    while line[-1] in tree and line[-1] not in own:
-        line.append(tree[line[-1]][0])
-    if line[-1] in own:
-        own = [pid for pid in own if pid != line[-1]] + _beside(line, below)
+    names = []
+    for shell in set(own).intersection(line):
+        own.remove(shell)
+        own += _beside(line[:line.index(shell) + 1], below)
     for pid in own:
         age = tree[pid][1]
         while below.get(pid):
@@ -480,23 +485,45 @@ def _programs(window):
     return ", ".join(names)
 
 
-def _on_their_way(steward, rows):
-    """How many of these messages somebody here still has to bring: an open duty names each. Nobody brings the others.
+def _open_duties(store):
+    """The duties that are open, by their index where it is current, else by reading every one.
 
-    The duties are only read, record by record: ``ObligationStore.list`` mends its index on the way."""
-    duties, waiting = steward.peer_obligations.ObligationStore(), {row["ref"] for row in rows}
-    known = {name for row in rows for name in ("message-" + row["ref"], *(row.get("refs") or ()))}
-    if rows:
-        with contextlib.suppress(OSError):
-            known.update(name for name in os.listdir(duties.root / "active") if not name.startswith("."))
-    named = set()
-    for name in known:
-        with contextlib.suppress(OSError, ValueError):  # (not every ref of a message is a duty)
-            duty = duties.get(name) or {"state": "complete"}
-            if duty["state"] not in ("complete", "cancelled"):
-                named.update(said.get(key) for said in (duty["intent"], duty.get("observation") or {})
-                             for key in ("ref", "transfer_ref"))
-    return len(waiting & named)
+    (``ObligationStore.list`` mends the index on the way, and a dry run changes nothing.)"""
+    root = store._obligations_fd()
+    if root is None:
+        return
+    with contextlib.ExitStack() as opened:
+        opened.callback(os.close, root)
+        index = store._active_directory_fd(root)
+        names = [".rebuild"]
+        if index is not None:
+            opened.callback(os.close, index)
+            names = os.listdir(index)
+        if (".rebuild" in names or any(name.startswith(".pending-") for name in names)
+                or store._read_active_generation(index) != store._root_generation(root)):
+            yield from store._read_active_without_index(root).values()
+            return
+        for name in names:
+            with contextlib.suppress(ValueError):
+                if not name.startswith(".") and (duty := store.get(name)):
+                    yield duty
+
+
+def _letters(steward, window):
+    """How many messages somebody here still has to bring to this session: an open duty names each. Nobody brings the
+    others. This only reads: a list of the session's messages would write its index."""
+    from peer_read_context import PeerReadContext
+    message, store = steward.peer_message, steward.peer_obligations.ObligationStore()
+    me, look, count = {"harness": window.harness, "session_id": window.sid}, PeerReadContext(one_lineage_look=True), 0
+    named = {said.get(key) for duty in _open_duties(store) if duty["state"] not in ("complete", "cancelled")
+             for said in (duty["intent"], duty.get("observation") or {}) for key in ("ref", "transfer_ref")}
+    for ref in named - {None}:
+        with contextlib.suppress(OSError, ValueError):  # one that cannot be read is on no list either
+            row = message._read_pending(ref, roots=[store.state_root], state_root=store.state_root)
+            count += bool(row and row["state"] != "received" and message._same_transfer_session(
+                message.pending_delivery_recipient(row, read_context=look, asker=me), me)
+                and not message._delivery_settled(row, read_context=look))
+    return count
 
 
 def _busy(steward, window, t):
@@ -509,8 +536,7 @@ def _busy(steward, window, t):
         yield t("session_move.no.work", work=", ".join(sorted({route or attempt for attempt, route, _why in work})))
     elif waits:
         yield t("session_move.no.busy", reason=waits)
-    me = {"harness": window.harness, "session_id": window.sid}
-    letters = _on_their_way(steward, list(steward.peer_message._pending_rows(recipient=me)))
+    letters = _letters(steward, window)
     if letters:
         yield t("session_move.no.letters", count=letters)
 
@@ -659,6 +685,7 @@ def _close(steward, window, server, now):
 
 def _let_go(window, server, number):
     """Take the real name off, once no process has the session or holds the file."""
+    _free()  # (nobody can ask for these any more: their windows are closed)
     if window.file != window.base:
         _must(_run(None, _codex("archive", window.sid)))
         window.file = window.base
@@ -906,36 +933,35 @@ def move(targets, server, dry_run=False):
         return 130
 
 
-def _waiting(addresses):
-    """The processes left behind here for any of these conversations, the one that was first in front."""
-    found, home = [], os.path.realpath(Path.home())
-    for pid in process_row.pids() or ():
-        words = {word.decode("utf-8", "replace") for word in process_row.argv(pid) or ()}
-        if "--behind" in words and words & set(addresses) and process_row.cwd(pid) == home:
-            if row := process_row.row(pid):
-                found.append((int(row["start"]), pid))
-    return [pid for _start, pid in sorted(found)]
-
-
 def _leave_behind(windows, server, say, t):
     """Leave one process that moves these conversations once the window that asked has ended its answer.
 
-    It is no part of that window: neither its parent nor its environment says so. No file says that it is there; the
-    next command, for any of the same conversations, sees the process itself."""
-    addresses = [window.address for window in sorted(windows, key=lambda window: not window.asks)]
-    if _waiting(addresses):
-        say(t("session_move.waiting"))
-        return 1
-    try:
-        peer_servers.end_with_test(subprocess.Popen(
-            [*_BEHIND, "--behind", server, *addresses], cwd=Path.home(), start_new_session=True,
-            env={name: value for name, value in os.environ.items() if not _WHOSE.search(name)},
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-    except OSError as stop:
-        say("\n  ".join([t("session_move.refused"), str(stop)]))
-        return 1
+    It is no part of that window: neither its parent nor its environment says so. It takes over a lock on the file of
+    each conversation, so there is one such process for each; the kernel ends the lock with it."""
+    windows = sorted(windows, key=lambda window: not window.asks)
+    with contextlib.ExitStack() as opened:
+        try:
+            files = [opened.enter_context(open(Path.home() / window.file, "rb+")) for window in windows]
+            for file in files:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            peer_servers.end_with_test(subprocess.Popen(
+                [*_BEHIND, server, ",".join(str(file.fileno()) for file in files), *(window.address for window in windows)],
+                env={name: value for name, value in os.environ.items() if not _WHOSE.search(name)}, cwd=Path.home(),
+                pass_fds=[file.fileno() for file in files], start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        except BlockingIOError:
+            say(t("session_move.waiting"))
+            return 1
+        except OSError as stop:
+            say("\n  ".join([t("session_move.refused"), str(stop)]))
+            return 1
     say(t("session_move.later", server=server, minutes=ANSWER_SECONDS // 60))
     return 0
+
+
+def _free():
+    while _HELD:
+        os.close(_HELD.pop())
 
 
 def _kept(steward, addresses, server, t):
@@ -956,21 +982,22 @@ def _kept(steward, addresses, server, t):
     return ""
 
 
-def _behind(server, *addresses):
+def _behind(server, held, *addresses):
     """The process ``_leave_behind`` left: wait, move them, and tell the window that asked (the first) if it did not."""
-    if _waiting(addresses)[:1] != [os.getpid()]:
-        return 0  # two commands at the same moment: the first process does it
-    t, said, code = ui_text.translator(), [], 1
+    _HELD[:] = map(int, filter(None, held.split(",")))
+    t, said, code, why = ui_text.translator(), [], 1, ""
     try:
         steward, end = _load_steward(), time.monotonic() + ANSWER_SECONDS
         while (kept := _kept(steward, addresses, server, t)) and time.monotonic() < end:
+            why = kept
             time.sleep(1)
-        if kept:
-            said.append("\n  ".join([t("session_move.refused"), kept]))
-        else:
+        if time.monotonic() < end:
             code = _move(addresses, server, False, said.append, t)
+        else:  # also when they came to rest during a look that ended too late
+            said.append("\n  ".join([t("session_move.refused"), kept or why]))
     except Exception as stop:  # noqa: BLE001 - nobody reads this process: the window that asked is told
         said.append(str(stop) or type(stop).__name__)
+    _free()
     if code:
         subprocess.run([*_STEWARD, "prompt", addresses[0], "--body-stdin"], text=True, capture_output=True,
                        input=t("session_move.letter", server=server, said="\n".join(said)))
@@ -1035,4 +1062,4 @@ def _move(targets, server, dry_run, say, t):
 
 
 if __name__ == "__main__":
-    sys.exit(_behind(*sys.argv[2:]))  # (after "--behind", by which _waiting knows it)
+    sys.exit(_behind(*sys.argv[1:]))

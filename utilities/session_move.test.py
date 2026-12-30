@@ -224,7 +224,7 @@ looks = []
 session_move._load_steward = steward
 session_move.LOOK_AGAIN_SECONDS = 0.1
 session_move._STEWARD = [home + "/.local/bin/hearting", "run", "peer-steward"]
-session_move._BEHIND = [sys.executable, "-c", sys.orig_argv[2], "-"]
+session_move._BEHIND = [sys.executable, "-c", sys.orig_argv[2], "-", "--behind"]
 if world().get("no_process"):
     session_move._BEHIND = [home + "/no-such-program"]
 session_move.ANSWER_SECONDS = world().get("patience", 60)
@@ -367,6 +367,10 @@ class SessionMoveTest(unittest.TestCase):
         return {str(path): path.read_bytes() for home in (self.here, self.there) for path in home.rglob("*")
                 if path.is_file() and path.name != "log" and ".local/state" not in str(path)}
 
+    def state(self):
+        """Every file and folder of this server's state, and when each was last written."""
+        return {str(path): path.stat().st_mtime_ns for path in (self.here / ".local/state").rglob("*")}
+
     # --- the whole way ---
 
     def test_a_tab_moves_with_its_conversations(self):
@@ -497,9 +501,10 @@ class SessionMoveTest(unittest.TestCase):
     def test_two_commands_at_the_same_moment_leave_one_process_to_do_it(self):
         self.world(self.here, answers=[ANN])
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            done = list(pool.map(lambda _: self.move("74", **self.IN_ANN), range(3)))
-        self.assertIn(0, [one.returncode for one in done])
-        self.until(lambda: len(self.left_behind()) == 1)
+            done = list(pool.map(lambda _: self.move("74", **self.IN_ANN), range(4)))
+        self.assertEqual(sorted(one.returncode for one in done), [0, 1, 1, 1])
+        self.assertEqual(sum("already waits" in one.stdout for one in done), 3)
+        self.assertEqual(len(self.left_behind()), 1)
         self.world(self.here, answers=[])
         self.until(lambda: not self.left_behind())
         self.assert_there((ANN,))
@@ -913,7 +918,8 @@ class SessionMoveTest(unittest.TestCase):
         # output. Another one in the same shell does.
         for (harness, exe, sid), (typed, said) in itertools.product((("claude", claude, ANN), ("codex", codex, COD)), (
                 ("$move", ""), ("$move 2>&1 | cat | cat", ""),
-                ("sleep 5 & $move; kill $!", "sleep (0 min)"), ("sleep 5 < /dev/null & $move 2> /dev/null | cat; kill $!", "sleep (0 min)"))):
+                ("sleep 5 & $move; kill $!", "sleep (0 min)"), ("sleep 5 < /dev/null & $move 2> /dev/null | cat; kill $!", "sleep (0 min)"),
+                ("exec $move", ""), ("sleep 2 < /dev/null > /dev/null 2>&1 & exec $move", "sleep (0 min)"))):
             with self.subTest(harness=harness, typed=typed):
                 move = "\"$@\""
                 asks = "exe=$0 code=$1 kind=$2 sid=$3; sh -c ': /home/u/.claude/shell-snapshots/snapshot-zsh-1.sh; %s; :' sh \"$exe\" -c \"$code\" \"$kind\" $$ \"$sid\"; :" % typed.replace("$move", move)
@@ -959,17 +965,22 @@ class SessionMoveTest(unittest.TestCase):
         sent = "print(m.prepare_peer_message(%r, {'harness': 'claude', 'session_id': %r}, {'harness': 'claude', 'session_id': %r}, defer=True)[1])"
         first, second = (message(sent % (body, AWAY, ANN)) for body in ("hello", "a notice"))
         self.assertEqual(self.move("74", "--dry-run").returncode, 0)                  # nobody brings them any more
-        # A message has a duty of its own, and a notice the one of what it tells about.
-        message("store.create('message-%s', 'message', {}, {'ref': '%s'})" % (first, first))
-        message("store.create('run-notice-1', 'run-notice', {}, {}); store.update('run-notice-1', observation={'transfer_ref': '%s'})" % second)
-        # An index of them that needs mending is left as it is.
+        # A message has a duty of its own, and a notice the one of what it tells about: no ref of it says that name.
+        duties = ("message-" + first, "delay-" + "0" * 32)
+        message("store.create('%s', 'message', {}, {'ref': '%s'})" % (duties[0], first))
+        message("store.create('%s', 'message', {}, {}); store.update('%s', observation={'transfer_ref': '%s'})" % (duties[1], duties[1], second))
+        waits = "[74] Claude - 2 message(s) have not reached it yet"
+        self.refused(waits)
+        # An index that does not name them any more is not believed, and is left as it is, as everything else.
         index = self.here / ".local/state/hearting/dispatch/peer-steward/obligations/active"
         (index / ".generation").write_text("[1, 2, 3, 4]")
-        (index / ("message-" + first)).unlink()
-        before = {path.name: path.read_bytes() for path in index.iterdir()}
-        self.refused("[74] Claude - 2 message(s) have not reached it yet")
-        self.assertEqual({path.name: path.read_bytes() for path in index.iterdir()}, before)
-        message("[store.update(one, state='complete') for one in ('message-%s', 'run-notice-1')]" % first)
+        for gone in (*(index / one for one in duties), index, None):
+            before = self.state()
+            self.refused(waits)
+            self.assertEqual(self.state(), before)
+            if gone:
+                shutil.rmtree(gone) if gone.is_dir() else gone.unlink()
+        message("[store.update(one, state='complete') for one in %r]" % (duties,))
         self.assertEqual(self.move("74").returncode, 0)
         self.assert_there((ANN,))
 
@@ -1043,9 +1054,10 @@ class SessionMoveTest(unittest.TestCase):
         self.assertTrue(done.stdout.endswith("Supervision that does not go with them: [5f]\n"), done.stdout)
 
     def test_a_dry_run_says_what_would_be_done(self):
-        before = self.snapshot()
+        before, state = self.snapshot(), self.state()
         done = self.move("w1:p3", "--dry-run")
         self.assertEqual(done.returncode, 0)
+        self.assertEqual(self.state(), state)             # nor is a folder made to look into
         self.assertIn("Moving to node-c — tab “음성 실험”, 1 window(s) at rest", done.stdout)
         self.assertEqual(self.snapshot(), before)
 
@@ -1123,20 +1135,25 @@ class WordsTest(unittest.TestCase):
 
     def test_the_wait_has_an_end_after_which_nothing_is_moved(self):
         import session_move
-        for quiet_after, moves in ((9, 1), (11, 0)):      # the answer ends just before the last look, or just after it
+        # The answer ends just before the last look or after it, or that look itself lasts too long.
+        for quiet_after, lasts, moves in ((9, 0, 1), (11, 0, 0), (9, 2, 0)):
             now, told = [0.0], []
+
+            def look(*_):
+                began = now[0]
+                now[0] += lasts if began >= quiet_after else 0
+                return "" if began >= quiet_after else "[74] Claude - still answers"
 
             def pause(seconds):
                 now[0] += seconds
 
-            with self.subTest(quiet_after=quiet_after), mock.patch.object(session_move, "ANSWER_SECONDS", 10), \
+            with self.subTest(quiet_after=quiet_after, lasts=lasts), mock.patch.object(session_move, "ANSWER_SECONDS", 10), \
                     mock.patch.object(session_move, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=pause)), \
-                    mock.patch.object(session_move, "_waiting", return_value=[os.getpid()]), \
                     mock.patch.object(session_move, "_load_steward"), \
-                    mock.patch.object(session_move, "_kept", side_effect=lambda *_: "" if now[0] >= quiet_after else "[74] Claude - still answers"), \
+                    mock.patch.object(session_move, "_kept", side_effect=look), \
                     mock.patch.object(session_move, "_move", side_effect=lambda *_: 0) as move, \
                     mock.patch.object(session_move.subprocess, "run", side_effect=lambda argv, **options: told.append((argv[-3:], options["input"]))):
-                self.assertEqual(session_move._behind("node-c", "claude:" + ANN), 1 - moves)
+                self.assertEqual(session_move._behind("node-c", "", "claude:" + ANN), 1 - moves)
                 self.assertEqual((move.call_count, len(told)), (moves, 1 - moves))
                 for argv, text in told:
                     self.assertEqual(argv, ["prompt", "claude:" + ANN, "--body-stdin"])
