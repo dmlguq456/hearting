@@ -4011,8 +4011,9 @@ def cmd_retire(args):
         if wait := _handoff_retire_deferral(duty):
             return finish(_retire_send_stopped(store, duty_id, wait, sent), pending=True)
         for work in stays or ():  # the runner tells the session of its end from now on
-            if work.told and not peer_obligations.retain_registered_completion(
-                    _watch_selected_jobs_path(), work.attempt_id, ident["session_id"]):
+            if (work.told and not peer_obligations.retain_registered_completion(
+                    _watch_selected_jobs_path(), work.attempt_id, ident["session_id"])
+                    and work.reason not in peer_obligations.RESTING_WORK):
                 return finish(_retire_send_stopped(store, duty_id, "registered-delivery-unknown", sent), pending=True)
         sent, stop, unknown = _send_retire_keys(store, duty, pane, harness, identity, seat, seen.get("epoch"))
         if stop == "retire-duty-changed":
@@ -4187,6 +4188,9 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
     the window is ambiguous the dialog is closed with a typed 3 (Stay) and
     the reason is returned; the pane is left usable, never stuck open. No
     keys go out unless the live selection UI is certain.
+
+    A window that only goes on on another server keeps what runs in it: there
+    the answer is 3, and the request ends with it.
     """
     lines = _read_screen(target)
     tasks = _retire_background_dialog_lines(lines)
@@ -4208,6 +4212,26 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
     current_tasks, screen_block = observed_dialog()
     if current_tasks is None:
         return finish(screen_block or "agent-still-running", pending=True)
+
+    def stay():
+        """Close the dialog with 3 (Stay); the reason why it could not, or ``""``."""
+        try:
+            _dialog_send(pane, "send-text", "3")
+            tasks, block = observed_dialog()
+            if tasks is None:
+                return block or "agent-still-running"
+            _dialog_send(pane, "send-keys", "enter")
+        except (OSError, subprocess.SubprocessError):
+            return "agent-still-running"
+        return ""
+
+    declined = "retire-declined-background-work" + (stopped or "")
+    if duty and _window_moves(harness, ident.get("session_id")):
+        if block := stay():
+            return finish(block, pending=True)
+        store.update(duty["id"], state="cancelled", cleanup="complete", expected_phases={"exit-requested"},
+                     observation={"phase": "cancelled", "reason": declined})
+        return finish(declined)
     try:
         lock = _retire_source_lock(duty["intent"]["identity"], wait=0) if duty else contextlib.nullcontext()
         with lock:
@@ -4246,15 +4270,7 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
     current_tasks, screen_block = observed_dialog()
     if current_tasks is None:
         return finish(screen_block or "agent-still-running", pending=True)
-    try:
-        _dialog_send(pane, "send-text", "3")
-        current_tasks, screen_block = observed_dialog()
-        if current_tasks is None:
-            return finish(screen_block or "agent-still-running", pending=True)
-        _dialog_send(pane, "send-keys", "enter")
-    except (OSError, subprocess.SubprocessError):
-        return finish("agent-still-running", pending=True)
-    return finish("retire-declined-background-work" + (stopped or ""), pending=True)
+    return finish(stay() or declined, pending=True)
 _WATCH_WAKE_FD = None
 
 
@@ -7746,8 +7762,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
     if (not notice_id and intent["carrier"] == "codex-native-queue" and recipient_harness == "codex"
             and recipient_sid == held_by[0]):      # (a supervisor is this runner's to tell)
         import dispatch_batch_obligations
-        if (dispatch_batch_obligations.courier_open(jobs, row.attempt_id)
-                and not _window_moves(recipient_harness, recipient_sid)):
+        if dispatch_batch_obligations.courier_open(jobs, row.attempt_id):
             return  # Its courier follows a Codex receiver itself; two senders would queue two copies.
     # A `lapsed` or `ended` arm is not watched, even while its holder carries another row's wake.
     if (not notice_id and holder and (arm or {}).get("state") not in {"lapsed", "ended"}
@@ -7761,10 +7776,10 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         # native process); positive death is still proven by the expiry rule below.
         presence = peer_address.presence(recipient_harness, recipient_sid,
                                          sessions=_pass_native_sessions(read_context))
-        # Its window went on to another server: what was kept for it goes there, below, for the days a letter waits.
-        moved = (presence == "absent" and _window_moves(recipient_harness, recipient_sid)
-                 and not (record and peer_obligations.undeliverable_due(pending.made_at(record))))
-        if presence != "present" and not moved:
+        if (presence == "absent" and _window_moves(recipient_harness, recipient_sid)
+                and not (record and peer_obligations.undeliverable_due(pending.made_at(record)))):
+            return  # Its window went on to another server, where the notice thread brings this (_follow_moved_windows).
+        if presence != "present":
             fresh = fresh_recipient_row()
             if fresh is None:
                 return
@@ -7843,7 +7858,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                          skip_unchanged=True)
             return
         pane = recipient_harness + ":" + recipient_sid
-        if not moved and transferred_is_current and transferred and transferred.get("state") == "pending":
+        if transferred_is_current and transferred and transferred.get("state") == "pending":
             if fresh_recipient_row() is None:
                 return
             _schedule_message_obligation(transferred, pane)
@@ -7872,9 +7887,9 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         if fresh_row is None:
             return
         row = fresh_row
-        if gate and not moved and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid):
+        if gate and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid):
             return  # Its queue would show the question after this turn, answered or not; the rest that follows gets it.
-        if not moved and recipient_harness == "claude" and (gate or not notice_id and row.status == "done"):
+        if recipient_harness == "claude" and (gate or not notice_id and row.status == "done"):
             # A Claude completion or gate is injected only through a resting shell. Anywhere
             # else the record stays pending: holding it under this 30 s claim would
             # keep the turn's Stop and the next input from carrying it.
@@ -7890,12 +7905,10 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             pending.reclaim(jobs.parent, storage_recipient, delivery_id,
                             now_ns=time.monotonic_ns())
         claim_owner = owner
-        import peer_servers
         try:
             claimed_members = pending.claim_ready_batch(
                 jobs.parent, storage_recipient, delivery_id, claim_owner=claim_owner,
-                lease_seconds=peer_servers.FOLLOW_SECONDS if moved else 30,
-                jobs=jobs, require_generation_proof=False,
+                lease_seconds=30, jobs=jobs, require_generation_proof=False,
                 retry_context=f"{recipient_harness}:{recipient_sid}:{pane}:{duty['id']}")
         except pending.PendingDeliveryError:
             # Positive holds and claims owned by another carrier leave every
@@ -7997,12 +8010,6 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                 claim_owner, recipient_harness, recipient_sid, jobs=jobs)
                 for member in claimed_members):
             release_members()
-            return
-        if moved:
-            store.update(duty["id"], skip_unchanged=True, observation={
-                "reason": "recipient-on-another-server", "session_id": recipient_sid})
-            peer_servers.follow_window(peer_message, (recipient_harness, recipient_sid),
-                                       [(jobs.parent, member_context)], storage_recipient)
             return
         first_member = transfer_members[0]
         producer_binding = {
@@ -9912,6 +9919,88 @@ def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
         stop_event.wait(1.0 if duties else 2.0)
 
 
+def _follow_moved_windows(store, read_context):
+    """Send what registered work of this server has for a window that went on to another one (``session_move.left``):
+    the end of a job, or what a job that still runs asks. Only the notice thread does, so no settlement holds it up,
+    and a child makes the call (``peer_servers.follow_window``), so no other notice waits for that server."""
+    left = {}
+    for duty in store.list(kinds={"registered-batch"}, fast_active_only=True):
+        sid = ((duty.get("intent") or {}).get("identity") or {}).get("session_id") or ""
+        if sid not in left:
+            left[sid] = any(_window_moves(harness, sid) for harness in ("claude", "codex"))
+        if not left[sid]:
+            continue
+        try:
+            _follow_moved_window(duty, store, read_context)
+        except Exception as exc:  # noqa: BLE001 - the next round looks again
+            with contextlib.suppress(Exception):
+                store.update(duty["id"], observer_error="observer-unavailable:" + type(exc).__name__)
+
+
+def _follow_moved_window(duty, store, read_context):
+    """One job, one text at a time. Its first words stay on the duty until it is received, so that a try whose answer
+    got lost is followed by the same message, whatever has changed in the language or the report since."""
+    import dispatch_pending_delivery as pending
+    import peer_address
+    import peer_servers
+    from dispatch_completion_join import current_attempt_row
+    from dispatch_notice_state import keep_claim
+    from dispatch_recipient_receipt import claimed_send_current, release_unsubmitted_claim
+    from dispatch_seat_handover import completion_recipient
+    from dispatch_session_sweep import (
+        IDENTITY_KEY, STORAGE_KEY, addressed_records, is_completion_record, is_human_gate_record, moved_delivery_text)
+    from dispatch_supervision import CONTINUED_KEY, continue_for_parent
+    from harness_capabilities import parent_completion
+
+    intent = duty["intent"]
+    identity, notice_id = intent["identity"], intent.get("notice_delivery_id")
+    jobs, attempt = Path(identity["jobs"]), identity["attempt_id"]
+    root = jobs.parent
+    row = current_attempt_row(jobs, attempt, read_context=read_context)
+    if row is None or row.status not in {"open", "running", "done"}:
+        return
+    sid, harness = completion_recipient(row.metadata, jobs, status="" if notice_id else row.status,
+                                        read_context=read_context)
+    harness = harness or identity["harness"]
+    if not _window_moves(harness, sid) or peer_address.presence(harness, sid) != "absent":
+        return
+    storage = row.metadata.get("parent_sid", "")
+    if notice_id:
+        record = pending.read(root, storage, notice_id)
+    else:  # what this session would take at its next prompt, were it still here: a question first, then the end
+        records = [one for one in addressed_records(root, parent_completion(harness)["carrier"], sid)[0]
+                   if attempt in (one.get("attempt_ids") or []) and (one.get("receipt") or {}).get("kind") != "notice"]
+        record = min(records, key=lambda one: (not is_human_gate_record(one), not is_completion_record(one)), default=None)
+    if (record is None or record["state"] not in pending.OPEN_STATES
+            or peer_obligations.undeliverable_due(pending.made_at(record))):
+        return  # (the runner's main thread makes a missing record, and ends what is over)
+    storage, delivery_id = record.get(STORAGE_KEY) or storage, record["delivery_id"]
+    owner = "follows-window:" + duty["id"]
+    try:
+        if record["state"] != "pending":
+            pending.reclaim(root, storage, delivery_id, now_ns=time.monotonic_ns())
+        claimed = pending.claim(root, storage, delivery_id, claim_owner=owner,
+                                lease_seconds=peer_servers.FOLLOW_SECONDS)
+    except pending.PendingDeliveryError:
+        return  # a call is on its way, or it is another carrier's
+    claimed[IDENTITY_KEY] = pending.received_ack_identity(claimed, storage, delivery_id)
+    if not keep_claim(root, storage, delivery_id, claimed, owner, jobs=jobs):
+        return
+    if not claimed_send_current(root, storage, claimed, owner, harness, sid, jobs=jobs):
+        release_unsubmitted_claim(root, storage, claimed, owner, sid)
+        return
+    texts = (duty.get("observation") or {}).get("follows") or {}
+    if delivery_id not in texts:
+        if continued := continue_for_parent(claimed, session_id=sid, recipient_kind=intent["carrier"]):
+            claimed[CONTINUED_KEY] = continued
+        texts = {one: text for one, text in texts.items()
+                 if (pending.read(root, storage, one) or {}).get("state") in pending.OPEN_STATES}
+        texts[delivery_id] = moved_delivery_text(root, {**claimed, STORAGE_KEY: storage}, peer_servers.own_name())
+    store.update(duty["id"], skip_unchanged=True, observation={
+        "reason": "recipient-on-another-server", "session_id": sid, "follows": texts})
+    peer_servers.follow_window(peer_message, (harness, sid), texts[delivery_id], root, storage, claimed[IDENTITY_KEY])
+
+
 def _notice_round(store, selection):
     """Try every open notice once; the ids it tried, and the notices still open after it."""
     from peer_read_context import PeerReadContext
@@ -9923,6 +10012,7 @@ def _notice_round(store, selection):
             store, duties, read_context=PeerReadContext(registry_append_only=True),
             notice_selection=selection, runner_incarnation=selection["runner_incarnation"])
         duties = store.list(kinds=_NOTICE_KINDS, fast_active_only=True)
+    _follow_moved_windows(store, PeerReadContext(registry_append_only=True))
     return tried, duties
 
 

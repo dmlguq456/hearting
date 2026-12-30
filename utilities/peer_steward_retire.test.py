@@ -1900,6 +1900,36 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
                 for path in peer_steward.peer_obligations.ObligationStore().root.glob("registered-batch-*.json"):
                     path.unlink()
 
+    def test_a_window_that_goes_to_another_server_keeps_what_runs_in_it(self):
+        import session_move
+        dialog = ("Background work is running\nThe following will stop when you exit:\nshell · local monitor\n"
+                  "❯ 1. Exit and stop tasks\n2. Move to background and exit\n3. Stay\nEnter to confirm · Esc to cancel\n")
+        store = peer_steward.peer_obligations.ObligationStore()
+        for late in (False, True):               # the command sees the question itself, or its runner does later
+            with self.subTest(late=late), mock.patch.object(session_move, "left", return_value=True):
+                world = _RetireWorld(harness="claude", exits=False)
+                normal_run = world.run
+
+                def asks(argv, **kwargs):
+                    result = normal_run(argv, **kwargs)
+                    if argv[:3] == ["herdr", "pane", "send-keys"]:
+                        world.screen = dialog
+                    return result
+
+                world.run = normal_run if late else asks
+                rc, line = self.retire(world)
+                duty, = store.list(states={"pending", "unknown", "cancelled"}, kinds={"retire"})
+                if late:
+                    self.assertIn("reason=agent-still-running", line)
+                    world.screen = dialog
+                    self._run_retire_runner(world, once=True)
+                else:
+                    self.assertIn("retired=false reason=retire-declined-background-work", line)
+                self.assertEqual([call[-1] for call in world.actions()], ["/exit", "enter", "3", "enter"])
+                duty = store.get(duty["id"])
+                self.assertEqual(duty["state"], "cancelled")     # nor does it close by itself later
+                self.assertRegex(duty["observation"]["reason"], "^retire-declined-background-work .*local monitor")
+
     def host_retire(self, world, answer):
         """Retire with a shell seat whose host answers `retire-keys` with `answer`."""
         import session_shell

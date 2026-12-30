@@ -817,22 +817,24 @@ def tell_sender(steward, row, body):
     _start_call(row["ref"], sender["server"], asked)
 
 
-def follow_window(peer_message, window, batches, storage):
-    """Bring what the runner claimed for ``window``, ``(harness, session id)``, to the server it went on to
-    (``session_move``), found as a message typed to its old address finds it (:func:`place`).
+def own_name():
+    """This server as the others know it."""
+    return servers()[0] or socket.gethostname()
 
-    A child asks (:func:`_start_call`), so nothing else the runner hands over waits for that server. The records are
-    received once it holds the text. Without that answer the claim runs out after ``FOLLOW_SECONDS``, and the runner's
-    next look sends the same text under the same ref, which goes in once (:func:`_taken`)."""
-    from dispatch_session_sweep import IDENTITY_KEY, moved_delivery_context
-    own = servers()[0] or socket.gethostname()
-    body = moved_delivery_context(batches, own)
-    ref = hashlib.sha256("\n".join((*window, body)).encode("utf-8")).hexdigest()[:32]
+
+def follow_window(peer_message, window, body, root, storage, identity):
+    """Bring the notice ``identity`` of what the runner claimed for ``window``, ``(harness, session id)``, to the server
+    it went on to (``session_move``), found as a message typed to its old address finds it (:func:`place`).
+
+    A child asks (:func:`_start_call`), so nothing else the runner hands over waits for that server. The record is
+    received once that server holds the text. Without that answer the claim runs out after ``FOLLOW_SECONDS``, and the
+    runner's next look sends the same words under the same ref, the record's own: they go in once (:func:`_taken`)."""
+    ref = hashlib.sha256(identity["delivery_id"].encode("utf-8")).hexdigest()[:32]
     known = argparse.Namespace(peer_message=peer_message)
     _start_call(ref, None, {
         "schema": 1, "op": "send", "address": "%s:%s" % window, "expect": list(window), "body": body, "ref": ref,
-        "refs": [], "from": _envelope(known, "runtime", None, "Hearting runtime", "", own)}, claimed={
-            "storage": storage, "records": [[str(root), record["delivery_id"], record[IDENTITY_KEY]] for root, records in batches for record in records]})
+        "refs": [], "from": _envelope(known, "runtime", None, "Hearting runtime", "", own_name())},
+        claimed={"root": str(root), "storage": storage, "identity": identity})
 
 
 def _follow(asked, claimed):
@@ -842,10 +844,9 @@ def _follow(asked, claimed):
     answer = ask(placed["host"], asked, SEND_SECONDS) if "host" in placed else {}
     # ("delivery-given-up": it is there, and that session finds it at its next prompt.)
     if answer.get("prompted") in ("true", "queued") or answer.get("reason") == "delivery-given-up":
-        for root, delivery_id, identity in claimed["records"]:
-            with contextlib.suppress(OSError, pending.PendingDeliveryError):
-                pending.ack_received(Path(root), claimed["storage"], delivery_id, expected_identity=identity,
-                                     acked_by="held-on-%s:%s" % (placed["server"], asked["address"]))
+        pending.ack_received(Path(claimed["root"]), claimed["storage"], claimed["identity"]["delivery_id"],
+                             expected_identity=claimed["identity"],
+                             acked_by="held-on-%s:%s" % (placed["server"], asked["address"]))
 
 
 def server_notice(steward):

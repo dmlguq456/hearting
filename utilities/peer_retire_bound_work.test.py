@@ -198,8 +198,8 @@ class RetireBoundWorkTest(unittest.TestCase):
             {row["attempt_id"]: ((424243, "30", "S"),) for row in rows}, {})
         for name, rows, running, held in (
                 ("a running owner and its last stage", (owner, stage), (owner,), ()),
-                ("a route that waits for its window", (owner, stage), (), (owner, stage)),
-                ("another job that waits", (owner, alone), (alone,), (owner,)),
+                ("a route that nothing runs of", (owner, stage), (), ()),
+                ("one that runs beside one that rests", (owner, alone), (alone,), ()),
                 ("work whose end is told to nobody", (polled,), (polled,), (polled,))):
             with self.subTest(name):
                 self.scan = live(*running)
@@ -211,6 +211,23 @@ class RetireBoundWorkTest(unittest.TestCase):
                 self.assertLessEqual({item.attempt_id for item in waits}, {row["attempt_id"] for row in held})
                 self.assertEqual(bool(waits), bool(held), work)
                 self.assertLessEqual({row["attempt_id"] for row in running if row not in held}, {item.attempt_id for item in going})
+                self.assertEqual(len(waits) + len(going), len(work))
+                self.assertTrue(work)
+
+    def test_a_result_nobody_read_stays_only_when_it_is_brought_after_the_window(self):
+        for carrier, follows in (("codex-native-queue", True), ("codex-managed-gateway", False)):
+            with self.subTest(carrier=carrier):
+                row = self.row("unread", note="completed-marker")
+                row["parent_completion_delivery"] = carrier
+                row.update(dispatch._delivery_intent_values(self.fields("done", row), row))
+                self.closed_pass(row)
+                self.write_rows(("done", row))
+                self.create_delivery(row)
+                with processes.process_table_scan_scope(fresh=True):
+                    work, _state = obligations.bound_work_for_pane(
+                        self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs, retiring=True)
+                self.assertEqual([item.reason for item in work], ["registered-delivery-unread"])
+                self.assertEqual([len(part) for part in obligations.without_window(work)], [0, 1] if follows else [1, 0])
 
     def test_one_answer_about_a_window_is_one_look(self):
         # Every row stated the session ledgers twice and walked /proc by itself: 43 rows took 10 s,

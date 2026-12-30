@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ALICE, BOB = "a1a1a1a1-0000-4000-8000-000000000001", "b2b2b2b2-0000-4000-8000-000000000002"
@@ -147,15 +148,16 @@ elif argv[0] == "look":     # one look of the runner at that work; then what its
     session_shell.control = lambda *a, **k: {"ok": True, "state": "idle", "empty": True}
     steward.cmd_prompt = lambda args, **k: here.append(open(args.body_file).read()) or 3
     peer_servers.FOLLOW_SECONDS = 2
-    began = time.monotonic()
-    for duty in store.list(kinds={"registered-batch"}):
-        with contextlib.redirect_stdout(io.StringIO()):
-            steward._resume_registered_obligation(duty, store)
-    seconds = time.monotonic() - began
+    if "--settling" not in argv:     # (the main thread, unless a settlement holds it)
+        for duty in store.list(kinds={"registered-batch"}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                steward._resume_registered_obligation(duty, store)
+    main, began = len(peer_servers._NOTICES), time.monotonic()
+    steward._notice_round(store, {"runner_incarnation": "1:1:1"})
+    said = {"here": here, "main": main, "seconds": time.monotonic() - began}
     for child in peer_servers._NOTICES:
         child.wait(60)
-    said = {"here": here, "seconds": seconds}
-    for attempt in argv[1:]:
+    for attempt in [one for one in argv[1:] if one != "--settling"]:
         row = join.current_attempt_row(jobs, attempt)
         record = join.pending_delivery.read(jobs.parent, row.metadata["parent_sid"], row.metadata.get("delivery_id") or "delivery-none") or {}
         said[attempt] = [record.get("state"), record.get("acked_by"), store.get(peer_obligations.stable_duty_id("registered-batch", {
@@ -210,7 +212,8 @@ class _Servers(unittest.TestCase):
     def run_on(self, name, who, *argv, text=None):
         env = {"HOME": str(self.root / name), "PATH": "%s:%s" % (self.root / "bin", os.environ["PATH"]),
                "FAKE_ROOT": str(self.root), "FAKE_SERVER": name, "FAKE_SESSION": who or ":",
-               "PYTHONPYCACHEPREFIX": self.bytecode.name, "HEARTING_TEST_ISOLATED": "1", "LANG": "C.UTF-8"}
+               "PYTHONPYCACHEPREFIX": self.bytecode.name, "HEARTING_TEST_ISOLATED": "1", "LANG": "C.UTF-8",
+               "FLEET_NOW_LANG": os.environ.get("FLEET_NOW_LANG", "en")}
         started = time.monotonic()
         done = subprocess.run([str(self.root / name / ".local/bin/hearting"), "run", "peer-steward", *argv],
                               input=text, env=env, capture_output=True, text=True, timeout=50, cwd=self.root)
@@ -610,7 +613,7 @@ class FollowWindowTest(_Servers):
                 said = self.look("att-one", "att-two")          # both still run: nothing to say
                 self.assertEqual((said["att-one"], said["att-two"], self.calls()), ([None, None, "pending"],) * 2 + ([],))
                 self.work("att-one", "done")
-                said = self.look("att-one", "att-two")
+                said = self.look("att-one", "att-two", "--settling")   # its own thread sends it, whatever the main one does
                 self.assertEqual(said["att-one"][:2], ["acked", "held-on-node-c:" + who])
                 self.assertEqual((said["att-two"], said["here"]), ([None, None, "pending"], []))
                 got, = self.take("node-c", who)
@@ -645,6 +648,17 @@ class FollowWindowTest(_Servers):
         time.sleep(2)
         return self.look(attempt)[attempt]
 
+    def test_a_lost_answer_is_followed_by_the_same_words(self):
+        self.work("att-one", "done")
+        self.move()
+        self.lost_after_find()
+        self.assertEqual(self.look("att-one")["att-one"][0], "claimed")
+        self.ways({})
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):     # the person changes the language meanwhile
+            self.assertEqual(self.again("att-one")[0], "acked")
+        got, = self.take("node-c", "claude:" + ALICE)
+        self.assertIn("This work is on node-b", got["text"])
+
     def test_a_slow_server_holds_nobody_up(self):
         self.work("att-one", "done")
         self.move()
@@ -666,6 +680,7 @@ class FollowWindowTest(_Servers):
         self.server("node-b", [["claude", ALICE, "wA:pA9", "lead"]], {"74": ("claude", ALICE)})
         self.server("node-c", [], {})
         said = self.look("att-one")
+        self.assertEqual(said["main"], 0)
         self.assertIn("attempt_id=att-one status=done", said["here"][0])
         self.assertNotIn("which this window has left", said["here"][0])
         self.assertEqual(self.calls(), [])

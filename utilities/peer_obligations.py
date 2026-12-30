@@ -3788,6 +3788,9 @@ class ObligationStore:
                             "native_request_context_conflict"):
                     if key in current_observation:
                         observation[key] = current_observation[key]
+                if "follows" in current_observation:
+                    # The words already on their way to another server stay what they were.
+                    observation.setdefault("follows", current_observation["follows"])
                 if "retire_held_told" in current_observation:
                     # A later wait replaces the observation, not what was already reported.
                     observation.setdefault("retire_held_told",
@@ -4564,13 +4567,17 @@ def pane_readiness(
     return completion_readiness(observation, purpose=purpose)
 
 
+# Nothing of it runs and nothing of it waits to be read: a route that was not closed, or cannot be read any more.
+RESTING_WORK = frozenset({"registered-route-open", "registered-route-unknown"})
+
+
 def without_window(bound) -> tuple[tuple, tuple]:
-    """``(held, going)``: a closing window's bound work, split into what still needs the window and what goes on here
-    without it: a route with a live registered process, whose end the session is told of."""
-    waits = [work for work in bound if isinstance(work, RetireWorkBlocker) and work.state == "pending"]
-    live, told = ({work.route_id or work.attempt_id for work in waits if which(work)} for which in (
-        lambda work: work.reason == "registered-process-live", lambda work: work.told))
-    going = tuple(work for work in waits if (work.route_id or work.attempt_id) in live & told)
+    """``(held, going)``: the bound work of a window that goes on on another server, split into what still needs the
+    window here and what does not: work that rests, and what runs or left a result, where the session is told of it."""
+    told = {work.route_id or work.attempt_id for work in bound if isinstance(work, RetireWorkBlocker) and work.told}
+    going = tuple(work for work in bound if isinstance(work, RetireWorkBlocker) and (
+        work.reason in RESTING_WORK or (work.route_id or work.attempt_id) in told
+        and work.reason in {"registered-process-live", "registered-delivery-unread"}))
     return tuple(work for work in bound if work not in going), going
 
 

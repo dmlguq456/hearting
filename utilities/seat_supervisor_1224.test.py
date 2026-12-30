@@ -1019,18 +1019,19 @@ class Completion(Parented):
     def follows(self, meta):
         """What one runner pass gives to be brought to ``A``, whose window went on to another server: ``(state, text)``."""
         import peer_servers
-        from dispatch_session_sweep import moved_delivery_context
+        store = jobs.peer_obligations.ObligationStore(self.jobs.parent)
         with mock.patch("session_move.left", side_effect=lambda _harness, sid: sid == A), \
-                mock.patch("dispatch_batch_obligations.courier_open", return_value=True), \
+                mock.patch.object(peer_servers, "own_name", return_value="node-b"), \
+                mock.patch("notice_text.language", return_value="en"), \
                 mock.patch.object(peer_servers, "follow_window") as follow:
             self.runner_sends(meta)
-        self.assertEqual(self.sealed(), [], "nobody here is told in its place")
-        _message, window, batches, storage = follow.call_args.args
+            self.assertEqual((self.sealed(), follow.call_count), ([], 0), "nobody here is told in its place")
+            for _round in range(2):              # the second look finds the first call still on its way
+                jobs.peer_steward._notice_round(store, {"runner_incarnation": "1:1:1"})
+        (_message, window, text, _root, storage, identity), = [call.args for call in follow.call_args_list]
         self.assertEqual((window, storage), ((self.harness, A), A))
-        (_root, (record,)), = batches
-        held = jobs.pending.read(self.jobs.parent, A, record["delivery_id"])
-        self.assertEqual(held["state"], "claimed")
-        return moved_delivery_context(batches, "node-b", lang="en")
+        self.assertEqual(jobs.pending.read(self.jobs.parent, A, identity["delivery_id"])["state"], "claimed")
+        return text
 
     def test_a_parent_whose_window_went_on_to_another_server_is_told_there_and_not_its_supervisor(self):
         meta = self.job("moved")
