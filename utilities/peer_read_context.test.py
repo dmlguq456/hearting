@@ -308,6 +308,21 @@ class PeerReadContextTest(unittest.TestCase):
             rewritten = CACHE.registry_view(self.jobs).records
             handover.job_holders(rewritten[:1], self.jobs, read_context=context)
             self.assertEqual(handover.holder_metrics()["holder_resolves"] - counted["holder_resolves"], 1)
+            # a small registry asked in between drops none of a large one's answers
+            large, small = Path(self.tmp.name) / "large.log", Path(self.tmp.name) / "small.log"
+            large.write_text("".join(owner.replace("att-o", "att-%d" % number) + "\n" for number in range(200)))
+            small.write_text(owner + "\n")
+            many, one = CACHE.registry_view(large).records, CACHE.registry_view(small).records
+            handover.job_holders(many, large, read_context=context)
+            handover.job_holders(one, small, read_context=context)
+            counted = handover.holder_metrics()
+            handover.job_holders(many, large, read_context=context)
+            handover.job_holders(one, small, read_context=context)
+            self.assertEqual(handover.holder_metrics()["holder_resolves"], counted["holder_resolves"])
+            CACHE.clear_cache()
+            handover.job_holders(CACHE.registry_view(large).records, large, read_context=context)
+            handover.job_holders(CACHE.registry_view(large).records, large, read_context=context)
+            self.assertLessEqual(len(handover._HOLDER_MEMO["answers"]), 2 * 200 + 64 + 4)   # and stays bounded
             # another lineage graph object: nothing carries over
             counted = handover.holder_metrics()
             graphs[0] = object.__new__(handover.LineageGraph)
