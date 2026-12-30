@@ -1370,19 +1370,28 @@ A legacy hash collision is diagnostic
      (`open-project-route`); a project run record that names it and has not ended
      (`unfinished-run-record`); and an ignored file written in the last three days
      (`written-lately`). A record that cannot be read keeps the folder.
-   - **What git ignores there moves; it is not deleted.** Anything that is not a
-     rebuildable cache goes to `<raw_data_root>/<project>/worktrees/<name>/` at
+   - **Ignored results move before the worktree goes.** Results go to
+     `<raw_data_root>/<project>/worktrees/<name>/` at
      the path it had: renamed on one file system, otherwise copied and compared
      by size and SHA-256 before the original goes with the folder.
      `moved-worktree.json` there names the worktree, branch, commit, time and
      files, and the command that makes the folder again. A failure puts
      everything back and keeps the folder, and a pass that was cut off is put
      back by the next one. The folder stays when this host has no usable
-     `raw_data_root`, the place is taken, a file looks like a secret or is not a
-     plain file, a nested repository is inside, or there are more than 100,000
-     files. A `node_modules/` its package manager filled from a lock file tracked
-     beside it is not moved. Run records are not rewritten: reading one answers a
-     path that moved with its new place (`utilities/worktree_results.py`).
+     `raw_data_root` for results, the place is taken, a file looks like a secret
+     (including `env` and names starting with `env.`), an unsupported file type
+     or nested repository is inside, or there are more than 100,000 files.
+     A `node_modules/` its package manager filled from a lock file tracked beside
+     it, `*.tsbuildinfo` files, `*.egg-info/`, `.next/` beside a tracked
+     `package.json`, and `.agent_runtime/` containing only a plain `.gitignore`
+     can go with the checkout. So can links to paths outside the worktree
+     (including dangling links), directories containing only those links, and
+     empty directories. The removal row in `worktree-cleanup.jsonl` lists the paths
+     and original targets of discarded links. An internal link counts as a
+     result, and a directory that holds results moves intact. If nothing moves,
+     no raw data directory or move record is created. Run records still hold
+     their original paths. Reading one resolves a moved path to its new place
+     (`utilities/worktree_results.py`).
    - `utilities/worktree-cleanup.py --check --daily` lists what the next pass
      would do, one line per folder in every repository, with the files that
      would move and where. A check writes nothing in the repository.
@@ -1391,9 +1400,12 @@ A legacy hash collision is diagnostic
      block the primary worktree, dirty/untracked state, Git operations, locks,
      and, for a folder outside `<repo>-wt/` or that changed in the last three
      days, ignored files other than rebuildable caches and HEADs absent from a
-     freshly fetched remote default branch. A merged folder also waits for local
-     integration commits not present in that remote tip (a local branch merely
-     behind it is fine). They block a worktree whose
+     freshly fetched remote default branch. Outside the unused standard
+     worktrees, or with an explicit integration ref, local integration commits
+     absent from the remote tip also block removal. For an unused standard
+     worktree without an explicit integration ref, the remote tip reports
+     whether HEAD is merged. Divergence of the local integration branch or a
+     change to its tracking ref does not keep the folder. The checks block a worktree whose
      owner cannot be established, active exact job PIDs or process cwd, and a
      folder named by the `meta.json` of a run on the `compute-hosts` run root
      that is unfinished or ended less than three days ago (an unreadable run

@@ -2,7 +2,7 @@
 """Fail-closed cleanup for inactive linked worktrees.
 
 A worktree in the place Hearting puts them, `<repository>-wt/<name>`, goes once nothing has used it for three
-days, merged or not: its branch and commits stay in the repository, and what git ignores there moves to the raw
+days, merged or not: its branch and commits stay in the repository, and ignored results move to the raw
 data folder (`worktree_results.py`). Any other worktree goes only when it is merged, pushed and holds nothing but rebuildable caches."""
 
 from __future__ import annotations
@@ -1332,10 +1332,10 @@ def evaluate(
             if not verdict.merged and (integration_ref is not None or not may_go_unmerged()):
                 verdict.reasons.append("unmerged")
 
-        # A folder that goes unmerged leaves every commit where it is, so where the integration branch
-        # stands decides nothing more about it.
+        # At the usual place the integration branch reports whether HEAD is merged. Its local
+        # and tracking refs only matter when removal requires integration.
         if (remote is not None and branch is not None
-                and (verdict.merged or integration_ref is not None or not may_go_unmerged())):
+                and (integration_ref is not None or not may_go_unmerged())):
             if context and context.scratch is None:
                 current_tracking = run(["git", "-C", str(primary), "rev-parse", "--verify",
                                         f"refs/remotes/{remote}/{branch}^{{commit}}"], check=False)
@@ -1385,17 +1385,24 @@ def evaluate(
                     raise RuntimeError("cannot verify local integration ref existence")
                 verdict.integration_refs[local_ref] = ""
 
-    if verdict.merged is False and verdict.branch == "detached" and not run(
+    needs_branch = verdict.merged is False or (
+        integration_ref is None and repository_mode == "remote" and may_go_unmerged())
+    if needs_branch and verdict.branch == "detached" and not run(
             ["git", "-C", str(primary), "for-each-ref", "--count=1", f"--contains={entry.head}", "refs/heads"]).stdout:
         verdict.reasons.append("commit-without-branch")
 
-    # Last, because it reads the name and size of every file that would move.
+    # Last, because it reads the names and metadata of the remaining ignored files.
     if moved is None and not verdict.reasons and (blocking or (
             context is not None and context.scratch is not None and may_go_unmerged()
             and worktree_results.unfinished(target, primary))):
+        def is_tracked(path):
+            listed = run(["git", "--literal-pathspecs", "-C", str(target), "ls-files", "-z", "--", str(path)])
+            return str(path) in listed.stdout.split("\0")
+
         try:
             verdict.plan = worktree_results.plan(target, primary, blocking,
-                                                 unused_since=time.time() - UNUSED_AFTER_SECONDS)
+                                                 unused_since=time.time() - UNUSED_AFTER_SECONDS,
+                                                 is_tracked=is_tracked)
         except worktree_results.StaysError as exc:
             verdict.reasons.append("ignored-files")
             verdict.stays = str(exc)
@@ -1488,7 +1495,7 @@ def append_audit(audit: Path, record: dict[str, object]) -> None:
                 previous = previous[-KEEP_AUDIT_BYTES:]
                 newline = previous.find(b"\n")
                 previous = previous[newline + 1 :] if newline >= 0 else b""
-        payload = json.dumps(record, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
+        payload = json.dumps(record, sort_keys=True, ensure_ascii=False).encode("utf-8", "backslashreplace") + b"\n"
         with tempfile.NamedTemporaryFile("wb", dir=str(audit.parent), delete=False) as handle:
             handle.write(previous)
             handle.write(payload)
@@ -1524,7 +1531,7 @@ def emit(verdict: Verdict, status: str, reconciled: int = 0) -> None:
     print(f"registry_reconciled={reconciled}")
     print("branch_deleted=0")
     print(f"merged={'-' if verdict.merged is None else 'yes' if verdict.merged else 'no'}")
-    if verdict.plan is not None:
+    if verdict.plan is not None and verdict.plan.files:
         print(f"results_files={len(verdict.plan.files)}")
         print(f"results_bytes={verdict.plan.bytes}")
         print(f"results_move={verdict.plan.method}")
@@ -1570,7 +1577,7 @@ def take_away(target: Path, context: CleanupPass, jobs: Path, integration_ref: s
     try:
         verdict = context.before_remove(target, jobs, integration_ref, repository_mode, verdict)
         plan = verdict.plan
-        if verdict.eligible and plan is not None:
+        if verdict.eligible and plan is not None and plan.files:
             moved = worktree_results.move(plan, primary=verdict.primary, branch=verdict.branch, head=verdict.head)
             verdict = context.before_remove(target, jobs, integration_ref, repository_mode, verdict, moved=moved)
             verdict.plan = plan
@@ -1660,6 +1667,11 @@ def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
     if moved is not None:
         record.update(results_to=str(moved.plan.place), results_files=len(moved.plan.files),
                       results_bytes=moved.plan.bytes)
+    if verdict.plan is not None:
+        discarded_links = [{"path": row["path"], "link": row["link"]}
+                           for row in verdict.plan.discarded if "link" in row]
+        if discarded_links:
+            record["discarded_links"] = discarded_links
     if reconciliation_error:
         record["registry_reconciliation_error"] = reconciliation_error
     append_audit(audit, record)
@@ -1814,7 +1826,7 @@ def preview(jobs: Path) -> None:
             continue
         removed += 1
         line = f"remove\t{printable(str(target))}\t{'merged' if verdict.merged else 'unmerged'}"
-        if verdict.plan is not None:
+        if verdict.plan is not None and verdict.plan.files:
             files, size = files + len(verdict.plan.files), size + verdict.plan.bytes
             line += (f"\t{len(verdict.plan.files)} files, {size_text(verdict.plan.bytes)}"
                      f" -> {printable(str(verdict.plan.place))}")

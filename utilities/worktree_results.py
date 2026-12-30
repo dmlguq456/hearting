@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 import errno
 import functools
 import hashlib
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -48,11 +49,12 @@ class StaysError(RuntimeError):
 
 
 class Plan:
-    """What would move: `entries` as git lists them, and every file below them."""
+    """What would move, and the ignored files that go with the checkout."""
 
-    def __init__(self, worktree: Path, place: Path, entries: list[str], files: list[dict], method: str):
+    def __init__(self, worktree: Path, place: Path | None, entries: list[str], files: list[dict],
+                 method: str | None, discarded: list[dict]):
         self.worktree, self.place, self.entries, self.files = worktree, place, entries, files
-        self.method = method  # "rename" or "copy"
+        self.method, self.discarded = method, discarded
         self.bytes = sum(row["size"] for row in files)
 
 
@@ -62,8 +64,9 @@ def looks_secret(name: str, *, folder: bool = False) -> bool:
     return (name in _SENSITIVE_NAMES or name.startswith((".env", *_SENSITIVE_PREFIXES))
             or name.endswith(_SENSITIVE_SUFFIXES)
             # A folder may be named after a method ("speaker_token"); a file of settings is not.
-            or not folder and os.path.splitext(name)[1] in _SECRET_SUFFIXES
-            and _SECRET_WORD.search(name) is not None)
+            or not folder and (name == "env" or name.startswith("env.")
+                               or os.path.splitext(name)[1] in _SECRET_SUFFIXES
+                               and _SECRET_WORD.search(name) is not None))
 
 
 def _place(primary: Path, name: str, setting: str) -> Path:
@@ -82,9 +85,9 @@ def place_for(worktree: Path, primary: Path) -> Path:
     return _place(primary, worktree.name, raw_data_root_setting())
 
 
-def _walk(worktree: Path, entries: list[str]) -> list[dict]:
-    """Every file and link below `entries`; links are never followed. Names are judged before any size is read."""
-    found: list[str] = []
+def _walk(worktree: Path, entries: list[str]) -> dict[str, list[dict]]:
+    """Files and links grouped by the ignored entry git listed. Names are checked before reading metadata."""
+    found: list[tuple[str, str]] = []
 
     def judged(rel: str, *, folder: bool) -> None:
         name = rel.rsplit("/", 1)[-1]
@@ -93,23 +96,22 @@ def _walk(worktree: Path, entries: list[str]) -> list[dict]:
         if looks_secret(name, folder=folder):
             raise StaysError(f"secret-looking-file: {rel}")
 
-    def keep(rel: str, plain: bool) -> None:
+    def keep(entry: str, rel: str, plain: bool) -> None:
         judged(rel, folder=False)
         if not plain:
             raise StaysError(f"special-file: {rel}")
-        found.append(rel)
+        found.append((entry, rel))
         if len(found) > FILE_LIMIT:
             raise StaysError(f"more-than-{FILE_LIMIT}-files")
 
-    rows = []
+    rows = {entry: [] for entry in entries}
     try:
         for entry in entries:
-            entry = entry.rstrip("/")
             for above in Path(entry).parts[:-1]:
                 judged(above, folder=True)
             mode = os.lstat(worktree / entry).st_mode
             if not stat.S_ISDIR(mode):
-                keep(entry, stat.S_ISLNK(mode) or stat.S_ISREG(mode))
+                keep(entry, entry, stat.S_ISLNK(mode) or stat.S_ISREG(mode))
                 continue
             judged(entry, folder=True)
             folders = [entry]
@@ -122,17 +124,59 @@ def _walk(worktree: Path, entries: list[str]) -> list[dict]:
                             judged(rel, folder=True)
                             folders.append(rel)
                         else:
-                            keep(rel, item.is_symlink() or item.is_file(follow_symlinks=False))
-        for rel in found:
+                            keep(entry, rel, item.is_symlink() or item.is_file(follow_symlinks=False))
+        for entry, rel in found:
             info = os.lstat(worktree / rel)
             row = {"path": rel, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
             if stat.S_ISLNK(info.st_mode):
                 row["link"] = os.readlink(worktree / rel)
-            rows.append(row)
+            rows[entry].append(row)
     except OSError as exc:
         raise StaysError(f"unreadable: {exc}") from exc
-    rows.sort(key=lambda row: row["path"])
     return rows
+
+
+def _external_link(worktree: Path, row: dict) -> bool:
+    # Inspect the link text only. A target can be missing or on a different mount.
+    destination = worktree / Path(row["path"]).parent / row["link"]
+    return not Path(os.path.abspath(destination)).is_relative_to(worktree)
+
+
+def _partition(worktree: Path, groups: dict[str, list[dict]], is_tracked):
+    @functools.lru_cache(maxsize=None)
+    def generated_directory(directory: Path) -> bool:
+        if directory.name.endswith(".egg-info"):
+            return True
+        if directory.name == ".next":
+            return is_tracked(directory.parent / "package.json")
+        if directory.name == ".agent_runtime":
+            with os.scandir(worktree / directory) as entries:
+                item = next(entries, None)
+                return (item is not None and item.name == ".gitignore" and item.is_file(follow_symlinks=False)
+                        and next(entries, None) is None)
+        return False
+
+    def disposable(row):
+        if "link" in row:
+            return _external_link(worktree, row)
+        path = Path(row["path"])
+        return path.name.endswith(".tsbuildinfo") or any(
+            generated_directory(parent) for parent in path.parents
+            if parent.name.endswith(".egg-info") or parent.name in {".next", ".agent_runtime"})
+
+    kept, files, discarded = [], [], []
+    for entry, rows in groups.items():
+        if all(disposable(row) for row in rows):
+            discarded.extend(rows)
+        else:
+            # A result keeps the ignored directory intact, including its links and empty subfolders.
+            kept.append(entry)
+            files.extend(rows)
+    return kept, _by_path(files), _by_path(discarded)
+
+
+def _by_path(rows):
+    return sorted(rows, key=lambda row: row["path"])
 
 
 def _existing(path: Path) -> Path:
@@ -141,29 +185,33 @@ def _existing(path: Path) -> Path:
     return path
 
 
-def plan(worktree: Path, primary: Path, entries: list[str], *, unused_since: float) -> Plan:
+def plan(worktree: Path, primary: Path, entries: list[str], *, unused_since: float, is_tracked) -> Plan:
     """Reads only. Raises StaysError with the reason the results, and so the folder, stay: also when one was
     written after `unused_since`, which is all that shows of a training on another server."""
-    place = place_for(worktree, primary)
     entries = [entry.rstrip("/") for entry in entries]
+    entries, files, discarded = _partition(worktree, _walk(worktree, entries), is_tracked)
     left = unfinished(worktree, primary)  # only a check sees one: a removal puts it back first
+    # Recent links still count as activity. Rebuildable caches go with the checkout.
+    newest = max(chain(files, (row for row in discarded if "link" in row)),
+                 key=lambda row: row["mtime_ns"], default=None)
+    if newest is not None and newest["mtime_ns"] > unused_since * 1e9:
+        raise StaysError(f"written-lately: {newest['path']}")
+    if not files and left is None:
+        return Plan(worktree, None, [], [], None, discarded)
+    place = place_for(worktree, primary)
     if left is not None and _mover_may_live(left[1], place):
         raise StaysError(f"another-pass-is-moving-it: {place}")
     if left is None and os.path.lexists(place):
         raise StaysError(f"place-taken: {place}")
     if RECORD in entries:
         raise StaysError(f"name-taken: {RECORD}")
-    files = _walk(worktree, entries)
-    newest = max(files, key=lambda row: row["mtime_ns"], default=None)
-    if newest is not None and newest["mtime_ns"] > unused_since * 1e9:
-        raise StaysError(f"written-lately: {newest['path']}")
     if left is not None:
         here = {row["path"] for row in files}
         files += [row for row in left[1]["files"] if row["path"] not in here]
         entries += [entry for entry in left[1]["entries"] if entry not in entries]
     above = _existing(place)
     method = "rename" if os.stat(above).st_dev == os.stat(worktree).st_dev else "copy"
-    made = Plan(worktree, place, entries, files, method)
+    made = Plan(worktree, place, entries, files, method, discarded)
     if method == "copy":
         _require_space(made)
     return made
@@ -175,12 +223,14 @@ def _require_space(made: Plan) -> None:
 
 
 def still_there(made: Plan, entries: list[str]) -> bool:
-    """After the move: nothing ignored is left (renamed), or exactly what was copied, unchanged (copied)."""
-    if made.method == "rename":
-        return not entries
+    """Check the ignored files that stay until git removes the checkout."""
+    expected = made.discarded
+    if made.method == "copy":
+        copies = ({key: val for key, val in row.items() if key != "sha256"} for row in made.files)
+        expected = _by_path(chain(expected, copies))
     try:
-        return [{key: row[key] for key in row if key != "sha256"} for row in made.files] == _walk(
-            made.worktree, entries)
+        remaining = _walk(made.worktree, [entry.rstrip("/") for entry in entries])
+        return expected == _by_path(row for group in remaining.values() for row in group)
     except StaysError:
         return False
 

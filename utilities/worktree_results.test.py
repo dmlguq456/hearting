@@ -69,7 +69,10 @@ class Case(unittest.TestCase):
         self.jobs = self.fx.jobs = self.state / "jobs.log"
         self.jobs.write_text("")
         self.fx.audit = self.state / "worktree-cleanup.jsonl"
-        (self.fx.repo / ".gitignore").write_text("__pycache__/\nlog/\n*.pth\nnode_modules/\n*.env\n")
+        (self.fx.repo / ".gitignore").write_text(
+            "__pycache__/\nlog/\n*.pth\nnode_modules\n*.env\n"
+            "links/\nempty/\n*.tsbuildinfo\n*.egg-info/\n.next/\n.agent_runtime/\nenv\nenv.*\n"
+            "build/\nout/\ndist/\n")
         run(["git", "-C", str(self.fx.repo), "add", ".gitignore"])
         run(["git", "-C", str(self.fx.repo), "commit", "-qm", "ignore"])
         run(["git", "-C", str(self.fx.repo), "push", "-q", "origin", "main"])
@@ -184,6 +187,99 @@ class Goes(Case):
         before = self.hashes(path)
         self.sweep()
         self.assertEqual((path.exists(), self.hashes(self.place("merged"))), (False, before))
+
+    def test_local_main_ahead_does_not_hold_a_merged_folder_in_the_usual_place(self):
+        path = self.tree("merged", merged=True, results=False)
+        by_apply = self.tree("by-apply", merged=True, results=False)
+        explicit = self.tree("explicit", merged=True, results=False)
+        outside = self.root / "elsewhere" / "outside"
+        run(["git", "-C", str(self.fx.repo), "worktree", "add", "-q", "-b", "outside", str(outside), "main"])
+        run(["git", "-C", str(self.fx.repo), "commit", "--allow-empty", "-qm", "local only"])
+        for folder in (path, by_apply, explicit, outside):
+            self.age(folder)
+
+        self.assertIn(["remove", str(path), "merged"], self.preview())
+        self.assertIn("reasons=integration-not-pushed\n", self.fx.cleanup(outside, apply=True).stdout)
+        self.assertIn("reasons=integration-not-pushed\n",
+                      self.fx.cleanup(explicit, apply=True, integration_ref="main").stdout)
+        self.assertIn("status=removed\n", self.fx.cleanup(by_apply, apply=True).stdout)
+        self.sweep()
+        self.assertEqual((path.exists(), by_apply.exists(), outside.exists()), (False, False, True))
+
+    def test_disposable_entries_go_without_creating_a_raw_data_place(self):
+        path = self.tree("disposable", results=False)
+        external = self.root / "external"
+        external.mkdir()
+        (external / "still-here").write_bytes(b"outside")
+        (path / "node_modules").symlink_to(external)
+        (path / "links").mkdir()
+        (path / "links" / "existing").symlink_to(external / "still-here")
+        (path / "links" / "dangling").symlink_to("../../../external/missing")
+        byte_target = os.fsdecode(b"../../../external/\xff-missing")
+        (path / "links" / "byte-target").symlink_to(byte_target)
+        for directory in ("empty/nested", "demo.egg-info", ".next", ".agent_runtime"):
+            (path / directory).mkdir(parents=True)
+        for rel in ("build.tsbuildinfo", "demo.egg-info/PKG-INFO", ".next/bundle.js", ".agent_runtime/.gitignore"):
+            (path / rel).write_text("generated\n")
+        (path / "package.json").write_text("{}\n")
+        run(["git", "-C", str(path), "add", "package.json"])
+        run(["git", "-C", str(path), "commit", "-qm", "track the package manifest"])
+        for entry in path.rglob("*"):
+            if entry.name != ".git":
+                os.utime(entry, (0, 0), follow_symlinks=False)
+        self.age(path)
+
+        roots = (self.fx.repo, self.fx.wt_root, self.fx.remote, self.raw, external)
+        before = everything(*roots)
+        self.assertIn(["remove", str(path), "unmerged"], self.preview())
+        self.assertEqual(everything(*roots), before)
+        self.sweep()
+
+        self.assertFalse(path.exists())
+        self.assertEqual(list(self.raw.iterdir()), [])
+        self.assertEqual((external / "still-here").read_bytes(), b"outside")
+        self.assertFalse((external / "missing").exists())
+        audit = json.loads(self.fx.audit.read_text())
+        self.assertEqual({row["path"]: row["link"] for row in audit["discarded_links"]}, {
+            "node_modules": str(external), "links/existing": str(external / "still-here"),
+            "links/dangling": "../../../external/missing", "links/byte-target": byte_target})
+        self.assertNotIn("results_to", audit)
+
+    def test_a_mixed_result_directory_and_internal_links_are_moved_intact(self):
+        path = self.tree("mixed")
+        external = self.root / "missing"
+        log = path / "model" / "log"
+        (log / "outside").symlink_to(external)
+        (log / "empty").mkdir()
+        (path / "inside.tsbuildinfo").symlink_to("top.pth")
+        (path / "links").mkdir()
+        (path / "links" / "outside").symlink_to(external)
+        (path / ".next").mkdir()  # without a tracked package manifest, it counts as results
+        (path / ".next" / "run.bin").write_bytes(b"run")
+        (path / ".agent_runtime").mkdir()
+        (path / ".agent_runtime" / ".gitignore").touch()
+        (path / ".agent_runtime" / "run.bin").write_bytes(b"run")
+        for directory in ("build", "out", "dist"):
+            (path / directory).mkdir()
+            (path / directory / "run.bin").write_bytes(b"run")
+        for entry in path.rglob("*"):
+            if entry.name != ".git":
+                os.utime(entry, (0, 0), follow_symlinks=False)
+        self.age(path)
+        before = self.hashes(path)
+
+        self.sweep()
+
+        place = self.place(path.name)
+        self.assertEqual(self.hashes(place), before)
+        self.assertTrue((place / "model" / "log" / "empty").is_dir())
+        self.assertEqual(os.readlink(place / "model" / "log" / "outside"), str(external))
+        self.assertEqual(os.readlink(place / "inside.tsbuildinfo"), "top.pth")
+        for directory in (".next", ".agent_runtime", "build", "out", "dist"):
+            self.assertEqual((place / directory / "run.bin").read_bytes(), b"run")
+        self.assertFalse((place / "links").exists())
+        audit = json.loads(self.fx.audit.read_text())
+        self.assertEqual(audit["discarded_links"], [{"path": "links/outside", "link": str(external)}])
 
     def test_a_repository_without_a_remote_and_a_local_main_ahead_do_not_hold_an_unmerged_folder(self):
         ahead = self.tree("ahead")
@@ -345,12 +441,32 @@ class Stays(Case):
             self.assertIn(f"stays={why}", out)
 
     def test_names_that_look_secret(self):
-        for name in (".env", ".env.local", "prod.env", "id_rsa", "server.pem", "api_key.json", "token",
+        for name in (".env", ".env.local", "env", "env.production", "prod.env", "id_rsa", "server.pem", "api_key.json", "token",
                      "access_token.txt", "credentials.json", ".netrc", "auth.json"):
             self.assertTrue(RESULTS.looks_secret(name), name)
         for name in ("best.pth", "tokenizer.json", "speaker_token.pth", "epochs.jsonl", "keys.npy"):
             self.assertFalse(RESULTS.looks_secret(name), name)
         self.assertFalse(RESULTS.looks_secret("log_speaker_token", folder=True))
+
+    def test_env_names_keep_the_worktree(self):
+        trees = {}
+        for name, rel in (("plain-env", "env"), ("dotted-env", "log/env.production"),
+                          ("env-in-cache", "demo.egg-info/env")):
+            path = self.tree(name, results=False)
+            secret = path / rel
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("fixture only\n")
+            os.utime(secret, (0, 0))
+            self.age(path)
+            trees[path] = rel
+
+        rows = self.preview()
+        out = self.sweep()
+
+        for path, rel in trees.items():
+            self.assertIn(["keep", str(path), f"ignored-files (secret-looking-file: {rel})"], rows)
+            self.assertTrue((path / rel).is_file(), out)
+        self.assertEqual(list(self.raw.iterdir()), [])
 
     def test_too_many_files_are_not_moved(self):
         path = self.tree("many")
@@ -414,6 +530,9 @@ class WithoutRawDataFolder(Case):
 
     def test_results_stay_where_there_is_no_raw_data_folder(self):
         path, bare = self.tree("exp"), self.tree("bare", results=False)
+        generated = bare / "build.tsbuildinfo"
+        generated.write_text("cache")
+        self.age(bare)
         before = self.hashes(path)
         out = self.sweep()
         self.assert_kept(path, before, "stays=raw-data-root-not-configured", out=out)
@@ -442,6 +561,9 @@ class OtherFileSystem(Case):
     def test_results_are_copied_and_compared_before_the_originals_go(self):
         path = self.tree("exp")
         (path / "model" / "log" / "latest").symlink_to("run1")
+        outside = path / "node_modules"
+        outside.symlink_to(self.root / "external")
+        os.utime(outside, (0, 0), follow_symlinks=False)
         self.age_results(path)
         self.age(path)
         before, mtime = self.hashes(path), os.stat(path / "top.pth").st_mtime_ns
@@ -454,6 +576,8 @@ class OtherFileSystem(Case):
         record = json.loads((place / RESULTS.RECORD).read_text())
         self.assertEqual(record["method"], "copy")
         self.assertEqual({row["path"]: row["sha256"] for row in record["files"] if "link" not in row}, before)
+        audit = json.loads(self.fx.audit.read_text())
+        self.assertEqual(audit["discarded_links"], [{"path": "node_modules", "link": str(self.root / "external")}])
 
     def test_a_copy_that_does_not_match_keeps_the_original(self):
         path = self.tree("exp")
