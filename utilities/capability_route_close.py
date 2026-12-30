@@ -8,6 +8,8 @@ Split out of `capability-route.py`, which re-exports every name defined here.
 from __future__ import annotations
 
 import base64
+import copy
+import functools
 import hashlib
 import json
 import os
@@ -25,6 +27,7 @@ from dispatch_contract import (
     completion_conflict_attempt, evidence_digest, parse_registry_metadata,
 )
 from codex_dispatch_terminal import inspect_terminal_attempt
+from review_source_subject import held_gates
 
 from capability_route_base import (
     UI_TEXT, _exclusive_lock, arbitration_path, atomic_write, canonical_route_path,
@@ -55,11 +58,30 @@ def legacy_route_diagnostic(route):
         "classification":"version-tagged-read-only-bootstrap" if version != ROUTE_SCHEMA_VERSION else "current",
     }
 
+def _held_in_settlement(observe):
+    """Inside one settlement a passing answer stands until its claim (`review_source_subject.settlement_reads`).
+
+    A refusal, and an answer read from the caller's own registry rows, is never held.
+    """
+    @functools.wraps(observe)
+    def look(route, *, jobs=None, exact_terminal=False, **registry):
+        held=held_gates() if not any(value is not None for value in registry.values()) else None
+        key=(route.get("route_hash"),str(jobs),exact_terminal)
+        if held and key in held:
+            return copy.deepcopy(held[key])
+        rows=observe(route,jobs=jobs,exact_terminal=exact_terminal,**registry)
+        if held is not None and terminal_gate_proven(rows):
+            held[key]=copy.deepcopy(rows)
+        return rows
+    return look
+
+
 # Shared read-only terminal-gate seam: `close_route()` and `workflow-supervisor.py`'s
 # `status`/`complete` all need the same four-field marker-identity truth (route id,
 # route hash, node id, terminal-gate name, evidence readability, evidence hash), so it
 # lives once here and `workflow-supervisor.py` dynamically loads this module rather than
 # re-deriving it -- the dependency stays one-way (supervisor -> capability-route).
+@_held_in_settlement
 def terminal_gate_observation(route, *, jobs=None, exact_terminal=False, registry_rows=None,
                               registry_snapshot=None):
     """Per declared-terminal-node completion-gate truth, verified fresh from disk.
@@ -865,7 +887,8 @@ def close_route(route, route_file, commit=None, summary=None, publication=None,
     # Live, not stored: every close computes gate truth fresh from the completion
     # markers on disk. A route closed once is never retroactively reopened to
     # recompute this, so the sidecar's `terminal_gate_proven` reflects gate state at
-    # the moment of THIS close, not at any later inspection.
+    # the moment of THIS close, not at any later inspection. Inside a settlement that is
+    # the look its claim took under the registry lock, which fences every later marker write.
     gates=terminal_gate_observation(route, jobs=jobs, exact_terminal=terminal_commit_id is not None)
     # C-25c: a `close` that lands before the terminal node's `complete` used to
     # seal `terminal_gate_proven=false` permanently -- finalize could never

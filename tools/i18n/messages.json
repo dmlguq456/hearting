@@ -7846,6 +7846,26 @@
    "en": "Outside any project",
    "ko": "프로젝트 밖 자료"
   },
+  "show.cairn.reached.arrived": {
+   "en": "Cairn on the laptop: arrived{when}",
+   "ko": "노트북의 케언: 도착함{when}"
+  },
+  "show.cairn.reached.not-coming": {
+   "en": "Cairn on the laptop: this one is not sent down to the laptop",
+   "ko": "노트북의 케언: 노트북으로 내려가지 않는 산출물입니다"
+  },
+  "show.cairn.reached.waiting": {
+   "en": "Cairn on the laptop: not fetched yet — the app is on and will fetch it shortly",
+   "ko": "노트북의 케언: 아직 받지 않음 — 앱이 켜져 있어 곧 받습니다"
+  },
+  "show.cairn.reached.waiting_never": {
+   "en": "Cairn on the laptop: not fetched yet — it fetches once the Cairn app there is on",
+   "ko": "노트북의 케언: 아직 받지 않음 — 케언 앱을 켜면 받습니다"
+  },
+  "show.cairn.reached.waiting_since": {
+   "en": "Cairn on the laptop: not fetched yet — the app last asked at {when}; it fetches once the app is on",
+   "ko": "노트북의 케언: 아직 받지 않음 — 앱이 마지막으로 물은 때는 {when}입니다. 앱을 켜면 받습니다"
+  },
   "show.cairn.refused": {
    "en": "Cairn registration refused{which} — {reason}. {note}",
    "ko": "케언 등록 거절{which} — {reason}. {note}"
@@ -8369,6 +8389,10 @@
   "show.none": {
    "en": "No page has been handed over yet.",
    "ko": "아직 건넨 페이지가 없습니다."
+  },
+  "show.person.app_off": {
+   "en": "the laptop downloads it once the Cairn app is on",
+   "ko": "노트북에는 케언 앱을 켜면 내려받습니다"
   },
   "show.person.handed": {
    "en": "“{title}” ({label}) in Cairn artifacts, under ‘건넨 것’ (handed over)",

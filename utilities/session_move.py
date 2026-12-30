@@ -52,6 +52,7 @@ LOOK_AGAIN_SECONDS = 4
 CLOSE_SECONDS = 30   # a window's normal exit, and its harness letting go of the file
 OPEN_SECONDS = 60    # a started window until its session is there
 TRUST_SECONDS = 600  # the same while a person has to say that the folder is trusted
+LATE_SECONDS = 20    # the same once the command that opens a window has given it up
 EXIT_SECONDS = 180   # a window whose exit keys were sent and that takes longer
 SEND_SECONDS = 900   # reading a large conversation through on either server
 SPARE_KB = 1 << 20   # what stays free there beside the conversations
@@ -617,7 +618,14 @@ def _open(host, windows, started, say, t):
             up = _until(lambda: is_up(window), TRUST_SECONDS if trust else OPEN_SECONDS)
             if trust and not up:
                 break  # each further window would only ask the same
-    return [window for window in windows if not is_up(window)]
+    left = list(windows)
+
+    def all_up():
+        left[:] = [window for window in left if not is_up(window)]
+        return not left
+
+    _until(all_up, LATE_SECONDS)  # a window its own command gave up after half a minute may come up all the same
+    return left
 
 
 # --- the command -----------------------------------------------------------
