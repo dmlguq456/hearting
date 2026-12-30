@@ -4409,41 +4409,137 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
                 self.assertEqual(len(sent), 1)
                 self.assertIn(record["delivery_id"], sent[0]["text"])
 
-    def test_what_an_older_watcher_queued_only_gets_its_receipt_recorded_under_its_original_key(self):
+    def queued_before(self, state, *, origin="watcher-before-clear", target="watcher-after-clear"):
+        """An ordinary notice an older release's watcher put in this thread's queue, or tried to."""
         module = load_completion_module()
         pending = module.pending_delivery
-        origin, target = "watcher-before-clear", "watcher-after-clear"
-        _meta, record = self.ordinary(origin)
-        self.edge("codex", origin, target)
-        claimed = pending.claim(self.root, origin, record["delivery_id"], claim_owner="older-watcher", lease_seconds=30,
+        _meta, record = self.ordinary(origin, label=state)
+        if origin != target:
+            self.edge("codex", origin, target)
+        delivery = record["delivery_id"]
+        claimed = pending.claim(self.root, origin, delivery, claim_owner="older-watcher", lease_seconds=30,
             require_generation_proof=True, live_recipient_generation=(origin, "1"), jobs=self.jobs)
-        identity = pending.submission_fence_identity(claimed, target)
-        for step in (pending.prepare_submission_fence, pending.record_submission_accepted):
-            step(self.root, origin, record["delivery_id"], claim_owner="older-watcher", expected_identity=identity)
-        path = pending.record_path(self.root, origin, record["delivery_id"])
-        self.change(path, claim_deadline_ns=time.monotonic_ns() - 1)
-        watcher = module.NoticeWatcher(SimpleNamespace(jobs=self.jobs, parent_session_id=target, interval=0.1,
+        mine = {"claim_owner": "older-watcher", "expected_identity": pending.submission_fence_identity(claimed, target)}
+        fence = pending.prepare_submission_fence(self.root, origin, delivery, **mine)
+        if state == "accepted":
+            pending.record_submission_accepted(self.root, origin, delivery, **mine)
+        elif state == "not-accepted":
+            pending.record_submission_not_accepted(self.root, origin, delivery, **mine,
+                expected_attempt=fence["attempt"], reason="queue-rpc-refused:thread/queue/add:-32600:fixture")
+            pending.release_claim(self.root, origin, delivery, claim_owner="older-watcher")
+        path = pending.record_path(self.root, origin, delivery)
+        if state != "not-accepted":
+            self.change(path, claim_deadline_ns=time.monotonic_ns() - 1)
+        watcher = module.NoticeWatcher(SimpleNamespace(jobs=self.jobs, parent_session_id=target, interval=0.05,
             sealed_batch_id="", queue_socket=self.root / "private.sock"), {"att-waited-for"}, None)
-        before = path.read_bytes()
-        with mock.patch.object(watcher, "_one", wraps=watcher._one) as one:
-            self.assertEqual(self.look(module, watcher), [])   # still in the queue: looked at, not touched
-            self.assertEqual(one.call_count, 1)
-            self.assertEqual(self.look(module, watcher, consumed={"id": "turn"}), [])
-            self.assertEqual(one.call_count, 1)                # being read writes nothing: the next full look
-            self.assertEqual(path.read_bytes(), before)
-            watcher._full_look_at = 0.0
-            self.assertEqual(self.look(module, watcher, consumed={"id": "turn"}), [])
-        self.assertEqual(pending.read(self.root, origin, record["delivery_id"])["state"], "acked")
-        self.assertIsNone(pending.read(self.root, target, record["delivery_id"]))
-        watcher._candidate_paths()
-        self.assertEqual(set(watcher._folders), {target})      # nothing is left to observe there
+        return module, watcher, path, origin, target
+
+    def test_what_an_older_watcher_queued_only_gets_its_receipt_recorded_under_its_original_key(self):
+        for state in ("prepared", "accepted"):
+            with self.subTest(state=state):
+                module, watcher, path, origin, target = self.queued_before(state, origin="before-" + state,
+                                                                           target="after-" + state)
+                pending, before = module.pending_delivery, path.read_bytes()
+                self.assertEqual(self.look(module, watcher), [])   # still in the queue: looked at, not touched
+                with mock.patch.object(watcher, "_one") as one:
+                    self.look(module, watcher)
+                    one.assert_not_called()                        # being read writes nothing: the next full look
+                self.assertEqual(path.read_bytes(), before)
+                watcher._full_look_at = 0.0
+                self.assertEqual(self.look(module, watcher, consumed={"id": "turn"}), [])
+                self.assertEqual(pending.read(self.root, origin, path.stem)["state"], "acked")
+                self.assertIsNone(pending.read(self.root, target, path.stem))
+                watcher._candidate_paths()
+                self.assertEqual(set(watcher._folders), {target})  # nothing is left to finish there
+
+    def test_a_notice_read_after_the_last_full_look_is_recorded_when_the_last_watcher_ends(self):
+        module, watcher, path, origin, _target = self.queued_before("accepted")
+        history = []
+        with mock.patch.object(module.codex_queue_delivery, "send_at_least_once") as send, \
+             mock.patch.object(module.codex_queue_delivery, "_known_consumed",
+                               side_effect=lambda *_a, **_k: history.append(1) or ({"id": "turn"} if read else None)):
+            read = False
+            watcher.start()
+            limit = time.monotonic() + 20
+            while not history and time.monotonic() < limit:
+                time.sleep(0.01)
+            time.sleep(0.2)
+            self.assertNotEqual(module.pending_delivery.read(self.root, origin, path.stem)["state"], "acked")
+            read = True                                            # the thread reads it; its wait ends at once
+            watcher.stop.set()
+            watcher.thread.join(20)
+        send.assert_not_called()
+        self.assertEqual(module.pending_delivery.read(self.root, origin, path.stem)["state"], "acked")
+
+    def test_the_last_look_only_records_receipts(self):
+        module, watcher, _path, _sid, _target, _meta = self.notice()
+        watcher.stop.set()
+        with mock.patch.object(module.codex_queue_delivery, "send_at_least_once") as send, \
+             mock.patch.object(module.notice_receipt, "validate_pending_record") as judged:
+            watcher._run()
+        send.assert_not_called()
+        judged.assert_not_called()
+
+    def test_a_notice_the_queue_refused_an_older_watcher_is_sent_once_and_frees_the_runner(self):
+        module, watcher, path, origin, target = self.queued_before("not-accepted")
+        pending = module.pending_delivery
+        with self.courier("codex", target, receive=True) as sent:
+            _notice_fixture().peer_steward._reconcile_obligations(self.store, self.duties(origin))
+        self.assertEqual(sent, [])                                 # the runner does not pass that fence
+        time.sleep(0.1)                                            # the record's first retry delay
+        delivered = self.look(module, watcher)
+        self.assertEqual([item["thread_id"] for item in delivered], [target], list(watcher.errors))
+        self.assertEqual(pending.read(self.root, origin, path.stem)["state"], "acked")
+        self.assertEqual(self.look(module, watcher), [])
+
+    def test_a_refused_notice_that_is_no_longer_current_is_not_sent(self):
+        module, watcher, path, origin, _target = self.queued_before("not-accepted")
+        time.sleep(0.1)
+        with mock.patch("dispatch_notice_state.notice_is_current", return_value=False):
+            self.assertEqual(self.look(module, watcher), [])
+        self.assertEqual(module.pending_delivery.read(self.root, origin, path.stem)["expiry_reason"],
+                         "notice-obligation-resolved")
+
+    def test_a_stop_another_carrier_holds_is_not_opened_again_until_its_lease_ends(self):
+        module, watcher, path, sid, _target, _meta = self.notice()
+        sibling = module.NoticeWatcher(watcher.args, {"att-still-running"}, None)
+        pending = module.pending_delivery
+        pending.claim(self.root, sid, path.stem, claim_owner="another-carrier", lease_seconds=300,
+            require_generation_proof=True, live_recipient_generation=(sid, "1"), jobs=self.jobs)
+        time.sleep(0.15)                                           # past the clock tick of that write
+        opened, read_text = [], Path.read_text
+        def counted(this, *args, **kwargs):
+            if this == path:
+                opened.append(this)
+            return read_text(this, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", counted):
+            for one in (watcher, sibling):
+                self.look(module, one)
+                opened.clear()
+                for _pass in range(4):
+                    self.assertEqual(self.look(module, one), [])
+                self.assertEqual(opened, [])
+        self.change(path, claim_deadline_ns=time.monotonic_ns() - 1)
+        copy = path.with_name("written-anew")                      # as every writer does: a new file in its place
+        copy.write_bytes(path.read_bytes())
+        copy.replace(path)
+        self.assertEqual(len(self.look(module, watcher)), 1, list(watcher.errors))
+        self.assertEqual(pending.read(self.root, sid, path.stem)["state"], "acked")
+
+    def test_a_lease_that_runs_out_unchanged_is_taken_at_the_next_look(self):
+        module, watcher, path, sid, _target, _meta = self.notice()
+        module.pending_delivery.claim(self.root, sid, path.stem, claim_owner="another-carrier", lease_seconds=1.5,
+            require_generation_proof=True, live_recipient_generation=(sid, "1"), jobs=self.jobs)
+        self.assertEqual(self.look(module, watcher), [])
+        time.sleep(1.6)
+        self.assertEqual(len(self.look(module, watcher)), 1, list(watcher.errors))
 
     def test_only_a_changed_file_is_read_again_and_a_sibling_wakes_nobody(self):
         module, one, _path, sid, _target, _meta = self.notice()
         _module, two, _path, _sid, _target, other = self.notice()
         idle = module.NoticeWatcher(one.args, {"att-still-running"}, None)
-        with mock.patch.object(module.NoticeWatcher, "_owed", autospec=True,
-                               side_effect=module.NoticeWatcher._owed) as read, \
+        with mock.patch.object(module.NoticeWatcher, "_open_notice", autospec=True,
+                               side_effect=module.NoticeWatcher._open_notice) as read, \
              mock.patch.object(idle, "_one", wraps=idle._one) as taken:
             time.sleep(0.15)                                   # past the clock tick of the fixture's writes
             self.look(module, idle)
@@ -4495,19 +4591,18 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
 
     def test_a_stop_that_cannot_be_sent_is_not_judged_again_until_the_queue_answers(self):
         module, watcher, path, sid, _target, _meta = self.notice()
-        gone = module.codex_queue_delivery.QueueDeliveryError("queue-endpoint-unavailable")
-        with mock.patch.object(module.notice_receipt, "validate_pending_record",
+        gone, answers = module.codex_queue_delivery.QueueDeliveryError("queue-endpoint-unavailable"), False
+        with mock.patch.object(module, "_control_socket_connection_failed", side_effect=lambda _path: not answers), \
+             mock.patch.object(module.notice_receipt, "validate_pending_record",
                                side_effect=module.notice_receipt.validate_pending_record) as judged:
             self.look(module, watcher, send=gone)
             tried = judged.call_count
             for _pass in range(5):
                 self.look(module, watcher, send=gone)
             self.assertEqual(judged.call_count, tried)
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as endpoint:
-                endpoint.bind(str(watcher.args.queue_socket))
-                endpoint.listen()
-                time.sleep(0.1)                                # the first retry delay of the record
-                self.assertEqual(len(self.look(module, watcher)), 1)
+            answers = True
+            time.sleep(0.1)                                    # the first retry delay of the record
+            self.assertEqual(len(self.look(module, watcher)), 1)
         self.assertEqual(module.pending_delivery.read(self.root, sid, path.stem)["state"], "acked")
 
     def test_a_deferred_claim_is_not_judged_again_before_its_time(self):

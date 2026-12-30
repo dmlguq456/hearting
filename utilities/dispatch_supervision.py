@@ -912,15 +912,19 @@ def running_batch_evidence(jobs, attempts):
     Each member's registry row, its exact process judged live as the join judges it, and its route's
     journal, where a raised gate or a parent's close is written first. While this stays equal a join
     can only say "still running" again, so its caller may rest on it instead of proving the route,
-    the lineage and every process of the host once more.
+    the lineage and every process of the host once more. It never scans the host itself: a member
+    whose recorded launch process is gone is a full look's to judge.
     """
+    from dispatch_contract import observed_attempt_liveness
     from runtime_observation import file_generation
     from workflow_state import WorkflowLedger
     try:
         rows, evidence = _rows(Path(jobs), attempts), []
         for aid in sorted(attempts):
             status, meta = rows[aid]
-            if status not in {"open", "running"} or _settlement_decision(status, meta)[0].state != "alive":
+            # The end of its log says nothing while that process lives, so it is not read.
+            if (status not in {"open", "running"} or not _registered_process_live(meta)
+                    or observed_attempt_liveness(status, meta, terminal_receipt_gate=True).state != "alive"):
                 return None
             route = meta.get("owner_route_id") or meta.get("route_id")
             try:
