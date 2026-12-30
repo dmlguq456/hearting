@@ -233,9 +233,7 @@ The following paths are a sealed-evidence exception set. These exact prefixes
 top-level class. Census does not follow symlinks. The set is closed: adding,
 removing, or widening an entry requires a product-spec revision. W7H (PRD v15 §31 D-85-b) moved the
 content of every row into a sealed residue cycle of the campaign named in the last column; the exact
-prefix now names the compat-row source and stays protected in the census and retire exclusions, and the
-core-sync check (`artifact_cutover._core_sync_observation`) requires both the prefix and its relocation
-locator to be declared here.
+prefix now names the compat-row source.
 
 | Exact path | Meaning | Disposition class | Relocated to (W7H, 2026-09-05; campaign `campaigns/2026-09-05_2026-08-24-artifact-knowledge-index-w7/`) |
 |---|---|---|---|
@@ -246,7 +244,7 @@ locator to be declared here.
 | `spec/artifact-path-contract/_internal/research/` | retained artifact-path-contract research evidence | `C-LEG(sealed-evidence)` | `campaigns/2026-09-05_2026-08-24-artifact-knowledge-index-w7/2026-08-24_artifact-path-contract/` |
 | `research/hermes-agent/.gitignore` | retained research repository-control evidence | `C-LEG(sealed-evidence)` | `campaigns/2026-09-05_2026-08-24-artifact-knowledge-index-w7/2026-06-29_hermes-agent/` |
 
-**Write cutover.** The legacy `C-DUR` buckets above (`analysis_project/`, `research/`, `spec/`, `plans/`, `documents/`, `experiments/`, `designs/`) are writable only while the producer cutover is inactive (`.runtime/artifact-producer/v1/cutover.json` absent). Once activated (by the approval package, or by `begin` as described below), normal process outputs, except small-work daily records, land under a cycle's `campaigns/<campaign-locator>/<cycle-locator>/artifacts/`; cycle-bound internal support may also use that exact cycle's `_internal/<non-empty-valid-relative-locator>`. These are actual cycle-relative paths, with no move or alias between them. IDs are issued by `begin` before the first write, and `artifact_producer.py check-write` is the location judgment (legacy top level, `shared/`, campaign records, unknown cycles, containment) a writer may call; no hook calls it. Finalizing a cycle records its completion at that moment and does not lock it: a finalized cycle's files can still be written, edited, moved or deleted (artifact-path-contract §45 D-123). The approval-gated follow-ups run through `utilities/artifact_cutover.py`: `migrate-delta`/`migrate-seal` copy the census-classified legacy delta into one sealed cycle and new shared revisions (sources preserved, journaled), `compat-close` records the map set legacy readers resolve through (`resolve-legacy`; the spec gate falls back to the latest `shared/spec/` revision), and `retire` deletes only digest-verified, backed-up sources. Existing legacy content stays readable; nothing is moved or deleted by activation. Readers resolve a bucket through `utilities/artifact_reader.py` (cycle dirs → latest shared revision → the legacy bucket as a read-only fallback, missing legacy paths via `resolve-legacy`); a reader that still opens `<root>/<bucket>/` directly sees only the retirement exclusions. A gated lump cycle from an earlier migration is retro-split into D-23-bounded cycles through `artifact_resplit.py resplit-legacy-cycle` (gates `r1`/`r2`/`r3`), never by editing the lump tree in place. `fleet_cutover_gate.py complete --require-resplit` additionally blocks a root that still has an unresplit lump remaining. The historical `campaigns/<camp-id>/cycles/<cyc-id>/` layout is moved into readable `<date>_<slug>` locators by `utilities/artifact_relayout.py` (`plan` is a pure read; `apply` is a journaled same-filesystem rename with per-operation inverse rows, D-92 retroactive naming, and a D-82 compat-map append so old ID locators keep resolving; `resume`/`rollback` replay the journal; a nonterminal run is a typed `relayout-in-progress` hold that `artifact_reader.py hold` reports). Completion closes the D-91 transition window for that root, after which `begin` refuses a slugless route (`route-slug-missing`), and `fleet_cutover_gate.py complete --require-relayout` blocks a root that still has a legacy-shaped campaign or cycle directory. What W7C/W7G left at the legacy top level (stage internals, project materials, route containers, sealed W7 evidence, trash) is disposed of by `utilities/artifact_residue.py` (`plan` pure read; `apply --route-file` derives one route per residue cycle, moves files by rename into sealed residue cycles that cite their origin, into `documents` cycles, or into `.runtime/routes/legacy/`, appends compat rows and re-points a moved map file; `retire-trash --approval` is the only deletion path and backs up first; a live symlink whose siblings already migrated rejoins them by rename — link bytes preserved, a `kind: symlink` compat row with `relocated_from`, the sealed manifest untouched — while a link with no mapped ancestor, a relative link that would not resolve at its new home, and a dangling link stay typed deferrals; `spec/` stays a typed deferral while consumers still read it, and moves as root support residue only under `--include-spec-top`); `fleet_cutover_gate.py complete --require-residue` blocks a root whose top level holds anything but typed deferrals.
+**Write cutover.** The legacy `C-DUR` buckets above (`analysis_project/`, `research/`, `spec/`, `plans/`, `documents/`, `experiments/`, `designs/`) are writable only while the producer cutover is inactive (`.runtime/artifact-producer/v1/cutover.json` absent). Once activated (by the approval package, or by `begin` as described below), normal process outputs, except small-work daily records, land under a cycle's `campaigns/<campaign-locator>/<cycle-locator>/artifacts/`; cycle-bound internal support may also use that exact cycle's `_internal/<non-empty-valid-relative-locator>`. These are actual cycle-relative paths, with no move or alias between them. IDs are issued by `begin` before the first write, and `artifact_producer.py check-write` is the location judgment (legacy top level, `shared/`, campaign records, unknown cycles, containment) a writer may call; no hook calls it. Finalizing a cycle records its completion at that moment and does not lock it: a finalized cycle's files can still be written, edited, moved or deleted (artifact-path-contract §45 D-123). Existing legacy content stays readable; nothing is moved or deleted by activation. Readers resolve a bucket through `utilities/artifact_reader.py` (cycle dirs → latest shared revision → the legacy bucket as a read-only fallback, missing legacy paths via `utilities/artifact_cutover.py resolve-legacy`); a reader that still opens `<root>/<bucket>/` directly sees only what is still there. The move of old content into this layout finished on 2026-09-07 and its commands are gone. The maps, journals and `compat.json` it left under `.runtime/artifact-producer/v1/` are only read: `resolve-legacy` answers an old path through them (latest map wins), and the spec gate falls back to the latest `shared/spec/` revision. A historical `campaigns/<camp-id>/cycles/<cyc-id>/` folder stays readable where it is. A root whose D-91 transition window that move closed (`relayout.json`) has `begin` refuse a slugless route (`route-slug-missing`).
 
 **Cutover 이전 상태.** 아직 cutover되지 않은 root는 두 상태로 갈린다. runtime-owned 이름
 (`.`-prefix, `_scratch/`) 밖에 내용이 하나도 없는 root의 첫 `begin`은 legacy로 떨어지지 않고
@@ -260,27 +258,13 @@ locator to be declared here.
 `check-write`/`resolve-output`은 그 root를 열지 않고 typed `legacy_fallback` block(기본 `warn`,
 `AGENT_ARTIFACT_INACTIVE_FALLBACK=deny`로 거부 전환)을 싣는다. `deny`를 뒤집는 유일한 수단은
 root-specific·만료 필수 compatibility override
-`.runtime/artifact-producer/v1/compat-override.json` 하나뿐이다. 복수 root의 완료 판정은
-read-only 도구 `utilities/fleet_cutover_gate.py`가 소유한다. 상태·필드·검증 규칙의 정본은
+`.runtime/artifact-producer/v1/compat-override.json` 하나뿐이다. 상태·필드·검증 규칙의 정본은
 `spec/artifact-path-contract/prd.md` §27이며 여기서 되풀이하지 않는다.
 
 **Population.** `_scratch/` is the sole exact census exclusion; no other name is
 excluded by name. Census never follows symlinks: a symlink is recorded as its own
 row and produces no descendant rows, and a symlink whose target resolves outside
 the canonical root is not canonical content.
-
-**Sealed bytes maintenance.** (§45 이후 마감된 cycle의 파일은 이 명령 없이 고치고 지울 수 있다. 아래는 남아 있는 명시적 복구 도구의 계약이다.) `utilities/artifact_restore_sealed.py`의 명시적
-operator `apply`는 sealed manifest가 이미 선언한 부재 regular file의 exact
-SHA/size bytes만 no-follow dirfd·no-replace 게시로 복구한다. 전체 요청은
-lock·staging·기록 생성 전에 검증하며 source identity/bytes와 target을 게시
-전후 다시 검증한다. request digest는 입력 일치만 증명하며 사람 승인이나
-새 실행권을 발급하지 않는다. 일반 `check-write`, producer state/recovery와
-기존 manifest/map/receipt/marker는 변경하지 않는다. 별도 OPEN 작업 cycle의
-prepared 기록으로 결속한 자기 staging↔target의 일시 hardlink만 허용하고
-archive/foreign link는 거부한다. 기존 exact 파일은 보존하고, crash 재개는
-부재 파일만 이어가며 이전 성공을 덮어쓰거나 삭제하지 않는다. dry-run은
-같은 전체 검증을 쓰기 없이 수행한다. 결과는 실제 파일 관측과 새 작업
-기록이며 봉인 상태 승격이나 비협조 writer의 전역 원자성 보장이 아니다.
 
 **Runtime records.** The canonical route lifecycle record is
 `<artifact-root>/.runtime/routes/<route_id>.json`, with the sole terminal sidecar
@@ -560,36 +544,15 @@ route, shared-reference and artifact bytes remain unchanged. Any other
 degraded reason, closed campaign, non-placeholder key or incomplete sealed
 cycle set is refused before mutation.
 
-**Campaign/cycle locator amendment.** `artifact_locator_amendment.py
-prepare|apply|verify` is the sole supported correction surface when an applied
-campaign metadata amendment has left an `_unassigned` physical locator or
-sealed cycle names that hide their revision order. It moves the campaign and
-its named cycle directories to collision-free `<date>_<slug>` canonical
-locators, updates only the corresponding locator/slug/title record fields,
-the cycle display-title declaration, campaign display-title locator, and both
-derived indexes. Stable IDs, campaign membership and order, parent lineage,
-sealed manifest, `.cycle.json`, artifact, route/outcome and shared-reference
-bytes remain unchanged. Old route evidence paths stay readable through
-root-contained relative symlink redirects; authoritative locator scans ignore
-those redirects and index only real canonical directories. Prepare and apply
-hold the producer admission lock, bind exact directory and byte preimages to a
-durable journal, reject target collisions or foreign manifest bindings, roll
-back interrupted partial moves only from recognized pre/post states, and make
-an identical committed replay verify-only and idempotent.
+**Amended locators.** Where an earlier locator amendment moved a campaign or
+its cycles, old route evidence paths stay readable through root-contained
+relative symlink redirects. Authoritative locator scans ignore those redirects
+and index only real canonical directories.
 
-**Campaign run log correction.** A legacy aggregate `experiments/_RUNLOG.md`
-that W7G mechanically promoted into a one-file cycle has no independent work
-boundary. `artifact_resplit.py repair-runlog-cycle` is the sole correction
-surface: it accepts only an active campaign's sealed resplit cycle whose one
-primary experiment revision is exactly that locator, requires an exact dry-run
-expectation and an external verified backup, preserves the Markdown bytes as
-`campaigns/<campaign-locator>/RUNLOG.md`, records its digest and source cycle in
-`campaign.json.runlog`, removes only that cycle's live projection, appends a
-compatibility redirect, and rebuilds derived indexes. The campaign run log is
-metadata, not a cycle or closure criterion. Historical manifests, migration
-journals, and compatibility maps outside the named projection remain
-byte-identical; the named manifest and route records are retired whole after
-backup rather than rewritten.
+**Campaign run log.** `campaigns/<campaign-locator>/RUNLOG.md` may hold an
+aggregate run log that the finished migration moved there, with its digest and
+source cycle in `campaign.json.runlog`. It is metadata, not a cycle or closure
+criterion.
 
 **Exactly one disposition.** Except for `_scratch/`, every regular file and
 container under the artifact root has exactly one disposition, and none is left

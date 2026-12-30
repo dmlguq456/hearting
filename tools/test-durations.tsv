@@ -60,8 +60,6 @@ loops/drill/testbed.test.py	24.46
 loops/runtime-watch.test.sh	3.40
 tools/adaptation-guard.test.sh	163.23
 tools/argparse_abbrev_guard.test.py	42.17
-tools/artifact_dedup_hardlink.test.py	1.38
-tools/artifact_w8_handoff.test.py	12.50
 tools/bytecode-cache-tolerance.test.sh	98.95
 tools/capability_topology.test.py	2.88
 tools/check_sd_procedure_hooks.test.py	1.32
@@ -573,7 +571,6 @@ utilities/artifact_index.test.py	0.81
 utilities/artifact_journal.test.py	126.96
 utilities/artifact_lifecycle.test.py	6.37
 utilities/artifact_lifecycle_d9.test.py	4.32
-utilities/artifact_locator_amendment.test.py	1.16
 utilities/artifact_locator_index.test.py	133.05
 utilities/artifact_manifest.test.py	0.47
 utilities/artifact_manifest_copies.test.py	5.07
@@ -587,15 +584,10 @@ utilities/artifact_raw_audit.test.py	18.17
 utilities/artifact_reader.test.py	1.84
 utilities/artifact_receipt.test.py	2.41
 utilities/artifact_records_folder.test.py	5.43
-utilities/artifact_relayout.test.py	14.83
 utilities/artifact_request.test.py	70.80
-utilities/artifact_residue.test.py	31.69
-utilities/artifact_resplit.test.py	156.65
-utilities/artifact_restore_sealed.test.py	152.98
 utilities/artifact_root_relative.test.py	37.90
 utilities/artifact_seal_abolition.test.py	80.22
 utilities/artifact_snapshot.test.py	13.75
-utilities/artifact_spec_backfill.test.py	2.66
 utilities/artifact_spec_current.test.py	11.50
 utilities/artifact_spec_storage.test.py	3.24
 utilities/artifact_tidy_blockers.test.py	39.43
@@ -767,7 +759,6 @@ utilities/experiment_briefing.test.py	3.82
 utilities/experiment_catalog.test.py	11.72
 utilities/experiment_consumers.test.py	5.17
 utilities/fixture_memory.test.py	5.62
-utilities/fleet_cutover_gate.test.py	18.42
 utilities/foreground_activity.test.py	1.86
 utilities/foreground_activity_namespace.test.py	0.34
 utilities/foreground_terminal.test.py	2.02

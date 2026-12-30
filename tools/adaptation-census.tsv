@@ -14,13 +14,10 @@ shared-utility-deferred	artifact-quiescence.py
 shared-utility-deferred	artifact_campaign.py
 shared-utility-deferred	artifact_campaign_documents.py
 shared-utility-deferred	artifact_cycle_titles.py
-shared-utility-deferred	artifact_locator_amendment.py
 shared-utility-deferred	artifact_markdown.py
 shared-utility-deferred	artifact_metadata_amendment.py
 shared-utility-deferred	artifact_nofollow.py
-shared-utility-deferred	artifact_restore_sealed.py
 shared-utility-deferred	artifact_root_alias.py
-shared-utility-deferred	artifact_spec_backfill.py
 shared-utility-deferred	artifact_spec_current.py
 shared-utility-deferred	artifact_spec_storage.py
 shared-utility-deferred	artifact_viewer.py
@@ -210,9 +207,6 @@ utility-deferred	artifact_reader.py
 utility-deferred	artifact_reader.test.py
 utility-deferred	artifact_request.py
 utility-deferred	artifact_receipt.py
-utility-deferred	artifact_relayout.py
-utility-deferred	artifact_residue.py
-utility-deferred	artifact_resplit.py
 utility-deferred	artifact_root_selection.py
 utility-deferred	artifact_workflow_groups.py
 utility-deferred	attempt-view.py
@@ -340,7 +334,6 @@ utility-deferred	experiment_board.py
 utility-deferred	experiment_catalog.py
 utility-deferred	deliverables.py
 utility-deferred	extract_web_figures.py
-utility-deferred	fleet_cutover_gate.py
 utility-deferred	foreground_terminal.py
 utility-deferred	frame_interview.py
 utility-deferred	framed_start_fixture.py
@@ -469,10 +462,6 @@ tool-deferred	adaptation-exemptions.tsv
 tool-deferred	adaptation-guard.test.sh
 tool-deferred	answer-wait-audit.py
 tool-deferred	argparse_abbrev_guard.test.py
-tool-deferred	artifact-dedup-hardlink.py
-tool-deferred	artifact-w8-handoff.py
-tool-deferred	artifact_dedup_hardlink.test.py
-tool-deferred	artifact_w8_handoff.test.py
 tool-deferred	browser-acceptance
 tool-deferred	build-manifest.py
 tool-deferred	bytecode-cache-tolerance.test.sh
