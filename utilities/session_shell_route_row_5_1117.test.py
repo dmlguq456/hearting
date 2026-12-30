@@ -6,7 +6,7 @@ Three scenes of one grammar, everything synthetic:
     NOW under it. The default panel setting `worker_box` (`closed`) draws the workers in a box whose top line is the stage line
     (`┌ 3/6: execute ──┐`); `none` is the old form (`3/6: execute` as a row, the workers hung by `↳`), which most of
     the scenes below read in;
-  * a frame route: `frame → ??`, its two legs hung straight under the route (`↳ frame`, `↳ frame-alt`, no box); when the legs are
+  * a frame route: `frame → ??`, its two legs straight under the route (`frame`, `alt`, no box, no arrow); when the legs are
     done it waits for the direction (`◑ frame → ?? · waiting for direction`, not blinking);
   * a route its owner does alone: `code(quick)` / title / owner with CTX / its NOW, no stage line.
 A session shows a time only where it has its own (a worker's, at the end of its last NOW row); an owner never does: the route's time is the one at
@@ -146,9 +146,10 @@ assert(!long.some(s=>/in the row/.test(s)),long.join('\n'));
 
     def test_a_frame_route_hangs_its_two_legs_under_it_and_waits_for_the_direction(self):
         self.node(r"""
-// (11-18: the legs hang under the route as they did, no box, whatever `worker_box` says; 11-30: each is its who row with its CTX at the right edge, its NOW one row under it with its time.)
-const legs=w=>[tm('  ↳ ⠋ frame     claude Opus 5.5 xhigh','18%',w),tm('      Reading the held messages','4m',w),
- tm('  ↳ ⠋ frame-alt codex GPT-5.5 xhigh','4m 11%',w)];      // (a leg with no NOW has no empty row under it: its time stands on its who row)
+// (11-18: the legs stand under the route, no box, whatever `worker_box` says; 11-30: each is its who row with its CTX at the right edge, its NOW one row under it with its time;
+// 12-30: where an owner's row stands and in its columns, so `frame`, `alt`, `owner` and `worker` name their harness under each other.)
+const legs=w=>[tm('  ⠋ frame  claude Opus 5.5 xhigh','18%',w),tm('    Reading the held messages','4m',w),
+ tm('  ⠋ alt    codex GPT-5.5 xhigh','4m 11%',w)];      // (a leg with no NOW has no empty row under it: its time stands on its who row)
 for(const o of [{},NB])assert.deepEqual(only(R.frame,50,o),[tm('● frame → ??','4m',50),'  보류된 메시지 조사',...legs(50)],JSON.stringify(o));
 assert.deepEqual(only(R.frame,60).slice(2),legs(60));
 // Done, the two legs gone and the answer asked for: the mark `◑`, no legs, the word; it does not blink.
@@ -163,9 +164,26 @@ for(let h=40;h>=12;h--){
  const rows=box(draw([R.frame],50,h));
  if(!rows.length)break;
  assert(rows[0]===tm('● frame → ??','4m',50)&&rows[1]==='  보류된 메시지 조사',h+'\n'+rows.join('\n'));
- if(!rows.some(s=>/Reading the held/.test(s))){assert(rows.filter(s=>/↳/.test(s)).length===2&&rows.length===4,h+'\n'+rows.join('\n'));folded=true;break;}
+ if(!rows.some(s=>/Reading the held/.test(s))){assert(rows.filter(s=>/^  ⠋ (frame|alt) /.test(s)).length===2&&rows.length===4,h+'\n'+rows.join('\n'));folded=true;break;}
 }
 assert(folded,'the legs fold into one row each at some height');
+""")
+
+    def test_every_doer_names_its_harness_in_the_same_column(self):
+        """12-30 (the person: "일반 라우팅의 owner, worker 표시와 frame에서의 frame 쪽 하네스 표시 방식이 좀 다른것 같네"): an owner and a
+        frame's two legs start in one place and every harness stands after one role column, in every route of the box."""
+        self.node(r"""
+const doers=(routes,w,o)=>box(draw(routes,w,60,o)).filter(s=>/^ +(↳ )?[⠋●] (owner|worker|frame|alt) /.test(s));
+const at=(s,word)=>cells(s.slice(0,s.search(word)));
+for(const w of [44,50,60,90]){
+ const rows=doers([R.solo,R.staged,R.frame],w,NB),named=rows.filter(s=>/claude|codex|opencode/.test(s));
+ assert.deepEqual(rows.map(s=>/(owner|worker|frame|alt) /.exec(s)[1]),['owner','owner','worker','worker','frame','alt'],w+'\\n'+rows.join('\\n'));
+ for(const s of rows)assert.equal(at(s,/claude|codex|opencode|Opus|Sonnet|GPT|GLM/)-at(s,/(owner|worker|frame|alt) /),7,w+'\\n'+s);
+ const start=new Set(rows.filter(s=>/ (owner|frame|alt) /.test(s)).map(s=>at(s,/(owner|frame|alt) /)));
+ assert.equal(start.size,1,'the owner and the legs start in one place\\n'+rows.join('\\n'));
+ assert(!box(draw([R.frame],w,60)).some(s=>s.includes('↳')),'nobody is above a leg');
+ assert.equal(named.length,rows.length,'the harness stays beside the model\\n'+rows.join('\\n'));
+}
 """)
 
     def test_a_route_its_owner_does_alone_has_no_stage_line_and_its_now_stands_under_the_owner_row(self):
@@ -173,11 +191,11 @@ assert(folded,'the legs fold into one row each at some height');
 assert.deepEqual(only(R.solo),[
  tm('● code(quick)','18m'),
  '  보류된 메시지 조사',
- tm('  ⠋ owner codex GPT-5.5 high','63%'),
+ tm('  ⠋ owner  codex GPT-5.5 high','63%'),
  '    Bash run-tests.py',
 ]);
 // The route's time is on its first line. The owner displays its NOW with no tool or time on the identity row.
-assert.deepEqual(only({...R.solo,target:'utilities/session-shell/host.cjs',tool:'Edit'},60).slice(2),[tm('  ⠋ owner codex GPT-5.5 high','63%',60),'    Bash run-tests.py']);
+assert.deepEqual(only({...R.solo,target:'utilities/session-shell/host.cjs',tool:'Edit'},60).slice(2),[tm('  ⠋ owner  codex GPT-5.5 high','63%',60),'    Bash run-tests.py']);
 // No kind line text of the old forms anywhere.
 for(const old of ['code ·','one-shot','3/6 ·','· execute','· Bash','━'])assert(!only(R.solo,60).join('\n').includes(old),old);
 """)
@@ -234,7 +252,7 @@ assert.deepEqual(lit.filter(p=>p.text!=='execute'),dark.filter(p=>p.text!=='exec
 assert.deepEqual(only(R.failed),[
  tm('✕ frame ✓ → code(standard) · 2/3','42m'),
  '  패널 route 줄 다시 짜기',
- tm('  ✕ owner claude Opus 5.5 xhigh','40%'),
+ tm('  ✕ owner  claude Opus 5.5 xhigh','40%'),
  '    2/3: execute ✕',
 ]);   // (11-18: the stage text is on the first line where it fits; here, beside the chain, the name does not fit, so the stage row stands under the owner)
 assert.equal(only(R.failed,72)[0],tm('✕ frame ✓ → code(standard) · 2/3: execute ✕','42m',72));
@@ -287,7 +305,7 @@ const mk=(shape,o={})=>({...R.staged,id:'m',shape,stages:three,kind_word:'resear
 // width has room: the name goes first, then the whole text); where the name is not there the stage row `<shape> 2/3: analyze` stands under the owner.
 const want=(shape,first,o,width=50)=>{const rows=only(mk(shape,o),width);
  const apart=first.includes(': analyze')?[]:['    '+first.split(' · ').at(-1)+': analyze'];
- assert.deepEqual(rows,[tm(first,'42m',width),'  패널 route 줄 다시 짜기',tm('  ⠋ owner claude Opus 5.5 xhigh','40%',width),'    Reading the sources',...apart],rows.join('\n'));};
+ assert.deepEqual(rows,[tm(first,'42m',width),'  패널 route 줄 다시 짜기',tm('  ⠋ owner  claude Opus 5.5 xhigh','40%',width),'    Reading the sources',...apart],rows.join('\n'));};
 want('map-reduce','● research(standard) · map-reduce 2/3');
 want('map-reduce','● research(standard) · map-reduce 2/3: analyze',{},64);
 want('transactional-owner','● research(standard) · transactional-owner 2/3: analyze',{},80);
@@ -360,9 +378,9 @@ assert.equal(d[2],'    Bash run-tests.py',d.join('\n'));assert(!d.some(s=>/^\s+2
 assert(!b.some(s=>s.trim()===''),b.join('\n'));
 // An owner at rest draws no tool at all (no `after Bash`, no open tool): its row is its who row, its NOW under it where it has one.
 const rest={...R.solo,kind:'idle',state:'idle',tool:undefined,after_tool:'Bash',paint:{glyph:P('●'),...doer('codex','GPT-5.5','high','63%')}};
-assert.deepEqual(only(rest,50).slice(2),[tm('  ● owner codex GPT-5.5 high','63%',50)]);
+assert.deepEqual(only(rest,50).slice(2),[tm('  ● owner  codex GPT-5.5 high','63%',50)]);
 assert(!only({...rest,paint:{...rest.paint,now:'idle'}},50).join('\n').includes('after Bash'));
-assert.deepEqual(only(R.solo,50).slice(2,4),[tm('  ⠋ owner codex GPT-5.5 high','63%',50),'    Bash run-tests.py']);
+assert.deepEqual(only(R.solo,50).slice(2,4),[tm('  ⠋ owner  codex GPT-5.5 high','63%',50),'    Bash run-tests.py']);
 """)
 
     def test_under_the_native_area_a_route_row_and_its_now_are_the_owners(self):

@@ -95,7 +95,7 @@ assert.deepEqual(rows.slice(at,at+4),['    ↳ ⠋ worker Sonnet 5.5    12m 22%'
 assert.deepEqual(only(solo({called:[called('fact-verify','claude','Opus 5.5','xhigh','3m')]})),[
  '● code(quick)                    20m',
  '  small change',
- '  ⠋ owner claude Opus 5.5 xhigh',
+ '  ⠋ owner  claude Opus 5.5 xhigh',
  '    ⠋ fact-verify claude Opus 5.5 3m',
 ]);
 const unitRoute=solo({unit_route:true,unit_word:'code-review',shape:'one-shot-owner',called:[called('fact-verify','claude','Opus 5.5','xhigh','3m')]});

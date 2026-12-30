@@ -845,7 +845,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // The doers' identity rule (`whoOf`, below) fits the session's own MODEL row too (11-27), so its words and the role column's
     // names are known before the rows above the route box are laid out.
     const spaced=values=>values.filter(x=>x.length).flatMap((x,i)=>i?[text(' '),...x]:x);
-    const ROLE=new Set(['owner','frame','frame-alt','worker']);
+    const ROLE=new Set(['owner','worker','frame','alt']),ROLE_CELLS=6;   // (`worker`, the longest: one column for every route)
     let unitLabel='';      // the unit's short name on the route being drawn (a unit route's role word)
     const roled=role=>ROLE.has(role)||(!!unitLabel&&role===unitLabel);
     // A narrow panel gives up the lead rule, then whole words from the end of the label:
@@ -1680,11 +1680,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const ctxWidth=Math.max(0,...contexts.map(c=>size([c])));
     const percentWidth=Math.max(3,...contexts.filter(c=>String(c.text).endsWith('%')).map(c=>size([c])));
     const timeWidth=Math.max(0,...allWorkers.map(w=>measure(w.elapsed||'')));   // (an owner has no time of its own: the route's stands on its first line)
-    // A frame leg is `frame`, its alternative `frame-alt`; any other stage worker is `worker`.
-    const workerRole=w=>unitLabel?unitLabel:w.role==='frame'?(/alt/.test(String(w.stage||''))?'frame-alt':'frame'):'worker';
-    // The role column's width is the route's own (11-17: a frame route's `frame-alt` does not widen another route's rows).
+    // A frame leg is `frame`, its alternative `alt`; any other stage worker is `worker`.
+    const workerRole=w=>unitLabel?unitLabel:w.role==='frame'?(/alt/.test(String(w.stage||''))?'alt':'frame'):'worker';
+    // 12-30 (the person: owner, worker and frame should name their harness the same way): one role column for all of them, so the harness
+    // names of every route stand under each other. A route that names no role has none, and a unit route's is as wide as its unit's name.
     let roleWidth=0;
-    const setRoles=r=>{unitLabel=unitName(r);roleWidth=side?Math.max(0,roled(leadRole(r))?measure(leadRole(r)):0,...workersOf(r).map(w=>unitRoute(r)&&!unitLabel?0:measure(workerRole(w)))):0;};
+    const setRoles=r=>{unitLabel=unitName(r);
+      const named=roled(leadRole(r))||workersOf(r).length>0&&!(unitRoute(r)&&!unitLabel);
+      roleWidth=side&&named?unitLabel?measure(unitLabel):ROLE_CELLS:0;};
     const roleCell=role=>roleWidth?[text((roled(role)?role:'').padEnd(roleWidth),'dim'),text(' ')]:[];
     const rolePart=r=>roleCell(leadRole(r));
     // A unit a worker called (`called`: the backend's list, in the order they were called, each with the ones it called in turn) stands
@@ -1728,10 +1731,18 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(shortModel&&keep.length&&size(lead)<room)return [...lead,...cut(keep,room-size(lead))];
       return cut(leads.at(-1),room);
     }
+    // 12-30: the harness stays beside the model wherever both fit: short of cells the effort goes first, then the gauge, and the gauge goes
+    // from every row of that route at once. (`gaugeRoom`: false for a row that holds both only without it.)
+    let gauges=true;
+    const gaugeRoom=(lead,p,room)=>{
+      if(!Array.isArray(p.gauge5)||!p.harness||!p.model_text)return true;
+      const named=size(lead)+size([p.harness])+1+size([p.model_text])+1;
+      return named+size(p.gauge5)-size([p.ctx])+percentWidth<=room||named+size([p.ctx])>room;
+    };
     // Keep the right edge of the reading fixed before fitting the identity.
     function alignedWhoRow(lead,p,role,elapsed){
       const C=[p.ctx],gauge=p.gauge5;
-      const gaugeWidth=width>=50&&Array.isArray(gauge)?size(gauge)-size(C):0;
+      const gaugeWidth=gauges&&width>=50&&Array.isArray(gauge)?size(gauge)-size(C):0;
       const reading=gaugeWidth>0?[...clip(gauge,gaugeWidth).parts,pad(percentWidth-size(C)),...C]:C;
       // 11-30 (review of #2028): a unit route's row gives up its values in the order its one-row form (`foldRow`) does, whatever the height:
       // the effort, then the harness (the gauge before each of them, so a width where the gauge appears never costs a word the width before
@@ -1830,10 +1841,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       return null;
     }
     // Workers keep the same indentation with their box or their hanging arrow.
-    function workerBlock(w,base,boxed=false){
+    // (a frame's legs stand where an owner stands, with no arrow: nobody is above them)
+    function workerBlock(w,base,boxed=false,top=false){
       const p=w.paint||{},role=workerRole(w),glyph=routeGlyph({paint:p,kind:w.kind},p.harness),E=w.elapsed?[text(w.elapsed)]:[];
-      const gap=boxed?2:base+4;
-      const bare=boxed?[glyph,text(' ')]:[text(' '.repeat(base)),text('↳ ','dim'),glyph,text(' ')];
+      const gap=boxed?2:top?base+2:base+4;
+      const bare=boxed?[glyph,text(' ')]:[text(' '.repeat(base)),...(top?[]:[text('↳ ','dim')]),glyph,text(' ')];
       const lead=withBare([...bare,...roleCell(role)],bare);
       const one=foldRow(lead,p,role,E)||cut(lead,inner),called=calledRows(w.called,gap);
       if(p.ctx)
@@ -2008,7 +2020,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         }
         if(names.length>2)names=[names[0],ellipsis(names[1],inner-2)];
         setRoles(r);
-        const tree=treeOf(r),open=framed(r)&&tree,base=open?2:4,workerList=tree?workersOf(r):[],workers=workerList.map(w=>workerBlock(w,base));
+        const tree=treeOf(r),open=framed(r)&&tree,base=open?2:4,workerList=tree?workersOf(r):[],boxedHere=!open&&side&&boxSetting!=='none'&&!!placeRow(r)&&workerList.length>0;
+        gauges=!side||[...(open?[]:[[ownerLead(r,workerList.length>0),leadPaint(r),inner-(boxedHere&&boxSetting==='closed'?2:0)]]),
+          ...workerList.map(w=>[[text(' '.repeat(boxedHere?2:open?base+2:base+4)),...roleCell(workerRole(w))],w.paint||{},boxedHere?inner-(boxSetting==='closed'?6:4):inner])]
+          .every(([lead,p,room])=>gaugeRoom(lead,p,room));
+        const workers=workerList.map(w=>workerBlock(w,base,false,open));
         // The `none` form: each stage's own stage row, its workers under it.
         const groups=side&&!open&&placeRow(r)?stageGroups(r,workerList).map(g=>({items:g.items,place:placeRow(r,0,inner-4,g.at)})):[];
         const supervising=workers.length>0;

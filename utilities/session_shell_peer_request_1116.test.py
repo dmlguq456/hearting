@@ -174,7 +174,7 @@ assert(heads.every(s=>!/Opus 5\.5|GPT 5\.5|xhigh|high/.test(s)),'the head names 
 // The harness wears the color a route row's same value wears (the harness key).
 const at=rows.indexOf(head),part=text=>v.rows[at].find(p=>p.text===text);
 assert.equal(part('claude').foreground,styles.hb_claude.foreground);
-const route=draw({width:60}).rows.find(r=>/[⠀-⣿] owner claude Opus 5\.5 xhigh/.test(str(r)));
+const route=draw({width:60}).rows.find(r=>/[⠀-⣿] owner  claude Opus 5\.5 xhigh/.test(str(r)));
 assert(route,'a route row of the same form');
 assert.equal(route.find(p=>p.text==='claude').foreground,part('claude').foreground,'claude');
 // The title and the status follow on one row (11-30: the status takes no row of its own), the status dim; a closed one's mark is the success color.

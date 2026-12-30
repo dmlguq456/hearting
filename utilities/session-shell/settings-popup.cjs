@@ -200,7 +200,10 @@ function format(s,key,value){
   if(PREF_KEYS.includes(key))return value==='none'?text(s,'none','None'):value;
   if(NUMERIC_CHOICE_KEYS.includes(key))return numText(value);
   if(key in units)return value+(units[key]==='%'?'%':text(s,units[key]));
-  if(key.includes('/follow/')&&!['keep','follow','held'].includes(value))return text(s,'restore','Restore')+' '+value;
+  if(key.includes('/follow/')){
+    const back=!['keep','follow','held'].includes(value),word=back?'restore':value;
+    return text(s,'follow_'+word,word)+(back?' '+value:'');
+  }
   if(key.includes('/'))return value;
   const name=['theme','shade','position'].includes(key)?key+'_'+value:value;
   return s.labels?.[name]||String(value);
@@ -279,17 +282,23 @@ function rowsFor(s,page){
   if(!harnesses[page])return [];
   const connection=connectionRows(s,page),data=s.models?.[page];
   if(!data)return [...connection,{key:'models:'+page,page,name:text(s,'profiles'),group:'profiles',locked:true,models:true}];
-  const profiles=Object.keys(data.profiles).map(name=>({key:profileKey(page,name),page,name,group:'profiles',profile:true}));
-  const follow=Object.entries(data.follow).map(([target,cell])=>({key:followKey(page,target),page,name:cell.profile,
-    group:'follow',target,options:['keep','follow',cell.undo].filter(Boolean)}));
-  return [...connection,...profiles,...follow,{key:windowKey(page),page,name:text(s,'context_window'),group:'window_group',options:data.windows}];
+  // One row for each profile: its model (Enter), and beside it what a newer version does to it (`←→`). A name that stands for the
+  // newest model (`newest`: the model it is now) has nothing to set there.
+  const profiles=Object.keys(data.profiles).map(name=>{
+    const key=profileKey(page,name),held=s.value[key]?.[0],newest=held===s.base[key]?.[0]?data.newest?.[name]:data.aliases?.[held],found=newest?null:Object.entries(data.follow).find(([,cell])=>(cell.profiles||[cell.profile]).includes(name));
+    return {key,page,name,group:'profiles',profile:true,newest,
+      ...(found?{target:found[0],follow:followKey(page,found[0]),options:['keep','follow',found[1].undo].filter(Boolean)}:{})};
+  });
+  return [...connection,...profiles,{key:windowKey(page),page,name:text(s,'context_window'),group:'window_group',options:data.windows}];
 }
 function items(s){
   const query=s.query?.trim().toLowerCase();
   if(s.pick){
     const {page,name,model}=s.pick,data=s.models[page],efforts=data.choices.find(([id])=>id===model)?.[1];
     const choices=efforts||[...data.choices.map(([id])=>id),...(data.clearable.includes(name)?['off']:[])];
-    return choices.filter(id=>!query||id.toLowerCase().includes(query)).map(id=>({name:id,group:efforts?'effort':'model'}));
+    const newest=id=>efforts?undefined:data.aliases?.[id],some=!efforts&&choices.some(newest);
+    return choices.filter(id=>!query||id.toLowerCase().includes(query))
+      .map(id=>({name:id,group:efforts?'effort':newest(id)?'newest':some?'pinned':'model',newest:newest(id)}));
   }
   if(s.query==null)return rowsFor(s,s.page);
   const all=[...rowsFor(s,'').filter(r=>!r.folder),...Object.keys({...pages,...harnesses}).flatMap(p=>rowsFor(s,p))];
@@ -342,8 +351,8 @@ function choose(s,r){
   }else return adjust(s,r,1);
 }
 function adjust(s,r,step){
-  if(!r||r.locked||r.folder||r.profile||r.policy||r.previewAll||r.tiers||r.tierList||r.cells)return;
-  const k=r.key;
+  if(!r||r.locked||r.folder||r.profile&&!r.follow||r.policy||r.previewAll||r.tiers||r.tierList||r.cells)return;
+  const k=r.follow||r.key;
   if(r.connect){s.value[k]=!s.value[k];delete s.said[k];return;}
   if(r.tierHarness){
     const g=r.tierGrade,h=r.tierHarness,cur=tierBandOf(s,g,h);
@@ -394,7 +403,7 @@ function key(s,k){
   }
   if(['\x1b[C','\x1b[D','+','-'].includes(k)){
     const step=k==='-'||k.endsWith('D')?-1:1;
-    if(s.pick||r?.profile){
+    if(s.pick||r?.profile&&!r.follow){
       const id=s.pick?.model||(r?.profile?format(s,r.key,s.value[r.key]):r?.name)||'';
       s.offset=Math.max(0,Math.min([...id].length+24,s.offset+step*8));return;
     }
@@ -802,11 +811,16 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
   }
   const lines=[];
   let selected=0;
+  // The column for what a newer version does to a profile stands only where every profile's name and a piece of its model fit before it.
+  const stateWide=Math.max(...['keep','follow','held','restore'].map(w=>measure(t('follow_'+w,w))),measure(t('newest','Newest'))-2);
+  const profileNames=p?[]:rows.filter(r=>r.profile).map(r=>measure(r.name)),beside=inner-stateWide-6;
+  const stated=profileNames.length>0&&beside>=3+Math.max(...profileNames)+7;
   for(const [i,r] of rows.entries()){
     const active=i===index,k=r.key,group=r.group;
     if(!i||rows[i-1].group!==group||search&&rows[i-1].page!==r.page){
       const word=(search&&r.page?harnessTitle(s,r.page)+' · ':'')+(group==='Fleet'?group:named(s,group));
-      lines.push({parts:parts(word+' '+'─'.repeat(Math.max(0,inner-measure(word)-1)),{dim:true})});
+      const end=group==='profiles'&&!search&&stated?' '+t('follow','When a newer version comes'):'';
+      lines.push({parts:parts(word+' '+'─'.repeat(Math.max(0,inner-measure(word)-1-measure(end)))+end,{dim:true})});
     }
     if(r.policy&&s.page==='allocation'){
       const word=t('allocation_policy','Policy text');
@@ -823,12 +837,12 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
       for(const value of shown)lines.push({parts:parts(value,{dim:true})});
     }
     if(active)selected=lines.length;
-    const prefix=(active?'▶':' ')+(r.dirty||k&&changed(s,k)?'*':s.saved.includes(k)?'✓':' ')+' ';
+    const prefix=(active?'▶':' ')+(r.dirty||k&&changed(s,k)||r.follow&&changed(s,r.follow)?'*':s.saved.includes(k)||s.saved.includes(r.follow)?'✓':' ')+' ';
     const buttons=[],arrow=!p&&!search&&!r.folder&&!r.profile&&!r.locked&&!r.policy&&!r.previewAll&&!r.tiers&&!r.tierList&&!r.cells;
     let value;
     if(p){
       const pair=s.base[p.key],saved=p.model?pair?.[0]===p.model&&pair[1]===r.name:(pair?.[0]||'off')===r.name;
-      value=saved?'✓ '+t('saved','Saved'):'';
+      value=[r.newest&&fill(t('newest_now','now {model}'),{model:r.newest}),saved&&'✓ '+t('saved','Saved')].filter(Boolean).join('   ');
     }else if(r.locked){
       value=waiting(s,r.models?s.models:s.fleetBefore);
     }else if(r.folder)value=r.summary+'  ›';
@@ -844,6 +858,14 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
       const left=inner-measure(button);
       str=fit(prefix+r.name,left-1);str+=' '.repeat(Math.max(0,left-measure(str)))+button;
       buttons.push({left,right:left+1,action:'row:'+i+':down'},{left:inner-2,right:inner-1,action:'row:'+i+':up'});
+    }else if(r.profile&&stated){
+      // The model stands before that column; the model to put back stands in its place.
+      const f=r.follow&&s.value[r.follow],back=!!f&&!['keep','follow','held'].includes(f);
+      const say=(w,wide)=>w+' '.repeat(Math.max(0,wide-measure(w))),head=prefix+r.name;
+      const end=r.newest?'  '+say(t('newest','Newest'),stateWide+2):f?'‹ '+say(t('follow_'+(back?'restore':f),f),stateWide)+' ›':'';
+      const v=fit(back?f:value,beside-measure(head)-1);
+      str=head+' '.repeat(Math.max(1,beside-measure(head)-measure(v)))+v+'  '+end;
+      if(f)buttons.push({left:beside+2,right:beside+3,action:'row:'+i+':down'},{left:inner-2,right:inner-1,action:'row:'+i+':up'});
     }else str=value?join(prefix+r.name,value):prefix+r.name;
     buttons.push({left:0,right:inner-1,action:'row:'+i+':select'});
     lines.push({parts:r.cells?stateRow(prefix,r,{tint:active,bold:active}):
@@ -867,7 +889,9 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
     if(connectOf(k))return harnesses[connectOf(k)]+' '+named(s,'connect_connected','connected to Hearting');
     if(!k.includes('/'))return itemName(s,k);
     const [h,kind,...name]=k.split('/');
-    return harnesses[h]+' '+(kind==='context-window'?t('context_window'):kind==='profile'?name[0]:'follow '+name.join('/'));
+    if(kind!=='follow')return harnesses[h]+' '+(kind==='context-window'?t('context_window'):name[0]);
+    const cell=s.models?.[h]?.follow[name.join('/')];
+    return harnesses[h]+' '+(cell?(cell.profiles||[cell.profile]).join(' · '):name.join('/'))+' · '+t('follow','When a newer version comes');
   }
   const delta=k=>keyName(k)+'   '+format(s,k,s.base[k])+(changed(s,k)?' → '+format(s,k,s.value[k]):'');
   if(foot>=4)body.push(parts('─'.repeat(inner),{dim:true}));
@@ -891,6 +915,8 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
       else if(current.tiers||current.tierList)detail=current.summary;
       else if(current.harness)detail=s.value[connectKey(current.harness)]===false?fill(t('harness_off','{name} · disconnected'),{name:current.name}):
         s.readings?.[current.harness]?.hint||current.summary;
+      else if(current.newest)detail=delta(current.key)+'   '+fill(t('newest_now','now {model}'),{model:current.newest});
+      else if(current.follow&&changed(s,current.follow))detail=[changed(s,current.key)&&delta(current.key),delta(current.follow)].filter(Boolean).join('   ');
       else if(current.folder)detail=current.locked?waiting(s,s.fleetBefore):current.summary;
       else if(current.cells)detail=current.detail||current.name+'   '+current.cells.map(cell=>Array.isArray(cell)?cell[0]:cell.text).join('');
       else if(current.connect&&!current.locked&&!changed(s,current.key)){
@@ -905,13 +931,13 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
       (from?'…':'')+chars.slice(from).join('')));
   }
   if(foot>=2){
-    const other=dirty.find(k=>k!==current?.key);
+    const other=dirty.find(k=>k!==current?.key&&k!==current?.follow);
     const obstacle=current?.connect&&changed(s,current.key)&&s.value[current.key]&&s.readings?.[current.connect]?.why!=='ready'&&
       s.readings?.[current.connect]?.hint;
     const note=why.length?why.at(-1):search&&!p?t('search_hint','↑↓ Move · Enter Go to setting'):p?t('pick_hint','↑↓ Move · ←→ Read full name'):
       s.failed.length?'* '+t('save_failed','Save failed')+'   '+s.failed.map(keyName).join(', '):
       obstacle?obstacle:current?.key==='steward_interval'?t('interval_hint','10 min steps · 10 min–24 h'):
-      other?'* '+delta(other):t('keys','↑↓ Move · Tab Group · ←→ Adjust · Enter Open');
+      other?'* '+delta(other):current?.profile?t(current.follow?'profile_keys':'profile_keys_newest','Enter Model · ←→ When a newer version comes'):t('keys','↑↓ Move · Tab Group · ←→ Adjust · Enter Open');
     body.push(parts(note,{dim:true}));
   }
   if(foot){

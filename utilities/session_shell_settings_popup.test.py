@@ -102,6 +102,68 @@ s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');
             self.assertEqual(saved["profile_map"]["codex"]["balanced-deep"], view["profiles"]["balanced-deep"])
             self.assertEqual([p.read_bytes() for p in path.parent.glob("models.conf.bak*")], [original])
 
+    def test_each_profile_says_beside_its_model_what_a_newer_version_does(self):
+        """12-30: one row for a profile. A name for the newest model of its family has nothing to follow or keep; the profiles
+        that read one shared line show its one state, and `←→` on either changes it."""
+        catalogs = {"claude": model_catalog.ModelCatalog(
+            "claude", models=("opus", "sonnet", "claude-opus-9-9", "claude-sonnet-9-9"), state="available", source="fixture",
+            observed_at=1, aliases={"opus": "claude-opus-9-9", "sonnet": "claude-sonnet-9-9"})}
+        with self.shared_tier(), mock.patch.object(model_catalog, "read_catalogs", return_value=catalogs):
+            table = shell.panel_model_settings()["models"]
+        claude = {name: pair[0] for name, pair in table["claude"]["profiles"].items() if pair}
+        self.assertEqual(table["claude"]["newest"], {name: "claude-%s-9-9" % model for name, model in claude.items()
+                                                     if model in ("opus", "sonnet")})
+        self.assertIn("deep", table["claude"]["newest"])
+        self.assertEqual(table["codex"]["newest"], {})
+        self.assertEqual(table["codex"]["follow"]["tier/deep"]["profiles"], ["deep", "balanced-deep"])
+        script = r"""
+const assert=require('node:assert/strict'),dir=process.argv[1],v=require(dir+'/panel-view.cjs'),ui=require(dir+'/settings-popup.cjs');
+const labels=Object.fromEntries(Object.entries(require(dir+'/../../tools/i18n/messages.json').messages)
+ .filter(([k])=>k.startsWith('fleet.session_panel.')).map(([k,x])=>[k.split('.').pop(),x.ko]));
+const s=ui.create({...v.defaults},labels),enter='\r',esc='\x1b',right='\x1b[C',up='\x1b[A';
+ui.loaded(s,'models',{ok:true,models:JSON.parse(process.argv[2])});
+const drawn=(width=120)=>v.render({settings:s,width,height:34,side:true,model:{labels}}).rows.map(r=>r.map(p=>p.text).join(''));
+const row=(name,width)=>drawn(width).find(x=>new RegExp('│ ... ?'+name+' ').test(x))||'';
+const to=(page,name)=>{s.page=page;s.index=ui.items(s).findIndex(r=>r.profile&&r.name===name);assert(s.index>=0,name);};
+to('claude','deep');
+assert.match(row('deep'),/ opus@\w+ +늘 최신 +│/);assert(!row('deep').includes('‹'),row('deep'));
+assert(drawn().some(x=>x.includes('프로필 ─')&&x.includes('새 판이 나오면')),drawn().join('\n'));
+ui.key(s,right);assert.deepEqual(ui.edits(s),[],'nothing to set beside a name for the newest');
+// Its own list has the name it holds, first, with the model it is now; the versions stand apart under it.
+ui.key(s,enter);
+const list=drawn(),at=w=>list.findIndex(x=>x.includes(w));
+assert(at('늘 최신 ─')<at('지금 claude-opus-9-9')&&at('지금 claude-opus-9-9')<at('판을 정해 두기 ─'),list.join('\n'));
+assert.match(list[at('지금 claude-opus-9-9')],/ opus +지금 claude-opus-9-9 +✓ /);
+assert.deepEqual(ui.items(s).map(r=>[r.name,r.group]),[['opus','newest'],['sonnet','newest'],['claude-opus-9-9','pinned'],['claude-sonnet-9-9','pinned']]);
+// A version chosen in its place is not called the newest, before it is saved either; the name chosen again is.
+const pick=name=>{s.index=ui.items(s).findIndex(r=>r.name===name);ui.key(s,enter);ui.key(s,enter);};
+pick('claude-opus-9-9');assert(row('deep').includes('claude-opus-9-9')&&!row('deep').includes('늘 최신'),row('deep'));
+ui.key(s,enter);pick('sonnet');assert.match(row('deep'),/ sonnet@\w+ +늘 최신 +│/);
+ui.key(s,enter);pick('opus');
+// Two profiles on one line: one state, set from either row.
+to('codex','balanced-deep');
+for(const name of ['deep','balanced-deep'])assert.match(row(name),/‹ 따라감 +›/);
+ui.key(s,right);
+for(const name of ['deep','balanced-deep'])assert.match(row(name),/‹ 그대로 +›/);
+assert.deepEqual(ui.edits(s),['codex/follow/tier/deep']);
+assert.equal(drawn().filter(x=>x.includes('Codex deep · balanced-deep · 새 판이 나오면   따라감 → 그대로')).length,1,drawn().join('\\n'));
+// The column stands only where every profile's name is whole beside it, in both languages.
+for(const language of ['ko','en']){
+ Object.assign(labels,Object.fromEntries(Object.entries(require(dir+'/../../tools/i18n/messages.json').messages)
+  .filter(([k])=>k.startsWith('fleet.session_panel.')).map(([k,x])=>[k.split('.').pop(),x[language]])));
+ for(let width=32;width<=120;width+=4){
+  const lines=drawn(width),all=lines.join('\\n'),column=lines.some(x=>x.includes(labels.gear_profiles)&&x.includes(labels.gear_follow));
+  for(const line of lines)assert([...line].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0)<=width,line);
+  assert.equal(lines.filter(x=>x.includes('‹ '+labels.gear_follow_keep)).length,column?2:0,width+all);
+  if(column)for(const name of ['deep','balanced-deep','balanced'])assert(lines.some(x=>x.includes(' '+name+' ')),width+all);
+  assert(width<48||column,width+all);
+ }
+}
+"""
+        done = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell"), json.dumps(table)],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_model_only_keeps_the_shared_tiers_update_preference(self):
         import model_config
         import model_settings
@@ -412,7 +474,7 @@ key(down);assert.equal(ui.edits(s).length,1);key(esc);assert.equal(active().name
 for(let i=0;i<16;i++)key(right);assert(plain(draw(38,24)).includes('END'));
 key(enter);key(down);key(enter);assert.deepEqual(s.value['codex/profile/deep'],[long,'slow']);
 assert.equal(ui.edits(s).length,2);assert(plain(draw()).includes('미저장 2'));
-key('\t');assert.equal(active().target,'tier/top');key(right);assert.equal(s.value[active().key],'old@high');
+key('\x1b[A');assert.equal(active().target,'tier/top');key(right);assert.equal(s.value[active().follow],'old@high');
 key('\t');key(right);assert.equal(s.value[active().key],1000000);
 key(esc);key('d');assert.equal(s.value.steward_interval,7200);assert.equal(s.value.side_width,40);
 assert.equal(s.value['codex/profile/deep'][1],'slow');key('/');key('간격');key(enter);key('-');
