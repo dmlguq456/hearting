@@ -748,8 +748,8 @@ def _resource_handed_to(jobs, attempt_id, metadata, run) -> bool:
     """
     try:
         from dispatch_resource_wait import current_responsibility
-        route = {"route_id": metadata.get("owner_route_id") or "",
-                 "route_hash": metadata.get("owner_route_hash") or ""}
+        route = {"route_id": metadata.get("owner_route_id") or metadata.get("route_id") or "",
+                 "route_hash": metadata.get("owner_route_hash") or metadata.get("route_hash") or ""}
         return current_responsibility(run, route=route, owner_attempt_id=attempt_id,
                                       session_id=None, jobs=str(jobs)) is not None
     except Exception:  # an unread lineage is unconfirmed, never a crash of the pass
@@ -764,14 +764,15 @@ def _owner_resource_working(jobs, attempt_id, metadata) -> bool:
     resource wait and parent close read); the run registry's exact identity says whether
     one still runs. The run is this owner's when it launched it or a verified handoff
     moved it here. A missing, finished, foreign, or unreadable run is not running.
+    An owner launched on its route's own node (``one-shot``) names it only as ``route_id``.
     """
-    route_id = metadata.get("owner_route_id") or ""
+    route_id = metadata.get("owner_route_id") or metadata.get("route_id") or ""
     if not route_id:
         return False
     try:
         from workflow_state import WorkflowLedger
         from resource_run_registry import FILE_WAIT_POLICY, classify_identity
-        root = WorkflowLedger(route_id, metadata.get("owner_route_hash") or "", jobs=jobs).root
+        root = WorkflowLedger(route_id, metadata.get("owner_route_hash") or metadata.get("route_hash") or "", jobs=jobs).root
         armed = root / "armed"
         registries = {}
         for watch_file in [*sorted([*armed.glob("*.json"), *armed.glob("resource-runs/**/*.json")])[:64],
