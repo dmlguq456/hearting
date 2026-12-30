@@ -329,7 +329,7 @@ class NoticeWatcher:
 
     def close(self) -> None:
         self.stop.set()
-        self.thread.join(timeout=min(max(self.args.interval * 2, 0.2), 5.0))
+        self.thread.join(timeout=min(max(self.args.interval * 2, 4.0), 5.0))  # its last look included
 
     def _run(self) -> None:
         if not self.recipient:

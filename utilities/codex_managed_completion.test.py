@@ -4466,8 +4466,8 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
             time.sleep(0.2)
             self.assertNotEqual(module.pending_delivery.read(self.root, origin, path.stem)["state"], "acked")
             read = True                                            # the thread reads it; its wait ends at once
-            watcher.stop.set()
-            watcher.thread.join(20)
+            watcher.close()
+            self.assertFalse(watcher.thread.is_alive())            # nothing is written after the close
         send.assert_not_called()
         self.assertEqual(module.pending_delivery.read(self.root, origin, path.stem)["state"], "acked")
 
