@@ -1236,6 +1236,8 @@ class SessionMoveTest(unittest.TestCase):
         def check(test, away, back):
             test.supervise(targets=(BEN, AWAY))           # one more, which stays at home
             test.assertEqual(test.move(*away).returncode, 0)
+            home, there = (sorted((BEN, AWAY)), None) if len(away) == 1 else ([AWAY], [BEN])
+            test.assertEqual((test.supervised(test.here), test.supervised(test.there)), (home, there))
             test.from_there()
             test.assertEqual(test.move(*back).returncode, 0)
             test.assertEqual((test.supervised(test.there), test.supervised(test.here)), (sorted((BEN, AWAY)), None))
