@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -195,6 +196,62 @@ class TemporaryDirectory:
     def cleanup(self) -> None:
         # No finalizer: a failure to settle the writers must leave the root intact.
         remove_temporary_directory(self.name)
+
+
+_LEFTOVER_QUIET_SECONDS = 24 * 3600
+
+
+def _in_use(folders: list[str]) -> set[str]:
+    """Those of ``folders`` a process names (arguments, environment) or holds (cwd, open file)."""
+    used: set[str] = set()
+    try:
+        pids = [entry for entry in os.listdir("/proc") if entry.isdigit()]
+    except OSError:  # no process table to ask: every folder may be in use
+        return set(folders)
+    for pid in pids:
+        used.update(folder for folder in folders if _carries(int(pid), os.fsencode(folder)))
+        links = [f"/proc/{pid}/cwd"]
+        try:
+            links += [entry.path for entry in os.scandir(f"/proc/{pid}/fd")]
+        except OSError:
+            pass
+        for link in links:
+            try:
+                target = os.readlink(link)
+            except OSError:
+                continue
+            used.update(folder for folder in folders if (target + "/").startswith(folder + "/"))
+    return used
+
+
+def _changed_since(folder: str, threshold: float) -> bool:
+    paths = (os.path.join(root, name) for root, directories, files in os.walk(folder)
+             for name in (*directories, *files))
+    for path in (folder, *paths):
+        try:
+            if os.lstat(path).st_mtime >= threshold:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def short_temporary_directory(prefix: str, *, parent: str = "/tmp") -> tempfile.TemporaryDirectory:
+    """A private directory straight under ``/tmp``, where socket paths stay short enough.
+
+    ``tools/run-tests.py`` does not own that place, so a killed run's folder stays. Making the
+    next one first removes this user's own folders of the same ``prefix`` that nothing changed
+    for a day and no process uses.
+    """
+    made = re.compile(re.escape(prefix) + r"[a-z0-9_]{8}")  # tempfile's own names only
+    threshold = time.time() - _LEFTOVER_QUIET_SECONDS
+    left = [entry.path for entry in os.scandir(parent)
+            if made.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)
+            and entry.stat(follow_symlinks=False).st_uid == os.getuid()
+            and not _changed_since(entry.path, threshold)]
+    for folder in set(left) - _in_use(left) if left else ():
+        shutil.rmtree(folder, ignore_errors=True)
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
 
 
 class NativeSession:

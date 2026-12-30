@@ -193,7 +193,6 @@ check_mechanized_install_projection() {
   runtime=$1
   expected_ids=$2
   out="${TMPDIR:-/tmp}/hearting-install-plan-$runtime-$$.json"
-  test_home="${TMPDIR:-/tmp}/hearting-layout-home"
 
   if [ ! -x tools/install/harness.sh ]; then
     fail_msg "tools/install/harness.sh must be executable because the installed harness launcher points to it"
@@ -209,10 +208,22 @@ check_mechanized_install_projection() {
     return
   fi
 
-  if ! env AGENT_HOME="$ROOT" HOME="$test_home" \
+  # The former fixed-name home kept every run's bytecode: it goes too.
+  rm -rf "${TMPDIR:-/tmp}/hearting-layout-home" 2>/dev/null || :
+  test_home=$(mktemp -d "${TMPDIR:-/tmp}/hearting-layout-home.XXXXXX") || {
+    fail_msg "cannot create a private home for the $runtime install dry-run"
+    return
+  }
+  trap 'rm -rf "$test_home"' EXIT
+  trap 'exit 1' HUP INT TERM
+  planned=0
+  env AGENT_HOME="$ROOT" HOME="$test_home" \
     CODEX_HOME="$test_home/.codex" CLAUDE_CONFIG_DIR="$test_home/.claude" \
     XDG_CONFIG_HOME="$test_home/.config" ${3:+"$3"} \
-    tools/install/harness.sh install "$runtime" --dry-run --json > "$out"; then
+    tools/install/harness.sh install "$runtime" --dry-run --json > "$out" || planned=$?
+  rm -rf "$test_home" || :
+  trap - EXIT HUP INT TERM
+  if [ "$planned" -ne 0 ]; then
     fail_msg "mechanized $runtime install dry-run failed"
     rm -f "$out"
     return

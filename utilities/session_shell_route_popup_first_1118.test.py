@@ -30,7 +30,6 @@ import json
 import shutil
 import signal
 import subprocess
-import tempfile
 import time
 import unittest
 from unittest import mock
@@ -802,7 +801,9 @@ class RoutePopupFirstTest(unittest.TestCase):
         cls.node = shutil.which('node')
         if not cls.node or not shutil.which('npm'):
             raise unittest.SkipTest('native PTY dependency builder needs node/npm')
-        cls.temporary = tempfile.TemporaryDirectory(prefix='hrpf-', dir='/tmp')
+        sys.path.append(str(ROOT / 'tools'))
+        import fixture_processes
+        cls.temporary = fixture_processes.short_temporary_directory('hrpf-')
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.root = Path(cls.temporary.name)
         spec = importlib.util.spec_from_file_location('route_popup_first_isolation', ROOT / 'tools/run-tests.py')

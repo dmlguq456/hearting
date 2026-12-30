@@ -857,7 +857,7 @@ class ReleaseHeldByLiveProcessTest(unittest.TestCase):
                 config.write_text(json.dumps(["not", "an", "object"]))
                 self.assertEqual(distribution._release_external_pin(pinned), "")
 
-    def test_bytecode_of_a_removed_source_tree_goes_after_seven_quiet_days(self):
+    def test_bytecode_of_a_removed_source_tree_goes_after_one_quiet_hour(self):
         import time
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -874,20 +874,26 @@ class ReleaseHeldByLiveProcessTest(unittest.TestCase):
 
             live = cache_of(live_source)
             gone_old = cache_of(base / "src" / "removed-worktree")
-            gone_new = cache_of(base / "tmp-root-of-a-running-test")
+            # Twelve levels below `/`, inside a tree that still exists.
+            deep_source = base / "deep"
+            while len(deep_source.parts) - 1 < 12:
+                deep_source /= "d"
+            self.assertEqual(len(deep_source.parts) - 1, 12)
+            deep_source.parent.mkdir(parents=True, exist_ok=True)
+            gone_deep = cache_of(deep_source)
+            gone_new = cache_of(base / "tmp-root-just-removed")
             release = cache_of(data / "releases" / "v-gone")
-            quiet = time.time() - distribution._ORPHAN_PYCACHE_QUIET_SECONDS - 3600
-            for path in (live, gone_old, release, *gone_old.iterdir(), *release.iterdir(),
-                         *live.iterdir()):
-                os.utime(path, (quiet, quiet))
-            # The fixture root itself may sit deeper than production's walk depth.
+            now = time.time()
+            for path, minutes in ((live, 120), (gone_old, 120), (gone_deep, 120),
+                                  (release, 120), (gone_new, 30)):
+                for changed in (*path.iterdir(), path):
+                    os.utime(changed, (now - minutes * 60,) * 2)
             with patch_split(distribution, "state_root", return_value=state), \
-                    mock.patch.object(distribution, "data_root", return_value=data), \
-                    mock.patch.object(distribution, "_ORPHAN_PYCACHE_DEPTH",
-                                      len(base.parts) + 3):
+                    mock.patch.object(distribution, "data_root", return_value=data):
                 removed = distribution._cleanup_orphan_source_pycache()
-            self.assertEqual(removed, [gone_old])
+            self.assertEqual(sorted(removed), sorted([gone_old, gone_deep]))
             self.assertFalse(gone_old.exists())
+            self.assertFalse(gone_deep.exists())
             # A live source, a recently used cache and release caches (their own
             # pin rules) stay.
             self.assertTrue(live.exists())
