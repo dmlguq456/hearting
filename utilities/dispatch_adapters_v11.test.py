@@ -714,6 +714,17 @@ class AdapterV11Test(unittest.TestCase):
       self.assertTrue(any(child["argv"][i]==flag and child["argv"][i+1]==worker_temp
                           for i,flag in enumerate(child["argv"][:-1])
                           if flag in ("--add-dir","--writable-root")),child["argv"])
+     # The first instruction sends temporary files there, so the tool rules allow it and nothing beside it.
+     beside=os.path.join(os.path.dirname(worker_temp),"00000000")
+     if harness=="opencode":
+      policy=wrapper.opencode_runtime.opencode_permission_from_config(opencode_configs[-1])
+      effects=[wrapper.opencode_runtime.opencode_permission_effect(policy,"external_directory",path,"deny")
+               for path in (worker_temp+"/scratch.py",beside+"/x","/tmp/other/x")]
+      self.assertEqual(effects,["allow","deny","deny"])
+     elif harness=="claude":
+      self.assertIn(("--add-dir",worker_temp),list(zip(child["argv"],child["argv"][1:])))
+      rules=child["argv"][child["argv"].index("--allowedTools")+1]
+      self.assertIn(f"Edit(/{worker_temp}/**)",rules); self.assertNotIn(beside,rules)
      # The launch record keeps that one value for recovery, and the write record grants it.
      child_rows=[line.split("\t") for line in jobs.read_text(encoding="utf-8").splitlines()
                  if f"\truntime-default-{harness}-{int(artifact_inside)}\t" in line]

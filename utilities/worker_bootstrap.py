@@ -3375,8 +3375,8 @@ def unit_safety_prompt(worker_type: str) -> str:
              "only inside the assigned scope.",
              "Do not perform merge, release, installation, cleanup or UI/status publication, and do not publish "
              "task branches or PRs; integration and cleanup stay with the supervisor.",
-             "Make temporary files, copies and test checkouts under `$TMPDIR`, never directly under `/tmp`; it is "
-             "removed a day after the work ends. Keep output in the artifact; retire only your own "
+             "Make temporary files, copies and test checkouts under `$TMPDIR`, never directly under `/tmp`; "
+             "`$TMPDIR` is removed a day after the work ends. Keep output in the artifact; retire only your own "
              "scratch, never user worktrees, native HOME, existing experiments, parent or sibling roots, or "
              "shared runtime state."]
     if worker_type == "review":

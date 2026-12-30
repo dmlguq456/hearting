@@ -622,6 +622,9 @@ def _allowlist_rules(agent_home: Path, worktree: str | Path | None, artifact_roo
     return tuple(rules)
 
 
+_WORKER_TEMP_RULE = re.compile(rf"Edit\(//(?:.+/)?h{os.getuid()}/[0-9a-f]{{8}}/\*\*\)")
+
+
 def _configured_permission_posture() -> tuple[str, str]:
     """Read headless.claude_permission_mode from dispatch-defaults.yaml.
 
@@ -699,6 +702,10 @@ def resolve_permission_posture(args: argparse.Namespace) -> dict[str, object]:
             task_publish_scope=args.task_publish_scope,
             merge_observation_only=args.merge_observation_only,
         )
+    temp = getattr(args, "worker_temp_dir", "") or ""
+    if temp and not args.merge_observation_only:
+        # This attempt's own temp folder; a carried list still names its predecessor's.
+        allowed = (*(rule for rule in allowed if not _WORKER_TEMP_RULE.fullmatch(rule)), f"Edit(/{temp}/**)")
     return {
         "mode": mode,
         "reason": reason,
@@ -982,6 +989,8 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
             command += ["--add-dir", str(args.runtime_dir)]
         if WRAPPER_COMMON.raw_data_grant(args):
             command += ["--add-dir", WRAPPER_COMMON.raw_data_grant(args)]
+        if getattr(args, "worker_temp_dir", ""):
+            command += ["--add-dir", args.worker_temp_dir]
         if getattr(args, "report_bundle_root", None) is not None:
             command += ["--add-dir", str(args.report_bundle_root)]
         if getattr(args, "execution_access_grant", None) is not None:
@@ -1024,6 +1033,8 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         cmd += ["--add-dir", str(args.runtime_dir)]
     if WRAPPER_COMMON.raw_data_grant(args):
         cmd += ["--add-dir", WRAPPER_COMMON.raw_data_grant(args)]
+    if getattr(args, "worker_temp_dir", ""):
+        cmd += ["--add-dir", args.worker_temp_dir]
     cmd += claude_worker_arguments(getattr(args, "worker_runtime_env", None))
     if getattr(args, "report_bundle_root", None) is not None:
         cmd += ["--add-dir", str(args.report_bundle_root)]
@@ -1381,7 +1392,7 @@ def main(argv: list[str]) -> int:
             permission_env=launch_receipt.timed_start_call("runtime-permissions", commit_policy.runtime_permission_context_env,
                 args, adapter="claude",
                 permission_mode_requested=getattr(args, "permission_mode", None) or "config",
-                agent_home=str(args.agent_home),
+                agent_home=str(args.agent_home), worker_temp_dir=args.worker_temp_dir,
                 **({"carried_allowed_tools": list(args.carried_allowed_tools)}
                    if getattr(args, "carried_allowed_tools", None) is not None else {}),
             ),

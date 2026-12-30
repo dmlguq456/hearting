@@ -35,6 +35,8 @@ class ReusableRuntimeRetentionTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="reusable-runtime-retention-")
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name).resolve()
+        # `sweep` also retires worker temp folders: never the real ones, whoever runs this.
+        self.enterContext(mock.patch.dict(os.environ, {"TMPDIR": str(self.state)}))
         self.jobs = self.state / "jobs.log"
         self.jobs.write_text("")
         # File ctime cannot be set back, so the test clock runs ahead of the real one.

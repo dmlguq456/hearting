@@ -162,11 +162,13 @@ is the runtime signal; a Git probe error is not equivalent to a non-Git folder.
 Every worker launch (all three harnesses, Git or not) points `TMPDIR`, `TMP`, `TEMP` and
 `CLAUDE_CODE_TMPDIR` at that attempt's own private folder `<TMPDIR or /tmp>/h<uid>/<8 hex
 digits of the attempt id>`, by its real path (links resolved). A worker's worker gets its
-own folder beside it, not inside it. The launch grants exactly that path, which a non-Git
-Codex profile needs since it keeps `/tmp` read-only, and records it; an owner recovery
-reuses the recorded path only while the write record holds that exact string and no link
-lies on it. A place whose real path is inside the source or artifact root yields to
-`/tmp`. The worker keeps its inherited temp when neither place serves or a folder is not
+own folder beside it, not inside it. The launch grants exactly that path (Codex write
+roots, which a non-Git profile needs since it keeps `/tmp` read-only; the Claude and
+OpenCode allow lists) and records it. An owner recovery reuses the recorded path only
+while the write record holds that exact string and no link lies on it. It makes the folder
+again there when it is gone (a restart empties `/tmp`), and drops the path from the write
+roots too when it no longer passes. A place whose real path is inside the source or artifact
+root yields to `/tmp`. The worker keeps its inherited temp when neither place serves or a folder is not
 a directory of the launching uid, mode 0700, that it can write; an existing folder is left
 as it is, and the launch goes on. A launcher whose sandbox writes only its own worker
 folder shares that folder with the workers it starts. The post-exit retention passes

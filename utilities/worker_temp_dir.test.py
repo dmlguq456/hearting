@@ -32,6 +32,8 @@ import dispatch_contract  # noqa: E402
 import dispatch_headless_main as DISPATCH_MAIN  # noqa: E402
 import dispatch_replacement  # noqa: E402
 import dispatch_wrapper_common as WRAPPER_COMMON  # noqa: E402
+import opencode_runtime  # noqa: E402
+import route_authority  # noqa: E402
 from execution_access import adapter_default_roots  # noqa: E402
 import fixture_processes  # noqa: E402
 
@@ -254,9 +256,9 @@ class RecordedWorkerTempTest(_Boundary, unittest.TestCase):
         self.assertTrue(self.recorded and self.same_name)
         self.assertEqual(Path(self.recorded).name, Path(self.same_name).name)
 
-    def recover(self, record, roots):
+    def recover(self, record, roots, **kwargs):
         return WRAPPER_COMMON.recorded_worker_temp_dir(
-            record, roots, source_root=str(self.source), artifact_root=str(self.artifact))
+            record, roots, source_root=str(self.source), artifact_root=str(self.artifact), **kwargs)
 
     def test_recovery_takes_the_recorded_value_in_either_order(self):
         record = {"worker_temp_dir": self.recorded}
@@ -271,6 +273,15 @@ class RecordedWorkerTempTest(_Boundary, unittest.TestCase):
     def test_value_outside_the_recorded_grant_is_not_used(self):
         self.assertEqual(self.recover({"worker_temp_dir": self.recorded},
                                       [str(self.artifact), self.same_name]), "")
+
+    def test_recovery_makes_a_missing_folder_again_with_its_root(self):
+        shutil.rmtree(Path(self.recorded).parent)
+        self.assertEqual(self.recover({"worker_temp_dir": self.recorded}, [self.recorded], create=True), self.recorded)
+        for folder in (Path(self.recorded).parent, Path(self.recorded)):
+            self.assertEqual(stat.S_IMODE(os.lstat(folder).st_mode), 0o700)
+        os.chmod(self.recorded, 0o755)   # what is there is never repaired
+        self.assertEqual(self.recover({"worker_temp_dir": self.recorded}, [self.recorded], create=True), "")
+        self.assertEqual(stat.S_IMODE(os.lstat(self.recorded).st_mode), 0o755)
 
     def test_recovery_check_makes_and_changes_nothing(self):
         # The recorded folder is gone but its parent is writable, so making it would succeed.
@@ -679,6 +690,71 @@ class LinkedTempOneValueTest(_CodexFixture, unittest.TestCase):
                 for command in (exec_command, app_server):
                     self.assertNotIn("current-tmp", command)
         self.assertEqual(os.listdir(self.base / "a-worker"), [ROOT_NAME])
+
+
+class AllowListTest(_Boundary, unittest.TestCase):
+    """Claude's and OpenCode's rules name this attempt's folder, and nothing else changes."""
+
+    def setUp(self):
+        self.make_boundary()
+        self.temp, self.other = self.prepare(self.base), self.prepare(self.base, CHILD)
+
+    def claude(self, temp, **extra):
+        wrapper = load_wrapper("claude")
+        args = SimpleNamespace(**{**dict(
+            worktree=str(self.source), artifact_root=str(self.artifact), agent_home=ROOT, worker_type="review",
+            permission_mode="allowlist", worker_temp_dir=temp, _launch_permission_projection={
+                "observation_only": False, "may_commit": False, "task_publish_scope": None}), **extra})
+        return list(wrapper.resolve_permission_posture(args)["allowed_tools"])
+
+    def opencode(self, temp):
+        wrapper = load_wrapper("opencode")
+        args = SimpleNamespace(runtime_dir="", raw_data_dir="", worker_temp_dir=temp, execution_access_grant=None)
+        with mock.patch.dict(os.environ, {"OPENCODE_CONFIG_CONTENT": "{}"}):
+            return wrapper.scoped_external_directory_config(
+                str(self.artifact), None, wrapper._own_write_roots(args), agent_home=ROOT,
+                worktree=str(self.source), selected_agent="build")
+
+    def test_a_read_only_worker_gains_only_its_own_folder(self):
+        self.assertEqual(self.claude(self.temp), [*self.claude(""), f"Edit(/{self.temp}/**)"])
+        self.addCleanup(opencode_runtime.runtime_version.cache_clear)
+        for version in ("1.19.0", "2.0.32"):
+            with self.subTest(version=version), mock.patch.dict(os.environ, {"OPENCODE_RUNTIME_VERSION": version}):
+                opencode_runtime.runtime_version.cache_clear()
+                before, after = (opencode_runtime.opencode_permission_from_config(json.loads(self.opencode(temp)))
+                                 for temp in ("", self.temp))
+                rows = [opencode_runtime.opencode_permission_ordered_view(policy)["rules"] for policy in (before, after)]
+                self.assertEqual([row for row in rows[1] if row not in rows[0]],
+                                 [["external_directory", self.temp, "allow"],
+                                  ["external_directory", self.temp + "/**", "allow"]])
+                self.assertEqual([row for row in rows[0] if row not in rows[1]], [])
+                self.assertEqual([opencode_runtime.opencode_permission_effect(after, "external_directory", path, "deny")
+                                  for path in (self.temp + "/scratch.py", "/tmp/other/x", self.other + "/x")],
+                                 ["allow", "deny", "deny"])
+
+    def test_a_carried_list_names_this_attempts_folder_in_place_of_the_earlier_one(self):
+        carried = self.claude(self.other)
+        self.assertEqual(self.claude(self.temp, carried_allowed_tools=carried),
+                         [*self.claude(""), f"Edit(/{self.temp}/**)"])
+
+    def test_a_replacement_differs_from_its_predecessor_by_no_grant(self):
+        def launch(harness, temp, allowed=None):
+            allowed = temp if allowed is None else allowed
+            applied = dispatch_replacement._applied_permissions(SimpleNamespace(
+                worker_type="review", worktree=str(self.source), agent="build",
+                **({"resolved_permission_posture": {"mode": "allowlist", "allowed_tools": self.claude(allowed)}}
+                   if harness == "claude" else {"opencode_config_content": self.opencode(allowed)})))
+            return {"harness": harness, "worktree": str(self.source), "worker_temp_dir": temp,
+                    "applied_permissions": json.loads(json.dumps(applied))}
+
+        pair = route_authority._granted_permission_pair
+        for harness in ("claude", "opencode"):
+            with self.subTest(harness=harness):
+                self.assertEqual(*pair(launch(harness, self.other), launch(harness, self.temp)))
+                self.assertEqual(*pair(launch(harness, ""), launch(harness, self.temp)))   # an earlier release's
+                # Another attempt's folder, or a place that is no worker folder, is still a different grant.
+                self.assertNotEqual(*pair(launch(harness, ""), launch(harness, self.temp, self.other)))
+                self.assertNotEqual(*pair(launch(harness, ""), launch(harness, str(self.base))))
 
 
 def require_native_codex(testcase):

@@ -2511,6 +2511,8 @@ def require_recovery_grant_addresses(candidate, history, *, route, access=None):
             worker_type=selected.get("worker_type", ""),
             intensity=selected.get("intensity", ""), sandbox=selected.get("sandbox", ""))
     writes = [history.get("worktree"), (route or {}).get("artifact_root"), *original.get("writable_roots", [])]
+    # Each attempt has its own temp folder, so the candidate's differs from the one it takes over.
+    writes.append(_own_worker_temp(candidate))
     reads = [*writes, *original.get("read_roots", [])]
     if route:
         context = EA.AccessContext.build(worktree=history["worktree"], artifact_root=route["artifact_root"],
@@ -3107,12 +3109,31 @@ def _legacy_selected_nonfile_grants_bounded(old_applied, new_applied) -> bool:
     return True
 
 
+def _own_worker_temp(launch) -> str:
+    """The temp folder this launch's record names as its own, or "" (`prepare_worker_temp_dir`)."""
+    temp = launch.get("worker_temp_dir") or ""
+    return temp if Path(temp).parent.name == f"h{os.getuid()}" else ""
+
+
+def _without_rules_for(value, folder):
+    """Grants without the rules that name `folder`."""
+    if isinstance(value, dict):
+        return {key: _without_rules_for(item, folder) for key, item in value.items() if folder not in key}
+    if isinstance(value, list):
+        return [item for item in value if folder not in json.dumps(item)]
+    return value
+
+
 def _granted_permission_pair(previous, current) -> tuple[dict, dict]:
-    """Compare effective grants, collapsing only a proven nested Codex sandbox layer."""
+    """Compare effective grants, collapsing only a proven nested Codex sandbox layer.
+
+    Every attempt may write its own temp folder and no other's, so that rule is no difference."""
     old_applied = _sealed_permissions_now(previous)[0]
     new_applied = current.get("applied_permissions") or {}
     old = granted_permissions(old_applied, previous.get("launch_home"), previous.get("worktree"))
     new = granted_permissions(new_applied, current.get("launch_home"), current.get("worktree"))
+    old, new = (_without_rules_for(grants, temp) if temp else grants for grants, temp in (
+        (old, _own_worker_temp(previous)), (new, _own_worker_temp(current))))
     selected_key = "opencode_selected_agent_permission"
     if selected_key not in old_applied and selected_key in new_applied:
         same_opencode_history = (previous.get("harness") == "opencode"

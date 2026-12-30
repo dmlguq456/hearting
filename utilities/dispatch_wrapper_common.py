@@ -294,17 +294,23 @@ def prepare_worker_temp_dir(attempt_id, environ=None, *, source_root, artifact_r
         return ""
 
 
-def recorded_worker_temp_dir(record, writable_roots, *, source_root, artifact_root) -> str:
+def recorded_worker_temp_dir(record, writable_roots, *, source_root, artifact_root, create=False) -> str:
     """The temp folder a launch recorded, when it still holds, or "" (the inherited temp).
 
     That exact string must be a recorded write root, still lead through no link and pass the
-    launch's own checks. Nothing is made here."""
+    launch's own checks. ``create`` makes it again at the same place when it is gone: a
+    restart of the machine empties `/tmp`."""
     value = record.get("worker_temp_dir") if isinstance(record, dict) else None
     if not isinstance(value, str) or not value or value not in {str(root) for root in writable_roots}:
         return ""
     try:
-        return value if (os.path.realpath(value) == value and _private_folder(value) and os.access(value, os.W_OK)
-                         and _worker_temp_allowed(value, source_root, artifact_root)) else ""
+        path = Path(value)
+        # A record from before each worker had its own folder names one right below `/tmp`.
+        folders = (path.parent, path) if path.parent.name == f"h{os.getuid()}" else (path,)
+        return value if (os.path.realpath(value) == value
+                         and _worker_temp_allowed(value, source_root, artifact_root)
+                         and all(_private_folder(str(folder), create=create) for folder in folders)
+                         and os.access(value, os.W_OK)) else ""
     except (OSError, RuntimeError, ValueError):
         return ""
 
