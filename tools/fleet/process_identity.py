@@ -366,15 +366,6 @@ def _resume_selector(argv, harness, session_id):
     return result
 
 
-def is_native_resume_argv(argv, harness, session_id=None):
-    """Validate native launcher structure, or a usable wire command when SID is given."""
-    if not _valid_native_launcher_argv(argv, harness):
-        return False
-    return session_id is None or (isinstance(session_id, str) and bool(session_id)
-                                  and "\0" not in session_id
-                                  and native_resume_wire_argv(argv, harness, session_id) is not None)
-
-
 def native_resume_wire_argv(argv, harness, session_id=None):
     """Build a bounded Herdr resume command using the current proven native SID."""
     if (not _valid_native_launcher_argv(argv, harness) or not isinstance(session_id, str)

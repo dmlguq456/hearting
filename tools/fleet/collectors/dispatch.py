@@ -11,9 +11,6 @@ Two sources, merged:
 
 codex/opencode headless dispatch appears ONLY via jobs.log (their argv has no /autopilot-,
 01_tap §4d), so jobs.log rows not already covered by a live process are surfaced here.
-
-live_stage() derives the real pipeline stage from plans/*_<slug>/ artifacts (ported from
-statusline.sh:131-171) so the label reflects live progress, not the static argv.
 """
 import bisect
 import contextlib
@@ -82,7 +79,7 @@ from ..model import (DONE_AFTERGLOW_MIN, ContextEvidence, DispatchJob,
 from ..token_budget import (context_policy_snapshot, context_policy_used_pct,
                             opencode_context_tokens, opencode_context_used_pct,
                             parse_codex_token_count, telemetry_from_explicit)
-from . import procscan, project_status
+from . import procscan
 from . import parse_cache
 from . import shell_jobs
 
@@ -1272,12 +1269,6 @@ def parsed_registry_rows(path):
     else:
         result = _parse_registry_lines(path, lines, generation)
     return result
-
-
-def _parse_pipe(pipe):
-    """Parse a jobs.log pipe field, dual-form → (name, mode, qa, profile)."""
-    fields = _parse_pipe_meta(pipe)
-    return fields.get("_name"), fields.get("mode"), fields.get("qa"), fields.get("profile")
 
 
 def _dispatch_mode_axes(meta, worker_type=None, unit=None):
@@ -3934,15 +3925,6 @@ def _job_liveness(path, now, stale_min=15, profile=None, slug=None, job=None):
     return "working" if (now - newest) / 60.0 <= stale_min else "stale"
 
 
-# --- live_stage (ported statusline.sh:131-171) ---
-def _has_entries(p):
-    try:
-        with os.scandir(p) as entries:
-            return any(True for _ in entries)
-    except OSError:
-        return False
-
-
 def _scan_degradations(route_ids, agent_home=None, tail=64, jobs=()):
     """Read only resolved route shards; malformed evidence is non-fatal and skipped."""
     wanted = {str(rid) for rid in (route_ids or ()) if rid}
@@ -4006,92 +3988,6 @@ def _scan_degradations(route_ids, agent_home=None, tail=64, jobs=()):
             elif rid in route_ids:
                 out.setdefault(rid, []).append(row)
     return out
-
-
-def _is_code_job(key=None, capability=None, worker_role=None):
-    return (key or "").startswith("code") or (capability or "") == "autopilot-code" or (worker_role or "").startswith("code-")
-
-
-def _find_plan_dir(jcwd, slug, key=None, capability=None, worker_role=None,
-                   artifact_root=None):
-    """Locate the plans/*_<slug>/ folder for (jcwd, slug): exact `_<slug>` suffix match,
-    else the folder with max hyphen-token overlap (skipping done folders). abs path or None.
-    Extracted from live_stage (REFACTOR, behavior-preserving — see plan Step 1.3).
-
-    `artifact_root` (registry meta) wins over the cwd heuristic: a SOURCE-ONLY worktree
-    (OPERATIONS §5.10) has no reports dir of its own — its plans/ live in the primary
-    checkout's root the wrapper recorded. Without this, an inline conductor's breadcrumb
-    never left `pre` (user 2026-07-20: "fleet이 여전히 pre에만 깜빡이는거야?")."""
-    if not _is_code_job(key, capability, worker_role) or not jcwd or not slug:
-        return None
-
-    # W7D: plan cycles live under campaigns/*/cycles/*/artifacts/plans; the
-    # top-level plans/ stays a read-only fallback and is searched last.
-    def bases_for(root):
-        if artifact_reader is not None:
-            return [str(b) for b, _ in artifact_reader.bucket_dirs(Path(root), "plans")]
-        legacy = os.path.join(root, "plans")
-        return [legacy] if os.path.isdir(legacy) else []
-
-    def children(base):
-        try:
-            return [os.path.join(base, d) for d in os.listdir(base)]
-        except OSError:
-            return []
-
-    bases = bases_for(artifact_root) if artifact_root else []
-    if not bases:
-        root = project_status.artifact_root(jcwd)
-        bases = bases_for(root) if root else []
-    cand = sorted((d for base in bases for d in children(base)
-                   if os.path.basename(d).endswith("_" + slug)), key=os.path.basename)
-    if not cand:
-        # slug mismatch fallback: pick the plan folder with max hyphen-token overlap
-        stoks = set(t for t in slug.split("-") if t)
-        dirs = [d for base in bases for d in children(base)
-                if not os.path.basename(d).startswith(".") and os.path.isdir(d)]
-        best, bestn, bestm = None, 0, -1.0
-        for d in dirs:
-            if os.path.exists(os.path.join(d, "pipeline_summary.md")):
-                continue                      # skip done folders (avoid generic-token false "done")
-            name = os.path.basename(d)
-            dslug = name.split("_", 1)[-1] if "_" in name else name
-            n = len(stoks & set(t for t in dslug.split("-") if t))
-            try:
-                mt = os.path.getmtime(d)
-            except OSError:
-                mt = 0.0
-            if n > bestn or (n == bestn and n > 0 and mt > bestm):
-                best, bestn, bestm = d, n, mt
-        if not best or bestn == 0:
-            return None
-        cand = [best]
-    return cand[-1]
-
-
-def live_stage(jcwd, slug, fallback, capability=None, worker_role=None, artifact_root=None):
-    """Derive plan→exec→test→done from plans/*_<slug>/ artifacts; fallback = argv key."""
-    if not jcwd or not slug:
-        return fallback
-    pd = _find_plan_dir(jcwd, slug, fallback, capability, worker_role,
-                        artifact_root=artifact_root)
-    if not pd:
-        return fallback
-    if os.path.exists(os.path.join(pd, "pipeline_summary.md")):
-        return "done"
-    if _has_entries(os.path.join(pd, "test_logs")):
-        return "test"
-    if _has_entries(os.path.join(pd, "dev_logs")):
-        return "exec"
-    try:
-        with open(os.path.join(pd, "plan", "checklist.md")) as f:
-            if "[x]" in f.read().lower():
-                return "exec"
-    except OSError:
-        pass
-    if os.path.exists(os.path.join(pd, "plan", "plan.md")):
-        return "plan"
-    return "plan"
 
 
 def resolve_plan_qa_artifact(job):
@@ -4221,11 +4117,6 @@ def resolve_plan_qa_artifact(job):
         except OSError:
             continue
     return None
-
-
-def _plan_qa(jcwd, slug, key=None, capability=None, worker_role=None):
-    """Compatibility wrapper; QA resolution is now exact and separately named."""
-    return resolve_plan_qa_artifact({"cwd": jcwd, "slug": slug, "key": key})
 
 
 _QA_DEFAULT = {
@@ -4642,8 +4533,8 @@ def _registry_evidence_for_path(path, rows):
         # conductor is — raw registry fields, independent of whether this particular
         # attempt row's OWN dispatch-contract metadata validates as "current". Gating
         # them behind attempt-contract validity silently defeated the code-test
-        # verification.md §10 fix for any legacy-schema terminal row: route.
-        # resolve_records() found no route_file at all, so a fully-finished route with a
+        # verification.md §10 fix for any legacy-schema terminal row: the record
+        # loader found no route_file at all, so a fully-finished route with a
         # perfectly valid sealed record still degraded to an unresolved view.
         node_evidence.update({
             "route_file": meta.get("route_file"),
@@ -4778,17 +4669,6 @@ def _scan_registry_evidence(paths):
             _REGISTRY_MERGED_CACHE.remember(
                 signature, (RegistryEvidence(result), dict(terminal_attempts)), weight=weight)
     return result, terminal_attempts
-
-
-def _scan_route_nodes(paths):
-    """{route_id: {node_id: {...}}} — F-28a (§3.3): unlike `_scan_jobs_log`, this pass keeps
-    TERMINAL rows (done/killed/cancelled). A route node that just finished has no live job row
-    left (`_scan_jobs_log` drops terminal rows before classification, dispatch.py:845-846), so
-    without this separate pass a completed node could never render `✓` (plan §3.3's "설계상 가장
-    놓치기 쉬운 지점"). Rereads the same jobs.log files (§3.2.3 — `_jobs_log_fields` precedent,
-    not a new I/O pattern); last-occurrence-wins per (route_id, route_node), same reconciliation
-    idiom as `_scan_jobs_log`'s per-slug dedup."""
-    return _scan_registry_evidence(paths)[0]
 
 
 def _suppress_terminal_attempt_proc_jobs(proc_jobs, terminal_attempts):

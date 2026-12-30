@@ -77,9 +77,9 @@ class ConstantsTest(unittest.TestCase):
              "opencode": "not-implemented"},
         )
 
-    def test_writer_support_rejects_unknown_harness(self):
+    def test_an_unknown_harness_is_refused(self):
         with self.assertRaises(ValueError):
-            session_registry.writer_support("gpt-cli")
+            session_registry.registry_path("gpt-cli", 1)
 
 
 class ReadTest(_RegistryDirMixin, unittest.TestCase):
@@ -284,13 +284,13 @@ class ResumeAliasTest(unittest.TestCase):
         self.assertEqual(len(set(aliases)), len(aliases))
 
     def test_support_is_declared_per_harness_and_gates_derivation(self):
-        self.assertEqual(session_registry.alias_support("claude"), "proc-argv")
+        self.assertEqual(session_registry.ALIAS_SUPPORT["claude"], "proc-argv")
         for harness in ("codex", "opencode"):
-            self.assertEqual(session_registry.alias_support(harness), "not-implemented")
+            self.assertEqual(session_registry.ALIAS_SUPPORT[harness], "not-implemented")
             argv = ["x", "--session-id", self._NEW, "--resume", "%s.jsonl" % self._OLD]
             self.assertEqual(session_registry.session_aliases(harness, 1, argv=argv), [])
         with self.assertRaises(ValueError):
-            session_registry.alias_support("nope")
+            session_registry.session_aliases("nope", 1, argv=["x"])
 
     def test_unreadable_process_is_silence_not_an_error(self):
         self.assertEqual(session_registry.session_aliases("claude", 2 ** 30), [])

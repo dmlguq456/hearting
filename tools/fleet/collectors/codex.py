@@ -1,15 +1,11 @@
 """Codex CLI enrichment — passive, read-only (01_tap_mechanics.md §2).
 
-Codex telemetry is recovered from the rollout jsonl, while the native task title is
-read from the read-only ``threads.title`` state DB with ``session_index.jsonl``
-(``id`` -> ``thread_name``) as a compatibility fallback:
+Codex telemetry is recovered from the rollout jsonl:
   ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<sid>.jsonl
   · line 1  = session_meta  → payload.cwd (pid↔session match key)
   · last "token_count" event → payload.info.{last_token_usage, model_context_window}
       + payload.rate_limits.{primary,secondary}.used_percent and optional limit_window_seconds
-Model/effort come from the matched rollout's latest ``turn_context``. The active
-runtime home's top-level ``config.toml`` values are only a compatibility fallback
-for rollouts that predate that record.
+Model/effort come from the matched rollout's latest ``turn_context``.
 
 context% mirrors Codex's own formula: tokens_in_context_window() is the last
 request's total_tokens, and
@@ -54,7 +50,6 @@ from . import shell_jobs
 # rollout filename tail: rollout-<ISO-ts>-<uuid>.jsonl
 _SID_RE = re.compile(r"-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
 
-_INDEX = {"ts": 0.0, "map": None, "home": None}   # cwd → rollout paths (newest first)
 _INDEX_TTL = 1.5
 _DAEMON_ORIGINS = {}  # live control-socket identity -> complete loaded thread observations
 _DAEMON_RPC_SECONDS = 6.0
@@ -63,16 +58,11 @@ _DAEMON_MAX_PAGES = 16
 _DAEMON_PAGE_SIZE = 100
 _DAEMON_MAX_THREADS = 512
 _PROC_PATHS = {}                                  # pid -> rollout reserved at collect tick start
-_CFG = {"ts": 0.0, "model": None, "effort": None}
-_TITLE_INDEX = {"stamp": None, "map": {}, "runtime_map": {}}   # native state stamps -> sid: title
-                                                                # (runtime_map = JSONL thread_name only, F-99a ①)
 _SUBAGENT_INDEX = {}                  # runtime home -> (read time, stamp, map, available, scope)
 _LIFECYCLE_CACHE_MAX = 512
 _LIFECYCLE_CACHE = OrderedDict()
 _LIFECYCLE_CACHE_EVICTIONS = 0
 _EXACT_LIFECYCLE_CACHE = OrderedDict()   # path -> (full stat stamp, exact-scan lifecycle)
-_ROLLOUT_CWD_CACHE_MAX = 8192
-_ROLLOUT_CWD_CACHE = {}                  # path -> (stat stamp, session_meta cwd)
 _LIFECYCLE_BOUNDARY_BYTES = 256
 _LIFECYCLE_HEAD_BYTES = 4096
 # A cursor is written to the disk cache after a full read and then at most once
@@ -195,61 +185,6 @@ def _file_stamp(path):
         return None
 
 
-def _thread_titles(home):
-    """Tolerant Codex native-title index; state DB wins over the JSONL fallback."""
-    index_path = os.path.join(home, "session_index.jsonl")
-    db_path = _state_db(home)
-    stamp = (
-        _file_stamp(index_path),
-        db_path,
-        _file_stamp(db_path),
-        _file_stamp(db_path + "-wal") if db_path else None,
-    )
-    if _TITLE_INDEX["stamp"] == stamp:
-        return _TITLE_INDEX["map"]
-    mapped = {}
-    runtime_mapped = {}
-    try:
-        with open(index_path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    row = json.loads(line)
-                except Exception:
-                    continue
-                sid = row.get("id") if isinstance(row, dict) else None
-                name = row.get("thread_name") if isinstance(row, dict) else None
-                if isinstance(sid, str) and isinstance(name, str) and name.strip():
-                    mapped[sid] = name.strip()
-                    # F-99a ① — the JSONL thread_name, kept separate from the DB `title`
-                    # overwrite below so a runtime-set name is never collapsed into it.
-                    runtime_mapped[sid] = name.strip()
-    except OSError:
-        pass
-    if db_path:
-        connection = None
-        try:
-            connection = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
-            for sid, title in connection.execute(
-                "SELECT id, title FROM threads WHERE title IS NOT NULL AND title != ''"
-            ):
-                if isinstance(sid, str) and isinstance(title, str) and title.strip():
-                    mapped[sid] = title.strip()
-        except (OSError, sqlite3.Error):
-            pass
-        finally:
-            if connection is not None:
-                connection.close()
-    _TITLE_INDEX.update(stamp=stamp, map=mapped, runtime_map=runtime_mapped)
-    return mapped
-
-
-def _thread_runtime_names(home):
-    """F-99a ① — the JSONL ``thread_name`` map, kept distinct from ``_thread_titles``'s
-    DB-title-wins merge. Piggybacks on ``_thread_titles``'s own stamp/cache."""
-    _thread_titles(home)
-    return _TITLE_INDEX["runtime_map"]
-
-
 def _displayable_title(value):
     """Drop the known title Codex derives from the synthetic AGENTS envelope."""
     if not isinstance(value, str):
@@ -288,15 +223,6 @@ class _LifecycleCursor:
     lifecycle: object
     boundary: bytes
     pending_calls: object = None
-
-
-def _advance_task_lifecycle(lifecycle, raw_line):
-    """Advance one complete JSONL record; unrelated or malformed JSON is silent."""
-    try:
-        row = json.loads(raw_line)
-    except Exception:
-        return lifecycle
-    return _advance_task_lifecycle_row(lifecycle, row)
 
 
 def _advance_task_lifecycle_row(lifecycle, row):
@@ -1054,37 +980,6 @@ def _subagents_for_session(tick, home, session_id):
     return _tick_subagents(tick, home)
 
 
-def _config_model_effort(home):
-    """Global ~/.codex/config.toml model/effort.
-
-    B-6/3: `enrich()` no longer calls this to pre-seed a session's model/effort — a
-    row whose rollout attribution fails must show None ("—"), not the global default
-    dressed up as its own value (F-26b "no guessing"). Definition kept for callers
-    that explicitly want the config fallback (currently none in this collector)."""
-    now = time.time()
-    if now - _CFG["ts"] < 10.0 and (_CFG["model"] or _CFG["effort"]):
-        return _CFG["model"], _CFG["effort"]
-    model = effort = None
-    try:
-        with open(os.path.join(home, "config.toml"), encoding="utf-8", errors="replace") as f:
-            for ln in f:
-                s = ln.strip()
-                if s.startswith("["):              # stop at first [section] — top-level keys only
-                    break
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                key, _, val = s.partition("=")
-                key, val = key.strip(), val.strip().strip('"').strip("'")
-                if key == "model":
-                    model = val
-                elif key == "model_reasoning_effort":
-                    effort = val
-    except Exception:
-        pass
-    _CFG.update(ts=now, model=model, effort=effort)
-    return model, effort
-
-
 def _turn_context_values(raw):
     """Return model, effort and the record's own time from a valid ``turn_context``."""
     if b"turn_context" not in raw:
@@ -1230,35 +1125,6 @@ def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
     return model, effort
 
 
-def _rollout_cwd(path):
-    """cwd from session_meta (line 1), reread only when the file's stat changes."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        _ROLLOUT_CWD_CACHE.pop(path, None)
-        return None
-    stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-    cached = _ROLLOUT_CWD_CACHE.get(path)
-    if cached is not None and cached[0] == stamp:
-        return cached[1]
-    cwd = _read_rollout_cwd(path)
-    _ROLLOUT_CWD_CACHE[path] = (stamp, cwd)
-    if len(_ROLLOUT_CWD_CACHE) > _ROLLOUT_CWD_CACHE_MAX:
-        _ROLLOUT_CWD_CACHE.pop(next(iter(_ROLLOUT_CWD_CACHE)))
-    return cwd
-
-
-def _read_rollout_cwd(path):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            m = json.loads(f.readline())
-        if m.get("type") == "session_meta":
-            return (m.get("payload") or {}).get("cwd")
-    except Exception:
-        pass
-    return None
-
-
 def _rollout_meta(path):
     """Minimal session_meta payload for a rollout, or {} when it is unreadable."""
     try:
@@ -1269,31 +1135,6 @@ def _rollout_meta(path):
     except Exception:
         pass
     return {}
-
-
-def _index(home):
-    now = time.time()
-    if (_INDEX["map"] is not None and now - _INDEX["ts"] < _INDEX_TTL
-            and _INDEX.get("home") == home):
-        return _INDEX["map"]
-    base = os.path.join(home, "sessions")
-    files = []
-    for root, _dirs, names in os.walk(base):
-        for n in names:
-            if n.startswith("rollout-") and n.endswith(".jsonl"):
-                p = os.path.join(root, n)
-                try:
-                    files.append((os.path.getmtime(p), p))
-                except OSError:
-                    pass
-    files.sort(reverse=True)
-    m = {}
-    for _mt, p in files:
-        cwd = _rollout_cwd(p)
-        if cwd:
-            m.setdefault(cwd, []).append(p)
-    _INDEX.update(ts=now, map=m, home=home)
-    return m
 
 
 def _sid(path):

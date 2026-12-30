@@ -1729,6 +1729,7 @@ class TestRoute(unittest.TestCase):
    self.assertFalse(json.loads(result.stdout)["terminal_gate_proven"])
    warnings=[line for line in result.stderr.splitlines() if "terminal-gate-unproven" in line]
    self.assertEqual(len(warnings),1,result.stderr)
+   self.assertTrue(warnings[0].startswith(f"capability-route: closed route_id={route['route_id']} "),warnings[0])
    self.assertTrue(R.outcome_path(route_path).exists())
  def test_close_records_false_and_warns_for_direct_unproven_gate_with_override(self):
   # Red before P2: schema 2 outcomes carry neither `terminal_gate_proven` nor

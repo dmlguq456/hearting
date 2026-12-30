@@ -342,8 +342,7 @@ class RouteNowFeed(unittest.TestCase):
         silent = self.job(attempt_id="w2", summary=None, worker_type="stage", route_node="plan", depth=2)
         row = {"id": "r", "worker_stage": "execute", "state": "working",
                "worker_contexts": [{"stage": "execute", "attempt": "w1", "harness": "claude"}]}
-        with mock.patch("fleet.titles.fresh_summary_with_ts", side_effect=AssertionError("a read of its own")), \
-                mock.patch("fleet.titles.fresh_summary", side_effect=AssertionError("a read of its own")):
+        with mock.patch("fleet.titles.fresh_summary_with_ts", side_effect=AssertionError("a read of its own")):
             doer = session_line.route_doer(row, [owner, worker], live._get, live)
             tree = session_line.route_tree(row, [owner, worker], owner, doer, live._get, live, 1000.0, "working")
             alone = session_line.route_doer({"state": "working"}, [owner], live._get, live)

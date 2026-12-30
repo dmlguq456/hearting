@@ -131,7 +131,7 @@ usage: preflight.sh read <file> [session-id]
        preflight.sh qa-policy <quick|light|standard|thorough|adversarial> [code|research|doc|general]
        preflight.sh liveness [jobs.log] [--session <id>|--route <id>|--node <id>|--attempt <id>|--job <slug>] [--all]
        preflight.sh harvest [--jobs <jobs.log>] [--reconcile-local <legacy-jobs.log>] [--attempt-id <id>|--slug <slug>|--worktree <path>] [--status open|done|all] [--mark-done]
-       preflight.sh worktree-cleanup [--check|--apply] (--worktree <path>|--all-eligible [--repo <path>]) [--integration-ref <ref>] [--jobs <jobs.log>]
+       preflight.sh worktree-cleanup [--check|--apply] (--worktree <path>|--all-eligible [--repo <path>]|--daily) [--integration-ref <ref>] [--jobs <jobs.log>]
        preflight.sh mcp [--check]
        preflight.sh worklog [cwd]
        preflight.sh artifact-sink <'--check'|'emit' ...>

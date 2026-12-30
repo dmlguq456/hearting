@@ -1266,7 +1266,7 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
     projection_ready = True
     try:
         from ..projection import attach_projections
-        # F-28a's terminal-row node evidence (dispatch.py's _scan_route_nodes) is the only
+        # F-28a's terminal-row node evidence (dispatch.py's _scan_registry_evidence) is the only
         # place a route node's `done`/`failed` state survives once its live job has already
         # gone terminal — thread it through so the projection never regresses to "pending"
         # for a node the registry already resolved.

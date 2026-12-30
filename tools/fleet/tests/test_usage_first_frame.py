@@ -9,7 +9,7 @@ from unittest import mock
 
 from tools.fleet.collectors import FIRST_FRAME_USAGE_WAIT
 from tools.fleet.explorer.runtime import ExplorerRuntime
-from tools.fleet.explorer.system import usage_text
+from tools.fleet.explorer.live import build_view_model
 from tools.fleet.explorer.view_model import ExplorerViewModel
 
 
@@ -34,7 +34,8 @@ class UsageFirstFrameTests(unittest.TestCase):
         self.assertTrue(readiness["ready"])
         snapshot = SimpleNamespace(usage_snapshots={"claude": {
             "payload": {"rl_5h": 63}, "freshness": "fresh", "observed_at": time.time()}}, sessions=())
-        self.assertEqual(usage_text(snapshot), "CL 5h63%")
+        usage = build_view_model(vars(snapshot), cached_config={}).usage[0]
+        self.assertEqual(usage["windows"][0][:2], ("5h", 63))
 
     def test_wait_is_capped_and_timeout_completes_with_unknown_usage(self):
         self.assertEqual(FIRST_FRAME_USAGE_WAIT, 5.0)
@@ -43,8 +44,8 @@ class UsageFirstFrameTests(unittest.TestCase):
                 "state": "unavailable", "reason": "first-frame-usage-timeout"}}},
             None, vm=self.vm, generation=0, now=6.0)
         self.assertTrue(readiness["ready"])
-        snapshot = SimpleNamespace(usage_snapshots={}, sessions=())
-        self.assertEqual(usage_text(snapshot), "·")
+        vm = build_view_model({"usage_snapshots": {}, "sessions": ()}, cached_config={})
+        self.assertFalse(any(window for row in vm.usage for window in row["windows"]))
 
 
 if __name__ == "__main__":

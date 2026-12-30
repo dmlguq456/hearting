@@ -468,7 +468,7 @@ class ContractProjectionTests(unittest.TestCase):
         """``capability-route close`` leaves ``closed_at`` in the outcome sidecar; a closed
         route whose owner ended without a passed gate offers no resume and is no stopped leg."""
         from tools.fleet.explorer import live
-        from tools.fleet.explorer.tables import route_counts
+        from tools.fleet.explorer.tables import route_tally
         from tools.fleet import route as routemod
         snapshot = self.selected_worker_snapshot()
         for job in snapshot["jobs"]:
@@ -478,7 +478,7 @@ class ContractProjectionTests(unittest.TestCase):
         before = build_view_model(snapshot).routes[0]
         self.assertEqual(before["state"], "dead")
         self.assertTrue(before["resume"])
-        self.assertEqual(route_counts([before]), (1, 0, 1))
+        self.assertEqual(route_tally([before])[:3], (1, 0, 1))
         bounded = live.route_visibility.bounded
 
         def closed(desc, *args, **kwargs):
@@ -492,7 +492,7 @@ class ContractProjectionTests(unittest.TestCase):
             route = build_view_model(snapshot).routes[0]
         self.assertTrue(route["closed"])
         self.assertIsNone(route["resume"])
-        self.assertEqual(route_counts([route]), (0, 0, 0))
+        self.assertEqual(route_tally([route])[:3], (0, 0, 0))
         text = "\n".join(draw(replace(build_view_model(snapshot), routes=(route,)),
                                NavState(view="ROUTES"), 168, 40).text_rows())
         self.assertNotIn("resume", text)

@@ -82,10 +82,6 @@ def normalize_style(key=None, tint=None):
     return canonical, tint
 
 
-def style_for(key, tint=None):
-    return normalize_style(key, tint)
-
-
 def steward_flag_key(session, lit=True):
     """Pulse the existing live supervisor role independently of its model turn."""
     if session.get("steward") and session.get("state") not in ("dead", "stale") and not lit:

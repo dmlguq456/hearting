@@ -369,7 +369,6 @@ class UnwatchTest(f.GrantFixture):
                              'state': state, 'liveness': 'live'}], 'pending_messages': 0}
         store, duty, clock = real._store(), real.duty_id(*holder), [1_000_000.0]
         for name, value in (('_observe_role', lambda h, s: dict(seen)), ('_role_flagged', lambda h, s: True),
-                            ('_human_wait_open', lambda h, s, now: False),
                             ('_session_liveness', lambda *a, **k: 'live'),
                             ('_release_if_window_closed', lambda *a, **k: False), ('_now', lambda: clock[0])):
             stack.enter_context(mock.patch.object(real, name, side_effect=value))
@@ -3750,7 +3749,7 @@ class _Takeover:
             for name in ('ensure_normal_runner', 'request_dispatch_reconciliation'):  # no runner process
                 stack.enter_context(mock.patch.object(peer_obligations, name, return_value=False))
             for name, value in (('_session_liveness', lambda h, s, *a, **k: self.ps.native_lifetime(h, s)),
-                                ('_human_wait_open', lambda *a, **k: False), ('_release_if_window_closed', lambda *a, **k: False),
+                                ('_release_if_window_closed', lambda *a, **k: False),
                                 ('_now', lambda: clock[0])):
                 stack.enter_context(mock.patch.object(real, name, side_effect=value))
             stack.enter_context(mock.patch.object(peer_steward_native, 'native_agent', side_effect=native))

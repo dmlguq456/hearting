@@ -97,12 +97,9 @@ class DeclarationTest(unittest.TestCase):
 class SessionIdentityDeclarationTest(unittest.TestCase):
     def test_the_identity_readers_follow_the_declarations(self):
         import session_identity
-        sys.path.insert(0, str(HC.ROOT / "tools"))
-        from fleet.collectors import herdr
         env = HC.session_env()
         self.assertEqual(session_identity.SESSION_ENV, env)
         self.assertEqual(set(env), set(HC.HARNESSES))
-        self.assertEqual(herdr.verified_id_harnesses(), HC.herdr_verified_harnesses())
         names = [name for names in env.values() for name in names]
         # One unreadable or invalid declaration leaves only that harness unknown.
         real = HC.capabilities

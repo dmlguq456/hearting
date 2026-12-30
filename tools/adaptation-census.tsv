@@ -35,7 +35,6 @@ shared-utility-deferred	delivery_first_line.py
 shared-utility-deferred	detached_lifetime.py
 shared-utility-deferred	directory_record_index.py
 shared-utility-deferred	codex_permission_profile.py
-shared-utility-deferred	completion_close_probe.py
 shared-utility-deferred	compute-hosts
 shared-utility-deferred	context_alert.py
 shared-utility-deferred	context_repeat.py
@@ -100,9 +99,7 @@ shared-utility-deferred	harness_behavior_cases_parked.py
 shared-utility-deferred	harness_behavior_cases_panel_route.py
 shared-utility-deferred	harness_behavior_scenarios.py
 shared-utility-deferred	hearting_gates.py
-shared-utility-deferred	herdr_integration_live.py
 shared-utility-deferred	herdr_observation.py
-shared-utility-deferred	herdr_opencode_live.py
 shared-utility-deferred	hook_perf_fixture.py
 shared-utility-deferred	human_gate_observation.py
 shared-utility-deferred	human_wait_state.py
@@ -247,7 +244,6 @@ utility-deferred	codex_dispatch_terminal.py
 utility-deferred	codex_dispatch_terminal.test.py
 utility-deferred	codex_hook_definition_age.py
 utility-deferred	codex_managed_dispatch.py
-utility-deferred	codex_parent_completion_replay.py
 utility-deferred	codex_queue_delivery.py
 utility-deferred	codex_queue_dispatch.py
 utility-deferred	codex_turn_carrier.py
@@ -461,11 +457,11 @@ utility-deferred	workflow_supervisor.test.py
 utility-deferred	worktree-cleanup.test.py
 utility-deferred	worktree-residue.py
 utility-deferred	worktree_residue.test.py
+utility-deferred	worktree_results.py
 tool-deferred	__pycache__
 tool-deferred	adaptation-census.tsv
 tool-deferred	adaptation-exemptions.tsv
 tool-deferred	adaptation-guard.test.sh
-tool-deferred	answer-wait-audit.py
 tool-deferred	argparse_abbrev_guard.test.py
 tool-deferred	artifact-dedup-hardlink.py
 tool-deferred	artifact-w8-handoff.py
@@ -493,9 +489,6 @@ tool-deferred	context-footprint-baseline.json
 tool-deferred	context-footprint.py
 tool-deferred	design-mcp
 tool-deferred	dispatch-discriminators.tsv
-tool-deferred	dispatch-refusal-census.py
-tool-deferred	dispatch_refusal_census.test.py
-tool-deferred	e2e_latency
 tool-deferred	entry-skill-layer.test.py
 tool-deferred	field-weights-table.py
 tool-deferred	field_weights_table.test.py
@@ -514,14 +507,7 @@ tool-deferred	installed-layout-triggers.tsv
 tool-deferred	lab-config-provenance.py
 tool-deferred	lab_config_provenance.test.py
 tool-deferred	ledger_invariant.test.py
-tool-deferred	measure_e2e_latency.py
-tool-deferred	measure_e2e_latency.test.py
-tool-deferred	measure_hook_before_after.py
-tool-deferred	measure_state_file_before_after.py
-tool-deferred	measure-unit-pilot.py
-tool-deferred	measure_unit_pilot.test.py
 tool-deferred	native-skill-discovery.test.py
-tool-deferred	non-git-headless-acceptance.py
 tool-deferred	opencode-text-request.test.py
 tool-deferred	profile
 tool-deferred	release
@@ -541,8 +527,6 @@ tool-deferred	sd-procedure-hooks.tsv
 tool-deferred	skill-conformance
 tool-deferred	smoke-attestation.py
 tool-deferred	smoke_attestation.test.py
-tool-deferred	stage-advance-census.py
-tool-deferred	stage_advance_census.test.py
 tool-deferred	surface-budget.json
 tool-deferred	sync-bootstrap-dispatch.py
 tool-deferred	sync_bootstrap_dispatch.test.py
@@ -555,7 +539,6 @@ tool-deferred	test-durations.tsv
 tool-deferred	test-isolation.tsv
 tool-deferred	web-bundle
 utility-deferred	artifact_directory_bundle.py
-utility-deferred	codex_shared_daemon_live_driver.py
 utility-deferred	retained_review_completion.test.py
 utility-deferred	artifact_journal.py
 utility-deferred	artifact_journal_migration.py

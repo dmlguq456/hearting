@@ -1656,8 +1656,8 @@ class BackgroundShellJobsTests(unittest.TestCase):
             writer.write(b"running")
             writer.flush()
             pid = os.getpid()
-            start = shell_jobs._proc_start(pid)
-            namespace = shell_jobs._pid_namespace(pid)
+            start = shell_jobs._observe_proc_value(pid, "start").value
+            namespace = shell_jobs._observe_proc_value(pid, "pid_namespace").value
             candidate = {"pid": pid, "root_pid": pid, "proc_start": start,
                          "ownership_verified": True,
                          "ancestry": [{"pid": pid, "ppid": os.getppid(), "start": start}]}
@@ -1723,8 +1723,8 @@ class BackgroundShellJobsTests(unittest.TestCase):
                 ["sh", "-c", "sleep 30 > '%s'" % inner_out],
                 stdout=output_handle, stderr=subprocess.DEVNULL)
             root_pid = os.getpid()
-            root_start = shell_jobs._proc_start(root_pid)
-            namespace = shell_jobs._pid_namespace(root_pid)
+            root_start = shell_jobs._observe_proc_value(root_pid, "start").value
+            namespace = shell_jobs._observe_proc_value(root_pid, "pid_namespace").value
             leaf = None
             deadline = time.time() + 5
             while time.time() < deadline:
@@ -1772,7 +1772,7 @@ class BackgroundShellJobsTests(unittest.TestCase):
                 "proc_start": leaf["proc_start"], "ownership_verified": True,
                 "ancestry": [{"pid": foreign_root, "ppid": 0, "start": "1"},
                              {"pid": wrapper.pid, "ppid": foreign_root,
-                              "start": shell_jobs._proc_start(wrapper.pid)},
+                              "start": shell_jobs._observe_proc_value(wrapper.pid, "start").value},
                              {"pid": leaf_pid, "ppid": wrapper.pid,
                               "start": leaf["proc_start"]}],
             }
@@ -1928,7 +1928,7 @@ class BackgroundShellJobsTests(unittest.TestCase):
                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                 start_new_session=True)
             root_pid = os.getpid()
-            root_start = shell_jobs._proc_start(root_pid)
+            root_start = shell_jobs._observe_proc_value(root_pid, "start").value
 
             def find_stages():
                 by_comm = {item.get("comm"): item for item in
@@ -1974,7 +1974,7 @@ class BackgroundShellJobsTests(unittest.TestCase):
                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                 start_new_session=True)
             root_pid = os.getpid()
-            root_start = shell_jobs._proc_start(root_pid)
+            root_start = shell_jobs._observe_proc_value(root_pid, "start").value
 
             def find_leaves():
                 leaves = [item for item in
@@ -2021,7 +2021,7 @@ class BackgroundShellJobsTests(unittest.TestCase):
                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                 start_new_session=True)
             root_pid = os.getpid()
-            root_start = shell_jobs._proc_start(root_pid)
+            root_start = shell_jobs._observe_proc_value(root_pid, "start").value
             job = self._wrapper_job(output, "task-turnover")
 
             def find_leaf(exclude_pid=None):

@@ -7,6 +7,7 @@ real ``session_notice`` carrier writes into a private jobs root.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
 import importlib.util
 import io
 import json
@@ -14,6 +15,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,10 +31,10 @@ import dispatch_session_sweep as sweep  # noqa: E402
 import peer_obligations  # noqa: E402
 import session_notice  # noqa: E402
 import steward_check as SC  # noqa: E402
+from harness_capabilities import parent_completion  # noqa: E402
 
 REAL_OBSERVE = SC._observe_role
 REAL_ROLE_HELD = SC._role_held
-REAL_HUMAN_WAIT = SC._human_wait_open
 REAL_ROLE_FLAGGED = SC._role_flagged
 REAL_SESSION_LIVENESS = SC._session_liveness
 REAL_ENSURE_NORMAL_RUNNER = peer_obligations.ensure_normal_runner
@@ -66,7 +68,6 @@ class CheckBase(unittest.TestCase):
         self.role = {"held": True, "reason": None, "successor": None}
         self.seen = {"targets": [target()], "pending_messages": 0}
         self.liveness = "live"
-        self.human_wait = False
         self.flagged = True
         for name, replacement in (
                 ("_role_held", lambda h, s: dict(self.role)),
@@ -74,7 +75,6 @@ class CheckBase(unittest.TestCase):
                 ("_observe_role", lambda h, s: {**self.seen, "targets": list(self.seen["targets"]),
                                                 "pending_messages": self.seen["pending_messages"]}),
                 ("_session_liveness", lambda h, s, agents=None, observation=None: self.liveness),
-                ("_human_wait_open", lambda h, s, now: self.human_wait),
                 ("_agents", lambda: [])):
             patch = mock.patch.object(SC, name, side_effect=replacement)
             patch.start()
@@ -2515,31 +2515,74 @@ class StewardCheckEscTest(CheckBase):
         self.step(T0 + INTERVAL)
         self.assertEqual(self.notify.call_count, 1)
 
-    def test_an_open_question_defers_and_the_closed_one_sends_once(self):
-        self.register()
-        self.human_wait = True
-        self.step(T0 + INTERVAL)
-        self.assertEqual(self.notify.call_count, 0)
-        self.assertEqual(self.obs()["reason"], "human-wait-deferred")
-        self.assertEqual(self.obs()["anchor"], T0)  # schedule kept, not pushed forward
-        self.step(T0 + INTERVAL + 30)  # within the recheck window: nothing is even read
-        self.human_wait = False
-        self.step(T0 + INTERVAL + 40)
-        self.assertEqual(self.notify.call_count, 0)  # still inside the 60 s recheck throttle
-        self.step(T0 + INTERVAL + 61)
-        self.assertEqual(self.notify.call_count, 1)
-        self.step(T0 + INTERVAL + 200)
-        self.assertEqual(self.notify.call_count, 1)
 
-    def test_human_wait_signal_is_read_for_this_session_only(self):
-        signals = [{"harness": "claude", "session_id": "other", "stale": False},
-                   {"harness": "claude", "session_id": SID, "stale": True}]
-        import human_wait_state
-        with mock.patch.object(human_wait_state, "read_signals", return_value=signals):
-            self.assertFalse(REAL_HUMAN_WAIT(HARNESS, SID, T0))
-            signals.append({"harness": "claude", "session_id": SID, "stale": False})
-            self.assertTrue(REAL_HUMAN_WAIT(HARNESS, SID, T0))
+class StewardCheckOpenQuestionTest(unittest.TestCase):
+    """A question open to the person holds nothing in its window: the panel takes the answer, and the window is free.
 
+    Question, duty, notice, courier, prompt hook and turn end run through the real code in a private state root
+    (fixtures/message_questions.py); only the role, native census, RPC and I/O are fixtures."""
+
+    @contextlib.contextmanager
+    def steward(self, harness, sid="sid-steward-Q"):
+        from fixtures.message_questions import MessageQuestionFixture
+        SC._THROTTLE.clear()
+        with self.subTest(harness=harness), MessageQuestionFixture() as f, contextlib.ExitStack() as stack:
+            seen = {"targets": [target()], "pending_messages": 0}
+            for name, value in (("_role_held", {"held": True, "reason": None, "successor": None}),
+                                ("_role_flagged", True), ("_observe_role", seen), ("_session_liveness", "live")):
+                stack.enter_context(mock.patch.object(SC, name, return_value=value))
+            notify = stack.enter_context(mock.patch.object(session_notice, "notify", wraps=session_notice.notify))
+            store, now = peer_obligations.ObligationStore(f.root), time.time()
+            SC.register(harness, sid, now=now - INTERVAL, store=store, ensure_runner=False)
+
+            def step(at):
+                SC.advance(store.get(SC.duty_id(harness, sid)), store, now=at)
+                return store.get(SC.duty_id(harness, sid))["observation"]
+            yield SimpleNamespace(f=f, sid=sid, now=now, step=step, notify=notify, harness=harness)
+
+    def test_a_registered_question_does_not_hold_the_check_and_no_second_notice_is_made(self):
+        import human_wait_state as waits
+        for harness in ("claude", "codex", "opencode"):
+            with self.steward(harness) as s:
+                signal, _envelope = s.f.ask(harness, s.sid, "Which one?", choices=["one", "two"])
+                s.step(s.now + 1)
+                self.assertEqual(s.notify.call_count, 1)
+                for later in (100, INTERVAL, 3 * INTERVAL):
+                    self.assertEqual(s.step(s.now + later)["phase"], "notified")
+                self.assertEqual(s.notify.call_count, 1)
+                self.assertEqual([row["id"] for row in waits.read_signals()], [signal["id"]])
+
+    def test_a_question_only_marked_in_the_reply_is_still_open_after_the_check_turn(self):
+        import human_wait_state as waits
+        import session_tidy as tidy
+        import session_tidy_idle as idle
+        for harness in ("claude", "codex", "opencode"):
+            with self.steward(harness) as s:
+                def turn_ends(reply):
+                    with mock.patch.object(tidy, "resolve_seat", return_value=s.f.seat(harness, s.sid)), \
+                            mock.patch.object(idle, "last_reply", return_value=reply), \
+                            mock.patch.object(waits, "_notify_item"):
+                        idle.observe_payload(harness, {"session_id": s.sid, "cwd": str(s.f.root)})
+                turn_ends("[답변 필요] Which one?")
+                (marked,) = waits.read_signals()
+                self.assertNotEqual(marked.get("mode"), "message")
+                delivery = s.step(s.now + 1)["notice_delivery_id"]
+                self.assertEqual(s.notify.call_count, 1)
+                window = {"harness": harness, "session_id": s.sid}
+                if harness == "opencode":        # its plugin submits what the shared sweep renders
+                    carrier = parent_completion(harness)["carrier"]
+                    claimed, _count = sweep.sweep_deliver(s.f.root, carrier, s.sid)
+                    text = sweep.delivery_context([(s.f.root, claimed)])
+                else:
+                    calls, _ref, row = s.f.courier(window, delivery_id=delivery)
+                    self.assertEqual(len(calls), 1)
+                    text = s.f.peer.pasted_text(row)
+                self.assertIn("peer-steward steward check", text)
+                s.f.direct(window, text)
+                turn_ends("Checked; the work goes on.")
+                self.assertEqual([item["id"] for item in waits.read_signals()], [marked["id"]])
+                s.f.direct(window, "the first one")
+                self.assertEqual(waits.read_signals(), [], "the person's own words close it")
 
 
 class StewardCheckRoleFlagTest(CheckBase):

@@ -3813,10 +3813,23 @@ def _correct_team_route(route, jobs, source, entry):
         return successor, target
 
 
-# A finished worktree is removed once its work is in main, and a recreated folder does not restore the sealed
-# folder identity: such a route takes no further turn, so no retry is offered.
+# A worktree Hearting made is removed once nothing uses it, merged or not, and a recreated folder does not restore
+# the sealed folder identity: such a route takes no further turn, so no retry is offered.
 WORK_FOLDER_GONE = ("Nothing started: this route's work folder has been removed. Start the request as new work; "
                     "the branch and the earlier report are still there.")
+
+
+def work_folder_gone(cwd, jobs) -> str:
+    """`WORK_FOLDER_GONE`, and where this folder's branch and results are when its removal was recorded here."""
+    import worktree_results
+    try:
+        removed = worktree_results.removal(cwd, Path(jobs).parent / "worktree-cleanup.jsonl")
+    except (OSError, RuntimeError, ValueError):
+        removed = None
+    if not removed:
+        return WORK_FOLDER_GONE
+    results = f" Its results are in {removed['results']}." if removed["results"] else ""
+    return f"{WORK_FOLDER_GONE} To work on that branch again, make the folder with `{removed['recreate']}`.{results}"
 
 
 def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs):
@@ -3874,7 +3887,8 @@ def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs
         except (OSError, ValueError) as exc:
             return 69, {"state": "not-admitted", "reason": str(exc), "route_id": route["route_id"],
                         "request_id": entry["id"],
-                        "next_step": WORK_FOLDER_GONE if str(exc).startswith("worktree-missing:") else
+                        "next_step": work_folder_gone(route["cwd"], jobs)
+                                     if str(exc).startswith("worktree-missing:") else
                                      "Nothing started and the closed route is unchanged. Clear the reason and send "
                                      "the same command again; the text is one request however often it is sent."}
         return 0, {**start_work(successor, target, jobs, **start_kwargs), "request_id": entry["id"],
@@ -3889,7 +3903,8 @@ def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs
                                 "pass a new --request-id."}
     if route.get("cwd") and not Path(route["cwd"]).is_dir():
         return 69, {"state": "not-admitted", "reason": f"worktree-missing:{route['cwd']}",
-                    "route_id": route["route_id"], "request_id": entry["id"], "next_step": WORK_FOLDER_GONE}
+                    "route_id": route["route_id"], "request_id": entry["id"],
+                    "next_step": work_folder_gone(route["cwd"], jobs)}
     receipt = start_work(route, path, jobs, **start_kwargs)
     rows = _rows(jobs)
     receipt.update(request_id=entry["id"], duplicate=kept["duplicate"], retained=new_id not in rows,

@@ -310,8 +310,6 @@ class CodexPendingTest(unittest.TestCase):
         self.path = os.path.join(self.tmp.name, "rollout-test-%s.jsonl" % sid)
         self.write(self.event("task_started"), self.call())
         with mock.patch.dict(os.environ, {"FLEET_INTERACTION_STATE_DIR": self.tmp.name}), \
-             mock.patch.object(codex, "_config_model_effort", return_value=(None, None)), \
-             mock.patch.object(codex, "_thread_titles", return_value={}), \
              mock.patch.object(codex, "_thread_subagents", return_value={}), \
              mock.patch.object(codex, "_tail_token_count", return_value=None), \
              mock.patch.object(liveness, "_alive", return_value=True):

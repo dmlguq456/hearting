@@ -51,6 +51,11 @@ def _session_owner(harness="codex", sid=SESSION_ID):
             "source": "persistent-claim+ancestry"}
 
 
+def card_line(entry, width):
+    """The card's GPU line for one unregistered process (``_gpu_work_strip``, as the card draws it)."""
+    return "\n".join(render._plain(row) for row in render._gpu_work_strip([entry], width))
+
+
 class UnregisteredGpuTestBase(unittest.TestCase):
     def setUp(self):
         # These fixtures check command labels and identity compaction in the
@@ -170,7 +175,7 @@ class UnregisteredGpuRowTest(UnregisteredGpuTestBase):
         )])))[0]
         original = json.dumps(entry, sort_keys=True)
         for width in (168, 100, 60, 40):
-            row = render._plain(render._gpu_work_row(entry, width))
+            row = card_line(entry, width)
             self.assertLessEqual(render._dw(row), width, row)
             self.assertIn("GPU mgpu-a1:0", row)
             self.assertNotIn("/home/test/envs/xxx/bin/python", row)
@@ -182,8 +187,8 @@ class UnregisteredGpuRowTest(UnregisteredGpuTestBase):
             command='"/env space/bin/python" run.py --config "/cfg space/m6.json"'
         )])))[0]
         original_quoted = json.dumps(quoted, sort_keys=True)
-        quoted_row = render._plain(render._gpu_work_row(quoted, 168))
-        self.assertIn(" · M6 · ", quoted_row)
+        quoted_row = card_line(quoted, 168)
+        self.assertIn("(M6)", quoted_row)
         self.assertEqual(json.dumps(quoted, sort_keys=True), original_quoted)
 
     def test_long_argv_tail_survives_available_width(self):
@@ -198,16 +203,16 @@ class UnregisteredGpuRowTest(UnregisteredGpuTestBase):
             used_memory_mib=4915, elapsed_s=8 * 3600 + 47 * 60,
         )])))[0]
         original = json.dumps(entry, sort_keys=True)
-        wide = render._plain(render._gpu_work_row(entry, 168))
+        wide = card_line(entry, 168)
         self.assertLessEqual(render._dw(wide), 168)
         self.assertIn("python private_gpu_train.py", wide)
         self.assertNotIn("…", wide)
         # Identifier-based labels (M6/config) keep their existing short form.
-        m6 = render._plain(render._gpu_work_row(
-            compute_hosts.unregistered_gpu(_snapshot((0, [_process()])))[0], 168))
+        m6 = card_line(
+            compute_hosts.unregistered_gpu(_snapshot((0, [_process()])))[0], 168)
         self.assertIn("M6 train", m6)
         # Filename compaction leaves the script visible at the narrower width.
-        narrow = render._plain(render._gpu_work_row(entry, 60))
+        narrow = card_line(entry, 60)
         self.assertLessEqual(render._dw(narrow), 60)
         self.assertIn("GPU mgpu-a1:0", narrow)
         self.assertIn("private_gpu_train.py", narrow)

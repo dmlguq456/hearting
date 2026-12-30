@@ -124,11 +124,6 @@ def _git_parts(values, *, worktrees=True, branch_cells=32):
     return parts
 
 
-def _git_text(values, *, worktrees=True, branch_cells=32):
-    """``main ✓ 🚧 3`` and its existing Git warnings, for the dim parentheses."""
-    return "".join(text for text, _key in _git_parts(values, worktrees=worktrees, branch_cells=branch_cells))
-
-
 def gauge_parts(percent, *, cells=10):
     """``━━━━──── 42%`` in the level color, or [] for an unobserved value."""
     if _percent(percent) == "?":

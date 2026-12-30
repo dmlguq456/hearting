@@ -5,7 +5,7 @@ written by the runtime itself) that gives a session its name, status, and PID-re
 guard. Codex and OpenCode had no equivalent, so their rows fell back to weaker
 tier-2/tier-3 evidence. This module is the harness-neutral contract both sides
 share: Claude's runtime writes its own records; Codex and OpenCode have no writer
-(``writer_support("codex") == "not-implemented"``).
+(``WRITER_SUPPORT["codex"] == "not-implemented"``).
 
 Hearting-owned records live under ``FLEET_SESSION_REGISTRY_DIR`` when set, else
 ``${XDG_STATE_HOME:-~/.local/state}/agent-fleet/sessions/<harness>/<pid>.json`` — the
@@ -100,16 +100,6 @@ def _read_generation(info):
 def _check_harness(harness):
     if harness not in HARNESSES:
         raise ValueError("unknown harness: %r" % (harness,))
-
-
-def writer_support(harness):
-    _check_harness(harness)
-    return WRITER_SUPPORT[harness]
-
-
-def alias_support(harness):
-    _check_harness(harness)
-    return ALIAS_SUPPORT[harness]
 
 
 _MAX_ALIASES = 8
@@ -321,7 +311,7 @@ def _a_record_holds_a_job(home):
 
 
 def parked_links(harness="claude", *, home=None):
-    """Every link :func:`parked_successor` and :func:`parked_origin` would find, from ONE read of
+    """Every parked link, from either side (:func:`parked_successor`'s and its reverse), from ONE read of
     the live process records: ``{"successor": {viewer_sid: link}, "origin": {held_sid: link}}``.
 
     A caller that asks about many sessions in one pass (a scan of the pending rows) reads the
@@ -422,26 +412,6 @@ def steady_parked_links(harness="claude", *, home=None):
         _STEADY_UNCONFIRMED.clear()
         _STEADY_UNCONFIRMED.update(unconfirmed)
         return table
-
-
-def parked_origin(harness, sid, *, home=None):
-    """The same link read from the background side: the viewer a background session ``sid`` is
-    held by, as :func:`parked_successor` of that viewer (its ``viewer_sid`` is the original id)."""
-    try:
-        sid = _usable_sid(sid)
-        if harness != "claude" or sid is None:
-            return None
-        records = _live_claude_records(home)
-        mine = [item for item in records if item.get("kind") == "bg" and _usable_sid(item.get("sessionId")) == sid]
-        if len(mine) != 1:
-            return None
-        origins = session_aliases("claude", mine[0]["pid"])
-        if len(origins) != 1:
-            return None
-        found = _parked_from_viewer(records, origins[0], None, None)
-        return found if found and found["session_id"] == sid else None
-    except Exception:
-        return None
 
 
 def session_join_keys(sess):

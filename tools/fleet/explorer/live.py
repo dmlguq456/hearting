@@ -68,20 +68,6 @@ def _since(epoch, now):
     return _dur(max(0, (now - value) / 60))
 
 
-def _iso_age(value, now):
-    """``12m ago`` for an ISO timestamp (or epoch seconds); None when it cannot be read."""
-    if isinstance(value, str):
-        try:
-            stamp = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=datetime.timezone.utc)
-        value = stamp.timestamp()
-    age = _since(value, now)
-    return f"{age} ago" if age else None
-
-
 def _clock(epoch):
     value = _num(epoch)
     if value is None:
@@ -3143,11 +3129,6 @@ def _clock_stamp(ts):
     if stamp.tzinfo is not None:
         stamp = stamp.astimezone()
     return stamp
-
-
-def _parse_clock(ts):
-    stamp = _clock_stamp(ts)
-    return stamp.strftime("%H:%M") if stamp else None
 
 
 def _memory_when(ts, clock=None):
