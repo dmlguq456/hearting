@@ -1490,40 +1490,26 @@ def _remote_view(row: dict | None, now: dt.datetime) -> dict:
 
 
 def fetch_remote(env, mem_cli=None, timeout=FETCH_TIMEOUT_SECONDS) -> dict:
-    """Phase (c): fetch and fold recent remote memory state now, through the existing sync command, instead of
-    waiting for lazy read sync. A failure is reported and discovery falls back to the local store."""
-    fallback = {"fallback": "local-state"}
+    """Phase (c): exchange the recovery files now, and only them. This is the first command opened when a server is
+    gone; exchanging the whole shared memory with them made it take most of a minute. A failure is reported and
+    discovery falls back to the local store."""
+    def failed(reason):
+        return {"status": "fetch-failed", "reason": reason, "fallback": "local-state"}
     try:
-        done = _mem(["sync", "--json"], env, mem_cli, timeout=timeout)
+        done = _mem(["recovery-records", "--fetch"], env, mem_cli, timeout=timeout)
+        outcome = json.loads(done.stdout)["status"]
     except subprocess.TimeoutExpired:
-        return {"status": "fetch-failed", "reason": "timeout", **fallback}
+        return failed("timeout")
     except (OSError, subprocess.SubprocessError):
-        return {"status": "fetch-failed", "reason": "memory-command-unavailable", **fallback}
-    data = None
-    for line in reversed((done.stdout or "").splitlines()):
-        if line.startswith("{"):
-            with contextlib.suppress(ValueError):
-                data = json.loads(line)
-                break
-    if not isinstance(data, dict):
-        return {"status": "fetch-failed", "reason": f"sync-output-unreadable (exit {done.returncode})", **fallback}
-    status, code, reason = data.get("status"), data.get("exit_code"), data.get("reason")
-    place = data["phases"].get("remote-recovery") if isinstance(data.get("phases"), dict) else None
-    if place:
-        # The recovery files travel on their own, so they answer for themselves; what happened to the memory
-        # operations is a warning beside it.
-        result = {"status": "fetched", "sync_status": status} if place == "ok" else \
-            {"status": "fetch-failed", "reason": "recovery-exchange-failed", **fallback}
-        if status not in ("remote-confirmed", "folded"):
-            result["warning"] = str(reason or status)[:120]
-        return result
-    if status in ("remote-confirmed", "folded") and code == 0:
-        return {"status": "fetched", "sync_status": status}
-    if status == "fetched":
-        return {"status": "fetched", "sync_status": status, "warning": reason}
-    if status in ("local-only", "not-configured"):
-        return {"status": "fetch-not-configured", "reason": "no memory exchange remote is configured", **fallback}
-    return {"status": "fetch-failed", "reason": str(reason or status)[:120], **fallback}
+        return failed("memory-command-unavailable")
+    except (ValueError, KeyError, TypeError):
+        return failed(f"fetch-output-unreadable (exit {done.returncode})")
+    if outcome == "ok":
+        return {"status": "fetched"}
+    if outcome == "not-configured":
+        return {"status": "fetch-not-configured", "reason": "no memory exchange remote is configured",
+                "fallback": "local-state"}
+    return failed("another-memory-exchange-is-running" if outcome == "busy" else "recovery-exchange-failed")
 
 
 # ---------------------------------------------------------------- snapshot
@@ -2452,7 +2438,7 @@ def add_parsers(session_sub, parser_class) -> None:
     p.add_argument("--max-age-minutes", type=int, default=DEFAULT_MAX_AGE_MINUTES)
     p.add_argument("--backup-root")
     p.add_argument("--fetch", action=argparse.BooleanOptionalAction, default=True,
-                   help="Fetch recent remote memory state through `mem sync` first (default on; --no-fetch uses the local store as is)")
+                   help="Fetch the other servers' recovery files first (default on; --no-fetch uses the local store as is)")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("restore", help="Dry-run (default) or stage a recovered layout in a new isolated root")
     group = p.add_mutually_exclusive_group(required=True)
@@ -2463,7 +2449,7 @@ def add_parsers(session_sub, parser_class) -> None:
     p.add_argument("--into", required=True, help="New root to build; it must not exist")
     p.add_argument("--backup-root")
     p.add_argument("--fetch", action=argparse.BooleanOptionalAction, default=True,
-                   help="With --record: fetch recent remote memory state through `mem sync` first (default on)")
+                   help="With --record: fetch the other servers' recovery files first (default on)")
     p.add_argument("--apply", action="store_true", help="Build the isolated root (default is a dry run)")
     p.add_argument("--enable-native-resume", action="store_true",
                    help="Turn on Herdr native resume in the isolated config and install payloads (needs --source-fenced)")
@@ -2638,6 +2624,4 @@ def _remote_line(remote: dict) -> str:
 def _fetch_line(fetch: dict | None) -> str:
     fetch = fetch or {"status": "fetch-skipped"}
     extra = f" ({fetch['reason']}; using local state)" if fetch.get("fallback") else ""
-    if fetch.get("warning"):
-        extra += f" (memory sync: {fetch['warning']})"
     return fetch["status"] + extra

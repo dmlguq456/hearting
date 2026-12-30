@@ -249,10 +249,10 @@ The recovery tick writes a record only when the digest of the portable layout an
 unchanged tick writes nothing and takes no generation), and coalesces bursts of changes into one write. Remote
 confirmation is read from `recovery-records` (`exchange`: whether this server's file on the remote holds the
 record); a store that holds another host's record knows only when it received it, so the recovery command reports `remote-confirmation-unsupported` there rather than
-guessing. At restore time `hearting session recovery list` and `restore --record` run `mem sync --json` (this
-command) first so recent remote records are folded now instead of at the next lazy read; its failure or an
-unconfigured remote is reported and the local store is used. Ordinary `mem sync` behavior is unchanged, and no
-remote lag bound is stated.
+guessing. At restore time `hearting session recovery list` and `restore --record` run `mem recovery-records --fetch`
+first: it exchanges the recovery files alone and folds nothing. Its failure or an unconfigured remote is reported and
+the local store is used. Records that earlier releases write as memory arrive with the operations, whose background
+exchange it only starts. Ordinary `mem sync` behavior is unchanged, and no remote lag bound is stated.
 
 ## Existing-store migration
 
