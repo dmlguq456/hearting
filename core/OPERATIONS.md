@@ -3259,7 +3259,7 @@ progress or turn unavailable observations into readiness. Only a session that
 Fleet flags as steward (`role_flag`) receives it; marker evidence for a target in another
 repository is communication and yields no request. While that request
 is undelivered no second one is made, a long gap still yields one request and no
-catch-up, and a visible human-answer wait defers it. The carrier's screen check keeps
+catch-up, and a question open on the panel defers nothing. The carrier's screen check keeps
 drafts, open questions and approval forms untouched, and a steward stopped with Esc
 still receives the request; `steward off` in the session holding the role is how a
 steward is stopped. `last_checked`

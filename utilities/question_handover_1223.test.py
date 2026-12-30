@@ -134,9 +134,6 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
                 self.assertEqual(counted, [(new, "B")])
                 self.assertIn("%s B (successor of A)" % new, line)
                 self.assertEqual((self.panel((new, "B")), self.panel((old, "A"))), ([signal["id"]], []))
-                import steward_check
-                self.assertEqual([steward_check._human_wait_open(h, sid, time.time()) for h, sid in
-                                  ((new, "B"), (old, "A"))], [True, False], "the periodic check waits for the answer")
                 self.assertEqual(self.answer(signal), (0, "questions: %s submitted" % signal["id"]))
                 self.arrives_once(signal, (new, "B"))
 
