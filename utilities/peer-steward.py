@@ -140,7 +140,7 @@ from peer_steward_status import (  # noqa: F401
 )
 from peer_steward_native import (  # noqa: F401
     _closed_registered_route_outcome, _FLUSH_MAX_ROWS,
-    _FLUSH_ROW_TIMEOUT_S, _FLUSH_STUCK_HOURS, _has_completion, _message_obligation_id,
+    _FLUSH_ROW_TIMEOUT_S, _FLUSH_STUCK_HOURS, _has_completion, _message_obligation_id, settle_queued_notice,
     _native_continuation_message, _NATIVE_QUEUE_MESSAGE_LIMIT, _native_user_message_sources,
     native_agent, native_lifetime,
     _resume_native_receiving_turn, _settle_claude_native_dispatch_receipt,
@@ -8927,6 +8927,12 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                 elif (harness != "codex" and record.get("claim_authority") in pending.CLAIM_AUTHORITIES
                         and _has_completion(root, storage_sid, None, record, source_jobs, harness, recipient_sid)):
                     continue   # In that conversation already: the model's reply closes it, and the rest go on.
+                elif harness == "codex" and pending.read_submission_fence(root, storage_sid, delivery_id):
+                    # The completion courier put it into the window's own queue, as it did before this runner
+                    # sent every notice. It never goes twice: the conversation closes it, and until then it
+                    # waits by itself while the window's other notices go on.
+                    settle_queued_notice(root, storage_sid, record, recipient_sid)
+                    continue
                 import session_resume
                 resume_notice = session_resume.is_resume(record)
                 if resume_notice:

@@ -657,6 +657,20 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
     return out is False
 
 
+def settle_queued_notice(root, storage, record, sid) -> None:
+    """Close a notice the completion courier put into a Codex window's own queue, once that conversation holds it.
+    It went under its own delivery id, as the notice's text and its marker line."""
+    import codex_queue_delivery
+    from codex_queue_dispatch import resolve_queue_socket
+    from dispatch_recipient_receipt import MARKER_LINE_RE, SOURCE_BY_HARNESS, receipt_marker, settle_native_receipt
+    marker = receipt_marker(record, storage)
+    texts = codex_queue_delivery.received_texts(resolve_queue_socket(), sid, record["delivery_id"], labelled=True)
+    settle_native_receipt(root, storage, "codex", sid, record, {
+        "harness": "codex", "session_id": sid, "source": SOURCE_BY_HARNESS["codex"],
+        "bindings": MARKER_LINE_RE.findall(marker) if any(marker in text.split("\n") for text in texts) else [],
+    }, acked_by=f"native-receipt:codex:{sid}")
+
+
 def settle_received(jobs, attempt) -> None:
     """Settle a finished attempt's completion that one of its holders already has, as a hand-off does at once."""
     import dispatch_pending_delivery as pending
