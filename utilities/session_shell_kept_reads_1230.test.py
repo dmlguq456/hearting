@@ -207,7 +207,7 @@ class Kept(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "Node is required for the shell host")
     def test_watch_gap_depends_on_the_path_set(self):
         host = (ROOT / "utilities/session-shell/host.cjs").read_text()
-        start = host.index("function folderIdentity(")
+        start = host.index("const FOLDER_PAUSE=")
         watcher = host[start:host.index("\n// 11-15 (popup design", start)]
         code = r"""
 const assert=require('node:assert/strict'),path=require('node:path'),watchers=new Map();
@@ -226,8 +226,54 @@ assert.deepEqual(queued,[false,true]);
 assert.equal(observeFiles(['/tmp/a','/tmp/c','/tmp/sub/']),true);
 watchers.get('/tmp').watch.event('change','b');
 assert.deepEqual(queued,[false,true]);
+// Many files of one folder leave nothing after them out; only folders are counted.
+const rows=Array.from({length:300},(_,i)=>'/tmp/pending/'+i+'.json');
+observeFiles(['/tmp/a',...rows,'/tmp/waits/projection.json']);
+watchers.get('/tmp/waits').watch.event('rename','projection.json');
+watchers.get('/tmp/pending').watch.event('rename','299.json');
+assert.deepEqual(queued,[false,true,false,false]);
+observeFiles(Array.from({length:100},(_,i)=>'/tmp/'+i+'/row.json'));
+assert.equal(watchers.size,WATCH_FOLDERS);
 """
         subprocess.run(["node", "-e", code], check=True, timeout=15)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the shell host")
+    def test_a_shared_record_with_nothing_new_but_its_times_waits_for_the_longer_pause(self):
+        host = (ROOT / "utilities/session-shell/host.cjs").read_text()
+        start = host.index("function queueProjection(")
+        code = r"""
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),watchers=new Map();
+let ended=false,relay=null,succeeding=false,projectionTimer,nativeSelectionRevision=0,turnRecord='',statusDirty=false,clock=1e6;
+const statusTargets=new Set(),waits=[],draws=[];
+Date.now=()=>clock;
+const setTimeout=(run,delay)=>{waits.push(delay);return run;},clearTimeout=()=>{};
+const projection=()=>draws.push(clock);
+""" + host[start:host.index("\n// 11-15 (popup design", start)] + r"""
+const [root]=process.argv.slice(1),usage=path.join(root,'usage','codex.json'),git=path.join(root,'git-display','a.json');
+const other=path.join(root,'sessions','1.json'),events={};
+fs.watch=(directory,event)=>{events[directory]=event;return {close(){},on(){}};};
+const put=(file,value)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(value));};
+const write=(file,value,after)=>{put(file,value);clock+=after;waits.length=0;
+  events[path.dirname(file)]('rename',path.basename(file));return waits[0];};
+const drawn=()=>{const run=projectionTimer;clock=projectionDue;run();};
+const look=(used,at)=>({fetched_at:at,attempted_at:at,payload:{used,resets_at:900},providers:{a:{state:'usable',observed_at:at}}});
+put(usage,look(1,1));put(git,{observed_at:1,completed_at:1,git:{dirty:0}});put(other,{observed_at:1});
+observeFiles([usage,git,other]);
+assert.equal(write(usage,look(1,2),100),25);drawn();                 // nothing to compare with yet
+assert.equal(write(usage,look(1,3.5),1000),14000);                   // the times alone: the rest of the pause
+assert.equal(write(usage,look(1,4),1000),undefined);                 // the same redraw stands for it
+assert.equal(write(usage,look(2,5),1000),25);drawn();                // a new value: at once, in its place
+assert.equal(write(usage,{...look(2,6),payload:{used:2,resets_at:901}},1000),25);drawn();
+assert.equal(write(git,{observed_at:2,completed_at:2,git:{dirty:0}},1000),25);drawn();
+assert.equal(write(git,{observed_at:3,completed_at:3.25,git:{dirty:0}},5000),10000);drawn();
+assert.equal(write(git,{observed_at:4,completed_at:4,git:{dirty:0}},60000),25);drawn();      // a pause already over
+assert.equal(write(git,{observed_at:5,completed_at:5,git:{dirty:1}},100),25);drawn();
+for(const at of [2,3])assert.equal(write(other,{observed_at:at},100),25),drawn();            // any other file as before
+fs.unlinkSync(usage);clock+=100;waits.length=0;events[path.dirname(usage)]('rename','codex.json');assert.equal(waits[0],25);
+assert.equal(draws.length,9);
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run(["node", "-e", code, folder], check=True, timeout=15)
 
 
 class Panel:
