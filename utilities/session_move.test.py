@@ -156,6 +156,8 @@ elif argv[2] == "start":
     for old in ("sid", "asked"):
         pane.pop(old, None)
     pane.update({"agent": kind, "name": argv[3], "asked" if world.get("asks") else "sid": sid}); save()
+    if world.get("gives_up"):                      # a slow window: its command has stopped waiting for it
+        print("started=false reason=timeout"); sys.exit(1)
     print("started=true agent=%s" % kind + (" ready=false reason=native-trust-wait" if world.get("asks") else ""))
 elif argv[2] == "retire":                         # (here alone: the driver sends the real command's calls to it)
     pane = next(one for one in world["panes"] if one["pane_id"] == argv[3])
@@ -397,6 +399,13 @@ class SessionMoveTest(unittest.TestCase):
         first, second = [at for at, line in enumerate(log) if " start " in line]
         self.assertGreaterEqual(sum("__arrive" in line for line in log[first:second]), 2)
         self.assert_there((ANN, BEN))
+
+    def test_a_window_that_comes_up_after_its_command_gave_up_is_open(self):
+        self.world(self.there, asks=2, gives_up=True)
+        done = self.move("74")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotIn("asks there whether you trust", done.stdout)
+        self.assert_there((ANN,))
 
     def test_a_server_that_cannot_watch_runs_is_only_told_of(self):
         self.world(self.there, observers=2, workspaces=[])
