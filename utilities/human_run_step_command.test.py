@@ -5,7 +5,8 @@ attestation passes the runner's `verify` and records its execution environment, 
 level below a fixed seal path (the cycle's `experiments`, or where `config-seal` writes for a node of the route; smoke
 outputs beside it change nothing), and the registry holds no run of that
 route node (the runner's route file and node match); a sealed config that may exist is named in the order the runner
-accepts. A GPU-free host payload node keeps main's wording. An owner-run stage's completion runs as printed in the
+accepts. A GPU-free host payload node needs neither, so its start is printed once its cycle is bound and no run of
+it stands. An owner-run stage's completion runs as printed in the
 owner's environment. Rendered in the parent session (no attempt of its own) for whoever reads it there, the same
 completion names the `--attempt-id` it needs and runs as printed; `complete` itself is unchanged (no id is refused, a
 bare route id is no file), and the lines only the owner reads keep its form. A ship `deploy` points at its parent
@@ -619,13 +620,22 @@ class HumanRunStepCommandTest(unittest.TestCase):
         finally:
             manifest_path.write_bytes(original)
 
-    def test_a_host_payload_node_keeps_main_wording(self):
+    def test_a_gpu_free_host_run_prints_its_start_without_an_attestation_and_it_runs_as_printed(self):
         route, path = self.compose_graph("host-run,metrics,report", "host-eval")
         self.assertIn("host-run", host_payload_nodes(route))
-        self.assertEqual(W.human_run_step(route, path, self.node(route, "host-run")), "")
+        out, node, run_id = self.cycle_output(route), self.node(route, "host-run"), f"{route['route_id']}-host-run"
         text = self.route_steps(path)
-        self.assertIsNone(self.step_line(text, "host-run"))
         self.assertNotIn("smoke attestation", text)
+        line = self.step_line(text, "host-run")
+        self.assertEqual(line, W.human_run_step(route, path, node))
+        command, registry = self.command_in(line), out / "resource-runs.json"
+        self.assertEqual(line, f"start host-run yourself: `{command}` ({REPLACE_TRAINING})")
+        self.assertEqual(shlex.split(command)[2:], [
+            "--registry", str(registry), "start", "--run-id", run_id, "--cwd", str(self.repo.resolve()), "--log",
+            str(out / "logs" / f"{run_id}.log"), "--route", str(path), "--node", "host-run",
+            "--output-dir", "<output folder>", "--", "<approved", "command>"])
+        self.run_to_end(command, self.owner_env(route, path), registry, run_id, out / "logs" / f"{run_id}.log")
+        self.assertIn(f"already has run {run_id} (succeeded) in {registry}", W.human_run_step(route, path, node))
 
     def test_an_attestation_with_no_execution_environment_needs_a_new_smoke(self):
         route, path = self.compose("autopilot-lab", "setup")

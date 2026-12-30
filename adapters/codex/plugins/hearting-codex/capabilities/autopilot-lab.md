@@ -220,7 +220,8 @@ of this route node (matched as the runner matches it) or only runs that ended
 failed: then it prints the next `__a<N>` attempt. Otherwise one line names
 what is missing: the attestation path or a new smoke, a smoke bound to a sealed
 manifest that may exist and then its run id and `--config-manifest`, or the
-existing run's id, state and registry. A GPU-free `host-run` keeps its wording.
+existing run's id, state and registry. A GPU-free `host-run` needs no attestation or
+sealed config, so its start is printed once the cycle is bound.
 
 On a GPU holding only waiting reservations, a sole measurement starts at once:
 compose it as its own eval route
