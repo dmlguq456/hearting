@@ -103,6 +103,9 @@ class SessionRouteStatusTests(unittest.TestCase):
                           "route_attempt_round": 2},
                          {"id": "review", "state": "todo"}]
         view.update(capability="autopilot-code", capability_mode="dev", effective_intensity="standard")
+        snapshot["jobs"].append(DispatchJob(key="execute", slug="execute", harness="claude", depth=2,
+            route_id="rt-0", route_node="execute", attempt_id="att-worker", liveness="working",
+            work_projection=snapshot["jobs"][0].work_projection))
         with mock.patch.object(live, "_route_records", wraps=live._route_records) as reader:
             _, panels = live.session_route_status(snapshot, include_details=True)
         self.assertEqual(reader.call_count, 1)
@@ -139,10 +142,10 @@ class SessionRouteStatusTests(unittest.TestCase):
                     "summary": "direct · CI reported", "next": "closed",
                     "lines": [["CI", "CI fixture PASS same-head", "good"]]}
         def with_visibility(*args):
-            rows = interpret(*args)
-            for row in rows:
+            routes, nodes = interpret(*args)
+            for row in routes:
                 row["visibility"] = evidence
-            return rows
+            return routes, nodes
         with mock.patch.object(live, "_route_records", side_effect=with_visibility) as read:
             _, panels = live.session_route_status(snapshot, include_details=True)
             self.assertEqual(read.call_count, 1)
@@ -191,14 +194,14 @@ class SessionRouteStatusTests(unittest.TestCase):
                 self.assertEqual(dispatch.parsed_registry_rows(child)[0][2]["attempt_id"], "att-child")
 
     def test_handed_over_owner_uses_the_shared_holder_interpreter(self):
-        from types import SimpleNamespace
+        from dispatch_seat_handover import RecipientResolution
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "jobs.log"
             path.write_text("2026-11-06T00:00:00Z\trunning\trepo\t/wt\towner\tattempt_schema_version=2,dispatch_depth=1,worker_type=owner,attempt_id=att-owner,parent_sid=sid-elsewhere,route_id=rt-handed\n")
             with dispatch._dispatch_registry_cache.registry_read_scope(), \
                  mock.patch("tools.fleet.route_chain.session_lines", return_value=[]), \
-                 mock.patch("dispatch_seat_handover.resolve_recipient", return_value=SimpleNamespace(
-                     harness="claude", session_id="sid-current")) as holder, \
+                 mock.patch("dispatch_seat_handover.resolve_recipient", return_value=RecipientResolution(
+                     "sid-current", "claude", "confirmed", "sid-elsewhere", "claude")) as holder, \
                  dispatch.route_display_read_scope(self.snapshot()["sessions"]):
                 selected = dispatch.parsed_registry_rows(path)
                 self.assertEqual(selected[0][2]["attempt_id"], "att-owner")
@@ -254,4 +257,9 @@ class SessionRouteStatusTests(unittest.TestCase):
                 return_value={"claude\0sid-native": time.time()}))
             stack.enter_context(mock.patch.object(cache, "_notify_result"))
             self.assertTrue(cache._refresh_cache())
-            self.assertEqual(cache.cached_statusline("claude", "sid-native"), ((0, 0), expected["claude\0sid-native"]))
+            # The statusline carries the count with Fleet's running/waiting/stopped tally, not the stage names.
+            self.assertEqual(cache.cached_statusline("claude", "sid-native"), ((0, 0), "route 1 ⠏1"))
+
+
+if __name__ == "__main__":
+    unittest.main()
