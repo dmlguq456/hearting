@@ -154,7 +154,7 @@ def _runtime_identity(proc: Path):
             process_row.executable(process["pid"]))
     process_path = os.fspath(proc)
     try:
-        process_uid = os.stat(process_path).st_uid
+        process_uid = proc.stat().st_uid
         start = _proc_start(_read_whole(process_path + "/stat").decode("ascii"))
     except FileNotFoundError:
         return None

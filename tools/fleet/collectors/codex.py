@@ -1478,15 +1478,7 @@ def open_rollout_sessions(pids=None):
 
 def _open_rollout_paths(pids=None):
     """``(complete, realpaths)`` of the rollouts live same-UID Codex processes hold open,
-    or None when the process table cannot be listed (see ``open_rollout_sessions``).
-
-    One pass walks the whole table once: who still runs and who waits for an answer both ask."""
-    from ..pass_scope import cached
-    walk = lambda: _open_rollout_paths_walk(pids)  # noqa: E731
-    return walk() if pids is not None else cached("codex:open-rollouts", walk, keep=lambda read: read and read[0])
-
-
-def _open_rollout_paths_walk(pids):
+    or None when the process table cannot be listed (see ``open_rollout_sessions``)."""
     from . import procscan
     if sys.platform == "darwin":
         return _macos_open_rollout_paths(pids)

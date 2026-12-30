@@ -7145,11 +7145,9 @@ def _refresh_cache() -> bool:
         if project_root not in sys.path:
             sys.path.insert(0, project_root)
         from tools.fleet.collectors import dispatch
-        from tools.fleet.pass_scope import collection_pass
         import session_tidy
         # One changed ledger rebuilds the seat lineage from all of them: the others are not parsed again.
-        # And as the collection below, this half is one look at the processes and folders it asks about.
-        with session_tidy.seat_ledger_parse_scope(dispatch.ledger_parse_cache()), collection_pass():
+        with session_tidy.seat_ledger_parse_scope(dispatch.ledger_parse_cache()):
             result = _answer_waits(dispatch.human_gate_registry_paths())
         demands = _route_demands()
         result["route_sessions"] = demands
