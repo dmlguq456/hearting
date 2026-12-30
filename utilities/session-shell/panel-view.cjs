@@ -4024,8 +4024,10 @@ function goalWorked({goal,model={},columns=72,cellWidth}={}){
   const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0)),styles=model.styles||{};
   const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' '),text=(value,key)=>({text:value,...(styles[key]||{dim:key==='dim'})});
   const all=(Array.isArray(goal?.worked)?goal.worked:[]).filter(e=>e&&typeof e==='object'&&clean(e.tag??'').trim());
-  const word=text(clean(model.labels?.goal_worked||'일한 창').trim()+' ','dim');
-  for(let keep=all.length;keep>0;keep--){
+  if(!all.length)return null;
+  // Every number before the whole of the words; then the short words with as many numbers as fit.
+  const words=[model.labels?.goal_worked||'일한 창',model.labels?.goal_worked_short||'일한 창'].map(say=>text(clean(say).trim()+' ','dim'));
+  for(const [word,keep] of [[words[0],all.length],...all.map((_,i)=>[words[1],all.length-i])]){
     const row=[word,...all.slice(0,keep).map(e=>({...text(' ['+clean(e.tag).trim()+']',e.key||'dim'),...(e.me===true?{bold:true}:{})})),
       ...(keep<all.length?[text(' +'+(all.length-keep),'dim')]:[])];
     if(row.reduce((n,p)=>n+measure(p.text),0)<=columns)return row;

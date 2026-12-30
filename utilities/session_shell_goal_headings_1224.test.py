@@ -244,6 +244,21 @@ class HeadingTests(unittest.TestCase):
             shown, more = words.count("["), re.search(r" \+(\d+)$", words)
             self.assertEqual(shown + int(more[1] if more else 0), 14, words)
             self.assertLessEqual(len(words) + 3, case["columns"], words)      # (three of its letters take two cells)
+        # In both languages and at every width a popup has, both windows are named: the words before them give way first.
+        words = json.loads((ROOT / "tools/i18n/messages.json").read_text(encoding="utf-8"))["messages"]
+        script = "const [,file,given]=process.argv,view=require(file);" \
+                 "console.log(JSON.stringify(JSON.parse(given).map(({width,...c})=>[view.popupWidth(width,'text')-4,view.goalWorked({...c," \
+                 "columns:view.popupWidth(width,'text')-4})])));"
+        cases = [{"goal": A, "width": width, "model": {"labels": {key: words["fleet.session_panel." + key][language]
+                                                                 for key in ("goal_worked", "goal_worked_short")}}}
+                 for language in ("ko", "en") for width in range(32, 121)]
+        done = subprocess.run(["node", "-e", script, str(RENDERER), json.dumps(cases)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for case, (columns, row) in zip(cases, json.loads(done.stdout)):
+            said = "".join(p["text"] for p in row or [])
+            self.assertTrue(said.endswith(" [e9] [5a]"), (case["width"], said))
+            self.assertIn(said.partition("  [")[0], case["model"]["labels"].values())
+            self.assertLessEqual(sum(2 if ord(c) > 0x2e7f else 1 for c in said), columns, said)
         # (what an earlier backend sent of a declared team is not drawn)
         self.assertNotIn("⚑", "\n".join(render({"goals": {"mine": [{**B, "team": WORKED}]}})[0]["rows"]))
 

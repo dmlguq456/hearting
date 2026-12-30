@@ -497,7 +497,7 @@ def panel_model_settings(updates=None):
         if kind in ("profile", "profile-off") and (harness, name) in marks:
             mark_index, source, preference = marks[harness, name]
             if (kind != "profile" or preference not in ("keep", "follow")
-                    or view["follow"].get(source, {}).get("profile") != name):
+                    or name not in view["follow"].get(source, {}).get("profiles", ())):
                 continue
             profile_mark = (source, preference)
             indices.append(mark_index)

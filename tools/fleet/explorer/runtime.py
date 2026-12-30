@@ -894,7 +894,8 @@ class ExplorerRuntime:
                         raise ValueError("profile cannot be cleared")
                     target_name = "profile/" + name
                 elif target == "follow" and isinstance(name, str):
-                    cells = ((models.get("follow") or {}).get("cells") or {}).get(harness)
+                    view = models.get("follow") or {}      # every cell a window may name, also one with nothing to show yet
+                    cells = (view.get("settable") or view.get("cells") or {}).get(harness)
                     cell = next((item for item in cells or () if item.get("target") == name), None)
                     if cell is None:
                         raise ValueError("cell is not a displayed one")
