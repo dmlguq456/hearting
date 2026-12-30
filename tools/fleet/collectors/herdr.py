@@ -868,7 +868,8 @@ def _clear_gpu_session_aliases(harness, sid, pane, cwd=None):
         if utilities not in sys.path:
             sys.path.insert(0, utilities)
         import session_tidy
-        return session_tidy.confirmed_pane_predecessors(harness, sid, pane, cwd)
+        with session_tidy.seat_ledger_readonly_scope():     # (it only looks at the rows)
+            return session_tidy.confirmed_pane_predecessors(harness, sid, pane, cwd)
     except (OSError, ValueError, TypeError, AttributeError, ImportError):
         return []
 
@@ -908,7 +909,8 @@ def pane_session_aliases(harness, sid, pane, cwd):
         if utilities not in sys.path:
             sys.path.insert(0, utilities)
         import session_tidy
-        return session_tidy.pane_session_aliases(harness, sid, pane, cwd)
+        with session_tidy.seat_ledger_readonly_scope():     # (it only looks at the rows)
+            return session_tidy.pane_session_aliases(harness, sid, pane, cwd)
     except Exception:
         return []
 

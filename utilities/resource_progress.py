@@ -3021,12 +3021,13 @@ def _read(path: Path, root: Path):
         raise ValueError("path-traversal")
     relative = path.relative_to(root)
     parents = []
-    current = root
-    for part in (None, *relative.parts):
+    current = os.fspath(root)       # (every run is read each pass: a string per component, not a Path)
+    last = len(relative.parts)
+    for depth, part in enumerate((None, *relative.parts)):
         if part is not None:
-            current = current / part
-        if current == path:
-            info = current.lstat()
+            current = os.path.join(current, part)
+        if depth == last:
+            info = path.lstat()
             device, inode, mode = info.st_dev, info.st_ino, info.st_mode
         else:
             device, inode, mode = passive_parent_identity(current)
@@ -3039,7 +3040,7 @@ def _read(path: Path, root: Path):
         if reused is not None:
             # Same bytes; the closing parent check still observes this pass.
             for parent, device, inode in parents:
-                current_info = parent.lstat()
+                current_info = Path(parent).lstat()
                 if stat.S_ISLNK(current_info.st_mode) or (current_info.st_dev, current_info.st_ino) != (device, inode):
                     raise ValueError("progress-path-changed")
             return reused
@@ -3054,7 +3055,7 @@ def _read(path: Path, root: Path):
             or _signature(last) != _signature(path.stat()):
         raise ValueError("progress-changed-during-read")
     for parent, device, inode in parents:
-        info = parent.lstat()
+        info = Path(parent).lstat()
         if stat.S_ISLNK(info.st_mode) or (info.st_dev, info.st_ino) != (device, inode):
             raise ValueError("progress-path-changed")
     _generation_store(key, _signature(last), (data, last.st_mtime))

@@ -44,6 +44,8 @@ class PeerReadContext:
         self._end_observation = _UNOBSERVED
         self._native_sessions = _UNOBSERVED
         self._process_scan = {}
+        # The question files one display pass read (``human_wait_state.PanelQuestionReads``), when it shares them.
+        self.question_reads = None
 
     def native_sessions(self, loader):
         """Reuse one native-session census (a ``/proc`` walk) for this read pass.

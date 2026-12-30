@@ -134,7 +134,7 @@ def passive_parent_identity(path):
     if reads is not None and key in reads:
         reads.move_to_end(key)
         return reads[key]
-    info = path.lstat()
+    info = Path(path).lstat()
     identity = (info.st_dev, info.st_ino, info.st_mode)
     if reads is not None:
         from runtime_observation import retained_size
@@ -914,7 +914,7 @@ def read_registry_source(path: Path) -> tuple[dict, bytes | None]:
                 raise ValueError(f"registry-link-unverifiable:{current}") from exc
             entry["target"] = str(target)
         if current != path:
-            if not current.is_dir():
+            if not (stat.S_ISDIR(info.st_mode) or "link" in entry and current.is_dir()):
                 raise ValueError(f"registry-ancestor-not-directory:{current}")
             parents.append(entry)
     # A link-free path whose regular leaf keeps its full generation since a

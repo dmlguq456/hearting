@@ -321,7 +321,7 @@ def _question_row_ok(item_id, row, owner):
 
 
 class PanelQuestionReads:
-    """Share observations within one panel draw. Callers treat loaded values as read-only."""
+    """Share observations within one panel draw or answer-wait pass. Callers treat loaded values as read-only."""
 
     def __init__(self, lineage):
         self.lineage = lineage
@@ -1413,27 +1413,30 @@ def settled_liveness(liveness=None):
     return look
 
 
-def _keep_ended(seen):
+def _keep_ended(seen, *, read_context=None):
     """Name on each open question's record which sessions it belonged to were proved ended (``seen``:
     ``settled_liveness``), and take off one seen open again. Written only when that changes; one that could not be
     written is by the next pass that proves it."""
     import session_tidy as tidy
-    for signal in read_signals():
-        kept = {tuple(pair) for pair in signal.get("ended_sessions") or ()}
-        if (signal.get("mode") != "message"
-                or not kept and seen.get((signal["harness"], signal["session_id"])) != "ended"):
-            continue
-        try:
-            ended = {pair for pair in message_way(signal) or kept
-                     if seen.get(pair) == "ended" or pair in kept and seen.get(pair) != "live"}
-            if ended == kept:
+    from peer_read_context import PeerReadContext
+    context = read_context if read_context is not None else PeerReadContext()
+    with context.pinned_lineage():      # one observation for every question
+        for signal in read_signals(display_reads=context.question_reads):
+            kept = {tuple(pair) for pair in signal.get("ended_sessions") or ()}
+            if (signal.get("mode") != "message"
+                    or not kept and seen.get((signal["harness"], signal["session_id"])) != "ended"):
                 continue
-            with tidy.seat_lock(signal["seat_key"], wait=1.0):       # (the pass does not wait for a busy seat)
-                current = _read(_signal_path(signal))
-                if current and current.get("id") == signal["id"] and current.get("lifecycle") == "open":
-                    _write_message({**current, "ended_sessions": sorted(map(list, ended))})
-        except (OSError, ValueError, TypeError, RuntimeError):
-            continue
+            try:
+                ended = {pair for pair in message_way(signal, read_context=context) or kept
+                         if seen.get(pair) == "ended" or pair in kept and seen.get(pair) != "live"}
+                if ended == kept:
+                    continue
+                with tidy.seat_lock(signal["seat_key"], wait=1.0):       # (the pass does not wait for a busy seat)
+                    current = _read(_signal_path(signal))
+                    if current and current.get("id") == signal["id"] and current.get("lifecycle") == "open":
+                        _write_message({**current, "ended_sessions": sorted(map(list, ended))})
+            except (OSError, ValueError, TypeError, RuntimeError):
+                continue
 
 
 def message_holder(question, *, read_context=None, liveness=None):
@@ -1476,14 +1479,14 @@ def answer_taker(question):
     return _entry_taker(entry)
 
 
-def signals_with_holders(*, now=None, health=None, liveness=None, signals=None):
+def signals_with_holders(*, now=None, health=None, liveness=None, signals=None, read_context=None):
     """``(signal, holder)`` of each open S4 signal, over one lineage observation: ``message_holder`` of a
     registered question, the marking session itself of a body-display marker."""
     from peer_read_context import PeerReadContext
-    context = PeerReadContext()
+    context = read_context if read_context is not None else PeerReadContext()
     with context.pinned_lineage():
         if signals is None:
-            signals = read_signals(now=now, health=health)
+            signals = read_signals(now=now, health=health, display_reads=context.question_reads)
         return [(signal, message_holder(signal, read_context=context, liveness=liveness)
                  if signal.get("mode") == "message" else (signal.get("harness"), signal.get("session_id")))
                 for signal in signals]
@@ -7117,14 +7120,21 @@ def _answer_waits(jobs_paths):
     The sessions it proved ended are named on their open questions before the board is published (``_keep_ended``):
     a question it puts on every open window's panel can then be answered there."""
     import human_gate_observation
+    from peer_read_context import PeerReadContext
     liveness = settled_liveness()
+
+    def observe():      # every source of the pass, by one look at the lineage
+        context = PeerReadContext(one_lineage_look=True)
+        context.question_reads = PanelQuestionReads(context)
+        return context, human_gate_observation.read_answer_waits(
+            jobs_paths=jobs_paths, owner_liveness=liveness, read_context=context)
     try:
-        result = human_gate_observation.read_answer_waits(jobs_paths=jobs_paths, owner_liveness=liveness)
+        context, result = observe()
     except OSError as exc:
         if str(exc) != "lineage-observation-changed":
             raise
-        result = human_gate_observation.read_answer_waits(jobs_paths=jobs_paths, owner_liveness=liveness)
-    _keep_ended(liveness.seen)
+        context, result = observe()
+    _keep_ended(liveness.seen, read_context=context)
     return result
 
 
@@ -7213,7 +7223,30 @@ def _refresh_cache() -> bool:
         return False
     finally:
         if _producer_root is not None:
+            _settle_heap()
             _release_memory()
+
+
+# Passes between two looks through the whole heap (about ten minutes).
+_WHOLE_HEAP_PASSES = 20
+_heap_passes = 0
+
+
+def _settle_heap():
+    """Look for unreachable cycles once a pass, and only among what that pass left behind.
+
+    The parse caches hold half a million long-lived objects, and the collector walked all of them
+    once or more in every pass (and dozens of times in the first). ``_producer_loop`` turns its own
+    turns off; what a pass left is looked through here and set aside, and every
+    ``_WHOLE_HEAP_PASSES``th pass looks through everything, so a cycle set aside does not stay.
+    """
+    global _heap_passes
+    import gc
+    if _heap_passes % _WHOLE_HEAP_PASSES == 0:
+        gc.unfreeze()
+    _heap_passes += 1
+    gc.collect()
+    gc.freeze()
 
 
 def _release_memory():
@@ -7695,15 +7728,28 @@ def _follow_installed_release(fd: int) -> None:
         pass
 
 
+def _trust_unchanged_ledgers() -> None:
+    """Let this process reuse the bytes of a seat ledger whose file did not change, as the
+    obligation runner and every window do: it passes over the same ledgers all day."""
+    try:
+        import dispatch_seat_handover
+        dispatch_seat_handover.trust_unchanged_ledgers()
+    except ImportError:
+        pass
+
+
 def _producer_loop(fd: int) -> None:
     global _producer_root
+    import gc
     root = state_root()
     _producer_root = root
     _resources["on"] = True
+    gc.disable()        # (``_settle_heap`` takes its place, once a pass)
     try:
         if not root.is_dir():
             return
         _follow_installed_release(fd)
+        _trust_unchanged_ledgers()
         generation, duration = _timed_refresh()
         while True:
             _follow_installed_release(fd)
@@ -7752,6 +7798,7 @@ def _producer_loop(fd: int) -> None:
     except Exception:
         return
     finally:
+        gc.enable()
         _producer_root = None
         _resources["on"] = False
         _stop_wake_events()

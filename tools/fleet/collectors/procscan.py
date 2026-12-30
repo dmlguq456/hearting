@@ -137,7 +137,9 @@ _MANAGED_DIR_RE = re.compile(r"(?:unix://)?(/[^\s]*/managed-sessions/[^/\s]+)/[^
 
 def _managed_dir(args):
     """Managed-codex session state dir from argv, else None (exact match only, no guessing)."""
-    match = _MANAGED_DIR_RE.search(args or "")
+    if not args or "/managed-sessions/" not in args:
+        return None     # most rows carry a whole prompt, which the pattern would try from every slash
+    match = _MANAGED_DIR_RE.search(args)
     return match.group(1) if match else None
 
 

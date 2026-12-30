@@ -1261,10 +1261,10 @@ def _read_ledger_lines(seat: Seat, *, include_physical_relations: bool = True,
         physical_rows = parse(physical)
         if physical.exists():
             entries.usable = entries.usable and physical_rows.usable
-        seen = {json.dumps(row, ensure_ascii=False, sort_keys=True) for row in entries}
-        for row in physical_rows:
-            if row.get("event") not in {"handover", "succession", "steward-release"}:
-                continue
+        relations = [row for row in physical_rows
+                     if row.get("event") in {"handover", "succession", "steward-release"}]
+        seen = {json.dumps(row, ensure_ascii=False, sort_keys=True) for row in entries} if relations else ()
+        for row in relations:
             identity = json.dumps(row, ensure_ascii=False, sort_keys=True)
             if identity not in seen:
                 entries.append(row)
