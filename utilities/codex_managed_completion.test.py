@@ -6,6 +6,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import contextlib
+import functools
 import importlib.util
 import hashlib
 import io
@@ -14,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -2789,7 +2791,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                 from dispatch_recipient_receipt import receipt_marker
                 observed.assert_called_once_with(args.queue_socket, SESSION, delivery_id,
                     timeout=5.0, strict_history=True,
-                    expected_message="exact notice body\n" + receipt_marker(record, SESSION))
+                    expected_message=(receipt_marker(record, SESSION),))
                 if consumed is None:
                     ack.assert_not_called()
                     self.assertEqual(pending.read(root, SESSION, delivery_id)["state"], "sent-ambiguous")
@@ -3002,14 +3004,21 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
                 "seed_identity": (record["delivery_id"], record["receipt_digest"],
                                   tuple(record["attempt_ids"]), record["recipient_digest"])}
 
-    def _run(self, members, *, current=None, queue_result=None, allow_enqueue=True):
-        """Run each sibling's own sidecar once, in order; return their results."""
+    def _run(self, members, *, current=None, queue_result=None, allow_enqueue=True, real_queue=None):
+        """Run each sibling's own sidecar once, in order; return their results.
+
+        ``real_queue``: the queue's own sender, with this socket and App Server, in place of a recorder."""
         rows = {attempt: self._row(attempt, delivery_id, receipt)
                 for attempt, delivery_id, receipt in members}
-        args = SimpleNamespace(queue_socket=Path("/tmp/app-server.sock"), thread_id=SESSION,
+        socket_path, rpc = real_queue or (Path("/tmp/app-server.sock"), lambda *_a, **_k: {
+            "thread": {"id": SESSION, "cwd": "/tmp/repo"}})
+        args = SimpleNamespace(queue_socket=socket_path, thread_id=SESSION,
                                jobs=self.jobs, timeout=2.0, delivery_retry_interval=0.01)
+        queue_send = self.module.codex_queue_delivery.send_at_least_once
 
         def send(path, **kwargs):
+            if real_queue:
+                return queue_send(path, **kwargs)
             if kwargs.get("before_add"):
                 kwargs["before_add"]()
             self.sent.append(kwargs)
@@ -3020,8 +3029,7 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
 
         results = []
         module = self.module
-        with mock.patch.object(module.codex_queue_delivery, "_rpc", return_value={
-                "thread": {"id": SESSION, "cwd": "/tmp/repo"}}), \
+        with mock.patch.object(module.codex_queue_delivery, "_rpc", side_effect=rpc), \
              mock.patch.object(module, "current_session_children",
                                side_effect=lambda _jobs, _thread, attempts, _kind: [
                                    rows[a] for a in sorted(attempts)]), \
@@ -3131,10 +3139,11 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
         queue = self.module.codex_queue_delivery
         def history(_path, _thread, client_id, *, expected_message, **_kwargs):
             self.assertEqual(client_id, queued["client_message_id"])
-            if expected_message != queued["message"]:
+            content = [{"type": "text", "text": queued["message"]}]
+            if not queue._peer_text_input(content, expected_message):
                 raise queue.QueueDeliveryError("queue-peer-history-conflict")
             return {"id": "turn-consumed", "status": "completed",
-                    "items": [{"type": "userMessage", "content": [{"type": "text", "text": expected_message}]}]}
+                    "items": [{"type": "userMessage", "content": content}]}
 
         with mock.patch.object(queue, "_known_consumed", side_effect=history):
             result = self._run([member], allow_enqueue=False)[0]
@@ -3168,6 +3177,43 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
         self._run(members)
         self.assertEqual(len(self.sent), 1)
 
+    def test_a_batch_the_thread_read_closes_whatever_it_would_say_now(self):
+        """The batch is known by its members' markers too, one whose parent has closed it since included."""
+        queue = self.module.codex_queue_delivery
+        _home, socket_path, _state, history, _rollout = _history_fixture()(self.root, thread_id=SESSION)
+        members, waiting = [self._create(index) for index in range(3)], []
+
+        def rpc(_path, method, params, **_kwargs):
+            if method == "thread/queue/add":
+                waiting.append(params)
+                return {"queuedSubmission": {**params, "id": "item-1"}}
+            return {"thread/read": {"thread": {"id": SESSION}},
+                    "thread/queue/list": {"data": [{**item, "id": "item-1"} for item in waiting]}}.get(method, {"data": []})
+
+        def closed_by_parent(_root, record, jobs=None):
+            receipt = record["receipt"]
+            record["receipt"] = {**receipt, "children": [
+                {**child, "reason": "cancelled-by-parent"} for child in receipt["children"]]}
+
+        run = functools.partial(self._run, members, real_queue=(socket_path, rpc))
+        run()
+        self.assertEqual((len(waiting), set(self._states().values()) & {"acked"}), (1, set()))
+        item, = waiting
+        text = item["input"][0]["text"]
+        self.assertEqual(text.count("HEARTING_RECEIPT_V1 "), 3)
+        with mock.patch("dispatch_completion_join.completion_followup_text", return_value="Wording of a later release."), \
+             mock.patch("dispatch_notice_state.project_parent_close", side_effect=closed_by_parent), \
+             mock.patch.object(self.pending.time, "time_ns", return_value=time.time_ns() + 60_000_000_000):
+            self.assertNotEqual(queue.native_batch_unit_body(
+                self.root, SESSION, [self.pending.read(self.root, SESSION, d) for d in self.ids]), text)
+            run()
+            self.assertEqual((len(waiting), set(self._states().values()) & {"acked"}), (1, set()), "still unread")
+            waiting.clear()
+            _write_history(history, SESSION, item["clientUserMessageId"], text)
+            with mock.patch.object(self.pending.time, "time_ns", return_value=time.time_ns() + 180_000_000_000):
+                run()
+        self.assertEqual((waiting, set(self._states().values())), ([], {"acked"}))
+
     def test_acceptance_of_a_larger_batch_does_not_hold_back_a_changed_unit(self):
         first, removed = self._create(0), self._create(1)
         queued = {"status": "queued", "queued_submission_id": "fixture-item"}
@@ -3200,25 +3246,13 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
                             and result["deduplicated_by"] == "pending-delivery-ledger"
                             for result in results), results)
         self.assertEqual(retire.call_count, 2)
-        by_client = {call.kwargs["expected_client_id"]: call for call in retire.call_args_list}
-        self.assertEqual({result["client_user_message_id"] for result in results}, set(by_client))
-        for result in results:
-            call = by_client[result["client_user_message_id"]]
-            self.assertEqual(call.args[2], SESSION)
-            self.assertEqual(len(call.kwargs["expected_body"]), 1)
-            records = call.args[3]
-            storage = call.args[4]
-            receipt = records[0]["receipt"]
-            expected_id = self.module.codex_queue_delivery.native_client_message_id(
-                storage, [records[0]["delivery_id"]])
-            followup = self.module.completion_followup_text(
-                receipt, jobs=str(self.jobs))
-            expected_body = self.module.codex_queue_delivery.native_completion_body(
-                storage, records, receipt, followup)
-            self.assertEqual(result["client_user_message_id"], expected_id)
-            self.assertEqual(call.kwargs["expected_body"], [expected_body])
+        self.assertEqual({(call.args[2], call.args[4]) for call in retire.call_args_list}, {(SESSION, SESSION)})
+        self.assertEqual(
+            {result["client_user_message_id"] for result in results},
+            {self.module.codex_queue_delivery.native_client_message_id(SESSION, [record["delivery_id"] for record in call.args[3]])
+             for call in retire.call_args_list})
 
-    def test_acked_courier_supplies_the_old_failure_body_to_queue_retirement(self):
+    def test_acked_courier_retires_the_copy_worded_before_the_failure_kind_was_known(self):
         member = self._create(0, failure=True)
         self.assertEqual(self._run([member])[0]["status"], "accepted")
         old_body = self.sent[0]["message"]
@@ -3226,16 +3260,17 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
         with self.jobs.open("a", encoding="utf-8") as jobs:
             jobs.write(f"now\tdone\t/r\t/w\tfailure\tattempt_id={member[0]},attempt_schema_version=2,"
                        "harness=codex,note=dead-runtime-error,provider_failure_kind=cyberPolicy\n")
-        with mock.patch.object(self.module.codex_queue_delivery, "retire_acked_completion") as retire:
+        self.assertIn("was cyberPolicy.", self.module.completion_followup_text(member[2], jobs=str(self.jobs)))
+        waiting = {"id": "waiting-copy", "clientUserMessageId": self.sent[0]["client_message_id"],
+                   "input": [{"type": "text", "text": old_body}]}
+        queue = self.module.codex_queue_delivery
+        with mock.patch.object(queue, "list_queue", return_value=[waiting]), \
+             mock.patch.object(queue, "delete_queue_item", return_value=True) as delete:
             result = self._run([member])[0]
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(result["deduplicated_by"], "pending-delivery-ledger")
-        retire.assert_called_once()
-        bodies = retire.call_args.kwargs["expected_body"]
-        self.assertEqual(len(bodies), 2)
-        current, accepted_legacy = bodies
-        self.assertIn("was cyberPolicy.", current)
-        self.assertEqual(accepted_legacy, old_body)
+        delete.assert_called_once()
+        self.assertEqual(delete.call_args.args[1:], (SESSION, "waiting-copy"))
 
     def test_only_a_single_sibling_that_was_already_received_queues_nothing(self):
         member = self._create(0)
@@ -3270,88 +3305,6 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
                      if any("delivery_id=" + d in call["message"] for call in self.sent)]
         self.assertEqual(len(delivered), 24)
         self.assertEqual(set(self._states().values()), {"acked"})
-
-    def test_a_body_queued_with_the_previous_follow_up_wording_is_recognized_exactly(self):
-        module = self.module
-        member = self._create(0)
-        current = module._SHIPPED_SUCCESS_FOLLOWUP_START + " Fixture current text.\nnext leg note"
-        prior = module._prior_followup_text(current)
-        self.assertTrue(prior.startswith(module._PRIOR_SUCCESS_FOLLOWUP))
-        self.assertTrue(prior.endswith("\nnext leg note"))
-        self.assertIsNone(module._prior_followup_text("Other wording"))
-        sent = []
-
-        def refuse_new_wording(path, **kwargs):
-            sent.append(kwargs["message"])
-            raise module.codex_queue_delivery.QueueDeliveryError(
-                "queue-peer-history-mismatch", ambiguous=True)
-
-        def consumed_with_prior(path, thread, client_id, *, expected_message=None, **_kw):
-            if expected_message == sent[0].replace(current, prior):
-                return {"id": "turn-prior", "status": "completed"}
-            return None
-
-        rows = [self._row(*member)]
-        args = SimpleNamespace(queue_socket=Path("/tmp/app-server.sock"), thread_id=SESSION,
-                               jobs=self.jobs, timeout=2.0, delivery_retry_interval=0.01)
-        with mock.patch.object(module.codex_queue_delivery, "_rpc", return_value={
-                "thread": {"id": SESSION, "cwd": "/tmp/repo"}}), \
-             mock.patch.object(module, "current_session_children", return_value=rows), \
-             mock.patch.object(module, "_queue_target_from_rows", return_value=SESSION), \
-             mock.patch.object(module, "completion_followup_text", return_value=current), \
-             mock.patch("dispatch_notice_state.resolve_delivery_batch", side_effect=self._resolve), \
-             mock.patch("dispatch_notice_state.notice_is_current", return_value=True), \
-             mock.patch.object(self.pending, "_replacement_disposition", return_value=""), \
-             mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
-                               side_effect=refuse_new_wording), \
-             mock.patch.object(module.codex_queue_delivery, "_known_consumed",
-                               side_effect=consumed_with_prior), \
-             mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]), \
-             mock.patch("peer_obligations.retain_registered_completion", return_value=True):
-            result = module._native_queue_delivery_once(args, member[2], {member[0]})
-        self.assertEqual(result["status"], "accepted")
-        self.assertEqual(len(sent), 1)  # Never resent: the previous wording was the consumed body.
-        self.assertEqual(self._states()[member[1]], "acked")
-
-    def test_a_blocked_owner_body_consumed_with_the_earlier_sentence_is_not_resent(self):
-        module = self.module
-        member = self._create(0)
-        line = "Answer or unblock it; ask the person only what they must decide. Run:"
-        sent_line = "Get the person's answer, put it in a file, and run correction_command."
-        current = f"Owner att-owner ended BLOCKED. Fixture result.\n{line}\ncorrect --message-file <answer file>"
-        sent = []
-
-        def refuse_new_wording(path, **kwargs):
-            sent.append(kwargs["message"])
-            raise module.codex_queue_delivery.QueueDeliveryError(
-                "queue-peer-history-mismatch", ambiguous=True)
-
-        def consumed_with_earlier(path, thread, client_id, *, expected_message=None, **_kw):
-            if expected_message == sent[0].replace(line, sent_line):
-                return {"id": "turn-earlier", "status": "completed"}
-            return None
-
-        rows = [self._row(*member)]
-        args = SimpleNamespace(queue_socket=Path("/tmp/app-server.sock"), thread_id=SESSION,
-                               jobs=self.jobs, timeout=2.0, delivery_retry_interval=0.01)
-        with mock.patch.object(module.codex_queue_delivery, "_rpc", return_value={
-                "thread": {"id": SESSION, "cwd": "/tmp/repo"}}), \
-             mock.patch.object(module, "current_session_children", return_value=rows), \
-             mock.patch.object(module, "_queue_target_from_rows", return_value=SESSION), \
-             mock.patch.object(module, "completion_followup_text", return_value=current), \
-             mock.patch("dispatch_notice_state.resolve_delivery_batch", side_effect=self._resolve), \
-             mock.patch("dispatch_notice_state.notice_is_current", return_value=True), \
-             mock.patch.object(self.pending, "_replacement_disposition", return_value=""), \
-             mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
-                               side_effect=refuse_new_wording), \
-             mock.patch.object(module.codex_queue_delivery, "_known_consumed",
-                               side_effect=consumed_with_earlier), \
-             mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]), \
-             mock.patch("peer_obligations.retain_registered_completion", return_value=True):
-            result = module._native_queue_delivery_once(args, member[2], {member[0]})
-        self.assertEqual(result["status"], "accepted")
-        self.assertEqual(len(sent), 1)  # Never resent: the earlier sentence was the consumed body.
-        self.assertEqual(self._states()[member[1]], "acked")
 
 
 
@@ -3500,8 +3453,8 @@ def _notice_fixture():
     return sys.modules[name]
 
 
-class HandedOnQueueTest(unittest.TestCase):
-    """`request --route` moves a route whose completion Codex already accepted into the sender's queue.
+class QueuedCompletionFixture:
+    """One completion on its way to a Codex thread.
 
     Real pending records, registry and seat ledger; only the App Server is a small in-memory one."""
 
@@ -3576,11 +3529,11 @@ class HandedOnQueueTest(unittest.TestCase):
     def known_consumed(self, _path, thread, client_id, *, expected_message=None, **_kwargs):
         if thread in self.unreadable:
             return None
-        text = self.history[thread].get(client_id)
-        if text is None or (expected_message is not None and text != expected_message):
+        content = [{"type": "text", "text": self.history[thread].get(client_id)}]
+        if not self.module.codex_queue_delivery._peer_text_input(content, expected_message):
             return None
         return {"id": "turn-" + thread, "status": "completed", "items": [
-            {"type": "userMessage", "clientId": client_id, "content": [{"type": "text", "text": text}]}]}
+            {"type": "userMessage", "clientId": client_id, "content": content}]}
 
     def reads(self, thread):
         """The thread goes idle and takes everything in its queue."""
@@ -3617,6 +3570,148 @@ class HandedOnQueueTest(unittest.TestCase):
         client_id = self.queue[thread][0]["clientUserMessageId"]
         self.pending.record_send(self.root, self.OLD, self.delivery, event_id=client_id,
                                  source=self.module.codex_queue_delivery.COMPLETION_QUEUE_ACCEPTED)
+
+
+def _history_fixture():
+    """`native_fixture` of the queue's own tests: a Codex home whose conversation store the real reader reads."""
+    import codex_queue_delivery
+    name = "codex_native_history_fixture"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, ROOT / "utilities/codex_queue_delivery.test.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        sys.modules["codex_queue_delivery"] = codex_queue_delivery
+    return sys.modules[name].native_fixture
+
+
+def _write_history(history_path, thread, client_id, text, turn="turn-read"):
+    with contextlib.closing(sqlite3.connect(history_path)) as history, history:
+        ordinal = history.execute("SELECT COUNT(*) FROM thread_items").fetchone()[0] + 1
+        history.execute("INSERT OR IGNORE INTO thread_turns VALUES (?, ?, 'completed')", (thread, turn))
+        history.execute("INSERT INTO thread_items VALUES (?, ?, ?, ?, 'userMessage', ?)", (
+            thread, turn, "item-%d" % ordinal, json.dumps({
+                "type": "userMessage", "clientId": client_id,
+                "content": [{"type": "text", "text": text, "text_elements": []}]}), ordinal))
+
+
+def _other_digest(text):
+    """``text`` with its receipt marker bound to another identity of the same delivery."""
+    head, marker = text.rsplit("\n", 1)
+    return head + "\n" + marker[:-4] + ("0000" if not marker.endswith("0000") else "1111")
+
+
+class KnownByItsMarkerTest(QueuedCompletionFixture, unittest.TestCase):
+    """12-30: a completion the thread had read was looked for 4,524 times. A later turn of its route had since added a
+    line to the text Hearting made again to compare, so it never was the same text.
+
+    The thread's conversation is a real Codex store, read by the real reader."""
+
+    def setUp(self):
+        import codex_queue_delivery as queue
+        real = {name: getattr(queue, name) for name in ("_known_consumed", "native_history_unknown", "received_texts")}
+        super().setUp()
+        for name, value in real.items():
+            patch = mock.patch.object(self.module.codex_queue_delivery, name, value)
+            patch.start(), self.addCleanup(patch.stop)
+        _home, self.socket, _state, self.history_path, _rollout = _history_fixture()(self.root, thread_id=self.OLD)
+        # A unit route's finished turn, whose notice carries the summary the runtime sealed.
+        import work_intent
+        from dispatch_terminal_commit import terminal_slot
+        from route_identity import route_hash
+        path = Path(self.meta["route_file"])
+        route = {**json.loads(path.read_text()), "artifact_root": str(self.root / "artifacts")}
+        route["route_hash"] = route_hash({key: value for key, value in route.items() if key != "route_hash"})
+        path.write_text(json.dumps(route))
+        slot = terminal_slot(self.root / "artifacts", "rt-handed", self.attempt)
+        slot.mkdir(parents=True)
+        (slot / work_intent.SUMMARY_NAME).write_text(work_intent.summary_heads()[0] + " fixture · route rt-handed\n")
+        self.meta.update(route_hash=route["route_hash"], capability="unit", worker_type="review",
+                         workflow_completion="runtime-v1", launch_started="1")
+        self.write_rows(self.meta)
+
+    def write_rows(self, *rows):
+        self.jobs.write_text("".join("2026-12-22T00:00:00Z\tdone\t/repo\t/wt\tunit\t" + ",".join(
+            "%s=%s" % item for item in row.items()) + "\n" for row in rows))
+
+    def observer(self, seconds=0.4):
+        args = SimpleNamespace(queue_socket=self.socket, thread_id=self.OLD, jobs=self.jobs, timeout=seconds,
+                               delivery_retry_interval=0.05)
+        with mock.patch.object(self.module.codex_queue_delivery, "DeliverySession", lambda *_a, **_k: mock.Mock()):
+            return self.module.deliver_to_native_queue(args, self.receipt, {self.attempt})
+
+    def queued(self):
+        """The one item the thread's queue holds after a first delivery."""
+        self.observer()
+        item, = self.queue[self.OLD]
+        return item["clientUserMessageId"], item["input"][0]["text"]
+
+    def reads(self, client_id, text):
+        self.queue[self.OLD] = []
+        _write_history(self.history_path, self.OLD, client_id, text)
+
+    def attempts(self):
+        return self.pending.read(self.root, self.OLD, self.delivery)["attempts"]
+
+    def now(self):
+        return self.module.completion_followup_text(self.receipt, jobs=str(self.jobs))
+
+    def later_turn(self):
+        self.write_rows(self.meta, {**self.meta, "attempt_id": "att-later", "continues_attempt_id": self.attempt,
+                                    "turn": "2", "delivery_id": "delivery-" + "8" * 32})
+
+    def reworded(self):
+        import dispatch_completion_join
+        for module in (self.module, dispatch_completion_join):
+            patch = mock.patch.object(module, "completion_followup_text", lambda *_a, **_k: "Wording of a later release.")
+            patch.start(), self.addCleanup(patch.stop)
+
+    def test_what_the_thread_read_closes_at_the_first_look_whatever_the_notice_would_say_now(self):
+        for change in (self.later_turn, self.reworded):
+            with self.subTest(change=change.__name__):
+                self.setUp()
+                client_id, text = self.queued()
+                self.assertIn(self.now(), text)
+                self.reads(client_id, text)
+                change()
+                self.assertNotIn(self.now(), text, "the notice would be worded differently now")
+                before = self.attempts()
+                self.assertEqual(self.observer()["status"], "accepted")
+                self.assertEqual((self.state(), self.queue[self.OLD]), ("acked", []))
+                self.assertEqual(self.attempts(), before, "settled before another claim")
+
+    def test_an_unread_item_worded_differently_now_is_neither_closed_nor_queued_again(self):
+        client_id, text = self.queued()
+        self.later_turn()
+        self.assertNotEqual(self.observer()["status"], "accepted")
+        self.assertNotEqual(self.state(), "acked")
+        self.assertEqual([item["input"][0]["text"] for item in self.queue[self.OLD]], [text])
+        self.reads(client_id, text)
+        self.assertEqual(self.observer()["status"], "accepted")
+        self.assertEqual((self.state(), self.queue[self.OLD]), ("acked", []))
+
+    def test_the_same_id_under_another_marker_closes_nothing_and_sends_nothing(self):
+        client_id, text = self.queued()
+        for other in (_other_digest(text), text.rsplit("\n", 1)[0], text.replace("HEARTING_RECEIPT_V1", "> HEARTING_RECEIPT_V1")):
+            with self.subTest(end=other[-40:]):
+                self.setUp()
+                self.queued()
+                self.reads(client_id, other)
+                result = self.observer()
+                self.assertEqual(result["reason"], "queue-peer-history-conflict")
+                self.assertNotEqual(self.state(), "acked")
+                self.assertEqual(self.queue[self.OLD], [])
+
+    def test_a_persons_paste_of_the_notice_is_not_its_receipt(self):
+        _client_id, text = self.queued()
+        _write_history(self.history_path, self.OLD, "01a2ba0e-471f-73f1-8d3e-a795c203b8db", text)
+        self.assertNotEqual(self.observer()["status"], "accepted")
+        self.assertNotEqual(self.state(), "acked")
+        self.assertEqual(len(self.queue[self.OLD]), 1, "Hearting's own copy still waits to be read")
+
+
+class HandedOnQueueTest(QueuedCompletionFixture, unittest.TestCase):
+    """`request --route` moves a route whose completion Codex already accepted into the sender's queue."""
 
     def test_an_unread_item_leaves_the_senders_queue_for_the_receivers(self):
         self.observer()
@@ -4183,7 +4278,8 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
             restart._one(path, storage_key=sid)
         send.assert_not_called()
         history.assert_called_once_with(watcher.args.queue_socket, target, path.stem,
-            timeout=5.0, strict_history=True, expected_message=admitted[0]["message"])
+            timeout=5.0, strict_history=True, expected_message=admitted[0]["markers"])
+        self.assertTrue(admitted[0]["message"].endswith("\n" + "\n".join(admitted[0]["markers"])))
         value = pending.read(self.root, sid, path.stem)
         self.assertEqual(value["state"], "acked")
         self.assertEqual(pending.received_ack_identity(value, sid, path.stem), fence["record_identity"])
@@ -4239,7 +4335,7 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
         def history(*_args, **kwargs):
             if not adds:
                 return None
-            self.assertEqual(kwargs["expected_message"], adds[0]["input"][0]["text"])
+            self.assertTrue(module.codex_queue_delivery._peer_text_input(adds[0]["input"], kwargs["expected_message"]))
             return {"id": "exact-turn", "status": "completed"}
         def rpc(_path, method, params, **_kwargs):
             self.assertEqual(method, "thread/queue/add")

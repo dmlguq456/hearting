@@ -165,12 +165,7 @@ class Delivery(unittest.TestCase):
             korean = join.runtime_v1_followup_prefix(True)
         english = join.RUNTIME_V1_FOLLOWUP_PREFIXES[True]
         self.assertTrue(korean.startswith("owner가 끝났습니다."))
-        with mock.patch.object(join, "completion_followup_text", return_value="other"):
-            forms = join.completion_match_followups({}, jobs="", current=korean + "\nsummary")
-        self.assertEqual(forms[0], korean + "\nsummary")
-        self.assertIn(english + "\nsummary", forms)
-        self.assertEqual(codex_queue_delivery.prior_followup_text(korean + "\nsummary"),
-                         codex_queue_delivery.prior_followup_text(english + "\nsummary"))
+        self.assertEqual(set(join.runtime_v1_followup_forms(True)), {korean, english})
 
 
 class PeerGuidance(unittest.TestCase):

@@ -16,7 +16,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import socket
 import sqlite3
@@ -33,20 +32,6 @@ MAX_QUEUE_RETIREMENTS = 4
 NATIVE_QUEUE_CLIENT_ID = "codex-native-queue-v1"
 NATIVE_QUEUE_BATCH_CLIENT_ID = "codex-native-queue-batch-v1"
 COMPLETION_QUEUE_ACCEPTED = "codex-native-queue-accepted"
-_PRIOR_SUCCESS_FOLLOWUP = (
-    "The requested work is complete, including its declared stages and runtime workflow/route/cycle settlement. "
-    "Continue and complete the original user task itself, preserving every explicit content and output-format "
-    "requirement from that request; this receipt supplements the task and does not replace it with a receipt-only response. "
-    "Read the exact result and perform the already approved parent review/follow-through in this turn, "
-    "or run its existing registered continuation. On the first user-facing close, explain what changed and why, "
-    "the observed before/after, checks actually run (including reused, skipped, and unrun checks), applicable "
-    "commit/PR/deployment/serving state, and limits or remaining work. Do not invent deployment or operating "
-    "results. Receipt, queue consumption and ACK are not execution. No harvest, route restart, or manual "
-    "finalization is required. An automatic repeat of this exact result or a cleanup-only notice after the "
-    "follow-through is handled does not call for the same action or a new user ACK; preserve a new failure, "
-    "conflict, unfinished work, or direct user question."
-)
-_SHIPPED_SUCCESS_FOLLOWUP_START = "Original request/format apply."
 
 
 class QueueDeliveryError(RuntimeError):
@@ -501,15 +486,19 @@ def completion_queue_acceptance_id(thread_id: str, client_message_id: str) -> st
     return "queue:" + hashlib.sha256(binding.encode("utf-8")).hexdigest()
 
 
+def receipt_markers(storage_key: str, records: list[dict]) -> tuple[str, ...]:
+    """What a message that carries these records is known by, however it was worded: each record's marker line."""
+    from dispatch_recipient_receipt import receipt_marker
+
+    return tuple(receipt_marker(record, storage_key) for record in records)
+
+
 def native_completion_body(storage_key: str, records: list[dict], receipt: dict,
                            followup: str) -> str:
     """Build producer bytes from the canonical receipt and immutable markers."""
-    from dispatch_recipient_receipt import receipt_marker
-
     envelope = "AGENT_HARNESS_COMPLETION_V1\n" + json.dumps(
         receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
-    markers = "\n" + "\n".join(receipt_marker(record, storage_key) for record in records)
-    return envelope + followup + markers
+    return "\n".join((envelope + followup, *receipt_markers(storage_key, records)))
 
 
 def native_batch_unit_body(root: Path, storage_key: str, records: list[dict], *,
@@ -525,53 +514,17 @@ def native_batch_unit_body(root: Path, storage_key: str, records: list[dict], *,
 
 
 def native_batch_unit_bodies(root: Path, storage_key: str, records: list[dict]) -> list[str]:
-    """The body to send first, then every other wording an earlier send may carry."""
+    """Every wording an unread batch message may carry, to tell one a person has edited."""
     from dispatch_completion_join import COMPLETION_MATCH_VARIANTS, with_sent_wordings
     import notice_text
     return list(with_sent_wordings(native_batch_unit_body(root, storage_key, records, lang=lang, **options)
                                    for lang in notice_text.languages() for options in COMPLETION_MATCH_VARIANTS))
 
 
-def prior_followup_text(current: str) -> str | None:
-    """The one exact historical completion wording retained for recovery: the
-    previous success first line, or the previous open-row harvest line."""
-    from dispatch_completion_join import (RUNTIME_V1_FOLLOWUP_PREFIXES, SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES,
-                                          runtime_v1_followup_forms)
-    head, newline, rest = current.partition("\n")
-    for has_summary in RUNTIME_V1_FOLLOWUP_PREFIXES:
-        if head in runtime_v1_followup_forms(has_summary):
-            return SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES[has_summary] + newline + rest
-    if head.startswith(_SHIPPED_SUCCESS_FOLLOWUP_START):
-        return _PRIOR_SUCCESS_FOLLOWUP + newline + rest
-    from dispatch_completion_join import previous_harvest_wording
-    previous = previous_harvest_wording(current)
-    return previous if previous != current else None
-
-
-def native_completion_bodies(storage_key: str, records: list[dict], receipt: dict,
-                             followups: tuple[str, ...]) -> list[str]:
-    """Render the current body first, followed by exact previously shipped forms."""
-    # ``followups`` carries one entry per completion-match variant plus its recognised
-    # prior wordings; the variant count grows whenever a shipped wording changes, so
-    # accept however many there are (the first is the current body).
-    expanded: list[str] = []
-    for followup in followups:
-        if followup is None:
-            continue
-        expanded.append(followup)
-        prior = prior_followup_text(followup)
-        if prior is not None:
-            expanded.append(prior)
-    return [native_completion_body(storage_key, records, receipt, followup)
-            for followup in dict.fromkeys(expanded)]
-
-
 def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict | list[dict],
                             storage_key: str, *, timeout: float = 1.0,
                             deadline: float | None = None,
-                            session: DeliverySession | None = None,
-                            expected_body: str | list[str] | None = None,
-                            expected_client_id: str | None = None) -> bool:
+                            session: DeliverySession | None = None) -> bool:
     """Best-effort remove exact, fully ACKed Hearting completion items.
 
     The caller supplies the exact receiver thread. Any incomplete, changed, or
@@ -579,8 +532,7 @@ def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict |
     bounds connection initialization and every paginated list RPC.
     """
     import dispatch_pending_delivery as pending
-    from dispatch_completion_join import completion_match_followups
-    from dispatch_recipient_receipt import IDENTITY_KEY, MARKER_RE, identity_binding
+    from dispatch_recipient_receipt import IDENTITY_KEY, MARKER_LINE_RE, bound_delivery_ids
 
     seeds = seed if isinstance(seed, list) else [seed]
     if (not seeds or any(not isinstance(row, dict)
@@ -588,7 +540,7 @@ def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict |
                          or row.get("state") != "acked" for row in seeds)):
         return False
     try:
-        fresh_records = []
+        seed_ids = set()
         for row in seeds:
             delivery_id = row.get("delivery_id")
             if not isinstance(delivery_id, str) or not delivery_id.startswith("delivery-"):
@@ -601,101 +553,39 @@ def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict |
                 expected_identity = pending.received_ack_identity(row, storage_key, delivery_id)
             if pending.received_ack_identity(fresh, storage_key, delivery_id) != expected_identity:
                 return False
-            fresh_records.append(fresh)
-        candidates = []
-        if expected_body is not None:
-            bodies = expected_body if isinstance(expected_body, list) else [expected_body]
-            candidates.append((fresh_records, expected_client_id or native_client_message_id(
-                storage_key, [row["delivery_id"] for row in fresh_records]), bodies))
-        else:
-            for fresh in fresh_records:
-                receipt = fresh.get("receipt")
-                jobs = receipt.get("job_registry") if isinstance(receipt, dict) else None
-                if not isinstance(jobs, str) or not jobs:
-                    continue
-                bodies = native_completion_bodies(storage_key, [fresh], receipt,
-                                                completion_match_followups(receipt, jobs=jobs))
-                candidates.append((
-                    [fresh], native_client_message_id(storage_key, [fresh["delivery_id"]]), bodies))
-        if not candidates:
-            return False
+            seed_ids.add(delivery_id)
         end = deadline if deadline is not None else time.monotonic() + 1.5
         queue = list_queue(path, thread_id, timeout=_rpc_timeout(timeout, end),
                            session=session, deadline=end)
-        # Batch-v1 has no saved aggregate receipt, so reconstruct only from the
-        # exact marker set on a listed item. Multi-member own-set v1 stays
-        # courier-only because its original receipt cannot be recovered here.
-        seed_ids = {row["delivery_id"] for row in fresh_records}
-        for item in queue:
-            content = item.get("input") if isinstance(item, dict) else None
-            if (not isinstance(content, list) or len(content) != 1
-                    or not isinstance(content[0], dict) or content[0].get("type") != "text"
-                    or set(content[0]) - {"type", "text", "text_elements"}
-                    or content[0].get("text_elements", []) != []
-                    or not isinstance(content[0].get("text"), str)):
-                continue
-            input_text = content[0]["text"]
-            marker_lines = [line for line in input_text.splitlines() if "HEARTING_RECEIPT_V1" in line]
-            if not marker_lines or any(not re.fullmatch(
-                    r"HEARTING_RECEIPT_V1 delivery-[A-Za-z0-9._-]{1,128} [0-9a-f]{64}", line)
-                    for line in marker_lines):
-                continue
-            parsed = [MARKER_RE.fullmatch(line) for line in marker_lines]
-            if any(match is None for match in parsed):
-                continue
-            marker_ids = [match.group(1) for match in parsed]
-            if len(set(marker_ids)) != len(marker_ids) or not seed_ids.intersection(marker_ids):
-                continue
-            client_id = native_client_message_id(storage_key, marker_ids, batch=True)
-            if item.get("clientUserMessageId") != client_id:
-                continue
-            members = []
-            valid = True
-            for marker_id, match in zip(marker_ids, parsed):
-                member = pending.read(root, storage_key, marker_id)
-                try:
-                    if (not isinstance(member, dict) or member.get("state") != "acked"
-                            or member.get("recipient_kind") != "codex-native-queue"
-                            or identity_binding(pending.received_ack_identity(
-                                member, storage_key, marker_id)) != match.group(2)):
-                        valid = False
-                        break
-                except Exception:
-                    valid = False
-                    break
-                members.append(member)
-            if not valid:
-                continue
-            try:
-                bodies = native_batch_unit_bodies(root, storage_key, members)
-            except Exception:
-                continue
-            candidates.append((members, client_id, bodies))
         deleted = 0
-        for member_records, client_id, candidate_bodies in candidates:
+        for item in queue:
             if deleted >= MAX_QUEUE_RETIREMENTS:
                 break
-            matches = [item for item in queue if item.get("clientUserMessageId") == client_id]
-            if (len(matches) != 1 or not isinstance(matches[0].get("id"), str)
-                    or not matches[0]["id"]
-                    or sum(item.get("id") == matches[0]["id"] for item in queue) != 1
-                    or not any(_peer_text_input(matches[0].get("input"), body)
-                               for body in candidate_bodies)):
+            content = item.get("input")
+            text = content[0].get("text") if isinstance(content, list) and content and isinstance(content[0], dict) else None
+            if not isinstance(text, str) or not _peer_text_input(content, text):
                 continue
-            exact = True
-            for fresh in member_records:
-                latest = pending.read(root, storage_key, fresh["delivery_id"])
-                if (not isinstance(latest, dict) or latest.get("state") != "acked"
-                        or latest.get("recipient_kind") != "codex-native-queue"
-                        or pending.received_ack_identity(latest, storage_key, fresh["delivery_id"])
-                        != pending.received_ack_identity(fresh, storage_key, fresh["delivery_id"])):
-                    exact = False
-                    break
-            if not exact:
+            markers = tuple(line for line in text.split("\n") if MARKER_LINE_RE.fullmatch(line))
+            ids = [marker.split()[1] for marker in markers]
+            client_id, item_id = item.get("clientUserMessageId"), item.get("id")
+            batch = client_id == native_client_message_id(storage_key, ids, batch=True)
+            if (not seed_ids.intersection(ids) or not isinstance(item_id, str) or not item_id
+                    or not batch and client_id != native_client_message_id(storage_key, ids)
+                    or sum(other.get("clientUserMessageId") == client_id or other.get("id") == item_id
+                           for other in queue) != 1):
                 continue
-            if delete_queue_item(path, thread_id, matches[0]["id"],
-                                 timeout=_rpc_timeout(timeout, end), session=session,
-                                 deadline=end):
+            members = [pending.read(root, storage_key, delivery_id) for delivery_id in ids]
+            if (any(not isinstance(member, dict) or member.get("state") != "acked"
+                    or member.get("recipient_kind") != "codex-native-queue" for member in members)
+                    or receipt_markers(storage_key, members) != markers):
+                continue
+            # Its markers name it, but a person can edit an item that waits, and their words are not Hearting's to
+            # remove: the whole text must be its own. A batch's instructions follow its last marker.
+            if (bound_delivery_ids(text, storage_key, (root,)) != ids
+                    and not (batch and text in native_batch_unit_bodies(root, storage_key, members))):
+                continue
+            if delete_queue_item(path, thread_id, item_id, timeout=_rpc_timeout(timeout, end),
+                                 session=session, deadline=end):
                 deleted += 1
         return deleted > 0
     except Exception:  # noqa: BLE001 - retirement is advisory; preserve the ACK result.
@@ -1048,10 +938,17 @@ def _known_consumed(path, thread_id, client_message_id, *, timeout, strict_histo
 
 
 def _peer_text_input(content, message):
+    """Whether this input is ``message`` alone. A notice is asked for by its receipt markers instead (a tuple,
+    ``receipt_markers``): the text that carries every one as a line of its own, whatever it says around them."""
     if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict):
         return False
     item = content[0]
-    return (item.get("type") == "text" and item.get("text") == message
+    text = item.get("text")
+    if isinstance(message, tuple):
+        same = bool(message) and isinstance(text, str) and set(message) <= set(text.split("\n"))
+    else:
+        same = text == message
+    return (item.get("type") == "text" and same
             and set(item) <= {"type", "text", "text_elements"}
             and item.get("text_elements", []) == [])
 
@@ -1206,8 +1103,12 @@ def send_at_least_once(
     observe_turn: bool = False, steer_turn_id: str | None = None,
     before_steer=None, before_first_add=None,
     queue_on_steer_refusal_read_failure: bool = False,
+    markers: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Inspect exact history and pending input before every at-least-once send."""
+    """Inspect exact history and pending input before every at-least-once send.
+
+    With ``require_message_match`` the client id must hold ``message`` itself, or, for a notice, any wording that
+    carries its ``markers``."""
     if not thread_id or not client_message_id.startswith("delivery-"):
         raise QueueDeliveryError("queue-delivery-identity-invalid")
     if not isinstance(message, str) or not message.strip() or len(message.encode("utf-8")) > 16 * 1024:
@@ -1215,6 +1116,7 @@ def send_at_least_once(
     if steer and not require_message_match:
         raise QueueDeliveryError("queue-steer-requires-exact-message")
     peer_turn = steer or observe_turn
+    expected = (markers or message) if require_message_match else None
     first_connection = None
 
     def done(result):
@@ -1226,10 +1128,10 @@ def send_at_least_once(
     for retry in range(2):
         consumed = _known_consumed(path, thread_id, client_message_id, timeout=timeout,
                                    strict_history=require_message_match,
-                                   expected_message=message if require_message_match else None,
+                                   expected_message=expected,
                                    **_session_kwargs(session))
         if consumed is not None:
-            if require_message_match and not _exact_peer_content(consumed, client_message_id, message):
+            if require_message_match and not _exact_peer_content(consumed, client_message_id, expected):
                 raise QueueDeliveryError("queue-peer-history-mismatch", ambiguous=True)
             return done({"status": "consumed", "queued_submission_id": None,
                          "already_pending": False, "started_after_interrupt": False,
@@ -1240,7 +1142,7 @@ def send_at_least_once(
             if require_message_match:
                 matches = [item for item in queued if isinstance(item, dict)
                            and item.get("clientUserMessageId") == client_message_id]
-                if len(matches) != 1 or not _peer_text_input(matches[0].get("input"), message):
+                if len(matches) != 1 or not _peer_text_input(matches[0].get("input"), expected):
                     raise QueueDeliveryError("queue-peer-pending-mismatch", ambiguous=True)
             if not peer_turn:
                 started = allow_restart and bool(item_id) and _start_interrupted_owned_item(
@@ -1274,10 +1176,10 @@ def send_at_least_once(
         # writer may still win after this read; accepted duplicates are benign.
         consumed = _known_consumed(path, thread_id, client_message_id, timeout=timeout,
                                    strict_history=require_message_match,
-                                   expected_message=message if require_message_match else None,
+                                   expected_message=expected,
                                    **_session_kwargs(session))
         if consumed is not None:
-            if require_message_match and not _exact_peer_content(consumed, client_message_id, message):
+            if require_message_match and not _exact_peer_content(consumed, client_message_id, expected):
                 raise QueueDeliveryError("queue-peer-history-mismatch", ambiguous=True)
             return done({"status": "consumed", "queued_submission_id": None,
                          "already_pending": False, "started_after_interrupt": False,
