@@ -222,6 +222,8 @@ commit that replaces the previous one, the same way as the filing file below. Pe
 record and the last record of each of up to three earlier boots (an unknown boot counts as one of its own); a record
 older than the held one changes nothing. A record dated ahead of the clock counts as older than any that is not: when
 written, between devices and against the memory records of earlier releases.
+Before this device's file on the remote is replaced, what it holds and this store does not is taken back: a store put
+back from an older copy keeps what it sent since. Per source and boot the newer record stays.
 The record is allowlisted machine data of at most 64 KiB: no transcript, terminal output, argv, environment or
 credential, and no raw Herdr JSON. The same rules are applied when it is written, received and read; a received file
 that breaks them is dropped and what that device sent before stays.

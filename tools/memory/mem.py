@@ -10129,11 +10129,12 @@ def sync(json_output=False):
 
 
 def _sync_side(exchange, replica, kind, *, max_bytes, error, tips, receive, forget, snapshot, readable,
-               sent=None):
+               take_back=None, sent=None):
     """Exchange one kind of per-device file: take the other devices' changed ones, then publish this device's.
 
     Runs outside the protected exchange; its failure is its own. ``readable(data)`` keeps this device from
-    writing over a file of a newer format it cannot read."""
+    writing over a file of a newer format it cannot read. ``take_back(con, data)`` sees this device's file on the
+    remote before it is replaced, for a kind whose remote copy may hold what this store has lost."""
     errors = (git_exchange_v2.ExchangeError, error, sqlite3.Error, OSError, UnicodeError)
 
     def read(tip):
@@ -10157,18 +10158,25 @@ def _sync_side(exchange, replica, kind, *, max_bytes, error, tips, receive, forg
             except errors:
                 failed = True
 
+            def current():
+                data = snapshot(con)
+                return data, None if data is None else exchange.side_commit(kind, data)
+
             # Commit the received snapshots first so a refusal to publish cannot lose them.
-            data = snapshot(con)
+            data, commit = current()
+            if own and own != commit:
+                if not exchange.has_side_tip(own):
+                    exchange.fetch_side_tips((own,))
+                published = read(own)
+                if not readable(published):
+                    data = None
+                elif take_back:
+                    take_back(con, published)
+                    data, commit = current()
             if data is not None:
-                commit = exchange.side_commit(kind, data)
                 if own != commit:
-                    if own and not exchange.has_side_tip(own):
-                        exchange.fetch_side_tips((own,))
-                    if own is None or readable(read(own)):
-                        exchange.publish_side(kind, replica, commit, own)
-                        if sent:
-                            sent(con, data)
-                elif sent:
+                    exchange.publish_side(kind, replica, commit, own)
+                if sent:
                     sent(con, data)
         return "failed" if failed else "ok"
     except errors:
@@ -10210,7 +10218,8 @@ def _sync_recovery(replica):
             max_bytes=recovery_slot.MAX_BYTES, error=recovery_slot.SlotError,
             tips=recovery_slot.tips, receive=recovery_slot.receive, forget=recovery_slot.forget,
             snapshot=recovery_slot.own_data,
-            readable=lambda data: recovery_slot.version(data) <= recovery_slot.VERSION, sent=recovery_slot.sent)
+            readable=lambda data: recovery_slot.version(data) <= recovery_slot.VERSION,
+            take_back=recovery_slot.take_back, sent=recovery_slot.sent)
     except Exception:  # noqa: BLE001 -- it runs ahead of the operation exchange and must not stop it
         return "failed"
 

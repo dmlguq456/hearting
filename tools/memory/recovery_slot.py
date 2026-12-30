@@ -121,6 +121,17 @@ def _own_sources(data) -> dict:
         return {}          # written by a newer release, or unreadable: start again from this write
 
 
+def _put(con, sources: dict, keep=None) -> None:
+    """Store this device's row; ``keep`` is the source just written."""
+    while len(sources) > MAX_SOURCES:
+        del sources[min((name for name in sources if name != keep), key=lambda name: _order(sources[name][0][2]))]
+    data = dump(sources)
+    if len(data) > MAX_BYTES:
+        raise SlotError("recovery file exceeds the byte limit")
+    con.execute(f"INSERT INTO {TABLE} (replica, data, changed_at) VALUES (?,?,?) ON CONFLICT(replica) DO UPDATE "
+                "SET data=excluded.data, changed_at=excluded.changed_at", (OWN, data, _now()))
+
+
 def write(con, body: str, boot: str) -> str:
     """Put this device's current record. ``written`` | ``unchanged`` | ``stale`` (older than the one held).
 
@@ -145,20 +156,35 @@ def write(con, body: str, boot: str) -> str:
         if held and held[0][0] != boot:
             earlier = [held[0], *earlier]
         sources[source] = [entry, *[old for old in earlier if old[0] != boot][:EARLIER]]
-        while len(sources) > MAX_SOURCES:
-            del sources[min((name for name in sources if name != source),
-                            key=lambda name: _order(sources[name][0][2]))]
-        data = dump(sources)
-        if len(data) > MAX_BYTES:
-            raise SlotError("recovery file exceeds the byte limit")
-        con.execute(f"INSERT INTO {TABLE} (replica, data, changed_at) VALUES (?,?,?) ON CONFLICT(replica) DO UPDATE "
-                    "SET data=excluded.data, changed_at=excluded.changed_at", (OWN, data, _now()))
+        _put(con, sources, source)
     return "written"
 
 
 def own_data(con) -> bytes | None:
     row = con.execute(f"SELECT data FROM {TABLE} WHERE replica=?", (OWN,)).fetchone() if _held(con) else None
     return bytes(row[0]) if row else None
+
+
+def take_back(con, data: bytes) -> None:
+    """Before this device's file on the remote is replaced: keep what it holds and this store does not.
+
+    It is normally what this store sent last, and nothing happens. A store put back from an older copy has forgotten
+    what it sent since, and that file is the only place left with it. Per source and boot the newer record stays."""
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute(_SCHEMA_SQL)
+        row = con.execute(f"SELECT data, confirmed FROM {TABLE} WHERE replica=?", (OWN,)).fetchone()
+        if row and row[1] is not None and bytes(row[1]) == data:
+            return
+        held = _own_sources(row[0] if row else None)
+        sources = dict(held)
+        for source, entries in _own_sources(data).items():
+            boots: dict[str, tuple] = {}
+            for entry in sorted([*held.get(source, []), *entries], key=lambda item: _order(item[2]), reverse=True):
+                boots.setdefault(entry[0], entry)
+            sources[source] = list(boots.values())[:1 + EARLIER]
+        if sources != held:
+            _put(con, sources)
 
 
 def sent(con, data: bytes) -> None:

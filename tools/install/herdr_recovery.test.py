@@ -2266,6 +2266,63 @@ class RecoveryPlaceTests(ExchangeFixture):
                           env=self.reader())
         self.assertEqual(old["layout"]["agent_panes"], 3)
 
+    def test_a_store_put_back_from_an_older_copy_does_not_publish_over_what_it_sent_since(self):
+        self.without_opencode()
+        store, copies = self.root / "store-a" / "memory.db", {}
+
+        def copied(source, target):
+            with contextlib.closing(sqlite3.connect(source)) as old, contextlib.closing(sqlite3.connect(target)) as new:
+                old.backup(new)
+
+        def copy_now(name):
+            copies[name] = self.root / f"copy-{name}.db"
+            copied(store, copies[name])
+
+        def bare_tick(boot, label, at):
+            with self.boot(boot):
+                self.bare(label)
+                self.assertEqual(self.tick(at)["record"]["status"], "published")
+
+        copy_now("before the first record")
+        with self.boot("boot-a"):
+            first = self.tick(0)
+        doc, digest = rec.verify_bundle(Path(first["backup_path"]), full=True)
+        doc["source"]["endpoint"] = "second"
+        env = self.with_store(self.host, "a")
+        rec.publish_record_for(doc, digest, f"host-a/second/{doc['generation']}", env)
+        self.sync("a")
+        copy_now("in the first boot")
+        bare_tick("boot-b", "b-first", 60)
+        self.sync("a")
+        copy_now("in the second boot")
+        bare_tick("boot-b", "b-last", 120)
+        self.sync("a", "b")
+        ref = self.git(self.remote, "for-each-ref", "--format=%(refname)", self.REF).strip()
+        sent = self.git(self.remote, "rev-parse", ref).strip()
+
+        def names(reading):
+            found = {s["source"]: s for s in rec.discover(reading)["sources"]}
+            self.assertEqual(set(found), {"host-a/default", "host-a/second"})
+            self.assertEqual(found["host-a/second"]["summary"]["resume_eligible"], 2)
+            return found["host-a/default"]
+
+        for turn, (name, copy_path) in enumerate(copies.items()):
+            for first_step in ("sync", "save"):
+                with self.subTest(copy=name, first_step=first_step):
+                    copied(copy_path, store)
+                    self.git(self.remote, "update-ref", ref, sent)
+                    if first_step == "sync":
+                        self.sync("a")                        # nothing written yet: its own records come back
+                        self.assertEqual(self.git(self.remote, "rev-parse", ref).strip(), sent)
+                        self.assertEqual([old["agent_panes"] for old in names(env)["earlier"]], [3])
+                    bare_tick("boot-c", f"c-{turn}-{first_step}", 180 + 120 * turn + 60 * (first_step == "save"))
+                    self.sync("a", "b")
+                    for reading in (env, self.reader()):
+                        self.assertEqual([old["agent_panes"] for old in names(reading)["earlier"]], [0, 3])
+                    held = json.loads(self.mem("b", "recovery-records").stdout)["records"]
+                    earlier = next(row["earlier"] for row in held if row["source"].endswith(":default"))
+                    self.assertEqual(json.loads(earlier[0])["state"]["workspaces"][0]["custom_name"], "b-last")
+
     def test_the_newer_of_the_two_places_is_given_and_one_in_each_is_no_conflict(self):
         self.without_opencode()
         env = self.with_store(self.host, "a")
