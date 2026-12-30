@@ -1222,6 +1222,29 @@ def _utf8_prefix(value, max_bytes):
     return raw.decode("utf-8", "ignore")
 
 
+DECISION_ANSWER_CHARS = 60
+
+
+def _decision_line(body):
+    """``[결정] 고른 답: <답> — 질문: <질문>`` of an answered decision body (``tidy_decisions.decision_body``),
+    the chosen answer and any memo within ``DECISION_ANSWER_CHARS``; else None, and the line stays as it is."""
+    text = (body or "").strip()
+    if not text.startswith("[결정] "):
+        return None
+    parts = re.split(r"^(선택지:|고른 답:|사용자 메모:|이해 확인 정정:|출처:)", text[len("[결정] "):], flags=re.M)
+    fields = {}
+    for mark, value in zip(parts[1::2], parts[2::2]):
+        fields.setdefault(mark, value)
+    question, answer, memo = (" ".join(value.split()) for value in
+                              (parts[0], fields.get("고른 답:", ""), fields.get("사용자 메모:", "")))
+    if answer in ("", "(없음)"):
+        return None
+    answer += f" · 메모: {memo}" if memo else ""
+    if len(answer) > DECISION_ANSWER_CHARS:
+        answer = answer[:DECISION_ANSWER_CHARS - 1] + "…"
+    return f"[결정] 고른 답: {answer} — 질문: {question}"
+
+
 def _candidate_title(headline):
     """The title a candidate line prints."""
     return re.sub(r"[\x00-\x1f\x7f]+", " ", headline or "").strip()[:80]

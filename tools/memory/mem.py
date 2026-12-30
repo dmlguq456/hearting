@@ -84,7 +84,7 @@ from mem_base import (  # noqa: F401
     NAMES_TYPE, NAMES_SOURCE, NAMES_TAG,
     _APID_CAPACITY_REASONS, _apid_set, _APID_SLOTS, _APID_TARGET_SLOTS, _append_inject_line,
     _assistant_text, _candidate_body_enabled, _candidate_body_text, _candidate_title,
-    _embedding_enabled,
+    _decision_line, _embedding_enabled,
     _candidate_dedup_enabled, _candidate_defer_requested, _canonical_record_state,
     _beside_a_project, _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
     _decode_enc_cwd, _default_headline, _doctor_check,
@@ -3181,7 +3181,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                 con.execute("BEGIN")  # Keep the optional full body on the same snapshot as its capsule.
                 found = con.execute(
                     "SELECT r.id,r.tier,r.type,COALESCE(r.headline,''),"
-                    "bm25(records_capsule_fts),r.topics "
+                    "bm25(records_capsule_fts),r.topics,r.body "
                     "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                     "WHERE records_capsule_fts MATCH ? "
                     f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(_this_module(), con)}) "
@@ -3202,6 +3202,9 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     sent_dropped = strong - len(rows)
                 if rows:
                     unfit = reach.prompt_unfit(_this_module(), con, terms, rows)
+                # An answered choice prints its answer first; the lines were chosen by the stored title.
+                titles = {row[0]: _decision_line(row[6]) for row in found}
+                rows = [(*row[:3], titles[row[0]] or row[3]) for row in rows]
                 if want_body and rows and rows[0][0] == found[0][0]:
                     second = found[1][4] if len(found) > 1 else 0.0
                     if found[0][4] <= second - CANDIDATE_BODY_MIN_GAP:
@@ -4385,6 +4388,13 @@ def _print_related_section(info):
         print("  (`mem recall <six characters after …_>` finds one)")
 
 
+def _decision_list_lines(con, ids):
+    """``{id: list line}`` of the ``ids`` that are answered decisions, cut where a body start is."""
+    found = con.execute(f"SELECT id, body FROM records WHERE id IN ({','.join('?' * len(ids))}) "
+                        "AND body LIKE '[결정] %'", ids)
+    return {rid: line[:160] for rid, body in found if (line := _decision_line(body))}
+
+
 def _put_aside(con, ids):
     """``{id: reason}`` of the ``ids`` tagged ``reach:search-only:<reason>``."""
     from reach import SEARCH_ONLY_TAG
@@ -4675,6 +4685,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 unshown = len(others) - len(rest_rows)
             # A record put aside is found only here; its line says why (memory-system D-97).
             put_aside = _put_aside(con, [row[0] for row in (*rows_final[:limit], *rest_rows)])
+            answered = {} if json_output or full else _decision_list_lines(
+                con, [row[0] for row in (*rows_final[:limit], *neighbor_rows, *rest_rows)])
 
             # A separate related section after the results (memory-system D-94); never a result, and none
             # beside a topic or a head, which it would leave.
@@ -4770,7 +4782,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     print(f"  [{rt}/{rs}/{rtype}] {identifier}{mark}:\n{snip}")
                 else:
                     mark += f" {_read_first(rid, fences)}" if waiting else ""     # shown there as it was found here
-                    print(f"  [{rt}/{rs}/{rtype}] {identifier}: {snip}{mark}")
+                    print(f"  [{rt}/{rs}/{rtype}] {identifier}: {answered.get(rid) or snip}{mark}")
             if unshown:
                 import view
                 again = under[0][0] if len(under[0]) == 1 else view.masked(head.strip())[0]   # one name for them all
@@ -9547,7 +9559,7 @@ def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_char
             waiting = meta.get("delivery_state") == "pending"
             pending = f"[pending:{rid}] " if waiting else ""
             tail = _read_first(rid) if waiting else structure.short_handle(rid)
-            text = f"- {pending}{label(meta)}{_first_line(body)[:chars]}"
+            text = f"- {pending}{label(meta)}{(_decision_line(body) or _first_line(body))[:chars]}"
             _append_inject_line(entries, f"{text} {tail}".rstrip(), rid)
         if more:
             _append_inject_line(entries, f"(+{more} {more_label})")
