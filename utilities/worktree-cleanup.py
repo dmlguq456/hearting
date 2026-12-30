@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Fail-closed cleanup for merged, pushed, inactive linked worktrees."""
+"""Fail-closed cleanup for inactive linked worktrees.
+
+A worktree Hearting made goes once nothing has used it for three days, merged or not: its branch and commits
+stay in the repository, and what git ignores there moves to the raw data folder (`worktree_results.py`). Any
+other worktree goes only when it is merged, pushed and holds nothing but rebuildable caches."""
 
 from __future__ import annotations
 
@@ -104,6 +108,9 @@ class Verdict:
         self.local_integration_commit = ""
         self.integration_refs = {}
         self.integration_symbols = {}
+        self.merged = None    # whether the integration branch holds HEAD; None until that is known
+        self.plan = None      # worktree_results.Plan: what moves to the raw data folder first
+        self.stays = ""       # why what git ignores here cannot move
 
 
 _OBSERVATION_LIFECYCLE = None
@@ -320,9 +327,13 @@ class RunRecords:
 class CleanupPass:
     """Stable observations for one check/apply call, never removal authority."""
 
-    def __init__(self, repo: Path, jobs: Path, runs: RunRecords | None = None, *, told: bool = True):
+    def __init__(self, repo: Path, jobs: Path, runs: RunRecords | None = None, *, told: bool = True,
+                 made: set[Path] | None = None, read_only: bool = False):
         self.runs = runs or RunRecords()
         self.told = told  # whether a person reads the verdicts
+        self.jobs, self.made = jobs, made
+        # A check leaves the repository as it is: what it has to fetch lands in this folder instead.
+        self.scratch = tempfile.TemporaryDirectory(prefix="cleanup-objects-") if read_only else None
         self.entries = worktree_entries(repo)
         if not self.entries:
             raise RuntimeError("git reported no registered worktrees")
@@ -339,8 +350,38 @@ class CleanupPass:
         # Callers supply exact object IDs, never mutable ref names. Rechecking
         # the target and integration refs remains mandatory before removal.
         if args not in self.graph_results:
-            self.graph_results[args] = run(["git", "-C", str(self.primary), *args], check=False)
+            self.graph_results[args] = run(["git", "-C", str(self.primary), *args], check=False,
+                                           env=self.object_env())
         return self.graph_results[args]
+
+    def object_env(self):
+        if self.scratch is None:
+            return None
+        return {**os.environ, "GIT_OBJECT_DIRECTORY": self.scratch.name,
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(self.common / "objects")}
+
+    def may_go_unmerged(self, target, gitdir) -> bool:
+        """Hearting made this folder and nothing has changed it for UNUSED_AFTER_SECONDS. Only such a
+        folder goes without being merged, or has its results moved away."""
+        if self.made is None:
+            self.made = {path for found in made_worktrees(self.jobs).values() for path, _gitdir in found}
+        return target in self.made and unused(target, gitdir, time.time())
+
+    def without_origin(self) -> bool:
+        return "origin" not in run(["git", "-C", str(self.primary), "remote"]).stdout.split()
+
+    def holds(self, head) -> bool:
+        """Whether the remote's default branch, looked at once per pass, holds this commit."""
+        try:
+            main = self.fetched("origin", self.default_branch("origin"))
+        except RuntimeError as exc:
+            if isinstance(exc, UnsettledObservation) or not self.without_origin():
+                raise
+            return False
+        code = self.graph("merge-base", "--is-ancestor", head, main).returncode
+        if code not in (0, 1):
+            raise RuntimeError("cannot verify worktree HEAD against fetched remote commit")
+        return code == 0
 
     def default_branch(self, remote):
         if remote not in self.remote_defaults:
@@ -358,7 +399,9 @@ class CleanupPass:
         if key not in self.remote_commits:
             # Failed evidence stays failed for this pass, too.
             try:
-                self.remote_commits[key] = fetch_remote_commit(self.primary, remote, branch)
+                self.remote_commits[key] = (
+                    fetch_remote_commit(self.primary, remote, branch) if self.scratch is None
+                    else look_at_remote_commit(self.primary, remote, branch, self.object_env()))
                 self.remote_urls[remote] = run(
                     ["git", "-C", str(self.primary), "remote", "get-url", "--all", remote]).stdout
             except RuntimeError as exc:
@@ -368,7 +411,7 @@ class CleanupPass:
             raise value
         return value
 
-    def before_remove(self, target, jobs, integration_ref, repository_mode, previous):
+    def before_remove(self, target, jobs, integration_ref, repository_mode, previous, moved=None):
         # Keep the pass inventory but replace this target's mutable entry with
         # direct current HEAD/branch/registration/lock evidence. No full census
         # is needed to recheck one linked checkout.
@@ -394,7 +437,7 @@ class CleanupPass:
         entries = [fresh if entry.path == target else entry for entry in self.entries]
         rows = registry_rows(jobs)
         checked = evaluate(target, jobs, integration_ref, repository_mode,
-                           context=self, entries=entries, rows=rows, fresh_processes=True)
+                           context=self, entries=entries, rows=rows, fresh_processes=True, moved=moved)
         old_rows = tuple(fields for fields, _meta in self.rows if lexical(fields[3]) == target)
         new_rows = tuple(fields for fields, _meta in rows if lexical(fields[3]) == target)
         if old_rows != new_rows:
@@ -576,6 +619,22 @@ def fetch_remote_commit(primary: Path, remote: str, branch: str) -> str:
         detail = (resolved.stderr or resolved.stdout or "fetched commit is unavailable").strip()
         raise RuntimeError(f"cannot resolve fetched {remote}/{branch}: {detail}")
     return resolved.stdout.strip()
+
+
+def look_at_remote_commit(primary: Path, remote: str, branch: str, env: dict[str, str]) -> str:
+    """The same commit as `fetch_remote_commit`, with no ref, FETCH_HEAD or object written in the repository."""
+    full_ref = f"refs/heads/{branch}"
+    listed = run(["git", "-C", str(primary), "ls-remote", remote, full_ref], check=False)
+    commit = next((line.split("\t")[0] for line in listed.stdout.splitlines()
+                   if line.endswith("\t" + full_ref)), "")
+    if listed.returncode != 0 or not commit:
+        raise RuntimeError(f"cannot query {remote}/{branch}: {(listed.stderr or 'no such branch').strip()}")
+    fetched = run(["git", "-C", str(primary), "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=",
+                   "--no-auto-maintenance", "--no-recurse-submodules", remote, full_ref], check=False, env=env)
+    if fetched.returncode != 0:
+        raise RuntimeError(f"cannot fetch {remote}/{branch}: {(fetched.stderr or 'fetch failed').strip()}")
+    run(["git", "-C", str(primary), "cat-file", "-e", f"{commit}^{{commit}}"], env=env)
+    return commit
 
 
 def git_operation(worktree: Path) -> str:
@@ -900,6 +959,23 @@ def is_rebuildable_cache(path: str, target: Path) -> bool:
     return path.endswith(".pyc") or (parts[-2:-1] == [PYCACHE_DIR] and _is_pyc_name(parts[-1]))
 
 
+# What each package manager leaves inside a node_modules it installed, and the lock file it installs from.
+NODE_LOCKS = {".package-lock.json": ("package-lock.json", "npm-shrinkwrap.json"),
+              ".yarn-integrity": ("yarn.lock",), ".yarn-state.yml": ("yarn.lock",),
+              ".modules.yaml": ("pnpm-lock.yaml",)}
+
+
+def is_installed_packages(path: str, target: Path) -> bool:
+    """A `node_modules/` its package manager filled from a lock file that git tracks beside it: one
+    install brings it back, and it can hold hundreds of thousands of files."""
+    folder = target / path
+    if not path.endswith("/") or folder.name != "node_modules":
+        return False
+    locks = [str(Path(path).parent / lock) for mark, names in NODE_LOCKS.items()
+             if (folder / mark).is_file() for lock in names]
+    return bool(locks) and bool(run(["git", "-C", str(target), "ls-files", "-z", "--", *locks]).stdout)
+
+
 def measure_ignored(target: Path, paths: list[str]) -> tuple[int, int, list[tuple[int, str]], bool]:
     """(files, bytes, largest entries, truncated) for blocking ignored entries.
     Only called once they already block, never on the clean path. Symlinks are
@@ -958,8 +1034,9 @@ def evaluate(
     jobs: Path,
     integration_ref: str | None,
     repository_mode: str = "remote",
-    *, context: CleanupPass | None = None, entries=None, rows=None, fresh_processes=False,
+    *, context: CleanupPass | None = None, entries=None, rows=None, fresh_processes=False, moved=None,
 ) -> Verdict:
+    import worktree_results
     entries = entries if entries is not None else (context.entries if context else worktree_entries(target))
     if not entries:
         raise RuntimeError("git reported no registered worktrees")
@@ -1049,7 +1126,21 @@ def evaluate(
     if dirty:
         verdict.reasons.append("dirty")
     blocking = [path for path in ignored if not is_rebuildable_cache(path, target)]
-    if blocking:
+    leaving = None
+
+    def may_go_unmerged():
+        nonlocal leaving
+        if leaving is None:
+            leaving = context is not None and context.may_go_unmerged(target, worktree_gitdir)
+        return leaving
+
+    if blocking and may_go_unmerged():
+        blocking = [path for path in blocking if not is_installed_packages(path, target)]
+    if moved is not None:
+        if not worktree_results.still_there(moved.plan, blocking):
+            verdict.reasons.append("ignored-files")
+            verdict.stays = "changed-while-moving"
+    elif blocking and not may_go_unmerged():
         verdict.reasons.append("ignored-files")
         if context is None or context.told:
             (verdict.ignored_files, verdict.ignored_bytes,
@@ -1087,9 +1178,15 @@ def evaluate(
 
         if integration_ref is None:
             remote = "origin"
-            branch = context.default_branch(remote) if context else remote_default_branch(primary, remote)
-            local_ref = f"refs/heads/{branch}"
-            display_ref = f"{remote}/{branch}"
+            try:
+                branch = context.default_branch(remote) if context else remote_default_branch(primary, remote)
+            except RuntimeError as exc:
+                if isinstance(exc, UnsettledObservation) or not (may_go_unmerged() and context.without_origin()):
+                    raise
+                verdict.merged = False  # nowhere to merge to: the commits stay in this repository either way
+            else:
+                local_ref = f"refs/heads/{branch}"
+                display_ref = f"{remote}/{branch}"
         else:
             symbolic_ref = run(
                 ["git", "-C", str(primary), "rev-parse", "--symbolic-full-name", integration_ref],
@@ -1128,21 +1225,27 @@ def evaluate(
 
         if remote is not None and branch is not None:
             remote_commit = context.fetched(remote, branch) if context else fetch_remote_commit(primary, remote, branch)
-            if context:
+            verdict.integration_ref = display_ref
+            verdict.integration_commit = remote_commit
+            verdict.upstream = f"{remote}/{branch}"
+
+            merged = graph("merge-base", "--is-ancestor", entry.head, remote_commit)
+            if merged.returncode not in (0, 1):
+                raise RuntimeError("cannot verify worktree HEAD against fetched remote commit")
+            verdict.merged = merged.returncode == 0
+            if not verdict.merged and (integration_ref is not None or not may_go_unmerged()):
+                verdict.reasons.append("unmerged")
+
+        # A folder that goes unmerged leaves every commit where it is, so where the integration branch
+        # stands decides nothing more about it.
+        if (remote is not None and branch is not None
+                and (verdict.merged or integration_ref is not None or not may_go_unmerged())):
+            if context and context.scratch is None:
                 current_tracking = run(["git", "-C", str(primary), "rev-parse", "--verify",
                                         f"refs/remotes/{remote}/{branch}^{{commit}}"], check=False)
                 if current_tracking.returncode or current_tracking.stdout.strip() != remote_commit:
                     verdict.reasons.append("integration-ref-changed")
-            verdict.integration_ref = display_ref
-            verdict.integration_commit = remote_commit
             verdict.integration_refs[f"refs/remotes/{remote}/{branch}"] = remote_commit
-            verdict.upstream = f"{remote}/{branch}"
-
-            merged = graph("merge-base", "--is-ancestor", entry.head, remote_commit)
-            if merged.returncode == 1:
-                verdict.reasons.append("unmerged")
-            elif merged.returncode != 0:
-                raise RuntimeError("cannot verify worktree HEAD against fetched remote commit")
 
             local_result = run(
                 ["git", "-C", str(primary), "rev-parse", "--verify", f"{local_ref}^{{commit}}"],
@@ -1186,6 +1289,23 @@ def evaluate(
                     raise RuntimeError("cannot verify local integration ref existence")
                 verdict.integration_refs[local_ref] = ""
 
+    if verdict.merged is False and verdict.branch == "detached" and not run(
+            ["git", "-C", str(primary), "for-each-ref", "--count=1", f"--contains={entry.head}", "refs/heads"]).stdout:
+        verdict.reasons.append("commit-without-branch")
+
+    # Last, because it reads the name and size of every file that would move.
+    if moved is None and not verdict.reasons and (blocking or (
+            context is not None and context.scratch is not None and may_go_unmerged()
+            and worktree_results.unfinished(target, primary))):
+        try:
+            verdict.plan = worktree_results.plan(target, primary, blocking)
+        except worktree_results.StaysError as exc:
+            verdict.reasons.append("ignored-files")
+            verdict.stays = str(exc)
+            if context.told:
+                (verdict.ignored_files, verdict.ignored_bytes,
+                 verdict.ignored_largest, verdict.ignored_truncated) = measure_ignored(target, blocking)
+
     if fresh_processes:
         # Do the volatile registry/process observation after Git checks so a
         # process born (or chdir) during those checks is still a keep veto.
@@ -1221,7 +1341,7 @@ def file_lock(path: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def reconcile_registry(jobs: Path, target: Path) -> int:
+def reconcile_registry(jobs: Path, target: Path, note: str = "cleanup-merged") -> int:
     if not jobs.is_file():
         return 0
     lock = Path(f"{jobs}.lock")
@@ -1245,8 +1365,8 @@ def reconcile_registry(jobs: Path, target: Path) -> int:
                 and lexical(fields[3]) == target
             ):
                 fields[1] = "done"
-                if not re.search(r"(?:^|,)note=cleanup-merged(?:,|$)", fields[5]):
-                    fields[5] += ",note=cleanup-merged"
+                if not re.search(rf"(?:^|,)note={note}(?:,|$)", fields[5]):
+                    fields[5] += f",note={note}"
                 line = "\t".join(fields) + "\n"
                 changed += 1
             rewritten.append(line)
@@ -1306,6 +1426,14 @@ def emit(verdict: Verdict, status: str, reconciled: int = 0) -> None:
     print(f"stale_registry_rows={verdict.stale_rows}")
     print(f"registry_reconciled={reconciled}")
     print("branch_deleted=0")
+    print(f"merged={'-' if verdict.merged is None else 'yes' if verdict.merged else 'no'}")
+    if verdict.plan is not None:
+        print(f"results_files={len(verdict.plan.files)}")
+        print(f"results_bytes={verdict.plan.bytes}")
+        print(f"results_move={verdict.plan.method}")
+        print(f"results_to={printable(str(verdict.plan.place))}")
+    if verdict.stays:
+        print(f"results_stay={printable(verdict.stays)}")
     harvest = "ignored-files" in verdict.reasons
     print(f"artifact_harvest_required={int(harvest)}")
     if harvest:
@@ -1336,12 +1464,50 @@ def registered_job_worktrees(jobs: Path, repo: Path, *, context: CleanupPass | N
     return found
 
 
+def take_away(target: Path, context: CleanupPass, jobs: Path, integration_ref: str | None,
+              repository_mode: str, verdict: Verdict):
+    """Recheck, move the results, recheck, remove. Returns (verdict, detail, move): the folder is gone when
+    the verdict is still eligible, and otherwise its results are back in it."""
+    import worktree_results
+    detail, moved, removed = "", None, False
+    try:
+        verdict = context.before_remove(target, jobs, integration_ref, repository_mode, verdict)
+        plan = verdict.plan
+        if verdict.eligible and plan is not None:
+            moved = worktree_results.move(plan, primary=verdict.primary, branch=verdict.branch, head=verdict.head)
+            verdict = context.before_remove(target, jobs, integration_ref, repository_mode, verdict, moved=moved)
+            verdict.plan = plan
+        if verdict.eligible:
+            result = run(["git", "-C", str(verdict.primary), "worktree", "remove", str(target)], check=False)
+            removed = result.returncode == 0
+            if not removed:
+                verdict.reasons.append("remove-failed")
+                detail = result.stderr.strip()
+    except (OSError, RuntimeError, ValueError) as exc:
+        if isinstance(exc, UnsettledObservation):
+            raise
+        verdict.reasons.append("fresh-evidence-or-remove-error")
+        detail = str(exc)
+    finally:
+        if moved is not None and not removed:
+            try:
+                moved.put_back()
+            except (OSError, RuntimeError) as exc:
+                verdict.reasons.append("results-not-put-back")
+                detail = f"{detail} {exc}".strip()
+    verdict.eligible = not verdict.reasons
+    return verdict, detail, moved
+
+
 def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
                integration_ref: str | None, repository_mode: str, apply: bool) -> tuple[int, Path | None]:
     """Check one worktree and, with `apply`, remove it when eligible; prints the verdict.
 
     Returns (failures, the primary checkout of the folder when it was removed)."""
+    import worktree_results
     try:
+        if apply:
+            worktree_results.settle(target, context.primary)
         verdict = evaluate(target, jobs, integration_ref, repository_mode, context=context)
     except (OSError, RuntimeError, ValueError) as e:
         if isinstance(e, UnsettledObservation):
@@ -1359,34 +1525,22 @@ def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
         emit(verdict, "eligible")
         return 0, None
 
-    try:
-        verdict = context.before_remove(target, jobs, integration_ref, repository_mode, verdict)
-        if not verdict.eligible:
-            emit(verdict, "blocked")
-            return 1, None
-        result = run(
-            ["git", "-C", str(verdict.primary), "worktree", "remove", str(target)],
-            check=False,
-        )
-    except (OSError, RuntimeError, ValueError) as exc:
-        if isinstance(exc, UnsettledObservation):
-            raise
-        verdict.reasons.append("fresh-evidence-or-remove-error")
+    verdict, detail, moved = take_away(target, context, jobs, integration_ref, repository_mode, verdict)
+    if not verdict.eligible:
         emit(verdict, "blocked")
-        print(f"detail={exc}")
+        if detail:
+            print(f"detail={detail}")
         return 1, None
-    if result.returncode != 0:
-        verdict.reasons.append("remove-failed")
-        emit(verdict, "blocked")
-        if result.stderr.strip():
-            print(f"detail={result.stderr.strip()}")
-        return 1, None
+    if moved is not None:
+        with contextlib.suppress(OSError):  # the record already says where everything is
+            moved.finish()
     # Successful removal is audited even if registry reconciliation fails.
     failed = 0
     reconciled = 0
     reconciliation_error = None
     try:
-        reconciled = reconcile_registry(jobs, target)
+        reconciled = reconcile_registry(jobs, target,
+                                        "cleanup-unmerged" if verdict.merged is False else "cleanup-merged")
     except (OSError, RuntimeError, ValueError) as exc:
         reconciliation_error = str(exc)
         failed = 1
@@ -1402,9 +1556,13 @@ def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
         "head": verdict.head,
         "branch": verdict.branch,
         "branch_deleted": False,
+        "merged": verdict.merged,
         "registry_reconciled": reconciled,
         "artifact_harvest_required": False,
     }
+    if moved is not None:
+        record.update(results_to=str(moved.plan.place), results_files=len(moved.plan.files),
+                      results_bytes=moved.plan.bytes)
     if reconciliation_error:
         record["registry_reconciliation_error"] = reconciliation_error
     append_audit(audit, record)
@@ -1464,42 +1622,82 @@ def sweep(jobs: Path) -> None:
     registration, and a prune would also drop folders that this host merely cannot see. What a folder
     that stays still holds is not measured: that reads every file of a `node_modules` on a network drive."""
     state = dispatch_state_root(jobs)
-    audit = state / "worktree-cleanup.jsonl"
     with (state / "worktree-cleanup.sweep.lock").open("a") as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return  # the previous pass is still working
-        runs = RunRecords()
-        for found in made_worktrees(jobs).values():
-            context = main = None
-            for target, gitdir in found:
+        for target, context, _reason in daily_folders(jobs, read_only=False):
+            if context is not None:
+                remove_one(target, context, jobs, state / "worktree-cleanup.jsonl", integration_ref=None,
+                           repository_mode="remote", apply=True)
+
+
+def daily_folders(jobs: Path, *, read_only: bool):
+    """(folder, its repository's pass, why it stays without a closer look) for every worktree Hearting made;
+    the pass is None for one that stays. One look at the remote serves all of a repository's unmerged folders."""
+    import worktree_results
+    runs = RunRecords()
+    found_here = made_worktrees(jobs)
+    made = {target for found in found_here.values() for target, _gitdir in found}
+    for common, found in found_here.items():
+        context = None
+        for target, gitdir in found:
+            try:
+                if not read_only:
+                    worktree_results.settle(target, common.parent)
                 if not unused(target, gitdir, time.time()):
+                    yield target, None, "recently-changed"
                     continue
                 if context is None:
-                    try:
-                        context = CleanupPass(target, jobs, runs, told=False)
-                    except (OSError, RuntimeError, ValueError) as exc:
-                        if isinstance(exc, UnsettledObservation):
-                            raise
-                        continue
+                    context = CleanupPass(target, jobs, runs, told=False, made=made, read_only=read_only)
                     heads = {entry.path: entry.head for entry in context.entries}
-                # Work not yet on main costs one fetch per repository, not a full check per folder.
-                try:
-                    if main is None:
-                        main = context.fetched("origin", context.default_branch("origin"))
-                    if context.graph("merge-base", "--is-ancestor", heads.get(target, ""), main).returncode:
-                        continue
-                except (OSError, RuntimeError, ValueError) as exc:
-                    if isinstance(exc, UnsettledObservation):
-                        raise
-                    continue
+                merged = context.holds(heads.get(target, ""))
+            except (OSError, RuntimeError, ValueError) as exc:
+                if isinstance(exc, UnsettledObservation):
+                    raise
+                yield target, None, f"evidence-error: {exc}"
+                continue
+            if merged and not read_only:
                 # A pass can run for long: compare each folder with main as it is now.
                 context.remote_defaults.clear()
                 context.remote_commits.clear()
                 context.remote_urls.clear()
-                remove_one(target, context, jobs, audit, integration_ref=None,
-                           repository_mode="remote", apply=True)
+            yield target, context, ""
+
+
+def size_text(count: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if count < 1000 or unit == "GB":
+            return f"{count:.1f} {unit}" if unit != "B" else f"{count} B"
+        count /= 1000
+
+
+def preview(jobs: Path) -> None:
+    """What the daily pass would do now, one line per folder: remove or keep, why, and what moves where."""
+    removed = kept = files = size = 0
+    for target, context, reason in daily_folders(jobs, read_only=True):
+        verdict = None
+        if context is not None:
+            try:
+                verdict = evaluate(target, jobs, None, context=context)
+                reason = ",".join(verdict.reasons) + (f" ({verdict.stays})" if verdict.stays else "")
+            except (OSError, RuntimeError, ValueError) as exc:
+                if isinstance(exc, UnsettledObservation):
+                    raise
+                reason = f"evidence-error: {exc}"
+        if reason:
+            kept += 1
+            print(f"keep\t{printable(str(target))}\t{printable(reason)}", flush=True)
+            continue
+        removed += 1
+        line = f"remove\t{printable(str(target))}\t{'merged' if verdict.merged else 'unmerged'}"
+        if verdict.plan is not None:
+            files, size = files + len(verdict.plan.files), size + verdict.plan.bytes
+            line += (f"\t{len(verdict.plan.files)} files, {size_text(verdict.plan.bytes)}"
+                     f" -> {printable(str(verdict.plan.place))}")
+        print(line, flush=True)
+    print(f"total\tremove {removed}, keep {kept}, move {files} files, {size_text(size)}")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1513,6 +1711,11 @@ def parser() -> argparse.ArgumentParser:
         "--all-eligible",
         action="store_true",
         help="evaluate worktrees referenced by this repo's jobs registry",
+    )
+    target.add_argument(
+        "--daily",
+        action="store_true",
+        help="with --check: one line for each folder the daily pass looks at, in every repository",
     )
     p.add_argument("--repo", default=os.getcwd(), help="repo used with --all-eligible")
     p.add_argument("--integration-ref")
@@ -1543,9 +1746,19 @@ def main(argv: list[str]) -> int:
                         f"{exc.reason} ({exc.detail})")
     audit = normalize(args.audit or dispatch_state_root(jobs) / "worktree-cleanup.jsonl")
 
+    if args.daily:
+        if apply:
+            arguments.error("--daily only checks: the runtime removes these folders itself once a day")
+        try:
+            preview(jobs)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"status=blocked\nreasons=evidence-error\ndetail={exc}")
+            return 3
+        return 0
+
     repo = normalize(args.repo) if args.all_eligible else lexical(args.worktree)
     try:
-        context = CleanupPass(repo, jobs)
+        context = CleanupPass(repo, jobs, read_only=not apply)
     except (OSError, RuntimeError, ValueError) as exc:
         print("status=blocked\nreasons=evidence-error")
         print(f"detail={exc}")

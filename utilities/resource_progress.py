@@ -2106,6 +2106,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                 if not isinstance(cwd, str) or not cwd:
                     raise ValueError("metric-root-relative-without-cwd")
                 raw_root = Path(cwd) / raw_root
+            raw_root = Path(__import__("worktree_results").moved_path(str(raw_root)))
             if _path_has_symlink(raw_root):
                 raise ValueError("metric-root-symlink")
             metric_root = raw_root.resolve(strict=True)
@@ -2798,6 +2799,9 @@ def _read_public_in_scan(artifact_root, run_id):
 
 
 def read_public_run_record(artifact_root, run_id):
+    """The record, with `output_dir` and metric paths where the files are now: a removed worktree's results
+    moved (`worktree_results`), and the record keeps the path it was written with. The Fleet scan shows none
+    of these paths and reads them as written."""
     from resource_run_registry import passive_read_active
     if passive_read_active() and hasattr(os, 'O_PATH'):
         try:
@@ -2828,7 +2832,8 @@ def read_public_run_record(artifact_root, run_id):
             return None
         from resource_run_registry import passive_parse
         value = passive_parse(('public', str(path)), raw, (_json,), lambda: _json(raw))
-        return value if value.get("run_id") == run_id else None
+        from worktree_results import with_moved_paths
+        return with_moved_paths(value) if value.get("run_id") == run_id else None
     except (OSError, ValueError, TypeError, KeyError):
         return None
 

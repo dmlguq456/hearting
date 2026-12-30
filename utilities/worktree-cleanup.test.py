@@ -313,11 +313,10 @@ class WorktreeCleanupTests(unittest.TestCase):
             run(["git", "-C", str(self.fx.repo), "branch", "--show-current"]).stdout.strip(),
             "operator-work",
         )
-        ancestry = run(
-            ["git", "-C", str(self.fx.repo), "merge-base", "--is-ancestor", target_head, remote_main],
-            check=False,
-        )
-        self.assertEqual(ancestry.returncode, 0)
+        # The check judged by the remote's own main, and brought nothing of it into the repository.
+        for commit, there in ((target_head, 0), (remote_main, 1)):
+            known = run(["git", "-C", str(self.fx.repo), "cat-file", "-e", commit], check=False)
+            self.assertEqual(min(known.returncode, 1), there)
 
     def test_default_remote_works_without_a_local_default_branch(self):
         path = self.fx.add_worktree("without-local-main")
@@ -2177,6 +2176,7 @@ class DailySweepTests(unittest.TestCase):
 
     def test_unmerged_folders_cost_one_remote_look_per_repository(self):
         trees = [self.tree(name, merged=False) for name in ("one", "two", "three")]
+        (trees[0] / "notes.txt").write_text("unfinished\n")
         self.age(*trees)
         self.jobs.write_text("".join(self.row(path) + "\n" for path in trees))
         bindir, log, real_git = self.fx.root / "count-bin", self.fx.root / "remote-calls", shutil.which("git")
@@ -2191,7 +2191,7 @@ class DailySweepTests(unittest.TestCase):
         self.maintain()
 
         self.assertEqual(log.read_text().split(), ["ls-remote", "fetch"])
-        self.assertEqual([path.name for path in trees if not path.exists()], [])
+        self.assertEqual([path.name for path in trees if not path.exists()], ["two", "three"])
 
     def test_the_daily_pass_does_not_read_through_what_a_kept_folder_holds(self):
         results = self.tree("results")
@@ -2209,7 +2209,7 @@ class DailySweepTests(unittest.TestCase):
     def test_only_unused_worktrees_hearting_made_are_removed_once_a_day(self):
         done, torn, archived = self.tree("done"), self.tree("torn-cache"), self.tree("archived-row")
         other_repo, other = self.second_repository()
-        recent, unmerged = self.tree("recent"), self.tree("unmerged", merged=False)
+        recent, unmerged = self.tree("recent"), self.tree("unmerged", merged=False)  # merged or not, both rules hold
         dirty, results = self.tree("dirty"), self.tree("results")
         busy, unnamed, unseen = self.tree("busy"), self.tree("by-hand"), self.tree("unseen")
         outside = self.fx.root / "picked-place" / "outside"
@@ -2220,8 +2220,8 @@ class DailySweepTests(unittest.TestCase):
         (dirty / "notes.txt").write_text("unfinished\n")
         (results / "results").mkdir()
         (results / "results" / "run.json").write_text("{}\n")
-        removed = [done, torn, archived, other]
-        kept = [recent, unmerged, dirty, results, busy, unnamed, outside]
+        removed = [done, torn, archived, other, unmerged]
+        kept = [recent, dirty, results, busy, unnamed, outside]
         self.age(*[path for path in removed + kept + [unseen] if path != recent])
         # A folder this host cannot see keeps its registration.
         unseen.rename(self.fx.root / "moved-away")
@@ -2241,7 +2241,7 @@ class DailySweepTests(unittest.TestCase):
         self.assertEqual([path.name for path in kept if not path.exists()], [])
         audit = [json.loads(line) for line in (self.state / "worktree-cleanup.jsonl").read_text().splitlines()]
         self.assertEqual(sorted(record["worktree"] for record in audit), sorted(map(str, removed)))
-        for path in (done, torn, archived):
+        for path in (done, torn, archived, unmerged):
             run(["git", "-C", str(self.fx.repo), "show-ref", "--verify", f"refs/heads/{path.name}"])
         run(["git", "-C", str(other_repo), "show-ref", "--verify", f"refs/heads/{other.name}"])
         self.assertIn(str(unseen), run(["git", "-C", str(self.fx.repo), "worktree", "list"]).stdout)

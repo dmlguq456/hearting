@@ -1353,17 +1353,37 @@ A legacy hash collision is diagnostic
    - **Worktrees are removed without anyone remembering to.** Once a day the
      peer obligation runner's maintenance pass removes, one at a time and in
      its own low-priority process, the worktrees Hearting made that nothing has
-     changed for three days and that pass the checks below. Hearting made it
-     when a job in this host's dispatch registry, live or archived, names the
-     folder and it is `<repo>-wt/<name>`; each host looks only at its own.
-     A folder that a running experiment uses, on any server, stays. Branches,
-     PRs and reports stay.
+     changed for three days and that pass the checks below, merged or not.
+     Hearting made it when a job in this host's dispatch registry, live or
+     archived, names the folder and it is `<repo>-wt/<name>`; each host looks
+     only at its own. A folder that a running experiment uses, on any server,
+     stays. Branches, commits, PRs and reports stay in the repository, and
+     nothing is pushed: a commit that only this repository has does not hold the
+     folder, one that no branch holds (a detached HEAD) does.
+   - **What git ignores there moves; it is not deleted.** Anything that is not a
+     rebuildable cache goes to `<raw_data_root>/<project>/worktrees/<name>/` at
+     the path it had: renamed on one file system, otherwise copied and compared
+     by size and SHA-256 before the original goes with the folder.
+     `moved-worktree.json` there names the worktree, branch, commit, time and
+     files, and the command that makes the folder again. A failure puts
+     everything back and keeps the folder, and a pass that was cut off is put
+     back by the next one. The folder stays when this host has no usable
+     `raw_data_root`, the place is taken, a file looks like a secret or is not a
+     plain file, a nested repository is inside, or there are more than 100,000
+     files. A `node_modules/` its package manager filled from a lock file tracked
+     beside it is not moved. Run records are not rewritten: reading one answers a
+     path that moved with its new place (`utilities/worktree_results.py`).
+   - `utilities/worktree-cleanup.py --check --daily` lists what the next pass
+     would do, one line per folder in every repository, with the files that
+     would move and where. A check writes nothing in the repository.
    - The same checks serve one folder on request
      (`utilities/worktree-cleanup.py --check|--apply --worktree <path>`). They
-     block the primary worktree, dirty/untracked state, ignored files other than
-     rebuildable caches, Git operations, locks, HEADs absent from a freshly
-     fetched remote default branch, local integration commits not present in
-     that remote tip (a local branch merely behind it is fine), a worktree whose
+     block the primary worktree, dirty/untracked state, Git operations, locks,
+     and, for a folder Hearting did not make or that changed in the last three
+     days, ignored files other than rebuildable caches and HEADs absent from a
+     freshly fetched remote default branch. A merged folder also waits for local
+     integration commits not present in that remote tip (a local branch merely
+     behind it is fine). They block a worktree whose
      owner cannot be established, active exact job PIDs or process cwd, and a
      folder named by the `meta.json` of a run on the `compute-hosts` run root
      that is unfinished or ended less than three days ago (an unreadable run
@@ -1373,7 +1393,8 @@ A legacy hash collision is diagnostic
      freshly fetched remote branch directly. A repository with no remote may
      pass `--repository-mode local-only`, which checks the selected local
      integration ref only, records `integration_upstream=local-only`, weakens no
-     other gate, and is not inferred, so the daily pass leaves such folders.
+     other gate, and is not inferred; the daily pass takes the folders of a
+     repository without an `origin` as unmerged.
    - `git worktree remove` deletes ignored files with the folder, so the clean
      check also reads them (`status --ignored=matching`, which counts a wholly
      ignored folder as one entry). Only a short fixed list of rebuildable caches
@@ -1385,8 +1406,9 @@ A legacy hash collision is diagnostic
      git list the folder's contents, so an entry under such a folder counts too);
      names that can hold results (`build/`, `dist/`, `node_modules/`, `.venv/`,
      checkpoints) are never on it, and nothing selects or extends the list. Any
-     other ignored file blocks with `ignored-files`, `artifact_harvest_required=1`,
-     and the count, total size and largest paths (control characters in a name
+     other ignored file that does not move blocks with `ignored-files`,
+     `artifact_harvest_required=1`, the reason it stays (`results_stay`), and the
+     count, total size and largest paths (control characters in a name
      are escaped); move or delete them, then run `--check` again. The final
      recheck before removal reads them again. A tracked file marked
      `skip-worktree` or `assume-unchanged` is hidden from `status` yet deleted
@@ -1419,8 +1441,8 @@ A legacy hash collision is diagnostic
      not an empty regular file still hold it.
    - Cleanup does not copy or harvest agent artifacts: workers wrote them to
      the canonical root from the start. A stale matching open registry row is
-     reconciled to `done,note=cleanup-merged` only after every other safety
-     gate passes. `--all-eligible` considers only worktrees referenced by the
+     reconciled to `done,note=cleanup-merged` (`cleanup-unmerged` for a folder
+     that was not merged) only after every other safety gate passes. `--all-eligible` considers only worktrees referenced by the
      selected jobs registry; `git worktree lock` is an explicit keep veto.
      One cleanup pass may reuse stable repository and inventory observations;
      apply rechecks mutable Git, process and registry safety before removal.

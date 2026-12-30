@@ -462,6 +462,7 @@ utility-deferred	workflow_supervisor.test.py
 utility-deferred	worktree-cleanup.test.py
 utility-deferred	worktree-residue.py
 utility-deferred	worktree_residue.test.py
+utility-deferred	worktree_results.py
 tool-deferred	__pycache__
 tool-deferred	adaptation-census.tsv
 tool-deferred	adaptation-exemptions.tsv
