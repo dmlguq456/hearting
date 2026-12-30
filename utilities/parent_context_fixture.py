@@ -735,7 +735,6 @@ def _steward(scenario: Scenario) -> dict:
                mock.patch.object(SC, "_observe_role", side_effect=lambda h, s: {
                    **seen, "targets": list(seen["targets"]), "open_work": list(seen["open_work"])}),
                mock.patch.object(SC, "_session_liveness", return_value="live"),
-               mock.patch.object(SC, "_human_wait_open", return_value=False),
                mock.patch.object(SC, "_agents", return_value=[]),
                mock.patch.object(peer_obligations, "ensure_normal_runner", return_value=False),
                mock.patch.object(peer_obligations, "request_dispatch_reconciliation", return_value=False)]
