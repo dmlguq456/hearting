@@ -895,7 +895,6 @@ class BlockingReviewEndTest(UnitLegBase):
     def setUp(self):
         super().setUp()
         self.route, self.path = self.unit_route()
-        self.jobs = Path(self.root) / "jobs.log"
         self.attempt = W.attempt_id(self.route, "unit")
         self.report = Path(self.root) / "report.md"
         self.report.write_text(self.REPORT)
@@ -904,10 +903,16 @@ class BlockingReviewEndTest(UnitLegBase):
     def write(self, text):
         self.report.write_text(text)
 
-    def log(self, verdict="FAIL", blocker="HB-BLOCKER empty list ignored", artifact=None):
+    def log(self, verdict="FAIL", blocker="HB-BLOCKER empty list ignored", artifact=None, harness="claude"):
         text = f"artifact: {artifact or self.report}\nverdict: {verdict}\nblocker: {blocker}"
-        log = Path(self.root) / "leg.jsonl"
-        log.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text}) + "\n")
+        log = Path(self.root) / f"leg-{harness}.jsonl"
+        rows = {
+            "claude": [{"type": "result", "subtype": "success", "is_error": False, "result": text}],
+            "codex": [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+                      {"type": "turn.completed"}],
+            "opencode": [{"type": "text", "part": {"text": text}}, {"type": "step_finish", "part": {"reason": "stop"}}],
+        }
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows[harness]))
         return log
 
     def binding(self, **extra):
@@ -931,9 +936,87 @@ class BlockingReviewEndTest(UnitLegBase):
             worker_type="review", artifact_binding=self.binding())
         self.assertEqual((carrier["verdict"], extra["reconcile_reason"]), ("PASS", "completed-audit-with-findings"))
 
-    def test_only_a_report_that_opens_on_a_closed_negative_judgment_is_promoted(self):
+    def test_fail_heading_closes_the_cycle_and_correct_starts_the_same_review(self):
+        import artifact_producer
+        import retained_review_completion
+
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+                probe = {**T.registered_headless()["candidates"][0], "harness": harness}
+                route, path = self.unit_route(slug=f"unit-findings-{harness}",
+                                              registered_headless_evidence={"candidates": [probe]})
+                node = route["nodes"][0]
+                attempt = W.attempt_id(route, "unit")
+                launch_env = artifact_producer.prepare_route_artifact_env(path, start=True, jobs=self.jobs)
+                report = Path(launch_env["AGENT_ARTIFACT_OUTPUT_DIR"]) / "units/unit/report.md"
+                report.parent.mkdir(parents=True)
+                body = self.REPORT + "\n## Verdict: FAIL\n"
+                report.write_text(body)
+                log = self.log(artifact=report, harness=harness)
+                row = self.leg_row(
+                    route, path, harness=harness, artifact_root=route["artifact_root"], log_file=str(log),
+                    launch_started="1", launch_outcome="reaped-before-publish",
+                    fallback_hop="same-harness-headless", capability_mode="default", intensity="quick",
+                    registry_digest=route["registry_digest"], completion_gate=node["completion_gate"],
+                    write_scope=";".join(node["write_scope"]))
+                self.jobs.write_text(row.replace("\t/w\t/w\t", f"\t{route['cwd']}\t{route['cwd']}\t"))
+                args = SimpleNamespace(capability="unit", worker_type="review", dispatch_depth=1,
+                                       route_file=str(path), route_node="unit", attempt_id=attempt)
+                artifact_producer.bind_owner_launch(args, self.jobs, environ=launch_env)
+                # A FAIL heading on another report cannot borrow the exact handoff.
+                other = report.with_name("other.md")
+                other.write_text(body)
+                with self.assertRaisesRegex(ValueError, "completion-evidence-verdict-not-pass"):
+                    R.complete_node(route, node, "unit", other, self.jobs, attempt)
+                other.unlink()
+                self.log(verdict="PASS", blocker="none", artifact=report, harness=harness)
+                with self.assertRaisesRegex(ValueError, "completion-evidence-verdict-not-pass"):
+                    R.complete_node(route, node, "unit", report, self.jobs, attempt)
+                self.log(artifact=report, harness=harness)
+
+                joined = JOIN.settle_finished_attempt(self.jobs, JOIN.exact_attempt_row(self.jobs, attempt))
+                status, meta = W._rows(self.jobs)[attempt]
+                self.assertTrue(joined["closed"], (joined, DTC.owner_completion_state(self.jobs, status, meta)))
+                self.assertEqual(meta["note"], "completed-marker")
+                self.assertFalse(retained_review_completion.candidate(self.jobs, attempt))
+                outcome_path = path.with_suffix(".outcome.json")
+                self.assertTrue(json.loads(outcome_path.read_text())["terminal_gate_proven"])
+                cycle = artifact_producer.read_cycle_record(self.root, launch_env["AGENT_ARTIFACT_CYCLE_ID"])
+                self.assertEqual(cycle["state"], "sealed")
+                self.assertIn("지적 사항 있음(검토 대상의 통과가 아님)", work_intent.sealed_summary(meta, attempt))
+
+                marker = Path(meta["completion_marker"])
+                report.write_text(body + "\nReplaced after completion.\n")
+                self.assertEqual(DC.gate_currency(route, node, marker, jobs=self.jobs).reason,
+                                 "completion-evidence-verdict-not-pass")
+                report.write_text(body)
+
+                launches = []
+
+                def launch(command, **_kwargs):
+                    launches.append(command)
+                    self.assertEqual(REPLACEMENT._argv_value(command, "--route-evidence"), str(path))
+                    self.assertEqual(REPLACEMENT._argv_value(command, "--continues-attempt-id"), attempt)
+                    with self.jobs.open("a") as handle:
+                        handle.write(self.leg_row(route, path, status="open", harness=harness,
+                                                  attempt_id=REPLACEMENT._argv_value(command, "--attempt-id"), turn="2",
+                                                  continues_attempt_id=attempt, launch_started="1"))
+                    return subprocess.CompletedProcess(command, 0, "check=ok\nchild_spawned=1\n", "")
+
+                with mock.patch.object(W, "default_parent_session_id", return_value="parent"), \
+                     mock.patch.object(W, "require_route_parent"), \
+                     mock.patch.object(W, "join_selected_attempts", return_value={"state": "pending", "children": []}):
+                    code, receipt = W.correct_unit_route(route, path, self.jobs, "Fixed, please check again", run=launch)
+                self.assertEqual((code, receipt.get("turn"), receipt.get("retained")), (0, 2, False), receipt)
+                self.assertEqual(len(launches), 1)
+
+    def test_only_a_report_that_opens_on_a_supported_negative_judgment_is_promoted(self):
         promoted = {
             "changes requested": self.REPORT,
+            "matching FAIL heading": self.REPORT + "\n## Verdict: FAIL\n",
+            "negative verdict with a commit and a note":
+                "# R\n\nFinal verdict: changes needed — head abc1234 (one blocking finding)\n\n- A: bad\n",
+            "Korean negative verdict with a commit": "# R\n\n최종 판정: 고칠 것 있음 — head abc1234\n\n- A: bad\n",
             "changes requested, Korean": "# 검토\n\n최종 판정: 수정 후 병합 — head abc1234\n\n- 빈 목록을 무시한다\n",
             "a held review": "# R\n\nFinal verdict: hold — head abc1234\n\n- A: bad\n",
             # Where there is no repository the review has no head to name; a unit leg's report still counts.
@@ -962,20 +1045,25 @@ class BlockingReviewEndTest(UnitLegBase):
             "an empty report": "",
             "a report that declares a pass": "# Review\n\n## verdict: PASS\n\nNo blocking issues.\n",
             "a report that declares BLOCKED": "# Review\n\n## verdict: BLOCKED\n\nThe diff was not available.\n",
+            "a BLOCKED heading paired with a negative opening":
+                "# R\n\nFinal verdict: changes requested — head abc1234\n\n## Verdict: BLOCKED\n",
             "a report that says mergeable": "# R\n\nFinal verdict: mergeable — head abc1234\n\n- fine\n",
+            "a PASS headline with a head": "# R\n\nFinal verdict: PASS — head abc1234\n\n- fine\n",
+            "suggestions only": "# R\n\nFinal verdict: 🟡 1 suggestion — head abc1234\n",
+            "opposite verdicts without separator spacing":
+                "# R\n\nFinal verdict: changes needed — head abc1234·Final verdict: PASS\n",
+            "review inconclusive": "# R\n\nFinal verdict: inconclusive\n",
+            "review could not run": "# R\n\n최종 판정: 검토하지 못함 — 자료 없음\n",
+            "explicitly blocked at the named head": "# R\n\nFinal verdict: BLOCKED — head abc1234\n",
+            "no verdict beside the named head": "# R\n\nFinal verdict: — head abc1234\n",
             "a verdict of its own tokens only": "# Review\n\nFinal verdict: issues\n\n- A: bad\n",
-            "a heading verdict that the completion gates read as no pass":
-                "# R\n\n## verdict: FAIL\n\nFinal verdict: changes requested — head abc1234\n\n- A: bad\n",
             "a mergeable verdict without a head": "# R\n\nFinal verdict: mergeable\n\n- fine\n",
             "a verdict with a note after it": "# R\n\nFinal verdict: changes requested (2 blocking)\n\n- A: bad\n",
             "a line that is not a verdict": "# R\n\nI think this needs changes requested.\n\n- A: bad\n",
             "two different verdicts on one line":
                 "# R\n\nFinal verdict: mergeable — head abc1234 · 최종 판정: 수정 후 병합 — head abc1234\n\n- A: bad\n",
-            "two negative verdicts on one line":
-                "# R\n\nFinal verdict: changes requested — head abc1234 · 최종 판정: 보류 — head abc1234\n\n- A: bad\n",
-            "two heads on one line":
-                "# R\n\nFinal verdict: changes requested — head abc1234 · 최종 판정: 수정 후 병합 — head def5678\n\n- A\n",
-            "a verdict joined to a note": "# R\n\nFinal verdict: changes requested — head abc1234 · 2 blocking\n\n- A\n",
+            "two different closed verdicts without a head":
+                "# R\n\nFinal verdict: changes requested · 최종 판정: 보류\n\n- A: bad\n",
         }
         for name, text in stays.items():
             with self.subTest(name):
@@ -1016,19 +1104,20 @@ class BlockingReviewEndTest(UnitLegBase):
         table = [
             ("fix·fix (en·ko)", f"{fix} · {fix_ko}", "fix", True),
             ("merge·merge", f"{merge} · {merge_ko}", "merge", False),
-            ("fix·hold (two negatives)", f"{fix} · 최종 판정: 보류 — head {h}", None, False),
+            ("fix·hold (two negatives)", f"{fix} · 최종 판정: 보류 — head {h}", None, True),
             ("fix·merge", f"{fix} · {merge_ko}", None, False),
             ("merge·fix", f"{merge} · {fix_ko}", None, False),
-            ("fix · note", f"{fix} · 2 blocking", None, False),
-            ("fix heads differ", f"{fix} · 최종 판정: 수정 후 병합 — head def5678", None, False),
+            ("fix · note", f"{fix} · 2 blocking", None, True),
+            ("fix heads differ", f"{fix} · 최종 판정: 수정 후 병합 — head def5678", None, True),
+            ("three reviewed heads", f"{fix} / 32de8ca / d4c5ada (details)", None, True),
             ("fix·fix no head", "Final verdict: changes requested · 최종 판정: 수정 후 병합", None, True),
             ("fix·fix one head", f"{fix} · 최종 판정: 수정 후 병합", None, True),
-            ("conditional", f"Final verdict: changes requested if CI fails — head {h}", None, False),
-            ("U+2022 bullet", f"{fix} • {fix_ko}", None, False),
-            ("U+30FB katakana", f"{fix} ・ {fix_ko}", None, False),
-            ("no spaces ·", f"{fix}·{fix_ko}", None, False),
+            ("conditional", f"Final verdict: changes requested if CI fails — head {h}", None, True),
+            ("U+2022 bullet", f"{fix} • {fix_ko}", None, True),
+            ("U+30FB katakana", f"{fix} ・ {fix_ko}", None, True),
+            ("no spaces ·", f"{fix}·{fix_ko}", None, True),
             ("quote >", f"> {fix} · {fix_ko}", None, False),
-            ("backticked whole", f"`{fix} · {fix_ko}`", None, False),
+            ("backticked whole", f"`{fix} · {fix_ko}`", None, True),
             ("each backticked", f"`{fix}` · `{fix_ko}`", None, True),
             ("bold each", f"**{fix}** · **{fix_ko}**", "fix", True),
             ("trailing period each", f"{fix}. · {fix_ko}.", "fix", True),

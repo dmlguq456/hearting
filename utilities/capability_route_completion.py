@@ -86,10 +86,14 @@ def _review_verdict_unread(route, metadata):
     """
     if verdict_pass(metadata) or success_note(metadata):
         return False
-    handoff = inspect_terminal_attempt(
+    handoff = _review_handoff(route, metadata)
+    return not (handoff.get("state") == "valid" and handoff.get("verdict") == "PASS")
+
+
+def _review_handoff(route, metadata):
+    return inspect_terminal_attempt(
         metadata.get("log_file"), worktree=route.get("cwd"), artifact_root_metadata=metadata.get("artifact_root"),
         worker_type="review", artifact_binding=metadata)
-    return not (handoff.get("state") == "valid" and handoff.get("verdict") == "PASS")
 
 
 def _publish_completion_locked(
@@ -110,11 +114,20 @@ def _publish_completion_locked(
 ):
     """Publish marker history, exact-attempt link, and canonical marker under one node lock."""
 
-    from codex_dispatch_terminal import artifact_declared_verdict
+    from codex_dispatch_terminal import _encode_path, _opens_on_negative_verdict, artifact_declared_verdict, is_unit_review_leg
     reviewer = _registered_reviewer(node, attempt_metadata)
     declared = artifact_declared_verdict(Path(evidence), str(attempt_id or "") if reviewer else "")
     if not owner_override and declared in {"FAIL", "BLOCKED"}:
-        raise ValueError("completion-evidence-verdict-not-pass")
+        if not (declared == "FAIL" and attempt_id and is_unit_review_leg(route, node)
+                and str((attempt_metadata or {}).get("registered_worker")).lower() in {"1", "true"}):
+            raise ValueError("completion-evidence-verdict-not-pass")
+        # Replay below verifies the original link against these exact bytes.
+        # A new marker needs the registered FAIL handoff on this report.
+        if not (require_existing_link and _opens_on_negative_verdict(evidence)):
+            handoff = _review_handoff(route, attempt_metadata)
+            if (handoff.get("assessment_verdict") != "FAIL"
+                    or handoff.get("artifact_path_b64") != _encode_path(Path(evidence).resolve())):
+                raise ValueError("completion-evidence-verdict-not-pass")
     if not owner_override and reviewer and declared != "PASS" and _review_verdict_unread(route, attempt_metadata):
         raise ValueError("completion-evidence-verdict-not-pass: " + _UNREAD_REVIEW_VERDICT)
 

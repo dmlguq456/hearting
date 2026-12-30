@@ -66,14 +66,14 @@ def _bound_file(record, root):
 
 def candidate(jobs, attempt_id):
     """Whether keeping this committed success would accept explicit non-PASS evidence."""
-    from codex_dispatch_terminal import artifact_declared_verdict
+    from codex_dispatch_terminal import artifact_declared_verdict, is_bound_unit_review
     rows = _rows(jobs)
     if attempt_id not in rows:
         return False
     fields, meta, _ = rows[attempt_id]
     if fields[1] != "done" or meta.get("note") != "completed-marker" or meta.get("worker_type") != "review":
         return False
-    if not meta.get("completion_marker"):
+    if not meta.get("completion_marker") or is_bound_unit_review(meta):
         return False
     marker, _ = _json(meta["completion_marker"])
     if "retained_review" in marker:
