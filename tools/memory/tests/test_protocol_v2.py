@@ -8,11 +8,13 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 import itertools
 import json
+import random
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from helpers import (
+    EdgeHistory,
     as_mapping,
     canonical_bytes,
     canonical_loads,
@@ -1739,6 +1741,88 @@ class PureFoldTest(unittest.TestCase):
         self.assertEqual(baseline_blocked[delete["op_id"]]["code"], "blocked-concurrency")
         self.assertEqual(baseline_blocked[stale_restore["op_id"]]["code"], "blocked-stale-restore")
         self.assertEqual(field(record_state(baseline, RECORD), "body"), "concurrent live")
+
+
+class AppendedEdgeTest(unittest.TestCase):
+
+    RECORDS = tuple("abcdefghij")
+
+    def author(self, rng):
+        """One random history: edges among a few records, some of them refused or concurrent."""
+        history = EdgeHistory(rng.sample(range(1, 1000), 40))
+        operations = [validate_operation(history.put(rid, rid)) for rid in self.RECORDS]
+        for step in range(rng.randrange(8, 18)):
+            # Now and then the author has not seen the latest operations.
+            known = operations if rng.random() < .97 else operations[:-rng.randrange(1, 3)]
+            history.show(protocol_v2.fold_operations(known))
+            live = sorted(history.states)
+            targets = [rid for rid in live if history.states[rid]["status"] == "active"]
+            action = rng.choices(("supersede", "merge", "put"), (6, 2, 4))[0]
+            if action == "put" or len(live) < 3 or not targets:
+                # Written again, a superseded record can be the source of a second edge or close a cycle.
+                left = [rid for rid in live if rid not in targets]
+                built = history.put(rng.choice(left if left and rng.random() < .7 else self.RECORDS), f"again {step}")
+            elif action == "merge":
+                built = history.merge(*rng.sample(live, rng.choice((2, 3))))
+            else:
+                target = rng.choice(targets)
+                built = history.supersede(rng.choice([rid for rid in live if rid != target]), target)
+            operations.append(validate_operation(built))
+        return operations
+
+    def test_every_append_equals_the_full_fold_and_replays_only_for_a_changed_decision(self):
+        seen = dict.fromkeys(("carried edge", "on a shared record", "beside a refused edge", "replayed edge"), 0)
+        for seed in range(300):
+            rng = random.Random(seed)
+            operations = self.author(rng)
+            done = len(self.RECORDS)
+            prior = protocol_v2.fold_operations(operations[:done])
+            while done < len(operations):
+                batch = operations[done:done + rng.choice((1, 1, 2, 3))]
+                done += len(batch)
+                full = protocol_v2.fold_operations(operations[:done])
+                with self.subTest(seed=seed, operations=done):
+                    self.check(prior, batch, full, seen)
+                prior = full
+        self.assertTrue(all(count >= 100 for count in seen.values()), seen)
+
+    def check(self, prior, batch, full, seen):
+        accepted = prior.classification.operations
+        touched = {item["record_id"] for op in batch for item in op.payload["mutations"]}
+        unsettled = {item["record_id"] for op_id in prior.blocked for item in accepted[op_id].payload["mutations"]}
+        edges = {edge["source"]: edge["target"] for op in batch for edge in protocol_v2._supersession_edges(op)}
+        appended = protocol_v2.append_operations(
+            {op.op_id: op for op in batch},
+            lambda rid: None if rid in unsettled else prior.frontiers.get(rid, ()),
+            lambda op_id: None if op_id in prior.blocked else accepted.get(op_id),
+            prior.supersession_graph,
+        )
+        if appended is None:
+            seen["replayed edge"] += bool(edges)
+            self.assertTrue(touched & unsettled or full.blocked != prior.blocked
+                            or any(len(fold.frontiers[rid]) > 1 for fold in (prior, full) for rid in touched),
+                            "replayed although no earlier decision changed")
+            return
+        heads, added = appended
+        self.assertEqual(added, edges)
+        self.assertEqual(full.blocked, prior.blocked)
+        graph = {**prior.supersession_graph, **added}
+        self.assertEqual(graph, full.supersession_graph)
+        records = {rid: state for rid, state in prior.records.items() if rid not in heads}
+        tombstones = {rid: head for rid, head in prior.tombstones.items() if rid not in heads}
+        for rid, head in heads.items():
+            if protocol_v2._has_tombstone(head, rid):
+                tombstones[rid] = head.op_id
+            else:
+                records[rid] = protocol_v2._state(head, rid)
+        self.assertEqual(full.materialized_digest, protocol_v2.materialized_digest(
+            {**prior.frontiers, **{rid: (head.op_id,) for rid, head in heads.items()}}, records,
+            prior.conflicts, {op_id: item.code for op_id, item in prior.blocked.items()}, tombstones, graph))
+        linked = {*prior.supersession_graph, *prior.supersession_graph.values()}
+        seen["carried edge"] += bool(edges)
+        seen["on a shared record"] += bool(linked & {*edges, *edges.values()})
+        seen["beside a refused edge"] += bool(
+            edges and "blocked-supersession" in {item.code for item in prior.blocked.values()})
 
 
 if __name__ == "__main__":

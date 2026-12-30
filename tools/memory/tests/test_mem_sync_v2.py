@@ -22,7 +22,7 @@ import unittest
 from unittest import mock
 
 from helpers import (
-    MEMORY_DIR, canonical_bytes, commit_bare_tree, git, init_bare, load_module,
+    EdgeHistory, MEMORY_DIR, canonical_bytes, commit_bare_tree, git, init_bare, load_module,
     make_operation, operation_path, payload, record_post_state,
 )
 
@@ -1341,6 +1341,11 @@ assert calls[0] >= 2, calls
         self.assertEqual(sum("exchange-fold-audit: full replay repaired" in line
                              for line in output.splitlines()), 1)
         self.assertEqual(self._counted_exchange("a")["folds"], 0)
+        self.assertIn("exchange-fold-audit", self._mem("a", "doctor", remote=True).stdout)
+        with contextlib.closing(sqlite3.connect(self.stores["a"] / "memory.db")) as con, con:
+            con.execute("UPDATE sync_fold_checkpoint SET audited_at=0")
+        self.assertEqual(self._counted_exchange("a")["result"], [True, None])
+        self.assertNotIn("exchange-fold-audit", self._mem("a", "doctor", remote=True).stdout)
 
     def test_daily_replay_checks_an_old_body_without_touching_its_record(self):
         self._add_lessons("a", "body to verify")
@@ -1799,10 +1804,10 @@ class MemFoldCarryTest(unittest.TestCase):
         return make_operation(replica_id=self.replicas[replica], counter=counter,
                               record_id=rid, body=body, parents=heads, frontier=heads, **kwargs)
 
-    def batch(self, operations):
+    def batch(self, operations, **kwargs):
         snapshot = SimpleNamespace(operations={item["op_id"]: item for item in operations},
                                    tip="1" * 40)
-        return self.mem._ingest_and_fold_snapshot(snapshot, REF)
+        return self.mem._ingest_and_fold_snapshot(snapshot, REF, **kwargs)
 
     def state(self, con):
         queries = (
@@ -1928,7 +1933,7 @@ class MemFoldCarryTest(unittest.TestCase):
         self.assertFalse(self.compare_round("version", seen, [alternative]))
         self.assertTrue(self.compare_round("version", seen, [independent]))
 
-    def test_restore_and_overlapping_supersession_replay(self):
+    def test_restore_replays_beside_chained_edges(self):
         first, second, third = (
             self.operation(0, index, rid, rid)
             for index, rid in enumerate(("first", "second", "third"), 1)
@@ -1966,8 +1971,62 @@ class MemFoldCarryTest(unittest.TestCase):
         })
         seen = []
         for batch, fast in (([first, second, third], False), ([first_edge], True),
-                            ([second_edge], False), ([deleted], True), ([restored], False)):
+                            ([second_edge], True), ([deleted], True), ([restored], False)):
             self.assertEqual(self.compare_round("edges", seen, batch), fast)
+
+    def compare_edges(self, name, counters, *steps):
+        history, seen = EdgeHistory(counters), []
+        self.compare_round(name, seen, [history.put(rid, rid) for rid in "abcd"])
+        for number, (fast, action, *records) in enumerate(steps):
+            with self.subTest(name=name, step=number):
+                self.assertEqual(self.compare_round(name, seen, [getattr(history, action)(*records)]), fast)
+
+    def test_an_edge_that_only_adds_to_the_graph_is_carried(self):
+        self.compare_edges("two sources", range(1, 99), (True, "supersede", "a", "b"), (True, "supersede", "c", "b"))
+        self.compare_edges("chain", range(1, 99), (True, "supersede", "a", "b"), (True, "supersede", "b", "d"))
+        self.compare_edges("onto a source", range(1, 99), (True, "supersede", "b", "d"),
+                           (True, "put", "b", "active again"), (True, "supersede", "c", "b"))
+        self.compare_edges("merged", range(1, 99), (True, "merge", "b", "a"), (True, "merge", "b", "c"),
+                           (True, "merge", "d", "b"))
+
+    def test_a_second_edge_from_a_source_and_a_cycle_replay(self):
+        # The later edge is judged first or last, depending on its counter.
+        for order, counters in (("later first", range(1, 99)), ("later last", range(99, 1, -1))):
+            for shape, edge in (("same source", ("a", "c")), ("cycle", ("b", "a"))):
+                rest = "d" if shape == "same source" else "c"
+                self.compare_edges(f"{shape} {order}", counters, (True, "supersede", "a", "b"),
+                                   (True, "put", "a", "active again"), (False, "supersede", *edge),
+                                   # One edge is refused now. Clean records carry on beside it.
+                                   (True, "put", rest, "still clean"), (True, "put", "e", "new"),
+                                   (True, "supersede", "e", rest), (False, "put", "a", "touches the refused edge"))
+
+    def test_the_daily_replay_reports_wrong_saved_digests_and_a_clean_one_ends_the_report(self):
+        counters = iter(range(1, 99))
+
+        def audit(damage="", waiting=True):
+            incoming = [self.operation(0, number, f"record-{number}", "body")
+                        for number in ([next(counters)] if waiting else [])]
+            seen.extend(incoming)
+            with contextlib.closing(self.mem.get_con()) as con, con:
+                con.execute("UPDATE sync_fold_checkpoint SET audited_at=0" + damage)
+            self.batch(incoming, audit=True)
+            folded = self.protocol.fold_operations(seen)
+            with contextlib.closing(self.mem.get_con()) as con:
+                saved = self.mem.sync_v2.fold_checkpoint(con)
+            self.assertEqual((saved.accepted_set_digest, saved.materialized_digest),
+                             (folded.accepted_set_digest, folded.materialized_digest))
+            self.assertGreater(saved.audited_at, 0)
+            return saved.repaired_at is not None
+
+        seen = [self.operation(0, next(counters), "first", "body")]
+        with self.store("digests"):
+            self.batch(seen)
+            for waiting in (False, True):
+                self.assertFalse(audit(waiting=waiting))
+                for column in ("materialized_digest", "accepted_set_digest"):
+                    with self.subTest(column=column, waiting=waiting):
+                        self.assertTrue(audit(f",{column}='{'0' * 64}'", waiting))
+                        self.assertFalse(audit(waiting=waiting))
 
 
 if __name__ == "__main__":

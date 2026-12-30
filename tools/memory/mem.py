@@ -10183,10 +10183,11 @@ def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
                                    if rid not in touched for head in row[1].split()}
                 frontier_drift = ({pair for pair in actual_heads if pair[0] not in touched}
                                   != projected_heads) if carried else False
-                # A divergent addition can change old decisions. Compare the
-                # previous prefix itself when its extension could not be proven.
-                prefix = (_sync_envelopes(con, checked, folded_only=True)
-                          if carried is None and count != checkpoint.object_count else None)
+                # What was saved speaks for the operations folded so far, not for
+                # the ones still waiting: compare it with those alone.
+                folded = ({op_id for (op_id,) in con.execute(
+                    "SELECT op_id FROM sync_objects WHERE fold_blobs IS NOT NULL")}
+                    if count != checkpoint.object_count else None)
         finally:
             con.close()
         full = carried is None or verify
@@ -10199,7 +10200,9 @@ def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
             protocol_v2.extend_project_aliases(aliases, operations)
             repaired_at = checkpoint.repaired_at if checkpoint else None
             if verify:
-                expected = protocol_v2.fold_operations(prefix) if prefix is not None else result
+                saved = result if folded is None else protocol_v2.fold_operations(
+                    [op for op_id, op in operations.items() if op_id in folded])
+                expected = result if carried else saved
                 prior = carried.checkpoint if carried else checkpoint
                 expected_aliases = aliases
                 if expected is not result:
@@ -10207,13 +10210,18 @@ def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
                     protocol_v2.extend_project_aliases(expected_aliases, expected.classification.operations)
                 if carried:
                     audited_rows.update(carried.rows)
-                if (frontier_drift or (carried is None and prefix is None and checkpoint.dependencies_complete)
-                        or prior.aliases != json.dumps(expected_aliases, sort_keys=True)
-                        or prior.object_count != len(expected.classification.operations)
-                        or prior.accepted_set_digest != expected.accepted_set_digest
-                        or prior.materialized_digest != expected.materialized_digest
-                        or audited_rows != (rows if expected is result else _full_fold_rows(expected))):
-                    repaired_at = now
+                drifted = (
+                    frontier_drift
+                    or (carried is None and folded is None and checkpoint.dependencies_complete)
+                    or checkpoint.accepted_set_digest != saved.accepted_set_digest
+                    or checkpoint.materialized_digest != saved.materialized_digest
+                    or prior.aliases != json.dumps(expected_aliases, sort_keys=True)
+                    or prior.object_count != len(expected.classification.operations)
+                    or prior.accepted_set_digest != expected.accepted_set_digest
+                    or prior.materialized_digest != expected.materialized_digest
+                    or audited_rows != (rows if expected is result else _full_fold_rows(expected))
+                )
+                repaired_at = now if drifted else None
             after = sync_v2.FoldCheckpoint(
                 len(operations), not (result.deferred or result.quarantined),
                 json.dumps(aliases, sort_keys=True), result.accepted_set_digest,

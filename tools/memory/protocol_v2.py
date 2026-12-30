@@ -1566,7 +1566,7 @@ def append_operations(
     latest: dict[str, ValidatedOperation] = {}
     edges_added: dict[str, str] = {}
     parents = dict(operations)
-    graph_nodes = set(graph) | set(graph.values())
+    grown = dict(graph)
     budget = _WorkBudget()
     for op_id in _ancestry(operations, budget).order:
         op = operations[op_id]
@@ -1611,14 +1611,14 @@ def append_operations(
             return None
         edges = _supersession_edges(op)
         if edges:
-            endpoints = {edge[key] for edge in edges for key in ("source", "target")}
-            if graph_nodes & endpoints:
-                return None
-            trial = _extend_supersession(edges, {}, lambda rid: observed[rid][0])
+            # If the grown graph has one edge per source and no cycle, so does each
+            # part of it: accepted edges stay accepted wherever this one sorts, and
+            # an edge refused for its source or a cycle stays refused.
+            trial = _extend_supersession(edges, grown, lambda rid: observed[rid][0])
             if trial is None:
                 return None
-            graph_nodes.update(endpoints)
-            edges_added.update(trial)
+            grown = trial
+            edges_added.update((edge["source"], edge["target"]) for edge in edges)
         latest.update(dict.fromkeys(observed, op))
     return latest, edges_added
 
