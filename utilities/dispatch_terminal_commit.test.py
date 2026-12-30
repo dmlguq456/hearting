@@ -1113,7 +1113,7 @@ class _TerminalCommitFixture(unittest.TestCase):
         return T._commit_state_path(self.request()).parent
 
     def patch_settle(self, *, producer=False):
-        proof = T.TerminalProof("proved")
+        proof = T.TerminalProof("proved", gates=self.gates)
         topology = mock.patch.object(T, "producer_lifecycle_applies", return_value=producer)
         authority = mock.patch.object(T, "prove_terminal_authority", return_value=proof)
         route_mod = patch_split(T, "_route_module")
@@ -1139,7 +1139,7 @@ class TerminalCommitHappyPathTest(_TerminalCommitFixture):
     def test_canonical_terminal_route_closes_finalizes_and_seals_without_owner_turn(self):
         calls = []
         services, calls = self.services(calls)
-        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
              mock.patch.object(T, "producer_lifecycle_applies", return_value=False), \
              patch_split(T, "_route_module") as route_module:
             route_module.return_value.terminal_gate_observation.return_value = self.gates
@@ -1231,7 +1231,7 @@ class CrashReplayMatrixTest(_TerminalCommitFixture):
                                                     crash_after=checkpoint)
                 owner = owner_route_binding.OwnerRouteBinding(
                     str(self.route_file), self.route["route_id"], self.route["route_hash"])
-                with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+                with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
                      mock.patch.object(T, "validate_owner_route", return_value=owner), \
                      mock.patch.object(T, "producer_lifecycle_applies", return_value=False), \
                      patch_split(T, "_route_module") as route_module:
@@ -1261,7 +1261,7 @@ class ForwardRecoveryTest(_TerminalCommitFixture):
         services, calls = self.services(calls, flaky_finalize)
         owner = owner_route_binding.OwnerRouteBinding(
             str(self.route_file), self.route["route_id"], self.route["route_hash"])
-        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
              mock.patch.object(T, "validate_owner_route", return_value=owner), \
              mock.patch.object(T, "producer_lifecycle_applies", return_value=False), \
              patch_split(T, "_route_module") as route_module:
@@ -1325,7 +1325,7 @@ class ForwardRecoveryIdentityMismatchTest(_TerminalCommitFixture):
     def test_marker_set_drift_after_claim_is_a_transaction_conflict_not_a_silent_pass(self):
         owner = owner_route_binding.OwnerRouteBinding(
             str(self.route_file), self.route["route_id"], self.route["route_hash"])
-        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
              mock.patch.object(T, "validate_owner_route", return_value=owner), \
              mock.patch.object(T, "producer_lifecycle_applies", return_value=False), \
              patch_split(T, "_route_module") as route_module:
@@ -1373,7 +1373,7 @@ class EnvelopeReplayReverificationTest(_TerminalCommitFixture):
     def _seal_once(self):
         owner = owner_route_binding.OwnerRouteBinding(
             str(self.route_file), self.route["route_id"], self.route["route_hash"])
-        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
              mock.patch.object(T, "validate_owner_route", return_value=owner), \
              mock.patch.object(T, "producer_lifecycle_applies", return_value=False), \
              patch_split(T, "_route_module") as route_module:
@@ -1389,7 +1389,7 @@ class EnvelopeReplayReverificationTest(_TerminalCommitFixture):
 
     def test_unchanged_primary_replays_completed(self):
         owner = self._seal_once()
-        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
              mock.patch.object(T, "validate_owner_route", return_value=owner), \
              mock.patch.object(T, "producer_lifecycle_applies", return_value=False), \
              patch_split(T, "_route_module") as route_module:
@@ -1398,7 +1398,7 @@ class EnvelopeReplayReverificationTest(_TerminalCommitFixture):
         self.assertEqual(second.result, "completed")
 
     def _replay(self, owner):
-        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
              mock.patch.object(T, "validate_owner_route", return_value=owner), \
              mock.patch.object(T, "producer_lifecycle_applies", return_value=False), \
              patch_split(T, "_route_module") as route_module:
@@ -1537,7 +1537,7 @@ class LauncherPreparedCycleBindingTest(_TerminalCommitFixture):
             str(self.route_file), self.route["route_id"], self.route["route_hash"])
 
     def _settle(self, services):
-        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
              mock.patch.object(T, "validate_owner_route", return_value=self.owner), \
              mock.patch.object(T, "producer_lifecycle_applies", return_value=True), \
              patch_split(T, "_route_module") as route_module:
@@ -3018,6 +3018,195 @@ class CodeRouteSpecPublicationIntegrationTest(unittest.TestCase):
         self.assertEqual(route["capability"], "autopilot-code")
 
 
+class ReviewedWorktreeSettlementTest(unittest.TestCase):
+    """One settlement of an owner whose source review is bound to its worktree: the tree is read in full
+    once, and a change made before the claim is still seen at the claim."""
+
+    def setUp(self):
+        import review_source_subject
+        from dispatch_completion_join import exact_attempt_row
+        self.subject = review_source_subject
+        fixture = self.fixture = PRODUCER_FIXTURE.TerminalTransactionIntegrationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.activate()
+        module, producer = PRODUCER_FIXTURE.R, PRODUCER_FIXTURE.P
+        self.worktree = Path(fixture._tmp.name) / "reviewed-source"
+        self.worktree.mkdir()
+        for args in (("init", "-q"), ("config", "user.email", "fixture@example.com"), ("config", "user.name", "Fixture")):
+            subprocess.run(["git", "-C", str(self.worktree), *args], check=True)
+        (self.worktree / "engine.py").write_text("value = 'reviewed'\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.worktree), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.worktree), "commit", "-qm", "reviewed source"], check=True)
+        nested = PRODUCER_FIXTURE.nested("claude", "codex")
+        nested["checked_worktree"] = str(self.worktree)
+        self.route = module.compose_route(
+            capability="autopilot-code", capability_mode="dev", shape="solo", graph=None, slug="reviewed-settlement",
+            cwd=self.worktree, artifact_root=fixture.root, intensity="standard", signals=["shared-contract"],
+            frameless=True, unassigned=True, registered_headless_evidence=PRODUCER_FIXTURE.registered_headless(),
+            dispatch_evidence={"tuples": [nested]})
+        route_file = Path(PRODUCER_FIXTURE.L.admit_runtime_route(fixture.root, self.route).route_file)
+        self.jobs, self.owner = Path(fixture._tmp.name) / "jobs.log", "att-reviewed-owner"
+        environment = mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(self.jobs),
+                                                   "AGENT_ARTIFACT_ROOT": str(fixture.root)})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+        def row(slug, metadata):
+            return (f"2026-09-08T00:00:00Z\topen\t{self.worktree}\t{self.worktree}\t{slug}\t"
+                    + ",".join(f"{key}={value}" for key, value in metadata.items()) + "\n")
+
+        identity = {"route_id": self.route["route_id"], "route_hash": self.route["route_hash"]}
+        log = self.jobs.parent / "owner.jsonl"
+        owner_row = row("owner", {
+            "attempt_schema_version": "2", "attempt_id": self.owner, "worker_type": "owner", "unit": "_kernel/owner",
+            "dispatch_depth": "1", "registered_worker": "1", "harness": "claude", "log_file": log,
+            "workflow_completion": "runtime-v1", "owner_route_file": route_file,
+            **{f"owner_{key}": value for key, value in identity.items()}})
+        self.jobs.write_text(owner_row)
+        cycle = producer.begin(fixture.root, route_file=route_file, capability="autopilot-code",
+                               intensity="standard", jobs=self.jobs, owner_attempt_id=self.owner)
+        review = next(node for node in self.route["nodes"] if node["id"] == "impl-review")
+        verdict = fixture.write_output(cycle, rel="_internal/dev_reviews/review.md", data=b"reviewed; no findings\n")
+        report = fixture.write_output(cycle, rel="plans/fixture/final_report.md", data=b"verified fixture report\n")
+        attempt = "att-source-review"
+        self.jobs.write_text(owner_row + row("impl-review", {
+            "attempt_schema_version": "2", "attempt_id": attempt, "parent_attempt_id": self.owner,
+            "worker_type": "review", "unit": review["unit"], "dispatch_depth": "2", "transport": "headless",
+            "execution_surface": "registered-headless", "registered_worker": "1",
+            "fallback_hop": "same-harness-headless", "harness": "codex", **identity, "route_node": review["id"],
+            "failure_class": "pass", "launch_outcome": "reaped-before-publish",
+            **review_source_subject.seal_attempt(self.jobs, self.route, review, attempt)}))
+        module.complete_node(self.route, review, review["id"], verdict, attempt_id=attempt, jobs=self.jobs)
+        text = f"artifact: {report}\nverdict: PASS\nblocker: none"
+        log.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text}) + "\n")
+        fixture._closed_owner(self.jobs, self.owner)
+        self.meta = exact_attempt_row(self.jobs, self.owner).metadata
+
+    def settle(self, at_claim=lambda: None, at_proof=lambda: None, entry=None):
+        """One settlement as the runtime runs it. ``at_claim`` runs once the first registry lock of the
+        terminal claim is held, ``at_proof`` as the proof inside that lock starts. Returns the full reads."""
+        from dispatch_completion_join import materialize_after_terminal_close
+        entry = entry or (lambda: materialize_after_terminal_close(self.jobs, self.owner))
+        read, lock, prove = self.subject._read_regular, T._jobs_lock, T.prove_terminal_authority
+        reads, claims, locked = [], [], []
+
+        @contextlib.contextmanager
+        def claim_lock(jobs):
+            with lock(jobs) as held:
+                if not claims:
+                    claims.append(1)
+                    at_claim()
+                locked.append(1)
+                try:
+                    yield held
+                finally:
+                    locked.pop()
+
+        def proof(request):
+            if locked:
+                at_proof()
+            return prove(request)
+
+        def counted(path):
+            if path == self.worktree / "engine.py":
+                reads.append(path)
+            return read(path)
+
+        with mock.patch.object(self.subject, "_read_regular", side_effect=counted), \
+                patch_split(T, "_jobs_lock", side_effect=claim_lock), \
+                mock.patch.object(T, "prove_terminal_authority", side_effect=proof):
+            entry()
+        self.claims = len(claims)
+        return len(reads)
+
+    def state(self):
+        return T.owner_completion_state(self.jobs, "done", self.meta).state
+
+    def test_one_settlement_reads_the_reviewed_worktree_in_full_once(self):
+        reads = self.settle()
+        self.assertEqual((self.state(), self.claims, reads), ("complete", 1, 1))
+
+    def test_a_delivery_recovery_reads_the_reviewed_worktree_in_full_once(self):
+        from dispatch_completion_join import ensure_completion_record
+        made = []
+        reads = self.settle(entry=lambda: made.append(ensure_completion_record(self.jobs, self.owner, {}, now=0.0)))
+        self.assertEqual((made[0].reason, self.state(), reads), ("created", "complete", 1))
+
+    def test_the_finish_command_reads_the_reviewed_worktree_in_full_once(self):
+        import io
+        import runpy
+        command = [T.__file__, "finish", "--jobs", str(self.jobs), "--attempt", self.owner]
+        printed, read, reads = io.StringIO(), self.subject._read_regular, []
+
+        def counted(path):
+            reads.append(path.name)
+            return read(path)
+
+        with mock.patch.object(sys, "argv", command), contextlib.redirect_stdout(printed), \
+                mock.patch.object(self.subject, "_read_regular", side_effect=counted), \
+                self.assertRaises(SystemExit) as ended:
+            runpy.run_path(T.__file__, run_name="__main__")
+        self.assertEqual((ended.exception.code, json.loads(printed.getvalue())["result"]), (0, "completed"))
+        self.assertEqual((self.state(), reads.count("engine.py")), ("complete", 1))
+
+    def test_a_file_changed_before_the_claim_is_seen_by_the_proof_inside_the_lock(self):
+        engine = self.worktree / "engine.py"
+        edit = (lambda: engine.write_text("value = 'edited'\n", encoding="utf-8"),
+                lambda: engine.write_text("value = 'reviewed'\n", encoding="utf-8"))
+        add = (lambda: (self.worktree / "late.py").write_text("late = 1\n", encoding="utf-8"),
+               lambda: (self.worktree / "late.py").unlink())
+        for moment in ("at_claim", "at_proof"):
+            for change, undo in (edit, add):
+                with self.subTest(moment=moment, change=change):
+                    reads = self.settle(**{moment: change})
+                    self.assertEqual((self.state(), self.claims), ("pending", 1))
+                    self.assertIsNone(T.dispatch_contract.terminal_claim_observation(
+                        self.jobs, self.route["route_id"], self.owner), "a changed source is never claimed")
+                    self.assertEqual(reads, 2, "the changed tree is read in full again")
+                undo()
+        self.settle()
+        self.assertEqual(self.state(), "complete")
+
+    def test_a_marker_the_resource_reconcile_changed_is_seen_before_the_claim(self):
+        from dispatch_resource_wait import supervisor
+        marker = ROUTE.completion_dir(self.route["route_id"], jobs=self.jobs) / "impl-review.json"
+        saved = marker.read_bytes()
+        with mock.patch.object(supervisor(), "reconcile_resource_artifacts",
+                               side_effect=lambda *args, **kwargs: marker.unlink()):
+            self.settle()
+        self.assertEqual((self.state(), self.claims), ("pending", 0))
+        marker.write_bytes(saved)
+        self.settle()
+        self.assertEqual(self.state(), "complete")
+
+    def test_one_settlement_holds_a_passing_gate_until_the_claim_and_never_a_refusal(self):
+        marker = ROUTE.completion_dir(self.route["route_id"], jobs=self.jobs) / "impl-review.json"
+        saved = marker.read_bytes()
+
+        def passed():
+            return ROUTE.terminal_gate_observation(self.route, jobs=self.jobs, exact_terminal=True)["one-shot"]["passed"]
+
+        with T.settlement_reads():
+            marker.unlink()
+            self.assertFalse(passed())
+            marker.write_bytes(saved)
+            self.assertTrue(passed())
+            marker.unlink()
+            self.assertTrue(passed())
+            self.subject.confirm_sources_again()
+            self.assertFalse(passed())
+        marker.write_bytes(saved)
+        self.assertTrue(passed())
+
+    def test_every_look_outside_a_settlement_reads_the_worktree_anew(self):
+        review = next(node for node in self.route["nodes"] if node["id"] == "impl-review")
+        with mock.patch.object(self.subject, "_read_regular", wraps=self.subject._read_regular) as read:
+            for looks in (1, 2):
+                self.subject.observe(self.route, review)
+                self.assertEqual(sum(call.args[0].name == "engine.py" for call in read.call_args_list), looks)
+
+
 class OwnerFinishPrimaryRegressionTest(_TerminalCommitFixture):
     def test_request_carries_optional_owner_handoff_primary(self):
         request = self.request()
@@ -3030,7 +3219,7 @@ class OwnerFinishPrimaryRegressionTest(_TerminalCommitFixture):
         request = T.TerminalCommitRequest(self.route_file, "att-a3fixture", self.jobs,
                                           self.root, {"primary": str(owner_report)})
         services, _ = self.services()
-        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
              mock.patch.object(T, "producer_lifecycle_applies", return_value=False), \
              patch_split(T, "_route_module") as route_module:
             route_module.return_value.terminal_gate_observation.return_value = self.gates
@@ -3045,7 +3234,7 @@ class OwnerFinishPrimaryRegressionTest(_TerminalCommitFixture):
         request = T.TerminalCommitRequest(self.route_file, "att-a3fixture", self.jobs,
                                           self.root, {"primary": str(foreign)})
         services, _ = self.services()
-        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
              mock.patch.object(T, "producer_lifecycle_applies", return_value=False), \
              patch_split(T, "_route_module") as route_module:
             route_module.return_value.terminal_gate_observation.return_value = self.gates

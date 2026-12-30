@@ -3759,6 +3759,23 @@ LATE_END_SECONDS = 7 * 24 * 3600
 END_TOLD = ".observation-watch.lock"
 # A quiet run's session is asked about at most this often (one ssh probe).
 QUIET_PROBE_SECONDS = 3600
+# A GPU run launched without an output folder is looked at this often until it holds a curve file open.
+CURVE_LOOK_SECONDS = 600
+_OPEN_CURVES = r'''import os, sys
+mark, found = ("HEARTING_COMPUTE_RUN_ID=" + sys.argv[1]).encode(), set()
+for name in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        with open("/proc/%s/environ" % name, "rb") as raw:
+            if mark not in raw.read().split(b"\0"):
+                continue
+        for fd in os.listdir("/proc/%s/fd" % name):
+            folder, _, file = os.readlink("/proc/%s/fd/%s" % (name, fd)).rpartition("/")
+            if ".tfevents." in file and folder.endswith("/tensorboard"):
+                found.add(folder[:-len("/tensorboard")])
+    except OSError:
+        pass
+sys.stdout.write("".join(folder + "\n" for folder in sorted(found)))
+'''
 
 
 def _run_last_activity(run_dir, exclude=frozenset()):
@@ -3824,6 +3841,30 @@ def _run_session_alive(run_dir):
         return _tmux_session_alive(host, meta.get("run_id") or Path(run_dir).name,
                                    transport=meta.get("tmux_transport", _LEGACY_TMUX_TRANSPORT))
     except Exception:  # noqa: BLE001 -- an unreadable answer keeps the watch
+        return None
+
+
+def _open_curve_folder(meta):
+    """The one folder in whose `tensorboard/` this run's own processes hold an event file open, for a GPU run
+    that names no output folder in any other way; else None.
+
+    A process belongs to the run by the run ID its launch put in the environment, so nothing is guessed
+    from names or times. It is the path on the run's host, as `--output-dir` would have declared it."""
+    try:
+        import resource_progress
+        provenance = meta.get("provenance") or {}
+        resource = provenance.get("resource") or {}
+        if not meta.get("gpus") or meta.get("output_dir") or resource.get("output_dir") \
+                or resource_progress.discover_output_binding({
+                    **meta, "observation": resource.get("observation"), "node": resource.get("node"),
+                    "route": (provenance.get("route") or {}).get("route_file")})[0]:
+            return None
+        (_name, host), = _select(load_config(), [meta["host"]])
+        done = remote(host, "python3 -c %s %s" % (shlex.quote(_OPEN_CURVES), shlex.quote(meta["run_id"])),
+                      timeout=PROBE_TIMEOUT)
+        folders = done.stdout.split("\n")[:-1] if done.returncode == 0 else []
+        return folders[0] if len(folders) == 1 else None
+    except Exception:  # noqa: BLE001 -- observation must never change run completion
         return None
 
 
@@ -4159,6 +4200,7 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
     watched = False
     next_session_probe = 0.0
     next_host_look = 0.0
+    curves, next_curve_look = None, 0.0
     while True:
         if not run_dir.is_dir():
             return 0
@@ -4188,6 +4230,10 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
                 return 0
         try:
             meta_live = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+            if not curves and observed_at >= next_curve_look:
+                next_curve_look = observed_at + CURVE_LOOK_SECONDS
+                curves = _open_curve_folder(meta_live)
+            meta_live["output_dir"] = meta_live.get("output_dir") or curves
             last_observation = _observe_compute_experiment(meta_live, run_dir, observed_at) or last_observation
         except (OSError, ValueError, TypeError):
             pass
@@ -4198,7 +4244,7 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
             ended = min(now(), exit_path.stat().st_mtime)
             now = lambda: ended
     try:
-        return _report_run_end(run_dir, code, last_observation, now)
+        return _report_run_end(run_dir, code, last_observation, now, curves)
     finally:
         # The end is known now; a reconnect has nothing late left to report.
         with contextlib.suppress(OSError):
@@ -4242,7 +4288,7 @@ def _run_end_text(experiment, run_id, host, code, stop, provenance, route, final
                 + f"; read it with: compute-hosts tail {run_id}")
 
 
-def _report_run_end(run_dir, code, last_observation, now):
+def _report_run_end(run_dir, code, last_observation, now, curves=None):
     try:
         meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -4250,7 +4296,8 @@ def _report_run_end(run_dir, code, last_observation, now):
     if ((meta.get("provenance") or {}).get("resource") is not None):
         with contextlib.suppress(OSError, ValueError, TypeError):
             _record_compute_outputs(run_dir, meta)
-    final_observation = _observe_compute_experiment(meta, run_dir, now(), final=True) \
+    final_observation = _observe_compute_experiment({**meta, "output_dir": meta.get("output_dir") or curves},
+                                                    run_dir, now(), final=True) \
         or last_observation
     provenance = meta.get("provenance") or {}
     route = provenance.get("route") or {}
@@ -5193,7 +5240,7 @@ def build_parser():
     p_run.add_argument("--gpus", help="value for CUDA_VISIBLE_DEVICES")
     p_run.add_argument("--share", action="store_true", help="Allow intentional GPU sharing")
     p_run.add_argument("--name", help="label appended to the run id")
-    p_run.add_argument("--output-dir", help="folder on that host where the run's curves or progress file appear")
+    p_run.add_argument("--output-dir", help="folder on that host where the run's curves or progress file appear (without it, a GPU run is looked up by the tensorboard file it holds open)")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("command", nargs="*")

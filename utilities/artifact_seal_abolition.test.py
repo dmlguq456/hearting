@@ -875,7 +875,7 @@ class A2EnvelopeReplayTest(TERM._TerminalCommitFixture):
     def seal_once(self):
         owner = TERM.owner_route_binding.OwnerRouteBinding(
             str(self.route_file), self.route["route_id"], self.route["route_hash"])
-        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
              mock.patch.object(T, "validate_owner_route", return_value=owner), \
              mock.patch.object(T, "producer_lifecycle_applies", return_value=False), \
              patch_split(T, "_route_module") as route_module:
@@ -887,7 +887,7 @@ class A2EnvelopeReplayTest(TERM._TerminalCommitFixture):
         return owner
 
     def replay(self, owner):
-        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved")), \
+        with mock.patch.object(T, "prove_terminal_authority", return_value=T.TerminalProof("proved", gates=self.gates)), \
              mock.patch.object(T, "validate_owner_route", return_value=owner), \
              mock.patch.object(T, "producer_lifecycle_applies", return_value=False), \
              patch_split(T, "_route_module") as route_module:
