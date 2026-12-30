@@ -2783,6 +2783,12 @@ class ObligationStoreTest(unittest.TestCase):
 
     def test_absent_answer_recipient_does_not_starve_live_notice_and_only_settles_past_grace(self):
         """The absent group yields to the live group during and after the delivery window."""
+        self._check_absent_recipient("answer")
+
+    def test_absent_notice_recipient_does_not_starve_live_notice_and_settles_as_an_answer_does(self):
+        self._check_absent_recipient("notice")
+
+    def _check_absent_recipient(self, kind):
         import peer_address
         import peer_steward_native
         import session_notice
@@ -2790,13 +2796,15 @@ class ObligationStoreTest(unittest.TestCase):
         import human_wait_state as waits
 
         cases = ((29, "ended", "self", "pending", "recipient-unavailable"),
-                 (31, "ended", "self", "complete", "recipient-session-ended-answer-preserved"),
+                 (31, "ended", "self", "complete", "recipient-session-ended-" + kind + "-preserved"),
                  (31, "unknown", "self", "pending", "recipient-unavailable"),
                  (31, "ended", "successor", "pending", "recipient-unavailable"),
-                 (31, "ended", "unresolved", "pending", "recipient-lineage-unavailable"))
+                 # Who holds an answer is asked of the seat itself, so an unread seat leaves it unknown.
+                 (31, "ended", "unresolved", "pending",
+                  "recipient-lineage-unavailable" if kind == "answer" else "recipient-unavailable"))
         for age, lifetime, disposition, state, reason in cases:
             with self.subTest(age=age, lifetime=lifetime, disposition=disposition):
-                case_root = self.root / f"answer-gone-{age}-{lifetime}-{disposition}"
+                case_root = self.root / f"{kind}-gone-{age}-{lifetime}-{disposition}"
                 case_root.mkdir()
                 jobs = case_root / "jobs.log"
                 jobs.touch()
@@ -2842,7 +2850,10 @@ class ObligationStoreTest(unittest.TestCase):
                     retain("sid-a-gone", session_notice.validate({
                         "schema_version": 1, "kind": "notice", "key": "question-answer:req-gone",
                         "subject": "Question answer", "text": "private-answer",
-                        "required_action": "read-question-answer", "answer_binding": binding}))
+                        "required_action": "read-question-answer", "answer_binding": binding}
+                        if kind == "answer" else {
+                        "schema_version": 1, "kind": "notice", "key": "notice:gone",
+                        "subject": "note", "text": "old", "required_action": "read-notice"}))
                     retain("sid-z-live", session_notice.validate({
                         "schema_version": 1, "kind": "notice", "key": "notice:fresh",
                         "subject": "note", "text": "fresh", "required_action": "read-notice"}))
@@ -2888,7 +2899,8 @@ class ObligationStoreTest(unittest.TestCase):
                     self.assertEqual(answer["state"], state)
                     self.assertEqual(answer["observation"]["reason"], reason)
                     if state == "complete":
-                        self.assertEqual(answer["observation"]["answer_binding"], binding)
+                        self.assertEqual(answer["observation"].get("answer_binding"),
+                                         binding if kind == "answer" else None)
                         self.assertEqual(answer["delivery"], "not-required")
                         self.assertNotIn(answer_id, {duty["id"] for duty in store.list()})
                     # The group behind the gone one is reached in the same pass.

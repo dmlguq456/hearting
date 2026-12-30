@@ -37,6 +37,8 @@ _STEWARD_SPEC = importlib.util.spec_from_file_location(
     "runner_workload_correction_peer_steward", ROOT / "utilities/peer-steward.py")
 peer_steward = importlib.util.module_from_spec(_STEWARD_SPEC)
 _STEWARD_SPEC.loader.exec_module(peer_steward)
+import peer_session_fixture  # noqa: E402
+peer_session_fixture.notices_in_thread(peer_steward)
 peer_message = peer_steward.peer_message
 
 

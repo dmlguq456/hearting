@@ -521,6 +521,20 @@ console.log(JSON.stringify(rows.map(row=>{block.update([row]);return (block.summ
             self.assertIn("•••", said)
             self.assertNotIn("PRIVATE-WORD", said)
 
+    def test_no_window_is_asked_once_the_runner_that_looks_has_ended(self):
+        with self.fresh():
+            self.handed()
+            self.cut()
+            self.ahead += 2 * MINUTE   # nothing more was written: the window is asked whether it rests
+            store = obligations.ObligationStore(self.f.root)
+            for ends_after, look in ((0, "waiting"), (1, "waiting"), (2, "again")):
+                with self.subTest(ends_after=ends_after), \
+                        mock.patch.object(obligations, "_window_rests", return_value=True) as asked:
+                    self.assertEqual(obligations.settle_handed_answer(
+                        store, self.duty(), self.f.record(self.signals["A"]), SID, holder=("claude", SID),
+                        runner_gone=lambda: asked.call_count >= ends_after), look)
+                    self.assertEqual(asked.call_count, ends_after)
+
     def test_the_seat_that_went_on_is_looked_at_before_anything_goes_again(self):
         with self.fresh():
             text = self.handed()

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -83,7 +84,8 @@ class ReleaseTransitionTest(unittest.TestCase):
         # The shared card format is runtime data from the portable contract.
         # Fleet records (session registry, shell attachments) resolve the
         # recipient's native session, as in an installed release.
-        for relative in ("tools/install", "tools/fleet", "core", "capabilities"):
+        for relative in ("tools/install", "tools/fleet", "core", "capabilities",
+                         *("adapters/" + name + "/config" for name in ("claude", "codex", "opencode"))):
             shutil.copytree(ROOT / relative, root / relative,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         (root / "RELEASE_VERSION").write_text(version + "\n", encoding="utf-8")
@@ -100,6 +102,12 @@ def _runner_fixture_start_record():
     if not marker:
         return
     argv = _runner_fixture_sys.argv
+    if "--lock-fd" not in argv:   # the runner's own notice process
+        with open(marker + ".notices", "a", encoding="utf-8") as stream:
+            stream.write(_runner_fixture_json.dumps({
+                "release": _RunnerFixturePath(__file__).resolve().parents[1].name,
+                "pid": _runner_fixture_os.getpid(), "runner": _runner_fixture_os.getppid()}) + "\\n")
+        return
     fd = int(argv[argv.index("--lock-fd") + 1])
     state_root = argv[argv.index("--state-root") + 1]
     info = _runner_fixture_os.fstat(fd)
@@ -156,7 +164,10 @@ def _fixture_resume_message_obligation(duty, store, *, read_context=None):
             boundary = Path(os.environ["RUNNER_FIXTURE_RELEASE"])
             deadline = time.monotonic() + 15
             while not boundary.exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
+                if os.environ.get("RUNNER_FIXTURE_COMPUTE") == "1":
+                    sum(range(3 * 10 ** 7))   # one computation that lets no other thread in
+                else:
+                    time.sleep(0.01)
             if not boundary.exists():
                 raise RuntimeError("fixture-boundary-timeout")
             return
@@ -387,6 +398,30 @@ print(json.dumps(result))
             proc.terminate()
             proc.wait(timeout=5)
 
+    def _notice_processes(self, count, timeout=10):
+        """The first ``count`` notice processes the runner has started, as each one recorded itself."""
+        path = Path(str(self.markers) + ".notices")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rows = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+            if len(rows) >= count:
+                return [json.loads(row) for row in rows[:count]]
+            time.sleep(0.01)
+        self.fail(f"the runner started fewer than {count} notice processes")
+
+    @staticmethod
+    def _alive(pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def _assert_ends(self, pid, timeout=5):
+        deadline = time.monotonic() + timeout
+        while self._alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(self._alive(pid), "a notice process outlived its runner")
+
     def _pending(self, root=None, ref=None):
         environ = self._environment(root or self.b)
         with mock.patch.dict(os.environ, environ, clear=True):
@@ -525,10 +560,17 @@ print(json.dumps(result))
             self.release_boundary.touch()
             self._wait_for(self.b_ready)
             self.assertFalse(self.ack_marker.exists(), "B remains inside its duty until the rollback boundary")
+            old, new = self._notice_processes(2)
+            self.assertEqual([(row["release"], row["runner"]) for row in (old, new)],
+                             [("A", proc.pid), ("B", proc.pid)])
+            self.assertEqual((self._alive(old["pid"]), self._alive(new["pid"])), (False, True),
+                             "one notice process at a time, of the release that runs")
 
             self._point_current(self.a)
             self.b_release_boundary.touch()
             self.assertEqual(proc.wait(timeout=15), 0)
+            self.assertFalse([row for row in self._notice_processes(3) if self._alive(row["pid"])],
+                             "a runner that ends has ended its notice process first")
             records = [json.loads(line) for line in self.markers.read_text().splitlines()]
             self.assertEqual([row["release"] for row in records], ["A", "B", "A"])
             for key in ("pid", "fd", "device", "inode", "state_root"):
@@ -547,6 +589,58 @@ print(json.dumps(result))
                 proc.terminate()
                 proc.wait(timeout=5)
             obligations._RUNNERS.clear()
+
+    def test_the_notice_process_ends_with_a_killed_runner_and_does_not_keep_its_lock(self):
+        import fcntl
+        for number, how in enumerate((signal.SIGKILL, signal.SIGTERM), 1):
+            with self.subTest(signal=how.name):
+                proc = self._start_managed_runner(self.a, self.env)
+                self.addCleanup(self._stop_runner, proc)
+                notices = self._notice_processes(number)[-1]
+                self._wait_for(self.ready)
+                self.assertEqual((notices["runner"], self._alive(notices["pid"])), (proc.pid, True))
+                proc.send_signal(how)
+                proc.wait(timeout=5)
+                with (self.state / "peer-steward" / "obligations"
+                      / obligations.RUNNER_LOCK_NAME).open("r+") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)   # the next runner can start at once
+                self._assert_ends(notices["pid"])
+                self.ready.unlink()
+
+    def test_a_notice_process_that_died_is_started_again_by_the_next_pass(self):
+        proc = self._start_managed_runner(self.a, dict(self.env, RUNNER_FIXTURE_HOLD_DUTY="1"))
+        self.addCleanup(self._stop_runner, proc)
+        first, = self._notice_processes(1)
+        os.kill(first["pid"], signal.SIGKILL)
+        self.release_boundary.touch()
+        second = self._notice_processes(2)[-1]
+        self.assertEqual((second["runner"], self._alive(second["pid"])), (proc.pid, True))
+        self.assertFalse(self._alive(first["pid"]))
+        proc.terminate()
+        proc.wait(timeout=5)
+        self._assert_ends(second["pid"])
+
+    def test_a_notice_is_tried_while_the_runner_does_nothing_but_compute(self):
+        import session_notice
+        proc = self._start_managed_runner(self.a, dict(self.env, RUNNER_FIXTURE_COMPUTE="1"))
+        self.addCleanup(self._stop_runner, proc)
+        self._wait_for(self.ready)
+        store = obligations.ObligationStore(self.state)
+        jobs = self.state / "jobs.log"
+        jobs.touch()
+        made = time.monotonic()
+        self.assertIsNotNone(session_notice.notify(
+            "claude", "sid-not-here", key="while-computing", subject="answer", text="answer",
+            required_action="read-notice", jobs=jobs))
+        duty, = store.list(kinds={"run-notice"})
+        while (not (store.get(duty["id"]).get("observation") or {}).get("reason")
+               and time.monotonic() - made < 10):
+            time.sleep(0.02)
+        self.assertTrue((store.get(duty["id"]).get("observation") or {}).get("reason"),
+                        "nobody tried the notice while the runner was computing")
+        self.assertLess(time.monotonic() - made, 5.0)
+        self.assertFalse(self.release_boundary.exists())
+        self.assertIsNone(proc.poll())
 
     def test_real_claim_and_submission_cross_release_before_exact_ack(self):
         with mock.patch.dict(os.environ, self.env, clear=True):
