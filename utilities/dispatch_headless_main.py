@@ -343,7 +343,7 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
 
 def registry_gates(h, args, action: str, *, agent_home: Path, jobs: Path) -> int | None:
     """Prepare the review output request, bind the stage session, check the completion gate and
-    give the now named attempt its own temp folder (a preview has no attempt and gets none)."""
+    give the named attempt its own temp folder; a preview of that attempt shows the same one."""
     try:
         h.prepare_review_output_request(args)
     except h.ProducerError as exc:
@@ -362,7 +362,7 @@ def registry_gates(h, args, action: str, *, agent_home: Path, jobs: Path) -> int
         reason, code, fields = refusal
         return h.fail(reason, code, **fields)
     args.worker_temp_dir = h.WRAPPER_COMMON.prepare_worker_temp_dir(
-        args.attempt_id, source_root=args.worktree, artifact_root=args.artifact_root)
+        args.command_attempt_id, source_root=args.worktree, artifact_root=args.artifact_root)
     return None
 
 

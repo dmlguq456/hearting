@@ -465,7 +465,7 @@ def launch_environment(wrapper, harness, args, base, artifact_root):
 
 def bind_worker_temp(wrapper, worktree, artifact_root, attempt=ATTEMPT):
     """What the wrappers' shared step after naming the attempt leaves on `args`."""
-    args = SimpleNamespace(worktree=str(worktree), artifact_root=str(artifact_root), attempt_id=attempt,
+    args = SimpleNamespace(worktree=str(worktree), artifact_root=str(artifact_root), command_attempt_id=attempt,
                            route_file=None)
     with mock.patch.multiple(wrapper, prepare_review_output_request=mock.DEFAULT, bind_stage_session=mock.DEFAULT), \
          mock.patch.object(wrapper.route_authority, "completion_gate", return_value=None):
@@ -516,7 +516,7 @@ class LaunchBindingTest(unittest.TestCase):
                     child_env = self.worker_env(wrapper, harness, child)
                 self.assertEqual(child_env["TMPDIR"], str(self.base / CHILD_NAME))
 
-    def test_a_preview_makes_no_folder(self):
+    def test_a_preview_without_an_attempt_makes_no_folder(self):
         self.assertEqual(self.bind(load_wrapper("claude"), None).worker_temp_dir, "")
         self.assertFalse((self.base / ROOT_NAME).exists())
 
