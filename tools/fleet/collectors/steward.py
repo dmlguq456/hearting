@@ -1108,6 +1108,28 @@ class _EndObservation:
         from . import opencode
         return self._once("opencode", opencode.session_visibility)
 
+    def gone(self, harness, session_id):
+        """Whether no process holds the session under a complete reading and no
+        conversation of it is left on this server."""
+        def read():
+            if harness == "claude":
+                census = self.claude()
+                if census is None or not census.unheld(session_id):
+                    return False
+            elif harness in ("codex", "opencode"):
+                seen = self.codex() if harness == "codex" else self.opencode()
+                if (not seen or not seen["complete"]
+                        or session_id in seen["open" if harness == "codex" else "visible"]):
+                    return False
+                if harness == "opencode":
+                    from . import opencode
+                    return opencode.session_absent(session_id)
+            else:
+                return False
+            import recipient_lifetime
+            return recipient_lifetime.conversation_absent(harness, session_id)
+        return self._once(("gone", harness, session_id), read) is True
+
     def registry(self, harness):
         def read():
             records = {}

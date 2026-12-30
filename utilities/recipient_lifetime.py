@@ -208,6 +208,53 @@ def _transcript_exists(home: Path, session_id: str) -> bool:
     return False
 
 
+def _listed(directory: Path) -> list[os.DirEntry]:
+    """The entries of a directory, none when it is not there; any other failure raises."""
+    try:
+        with os.scandir(directory) as entries:
+            return list(entries)
+    except FileNotFoundError:
+        return []
+
+
+def conversation_absent(harness: str, session_id: str) -> bool:
+    """Whether every place this server keeps conversations was read and none holds this one.
+
+    Any name counts: a conversation that went on to another server stays under its ``.moved-``
+    name (``session_move``), so it is not absent. False whenever that cannot be told: an
+    unreadable folder, or no store of this harness at all.
+    """
+    if harness not in {"claude", "codex"} or not _usable_session_id(session_id):
+        return False
+    try:
+        from dispatch_contract import stable_state_root
+        claude = _native_claude_home()
+        codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        if claude is None or not (claude / "projects" if harness == "claude"
+                                  else codex / "sessions").is_dir():
+            return False
+        # Dispatched workers keep theirs in their own homes.
+        workers = [Path(home.path)
+                   for kind in _listed(stable_state_root(os.environ) / "homes") if kind.is_dir()
+                   for home in _listed(Path(kind.path)) if home.is_dir()]
+        folders = [Path(project.path)
+                   for home in {claude, Path.home() / ".claude", *workers}
+                   for project in _listed(home / "projects") if project.is_dir()]
+        for home in {codex, Path.home() / ".codex", *workers}:
+            folders += [home / "sessions", home / "archived_sessions"]
+        kept = session_id + ".jsonl"
+        while folders:
+            folder = folders.pop()
+            for entry in _listed(folder):
+                if kept in entry.name:
+                    return False
+                if "sessions" in folder.parts and entry.is_dir(follow_symlinks=False):
+                    folders.append(Path(entry.path))  # Codex keeps them by date
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
 def _has_native_existence_evidence(
     session_id: str, history_cache: dict[str, set[str] | None]
 ) -> bool:
@@ -273,18 +320,26 @@ class RecipientCensus:
         except Exception:
             return False
 
+    def _claude_processes(self):
+        if self._host_result is None:
+            try:
+                from claude_process_identity import claude_session_census
+                self._host_result = claude_session_census()
+            except Exception:
+                self._host_result = (False, set(), {"census-failed"})
+        return self._host_result
+
+    def unheld(self, session_id: str) -> bool:
+        """Whether a complete census shows no Claude process naming this session."""
+        complete, holders, _reasons = self._claude_processes()
+        return complete and session_id not in holders
+
     def state(self, harness: str, session_id: str) -> str:
         key = (harness, session_id)
         if key not in self._results:
             result = UNKNOWN
             if self._probe is None and harness == "claude":
-                if self._host_result is None:
-                    try:
-                        from claude_process_identity import claude_session_census
-                        self._host_result = claude_session_census()
-                    except Exception:
-                        self._host_result = (False, set(), {"census-failed"})
-                complete, holders, _reasons = self._host_result
+                complete, holders, _reasons = self._claude_processes()
                 if session_id in holders and self._superseded(session_id, holders):
                     result = ENDED
                 elif session_id in holders:

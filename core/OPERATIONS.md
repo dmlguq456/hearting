@@ -3890,8 +3890,15 @@ until a Hearting-record replacement lands (the watch/check step of the same
 change) an undeliverable row stays pending under its one carrier with the
 existing one-hour sender notice, for at most thirty days from its duty's
 acceptance. The runner then closes as not delivered a message whose address has been
-no session so far (`recipient-never-found`) and one whose recipient session ended
-with a confirmed successor that did not take it (`recipient-ended-with-successor`).
+no session so far (`recipient-never-found`), one whose recipient session ended
+with a confirmed successor that did not take it (`recipient-ended-with-successor`),
+and one whose recipient is gone from this server (`recipient-conversation-gone`):
+no process holds that session under a complete reading and no file of its
+conversation is left here under any name, so its end can no longer be proved
+(a harness removes old transcripts itself). A conversation that went on to another
+server keeps its `.moved-` name here and is not gone. A duty that old whose message
+has no record left (`pending-row-missing`) holds nothing to send and closes with no
+notice; a receipt still found closes it as received.
 
 Whose a message is now is asked in one place for a letter, a request, a question and a
 notice: the session it was kept for, or the one its seat went on to by a recorded
@@ -3938,8 +3945,8 @@ told gives no authority over the job. A question and a session's other notices g
 supervisor.
 
 A finished job's completion closes the same way thirty days after it was
-made, once the last confirmed holder the job was handed to has ended too
-(`successor-session-ended`: its delivery record expires; the job's result and
+made, once the last confirmed holder the job was handed to has ended too, or is
+gone from this server in the same sense (`successor-session-ended`: its delivery record expires; the job's result and
 registry row stay). A sender with no word of its message yet then gets one notice
 naming all of its messages that did close; one already told, already ended or without
 an address gets none. The message's duty stays open (`cleanup-pending`) until then, so
