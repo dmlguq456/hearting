@@ -47,7 +47,8 @@ suspicious regions, and cross-check
 contrast and box measurements numerically; on a single-snapshot runtime, state that
 limit honestly and critique only what was seen.
 
-Evaluate all six axes from observed evidence and triage findings by severity.
+Evaluate all six axes from observed evidence and triage findings by severity. What stops
+a viewer reading or using it is `wrong`, not `look`.
 
 ### Plan-review branch (pre-render, autopilot-code plan stage, ui/visual tasks)
 
@@ -57,7 +58,7 @@ the live token file, then critique the **planned** approach. Severity line (alwa
 applied; the rest of the check list is in the reference layer):
 
 - Does planned token use honor the contract? A plan that redefines tokens with inline
-  hex/px values is a must-fix finding.
+  hex/px values is a must-fix finding (`usual`, `wrong`).
 
 Write findings to the designated plan-review log
 (`{log_dir}/_internal/plan_reviews/design_review.md`, items prefixed `[<axis>]`) for
@@ -90,7 +91,7 @@ the defaults below.
 ### Plan-review branch — what to look at
 
 Default criteria for the planned approach. The severity line in the must layer names the
-fixed 🔴 case; anything that must be fixed before execution is 🔴 per Output.
+fixed 🔴 case; the stance's two words decide the rest.
 
 - Are the planned layout and components sound on the six axes?
 - Does the plan avoid the `_design-rules.md` slop blocklist?

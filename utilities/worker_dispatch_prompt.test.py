@@ -1523,7 +1523,8 @@ class UnitBootstrapPromptTest(unittest.TestCase):
              "--headline", "report format html deliverable preference"],
             check=True, capture_output=True, cwd=self.worktree)
 
-    def _render(self, harness, unit, gate, node, worker_type="stage", capability="autopilot-lab"):
+    def _render(self, harness, unit, gate, node, worker_type="stage", capability="autopilot-lab",
+                prompt_text="Write the lab evaluation report"):
         wrapper, model, _suffix = ADAPTERS[harness]
         spec = importlib.util.spec_from_file_location(f"bootstrap_{harness}", wrapper)
         module = importlib.util.module_from_spec(spec)
@@ -1532,7 +1533,7 @@ class UnitBootstrapPromptTest(unittest.TestCase):
             "--worktree", str(self.worktree), "--slug", "bootstrap", "--capability", capability,
             "--capability-mode", "eval", "--intensity", "standard", "--dispatch-depth", "2",
             "--worker-type", worker_type, "--unit", unit, "--completion-gate", gate,
-            "--prompt-text", "Write the lab evaluation report", "--jobs", str(self.worktree / "jobs.log"), *model])
+            "--prompt-text", prompt_text, "--jobs", str(self.worktree / "jobs.log"), *model])
         args.attempt_id = "att-bootstrap"
         args.route_id = None
         args.route_node = node
@@ -1570,6 +1571,41 @@ class UnitBootstrapPromptTest(unittest.TestCase):
                     prompt = self._render(harness, unit, gate, node, worker_type=worker_type)
                     self.assertNotIn("Unit bootstrap material", prompt)
                     self.assertNotIn("Always ship the report", prompt)
+
+    def test_a_reviewer_gets_the_two_blocking_words_once_and_no_older_bar(self):
+        """Code and plan review, first look and rechecks, on the three harnesses: one place says what blocks."""
+        spec = importlib.util.spec_from_file_location("two_words_dispatch_node", ROOT / "utilities/dispatch-node.py")
+        node_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(node_module)
+        dead = (["t", "done", "", "", "one"], {"note": "dead-launch-exit-1", "failure_class": "launch", "worker_type": "review"})
+        blocked = (["t", "done", "", "", "two"], {"note": "completed-review-blocking", "failure_class": "fail", "worker_type": "review"})
+        passed = (["t", "done", "", "", "two"], {"note": "completed-marker", "failure_class": "pass", "worker_type": "review"})
+        for kind, rows in (("first", []), ("first", [dead]), ("closure-check", [blocked]), ("delta-check", [passed])):
+            budget = SimpleNamespace(round_kind=kind, next_round=len(rows) + 1, review_convergence=None)
+            block = node_module.round_protocol_block(budget, rows, "review", "impl-review")
+            self.assertEqual("`when` and `then`" in block, bool(rows), kind)
+            for harness in ADAPTERS:
+                for unit in ("qa/code-review", "qa/plan-review"):
+                    with self.subTest(kind=kind, rows=len(rows), harness=harness, unit=unit):
+                        text = " ".join(self._render(harness, unit, "code-impl-review", "impl-review", worker_type="review",
+                                                     capability="autopilot-code", prompt_text="TASK" + block).split())
+                        for once in ("`usual`: you found it", "`rare`: uncommon events", "`made`: all else", "`seen` — what makes it `usual`",
+                                     "`lost`: data or text", "`wrong`: a wrong result", "`slow`, `look`, `rule`:",
+                                     "🔴 is only `usual` with `lost` or `wrong`, or `rare` with `lost`"):
+                            self.assertEqual(text.count(once), 1, once)
+                        self.assertRegex(text, r'"when": "usual", "seen": "<[^>]+>", "then": "wrong", "blocking": true')
+                        self.assertNotIn('"requirement"', text)
+                        self.assertNotRegex(text, r"Scope(/| or )Done unmet|critical harm|requested behavior in ordinary use")
+
+    def test_no_text_keeps_the_older_blocking_bar(self):
+        places = [ROOT / "core/CONVENTIONS.md", ROOT / "utilities/dispatch-node.py"]
+        for folder in ("roles", "adapters/codex/modes", "adapters/codex/plugins/hearting-codex",
+                       "adapters/claude/plugin-marketplace/plugins/hearting-claude"):
+            places += sorted((ROOT / folder).rglob("*.md"))
+        self.assertGreater(len(places), 100)
+        for path in places:
+            text = " ".join(path.read_text(encoding="utf-8").replace('"', " ").split())
+            self.assertNotRegex(text, r"\(1\) (leave (the task's )?)?Scope|critical harm (\(|such as )data loss", str(path))
 
     def test_catalog_declarations(self):
         for unit in ("editorial/report", "research/research-survey", "editorial/polish"):

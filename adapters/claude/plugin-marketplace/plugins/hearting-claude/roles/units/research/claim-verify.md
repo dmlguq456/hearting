@@ -34,6 +34,7 @@ by the route nodes that carry this unit (`autopilot-research:claim-verify`,
 - **Try to falsify, not to collect support** (per the stance fragment,
   applied to external evidence).
 - **Default-refute.** When evidence is inadequate, the vote is `refuted`.
+  A killed claim is `usual`, `wrong`.
   Mark survive only when the claim is well-supported, current, and
   proportional to source quality.
 - **Votes come from the verifiers the node launched.** W is the number of

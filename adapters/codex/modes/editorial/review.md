@@ -57,8 +57,8 @@ Review stance: the shared stance text carried just above this body.
 Read-only editorial audit: report readability, terminology consistency, translation
 artifacts, and unnatural mixed-language phrasing without editing the artifact. Shared
 persona, scope, language guidance, catch-net, and quality check:
-`roles/units/editorial/_voice.md` (read it before acting). Review stance per
-`roles/units/_shared/stance.md`. **Never mutate the artifact body.**
+`roles/units/editorial/_voice.md` (read it before acting). A wrong fact is `usual`, `wrong`.
+**Never mutate the artifact body.**
 
 ### Procedure
 

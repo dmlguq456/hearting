@@ -40,7 +40,7 @@ examples below generalize to other domains.
 
 State target (data dir / manifest path) and scale (#samples, #speakers, total
 duration), then a statistics summary (tables or figure paths). Classify findings with
-concrete examples and impact scope:
+concrete examples and impact scope (a scale for the data, not the stance's bar):
 
 - 🔴 outside expected range
 - 🟡 caution (suspicious but possibly intentional)

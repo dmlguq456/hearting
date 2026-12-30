@@ -1501,7 +1501,7 @@ class FallbackTest(unittest.TestCase):
    self.assertEqual(marker.read_bytes(),marker_before)
    brief=os.environ.get("AGENT_DISPATCH_RETRY_BRIEF", "")
    self.assertIn("is every prior 🔴 closed",brief)
-   self.assertIn("did the delta since that review introduce a correctness defect",brief)
+   self.assertIn("did the delta since that review bring in a 🔴",brief)
  def closure_start(self,prior,leader,usage=None):
   """A team route's plan-check blocked on `prior`; the owner corrected the plan and runs the same start.
 
