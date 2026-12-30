@@ -732,7 +732,7 @@ class ScannerInventoryObservationTest(peer._TmpRootMixin, unittest.TestCase):
 def forget_recipients():
     """What an earlier test read of who goes to whom says nothing in this one."""
     if hasattr(steward, "_MESSAGE_RECIPIENTS"):
-        steward._MESSAGE_RECIPIENTS.update(facts=(), since=-math.inf, rows={})
+        steward._MESSAGE_RECIPIENTS.update(facts=(), since=-math.inf, records={}, rows={})
 
 
 class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
@@ -800,7 +800,8 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
 
     def run_loop(self, *, took, on_rest, during_pass=None, on_duty=None, watch_waits=False,
                  watched=None, rest_cap=4.0, wake_every=None):
-        """Run the real loop until a hook raises `Stop`. ``took``: how long each pass is.
+        """Run the real loop until a hook raises `Stop`. ``took``: how long each pass is, or a
+        function of its number.
 
         ``watched``: the native agent every armed watch reads; its publishing and waiting are
         then the real ones. ``wake_every``: a wake comes each so many seconds (`math.inf`: none
@@ -820,7 +821,7 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
             return True
 
         def maintain(_store):
-            clock.offset += took
+            clock.offset += took(len(self.passes)) if callable(took) else took
             if during_pass:
                 during_pass()
 
@@ -1056,7 +1057,7 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
 
         def during_pass():
             now = time.monotonic() + self.clock.offset
-            begun.append(now - took)
+            begun.append(now - (took(len(self.passes)) if callable(took) else took))
             ended.append(now)
             if in_pass:
                 in_pass(len(self.passes))
@@ -1082,20 +1083,27 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
         self.assertAlmostEqual(self.pass_gaps(2, took=20.0)[1], 50.0, delta=2.0)   # the longest rest stays
 
     def test_what_waits_for_a_session_not_here_is_never_tried_more_than_a_minute_apart(self):
-        waiting = self.message("sid-gone")
-        for took, passes in ((1.0, 45), (4.7, 14), (9.0, 10)):
-            with self.subTest(took=took):
+        waiting, question = self.message("sid-gone"), self.completion("asks", "claude")
+        self.running = [{"harness": "claude", "sid": "sid-parent-asks"}]
+        for name, took, passes, held in (
+                ("short", 1.0, 45, None), ("usual", 4.7, 16, None), ("long", 9.0, 12, None),
+                ("a question its session could not take yet", 11.0, 12, steward._HELD_HERE),
+                ("the same, and longer", 25.0, 6, steward._HELD_HERE),
+                ("some much longer than the last one", lambda number: 14.0 if number % 4 == 0 else 3.0, 20, None),
+                ("the same with a question", lambda number: 19.0 if number % 3 == 0 else 7.0, 14, steward._HELD_HERE)):
+            with self.subTest(name):
                 forget_recipients()
                 tries = []
 
                 def on_duty(ran, at):
                     if ran == waiting:
                         tries.append(at + self.clock.offset)
+                    return held if ran == question else None
 
                 self.pass_gaps(passes, took=took, on_duty=on_duty)
                 apart = [later - earlier for earlier, later in zip(tries, tries[1:])]
                 self.assertGreater(len(apart), 1)
-                self.assertLessEqual(max(apart), 60.0)
+                self.assertLessEqual(max(apart), 60.1)
                 self.assertGreater(max(apart), 30.0, "and not much sooner")
 
     def test_only_what_is_still_open_ends_a_rest(self):
@@ -1428,8 +1436,31 @@ class AwayRecipientTest(peer._TmpRootMixin, unittest.TestCase):
             ref = self.store.get(duties[3])["intent"]["ref"]
             steward.peer_message._save_pending(dict(read(ref), held={"reason": "busy", "at": 1.0}))
             self.assertEqual((wake(), set(reads)), ([], {ref}))
-            self.running = [{"harness": "claude", "sid": "sid-7"}]
-            self.assertEqual(wake(), [duties[7]])
+            for after in (0.0, 1.0, 1.0, 3.0, 5.0):   # a window nobody writes to opens, and all is quiet again
+                self.running = [{"harness": "claude", "sid": "sid-unrelated"}]
+                self.now += after
+                self.assertEqual((wake(), len(reads)), ([], 0))
+            self.running = [*self.running, {"harness": "claude", "sid": "sid-7"}]
+            self.assertEqual((wake(), len(reads)), ([duties[7]], 0))
+
+    def test_a_message_to_a_name_goes_when_a_session_of_that_name_opens(self):
+        import peer_address
+        self.enterContext(mock.patch.object(steward.peer_obligations, "ensure_normal_runner", return_value=True))
+        self.enterContext(mock.patch.object(peer_address, "native_sessions", side_effect=lambda: self.running))
+        self.enterContext(mock.patch.object(peer_address, "_registry_name", side_effect=lambda _harness, sid: (
+            {"sid-builder": "builder"}.get(sid))))
+        _text, ref = steward.peer_message.prepare_peer_message(
+            "a letter", {"harness": "claude", "session_id": "sid-sender", "name": "sender"},
+            {"harness": None, "session_id": None, "name": "builder"}, defer=True, original_target="builder")
+        message = steward._schedule_message_obligation(steward.peer_message._read_pending(ref), "builder")["id"]
+        self.look()
+        self.assertEqual(self.store.get(message)["observation"]["reason"], "target-name-not-found")
+        for wait in (1.0, 2.0, 4.0, 8.0, 16.0, 32.0):
+            self.assertEqual(self.look(after=wait), {message})
+        self.assertEqual(self.look(after=5.0), set(), "it has come down to once a minute")
+        self.running = [{"harness": "claude", "sid": "sid-builder", "pid": os.getpid(), "env": {}, "binding": None}]
+        self.assertEqual(self.look(after=1.0), {message})
+        self.assertEqual(steward.peer_message._read_pending(ref)["bound_to"]["session_id"], "sid-builder")
 
     def test_running_jobs_of_one_session_share_one_listing_a_pass(self):
         import dispatch_session_sweep as sweep

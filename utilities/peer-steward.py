@@ -8940,8 +8940,9 @@ def _file_stamp(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-# Who each open message goes to, kept while neither its record nor ``_recipient_facts`` changes.
-_MESSAGE_RECIPIENTS = {"facts": (), "since": -math.inf, "rows": {}}
+# Each open message's record as last read (``records``: its writing and the row), and who it goes to
+# (``rows``), kept while neither that writing nor ``_recipient_facts`` changes.
+_MESSAGE_RECIPIENTS = {"facts": (), "since": -math.inf, "records": {}, "rows": {}}
 # Which sessions ended is itself read once in five seconds (``peer-message._moved_seats``), so nothing
 # read sooner than this after a change is relied on.
 RECIPIENT_FACTS_SETTLE_S = 6.0
@@ -8957,28 +8958,47 @@ def _facts_stand(facts):
     return facts is not None and time.monotonic() - kept["since"] >= RECIPIENT_FACTS_SETTLE_S
 
 
+def _message_record(ref, facts):
+    """``(writing, row)`` of an open message, opened again only when it was written since; the row is
+    None for a record that is gone or cannot be used."""
+    folder = facts.messages if facts is not None else peer_message._pending_dir()
+    stamp, kept = _file_stamp(folder / (ref + ".json")), _MESSAGE_RECIPIENTS["records"]
+    held = kept.get(ref)
+    if held is None or held[0] != stamp:
+        try:
+            held = stamp, peer_message._read_pending(ref) if stamp is not None else None
+        except ValueError:
+            held = stamp, None
+        kept[ref] = held
+    return held
+
+
 def _message_recipient(duty, facts, read_context):
     """``((harness, session id), state)`` of an open message's current recipient and its row,
     ``(None, None)`` when there is none or it cannot be read."""
-    ref, stand = _duty_transfer(duty), _facts_stand(facts)
+    ref, stand, kept = _duty_transfer(duty), _facts_stand(facts), _MESSAGE_RECIPIENTS
     if ref is None:
         return None, None
-    kept = _MESSAGE_RECIPIENTS["rows"]
     try:
-        stamp = _file_stamp(facts.messages / (ref + ".json")) if stand else None
-        if stamp is not None and (held := kept.get(ref)) and held[0] == stamp:
+        stamp, row = _message_record(ref, facts)
+        if row is None:
+            return None, None
+        if stand and (held := kept["rows"].get(ref)) and held[0] == stamp:
             return held[1]
-        row = peer_message._read_pending(ref)
         to = peer_message.pending_delivery_recipient(row, read_context=read_context) or {}
     except Exception:  # noqa: BLE001 - a row that cannot be read waits for the next pass
         return None, None
-    found = ((to.get("harness"), to.get("session_id")) if to.get("session_id") else None,
-             (row or {}).get("state"))
-    if stamp is not None:
-        if len(kept) > 4096:
-            kept.clear()
-        kept[ref] = stamp, found
+    found = (to.get("harness"), to.get("session_id")) if to.get("session_id") else None, row.get("state")
+    if stand:
+        kept["rows"][ref] = stamp, found
     return found
+
+
+def _unknown_look(duty, facts):
+    """What an unknown duty is tried again for: itself, and for a message whose address found nobody
+    the sessions that run here."""
+    message = (duty.get("intent") or {}).get("kind") == "message"
+    return _obligation_retry_fingerprint(duty), facts if message else None
 
 
 def _away_look(duty, facts, read_context):
@@ -9073,7 +9093,7 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
         retryable = (duty.get("state") == "unknown" and kind != "registered-batch"
                      and _obligation_retry_fingerprint(duty) is not None)
         prior = retry_state.get(duty_id)
-        tried = (_obligation_retry_fingerprint(duty) if retryable else
+        tried = (_unknown_look(duty, facts) if retryable else
                  _away_look(duty, facts, read_context) if kind in {"message", "registered-batch"} else None)
         if prior is not None and tried is not None and prior[0] == tried:
             if time.monotonic() < prior[1] - (early if prior[2] > 6 else 0.0):
@@ -9113,7 +9133,7 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
             except Exception:
                 latest = None
             if latest and retryable and latest.get("state") == "unknown":
-                look = _obligation_retry_fingerprint(latest)
+                look = _unknown_look(latest, facts)
             elif latest and _waits_for_one_away(latest, away, facts, read_context):
                 # Put off only as the try itself saw it: what was written meanwhile, by it or by
                 # another carrier, is for the next pass to look at.
@@ -10640,7 +10660,12 @@ def _woken_duties(store, passed, since, read_context, retry_state=None):
         return bool(recipient and state == "pending" and (running is None or recipient in running))
 
     with read_context.pinned_lineage():
-        return [duty for duty in duties if duty["id"] not in passed or may_go_now(duty)]
+        woken = [duty for duty in duties if duty["id"] not in passed or may_go_now(duty)]
+    open_refs = set(map(_duty_transfer, duties))
+    for kept in (_MESSAGE_RECIPIENTS["records"], _MESSAGE_RECIPIENTS["rows"]):
+        for closed in kept.keys() - open_refs:
+            del kept[closed]
+    return woken
 
 
 def _only_a_pass_moves(duties, retry_state, facts):
@@ -10820,7 +10845,7 @@ def _run_obligations(args, helpers):
         helpers.stop()
         settlement_context.close()
 
-    duty_retry_state = {}
+    duty_retry_state, took = {}, 0.0
     # The recipient facts last read; what the last publish of the watches read (`_watches_as_read`), and
     # where their targets' seats went on to under those facts.
     facts_read, watches_read, watch_seats, state_roots = [None], [None], {}, [()]
@@ -10924,6 +10949,11 @@ def _run_obligations(args, helpers):
         duties = _main_thread_duties(_runner_duties(store, duties))
         passed = {duty["id"] for duty in duties}
         pass_facts = facts_read[0] = _recipient_facts(store, read_context)
+        # What comes down to its minute before the pass after this one could reach it goes with this one.
+        reached = time.monotonic() + 3 * took
+        for duty_id, (look, due, tries) in list(duty_retry_state.items()):
+            if tries > 6 and due < reached:
+                duty_retry_state[duty_id] = look, pass_started, tries
         state_roots[0] = () if pass_facts is None else read_context.transfer_roots(
             peer_message.steward_marker_roots)
         # One lineage observation serves every duty of this pass (each registered duty otherwise
@@ -11058,8 +11088,12 @@ def _run_obligations(args, helpers):
             new_work[0] = False
             rested = time.monotonic()
             took = rested - pass_started
-            share = rest = min(RUNNER_REST_LIMIT_S, took)
-            # A rest is over in time for a pass as long as this one to try again what is due.
+            # A rest is over in time for a pass as long as this one to try again what is due: for what
+            # this pass put off, even one no longer than the pass (it took longer than the last one).
+            in_time = max(0.0, min((due for _look, due, tries in duty_retry_state.values()
+                                    if tries > 6 and pass_started < due < pass_started + 60.0),
+                                   default=math.inf) - rested - took)
+            share = rest = min(RUNNER_REST_LIMIT_S, took, in_time)
             limit = min([RUNNER_REST_LIMIT_S, *(due - rested - took for _look, due, _n in duty_retry_state.values())])
             idle = min([delay, *(max(1.0, due - rested - took)
                                  for look, due, _n in duty_retry_state.values() if look is not None)])
@@ -11070,7 +11104,7 @@ def _run_obligations(args, helpers):
             waits = _watch_readiness_pending(external_snapshot)
             if waits and nothing_new is None:
                 share = rest = min(share, RUNNER_WATCH_REST_LIMIT_S)
-            timeout, answered = max(idle, share), False
+            timeout, answered = max(min(idle, in_time), share), False
             if waits:
                 timeout = min(timeout, RUNNER_WATCH_REST_LIMIT_S)
             share_until, rest_until = rested + share, rested + rest
