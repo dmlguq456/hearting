@@ -5289,10 +5289,13 @@ def _workflow_gate_detail(binding, item):
         return {"detail": detail, "choices": ["proceed", "revise", "stop"],
                 "interview": None}, None
     import frame_interview as FI
+    words = ui_translator()
     questions = [{"id": FI.UNDERSTANDING_SLOT,
                   "question": interview["understanding"],
+                  # A draft and a sent answer carry the value; the label is in the person's language.
                   "choices": [{"value": "I understand the restatement",
-                               "label": "I understand the restatement"}],
+                               "label": words("frame.understood"),
+                               "description": words("frame.understood_hint")}],
                   "recommended": 0, "is_other": True}]
     for question in interview.get("questions", ()):
         if not isinstance(question, dict):
@@ -6213,7 +6216,7 @@ def _frame_interview_answers(detail, interview, answers):
         values = answers.get(question.get("id"))
         if not isinstance(values, list) or len(values) not in {1, 2}:
             return None
-        options = [choice.get("label", choice.get("value"))
+        options = [choice.get("value", choice.get("label"))   # what `values` holds
                    for choice in question.get("choices", ()) if isinstance(choice, dict)]
         asked.append({"question": question.get("question"), "options": options,
                       "answer": values[0], **({"note": values[1]} if len(values) == 2 else {})})
