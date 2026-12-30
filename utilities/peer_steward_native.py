@@ -158,12 +158,15 @@ def native_lifetime(harness, session_id, *, pid=None, pid_start=None, pid_namesp
 
 
 def _turn_stopped(sid, turn_id):
-    """Whether this Codex conversation says that somebody stopped the turn; a service that went down says nothing."""
+    """Whether this Codex conversation says that somebody stopped the turn; a service that went down says nothing.
+    It raises when it cannot be read: that is no word that nobody did."""
     import session_resume
     import tidy_transcripts
+    rows = session_resume._tail(tidy_transcripts.locate_transcript("codex", sid), sid)
+    if rows is None:
+        raise RuntimeError("codex-transcript-unreadable")
     return any(row.get("type") == "event_msg" and row["payload"].get("type") == "turn_aborted"
-               and row["payload"].get("turn_id") == turn_id
-               for row in session_resume._tail(tidy_transcripts.locate_transcript("codex", sid), sid) or ())
+               and row["payload"].get("turn_id") == turn_id for row in rows)
 
 
 def _resume_native_receiving_turn(duty, store, row, record, recipient_sid, storage_recipient):
@@ -365,6 +368,7 @@ def _resume_native_receiving_turn(duty, store, row, record, recipient_sid, stora
                     or fresh_receiving_turn.get("status") != "interrupted"
                     or fresh_receiving_turn.get("id") != turn_id
                     or not isinstance(newest, dict) or newest.get("id") != turn_id
+                    or _turn_stopped(thread, turn_id)
                     or not latest_record or latest_record.get("state") != "acked"
                     or pending.received_ack_identity(latest_record, storage_recipient, delivery_id)
                         != ack_identity):

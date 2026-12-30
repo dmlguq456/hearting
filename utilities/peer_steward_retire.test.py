@@ -6459,6 +6459,7 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=Path("/tmp/fixture.sock")), \
              mock.patch.object(codex_queue_delivery, "read_exact_turn",
                                side_effect=[native_turn, native_turn]) as read_turn, \
+             mock.patch("peer_steward_native._turn_stopped", return_value=False), \
              mock.patch.object(codex_queue_delivery, "_latest_turn", return_value={"id": "turn-exact",
                                                                                   "status": "interrupted"}), \
              mock.patch.object(codex_queue_delivery, "_known_consumed", return_value=None), \
@@ -6758,6 +6759,7 @@ class NativeReceivingTurnSettlementTests(unittest.TestCase):
                                                                          "text": "original exact request"}]}]}), \
                  mock.patch.object(codex_queue_delivery, "_latest_turn",
                                    return_value={"id": "turn-exact", "status": "interrupted"}), \
+                 mock.patch("peer_steward_native._turn_stopped", return_value=False), \
                  mock.patch.object(codex_queue_delivery, "find_turn_by_client_message_id",
                                    return_value=None), \
                  mock.patch.object(codex_queue_delivery, "list_queue", return_value=[]), \
@@ -6787,7 +6789,8 @@ class NativeReceivingTurnSettlementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             pending, _jobs, row, duty, exact, *_rest = self._fixture(Path(temporary))
             kept = Path(temporary) / "rollout-native-parent.jsonl"
-            kept.write_text("".join(json.dumps(line) + "\n" for line in transcript), encoding="utf-8")
+            if transcript is not None:
+                kept.write_text("".join(json.dumps(line) + "\n" for line in transcript), encoding="utf-8")
 
             class Store:
                 def update(_self, _duty_id, **changes):
@@ -6831,6 +6834,10 @@ class NativeReceivingTurnSettlementTests(unittest.TestCase):
         duty, send = self._look(cut, transcript=[started])
         self.assertEqual(duty["state"], "pending")
         send.assert_called_once()
+        # A conversation that cannot be read does not say that nobody stopped it.
+        duty, send = self._look(cut, transcript=None)
+        self.assertEqual((duty["state"], duty["delivery"]), ("unknown", "pending"))
+        send.assert_not_called()
 
 
 class NativeDispatchReceiptTest(unittest.TestCase):
