@@ -157,6 +157,21 @@ def native_lifetime(harness, session_id, *, pid=None, pid_start=None, pid_namesp
         return "unknown"
 
 
+def letter_lifetime(row, harness, session_id, native):
+    """``native`` (``native_lifetime``) for an ordinary letter's recipient, or ``ended`` for a registered owner whose
+    attempt is over: its transcript lies in its own worker home, so the native reading cannot tell. Requests and
+    reports keep the native word."""
+    if native != "unknown" or row.get("request"):
+        return native
+    try:
+        from dispatch_owner_input import session_ended
+        from dispatch_seat_handover import _default_jobs
+        jobs = _default_jobs()
+        return "ended" if jobs is not None and session_ended(jobs, harness, session_id) else native
+    except Exception:  # noqa: BLE001 - a registry that cannot be read proves no end
+        return native
+
+
 def native_gone(harness, session_id, *, observation=None):
     """Whether a session whose end cannot be told is gone from this server: no process holds it
     under a complete reading and its conversation is not here under any name.

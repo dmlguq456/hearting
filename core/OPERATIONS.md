@@ -4186,6 +4186,10 @@ receipt. Both exit 0: queued is normal acceptance, not a failure to resend;
 a refusal, unresolved address or identity mismatch exits non-zero.
 `hearting run peer-steward prompt <name-or-pane> --body-file <file>` is
 the send path; reply text addressed to another session reaches nobody.
+A registered owner runs without a window, so a `prompt` to its session makes no peer row. A
+running owner takes the text on `correct`'s own path (`via=owner-input`, §5.10a), from the same
+senders as `correct`; otherwise the command prints `prompted=false` with the owner's end or the
+session that holds its work, and keeps nothing.
 The person reads that message in the receiving window: write a few lines, keep
 the detail in a file and give its path.
 

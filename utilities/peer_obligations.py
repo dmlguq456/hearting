@@ -4184,8 +4184,9 @@ class ObligationStore:
                         if tools not in os.sys.path:
                             os.sys.path.insert(0, tools)
                         from fleet.collectors.steward import session_liveness
-                        if session_liveness(effective.get("harness"),
-                                            effective.get("session_id"), agents=()) != "ended":
+                        from peer_steward_native import letter_lifetime
+                        recipient = effective.get("harness"), effective.get("session_id")
+                        if letter_lifetime(message, *recipient, session_liveness(*recipient, agents=())) != "ended":
                             return record
                         import dispatch_seat_handover as handover
                         graph = handover.lineage_graph()
