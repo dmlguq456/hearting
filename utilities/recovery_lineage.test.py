@@ -318,6 +318,50 @@ class RecoveryAuthorityTest(unittest.TestCase):
         with self.assertRaises(DispatchContractError):
             AUTHORITY.require_recovery_work(candidate, history, route=self.route, worker_type="owner")
 
+    def test_codex_owner_after_claude_keeps_its_own_network_with_a_handed_access_request(self):
+        # The parent hands a Claude owner's successor write roots and asks for no network. Every
+        # Codex owner is launched with the owner network grant, so the request must not refuse it.
+        import execution_access as EA
+        spec = importlib.util.spec_from_file_location(
+            "recovery_codex_handed_access", HERE.parent / "adapters/codex/bin/dispatch-headless.py")
+        wrapper = importlib.util.module_from_spec(spec); sys.modules[spec.name] = wrapper
+        spec.loader.exec_module(wrapper)
+        Path(self.route["cwd"]).mkdir(); Path(self.route["artifact_root"]).mkdir()
+        scratch = self.root / "scratch"; scratch.mkdir()
+        given = self.root / "given.json"
+        given.write_text(json.dumps({
+            "schema_version": 1, "writable_roots": [str(scratch)], "read_roots": [],
+            "network": {"required": False, "reason": "", "hosts": []}, "enforcement_required": "any",
+            "justification": {str(scratch): "Scratch folder the task names"}}))
+        request = EA.load_request(given, context=EA.AccessContext.build(
+            worktree=self.route["cwd"], artifact_root=self.route["artifact_root"],
+            dispatch_state_root=self.root, agent_home=HERE.parent))
+        self.assertFalse(request.network_required)
+        access = {"request_path": str(given), "request_sha256": request.request_sha256}
+        args = argparse.Namespace(dispatch_depth=1, worker_type="owner", intensity="quick",
+                                  sandbox="workspace-write", gpu_execution_scope=False)
+        selected = dict(dispatch_depth=1, worker_type="owner", intensity="quick", sandbox="workspace-write")
+        history = copy.deepcopy(self.history); history["harness"] = "claude"
+        history["resolved"].update(selected)
+        candidate = copy.deepcopy(history); candidate["harness"] = "codex"
+        candidate["applied_permissions"] = {
+            "nested_headless_network": wrapper.nested_headless_network_enabled(args),
+            "execution_access": {"network": "not-requested", "request_sha256": request.request_sha256,
+                                 "writable_roots": [str(scratch)]}}
+        self.assertTrue(candidate["applied_permissions"]["nested_headless_network"])
+        judge = lambda value: AUTHORITY.require_recovery_work(  # noqa: E731
+            value, history, route=self.route, worker_type="owner", access=access)
+        judge(candidate)
+
+        wider = copy.deepcopy(candidate)
+        wider["applied_permissions"]["execution_access"]["writable_roots"].append(str(self.root / "elsewhere"))
+        unasked = copy.deepcopy(candidate); unasked["harness"] = "opencode"
+        deeper = copy.deepcopy(candidate); deeper["resolved"]["dispatch_depth"] = 2
+        for name, refused in (("root outside the request", wider), ("another harness", unasked),
+                              ("no owner grant at depth 2", deeper)):
+            with self.subTest(refused=name), self.assertRaises(DispatchContractError):
+                judge(refused)
+
     def test_preparation_and_claim_do_not_adopt_a_continuation(self):
         for metadata in ({"launch_claimed": "0"}, {"launch_claimed": "1"},
                          {"launch_claimed": "1", "launch_started": "0"},

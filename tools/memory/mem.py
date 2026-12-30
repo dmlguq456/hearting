@@ -9922,27 +9922,45 @@ def _apply_fold(con, result, remote_tip, remote_ref, *, record_peer=True):
         )
 
 
-def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
-                              cutover_authority=False):
-    """Ingest briefly, fold without a writer lock, then apply optimistically."""
-
+def _store_operations(operations, *, cutover_authority=False):
+    """Add received operations to this device's store in one transaction."""
     con = get_con()
     if cutover_authority:
         sync_v2.register_writer_functions(con, protocol_major=2,
                                           cutover_authority=True)
     try:
         con.execute("BEGIN IMMEDIATE")
-        _ingest_remote_objects(con, snapshot)
+        _ingest_remote_objects(con, operations)
         con.commit()
     finally:
         con.close()
+
+
+def _stored_envelopes():
+    """The envelope of every operation this device's store holds, by ID."""
+    con = get_con()
+    try:
+        return {op_id: protocol_v2.envelope_bytes(op_id, bytes(payload)) for op_id, payload
+                in con.execute("SELECT op_id,payload_bytes FROM sync_objects")}
+    finally:
+        con.close()
+
+
+def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
+                              cutover_authority=False):
+    """Ingest briefly, fold without a writer lock, then apply optimistically."""
+
+    _store_operations(snapshot.operations, cutover_authority=cutover_authority)
+    # Validated already, by the exchange that read or judged them.
+    judged = getattr(snapshot, "classification", None)
+    checked = judged.operations if judged else snapshot.operations
     for _attempt in range(3):
         con = get_con()
         if cutover_authority:
             sync_v2.register_writer_functions(con, protocol_major=2,
                                               cutover_authority=True)
         try:
-            envelopes = _sync_envelopes(con, snapshot.operations)
+            envelopes = _sync_envelopes(con, checked)
         finally:
             con.close()
         result = protocol_v2.fold_once(envelopes)
@@ -10231,6 +10249,8 @@ def _exchange_client(root, remote, ref, dump_repo, guard_tip=None):
         ref=ref,
         forbidden_roots=(*_synchronized_project_roots(), dump_repo),
         guard_tip=guard_tip,
+        stored=_stored_envelopes,
+        receive=_store_operations,
     )
 
 
@@ -10490,7 +10510,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         phases["remote-fetch-validate"] = "ok"
         confirmed = {
             envelope["op_id"] for envelope in pending
-            if envelope["op_id"] in final_snapshot.operations
+            if protocol_v2.operation_path(envelope["op_id"]) in final_snapshot.files
         }
         if pending:
             # Publish returns the same fresh authoritative snapshot used for

@@ -16,7 +16,9 @@ import threading
 from .collectors.procscan import read_proc_start
 
 _HEADER = struct.Struct('iIII')
-_MASK = 0x00000FCE  # modify/attrib/close-write, move/create/delete, directory loss
+# Modify/attrib, move/create/delete, directory loss. Not close-write: every write is a modify already, and a
+# registry is opened for writing only to hold its lock, many times a minute, with nothing written.
+_MASK = 0x00000FC6
 _RESET = 0x0000CC00  # self-delete/move, overflow, ignored watch
 
 
@@ -30,6 +32,7 @@ class NativeDisplayEvents:
         # that must not miss a local write keeps its own stat beat while False.
         self.available = False
         self._sources = None
+        self._other = False  # something besides a stream changed since the last clear
         self._thread = None
         self._read = self._write = None
         controls = ()
@@ -44,9 +47,10 @@ class NativeDisplayEvents:
                 os.close(fd)
             self.ready.set()
 
-    def configure(self, paths, patterns=(), processes=()):
+    def configure(self, paths, patterns=(), processes=(), streams=()):
+        """`streams` are the files among `paths` that are written all the time (`only_streams`)."""
         sources = (tuple(sorted(set(paths))), tuple(sorted(set(patterns))),
-                   tuple(sorted(set(processes))))
+                   tuple(sorted(set(processes))), frozenset(streams))
         with self._lock:
             if self._stopped.is_set() or sources == self._sources:
                 return
@@ -64,6 +68,7 @@ class NativeDisplayEvents:
         changed = self._dirty.is_set()
         if changed:
             self._dirty.clear()
+            self.only_streams()
         return changed
 
     def wait_changed(self, timeout):
@@ -72,6 +77,17 @@ class NativeDisplayEvents:
             self._dirty.clear()
             return True
         return False
+
+    def only_streams(self):
+        """After a change: whether everything that changed since the last call was a stream."""
+        with self._lock:
+            other, self._other = self._other, False
+        return not other
+
+    def _mark(self, other=True):
+        with self._lock:
+            self._other = self._other or other
+        self._dirty.set()
 
     def _wake(self):
         with self._lock:
@@ -111,11 +127,11 @@ class NativeDisplayEvents:
                 return
 
     @staticmethod
-    def _directories(paths, patterns):
-        wanted = [(str(Path(path).parent), Path(path).name, False) for path in paths]
-        wanted.extend((directory, prefix, True) for directory, prefix in patterns)
+    def _directories(paths, patterns, streams=()):
+        wanted = [(str(Path(path).parent), Path(path).name, False, path in streams) for path in paths]
+        wanted.extend((directory, prefix, True, False) for directory, prefix in patterns)
         result = {}
-        for directory, name, prefix in wanted:
+        for directory, name, prefix, stream in wanted:
             try:
                 requested = Path(directory)
                 parent = requested
@@ -123,7 +139,7 @@ class NativeDisplayEvents:
                     parent = parent.parent
                 if parent != requested:
                     name, prefix = requested.relative_to(parent).parts[0], False
-                result.setdefault(str(parent), set()).add((name, prefix, parent != requested))
+                result.setdefault(str(parent), set()).add((name, prefix, parent != requested, stream))
             except (OSError, ValueError, IndexError):
                 continue
         return result
@@ -133,7 +149,7 @@ class NativeDisplayEvents:
             if key.data != 'control':
                 selector.unregister(key.fd)
                 os.close(key.fd)
-        paths, patterns, processes = sources
+        paths, patterns, processes, streams = sources
         watched, event_fd = {}, None
         try:
             libc = ctypes.CDLL(None, use_errno=True)
@@ -146,14 +162,14 @@ class NativeDisplayEvents:
             if event_fd < 0:
                 raise OSError('inotify unavailable')
             selector.register(event_fd, selectors.EVENT_READ, 'files')
-            directories = self._directories(paths, patterns)
+            directories = self._directories(paths, patterns, streams)
             while directories:
                 for directory, names in directories.items():
                     wd = add(event_fd, os.fsencode(directory), _MASK)
                     if wd >= 0:
                         watched.setdefault(wd, set()).update(names)
                 # A directory made between that look and its watch sends no event: look again.
-                latest = self._directories(paths, patterns)
+                latest = self._directories(paths, patterns, streams)
                 if latest == directories:
                     break
                 directories = latest
@@ -179,37 +195,38 @@ class NativeDisplayEvents:
         self.available = event_fd is not None
         # A write between the preceding read and watch installation is covered
         # by one post-registration read, without a registration-gap timer.
-        self._dirty.set()
+        self._mark()
         self.ready.set()
         return event_fd, watched
 
     @staticmethod
     def _files_changed(fd, watched):
-        changed = reset = False
+        changed = reset = other = False      # (other: more than a stream's own lines)
         while True:
             try:
                 data = os.read(fd, 65536)
             except BlockingIOError:
                 break
             if not data:
-                return True, True
+                return True, True, True
             offset = 0
             while offset + _HEADER.size <= len(data):
                 wd, mask, _cookie, size = _HEADER.unpack_from(data, offset)
                 offset += _HEADER.size
                 if offset + size > len(data):
-                    return True, True
+                    return True, True, True
                 name = os.fsdecode(data[offset:offset + size].split(b'\0', 1)[0])
                 offset += size
                 if mask & _RESET:
-                    changed = reset = True
+                    changed = reset = other = True
                 if not name and mask & 0x00000004:  # watched directory's ownership/mode
-                    changed = True
-                for wanted, prefix, missing_parent in watched.get(wd, ()):
+                    changed = other = True
+                for wanted, prefix, missing_parent, stream in watched.get(wd, ()):
                     if (prefix and name.startswith(wanted)) or (not prefix and name == wanted):
                         changed = True
                         reset |= missing_parent
-        return changed, reset
+                        other |= missing_parent or not stream
+        return changed, reset, other
 
     def _run(self):
         selector = None
@@ -237,13 +254,13 @@ class NativeDisplayEvents:
                         if key.fd in selector.get_map():
                             selector.unregister(key.fd)
                             os.close(key.fd)
-                            self._dirty.set()
+                            self._mark()
                     elif key.fd == event_fd:
-                        changed, reset = self._files_changed(event_fd, watched)
+                        changed, reset, other = self._files_changed(event_fd, watched)
                         if reset:
                             self.ready.clear()
                         if changed:
-                            self._dirty.set()
+                            self._mark(other)
                         if reset:
                             event_fd, watched = self._rebuild(selector, sources)
                             break

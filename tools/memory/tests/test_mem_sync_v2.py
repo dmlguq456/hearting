@@ -19,7 +19,10 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from helpers import MEMORY_DIR, git, init_bare, load_module
+from helpers import (
+    MEMORY_DIR, canonical_bytes, commit_bare_tree, git, init_bare, load_module,
+    make_operation, operation_path,
+)
 
 
 MEM = MEMORY_DIR / "mem.py"
@@ -1416,6 +1419,163 @@ assert calls[0] >= 2, calls
             connection.close()
         self.assertIn("  [WARN] sync-v2: queued-offline: unconfirmed-outbox (3 waiting, oldest 2 min)\n",
                       self._mem("a", "doctor", remote=True).stdout)
+
+    # ---------- the exchange reads only what this device does not have ----------
+    def _measured_sync(self, name, limit=None, before=""):
+        """One ``sync``: exit code, status, and how many operation files it read."""
+        ran = subprocess.run(
+            [sys.executable, "-c",
+             f"import os, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem\n"
+             "exchange = mem.git_exchange_v2\n"
+             f"if {limit!r}: exchange.MAX_TREE_BYTES = {limit!r}\n"
+             "read, blobs = [], exchange.GitExchange._batch_blobs\n"
+             "def each(stream):\n"
+             "    for raw in stream:\n"
+             "        read.append(1)\n"
+             "        yield raw\n"
+             "def counted(self, oids):\n"
+             "    got = blobs(self, oids)\n"
+             "    if not isinstance(got, dict):   # an earlier release returns them together\n"
+             "        return each(got)\n"
+             "    read.extend(got)\n"
+             "    return got\n"
+             "exchange.GitExchange._batch_blobs = counted\n"
+             f"{before}\n"
+             "code = mem.sync(json_output=True)\n"
+             "print(len(read))\nsys.exit(code)\n"],
+            cwd=self.project, env=self._environment(name, remote=True),
+            text=True, capture_output=True, timeout=60)
+        lines = ran.stdout.splitlines()
+        if not lines:
+            return ran.returncode, {}, None
+        return ran.returncode, json.loads(lines[-2]), int(lines[-1])
+
+    def _add_lessons(self, name, *words):
+        return [self._written_id(self._mem(name, "add", "durable", "lesson", f"{word} lesson of {name}"))
+                for word in words]
+
+    def _stored(self, name):
+        connection = sqlite3.connect(self.stores[name] / "memory.db")
+        try:
+            return {row[0] for row in connection.execute("SELECT op_id FROM sync_objects")}
+        finally:
+            connection.close()
+
+    def _remote_files(self):
+        return {path: (git(self.remote, "cat-file", "blob", f"{REF}:{path}") + "\n").encode("utf-8")
+                for path in git(self.remote, "ls-tree", "-r", "--name-only", REF).split()}
+
+    def _put_remote(self, files):
+        tip = git(self.remote, "rev-parse", REF)
+        entries = {path: ("100644", content) for path, content in files.items()}
+        git(self.remote, "update-ref", REF, commit_bare_tree(self.remote, entries, parent=tip))
+
+    def test_only_the_operations_this_device_lacks_are_read(self):
+        self._add_lessons("a", "first", "second", "third", "fourth", "fifth", "sixth")
+        self._sync("a")
+        self._sync("b")
+        for name in "ab":
+            self.assertEqual(self._measured_sync(name)[::2], (0, 0))
+        self._add_lessons("a", "seventh")
+        self._sync("a")
+        # What has piled up is past the limit; what is new is not.
+        code, status, read = self._measured_sync("b", limit=3000)
+        self.assertEqual((code, status["status"], read), (0, "remote-confirmed", 1), status)
+        self.assertEqual(self._rows("a"), self._rows("b"))
+
+    def test_more_than_one_read_holds_is_received_in_parts_and_finished_after_a_stop(self):
+        self._add_lessons("a", "first", "second", "third", "fourth", "fifth", "sixth")
+        self._sync("a")
+        stop = ("store, parts = mem._store_operations, []\n"
+                "def stopping(operations, **kwargs):\n"
+                "    store(operations, **kwargs)\n"
+                "    os._exit(9)\n"
+                "mem._store_operations = stopping")
+        self.assertEqual(self._measured_sync("b", limit=3000, before=stop)[0], 9)
+        kept = self._stored("b")
+        self.assertTrue(0 < len(kept) < 6, kept)
+        self.assertEqual(self._rows("b"), [])
+        code, status, read = self._measured_sync("b", limit=3000)
+        self.assertEqual((code, status["status"]), (0, "remote-confirmed"), status)
+        self.assertEqual(self._stored("b"), self._stored("a"))
+        self.assertEqual(self._rows("b"), self._rows("a"))
+        self.assertEqual(self._digests("b"), self._digests("a"))
+        # Only the rest was read: once to judge it and once to store it, after the two first parts.
+        self.assertLess(read, 3 * (6 - len(kept)) + 1)
+
+    def test_one_wrong_file_leaves_nothing_of_its_batch_in_the_store(self):
+        shared = self._add_lessons("a", "shared")
+        self._sync("a")
+        self._sync("b")
+        self._add_lessons("b", "unsent")
+        unsent = next(iter(self._stored("b") - self._stored("a")))
+        start, files = git(self.remote, "rev-parse", REF), self._remote_files()
+        held = next(iter(files))
+        stored_parent = held.rsplit("/", 1)[-1][:-len(".json")]
+
+        def op(number, **how):
+            return make_operation(replica_id="7" * 32, counter=number,
+                                  record_id=f"record-peer-{number}", body=f"peer body {number}", **how)
+
+        def entry(*operations):
+            return {operation_path(item["op_id"]): canonical_bytes(item) for item in operations}
+
+        good = entry(*(op(number) for number in range(1, 7)))
+        twin = make_operation(replica_id="7" * 32, counter=1, record_id="record-twin", body="same dot")
+        stranger = op(20, parents=[stored_parent], frontier=[stored_parent], project_key="project-other")
+        cases = {
+            "name and content differ": {**good, operation_path("f" * 64): canonical_bytes(op(21))},
+            "one device counter twice": {**good, **entry(twin)},
+            "a parent in another project": {**good, **entry(stranger)},
+            "a listed path changed": {**good, held: canonical_bytes(op(22))},
+            "a listed path deleted": {path: raw for path, raw in good.items()},
+            "a foreign path": {**good, "protocol/v2/ops/note.txt": b"note\n"},
+            "another content under an id this device holds": {**good, operation_path(unsent): canonical_bytes(op(23))},
+        }
+        before = self._stored("b")
+        for name, added in cases.items():
+            for limit in (None, 3000):
+                with self.subTest(case=name, limit=limit):
+                    git(self.remote, "update-ref", REF, start)
+                    kept = {} if name == "a listed path deleted" else files
+                    self._put_remote({**kept, **added})
+                    code, status, _read = self._measured_sync("b", limit=limit)
+                    self.assertEqual((code, status["status"]), (2, "hard-failure"), status)
+                    self.assertEqual(self._stored("b"), before)
+        git(self.remote, "update-ref", REF, start)
+        self._put_remote({**files, **good})
+        self.assertEqual(self._measured_sync("b", limit=3000)[0], 0)
+        self.assertLess(before, self._stored("b"))
+        self.assertIn(shared[0], {row[0] for row in self._rows("b")})
+
+    def test_a_missing_parent_or_an_unknown_kind_still_holds_back_the_next_rounds(self):
+        self._add_lessons("a", "shared")
+        self._sync("a")
+        self._sync("b")
+        parent = make_operation(replica_id="7" * 32, counter=1, record_id="record-late", body="first")
+        child = make_operation(replica_id="7" * 32, counter=2, record_id="record-late", body="second",
+                               parents=[parent["op_id"]], frontier=[parent["op_id"]])
+        future = make_operation(replica_id="6" * 32, counter=1, record_id="record-future",
+                                body="later release", kind="future-kind")
+        for name, added, release in (("deferred", child, parent), ("quarantined", future, None)):
+            with self.subTest(name):
+                self._add_lessons("b", f"waits behind {name}")
+                self._put_remote({**self._remote_files(), operation_path(added["op_id"]): canonical_bytes(added)})
+                tree = git(self.remote, "ls-tree", "-r", "--name-only", REF)
+                first = self._measured_sync("b")
+                again = self._measured_sync("b")
+                self.assertNotEqual(first[0], 0, first)
+                self.assertEqual((again[0], again[1]["status"], again[1]["reason"]),
+                                 (first[0], first[1]["status"], first[1]["reason"]))
+                self.assertEqual(first[2], again[2] + 1)   # the new file; after it only b's own is read
+                self.assertEqual(git(self.remote, "ls-tree", "-r", "--name-only", REF), tree)
+                self.assertIn("rendered", self._outbox_states("b"))
+                if release:
+                    self.assertEqual(first[1]["reason"], "deferred-operations")
+                    self._put_remote({**self._remote_files(),
+                                      operation_path(release["op_id"]): canonical_bytes(release)})
+                    released = self._measured_sync("b")
+                    self.assertEqual((released[0], released[1]["status"]), (0, "remote-confirmed"), released)
 
     def test_supersede_merge_delete_and_restore_converge(self):
         source = self._mem(

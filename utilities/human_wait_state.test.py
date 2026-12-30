@@ -5408,6 +5408,65 @@ class WakeSourceTests(unittest.TestCase):
         self.assertLess(self.slept(append), 5.0)
         self.assertEqual(state._LAST_WAKE_REASON, "event")
 
+    def working(self, until=6.0):
+        """A worker that writes a line into its stream ten times a second; returns how to stop it."""
+        over = threading.Event()
+        def write():
+            began = time.monotonic()
+            while not over.wait(0.1) and time.monotonic() - began < until:
+                with self.stream.open("a", encoding="utf-8") as handle:
+                    handle.write("{}\n")
+        thread = threading.Thread(target=write, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (over.set(), thread.join()))
+
+    def rested(self, cause, stream_after):
+        generation, began = state._source_generation(), time.monotonic()
+        self.working()
+        timer = threading.Timer(0.5, cause)
+        timer.start()
+        state._sleep_until_registry_change(30.0, generation, 0.0, began + stream_after)
+        timer.join()
+        return time.monotonic() - began
+
+    def test_a_working_worker_alone_starts_the_next_pass_only_after_the_longer_rest(self):
+        self.arm(self.snapshot())
+        took = self.rested(lambda: None, 2.5)
+        self.assertGreaterEqual(took, 2.4)
+        self.assertLess(took, 3.5)
+        self.assertEqual(state._LAST_WAKE_REASON, "event")
+
+    def test_everything_else_ends_the_longer_rest_at_once(self):
+        process, start = self.sleeper()
+        def signal():
+            state.write_signal(state.signal_value("claude", "sid-wake", "seat-wake", "[답변 필요] 깨움?", sequence=1))
+        for name, cause in (("signal", signal), ("registry", lambda: self.registry.write_text("open\nmore\n")),
+                            ("state file", lambda: (self.interactions / "sid-s1.json").write_text("{}")),
+                            ("process", process.terminate)):
+            with self.subTest(name):
+                self.arm(self.snapshot(pid=process.pid, start=start))
+                self.assertLess(self.rested(cause, 5.5), 2.5)
+
+    def test_a_working_worker_does_not_hide_a_registry_on_a_network_mount(self):
+        import claude_process_identity as identity
+        real = identity.is_local_path
+        with mock.patch.object(identity, "is_local_path", side_effect=lambda path, **kw:
+                               os.path.abspath(str(path)) != str(self.registry.parent) and real(path, **kw)):
+            self.arm(self.snapshot())
+        self.assertIn(str(self.registry), state._WATCH_STAT)
+        self.assertLess(self.rested(lambda: self.registry.write_text("open\nmore\n"), 5.5), 3.0)
+        self.assertEqual(state._LAST_WAKE_REASON, "stat")
+
+    def test_a_stream_on_a_network_mount_rests_as_long(self):
+        import claude_process_identity as identity
+        remote, real = str(self.stream.parent), identity.is_local_path
+        with mock.patch.object(identity, "is_local_path", side_effect=lambda path, **kw:
+                               not str(path).startswith(remote) and real(path, **kw)):
+            self.arm(self.snapshot())
+        self.assertIn(str(self.stream), state._WATCH_STAT)
+        self.assertGreaterEqual(self.rested(lambda: None, 2.5), 2.4)
+        self.assertEqual(state._LAST_WAKE_REASON, "stat")
+
     def test_an_s4_signal_wakes_the_producer(self):
         self.arm(self.snapshot())
         def signal():
@@ -5568,8 +5627,8 @@ class WakeSourceTests(unittest.TestCase):
             passes.append(time.monotonic() - began)
             return original_refresh()
 
-        def sleep(wait, generation, ready_at):
-            return original_sleep(wait if delay is None else delay, generation, ready_at)
+        def sleep(wait, generation, *ready):
+            return original_sleep(wait if delay is None else delay, generation, *ready)
 
         def remember(snap=None):
             original_remember(snapshot if snapshot is not None else snap)
