@@ -273,8 +273,11 @@ def is_steward(harness: str, session_id: str, *, published_only: bool = False) -
             return False
         cwd = os.getcwd()
         harness_key = str(harness or "").lower()
-        aliases = _clear_gpu_session_aliases(harness, session_id,
-                                             os.environ.get("HERDR_PANE_ID"), cwd)
+        pane = os.environ.get("HERDR_PANE_ID")
+        # The shell may already have read this pane's display ancestry. Its
+        # observation rechecks the ledger and repository inputs on each draw.
+        drawn = steward_collector._drawn_pane_ids(harness, session_id, pane, cwd) if published_only else None
+        aliases = drawn[1] if drawn is not None else _clear_gpu_session_aliases(harness, session_id, pane, cwd)
         relations = _published_steward_relations() if published_only else None
         if relations is None:
             relations = steward_collector.read_relations()
