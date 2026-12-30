@@ -7,6 +7,7 @@ if __name__ == '__main__' and not os.environ.get('HEARTING_TEST_ISOLATED'):
                             '--direct-run', sys.executable, *sys.orig_argv[1:]])
 import contextlib
 import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -40,6 +41,27 @@ class LegReadersTest(unittest.TestCase):
     def test_fleet_fallback_reads_original_first_line(self):
         record = {'route_id': 'rt-fixture', 'work_request': {'text': self.wrapped}}
         self.assertEqual(live._route_subject('rt-fixture', record, {}, {}, {}, []), 'Original training request')
+
+    def test_fleet_fallback_leaves_the_request_label_out(self):
+        for text, title in (('Intent: Fit the short model again\nWhy: the first run stopped\n', 'Fit the short model again'),
+                            ('**의도**: 짧은 모델을 다시 맞춘다\n', '짧은 모델을 다시 맞춘다'),
+                            ('Intent:\n\nFit the short model again\n', 'Fit the short model again'),
+                            ('Note: keep the seed\n', 'Note: keep the seed'), ('\n', None)):
+            with self.subTest(text=text):
+                record = {'route_id': 'rt-fixture', 'work_request': {'text': text}}
+                self.assertEqual(live._route_subject('rt-fixture', record, {}, {}, {}, []), title)
+
+    def test_a_new_owner_keeps_the_title_the_first_one_earned(self):
+        from fleet import titles as fleet_titles
+        record = {'route_id': 'rt-fixture', 'owner_attempt_id': 'att-first', 'work_request': {'text': 'Intent: raw line\n'}}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'FLEET_TITLE_STATE_DIR': tmp}):
+            owner = {'attempt_id': 'att-second'}
+            subject = lambda: live._route_subject('rt-fixture', record, {}, owner, {}, [])  # noqa: E731
+            self.assertEqual(subject(), 'raw line')
+            path = Path(fleet_titles.sidecar_path(fleet_titles.attempt_sid('att-first'), harness='codex'))
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({'title': 'Short model, second fit'}), encoding='utf-8')
+            self.assertEqual(subject(), 'Short model, second fit')
 
     def test_review_request_is_unwrapped_before_the_limit(self):
         with tempfile.TemporaryDirectory() as tmp, \
