@@ -32,7 +32,7 @@ ship gate.
 Principles: minimize false positives (flag only real exploitability), skip theoretical
 or low-impact noise, and prioritize impact — unauthorized access, data exposure, and
 system compromise. Existing security debt, general code review, and style are out of
-scope.
+scope. An exploit an outsider can reach is `usual`, not `made`.
 
 ### Scope (the diff)
 

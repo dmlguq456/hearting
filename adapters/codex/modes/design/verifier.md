@@ -108,6 +108,7 @@ maker's HTML.
 
 ### Layer 1 — deterministic breakage (zero tolerance)
 
+These layers, not the stance's two words, decide the verdict.
 Any single failed item immediately produces `verdict: needs_work` and
 `breakage: has_errors`, regardless of Layer 2. These items are never averaged into the
 pass rate.

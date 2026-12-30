@@ -80,12 +80,12 @@ class Lineage:
         attempt = self.att(label)
         path = self.root / f"{self.leg}-{label}.md"
         body = ["## 📋 Plan Review Results", "", "### 🔴 must-fix", ""]
-        body += [f"- **{item[0]}** {item[3] if len(item) > 3 else ''}" for item in findings]
+        findings = [item if isinstance(item, dict) else  # a tuple is a ledger from before the two words
+                    {"id": item[0], "blocking": True, "origin": item[1], "requirement": item[2] if len(item) > 2 else "",
+                     "title": item[3] if len(item) > 3 else ""} for item in findings]
+        body += [f"- **{item['id']}** {item['title']}" for item in findings]
         if ledger:
-            data = {"prior": prior or {},
-                    "findings": [{"id": item[0], "blocking": True, "origin": item[1],
-                                  "requirement": item[2] if len(item) > 2 else "",
-                                  "title": item[3] if len(item) > 3 else ""} for item in findings]}
+            data = {"prior": prior or {}, "findings": findings}
             body += ["", "```review-ledger", json.dumps(data, ensure_ascii=False), "```"]
         path.write_text("\n".join(body) + "\n", encoding="utf-8")
         encoded = base64.urlsafe_b64encode(str(path).encode()).decode().rstrip("=")
@@ -301,6 +301,40 @@ class SideAggregateChainReplay(Base):
         self.assertIn("the last check after the expansion stall still blocks", text)
 
 
+class TwoWords(Base):
+    """What blocks is decided by the finding's `when` and `then`, never by which model reviewed."""
+
+    @staticmethod
+    def ledger(*findings):
+        return CONV.parse_ledger("```review-ledger\n" + json.dumps({"findings": list(findings)}) + "\n```\n")["findings"]
+
+    def test_the_two_words_decide_blocking_whatever_the_report_wrote(self):
+        blocks = {("usual", "lost"), ("usual", "wrong"), ("rare", "lost")}
+        for when in ("usual", "rare", "made"):
+            for then in ("lost", "wrong", "slow", "look", "rule"):
+                for written in (True, False, None):
+                    with self.subTest(when=when, then=then, written=written):
+                        item = self.ledger({"id": "F1", "when": when, "then": then, "blocking": written})[0]
+                        self.assertEqual((item["blocking"], item["when"], item["then"]),
+                                         ((when, then) in blocks, when, then))
+
+    def test_a_ledger_without_both_words_reads_as_before(self):
+        for words in ({}, {"when": "made"}, {"then": "look"}, {"when": "often", "then": "wrong"}, {"when": 1, "then": None}):
+            for written, blocking in ((True, True), (False, False), ("true", False), (None, False)):
+                with self.subTest(words=words, written=written):
+                    item = self.ledger({"id": "F1", "requirement": "Done 1", "origin": "first", "title": "t",
+                                        "blocking": written, **words})[0]
+                    self.assertEqual((item["blocking"], item["origin"], item["title"]), (blocking, "first", "t"))
+
+    def test_only_what_the_words_block_is_carried_to_the_next_check(self):
+        leg = Lineage(self.root, "impl-review")
+        leg.blocked("one", "A", findings=[
+            {"id": "F1", "origin": "first", "when": "usual", "then": "wrong", "blocking": True, "title": "seen today"},
+            {"id": "F2", "origin": "first", "when": "made", "then": "lost", "blocking": True, "title": "hand-edited"}])
+        conv = decide(solo_route(), leg.leg, leg.rows, "B").budget.review_convergence
+        self.assertEqual([(qid, title) for qid, _carried, title in conv.open_findings], [(leg.qid("one", "F1"), "seen today")])
+
+
 class CairnReplay(Base):
     """Cairn's solo strong correction: 12 findings, 10 closed, the remaining 2 closed next."""
 
@@ -317,7 +351,7 @@ class CairnReplay(Base):
         self.assertFalse(third.budget.cause_check)
         prompt = NODE.round_protocol_block(third.budget,
             [(["t", status, "", "", "review"], meta) for status, meta in leg.rows], "review", leg.leg)
-        self.assertIn("ordinary use", prompt)
+        self.assertIn("The stance's `when` and `then` decide both", prompt)
         self.assertIn(leg.qid("one", "F2"), prompt)
         leg.passed("three", "C")
         self.assertEqual(decide(route, leg.leg, leg.rows, "D").budget.round_kind, "delta-check")

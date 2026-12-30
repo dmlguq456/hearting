@@ -69,15 +69,13 @@ prior review path arrive in the dispatch assignment (`Round protocol` block); wh
 absent, treat the pass as round 1. Every round returns one closed finding set — the
 gate must converge, not peel one layer per pass.
 
-- **Round 1.** Block (🔴) only substantiated findings that (1) leave the task's Scope or
-  Done unmet (a needed step, caller, or verification missing or unworkable as planned),
-  (2) would break requested behavior in ordinary use once executed as written, or
-  (3) violate a stated user requirement or cause critical harm (data loss) — grouped by
-  cause with the plan step and contradicting code state, follow-on gaps named. Everything
-  else is 🟡, most important first, not blocking. The 5–7 cap below applies to 🟡 only.
+- **Round 1.** Block (🔴) only what the stance's two words block, grouped by cause with the
+  plan step and contradicting code state, follow-on gaps named. In a plan `usual` means met
+  when it is executed as written; each 🔴 severity line above is `usual`, `wrong`. The 5–7
+  cap below applies to 🟡 only.
 - **Round ≥ 2 — closure check, not a fresh audit.** Read the prior 🔴 list first; the
-  verdict asks (1) is every prior 🔴 closed, and (2) did this change break the
-  requested behavior in ordinary use? Report each as `closed` / `open` / `regressed` with evidence.
+  verdict asks (1) is every prior 🔴 closed, and (2) did this change bring in a 🔴?
+  Report each as `closed` / `open` / `regressed` with evidence.
   Anything else is `late` (stance) or 🟡 `deferred`. Do not re-audit unchanged material.
 - **Delta check** (the lineage passed earlier content): judge the change, what it
   affects, and whether a closed finding came back.
@@ -98,7 +96,7 @@ definitions:
 - Sections: 🔴 must-fix before execution / 🟡 useful improvements / 🟢 well-constructed
   portions
 - Item id: **plan step N**
-- 🔴 item fields: current code state / plan's assumption / proposed correction
+- 🔴 item fields: `when`, `then` / current code state / plan's assumption / proposed correction
 - 🟡 item fields: missing content or reinforcement suggestion
 
 Verdict tokens: `✅ No issues`, `🔴 N issues (M major)`, `🟡 N suggestions`.
@@ -123,7 +121,7 @@ smaller budget.
 ### Check — what to look at
 
 Default criteria while verifying each step. The severity lines in the must layer name
-the fixed 🔴 cases; anything that must be fixed before execution is 🔴 per Output.
+the fixed 🔴 cases; the stance's two words decide the rest.
 
 - Do the files/functions/variables referenced in the plan actually exist?
 - Does the current code state match the plan's current-state analysis section?

@@ -5,8 +5,11 @@ CONVENTIONS §1.1 and the stage-dispatch PRD "검토 수렴" section (2026-12-16
 report ends with one ``review-ledger`` JSON fence (``roles/worker-types/review.md``)::
 
     {"prior": {"<qualified id>": "closed" | "open" | "regressed"},
-     "findings": [{"id": "F1", "blocking": true, "origin": "first" | "delta" | "late",
-                   "requirement": "<what it threatens>", "title": "<short>"}]}
+     "findings": [{"id": "F1", "when": "usual", "then": "wrong", "blocking": true,
+                   "origin": "first" | "delta" | "late", "title": "<short>"}]}
+
+``when`` and ``then`` are the review stance's two words (``roles/units/_shared/stance.md``) and
+decide ``blocking``; a ledger written before them is read by its own ``blocking``.
 
 The runtime qualifies a report's own ids with its attempt (``<8 hex>.F1``) and hands the open
 and earlier-closed ids to the next round, so a reviewer names the same failure the same way.
@@ -53,6 +56,9 @@ from typing import Callable, Iterable, Mapping
 LEDGER_FENCE = "review-ledger"
 STATUSES = frozenset({"closed", "open", "regressed"})
 ORIGINS = frozenset({"first", "delta", "late"})
+WHEN = frozenset({"usual", "rare", "made"})
+THEN = frozenset({"lost", "wrong", "slow", "look", "rule"})
+BLOCKS = frozenset({("usual", "lost"), ("usual", "wrong"), ("rare", "lost")})
 STALLS = ("alternation", "repeat", "expansion", "no-progress", "unproven")
 RENDER_LIMIT = 40
 
@@ -70,6 +76,11 @@ def short_attempt(attempt_id: str) -> str:
 
 def qualify(attempt_id: str, local_id: str) -> str:
     return f"{short_attempt(attempt_id)}.{str(local_id).strip()}"
+
+
+def _word(value, words: frozenset) -> str:
+    value = value.strip().lower() if isinstance(value, str) else ""
+    return value if value in words else ""
 
 
 def parse_ledger(text: str) -> dict | None:
@@ -103,11 +114,13 @@ def parse_ledger(text: str) -> dict | None:
             if not isinstance(local, (str, int)) or not str(local).strip():
                 continue
             origin = item.get("origin")
+            when, then = _word(item.get("when"), WHEN), _word(item.get("then"), THEN)
             findings.append({
                 "id": str(local).strip(),
-                "blocking": item.get("blocking") is True,
+                "blocking": (when, then) in BLOCKS if when and then else item.get("blocking") is True,
+                "when": when,
+                "then": then,
                 "origin": origin if origin in ORIGINS else "",
-                "requirement": str(item.get("requirement") or "")[:200],
                 "title": str(item.get("title") or "")[:200],
             })
     return {"prior": prior, "findings": findings}
@@ -508,7 +521,7 @@ def reviewer_text(conv: Convergence | None, round_kind: str) -> str:
         lines.append("- Open blocking findings to report on in `prior` (closed/open/regressed): " + listed
                      + (f" (+{more} more in the prior reports)" if more > 0 else ""))
     elif conv.open_list:
-        lines.append("- The prior blocking report has no readable review-ledger: name each of its 🔴 items with "
+        lines.append("- The prior blocking report lists no 🔴 in a readable review-ledger: name each of its 🔴 items with "
                      "its status in your report and, for Markdown, list your own blockers in the ledger.")
     if conv.closed_findings:
         shown = conv.closed_findings[-RENDER_LIMIT:]
