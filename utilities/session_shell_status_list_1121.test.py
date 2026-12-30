@@ -287,7 +287,9 @@ class ListLogicTest(unittest.TestCase):
         first = out['first']
         # The first screen, in the designed order, the first line chosen (a mark `>` and the chosen ground, not the colour alone).
         self.assertTrue(first[0].startswith('LISTTITLE'), first)
-        self.assertEqual(first[1], 'updated 11-21 11:02')               # the age is the title band's, said once
+        # (the age is the title band's, said once; a date of another year carries its year)
+        stamp = '11-21 11:02' if time.localtime().tm_year == 2026 else '2026-11-21 11:02'
+        self.assertEqual(first[1], 'updated ' + stamp)
         self.assertIn('LISTONE', first[2])
         self.assertFalse([line for line in first if '기다리는' in line or line.lstrip().startswith('!')])     # no question here (11-22)
         run = first.index('하는 중 5')

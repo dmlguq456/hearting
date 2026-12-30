@@ -1290,6 +1290,24 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
         self.assertLess(gaps[1], 6.0 + woken[1] + 2.5)
         self.assertLessEqual(max(self.rests[woken[0] + 1:-1]), 6.0)
 
+    def test_a_waiting_watch_is_asked_again_only_once_something_came_up(self):
+        """Its result waits on bound work: the runner's own look sees that work end, and answers nothing till then."""
+        self.completion("runs", "opencode")
+        self.running = [{"harness": "opencode", "sid": "sid-parent-runs"}]
+        asked, ended = [], []
+
+        def at_rest(passes, seconds):
+            if passes == 2 and not ended:
+                asked.append(self.published.count(2))
+                if seconds > 8.0:
+                    ended.append(seconds)
+                    self.close("runs")
+
+        gaps = self.pass_gaps(2, at_rest=at_rest, wake_every=math.inf, watch_waits=True)
+        self.assertGreater(len(asked), 3, "it looks by itself")
+        self.assertEqual(set(asked), {1}, "the pass asked, and no look did")
+        self.assertLess(gaps[1], 6.0 + ended[0] + 2.5)
+
     def test_a_wake_tries_what_waits_for_a_window_that_opened_or_a_seat_that_went_on(self):
         import dispatch_recipient_inbox as inbox
         reopened, moved = self.message("sid-reopened"), self.message(
