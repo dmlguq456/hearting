@@ -978,6 +978,40 @@ class PureFoldTest(unittest.TestCase):
         self.assertEqual(len(two_replica), 1)
         self.assertEqual(len(three_replica), 1)
 
+    def test_the_last_history_is_folded_once_and_only_when_it_is_the_same(self):
+        self.addCleanup(setattr, protocol_v2, "_LAST_FOLD", None)
+        protocol_v2._LAST_FOLD = None
+        ops = [make_operation(replica_id=replica, counter=1, record_id=f"record-{index}", body=f"from-{index}")
+               for index, replica in enumerate((REPLICA_A, REPLICA_B, REPLICA_C))]
+        first = protocol_v2.fold_once(ops[:2])
+        wire = stable_result(first)
+        self.assertIs(protocol_v2.fold_once([canonical_bytes(op) for op in reversed(ops[:2])]), first)
+        self.assertEqual(wire, stable_result(fold_operations(ops[:2])))
+        # An operation checked for the kept fold is not checked again; other bytes are.
+        kept = first.classification.operations[ops[0]["op_id"]]
+        self.assertIs(validate_operation(ops[0], operation_path(ops[0]["op_id"])), kept)
+        with self.assertRaises(ProtocolError):
+            validate_operation(ops[0], operation_path(ops[1]["op_id"]))
+        changed = json_clone(ops[0])
+        changed["payload"]["counter"] = 2
+        with self.assertRaises(ProtocolError):
+            validate_operation(changed)
+        with self.assertRaises(ProtocolError):
+            protocol_v2.validate_operation(canonical_bytes(ops[0]) + b" ")
+        # A hard failure is folded every time and does not take the place of the kept fold.
+        broken = [protocol_v2.fold_once([*ops[:2], changed]) for _ in range(2)]
+        self.assertTrue(all(result.classification.hard_failures for result in broken))
+        self.assertIsNot(broken[0], broken[1])
+        self.assertIs(protocol_v2._LAST_FOLD, first)
+        larger = protocol_v2.fold_once(ops)
+        self.assertEqual(stable_result(larger), stable_result(fold_operations(ops)))
+        self.assertIs(protocol_v2._LAST_FOLD, larger)
+        budget = protocol_v2._WorkBudget
+        with mock.patch.object(protocol_v2, "_WorkBudget", side_effect=lambda: budget(0)), \
+                self.assertRaises(ProtocolError):
+            protocol_v2.fold_once(ops[:2])
+        self.assertIsNone(protocol_v2._LAST_FOLD)
+
     def test_concurrent_put_preserves_full_variants(self):
         left = make_operation(
             replica_id=REPLICA_A,

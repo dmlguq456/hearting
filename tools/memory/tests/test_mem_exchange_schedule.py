@@ -648,6 +648,63 @@ mem._schedule_exchange("write")
         self.assertEqual(set(self._outbox_states("a")), {"confirmed"})
         self.assertNotIn("failure_notice", self._state("a"))
 
+    def _worker_while_another_writes(self, *, writer_auto="on", patch=""):
+        """One worker; another process writes a memory while its first pass runs."""
+        writer = self._environment("a", remote=True, auto=writer_auto)
+        result = subprocess.run(
+            [sys.executable, "-c",
+             f"import subprocess, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem\n"
+             f"{patch}\n"
+             "fold, wrote = mem._ingest_and_fold_snapshot, []\n"
+             "def busy(*args, **kwargs):\n"
+             "    if not wrote:\n"
+             "        wrote.append(subprocess.run(\n"
+             f"            [sys.executable, {str(MEM)!r}, 'add', 'durable', 'lesson', 'written while the pass runs',\n"
+             f"             '--headline', 'late write'], env={writer!r}, check=True, stdout=subprocess.DEVNULL))\n"
+             "    return fold(*args, **kwargs)\n"
+             "mem._ingest_and_fold_snapshot = busy\n"
+             "mem._exchange_worker_run(0.0)\n"
+             "assert wrote\n"],
+            cwd=self.project, env=self._environment("a", remote=True),
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self._wait_idle("a")
+
+    def test_a_write_during_a_pass_is_no_failure_and_the_same_worker_sends_it(self):
+        for writer_auto in ("on", "0"):   # with and without a request of its own for an exchange
+            with self.subTest(writer_auto=writer_auto):
+                self._mem("a", "add", "durable", "lesson", f"written before the pass, {writer_auto}",
+                          "--headline", "early write", remote=True, auto="0")
+                runs = self._state("a").get("run_count", 0)
+                self._worker_while_another_writes(writer_auto=writer_auto)
+                state = self._state("a")
+                self.assertNotIn("failure_notice", state)
+                self.assertEqual(state["run_count"], runs + 2)
+                self.assertEqual(set(self._outbox_states("a")), {"confirmed"})
+                self.assertEqual(len(self._remote_ops()), len(self._outbox_states("a")))
+        self.assertNotIn("[sync]", self._mem("a", "recall", "early", remote=True).stderr)
+
+    def test_what_was_written_before_the_pass_and_did_not_go_out_is_still_announced(self):
+        self._mem("a", "add", "durable", "lesson", "written before the refusal",
+                  "--headline", "early write", remote=True, auto="0")
+        # The remote refuses every push.
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self._worker_while_another_writes()
+        self.assertEqual(self._state("a")["failure_notice"]["reason"], "push-retry-exhausted")
+        self.assertEqual(self._remote_ops(), [])
+        hook.unlink()
+        # Everything arrived, but this store could not note it for the earlier write.
+        self._worker_while_another_writes(
+            patch="step = mem.sync_v2.transition_outbox\n"
+                  "mem.sync_v2.transition_outbox = lambda con, op_id, state, *rest: (\n"
+                  "    None if state == 'confirmed' else step(con, op_id, state, *rest))")
+        self.assertEqual(self._state("a")["failure_notice"]["reason"], "unconfirmed-outbox")
+        self.assertIn("last background exchange failed: unconfirmed-outbox",
+                      self._mem("a", "recall", "early", remote=True, auto="0").stderr)
+
     def test_the_same_failure_reason_is_announced_once_per_six_hours(self):
         good_remote = self.remote
         self.remote = self.root / "missing-remote.git"

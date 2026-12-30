@@ -1536,11 +1536,11 @@ def _semantic_state_covered(connection: sqlite3.Connection, names: set[str]) -> 
         finally:
             if own_snapshot and connection.in_transaction:
                 connection.rollback()
-        operations = [
-            {"op_id": str(op_id), "payload": protocol.canonical_loads(bytes(payload))}
-            for op_id, payload in applied
-        ]
-        folded = protocol.fold_operations(operations)
+        # `envelope_bytes` writes the final newline itself, so a payload stored without it is caught here.
+        if any(bytes(payload[-1:]) != b"\n" for _op_id, payload in applied):
+            return False
+        folded = protocol.fold_once(
+            [protocol.envelope_bytes(str(op_id), bytes(payload)) for op_id, payload in applied])
         if folded.classification.hard_failures:
             return False
         expected = {
