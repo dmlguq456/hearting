@@ -4603,8 +4603,7 @@ class ParentCloseTest(unittest.TestCase):
             yield names
 
     def _refused_without_a_record(self, root, *calls):
-        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "another-session"}), self._opened(root) as names, \
-             mock.patch.object(CLOSE, "_compute", side_effect=AssertionError("asked for a run record")):
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "another-session"}), self._opened(root) as names:
             for call in calls:
                 with self.assertRaisesRegex(ValueError, "parent-close-owner-not-owned"):
                     call()
@@ -4650,11 +4649,12 @@ class ParentCloseTest(unittest.TestCase):
 
     def test_run_records_are_read_while_the_registry_lock_is_free(self):
         self.row("att-owner")
-        root = self._run_records(own__run=(self.aid("att-owner"), str(self.path)))
-        held, actual = [], Path.open
+        root = self._run_records(own__run=(self.aid("att-owner"), str(self.path)),
+                                 other__run=("att-other", "/other/route.json"))
+        held, actual, one_probe = [], Path.open, threading.Lock()
         def opened(path, *args, **kwargs):
             if root in path.parents or path.name == "resource-registry.json":
-                with open(str(self.jobs) + ".lock", "a") as probe:
+                with one_probe, open(str(self.jobs) + ".lock", "a") as probe:
                     try:
                         fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
@@ -4694,40 +4694,36 @@ class ParentCloseTest(unittest.TestCase):
         with mock.patch.object(Path, "open", broken):
             result = self.close()
         self.assertEqual((result["state"], [r["run_id"] for r in result["resources"]]), ("cancelled", ["own-run"]))
-        with mock.patch.object(os, "listdir", side_effect=OSError(116, "Stale file handle")), \
-             self.assertRaises(OSError):  # no record could be looked at: not "no run"
-            CLOSE.linked_resources(self.route, self.path, self.jobs, {self.aid("att-owner")})
 
-    def test_a_recorded_run_of_any_task_survives_a_stop_and_an_unread_record_defers_it(self):
+    def test_a_process_with_a_run_id_is_never_stopped_even_while_its_folder_is_out_of_sight(self):
         agent = self.process("att-owner")
         meta = self.row("att-owner", process=agent)
         other = self.process("att-owner", env={"HEARTING_COMPUTE_RUN_ID": "other-run"})
         unrecorded = self.process("att-owner", env={"HEARTING_COMPUTE_RUN_ID": "never-recorded"})
+        cleared = self.process("att-owner", env={"HEARTING_COMPUTE_RUN_ID": ""})  # no run at all
         root = self._run_records(other__run=("att-other", "/other/route.json"))
+        value = CLOSE.request(self.route, self.path, jobs=self.jobs, stop_resources=True)
+        shutil.move(root / "other-run", self.base / "out-of-sight")
         known = CLOSE.known_resources(self.route, self.path, self.jobs, {meta["attempt_id"]})
         agents, observed = CLOSE._agent_processes(meta, known)
-        self.assertEqual(({pid for pid, _ in agents}, observed), ({agent.pid, unrecorded.pid}, True))
-        record, actual_open, actual_stat = root / "other-run" / "meta.json", Path.open, Path.stat
-        def refusing(actual, number):
-            def call(path, *args, **kwargs):
-                if path in {record, root} if number == errno.ENOENT else path == record:
-                    raise OSError(number, os.strerror(number))
-                return actual(path, *args, **kwargs)
-            return call
-        # A record that does not open is still a run; one that cannot even be looked for (or a run
-        # folder that is gone) defers the stop. Neither ever makes its process a target.
-        for number in (errno.EACCES, errno.EIO, errno.ESTALE):
-            with self.subTest(unopened=number), mock.patch.object(Path, "open", refusing(actual_open, number)):
-                agents, observed = CLOSE._agent_processes(meta, known)
-                self.assertEqual(({pid for pid, _ in agents}, observed), ({agent.pid, unrecorded.pid}, True))
-        for number in (errno.EACCES, errno.EIO, errno.ESTALE, errno.ENOENT):
-            with self.subTest(unknown=number), mock.patch.object(Path, "stat", refusing(actual_stat, number)):
-                agents, observed = CLOSE._agent_processes(meta, known)
-                self.assertNotIn(other.pid, {pid for pid, _ in agents})
-                self.assertFalse(observed)
-        self.assertEqual(self.close(stop_resources=True)["state"], "cancelled")
-        self.assertIsNotNone(agent.wait(timeout=5)); self.assertIsNotNone(unrecorded.wait(timeout=5))
-        self.assertIsNone(other.poll())
+        self.assertEqual(({pid for pid, _ in agents}, observed), ({agent.pid, cleared.pid}, True))
+        self.assertEqual(CLOSE.continue_close(value, jobs=self.jobs)["state"], "cancelled")
+        self.assertIsNotNone(agent.wait(timeout=5)); self.assertIsNotNone(cleared.wait(timeout=5))
+        self.assertIsNone(other.poll()); self.assertIsNone(unrecorded.poll())
+
+    def test_an_earlier_attempts_unreadable_state_does_not_block_the_close(self):
+        # Same route, another attempt: its record is read, its state is nobody's question here.
+        self.row("att-owner")
+        root = self._run_records(own__run=(self.aid("att-owner"), str(self.path)),
+                                 past__run=("att-past", str(self.path)))
+        actual = Path.stat
+        def broken(path, *args, **kwargs):
+            if path == root / "past-run" / "exit_code":
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return actual(path, *args, **kwargs)
+        with mock.patch.object(Path, "stat", broken):
+            result = self.close()
+        self.assertEqual((result["state"], [r["run_id"] for r in result["resources"]]), ("cancelled", ["own-run"]))
 
     def test_every_protected_run_is_answered_from_one_process_walk(self):
         registry = str(self.base / "registry.json")

@@ -409,13 +409,7 @@ def _plan(jobs, rows, aid):
             continue  # its own committed result stands
         resources = _known_resources(meta, jobs, attempts)
         try:
-            # Work needs the caller's authority, and a refused caller looks at no run record. An open
-            # row, or a process that carries no run id, is work already; only a stopped row with
-            # nothing else left asks whose the processes with a run id are.
-            processes, observed = ([], False) if resources is None else _agent_processes(
-                meta, resources, registered=lambda _run_id: True)
-            if observed and not processes and fields[1] not in OPEN:
-                processes, observed = _agent_processes(meta, resources)
+            processes, observed = ([], False) if resources is None else _agent_processes(meta, resources)
         except OSError:
             processes, observed = [], False
         if not observed:
@@ -632,10 +626,11 @@ def request(route, path, *, jobs=None, stop_resources=False, summary=None, commi
         # Authority first, then every file read, both before the registry lock: other work
         # registers and settles under it. Inside, the same judgment is made again on the
         # locked rows; a run started in between is found by `continue_close`, like a later one.
-        if _close_attempts(route, path, jobs, _rows(jobs), stop_resources) is None:
+        chosen = _close_attempts(route, path, jobs, _rows(jobs), stop_resources)
+        if chosen is None:
             return None
         registered = _registry_rows(route, jobs)
-        runs = _route_runs(route, path)
+        runs = _route_runs(route, path, chosen[1])
         jobs.parent.mkdir(parents=True, exist_ok=True)
         with Path(str(jobs) + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -649,8 +644,8 @@ def request(route, path, *, jobs=None, stop_resources=False, summary=None, commi
                      "stop_resources": bool(stop_resources), "at": WS.now_iso(),
                      "summary": summary, "head_commit": commit}
             value["resources"] = _linked(route, path, jobs, attempts, registered, runs)
-            # A finished run has nothing left to protect. Every pass reads the registries again,
-            # so this copy only stands in for one that cannot be read later.
+            # Every pass reads the registries again, so this copy only stands in for one that
+            # cannot be read later. An ended run has nothing left to protect.
             value["protected_resources"] = [
                 r for r in _known(registered) if r["row"].get("status") not in {"succeeded", "failed"}]
             # Capture escaped payloads before stopping their launcher or agent.
@@ -733,9 +728,8 @@ def _known(registered):
 def known_resources(route, path, jobs, attempts):
     """What a stop must recognise as someone's run: every registered resource row.
 
-    Compute runs are not listed. A stop meets one only as a process that carries its id, and
-    `_agent_processes` then looks for that one record (`_compute_run_registered`), so the answer
-    covers every recorded run and does not cost more as records pile up."""
+    Compute runs need no list: their processes carry a run id, and `_agent_processes` leaves
+    those alone whoever started the run."""
     return _known(_registry_rows(route, jobs))
 
 
@@ -760,8 +754,8 @@ def _handed_over_runs(route, path):
         return None
 
 
-def _route_runs(route, path):
-    """Compute runs recorded for this route, as ``(attempt_id, resource)``; None for a run it took over.
+def _route_runs(route, path, attempts):
+    """Compute runs ``attempts`` started for this route, as ``(attempt_id, resource)``; None for a run it took over.
 
     Every record is read, side by side: a folder name's time comes from the clock of the server
     that started the run, so it rules nothing out. A record that cannot be read is passed over."""
@@ -775,7 +769,10 @@ def _route_runs(route, path):
     root = Path(config["run_root"])
     if not root.is_dir():
         return []
-    names = os.listdir(root)
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
     handed_over = _handed_over_runs(route, path) if _took_over(route) else set()
     own, route_file = str(route["route_id"]).encode(), str(path.resolve())
 
@@ -807,8 +804,8 @@ def _route_runs(route, path):
             if (handed_over is None or name in handed_over) and _holds(
                     route, OWNER_RESOURCE.compute_holder(provenance, run_id=name)):
                 runs.append((name, None))
-            elif exact:
-                runs.append((name, provenance.get("attempt_id") or ""))
+            elif exact and provenance.get("attempt_id") in attempts:
+                runs.append((name, provenance["attempt_id"]))
         return list(pool.map(resource, runs))
 
 
@@ -833,32 +830,7 @@ def linked_resources(route, path, jobs, attempts, registered=None):
     """Discover existing run records, never GPU census or a project-name match."""
     return _linked(route, path, jobs, attempts,
                    _registry_rows(route, jobs) if registered is None else registered,
-                   _route_runs(route, path))
-
-
-def _compute_run_registered(run_id):
-    """Whether compute-hosts has a record of this run. OSError when that cannot be told now.
-
-    Only the record's existence is asked, not its content: a record that is there but does not
-    open is still somebody's run, and only a readable run folder without it proves there is none."""
-    if not run_id or run_id != os.path.basename(run_id) or run_id in {".", ".."}:
-        return False
-    compute = _compute()
-    try:
-        config = compute.load_config()
-    except compute.ConfigError as error:
-        if getattr(error, "status", "missing") in {"missing", "template"}:
-            return False  # no compute hosts here, so no record
-        raise OSError(str(error)) from error
-    if compute._namespace_self(config):
-        return False
-    root = Path(config["run_root"])
-    try:
-        (root / run_id / "meta.json").stat()
-        return True
-    except (FileNotFoundError, NotADirectoryError):
-        root.stat()  # the run folder itself answers, or this proves nothing
-        return False
+                   _route_runs(route, path, attempts))
 
 
 def _compute():
@@ -1070,10 +1042,11 @@ def _drain_workflow(value, ledger, resources, grace, kill_wait):
         time.sleep(0.02)
 
 
-def _classify_agent_processes(meta, resources, *, terminal=False, registered=None):
+def _classify_agent_processes(meta, resources, *, terminal=False, any_compute=False):
     """Filter resource branches before selecting exact agent PID/start pairs.
 
-    ``registered`` tells whether a compute run outside ``resources`` is recorded at all."""
+    ``any_compute``: a process that carries a compute run id is no agent even when ``resources``
+    does not name its run. Continuation asks without it, and counts only the runs it is given."""
     if meta.get("launch_claimed") == "0" and not meta.get("pid"):
         return [], True, {}
     identities = DC.authoritative_process_identities(meta)
@@ -1106,7 +1079,7 @@ def _classify_agent_processes(meta, resources, *, terminal=False, registered=Non
                  if pair in members} if members else {}
     members -= preserved.keys()
     # Resource-run environment tags also identify a re-setsid branch.
-    run_ids, asked = {r["run_id"] for r in resources}, {}
+    run_ids = {r["run_id"] for r in resources}
     compute_records = {r["run_id"]: r for r in resources if r["kind"] == "compute"}
     agents = []
     observed = group.state != "unverifiable" and tagged.state != "unverifiable"
@@ -1123,13 +1096,6 @@ def _classify_agent_processes(meta, resources, *, terminal=False, registered=Non
         tag = b"HEARTING_COMPUTE_RUN_ID="
         tags = {item[len(tag):].decode(errors="surrogateescape") for item in env if item.startswith(tag)}
         matches = sorted(tags & run_ids)
-        if not matches and registered:
-            try:
-                asked.update({rid: registered(rid) for rid in tags - asked.keys()})
-            except OSError:
-                observed = False  # its run could not be looked up: as unread as its environment
-                continue
-            matches = sorted(rid for rid in tags if asked[rid])
         if matches:
             # Keep cleanup's existing selection. Continuation preserves only a
             # registered compute record, never a resource-only ID used as a compute tag.
@@ -1137,6 +1103,8 @@ def _classify_agent_processes(meta, resources, *, terminal=False, registered=Non
                 if rid in compute_records:
                     preserved[(pid, start)] = compute_records[rid]
                     break
+            continue
+        if any_compute and any(tags):  # an ordinary tmux launch clears the name to ""
             continue
         agents.append((pid, start))
     return agents, observed, preserved
@@ -1182,9 +1150,11 @@ def unobservable_pending(result):
         and set(pending) <= set(result.get("unobservable_attempts") or [])
 
 
-def _agent_processes(meta, resources, *, terminal=False, registered=_compute_run_registered):
-    """The attempt's own processes. A compute run's are never among them, whoever started the run."""
-    agents, observed, _ = _classify_agent_processes(meta, resources, terminal=terminal, registered=registered)
+def _agent_processes(meta, resources, *, terminal=False):
+    """The attempt's own processes, which a stop may signal. A compute run's are never among them,
+    whoever started it and whether or not its record can be seen: only `compute-hosts` gives a
+    process a run id (`_non_resource_targets` reads it the same way)."""
+    agents, observed, _ = _classify_agent_processes(meta, resources, terminal=terminal, any_compute=True)
     return agents, observed
 
 
