@@ -183,6 +183,31 @@ class CrossLanguage(unittest.TestCase):
                         self.assertTrue(self.watcher(root, socket)._historical_notice_receipt(record, SESSION))
                     self.assertEqual(pending.read(root, SESSION, record["delivery_id"])["state"], "acked")
 
+    def test_a_notice_is_known_by_its_marker_whatever_it_would_say_now(self):
+        """Also a reworded one; never another record's marker, a person's paste, or one not read yet."""
+        def item(client_id, text):
+            return [{"turn_id": "turn-1", "item_id": "item-1", "item_type": "userMessage", "ordinal": 1,
+                     "item": {"type": "userMessage", "id": "item-1", "clientId": client_id,
+                              "content": [{"type": "text", "text": text}]}}]
+
+        for kind in NOTICE_KINDS:
+            root, record, body = self.accepted_send(kind, "en")
+            other = body[:-4] + ("0000" if not body.endswith("0000") else "1111")
+            state = lambda: pending.read(root, SESSION, record["delivery_id"])["state"]
+            before = state()
+            with self.subTest(kind=kind), \
+                 mock.patch.object(courier.notice_receipt, "native_text", return_value="Wording of a later release."):
+                for entries in ([], item("01a2ba0e-471f-73f1-8d3e-a795c203b8db", body)):
+                    self.assertFalse(self.watcher(root, self.history(entries))._historical_notice_receipt(record, SESSION))
+                for text in (other, body.rsplit("\n", 1)[0]):
+                    with self.assertRaisesRegex(codex_queue_delivery.QueueDeliveryError, "queue-peer-history-conflict"):
+                        self.watcher(root, self.history(item(record["delivery_id"], text)))._historical_notice_receipt(
+                            record, SESSION)
+                self.assertEqual(state(), before)
+                self.assertTrue(self.watcher(root, self.history(item(record["delivery_id"], body)))
+                                ._historical_notice_receipt(record, SESSION))
+                self.assertEqual(state(), "acked")
+
     def test_a_queued_notice_is_recognized_and_never_added_again(self):
         for kind in NOTICE_KINDS:
             for sent, read in PAIRS:
@@ -251,7 +276,7 @@ class CrossLanguage(unittest.TestCase):
 
     # -- Codex native queue: completions ------------------------------------------------
 
-    def test_a_queued_completion_body_is_among_the_match_candidates(self):
+    def test_a_waiting_completion_is_known_whole_in_either_language(self):
         for sent, read in PAIRS:
             with self.subTest(sent=sent, read=read):
                 root, records = self.completion("codex-native-queue")
@@ -259,11 +284,14 @@ class CrossLanguage(unittest.TestCase):
                 with language(sent):
                     single = codex_queue_delivery.native_completion_body(
                         SESSION, records, receipt, join.completion_followup_text(receipt, jobs=jobs))
-                    batch = codex_queue_delivery.native_batch_unit_bodies(root, SESSION, records)[0]
+                    batch = codex_queue_delivery.native_batch_unit_body(root, SESSION, records)
                 with language(read):
-                    self.assertIn(single, codex_queue_delivery.native_completion_bodies(
-                        SESSION, records, receipt, join.completion_match_followups(receipt, jobs=jobs)))
-                    self.assertIn(batch, codex_queue_delivery.native_batch_unit_bodies(root, SESSION, records))
+                    for text, form in ((single, False), (batch, True)):
+                        client_id = codex_queue_delivery.native_client_message_id(
+                            SESSION, [record["delivery_id"] for record in records], batch=form)
+                        for shown, ours in ((text, True), (text + "\nDo Y instead.", False)):
+                            self.assertIs(codex_queue_delivery.wholly_ours(
+                                root, SESSION, client_id, [{"type": "text", "text": shown}], receipt), ours)
 
     def test_a_batch_at_the_size_limit_splits_the_same_way_in_every_language(self):
         root, records = self.completion("codex-native-queue", count=2)

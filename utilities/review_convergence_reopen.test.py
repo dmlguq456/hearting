@@ -380,6 +380,13 @@ class ReopenTest(unittest.TestCase):
         self.assertEqual(owner_terminal_prerequisites(work.route, owner, work.jobs), {})
 
 
+def sent_followups(receipt, jobs):
+    """Every wording a matcher that goes by the text accepts, the current one first (`COMPLETION_MATCH_VARIANTS`)."""
+    import notice_text
+    return JOIN.with_sent_wordings(JOIN.completion_followup_text(receipt, jobs=str(jobs), lang=lang, **options)
+                                   for lang in notice_text.languages() for options in JOIN.COMPLETION_MATCH_VARIANTS)
+
+
 class NoticeTest(unittest.TestCase):
     def test_an_owner_that_ended_on_the_ended_review_is_told_what_a_correction_does(self):
         for verdict in ("FAIL", "BLOCKED"):
@@ -405,7 +412,7 @@ class NoticeTest(unittest.TestCase):
                 owner = work.owner["attempt_id"]
                 work.correct("fix it at the source")
                 self.assertNotIn("Findings still open", work.notice()[0])
-                variants = JOIN.completion_match_followups(receipt, jobs=str(work.jobs))
+                variants = sent_followups(receipt, work.jobs)
                 self.assertIn(text, variants)
                 self.assertIn(before, variants)
                 # ... and after the work went on: the notice is read as of that owner's own end
@@ -413,7 +420,7 @@ class NoticeTest(unittest.TestCase):
                 work.change()
                 work.verdict()
                 self.assertNotEqual(work.owner["attempt_id"], owner)
-                self.assertIn(text, JOIN.completion_match_followups(receipt, jobs=str(work.jobs)))
+                self.assertIn(text, sent_followups(receipt, work.jobs))
 
     def test_every_other_end_keeps_its_notice(self):
         # a decision only the person can make: BLOCKED before the review ended, or on work a correction opened again
