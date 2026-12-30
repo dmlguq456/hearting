@@ -62,13 +62,13 @@ need adapters/codex/skills/autopilot-refine/SKILL.md 'capabilities/autopilot-ref
 
 # 4. adapter bootstraps
 need adapters/claude/CLAUDE.md 'handle one reversible outcome inline' 'Claude main session judges one local completion unit'
-need adapters/claude/CLAUDE.md 'Start routes with:' 'Claude uses compose for other new work'
+need adapters/claude/CLAUDE.md 'Other work starts with:' 'Claude uses compose for other new work'
 need adapters/claude/CLAUDE.md  'headless worker dispatch'         'Claude bootstrap delegation-surface 실현'
 need adapters/codex/AGENTS.md 'handle one reversible outcome inline' 'Codex main session judges one local completion unit'
-need adapters/codex/AGENTS.md 'Start routes with:' 'Codex uses compose for other new work'
+need adapters/codex/AGENTS.md 'Other work starts with:' 'Codex uses compose for other new work'
 need adapters/codex/AGENTS.md 'never silently extends to registered' 'Codex bootstrap delegation-surface 실현'
 need adapters/opencode/AGENTS.md 'handle one reversible outcome inline' 'OpenCode main session judges one local completion unit'
-need adapters/opencode/AGENTS.md 'Start routes with:' 'OpenCode uses compose for other new work'
+need adapters/opencode/AGENTS.md 'Other work starts with:' 'OpenCode uses compose for other new work'
 
 # 5. Claude skill realization
 need skills/autopilot-lab/SKILL.md 'core/WORKFLOW.md §0.2'         'lab SKILL semantic routing 참조'

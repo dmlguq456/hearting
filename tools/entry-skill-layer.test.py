@@ -59,7 +59,7 @@ for bootstrap in (
         assert predicate in routing, f"{bootstrap} lost direct predicate: {predicate}"
     assert "Records are automatic without task, compose, finish or capability-info calls" in routing
     assert "Compose before scope grows" in routing
-    assert "Start routes with:" in routing
+    assert "Other work starts with:" in routing
 
 
 

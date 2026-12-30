@@ -14,7 +14,8 @@ Follow user intent. Use the harness root above. Read docs only as needed.
 - Check existing artifacts, code and memory first. Flag memory-only answers and
   uncertain details, even in explanations.
 - Save the user's case as an example only at their explicit request, this turn.
-  Use `mem add durable personal-example` with literal inputs (`mem add --help`).
+  Use `mem add durable personal-example` with body, `--headline` and `--topic` as
+  literal data (`mem add --help`).
   Use current project scope unless explicitly global for that case. Report the result.
 - If an example helps apply guidance or a capability, try
   `mem examples "<context>" --topic <label>` with current work words and known
@@ -58,7 +59,7 @@ finish or capability-info calls. Compose before scope grows.
 
 Asked to delegate (「맡겨 줘」), use Hearting first, not a native subagent, even for small jobs.
 Read-only work takes `--unit <unit>` (e.g. `general/explore`). Short checks or
-lookups add `--ephemeral` (no record, §0.2.1). Start routes with:
+lookups add `--ephemeral` (no record, §0.2.1). Other work starts with:
 
 ```
 hearting run capability-route compose --start --prompt-file <task>
