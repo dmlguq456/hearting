@@ -275,8 +275,12 @@ def input_digest(text: str) -> str:
 
 
 def _recorded_input_digest(jobs: Path, attempt_id: str) -> str | None:
-    """The input digest the registry's row of this attempt holds, or None."""
-    for line in dispatch_registry_cache.registry_file_lines(jobs):
+    """The input digest the registry's row of this attempt holds; None too when it cannot be read."""
+    try:
+        lines = dispatch_registry_cache.registry_file_lines(jobs)
+    except OSError:
+        return None
+    for line in lines:
         if line_may_hold(line, attempt_id):
             fields = line.split("\t")
             if len(fields) == 6 and row_has_attempt(fields[5], attempt_id):
