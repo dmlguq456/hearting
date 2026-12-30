@@ -251,15 +251,15 @@ const setTimeout=(run,delay)=>{waits.push(delay);return run;},clearTimeout=()=>{
 const projection=()=>draws.push(clock);
 """ + host[start:host.index("\n// 11-15 (popup design", start)] + r"""
 const [root]=process.argv.slice(1),usage=path.join(root,'usage','codex.json'),git=path.join(root,'git-display','a.json');
-const other=path.join(root,'sessions','1.json'),events={};
+const other=path.join(root,'sessions','1.json'),store=path.join(root,'memory','memory.db'),events={};
 fs.watch=(directory,event)=>{events[directory]=event;return {close(){},on(){}};};
 const put=(file,value)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(value));};
 const write=(file,value,after)=>{put(file,value);clock+=after;waits.length=0;
   events[path.dirname(file)]('rename',path.basename(file));return waits[0];};
 const drawn=()=>{const run=projectionTimer;clock=projectionDue;run();};
 const look=(used,at)=>({fetched_at:at,attempted_at:at,payload:{used,resets_at:900},providers:{a:{state:'usable',observed_at:at}}});
-put(usage,look(1,1));put(git,{observed_at:1,completed_at:1,git:{dirty:0}});put(other,{observed_at:1});
-observeFiles([usage,git,other]);
+put(usage,look(1,1));put(git,{observed_at:1,completed_at:1,git:{dirty:0}});put(other,{observed_at:1});put(store,1);
+observeFiles([usage,git,other,store,store+'-wal']);
 assert.equal(write(usage,look(1,2),100),25);drawn();                 // nothing to compare with yet
 assert.equal(write(usage,look(1,3.5),1000),14000);                   // the times alone: the rest of the pause
 assert.equal(write(usage,look(1,4),1000),undefined);                 // the same redraw stands for it
@@ -270,6 +270,11 @@ assert.equal(write(git,{observed_at:3,completed_at:3.25,git:{dirty:0}},5000),100
 assert.equal(write(git,{observed_at:4,completed_at:4,git:{dirty:0}},60000),25);drawn();      // a pause already over
 assert.equal(write(git,{observed_at:5,completed_at:5,git:{dirty:1}},100),25);drawn();
 for(const at of [2,3])assert.equal(write(other,{observed_at:at},100),25),drawn();            // any other file as before
+// The memory store written on end, as an exchange between hosts does: one redraw in each pause, the last write drawn.
+let drew=draws.length;clock+=60000;assert.equal(write(store,2,0),25);drawn();
+for(let n=0;n<290;n++){write(n%2?store:store+'-wal',n,100);if(clock>=projectionDue)drawn();}
+assert.equal(draws.length-drew,2);drawn();assert.equal(draws.length-drew,3);
+assert.equal(write(usage,look(3,9),100),25);drawn();assert.equal(write(store,3,100),TIMES_PAUSE-100);draws.length=9;projectionTimer=undefined;
 fs.unlinkSync(usage);clock+=100;waits.length=0;events[path.dirname(usage)]('rename','codex.json');assert.equal(waits[0],25);
 assert.equal(draws.length,9);
 """
