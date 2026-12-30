@@ -987,9 +987,10 @@ class OpenWindowRoleTest(WatchBase):
         self.assertEqual(self.supervised("claude", "predecessor"), ["child"])
 
     def takes_up_after(self):
-        """The old window, still open, supervises a new target and watches again."""
+        """The old window, still open, supervises a new target (chosen in the same second as a moved one) and
+        watches again."""
         self.supervises("claude", "predecessor", {"harness": "codex", "session_id": "since", "name": "since"},
-                        "w1:p1", ts="2026-12-29T09:00:00Z")
+                        "w1:p1")
         self.watch("codex:child", "--until", "blocked")
         return sorted(entry["session_id"] for row in
                       self.handover.resolved_steward_relations("claude", "predecessor") for entry in row["targets"])
@@ -1035,6 +1036,62 @@ class OpenWindowRoleTest(WatchBase):
         self.assertIn("since", kept)
         self.assertNotIn("its-own", kept)
         self.assertNotIn("successor", kept)  # what did move is no longer the old window's
+
+    def stopped_once_accepted(self):
+        """The acceptance is recorded and nothing has moved yet."""
+        self.hand_to_the_open_window()
+        with mock.patch.object(self.steward, "hand_over_role", side_effect=OSError("busy")), \
+             self.assertRaisesRegex(ValueError, "handoff-role-unsettled"):
+            self.accept()
+
+    def replay(self):
+        row, = self._pending_handoffs()
+        self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+
+    def test_what_is_taken_up_before_anything_moved_stays_with_the_old_window(self):
+        self.stopped_once_accepted()
+        self.takes_up_after()
+        self.replay()
+        self.assertEqual(self.supervised("claude", "successor"), ["child", "its-own"])
+        self.assertEqual(self.supervised("claude", "predecessor"), ["since"])
+        self.assertEqual(self.open_watches(), [("predecessor", ["blocked"]), ("successor", ["idle"])])
+
+    def test_a_target_that_changes_its_id_before_the_move_still_goes(self):
+        self.hand_to_the_open_window()
+        self.supervises_launch()
+        with mock.patch.object(self.steward, "hand_over_role", side_effect=OSError("busy")), \
+             self.assertRaisesRegex(ValueError, "handoff-role-unsettled"):
+            self.accept()
+        self.assertTrue(peer_message.complete_started_target(  # a launch gets its session ID
+            "claude", "predecessor", target_harness="codex", anchor=[4321, "99"], target_session_id="launched"))
+        self.tidy._append_ledger_entry(self.tidy._pane_seat_of("w1:p9"), {  # the watched child clears itself
+            "event": "succession", "source": "tidy-clear", "harness": "codex", "from": "child", "sid": "child2",
+            "ts": time.time()})
+        seat = self.tidy._pane_seat_of("w1:p1").as_dict()
+        self.assertTrue(peer_message.grant_steward(  # and its supervisor follows it
+            "claude", "predecessor", {"harness": "codex", "session_id": "child2", "name": "child"}, "watch",
+            "2026-12-29T09:00:00Z", "watch", steward_seat=seat, admit=lambda: ["child"])["written"])
+        self.replay()
+        self.assertEqual(self.supervised("claude", "successor"), ["child2", "its-own", "launched"])
+        self.assertEqual(self.supervised("claude", "predecessor"), [])
+
+    def supervises_launch(self):
+        self.supervises("claude", "predecessor", {"harness": "codex", "session_id": None, "name": "launch",
+                                                  "pane": "w1:p7",
+                                                  "start_process": [4321, "99"]}, "w1:p1")
+
+    def test_a_role_that_cannot_be_read_accepts_nothing_yet(self):
+        self.hand_to_the_open_window()
+        with mock.patch.object(self.steward, "supervision_scope", side_effect=OSError("busy")), \
+             self.assertRaisesRegex(ValueError, "handoff-role-unsettled"):
+            self.accept()
+        row, = self._pending_handoffs()
+        self.assertNotIn("acceptance", row)
+        self.assertEqual((self.supervised("claude", "predecessor"), self.supervised("claude", "successor")),
+                         (["child", "successor"], ["its-own"]))
+        self.accept()
+        self.assertEqual((self.supervised("claude", "predecessor"), self.supervised("claude", "successor")),
+                         ([], ["child", "its-own"]))
 
     def test_a_request_moves_no_supervision(self):
         self.seat("claude", "claude")

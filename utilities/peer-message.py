@@ -7931,9 +7931,19 @@ def _record_validated_receiver_notice(trailer, recipient, project, summary, refs
     return _record(args, exact_receiver_evidence=proof)
 
 
-def _named_target(generation, entry):
-    """How a handoff names one target of a role: by when it was chosen, which a follow of the target keeps."""
-    return (generation, entry.get("ts"))
+def _named_targets(only):
+    """The targets a handoff named (``peer-steward.supervision_scope``), each also under the ID a /clear
+    has given it since."""
+    import dispatch_seat_handover as handover
+    return {(generation, harness, known, ts) for generation, harness, first, ts in only["targets"] if first
+            for known in (first, handover.chain_end(harness, first)[0])}
+
+
+def _is_named(named, generation, entry):
+    """Whether this target is one of them: by its ID, or by the name a launch had before its ID arrived,
+    and by when it was chosen (a follow keeps that time, a new choice does not)."""
+    return any((generation, entry.get("harness"), known, entry.get("ts")) in named
+               for known in (entry.get("session_id"), entry.get("name")))
 
 
 def _release_role_relations(harness, session_id, *, seat=None, named=None):
@@ -7943,7 +7953,7 @@ def _release_role_relations(harness, session_id, *, seat=None, named=None):
     idempotent), ``fresh`` counts those this call actually revoked. Only the holder lets
     a role go: one already handed to a successor (origin is this session, holder is not)
     stays. A relation without a seat key is skipped. Failures raise ``RuntimeError``.
-    ``named`` (a handoff's ``_named_target`` set): a relation with a target outside it stays.
+    ``named`` (a handoff's ``_named_targets``): a relation with a target outside them stays.
     """
     import dispatch_seat_handover as handover
     import session_tidy as tidy
@@ -7986,7 +7996,7 @@ def _release_role_relations(harness, session_id, *, seat=None, named=None):
                         and (row.get("holder") or {}).get("sid") == session_id}
             selected = [relation for relation in selected
                         if handover._role_identity(relation) in held_now
-                        and (named is None or all(_named_target(relation["generation"], entry) in named
+                        and (named is None or all(_is_named(named, relation["generation"], entry)
                                                   for entry in relation.get("targets") or ()))]
             relations_by_seat[key] = selected
             for relation in selected:
@@ -8023,7 +8033,7 @@ def hand_over_steward(harness, session_id, successor_harness, successor_id, *, s
     taken up since stays in its own marker, alone."""
     import dispatch_seat_handover as handover
     import session_tidy as tidy
-    named = None if only is None else {tuple(target) for target in only["targets"]}
+    named = None if only is None else _named_targets(only)
     with contextlib.ExitStack() as locks:
         if seat is not None:  # the order every role writer takes: seat, then grant
             locks.enter_context(tidy.seat_lock(seat.key, wait=10.0))
@@ -8031,7 +8041,7 @@ def hand_over_steward(harness, session_id, successor_harness, successor_id, *, s
         held = handover.resolved_steward_relations(harness, session_id, strict=True)
         if named is not None:
             held = [dict(role, targets=[entry for entry in role.get("targets") or ()
-                                        if _named_target(role.get("generation"), entry) in named])
+                                        if _is_named(named, role.get("generation"), entry)])
                     for role in held]
             held = [role for role in held if role["targets"]]
         if not held:
@@ -8073,7 +8083,7 @@ def hand_over_steward(harness, session_id, successor_harness, successor_id, *, s
             if isinstance(old, dict):
                 was = kept_targets(old)
                 generation = handover.steward_marker_generation(old)
-                since = {key: entry for key, entry in was.items() if _named_target(generation, entry) not in named}
+                since = {key: entry for key, entry in was.items() if not _is_named(named, generation, entry)}
                 if since and len(since) < len(was):
                     old_tmp = old_path.with_name(old_path.name + ".tmp")
                     old_tmp.write_text(json.dumps(dict(old, targets=since), ensure_ascii=False), encoding="utf-8")
@@ -8366,7 +8376,7 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None, on
     else:
         try:
             selected, fresh = _release_role_relations(
-                harness, session_id, named=None if only is None else {tuple(target) for target in only["targets"]})
+                harness, session_id, named=None if only is None else _named_targets(only))
             summary["roles"] = selected
         except RuntimeError:
             selected, fresh = 0, 0

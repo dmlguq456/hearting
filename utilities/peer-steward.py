@@ -4576,11 +4576,12 @@ def session_reopened(harness, sid):
 
 
 def supervision_scope(predecessor):
-    """What a handoff of this session moves, named before any of it moves: what the still-open session
-    takes up afterwards is its own, however often the move is run again."""
+    """What a handoff of this session moves, named as it is accepted: what the still-open session takes
+    up afterwards is its own, however often the move is run again."""
     import dispatch_seat_handover as handover
     old = (predecessor["harness"], predecessor["session_id"])
-    return {"targets": [list(peer_message._named_target(role.get("generation"), entry))
+    return {"targets": [[role.get("generation"), entry.get("harness"),
+                         entry.get("session_id") or entry.get("name"), entry.get("ts")]
                         for role in handover.resolved_steward_relations(*old, strict=True)
                         for entry in role.get("targets") or ()],
             "watches": [reference["watch_id"] for reference in handover.resolved_watch_references(*old, strict=True)]}

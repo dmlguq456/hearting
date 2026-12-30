@@ -2037,13 +2037,14 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward, replay=Fa
         sources = [(context["predecessor"]["harness"], context["predecessor"]["session_id"]),
                    st._handover_origin(relation)]  # a successor that ended held the seat until this one
         try:
-            if "supervision_named" not in acceptance:  # once, before any of it moves
-                acceptance["supervision_named"] = [
-                    [harness, sid, steward.supervision_scope({"harness": harness, "session_id": sid})]
-                    for harness, sid in dict.fromkeys(source for source in sources if source)]
+            if "supervision_named" not in acceptance:  # accepted before an acceptance named it
+                acceptance["supervision_named"] = steward.supervision_scope(predecessor)
                 peer._save_pending(row)
-            for harness, sid, scope in acceptance["supervision_named"]:
-                steward.hand_over_role({"harness": harness, "session_id": sid}, successor, successor_seat, scope)
+            for harness, sid in dict.fromkeys(source for source in sources if source):
+                source = {"harness": harness, "session_id": sid}
+                # Any other source is over and takes nothing up: what it holds now is what it held.
+                steward.hand_over_role(source, successor, successor_seat, acceptance["supervision_named"]
+                                       if sid == predecessor["session_id"] else steward.supervision_scope(source))
         except (OSError, ValueError, RuntimeError, st.StateError) as exc:
             raise ValueError("handoff-role-unsettled") from exc  # replayed like an unread registry
         acceptance["supervision_moved"] = True
@@ -2226,6 +2227,11 @@ def accept_handoff(ref, caller, *, steward=None):
             raise ValueError("handoff-acceptance-continuation-unavailable")
         acceptance = dict(row.get("acceptance") or {}, read_and_accepted=True)
         predecessor = context["predecessor"]
+        if (row.get("acceptance") or {}).get("read_and_accepted") is not True:
+            try:  # in the one record with the acceptance: what the old window takes up after it stays its own
+                acceptance["supervision_named"] = steward.supervision_scope(predecessor)
+            except (OSError, ValueError, RuntimeError, st.StateError) as exc:
+                raise ValueError("handoff-role-unsettled") from exc  # not accepted: nothing has moved
         with steward._retire_source_lock(predecessor):
             # Publish the card guard before acceptance can become visible to a
             # normal retire already waiting or between a phase claim and input.
