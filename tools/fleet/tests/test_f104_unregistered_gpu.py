@@ -258,7 +258,6 @@ class UnregisteredGpuRowTest(UnregisteredGpuTestBase):
         session = Session(harness="codex", pid=101, proc_start="11", cwd=SR_CWD,
                           session_id=SESSION_ID, title="managed", liveness="working",
                           app_server=True)
-        session._managed_client_present = False
         render.set_compute_hosts(snapshot)
         gpu_resources = render._gpu_session_resources()
         group = {"sessions": [session], "jobs": []}

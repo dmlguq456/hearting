@@ -458,10 +458,10 @@ def _known_parentless_support_job(job):
             and getattr(job, "worker_type", None) == "support"
             and not any(getattr(job, key, None) for key in (
                 "parent_sid", "parent_slug", "parent_cwd", "parent_attempt_id",
-                "parent_managed_dir", "route_id", "owner_route_id"))
+                "route_id", "owner_route_id"))
             and not any(metadata.get(key) for key in (
                 "parent_sid", "parent_session_id", "parent", "parent_slug", "parent_cwd",
-                "parent_worktree", "parent_attempt_id", "parent_managed_dir", "managed_sidecar_log",
+                "parent_worktree", "parent_attempt_id", "managed_sidecar_log",
                 "route_id", "route_file", "owner_route_id", "owner_route_file")))
 
 

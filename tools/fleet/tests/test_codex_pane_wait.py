@@ -60,11 +60,10 @@ class CodexPaneWaitTest(unittest.TestCase):
     def test_cold_full_prepare_wait_can_attach_current_pane_sid(self):
         sid = "0100000d-0000-7000-8000-00000000013c"
         session = SimpleNamespace(harness="codex", pid=123, proc_start="start-1", cwd="/work",
-                                  app_server=False, managed_dir=None, is_child=False, session_id=None)
+                                  app_server=False, is_child=False, session_id=None)
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch.object(codex, "_home", return_value=tmp), \
              mock.patch.object(codex, "process_rollouts", return_value=({}, set())), \
-             mock.patch.object(codex, "_transfer_managed_rollouts"), \
              mock.patch.object(codex, "_tick_subagents"), \
              mock.patch.object(herdr, "codex_pane_sessions", return_value={123: sid}) as pane_read, \
              mock.patch.object(procscan, "read_environ", return_value={}), \

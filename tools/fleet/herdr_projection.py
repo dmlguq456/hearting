@@ -561,7 +561,7 @@ def _in_shared_codex_service() -> bool:
                     args = handle.read().split(b"\0")
             except OSError:
                 return False
-            return b"app-server" in args and not any(b"managed-sessions" in arg for arg in args)
+            return b"app-server" in args
         pid = _parent(pid)
     return False
 
@@ -570,7 +570,7 @@ def _defer_until_proven(session_id: str, report_session: bool, *,
                         session_seq=None, session_start_source=None, reopened=False) -> None:
     """Report a Codex session its own hook could not prove, once its TUI is proven.
 
-    A Codex TUI started without the managed app-server attaches to the user's shared
+    A Codex TUI attaches to the user's shared
     background Codex service, which runs the hooks in that service's environment: no
     HERDR_PANE_ID, and the hook's ancestor is the service rather than the pane's TUI. The
     TUI also has no provable thread until its first turn starts. Either way the pane

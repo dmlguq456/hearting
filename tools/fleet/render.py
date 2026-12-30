@@ -137,7 +137,7 @@ from .render_rows import (  # noqa: F401
     _reconcile_live_order, _reserve_age_tail, _reserve_frame_prefix, _RFLUSH, _ROLE_SHORT,
     _SESSION_DETAIL_COL, _short_level, _short_role, _sort_group_jobs, _sort_group_sessions,
     _stack_split, _steward_hierarchy, _STEWARD_LINE_COL, _STEWARD_LINE_MARK, _strip_autopilot,
-    _SYSTEM_GROUP, _under_id_connector, _unique_managed_parents, _visible_group_jobs,
+    _SYSTEM_GROUP, _under_id_connector, _visible_group_jobs,
     _WORKER_RAIL_COL, bottom_label_budget,
 )
 from .render_select import (  # noqa: F401
@@ -4633,7 +4633,7 @@ def _classify_group_jobs(name, group_jobs, shown):
                 children.setdefault(edge_sid, []).append(j)
             else:
                 # F-80 L2/C6: same grace consumption as above, for the depth-1 nesting path.
-                # Takes priority over the parent_managed_dir/parent_cwd fallbacks below so a
+                # Takes priority over the parent_cwd fallback below so a
                 # confirmed edge is never re-resolved through a less precise cwd match.
                 grace_jobs.append(j)
         elif not hasattr(j, "_parent_edge_sid") and j.is_child and j.parent_sid and j.parent_sid in shown_sids:
@@ -4934,10 +4934,6 @@ def _build_unbounded_lines(sessions, jobs, section, narrow, malformed, layout="w
         groups.setdefault(gk, {"sessions": [], "jobs": []})["sessions"].append(s)
         if s.session_id:
             session_groups[s.session_id] = gk
-    managed_session_groups = {
-        managed_dir: _group_key_session(session, display_snapshot)
-        for managed_dir, session in _unique_managed_parents(sessions).items()
-    }
     job_groups = {}
     # A route node has one current attempt. Keep older exact attempts in history evidence,
     # but suppress their rows by default so retries do not appear as
@@ -4949,7 +4945,6 @@ def _build_unbounded_lines(sessions, jobs, section, narrow, malformed, layout="w
             j,
             session_groups=session_groups,
             job_groups=job_groups,
-            managed_session_groups=managed_session_groups,
             display_snapshot=display_snapshot,
         )
         groups.setdefault(gk, {"sessions": [], "jobs": []})["jobs"].append(j)

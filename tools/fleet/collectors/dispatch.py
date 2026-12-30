@@ -111,9 +111,6 @@ _SHELLS = ("zsh", "bash", "sh", "dash")
 _PIPE_TOK = re.compile(r"[,\s]+")
 _DRILL_SLUG_RE = re.compile(r"^drill-[a-z]+-(.+)-\d{14}-\d+$")   # registry slug → case
 _DRILL_CWD_COMP_RE = re.compile(r"^drill-(.+)-[^-]+$")           # /tmp/drill-<case>-<rand> component to case
-_MANAGED_SIDECAR_RE = re.compile(
-    r"^(.*/\.harness/managed-sessions/[^/]+)/managed-sidecars/[^/]+$"
-)
 _TERMINAL_REGISTRY_STATUSES = frozenset(("done", "killed", "cancelled"))
 _PID_HOST_NAMESPACE_PROOF = "nspid-procfs-root-v1"
 _DEGRADATION_CACHE = {}
@@ -283,21 +280,6 @@ def collection_read_scope():
     finally:
         if token is not None:
             _COLLECTION_INPUTS.reset(token)
-
-
-def _managed_parent_dir(sidecar_log):
-    """Exact managed-session state dir from a registered sidecar path.
-
-    The registry path is attribution evidence only when it is absolute and has the
-    launcher-owned ``.harness/managed-sessions/<state>/managed-sidecars/<file>`` shape.
-    Normalization removes harmless ``.`` components; malformed or out-of-tree values fail
-    closed so render never falls back to cwd guessing.
-    """
-    if not isinstance(sidecar_log, str) or not os.path.isabs(sidecar_log):
-        return None
-    normalized = os.path.normpath(sidecar_log)
-    match = _MANAGED_SIDECAR_RE.match(normalized)
-    return match.group(1) if match else None
 
 
 def _drill_case_from_slug(slug):
@@ -5221,7 +5203,6 @@ def _scan_jobs_log(path, seen_slugs, seen_keys=None, registry_priority=0,
         parent_slug = meta.get("parent") or meta.get("parent_slug") or None
         parent_sid = meta.get("parent_sid") or meta.get("parent_session_id") or None
         parent_cwd = meta.get("parent_cwd") or meta.get("parent_worktree") or None
-        parent_managed_dir = _managed_parent_dir(meta.get("managed_sidecar_log"))
         called_by = slug_of_attempt.get(meta.get("caller_attempt_id")) if meta.get("caller_attempt_id") else None
         if called_by and not parent_slug:
             parent_slug = called_by
@@ -5245,10 +5226,9 @@ def _scan_jobs_log(path, seen_slugs, seen_keys=None, registry_priority=0,
             cwd=cwd, parent_sid=parent_sid, parent_cwd=parent_cwd,
             caller_sid=meta.get("caller_sid") or None, caller_harness=meta.get("caller_harness") or None,
             caller_pane=meta.get("caller_pane") or None, caller_cwd=meta.get("caller_cwd") or None,
-            parent_managed_dir=parent_managed_dir,
             parent_slug=parent_slug,
             caller_attempt_id=meta.get("caller_attempt_id") or None,
-            is_child=bool(parent_slug or parent_sid or parent_cwd or parent_managed_dir),
+            is_child=bool(parent_slug or parent_sid or parent_cwd),
             qa_source=qsrc, source="jobs", status=status,
             harness=harness, model=meta.get("model"), resolved_model=meta.get("resolved_model"),
             pid=registry_pid, proc_start=registry_start,

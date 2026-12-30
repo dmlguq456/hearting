@@ -485,14 +485,12 @@ class Session:
     cwd: str = ""
     orphan: bool = False               # /proc/<pid>/cwd had ' (deleted)' (worktree gone)
     app_server: bool = False           # codex app-server companion (procscan-detected — see collectors/procscan.py)
-    managed_dir: Optional[str] = None  # managed-codex session state dir parsed from argv (join key
-                                       # between a `--remote` TUI client and its `app-server` peer)
     is_child: bool = False             # worker/headless child marker — shown as a dispatch row under its parent, not as a top-level session
     detached: bool = False             # running in a tmux session with no client attached (backgrounded) — distinct from idle
     elapsed_min: int = 0               # ps etime
     # --- enrichment (None = harness doesn't expose it → render '—') ---
     session_id: Optional[str] = None
-    process_role: str = "unknown"       # common observation: conversation | registered-worker | session-backend | service
+    process_role: str = "unknown"       # common observation: conversation | registered-worker | service
     session_identity_evidence: Optional[dict] = None
     slug: Optional[str] = None
     title: Optional[str] = None        # last successful Fleet subject title; native titles are not fallbacks
@@ -722,8 +720,6 @@ class DispatchJob:
     caller_harness: Optional[str] = None
     caller_pane: Optional[str] = None
     caller_cwd: Optional[str] = None
-    parent_managed_dir: Optional[str] = None  # exact managed Codex state dir derived from
-                                             # registered managed_sidecar_log (F-68)
     is_child: bool = False              # portable/adapter worker marker
     harness: Optional[str] = None       # claude | codex | opencode — dispatch runtime (None = unknown / jobs.log-only)
     qa_source: Optional[str] = None     # provenance of effective qa: argv | jobslog | plan | default
@@ -1128,42 +1124,18 @@ def session_parent_visible(session):
     Does not consult ``--all``/``_SHOW_ALL``: that toggle changes what is DISPLAYED, never
     attribution history, so it must never reach this predicate.
 
-    B-6/4: an app-server row whose managed TUI client has already died is not a
-    "hidden companion" — it IS the real session (title, summary, tier-1/2 lifecycle
-    and all), just without a living client process. `_managed_client_present` (set by
-    `collectors/codex.share_managed_tags`) is the exact managed_dir pairing evidence
-    that distinguishes that case from an ordinary paired app-server companion; only a
-    row that also carries a `session_id` is eligible, so a companion with no identity
-    at all still hides.
+    B-6/4: a Codex app-server row that carries a `session_id` is not a "hidden companion" —
+    it IS the session (title, summary, tier-1/2 lifecycle and all). A companion with no
+    identity at all still hides.
     """
     app_server = getattr(session, "app_server", False)
     if (
         app_server
+        and getattr(session, "harness", None) == "codex"
         and getattr(session, "session_id", None)
-        and getattr(session, "_managed_client_present", None) is False
     ):
         app_server = False
     return not (getattr(session, "liveness", None) in ("stale", "dead") or app_server)
-
-
-def unique_managed_parents(sessions):
-    """Exact-one interactive client per managed directory; never choose by order."""
-    found = {}
-    ambiguous = set()
-    for session in sessions:
-        directory = getattr(session, "managed_dir", None)
-        if (getattr(session, "harness", None) != "codex"
-                or getattr(session, "app_server", False)
-                or getattr(session, "is_child", False) or not directory):
-            continue
-        key = os.path.normpath(directory)
-        if key in found:
-            ambiguous.add(key)
-        else:
-            found[key] = session
-    for key in ambiguous:
-        found.pop(key, None)
-    return found
 
 
 # Grace window for a dispatch job's parent-session edge (F-80), in ticks — not seconds.

@@ -1343,10 +1343,10 @@ class Cases:
         handed, kept = self.resting("r1"), self.resting("r2")
         self.assertEqual(self.hand(B, "rt-r1")[0], 0)
         jobs = [types.SimpleNamespace(is_child=True, parent_sid=meta["parent_sid"], slug="s-" + meta["attempt_id"],
-                                      harness=h, source=None, parent_managed_dir=None, caller_sid=None,
+                                      harness=h, source=None, caller_sid=None,
                                       _registry_metadata=meta, _registry_path=str(self.jobs)) for meta in (handed, kept)]
         sessions = [types.SimpleNamespace(session_id=sid, harness=h, is_child=False, liveness="idle", session_aliases=(),
-                                          app_server=False, managed_dir=None, cwd="/x") for sid in (A, B)]
+                                          app_server=False, cwd="/x") for sid in (A, B)]
         collectors.resolve_parent_edges(sessions, jobs)
         self.assertEqual(getattr(jobs[0], "_route_holder", None), (h, B))
         self.assertIsNone(getattr(jobs[1], "_route_holder", None))
@@ -2167,7 +2167,7 @@ class CodexPair(Received, Cases, unittest.TestCase):
                 self.asks_person(meta)
                 self.assertEqual(self._runner_wakes(meta), [])
                 watch = codex_completion.NoticeWatcher(argparse.Namespace(
-                    **vars(args), interval=0.05, queue_socket=self.socket, control_socket=None), {meta["attempt_id"]}, {"epoch": 1})
+                    **vars(args), interval=0.05, queue_socket=self.socket), {meta["attempt_id"]})
                 for _pass in range(2):
                     for record, storage in watch._candidate_paths():
                         watch._one(record, storage_key=storage)
