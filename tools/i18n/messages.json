@@ -4470,10 +4470,6 @@
    "en": "Hide scenes",
    "ko": "장면 접기"
   },
-  "fleet.session_panel.gear_profiles": {
-   "en": "Profiles",
-   "ko": "프로필"
-  },
   "fleet.session_panel.gear_profile_keys": {
    "en": "Enter Model · ←→ When a newer version comes",
    "ko": "Enter 모델 고르기 · ←→ 새 판이 나오면"
@@ -4481,6 +4477,10 @@
   "fleet.session_panel.gear_profile_keys_newest": {
    "en": "Enter Model · this name is always the newest version",
    "ko": "Enter 모델 고르기 · 이 이름은 늘 최신 판입니다"
+  },
+  "fleet.session_panel.gear_profiles": {
+   "en": "Profiles",
+   "ko": "프로필"
   },
   "fleet.session_panel.gear_restore": {
    "en": "Restore",
