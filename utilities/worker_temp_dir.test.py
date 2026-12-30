@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""A non-Git worker always has one writable temp folder, and only that one.
+"""Every worker has one writable temp folder of its own, whatever its harness or repository.
 
 Regression (2026-11-27): in a folder that is not a Git repository every staged
 worker failed with EROFS. The non-Git Codex profile is read-only with exact
 write roots and had no temp folder, so `/tmp` was read-only for the Codex
 worker and for every child it started: a child Codex wrapper's `mktemp`
 (reported as `invalid-dispatch-capability`), a Claude child's
-`/tmp/claude-<uid>`, an OpenCode child's temp files. A Git worker writes
-`/tmp` through Codex's workspace profile and keeps its inherited temp.
+`/tmp/claude-<uid>`, an OpenCode child's temp files. A Git worker wrote into the
+shared `/tmp` and left its files there for good (2026-12-31).
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -32,11 +32,17 @@ import dispatch_contract  # noqa: E402
 import dispatch_headless_main as DISPATCH_MAIN  # noqa: E402
 import dispatch_replacement  # noqa: E402
 import dispatch_wrapper_common as WRAPPER_COMMON  # noqa: E402
+import opencode_runtime  # noqa: E402
+import route_authority  # noqa: E402
 from execution_access import adapter_default_roots  # noqa: E402
 import fixture_processes  # noqa: E402
 
 HARNESSES = ("claude", "codex", "opencode")
-NAME = f"hearting-{os.getuid()}"
+ROOT_NAME = f"h{os.getuid()}"
+ATTEMPT = "att-ab12cd34" + "0" * 24
+CHILD = "att-cd34ab12" + "0" * 24
+NAME = f"{ROOT_NAME}/ab12cd34"
+CHILD_NAME = f"{ROOT_NAME}/cd34ab12"
 TEMP_KEYS = ("TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR")
 
 
@@ -59,7 +65,7 @@ class _Boundary:
     """A real non-Git source folder, its artifact root, its route and a fallback base.
 
     The fallback base stands in for `/tmp`, so no test makes the real
-    `/tmp/hearting-<uid>`.
+    `/tmp/h<uid>`.
     """
 
     def make_boundary(self):
@@ -72,9 +78,16 @@ class _Boundary:
         self.fallback.mkdir()
         self.enterContext(mock.patch.object(WRAPPER_COMMON, "WORKER_TEMP_FALLBACK_BASE", self.fallback))
 
-    def prepare(self, tmpdir, **kwargs):
+    def prepare(self, tmpdir, attempt=ATTEMPT):
         return WRAPPER_COMMON.prepare_worker_temp_dir(
-            {"TMPDIR": str(tmpdir)}, source_root=str(self.source), route_file=str(self.route), **kwargs)
+            attempt, {"TMPDIR": str(tmpdir)}, source_root=str(self.source), artifact_root=str(self.artifact))
+
+
+def private(path):
+    """A 0700 worker folder below its 0700 root, as an earlier launch left it."""
+    for folder in (path.parent, path):
+        folder.mkdir(mode=0o700, exist_ok=True)
+    return path
 
 
 class PrepareWorkerTempDirTest(_Boundary, unittest.TestCase):
@@ -86,15 +99,41 @@ class PrepareWorkerTempDirTest(_Boundary, unittest.TestCase):
         self.assertEqual(path, str(self.base / NAME))
         self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o700)
 
-    def test_nested_launch_reuses_the_inherited_worker_folder(self):
+    def test_a_workers_worker_gets_its_own_folder_at_the_same_depth(self):
         outer = self.prepare(self.base)
-        self.assertEqual(self.prepare(outer), outer)
-        self.assertFalse((Path(outer) / NAME).exists())
+        (Path(outer) / "deeper").mkdir()
+        for inherited in (outer, Path(outer) / "deeper"):
+            self.assertEqual(self.prepare(inherited, CHILD), str(self.base / CHILD_NAME))
+        self.assertEqual(os.listdir(outer), ["deeper"])
+
+    def test_a_sandbox_that_writes_only_its_own_folder_shares_it(self):
+        outer = self.prepare(self.base)
+        os.chmod(outer, 0o700)
+        real_mkdir = os.mkdir
+
+        def read_only_root(path, *args, **kwargs):
+            if os.path.lexists(path):
+                raise FileExistsError(path)
+            if os.path.dirname(path) == str(self.base / ROOT_NAME):
+                raise OSError(30, "Read-only file system", path)
+            return real_mkdir(path, *args, **kwargs)
+
+        with mock.patch.object(WRAPPER_COMMON.os, "mkdir", side_effect=read_only_root):
+            self.assertEqual(self.prepare(outer, CHILD), outer)
+            self.assertEqual(self.prepare(Path(outer) / "deeper", CHILD), outer)
+            self.assertEqual(self.prepare(self.base, CHILD), "")
+
+    def test_names_are_short_and_worded_ids_do_not_share_one(self):
+        name = WRAPPER_COMMON.worker_temp_name
+        self.assertEqual(name(ATTEMPT), "ab12cd34")
+        self.assertNotEqual(name("att-cont-aaaaaaaaaaaaaaaa-1"), name("att-cont-bbbbbbbbbbbbbbbb-1"))
+        self.assertRegex(name("att-cont-aaaaaaaaaaaaaaaa-1"), r"\A[0-9a-f]{8}\Z")
+        self.assertEqual(self.prepare(self.base, None), "")   # a preview names no attempt
 
     def test_temp_inside_the_source_or_artifact_moves_outside(self):
         # The non-Git profile never grants a folder inside the source unless the
         # artifact root holds it, and a temp folder is never put in the artifacts.
-        for inherited in (self.source / "tmp", self.source, self.source / "tmp" / NAME,
+        for inherited in (self.source / "tmp", self.source, self.source / "tmp" / ROOT_NAME,
                           self.artifact / "tmp", self.artifact):
             with self.subTest(inherited=str(inherited)):
                 self.assertEqual(self.prepare(inherited), str(self.fallback / NAME))
@@ -120,12 +159,12 @@ class PrepareWorkerTempDirTest(_Boundary, unittest.TestCase):
         (self.artifact / "kept").mkdir(mode=0o700)
         linked = self.base / "outside"
         linked.mkdir()
-        (linked / NAME).symlink_to(self.artifact / "kept")
+        (linked / ROOT_NAME).symlink_to(self.artifact / "kept")
         (self.base / "into-source").symlink_to(self.source)
         for inherited in (linked, self.base / "into-source"):
             with self.subTest(inherited=str(inherited)):
                 self.assertEqual(self.prepare(inherited), os.path.join(os.path.realpath(self.fallback), NAME))
-        self.assertTrue((linked / NAME).is_symlink())
+        self.assertTrue((linked / ROOT_NAME).is_symlink())
         self.assertEqual(sorted(path.name for path in self.source.rglob("*")), [".agent_reports", "kept"])
 
     def test_no_place_outside_the_boundary_keeps_the_inherited_temp(self):
@@ -134,16 +173,18 @@ class PrepareWorkerTempDirTest(_Boundary, unittest.TestCase):
         self.assertEqual(sorted(path.name for path in self.source.rglob("*")), [".agent_reports"])
 
     def test_existing_loose_folder_is_refused_and_left_unchanged(self):
-        (self.base / NAME).mkdir()
-        os.chmod(self.base / NAME, 0o755)
-        self.assertEqual(self.prepare(self.base), "")
-        self.assertEqual(stat.S_IMODE(os.lstat(self.base / NAME).st_mode), 0o755)
+        for loose in (ROOT_NAME, NAME):
+            with self.subTest(loose=loose):
+                private(self.base / NAME)
+                os.chmod(self.base / loose, 0o755)
+                self.assertEqual(self.prepare(self.base), "")
+                self.assertEqual(stat.S_IMODE(os.lstat(self.base / loose).st_mode), 0o755)
+                os.chmod(self.base / loose, 0o700)
 
     def test_read_only_folder_is_refused(self):
         # A 0700 folder of this uid inside a read-only mount: access(W_OK) fails
         # with EROFS there, which an unprivileged fixture can only stand in for.
-        target = self.base / NAME
-        target.mkdir(mode=0o700)
+        target = private(self.base / NAME)
         real_access = os.access
 
         def read_only_mount(path, mode, *args, **kwargs):
@@ -159,8 +200,8 @@ class PrepareWorkerTempDirTest(_Boundary, unittest.TestCase):
         if os.geteuid() == 0:
             self.skipTest("root writes a read-only parent anyway")
         parent = self.base / "read-only-parent"
-        (parent / NAME).mkdir(parents=True, mode=0o700)
-        os.chmod(parent / NAME, 0o700)
+        parent.mkdir()
+        private(parent / NAME)
         os.chmod(parent, 0o500)
         self.addCleanup(os.chmod, parent, 0o700)
         self.assertEqual(self.prepare(parent), str(parent / NAME))
@@ -171,18 +212,22 @@ class PrepareWorkerTempDirTest(_Boundary, unittest.TestCase):
             self.assertEqual(self.prepare(self.base), "")
         finally:
             os.umask(previous)
-        self.assertEqual(stat.S_IMODE(os.lstat(self.base / NAME).st_mode), 0o500)
+        self.assertEqual(stat.S_IMODE(os.lstat(self.base / ROOT_NAME).st_mode), 0o500)
 
     def test_symlink_file_or_foreign_folder_is_never_adopted(self):
         target = self.base / "elsewhere"
         target.mkdir(mode=0o700)
-        (self.base / NAME).symlink_to(target)
-        self.assertEqual(self.prepare(self.base), "")
-        (self.base / NAME).unlink()
-        (self.base / NAME).write_text("file")
-        self.assertEqual(self.prepare(self.base), "")
-        (self.base / NAME).unlink()
-        (self.base / NAME).mkdir(mode=0o700)
+        for name in (ROOT_NAME, NAME):
+            with self.subTest(name=name):
+                path = self.base / name
+                path.symlink_to(target)
+                self.assertEqual(self.prepare(self.base), "")
+                self.assertEqual(os.listdir(target), [])
+                path.unlink()
+                path.write_text("file")
+                self.assertEqual(self.prepare(self.base), "")
+                path.unlink()
+                path.mkdir(mode=0o700)
         foreign = os.lstat(self.base / NAME)
         # A network share that shows the folder under another uid.
         with mock.patch.object(WRAPPER_COMMON.os, "lstat",
@@ -192,11 +237,6 @@ class PrepareWorkerTempDirTest(_Boundary, unittest.TestCase):
     def test_unusable_base_keeps_the_inherited_temp(self):
         self.assertEqual(self.prepare(self.base / "missing"), "")
         self.assertEqual(WRAPPER_COMMON.worker_temp_environment(""), {})
-
-    def test_git_route_keeps_the_inherited_temp(self):
-        write_route(self.route, self.source, self.artifact, source_commit="0" * 40)
-        self.assertEqual(self.prepare(self.base), "")
-        self.assertFalse((self.base / NAME).exists())
 
     def test_environment_names_the_same_folder(self):
         path = self.prepare(self.base)
@@ -216,9 +256,9 @@ class RecordedWorkerTempTest(_Boundary, unittest.TestCase):
         self.assertTrue(self.recorded and self.same_name)
         self.assertEqual(Path(self.recorded).name, Path(self.same_name).name)
 
-    def recover(self, record, roots, route=None):
+    def recover(self, record, roots, **kwargs):
         return WRAPPER_COMMON.recorded_worker_temp_dir(
-            record, roots, source_root=str(self.source), route_file=str(route or self.route))
+            record, roots, source_root=str(self.source), artifact_root=str(self.artifact), **kwargs)
 
     def test_recovery_takes_the_recorded_value_in_either_order(self):
         record = {"worker_temp_dir": self.recorded}
@@ -230,22 +270,23 @@ class RecordedWorkerTempTest(_Boundary, unittest.TestCase):
     def test_older_record_without_the_value_keeps_the_inherited_temp(self):
         self.assertEqual(self.recover({}, [str(self.artifact), self.recorded]), "")
 
-    def test_git_record_keeps_the_inherited_temp(self):
-        git_route = write_route(self.base / "git-route.json", self.source, self.artifact,
-                                source_commit="0" * 40)
-        self.assertEqual(self.recover({"worker_temp_dir": self.recorded},
-                                      [str(self.artifact), self.recorded], git_route), "")
-
     def test_value_outside_the_recorded_grant_is_not_used(self):
         self.assertEqual(self.recover({"worker_temp_dir": self.recorded},
                                       [str(self.artifact), self.same_name]), "")
 
+    def test_recovery_makes_a_missing_folder_again_with_its_root(self):
+        shutil.rmtree(Path(self.recorded).parent)
+        self.assertEqual(self.recover({"worker_temp_dir": self.recorded}, [self.recorded], create=True), self.recorded)
+        for folder in (Path(self.recorded).parent, Path(self.recorded)):
+            self.assertEqual(stat.S_IMODE(os.lstat(folder).st_mode), 0o700)
+        os.chmod(self.recorded, 0o755)   # what is there is never repaired
+        self.assertEqual(self.recover({"worker_temp_dir": self.recorded}, [self.recorded], create=True), "")
+        self.assertEqual(stat.S_IMODE(os.lstat(self.recorded).st_mode), 0o755)
+
     def test_recovery_check_makes_and_changes_nothing(self):
-        # The recorded folder is gone but its parent is writable: a recovery
-        # that made folders would succeed here, so only check_only keeps it gone.
-        parent = self.base / "gone"
-        parent.mkdir(mode=0o700)
-        missing = parent / NAME
+        # The recorded folder is gone but its parent is writable, so making it would succeed.
+        missing = private(self.base / "gone").parent / NAME
+        private(missing).rmdir()
         self.assertEqual(self.recover({"worker_temp_dir": str(missing)},
                                       [str(self.artifact), str(missing)]), "")
         self.assertFalse(os.path.lexists(missing))
@@ -269,7 +310,7 @@ class RecordedLinkTest(_Boundary, unittest.TestCase):
         self.recorded = self.prepare(self.link)
         self.other = self.prepare(self.base / "z-output")
         self.worker = os.path.join(os.path.realpath(self.base / "a-worker"), NAME)
-        self.assertEqual(Path(self.other).name, NAME)
+        self.assertEqual(Path(self.other).name, Path(NAME).name)
         # The grant records resolved paths, resolved at the start.
         granted = str(Path(self.recorded).resolve())
         self.orders = ([str(self.artifact), granted, self.other],
@@ -277,7 +318,7 @@ class RecordedLinkTest(_Boundary, unittest.TestCase):
 
     def recover(self, record, roots):
         found = WRAPPER_COMMON.recorded_worker_temp_dir(
-            record, roots, source_root=str(self.source), route_file=str(self.route))
+            record, roots, source_root=str(self.source), artifact_root=str(self.artifact))
         # The z-output folder is never chosen, by its name or through a link.
         if found:
             self.assertNotEqual(os.path.realpath(found), os.path.realpath(self.other), found)
@@ -376,21 +417,20 @@ class OneResolutionTest(_Boundary, unittest.TestCase):
         # no folder (a mkdir through the link would make one), or a 0755 folder
         # (an lstat through the link would refuse it).
         for other_mode in (0o700, None, 0o755):
-            for create, made in ((True, False), (True, True), (False, True)):
-                with self.subTest(other_mode=other_mode, create=create, made=made):
-                    for folder in (self.worker, self.other):
-                        if os.path.lexists(folder):
-                            os.rmdir(folder)
+            for made in (False, True):
+                with self.subTest(other_mode=other_mode, made=made):
+                    for folder in (Path(self.worker), self.other):
+                        shutil.rmtree(folder.parent, ignore_errors=True)
                     self.link.unlink()
                     self.link.symlink_to(self.base / "a-worker")
                     if made:
-                        os.mkdir(self.worker, 0o700)
+                        private(Path(self.worker))
                     if other_mode is not None:
-                        os.mkdir(self.other, 0o700)
+                        private(self.other)
                         os.chmod(self.other, other_mode)
                     patch, judged = self.judge(relink_after=1)
                     with patch:
-                        path = self.prepare(self.link, create=create)
+                        path = self.prepare(self.link)
                     self.assertEqual(os.path.realpath(self.link), os.path.realpath(self.base / "z-output"))
                     self.assertEqual(path, self.worker)
                     self.assertEqual(judged, [path])
@@ -403,7 +443,7 @@ class OneResolutionTest(_Boundary, unittest.TestCase):
     def test_fallback_parent_is_resolved_once_too(self):
         # The first candidate lies inside the source; the fallback base is a
         # link that moves right after the fallback's boundary check.
-        os.mkdir(self.other, 0o700)
+        private(self.other)
         fallback_link = self.base / "fallback-link"
         fallback_link.symlink_to(self.base / "a-worker")
         self.enterContext(mock.patch.object(WRAPPER_COMMON, "WORKER_TEMP_FALLBACK_BASE", fallback_link))
@@ -434,6 +474,17 @@ def launch_environment(wrapper, harness, args, base, artifact_root):
         current_sandbox="fixture", supervised=False)
 
 
+def bind_worker_temp(wrapper, worktree, artifact_root, attempt=ATTEMPT):
+    """What the wrappers' shared step after naming the attempt leaves on `args`."""
+    args = SimpleNamespace(worktree=str(worktree), artifact_root=str(artifact_root), command_attempt_id=attempt,
+                           route_file=None)
+    with mock.patch.multiple(wrapper, prepare_review_output_request=mock.DEFAULT, bind_stage_session=mock.DEFAULT), \
+         mock.patch.object(wrapper.route_authority, "completion_gate", return_value=None):
+        if DISPATCH_MAIN.registry_gates(wrapper, args, "start", agent_home=ROOT, jobs=Path("jobs.log")) is not None:
+            raise AssertionError("the shared step refused the launch")
+    return args
+
+
 class LaunchBindingTest(unittest.TestCase):
     """The shared launch path gives all three harnesses the same folder."""
 
@@ -447,26 +498,38 @@ class LaunchBindingTest(unittest.TestCase):
         self.fallback.mkdir()
         self.enterContext(mock.patch.object(WRAPPER_COMMON, "WORKER_TEMP_FALLBACK_BASE", self.fallback))
 
-    def bind(self, wrapper, kind):
-        args = SimpleNamespace(worktree=str(self.worktree), route_file=str(self.route))
-        with mock.patch.object(dispatch_contract, "launch_repository_identity",
-                               return_value=(str(self.worktree), kind)):
-            self.assertIsNone(DISPATCH_MAIN.bind_repository(wrapper, args))
-        return args
+    def bind(self, wrapper, attempt=ATTEMPT):
+        return bind_worker_temp(wrapper, self.worktree, self.worktree / ".agent_reports", attempt)
 
     def worker_env(self, wrapper, harness, args):
         return launch_environment(wrapper, harness, args, self.base, self.worktree / ".agent_reports")
 
-    def test_non_git_launch_gives_every_harness_one_private_temp(self):
+    def test_every_harness_gives_the_worker_its_own_temp_and_tools_use_it(self):
+        made = {"mktemp": ["mktemp", "-d"],
+                "python": [sys.executable, "-c", "import tempfile; print(tempfile.mkdtemp())"],
+                "node": ["node", "-e", "console.log(fs.mkdtempSync(require('os').tmpdir() + '/n-'))"]}
+        if not shutil.which("node"):
+            del made["node"]
         for harness in HARNESSES:
             with self.subTest(harness=harness):
                 wrapper = load_wrapper(harness)
-                args = self.bind(wrapper, "non-git")
+                args = self.bind(wrapper)
                 self.assertEqual(args.worker_temp_dir, str(self.base / NAME))
                 env = self.worker_env(wrapper, harness, args)
                 for key in TEMP_KEYS:
                     self.assertEqual(env[key], args.worker_temp_dir, key)
                 self.assertIn(Path(args.worker_temp_dir), adapter_default_roots(args))
+                for tool, command in made.items():
+                    path = subprocess.run(command, env=env, text=True, capture_output=True, check=True).stdout.strip()
+                    self.assertEqual(os.path.dirname(path), args.worker_temp_dir, tool)
+                with mock.patch.dict(os.environ, {key: env[key] for key in TEMP_KEYS}):
+                    child = self.bind(wrapper, CHILD)
+                    child_env = self.worker_env(wrapper, harness, child)
+                self.assertEqual(child_env["TMPDIR"], str(self.base / CHILD_NAME))
+
+    def test_a_preview_without_an_attempt_makes_no_folder(self):
+        self.assertEqual(self.bind(load_wrapper("claude"), None).worker_temp_dir, "")
+        self.assertFalse((self.base / ROOT_NAME).exists())
 
     def test_temp_inside_the_source_is_replaced_by_one_outside_value(self):
         inside = self.worktree / "tmp"
@@ -474,24 +537,13 @@ class LaunchBindingTest(unittest.TestCase):
             for harness in HARNESSES:
                 with self.subTest(harness=harness):
                     wrapper = load_wrapper(harness)
-                    args = self.bind(wrapper, "non-git")
+                    args = self.bind(wrapper)
                     self.assertEqual(args.worker_temp_dir, str(self.fallback / NAME))
                     env = self.worker_env(wrapper, harness, args)
                     for key in TEMP_KEYS:
                         self.assertEqual(env[key], args.worker_temp_dir, key)
                     self.assertIn(Path(args.worker_temp_dir), adapter_default_roots(args))
         self.assertFalse(inside.exists())
-
-    def test_git_launch_keeps_its_inherited_temp(self):
-        for harness in HARNESSES:
-            with self.subTest(harness=harness):
-                wrapper = load_wrapper(harness)
-                args = self.bind(wrapper, "git")
-                self.assertEqual(args.worker_temp_dir, "")
-                env = self.worker_env(wrapper, harness, args)
-                self.assertEqual(env["TMPDIR"], str(self.base))
-                self.assertNotIn("CLAUDE_CODE_TMPDIR", env)
-        self.assertFalse((self.base / NAME).exists())
 
 
 class _CodexFixture:
@@ -510,7 +562,7 @@ class _CodexFixture:
 
     def prepare_temp(self, tmpdir):
         return WRAPPER_COMMON.prepare_worker_temp_dir(
-            {"TMPDIR": str(tmpdir)}, source_root=str(self.cwd), route_file=str(self.route))
+            ATTEMPT, {"TMPDIR": str(tmpdir)}, source_root=str(self.cwd), artifact_root=str(self.cwd / ".agent_reports"))
 
     def args(self, kind, **extra):
         values = dict(
@@ -520,7 +572,7 @@ class _CodexFixture:
             attempt_id="att-1", command_attempt_id="att-1", jobs_path=self.base / "state/jobs.log",
             sandbox="workspace-write", repository_kind=kind, route_file=str(self.route),
             route_node="refs", resolved_model_settings={"source": "inherit", "context_window": "800000"},
-            approval="inherit", worker_temp_dir=self.temp if kind == "non-git" else "")
+            approval="inherit", worker_temp_dir=self.temp)
         values.update(extra)
         return SimpleNamespace(**values)
 
@@ -584,11 +636,11 @@ class CodexGrantTest(_CodexFixture, unittest.TestCase):
         self.assertIn(Path(temp), adapter_default_roots(args))
         self.assertFalse((self.cwd / "tmp").exists())
 
-    def test_git_command_is_unchanged(self):
-        for extra in ({}, {"resolved_completion_delivery": "app-server-supervised"}):
+    def test_git_command_grants_the_same_folder(self):
+        for flag, extra in (("--add-dir", {}),
+                            ("--writable-root", {"resolved_completion_delivery": "app-server-supervised"})):
             with self.subTest(**extra):
-                command = self.command(self.args("git", **extra))
-                self.assertNotIn(NAME, command)
+                self.assertIn(f"{flag} {self.temp}", self.command(self.args("git", **extra)))
 
 
 class LinkedTempOneValueTest(_CodexFixture, unittest.TestCase):
@@ -605,10 +657,7 @@ class LinkedTempOneValueTest(_CodexFixture, unittest.TestCase):
         for harness in HARNESSES:
             with self.subTest(harness=harness):
                 wrapper = self.wrapper if harness == "codex" else load_wrapper(harness)
-                args = SimpleNamespace(worktree=str(self.cwd), route_file=str(self.route))
-                with mock.patch.object(dispatch_contract, "launch_repository_identity",
-                                       return_value=(str(self.cwd), "non-git")):
-                    self.assertIsNone(DISPATCH_MAIN.bind_repository(wrapper, args))
+                args = bind_worker_temp(wrapper, self.cwd, self.cwd / ".agent_reports")
                 temp = args.worker_temp_dir
                 self.assertEqual(temp, self.real)
                 # 1. The four temp variables.
@@ -640,7 +689,72 @@ class LinkedTempOneValueTest(_CodexFixture, unittest.TestCase):
                 self.assertIn(f"--writable-root {temp}", app_server)
                 for command in (exec_command, app_server):
                     self.assertNotIn("current-tmp", command)
-        self.assertEqual(os.listdir(self.base / "a-worker"), [NAME])
+        self.assertEqual(os.listdir(self.base / "a-worker"), [ROOT_NAME])
+
+
+class AllowListTest(_Boundary, unittest.TestCase):
+    """Claude's and OpenCode's rules name this attempt's folder, and nothing else changes."""
+
+    def setUp(self):
+        self.make_boundary()
+        self.temp, self.other = self.prepare(self.base), self.prepare(self.base, CHILD)
+
+    def claude(self, temp, **extra):
+        wrapper = load_wrapper("claude")
+        args = SimpleNamespace(**{**dict(
+            worktree=str(self.source), artifact_root=str(self.artifact), agent_home=ROOT, worker_type="review",
+            permission_mode="allowlist", worker_temp_dir=temp, _launch_permission_projection={
+                "observation_only": False, "may_commit": False, "task_publish_scope": None}), **extra})
+        return list(wrapper.resolve_permission_posture(args)["allowed_tools"])
+
+    def opencode(self, temp):
+        wrapper = load_wrapper("opencode")
+        args = SimpleNamespace(runtime_dir="", raw_data_dir="", worker_temp_dir=temp, execution_access_grant=None)
+        with mock.patch.dict(os.environ, {"OPENCODE_CONFIG_CONTENT": "{}"}):
+            return wrapper.scoped_external_directory_config(
+                str(self.artifact), None, wrapper._own_write_roots(args), agent_home=ROOT,
+                worktree=str(self.source), selected_agent="build")
+
+    def test_a_read_only_worker_gains_only_its_own_folder(self):
+        self.assertEqual(self.claude(self.temp), [*self.claude(""), f"Edit(/{self.temp}/**)"])
+        self.addCleanup(opencode_runtime.runtime_version.cache_clear)
+        for version in ("1.19.0", "2.0.32"):
+            with self.subTest(version=version), mock.patch.dict(os.environ, {"OPENCODE_RUNTIME_VERSION": version}):
+                opencode_runtime.runtime_version.cache_clear()
+                before, after = (opencode_runtime.opencode_permission_from_config(json.loads(self.opencode(temp)))
+                                 for temp in ("", self.temp))
+                rows = [opencode_runtime.opencode_permission_ordered_view(policy)["rules"] for policy in (before, after)]
+                self.assertEqual([row for row in rows[1] if row not in rows[0]],
+                                 [["external_directory", self.temp, "allow"],
+                                  ["external_directory", self.temp + "/**", "allow"]])
+                self.assertEqual([row for row in rows[0] if row not in rows[1]], [])
+                self.assertEqual([opencode_runtime.opencode_permission_effect(after, "external_directory", path, "deny")
+                                  for path in (self.temp + "/scratch.py", "/tmp/other/x", self.other + "/x")],
+                                 ["allow", "deny", "deny"])
+
+    def test_a_carried_list_names_this_attempts_folder_in_place_of_the_earlier_one(self):
+        carried = self.claude(self.other)
+        self.assertEqual(self.claude(self.temp, carried_allowed_tools=carried),
+                         [*self.claude(""), f"Edit(/{self.temp}/**)"])
+
+    def test_a_replacement_differs_from_its_predecessor_by_no_grant(self):
+        def launch(harness, temp, allowed=None):
+            allowed = temp if allowed is None else allowed
+            applied = dispatch_replacement._applied_permissions(SimpleNamespace(
+                worker_type="review", worktree=str(self.source), agent="build",
+                **({"resolved_permission_posture": {"mode": "allowlist", "allowed_tools": self.claude(allowed)}}
+                   if harness == "claude" else {"opencode_config_content": self.opencode(allowed)})))
+            return {"harness": harness, "worktree": str(self.source), "worker_temp_dir": temp,
+                    "applied_permissions": json.loads(json.dumps(applied))}
+
+        pair = route_authority._granted_permission_pair
+        for harness in ("claude", "opencode"):
+            with self.subTest(harness=harness):
+                self.assertEqual(*pair(launch(harness, self.other), launch(harness, self.temp)))
+                self.assertEqual(*pair(launch(harness, ""), launch(harness, self.temp)))   # an earlier release's
+                # Another attempt's folder, or a place that is no worker folder, is still a different grant.
+                self.assertNotEqual(*pair(launch(harness, ""), launch(harness, self.temp, self.other)))
+                self.assertNotEqual(*pair(launch(harness, ""), launch(harness, str(self.base))))
 
 
 def require_native_codex(testcase):
@@ -709,7 +823,7 @@ class NativeNonGitTempTest(_CodexFixture, unittest.TestCase):
         self.assertIn("Read-only file system", result.stderr)
 
     def test_slash_tmp_and_the_source_folder_stay_read_only(self):
-        probe = f"/tmp/{NAME}-erofs-probe-{os.getpid()}"
+        probe = f"/tmp/{ROOT_NAME}-erofs-probe-{os.getpid()}"
         self.addCleanup(lambda: os.path.lexists(probe) and os.unlink(probe))
         result = self.sandbox(f": > {shlex.quote(probe)}", temp=self.temp)
         self.assertNotEqual(result.returncode, 0)

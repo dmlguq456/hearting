@@ -342,7 +342,8 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
 
 
 def registry_gates(h, args, action: str, *, agent_home: Path, jobs: Path) -> int | None:
-    """Prepare the review output request, bind the stage session and check the completion gate."""
+    """Prepare the review output request, bind the stage session, check the completion gate and
+    give the named attempt its own temp folder; a preview of that attempt shows the same one."""
     try:
         h.prepare_review_output_request(args)
     except h.ProducerError as exc:
@@ -360,6 +361,8 @@ def registry_gates(h, args, action: str, *, agent_home: Path, jobs: Path) -> int
     if refusal:
         reason, code, fields = refusal
         return h.fail(reason, code, **fields)
+    args.worker_temp_dir = h.WRAPPER_COMMON.prepare_worker_temp_dir(
+        args.command_attempt_id, source_root=args.worktree, artifact_root=args.artifact_root)
     return None
 
 
@@ -451,13 +454,6 @@ def bind_repository(h, args) -> int | None:
             h.frame_repository.execution_path(args.worktree), args.route_file or os.environ.get("AGENT_OWNER_ROUTE_FILE"))
     except h.DispatchContractError as exc:
         return h.fail(exc.reason, 65, detail=exc.detail, worktree=args.worktree, child_spawned="0")
-    # A Git worker keeps its inherited temp (Codex's workspace profile already
-    # writes /tmp); a non-Git worker gets its one private temp folder, which its
-    # launch record keeps for recovery (`dispatch_replacement.seal_launch_input`).
-    args.worker_temp_dir = (h.WRAPPER_COMMON.prepare_worker_temp_dir(
-        source_root=args.worktree,
-        route_file=args.route_file or os.environ.get("AGENT_OWNER_ROUTE_FILE"))
-        if args.repository_kind == "non-git" else "")
     return None
 
 

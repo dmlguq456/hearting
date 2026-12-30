@@ -158,17 +158,23 @@ folder or initialize Git. Source-mutating worker scopes are refused before route
 registration or worktree preparation. Existing artifact-scope and parallel-overlap
 checks continue to bound cycle output writes. The route's sealed `source_commit=unversioned`
 is the runtime signal; a Git probe error is not equivalent to a non-Git folder.
-Its Codex profile keeps `/tmp` read-only, so a non-Git worker launch (all three
-harnesses) points `TMPDIR`, `TMP`, `TEMP` and `CLAUDE_CODE_TMPDIR` at one private
-`<TMPDIR or /tmp>/hearting-<uid>` folder by its real path (links resolved), grants
-only that path and records it in its launch input; a nested launch reuses the folder,
-and an owner recovery reuses the recorded path only while the write record holds that
-exact string and no link lies on it. The boundary is judged first, on the real path:
-a `TMPDIR` whose real path is inside the source or artifact root (through a link too)
-moves it to `/tmp/hearting-<uid>`; the worker keeps its inherited temp, as Git
-workers do, when that place is inside them too or the folder is not a directory of
-the launching uid, mode 0700, that it can write (a link, a looser mode, a read-only
-mount, a share showing another uid), and an existing folder is left as it is.
+
+Every worker launch (all three harnesses, Git or not) points `TMPDIR`, `TMP`, `TEMP` and
+`CLAUDE_CODE_TMPDIR` at that attempt's own private folder `<TMPDIR or /tmp>/h<uid>/<8 hex
+digits of the attempt id>`, by its real path (links resolved). A worker's worker gets its
+own folder beside it, not inside it. The launch grants exactly that path (Codex write
+roots, which a non-Git profile needs since it keeps `/tmp` read-only; the Claude and
+OpenCode allow lists) and records it. An owner recovery reuses the recorded path only
+while the write record holds that exact string and no link lies on it. It makes the folder
+again there when it is gone (a restart empties `/tmp`), and drops the path from the write
+roots too when it no longer passes. A place whose real path is inside the source or artifact
+root yields to `/tmp`. The worker keeps its inherited temp when neither place serves or a folder is not
+a directory of the launching uid, mode 0700, that it can write; an existing folder is left
+as it is, and the launch goes on. A launcher whose sandbox writes only its own worker
+folder shares that folder with the workers it starts. The post-exit retention passes
+remove the folder a day after the last attempt of its route ended, unless a process still
+uses it; a folder no registry row names goes a day after its last change.
+
 When the non-Git source is exactly the canonical `HOME`, the generated default
 runtime may use only its exact project-hash child under the existing managed
 state `project-runtimes` namespace. Artifact overlap, namespace-parent aliases,

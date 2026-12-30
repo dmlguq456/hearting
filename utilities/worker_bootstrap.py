@@ -3375,10 +3375,10 @@ def unit_safety_prompt(worker_type: str) -> str:
              "only inside the assigned scope.",
              "Do not perform merge, release, installation, cleanup or UI/status publication, and do not publish "
              "task branches or PRs; integration and cleanup stay with the supervisor.",
-             "Bind fixtures you create to their command lifetime (a private `TMPDIR`, `TemporaryDirectory` or "
-             "shell trap), keep needed output in the artifact, and retire only your own scratch. That does not "
-             "authorize cleanup of user worktrees, native HOME, existing experiments, parent or sibling roots, "
-             "or shared runtime state."]
+             "Make temporary files, copies and test checkouts under `$TMPDIR`, never directly under `/tmp`; "
+             "`$TMPDIR` is removed a day after the work ends. Keep output in the artifact; retire only your own "
+             "scratch, never user worktrees, native HOME, existing experiments, parent or sibling roots, or "
+             "shared runtime state."]
     if worker_type == "review":
         lines.append("Inspect only the assigned question and evidence; source is read-only unless the node's scope "
                      "says otherwise. Record prioritized findings, locations, checks and uncertainty in the review "

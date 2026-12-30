@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
@@ -34,6 +35,8 @@ class ReusableRuntimeRetentionTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="reusable-runtime-retention-")
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name).resolve()
+        # `sweep` also retires worker temp folders: never the real ones, whoever runs this.
+        self.enterContext(mock.patch.dict(os.environ, {"TMPDIR": str(self.state)}))
         self.jobs = self.state / "jobs.log"
         self.jobs.write_text("")
         # File ctime cannot be set back, so the test clock runs ahead of the real one.
@@ -142,7 +145,7 @@ class ReusableRuntimeRetentionTest(unittest.TestCase):
         self.assertFalse(leftover.exists())
         empty = Path(self.tmp.name) / "none"
         empty.mkdir()
-        self.assertEqual(R.sweep(empty / "jobs.log", force=True), {"skipped": "no-reusable-runtimes"})
+        self.assertEqual(R.sweep(empty / "jobs.log", force=True)["entries"], 0)
 
     def test_cli_prints_the_plan_without_removing(self):
         path = self.entry()
@@ -150,6 +153,130 @@ class ReusableRuntimeRetentionTest(unittest.TestCase):
                               str(self.jobs)], capture_output=True, text=True, check=True).stdout
         self.assertEqual(json.loads(out.splitlines()[0])["path"], str(path))
         self.assertTrue(path.exists())
+
+
+HOUR = 3600 * 1_000_000_000
+
+
+class WorkerTempRetentionTest(unittest.TestCase):
+    """A worker's own temp folder goes a day after its work ended, and only then."""
+
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wt-"))).resolve()
+        # A worker's TMPDIR lies inside the root, which is how the sweep's own launcher looks.
+        self.root = self.base / f"h{os.getuid()}"
+        self.root.mkdir(mode=0o700)
+        self.enterContext(mock.patch.dict(os.environ, {"TMPDIR": str(self.root / "ffffffff" / "deep")}))
+        self.enterContext(mock.patch("dispatch_lifecycle.pid_namespace_evidence",
+                                     side_effect=lambda: {"lifecycle_selector_source": self.view}))
+        self.view = "host-like"
+        self.jobs = self.base / "state" / "jobs.log"
+        self.jobs.parent.mkdir()
+        self.jobs.write_text("")
+        self.ended = time.time_ns()   # the clock moves only here: "now" is an argument
+
+    def folder(self, name):
+        path = self.root / name
+        (path / "sub").mkdir(parents=True, mode=0o700)
+        (path / "sub" / "file").write_text("x")
+        return path
+
+    def row(self, attempt, status, *, route="rt-1111", ended=None, more=""):
+        with self.jobs.open("a") as handle:
+            handle.write(f"{stamp(ended or self.ended)}\t{status}\t/repo\t/wt\tjob\t"
+                         f"attempt_id={attempt},route_id={route}{more}\n")
+
+    def sweep(self, hours):
+        return R.sweep(self.jobs, now_ns=self.ended + hours * HOUR, force=True)["worker_temps_removed"]
+
+    def test_goes_after_25_hours_and_stays_at_23(self):
+        path = self.folder("ab12cd34")
+        self.row("att-ab12cd34ff", "done")
+        self.assertEqual(self.sweep(23), 0)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.sweep(25), 1)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_correction_or_continuation_of_the_same_work_keeps_it(self):
+        path = self.folder("ab12cd34")
+        self.row("att-ab12cd34ff", "done")
+        self.row("att-00000001ff", "open")                       # the same route runs again
+        self.assertEqual(self.sweep(25), 0)
+        self.row("att-00000001ff", "done", ended=self.ended + 20 * HOUR)
+        self.assertEqual(self.sweep(25), 0)                      # and ended five hours ago
+        self.assertEqual(self.sweep(45), 1)
+        path = self.folder("ab12cd34")
+        self.row("att-00000002ff", "open", route="rt-2222", more=",continues_attempt_id=att-ab12cd34ff")
+        self.assertEqual(self.sweep(45), 0)                      # another route's attempt takes this one over
+        self.assertTrue(path.exists())
+
+    def test_a_row_left_open_in_a_closed_route_does_not_hold_it(self):
+        self.folder("ab12cd34")
+        self.row("att-ab12cd34ff", "open")
+        with mock.patch("worker_home_retention._route_evidence", return_value=("closed", self.ended, "closed")):
+            self.assertEqual(self.sweep(23), 0)
+            self.assertEqual(self.sweep(25), 1)
+
+    def test_a_process_using_it_keeps_it(self):
+        self.row("att-ab12cd34ff", "done")
+        path = self.folder("ab12cd34")
+        uses = {"cwd": dict(cwd=path / "sub"),
+                "inherited TMPDIR": dict(env={**os.environ, "TMPDIR": str(path)}),
+                "open file": dict(stdin=open(path / "sub" / "file"))}
+        self.addCleanup(uses["open file"]["stdin"].close)
+        for use, kwargs in uses.items():
+            with self.subTest(use=use):
+                child = subprocess.Popen(["sleep", "60"], start_new_session=True, **kwargs)
+                try:
+                    if use == "open file":
+                        kwargs["stdin"].close()
+                    self.assertEqual(self.sweep(25), 0)
+                finally:
+                    child.kill()
+                    child.wait()
+        self.assertEqual(self.sweep(25), 1)
+
+    def test_links_go_and_their_targets_and_neighbours_stay(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("keep")
+        path = self.folder("ab12cd34")
+        (path / "to-folder").symlink_to(outside)
+        (path / "to-file").symlink_to(outside / "keep")
+        (path / "sub").chmod(0o500)                              # a read-only folder goes too
+        self.row("att-ab12cd34ff", "done")
+        neighbours = [self.base / "claude-1", self.root / "notes", self.root / "ab12cd34x"]
+        for neighbour in neighbours:
+            neighbour.mkdir()
+        (self.root / "cd34ab12").symlink_to(outside)
+        self.assertEqual(self.sweep(25 * 30), 1)
+        self.assertEqual((outside / "keep").read_text(), "keep")
+        self.assertTrue(all(neighbour.is_dir() for neighbour in neighbours))
+        self.assertTrue((self.root / "cd34ab12").is_symlink())
+
+    def test_an_unknown_name_goes_a_day_after_its_last_change(self):
+        self.folder("ab12cd34")
+        self.assertEqual(self.sweep(23), 0)
+        self.assertEqual(self.sweep(25), 1)
+
+    def test_one_pass_clears_a_busy_day_and_an_interrupted_one_is_finished(self):
+        for index in range(900):
+            (self.root / f"{index:08x}").mkdir()
+        self.folder(R.RETIRING_PREFIX + "ab")
+        self.assertEqual(self.sweep(25), 900)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_unreadable_evidence_keeps_everything(self):
+        self.folder("ab12cd34")
+        self.view = "nspid-vector"                               # a sandbox sees only its own processes
+        self.assertEqual(self.sweep(25), 0)
+        self.view = "host-like"
+        self.jobs.write_text("torn line without newline")
+        self.assertEqual(self.sweep(25), 0)
+        self.jobs.write_text("")
+        with mock.patch.object(R, "_process_text", return_value=None):
+            self.assertEqual(self.sweep(25), 0)
+        self.assertEqual(self.sweep(25), 1)
 
 
 if __name__ == "__main__":

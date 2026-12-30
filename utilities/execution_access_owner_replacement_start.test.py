@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -41,6 +42,11 @@ def load_module(name, path):
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def own_temp_aside(value):
+    """`value` with every worker's own temp folder written as one: each attempt has a different one."""
+    return json.loads(re.sub(rf"/h{os.getuid()}/[0-9a-f]{{8}}(?![0-9a-f])", "/<own-temp>", json.dumps(value, default=str)))
 
 
 FIXTURE = load_module("owner_grant_start_fixture", HERE / "execution_access_owner_start.test.py")
@@ -162,7 +168,8 @@ class OwnerGrantReplacementFixture(FIXTURE.OwnerGrantStartFixture):
 
     def _sealed_permissions(self, attempt):
         import dispatch_replacement as replacement
-        return replacement.launch_input(self.jobs, attempt, self.row(attempt)[1])["applied_permissions"]
+        return own_temp_aside(
+            replacement.launch_input(self.jobs, attempt, self.row(attempt)[1])["applied_permissions"])
 
 
 class OwnerGrantReplacementStartTest(OwnerGrantReplacementFixture):
@@ -291,6 +298,7 @@ class OwnerGrantReplacementStartTest(OwnerGrantReplacementFixture):
                 self.assertEqual(lineage[0]["original_attempt_id"], origin)
                 self.assertEqual(lineage[0]["replacement_attempt_id"], second)
                 self.assertEqual(lineage[0]["family_id"], first_record["family_id"])
+                signatures = list(map(own_temp_aside, signatures))
                 self.assertEqual(signatures[0], signatures[1])
                 self.assertEqual(signatures[1], signatures[2])
 
@@ -347,14 +355,16 @@ class OwnerGrantReplacementStartTest(OwnerGrantReplacementFixture):
         origin_input = replacement.launch_input(self.jobs, origin, origin_row)
         replaced_input = replacement.launch_input(self.jobs, replaced, row)
         carried = replaced_input["applied_permissions"]["claude"]["allowed_tools"]
-        self.assertEqual(carried, [rule.replace(f"{va}/", f"{vb}/") for rule in fixture["sealed_rules"]])
+        self.assertIn(f"Edit(/{replaced_input['worker_temp_dir']}/**)", carried)
+        self.assertEqual(own_temp_aside(carried), own_temp_aside(
+            [rule.replace(f"{va}/", f"{vb}/") for rule in fixture["sealed_rules"]]))
         self.assertEqual(len(carried), len(fixture["sealed_rules"]))
         self.assertFalse(any("git push" in rule or "gh pr" in rule for rule in carried))
         self.assertFalse(any(str(va) in rule for rule in carried))
         self.assertTrue(any(f"{vb}/utilities/" in rule for rule in carried))
         self.assertEqual(
-            route_authority.granted_permissions(origin_input["applied_permissions"], va)["claude"],
-            route_authority.granted_permissions(replaced_input["applied_permissions"], vb)["claude"])
+            *(own_temp_aside(route_authority.granted_permissions(value["applied_permissions"], home)["claude"])
+              for value, home in ((origin_input, va), (replaced_input, vb))))
         # The native launch and the seal agree, and everything else is the same grant.
         self._assert_replacement_launch_evidence("claude", replaced, fixture["external_read"])
         self.assertEqual(list(self.native_settings[replaced]["claude"]["allowed_tools"]), carried)
@@ -372,7 +382,7 @@ class OwnerGrantReplacementStartTest(OwnerGrantReplacementFixture):
 
         # Every supervised turn of the replacement holds the same list.
         context = json.loads((self.root / (replaced + ".started.ctx")).read_text())
-        self.assertEqual(context["carried_allowed_tools"], carried)
+        self.assertEqual(own_temp_aside(context["carried_allowed_tools"]), own_temp_aside(carried))
         self.assertEqual(context["agent_home"], str(vb))
         supervisor = load_module("release_move_session_supervisor",
                                  ROOT / "utilities/claude-session-supervisor.py")
@@ -415,8 +425,8 @@ class OwnerGrantReplacementStartTest(OwnerGrantReplacementFixture):
         after = json.loads(stored.read_text())
         rules = after["applied_permissions"]["claude"]["allowed_tools"]
         self.assertFalse(any("git push" in rule or "gh pr" in rule for rule in rules))
-        self.assertEqual(rules, [rule.replace(f"{fixture['va']}/", f"{vb}/")
-                                 for rule in fixture["sealed_rules"]])
+        self.assertEqual(own_temp_aside(rules), own_temp_aside(
+            [rule.replace(f"{fixture['va']}/", f"{vb}/") for rule in fixture["sealed_rules"]]))
         registered = [dict(part.split("=", 1) for part in line.split("\t", 5)[5].split(",") if "=" in part)
                       for line in self.jobs.read_text().splitlines()]
         self.assertEqual(sum(row.get("attempt_id") == replaced for row in registered), 1)

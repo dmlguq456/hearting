@@ -218,99 +218,101 @@ def prepare_runtime_root(artifact_root: str, environ=None, *, repository_kind=No
 WORKER_TEMP_ENV_KEYS = ("TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR")
 
 
-# The base of the next candidate when the inherited TMPDIR lies inside the
-# source or artifact boundary (a fixture points it at its own folder).
+# The base when no TMPDIR is inherited, or it lies inside the source or artifact boundary.
 WORKER_TEMP_FALLBACK_BASE = Path("/tmp")
 
 
-def prepare_worker_temp_dir(environ=None, *, source_root, route_file, create=True) -> str:
-    """The one temp folder a non-Git worker may write, or "" to keep the inherited temp.
+def worker_temp_root(environ=None) -> Path:
+    """`<TMPDIR or /tmp>/h<uid>`, the folder that holds every worker's temp folder.
 
-    A non-Git Codex worker runs under a read-only OS profile with exact write
-    roots, so `/tmp` is read-only inside it and for everything it starts (a
-    child wrapper's `mktemp`, a Claude child's `/tmp/claude-<uid>`). The launch
-    gives the worker `<TMPDIR or /tmp>/hearting-<uid>` instead and grants only
-    that folder. A nested launch already runs with it as TMPDIR and reuses it,
-    so the path stays short enough for AF_UNIX sockets.
-
-    This is the one acceptance rule for start and recovery. A folder is taken
-    only when the route is sealed unversioned, the non-Git profile's source
-    protection keeps it as a write root and it is not inside the artifact root,
-    and it is a directory (not a link) of this uid, mode exactly 0700, that this
-    process can write. The boundary is judged first, on the candidate's real
-    path: a candidate whose real path is inside the source or artifact boundary
-    (a link pointing there included) yields to `/tmp/hearting-<uid>`; any other
-    refusal keeps the inherited temp. An existing folder is never changed;
-    ``create=False`` (recovery) makes none either. Never raises.
-
-    Each candidate's parent is resolved once, to `<real parent>/hearting-<uid>`;
-    the boundary check, the mkdir, the link/owner/mode/write check and the
-    return all use that one string. So the temp variables, both Codex grants,
-    the write roots and the launch record carry the one folder this check
-    judged, even if a parent link changes during the launch.
-    """
-    from codex_permission_profile import recordish_write_root
+    A worker's own TMPDIR lies inside it, so a worker's worker gets the same root and
+    paths stay short enough for AF_UNIX sockets (108 bytes)."""
     values = os.environ if environ is None else environ
-    name = f"hearting-{os.getuid()}"
-    try:
-        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
-        if route.get("source_commit") != "unversioned":
-            return ""
-        cwd = Path(source_root).resolve()
-        artifact = Path(route["artifact_root"]).resolve()
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    name = f"h{os.getuid()}"
+    inherited = Path(values.get("TMPDIR", ""))
+    base = inherited if inherited.is_absolute() else WORKER_TEMP_FALLBACK_BASE
+    return next((path for path in (base, *base.parents) if path.name == name), base / name)
+
+
+def worker_temp_name(attempt_id: str) -> str:
+    """Eight hex digits: the attempt id's first ones, or a digest's for a worded id."""
+    head = attempt_id[4:12]
+    return head if re.fullmatch(r"[0-9a-f]{8}", head) else hashlib.sha256(attempt_id.encode()).hexdigest()[:8]
+
+
+def _worker_temp_allowed(path: str, source_root, artifact_root) -> bool:
+    """Whether the source protection keeps `path` as a write root outside the artifacts."""
+    from codex_permission_profile import recordish_write_root
+    artifact = Path(artifact_root).resolve()
+    kept = recordish_write_root(path, Path(source_root).resolve(), artifact)
+    return kept is not None and Path(kept) != artifact and artifact not in Path(kept).parents
+
+
+def _private_folder(path: str, *, create: bool = False) -> bool:
+    """A real directory (no link) of this uid with mode exactly 0700; never repaired."""
+    if create:
+        with suppress(FileExistsError):
+            os.mkdir(path, 0o700)
+    status = os.lstat(path)
+    return (stat.S_ISDIR(status.st_mode) and status.st_uid == os.getuid()
+            and stat.S_IMODE(status.st_mode) == 0o700)
+
+
+def prepare_worker_temp_dir(attempt_id, environ=None, *, source_root, artifact_root) -> str:
+    """This attempt's own temp folder `<worker_temp_root>/<name>`, or "" to keep the inherited temp.
+
+    Every worker of every harness gets one; `reusable_runtime_retention` removes it a day
+    after the work ended. The root's parent is resolved once and the boundary is judged on
+    that real path: a place inside the source or artifacts (through a link too) yields to
+    `/tmp`. The one string judged is what the temp variables, the Codex grants, the write
+    roots and the launch record carry. An existing folder is never changed. Never raises.
+
+    A launcher whose sandbox lets it write only its own worker folder cannot make another
+    one there, so its worker shares that folder."""
+    values = os.environ if environ is None else environ
+    if not attempt_id:
         return ""
-
-    def judged(parent: Path) -> str:
-        # NOTE: The parent is resolved here and nowhere else. The boundary,
-        # mkdir, lstat, access and the return all use this one string, so a
-        # parent link changed after this line moves nothing.
-        resolved = os.path.join(os.path.realpath(parent), name)
-        kept = recordish_write_root(resolved, cwd, artifact)
-        inside = kept is None or Path(kept) == artifact or artifact in Path(kept).parents
-        return "" if inside else resolved
-
-    inherited = values.get("TMPDIR", "")
-    base = Path(inherited) if os.path.isabs(inherited) else WORKER_TEMP_FALLBACK_BASE
     try:
-        resolved = (judged(base.parent if base.name == name else base)
-                    or judged(WORKER_TEMP_FALLBACK_BASE))
-        if not resolved:
+        for root in (worker_temp_root(values), worker_temp_root({})):
+            root = Path(os.path.realpath(root.parent), root.name)
+            path = str(root / worker_temp_name(attempt_id))
+            if _worker_temp_allowed(path, source_root, artifact_root):
+                break
+        else:
             return ""
-        if create:
-            try:
-                os.mkdir(resolved, 0o700)
-            except FileExistsError:
-                pass
-        status = os.lstat(resolved)
+        if not _private_folder(str(root), create=True):
+            return ""
+        try:
+            usable = _private_folder(path, create=True)
+        except OSError:
+            inherited = Path(values.get("TMPDIR", ""))
+            path = next((str(own) for own in (inherited, *inherited.parents) if own.parent == root), "")
+            usable = (bool(path) and _private_folder(path)
+                      and _worker_temp_allowed(path, source_root, artifact_root))
+        return path if usable and os.access(path, os.W_OK) else ""
     except (OSError, RuntimeError, ValueError):
         return ""
-    # A symlink, another user's folder in a shared /tmp, a looser mode, or a
-    # read-only mount is never adopted or repaired: the inherited temp stays.
-    if (not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid()
-            or stat.S_IMODE(status.st_mode) != 0o700 or not os.access(resolved, os.W_OK)):
-        return ""
-    return resolved
 
 
-def recorded_worker_temp_dir(record, writable_roots, *, source_root, route_file) -> str:
-    """The worker temp folder a non-Git launch recorded, when it still holds, or "".
+def recorded_worker_temp_dir(record, writable_roots, *, source_root, artifact_root, create=False) -> str:
+    """The temp folder a launch recorded, when it still holds, or "" (the inherited temp).
 
-    Only the value the start chose and sealed in its launch record counts; a
-    write root is never picked by its name. Git launches and older records
-    without the value keep the inherited temp. The value is never resolved
-    again: that exact string must be in the recorded write roots, and the same
-    acceptance rule (read only) must return it unchanged, which it does only
-    while no link sits on that path (its real path is the value itself).
-    """
+    That exact string must be a recorded write root, still lead through no link and pass the
+    launch's own checks. ``create`` makes it again at the same place when it is gone: a
+    restart of the machine empties `/tmp`."""
     value = record.get("worker_temp_dir") if isinstance(record, dict) else None
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value or value not in {str(root) for root in writable_roots}:
         return ""
-    if value not in {str(root) for root in writable_roots}:
+    try:
+        path = Path(value)
+        # A record from before each worker had its own folder names one right below `/tmp`.
+        folders = (path.parent, path) if path.parent.name == f"h{os.getuid()}" else (path,)
+        return value if (os.path.realpath(value) == value
+                         and _worker_temp_allowed(value, source_root, artifact_root)
+                         and all(_private_folder(str(folder), create=create) for folder in folders)
+                         and os.access(value, os.W_OK)) else ""
+    except (OSError, RuntimeError, ValueError):
         return ""
-    found = prepare_worker_temp_dir({"TMPDIR": value}, source_root=source_root,
-                                    route_file=route_file, create=False)
-    return value if found == value else ""
 
 
 def worker_temp_environment(path: str) -> dict[str, str]:
