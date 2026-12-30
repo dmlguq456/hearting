@@ -987,7 +987,8 @@ add or remove a record, and the notes drop first when space runs out:
 - Text `mem recall "<query>"` (current project, not `--head`, `--topic`, `--all` or `--scope global`): after the results,
   `## related — shares an inferred topic with the results above (not evidence, not results)` lists at most three
   active records sharing an inferred topic of a result, each as `[tier/scope/type] …_<six hex> · <topic>` plus its
-  title only when someone wrote it (a title taken from the body shows `(title from the body; not shown)`); the six
+  title: the chosen answer before the question for an answered decision, else the title someone wrote, else the
+  record's valid short title followed by `(inferred title)`, else `(title from the body; not shown)`. The six
   characters are the end of the id, and `mem recall <six characters>` finds the record. `--tier` applies. A
   `(+<m> more …)` line counts the rest (`or more` when a topic's newest-64 window was full). Related records are
   not results: no access date, no event, nothing in `--json`.
