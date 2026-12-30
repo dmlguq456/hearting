@@ -207,6 +207,7 @@ class SessionShellTest(unittest.TestCase):
         env = {"HEARTING_SHELL_SOCKET": row["socket"], "HEARTING_SHELL_TOKEN": "private-fixture"}
         with mock.patch("pane_ownership._caller_runtime", return_value=(owner, False)), \
                 mock.patch.object(shell.socket, "socket") as contact:
+            contact.return_value.__enter__.return_value.recv.return_value = b"{}\n"
             shell.lifecycle("claude", "start", row["sid"], env=env)
             self.assertEqual(contact.call_count, 1)
 

@@ -250,6 +250,14 @@ names that same thread: a repaint between the two reads (same rows and input
 epoch, only the revision advanced), and a membership lookup that returns
 nothing. An empty lookup does not tell a TUI without a daemon from a failed
 observation, so it is never the ground; the independent native proof is.
+One window has neither proof: while a thread's turn runs, its hooks included,
+Codex 0.180 does not move the thread's origin, so a window reopened with it then
+is never named and the origin stays a port nobody holds. A complete reading that
+says so, the thread ID in the command that reopened the window and the same
+footer in both reads together select it, a repaint between them included. A
+second window reopened with that thread, another ID in the footer, or a footer
+that cannot be read leaves it unknown. No start hook runs in such a window: the
+first prompt or stop that proves its thread selects the `-` seat.
 This reuses the existing attachment and selection event; projected status text,
 model/context telemetry and an arbitrary screen UUID never supply authority.
 Unknown, conflicting, worker, remote or changed evidence grants no attachment or input.

@@ -2145,6 +2145,26 @@ def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=
     return pid, start
 
 
+def thread_unclaimed(thread_id, pid, environ=None, *, expected_service=None):
+    """Whether Codex names no live window for this loaded root thread, and no thread for the TUI ``pid``.
+
+    While a thread's turn runs, its hooks included, Codex does not move the thread's ``codex_tui``
+    origin: a window reopened with it then is never named, and the origin stays a listener nobody
+    holds (measured on Codex 0.180.0). True only for a complete fresh reading that says so; a server
+    that did not answer, a thread another process holds and every doubt are False. It names nobody:
+    it tells a leftover from a failed reading, and the caller proves the window by other evidence.
+    """
+    env = dict(environ or os.environ)
+    origins = _daemon_thread_origins(env, expected_service=expected_service, fresh=True)
+    row = origins.get(thread_id) if origins else None
+    if not row or row[1] != "user":
+        return False
+    observed = _tcp_listener_snapshot(row[0], {"fresh": True}) if row[0] else (frozenset(), frozenset())
+    if observed is None or observed[0]:
+        return False
+    return _daemon_threads_for_process(pid, fresh=True, origins=origins) == set()
+
+
 def session_id_of_process(pid, live_codex=None, *, observation=None, fresh=False):
     """Return an fd-proven thread or the daemon's unique TUI-loader thread.
 

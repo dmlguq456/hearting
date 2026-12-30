@@ -199,6 +199,30 @@ class CodexDaemonIdentityTest(unittest.TestCase):
             self.threads[ROOT] = (41301, "user")
             self.assertEqual(codex.process_for_thread(ROOT, env), (PID, "778899"))
 
+    def test_a_running_threads_leftover_origin_is_told_from_every_doubt(self):
+        # A window reopened while its thread's turn runs: Codex 0.180 keeps naming the port of the
+        # window before it, which nobody holds, and names no thread for the new one.
+        env = {"CODEX_HOME": "/fake"}
+        gone, elsewhere = (frozenset(), frozenset()), (frozenset({"881133"}), frozenset({PID + 1}))
+        def listeners(port, *_args):
+            return {41301: self.listener, 41302: gone, 41303: elsewhere}.get(port)
+        for name, threads, expected in (
+                ("leftover", {ROOT: (41302, "user")}, True),
+                ("its subagent is named for this window", {ROOT: (41302, "user"), CHILD: (41301, "subagent")}, True),
+                ("no origin", {ROOT: (None, "user")}, True),
+                ("this window is named", {ROOT: (41301, "user")}, False),
+                ("another window holds it", {ROOT: (41303, "user")}, False),
+                ("this window shows another thread", {ROOT: (41302, "user"), SECOND: (41301, "user")}, False),
+                ("the port could not be read", {ROOT: (41304, "user")}, False),
+                ("a subagent's thread", {ROOT: (41302, "subagent")}, False),
+                ("not loaded", {SECOND: (41302, "user")}, False)):
+            with self.subTest(name), mock.patch.object(codex, "_tcp_listener_snapshot", side_effect=listeners):
+                self.threads.clear()
+                self.threads.update(threads)
+                self.assertIs(codex.thread_unclaimed(ROOT, PID, env), expected)
+        with mock.patch.object(codex, "_daemon_thread_origins", return_value=None):
+            self.assertIs(codex.thread_unclaimed(ROOT, PID, env), False)
+
     def test_thread_to_process_does_not_read_again_for_an_unloaded_thread(self):
         env = {"CODEX_HOME": "/fake"}
         self.assertIsNone(codex.process_for_thread(SECOND, env))

@@ -1407,8 +1407,13 @@ def _codex_selected_root(binding):
     # of several roots retained by a shared daemon after /resume. A TUI with no
     # daemon (--no-daemon) has no membership; there the exact process-native
     # proof of the same thread corroborates it instead.
-    member = codex.process_for_thread(selected, environ=procscan.read_environ(pid), fresh=True)
-    if member != (pid, birth) and not (member is None and native_sid == selected):
+    env = procscan.read_environ(pid)
+    member = codex.process_for_thread(selected, environ=env, fresh=True)
+    # A window reopened while its thread's turn ran has neither: Codex keeps naming the window
+    # before it. There the command that reopened this window corroborates its footer.
+    reopened = (member is None and not native_sid
+                and codex_reopened_owner(selected, env) == (pid, birth))
+    if member != (pid, birth) and not (member is None and native_sid == selected) and not reopened:
         return {"selected_sid": None}
     latest_native = codex.session_id_of_process(pid, fresh=True)
     if latest_native and latest_native != selected:
@@ -1420,10 +1425,15 @@ def _codex_selected_root(binding):
     if later != frame:
         # Only a repaint (a working turn's spinner) between the reads: the same
         # selection and no input. That is no stable observation, so the
-        # independent native proof decides, as when no frame is available.
+        # independent native proof decides, as when no frame is available. A
+        # reopened window has no such proof and its first event comes in a working
+        # turn: there the same rows read twice, in the same input epoch, stand.
         repaint = (type(later.get("revision")) is int and later["revision"] > frame["revision"]
                    and {**later, "revision": frame["revision"]} == frame)
-        return None if repaint else {"selected_sid": None}
+        if not repaint:
+            return {"selected_sid": None}
+        if not reopened:
+            return None
     return {"selected_sid": selected, "native_revision": frame["revision"], "native_epoch": frame["epoch"]}
 
 
@@ -1483,13 +1493,30 @@ def codex_reopened_thread(binding) -> str:
     return codex_launch_thread(binding) if (binding or {}).get("sid") == "-" else ""
 
 
+def codex_reopened_owner(sid, env, *, expected_service=None):
+    """``(pid, birth)`` of the one window reopened with ``sid`` that Codex names no window for, else None.
+
+    A thread whose turn runs when its window is reopened keeps the origin of the window before it
+    (``codex.thread_unclaimed``), so the new one has no membership. Its command alone is no proof,
+    as it may have moved on: the caller joins it to the footer."""
+    from fleet.collectors import codex
+    rows = [row for row in bindings(harness="codex")
+            if row["sid"] == sid or row["sid"] == "-" and codex_launch_thread(row) == sid]
+    if len(rows) != 1 or codex_launch_thread(rows[0]) != sid:
+        return None
+    pid, birth = rows[0]["native_pid"], rows[0]["native_start"]
+    return ((pid, birth) if codex.thread_unclaimed(sid, pid, env, expected_service=expected_service)
+            else None)
+
+
 def codex_reopened_shown(binding, sid) -> bool:
     """Whether that window still shows ``sid``, by Codex's own answer; every doubt is False.
 
     A window that moved on before its first turn (/new, /fork, /resume) keeps its command
     line. Its app-server then names the other thread beside or instead of ``sid``, and the
     footer, when it can be read, must name ``sid`` too. A TUI without that app-server keeps
-    the old conversation file open after /new, so there only the footer can confirm it."""
+    the old conversation file open after /new, so there only the footer can confirm it. The
+    footer also confirms a window its app-server names no thread for (`codex_reopened_owner`)."""
     from fleet.collectors import codex, procscan
     if not sid or codex_reopened_thread(binding) != sid:
         return False
@@ -1498,7 +1525,8 @@ def codex_reopened_shown(binding, sid) -> bool:
     home = env.get("CODEX_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".codex")
     if not codex.rollout_exists_for_session_id(sid, homes=[home]):
         return False
-    if codex.session_id_of_process(pid, fresh=True) != sid:
+    native = codex.session_id_of_process(pid, fresh=True)
+    if native != sid and (native or codex_reopened_owner(sid, env) != (pid, birth)):
         return False
     selected = _codex_selected_root(binding)
     if (selected.get("selected_sid") != sid if selected is not None
@@ -1590,8 +1618,9 @@ def _lifecycle_owner(harness: str, sid: str, env: dict):
         if harness != "codex":
             return None
         from fleet.collectors import codex, procscan
-        selected = codex.process_for_thread(sid, environ=env,
-                                           expected_service=(owner[0], str(owner[5])))
+        daemon = (owner[0], str(owner[5]))
+        selected = (codex.process_for_thread(sid, environ=env, expected_service=daemon)
+                    or codex_reopened_owner(sid, env, expected_service=daemon))
         if selected is None:
             return None
         pid, birth = selected
@@ -1649,14 +1678,28 @@ def lifecycle(harness: str, event: str, sid: str, *, env=None, source: str = "",
         req["native_model"] = native_model
     if event == "start" and source in {"startup", "resume", "clear", "compact"}:
         req["source"] = source
+    if (_report(endpoint, req).get("reason") != "selection-changed" or harness != "codex"
+            or not any(row["native_pid"] == me["pid"] and row["native_start"] == me["start"]
+                       for row in bindings(harness="codex", sid="-"))):
+        return
+    # The seat still names no thread: Codex runs no start hook for a window reopened while its
+    # thread's turn ran, and a start may have come while the footer could not be read. This
+    # event's thread was proved the window's current one above, so it is selected first.
+    _report(endpoint, {**req, "event": "select"})
+    _report(endpoint, {**req, "seq": seq + 1})
+
+
+def _report(endpoint, req) -> dict:
+    """The host's answer to one lifecycle event; ``{}`` when there is none."""
     try:
         with socket.socket(socket.AF_UNIX) as stream:
             stream.settimeout(0.5)
             stream.connect(endpoint)
             stream.sendall((json.dumps(req) + "\n").encode())
-            stream.recv(MAX_RECORD_BYTES)
+            answer = json.loads(stream.recv(MAX_RECORD_BYTES))
     except (OSError, ValueError):
-        pass
+        return {}
+    return answer if isinstance(answer, dict) else {}
 
 
 def publish_binding(value: dict) -> bool:

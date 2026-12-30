@@ -2,12 +2,16 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
 import importlib.util
+import json
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -255,6 +259,121 @@ class ResumedSelectionTests(unittest.TestCase):
         self.assertTrue(shell.publish_binding(self.fx.binding))
         self.fx.selected = self.resumed
         self.assertIsNone(owner())
+
+    def reopened(self, command, *, left=True):
+        """This window as one reopened by ``command`` that Codex names no thread for."""
+        argv = shell.process_row.argv
+        self.member = None
+        stack = contextlib.ExitStack()
+        for target, name, value in (
+                (shell.process_row, 'argv', lambda pid: ([os.fsencode(word) for word in command]
+                                                         if pid == self.fx.native.pid else argv(pid))),
+                (codex, 'thread_unclaimed', lambda sid, pid, *_a, **_k: (
+                    left and (sid, pid) == (self.resumed, self.fx.native.pid)))):
+            stack.enter_context(mock.patch.object(target, name, value))
+        return stack
+
+    def test_a_window_reopened_during_a_turn_is_known_by_its_command_and_footer(self):
+        # Codex keeps naming the window before it: no membership, and no thread for this one.
+        seat = {**self.fx.binding, 'sid': '-'}
+        self.assertTrue(shell.publish_binding(seat))
+        pid, birth = seat['native_pid'], seat['native_start']
+        resume = ['codex', '--yolo', 'resume', self.resumed]
+        for name, command, left, footer, expected in (
+                ('reopened', resume, True, self.resumed, True),
+                ('moved on', resume, True, self.old, False),
+                ('no number', ['codex', 'resume', '--last'], True, self.resumed, False),
+                ('another number', ['codex', 'resume', self.old], True, self.resumed, False),
+                ('Codex says otherwise, or nothing', resume, False, self.resumed, False)):
+            self.frame_sid = footer
+            with self.subTest(name), self.reopened(command, left=left):
+                self.assertIs(shell._codex_current_root(pid, birth, self.resumed) is True, expected)
+        self.frame_sid = self.resumed
+        with self.reopened(resume):
+            first = self.observe(seat, 'native-selection')
+            for name, change, expected in (
+                    # Its first event comes in a working turn, whose spinner repaints between the reads.
+                    ('repaint', {'revision': 10}, True),
+                    ('input', {'revision': 10, 'epoch': 13}, False),
+                    ('another thread', {'revision': 10, 'lines': ['›', self.old, '? for shortcuts']}, False)):
+                second = dict(ok=True, native_frame={**first['native_frame'], **change})
+                with self.subTest(name), mock.patch.object(shell, 'control', side_effect=[first, second]):
+                    self.assertIs(shell._codex_current_root(pid, birth, self.resumed) is True, expected)
+            unread = dict(ok=True, native_frame=dict(revision=9, epoch=12, lines=[]))
+            with mock.patch.object(shell, 'control', return_value=unread):  # its command alone is no proof
+                self.assertIsNone(shell._codex_current_root(pid, birth, self.resumed))
+            # The selected seat keeps the same proof for its deliveries and answers.
+            self.select_resumed()
+            self.assertTrue(shell.answer_attachment_current(self.fx.binding))
+
+    def test_two_windows_reopened_with_one_thread_name_neither(self):
+        seat = {**self.fx.binding, 'sid': '-'}
+        self.assertTrue(shell.publish_binding(seat))
+        real, twin = shell.bindings, {**seat, 'native_pid': os.getpid(), 'host_pid': 1}
+        with self.reopened(['codex', 'resume', self.resumed]):
+            self.assertEqual(shell.codex_reopened_owner(self.resumed, {}), (seat['native_pid'], seat['native_start']))
+            for other, thread, expected in (('-', self.resumed, False), (self.resumed, '', False),
+                                            ('-', self.old, True), (self.old, self.resumed, True)):
+                rows = [*real(harness='codex'), {**twin, 'sid': other}]
+                launched = {seat['native_pid']: self.resumed, twin['native_pid']: thread}
+                with self.subTest(other=other, thread=thread), \
+                        mock.patch.object(shell, 'bindings', return_value=rows), \
+                        mock.patch.object(shell, 'codex_launch_thread', side_effect=lambda row: launched[row['native_pid']]):
+                    self.assertEqual(shell.codex_reopened_owner(self.resumed, {}) is not None, expected)
+
+    def test_a_reopened_windows_first_event_selects_its_thread(self):
+        # Its thread's start hook ran in the window before it, so only a prompt or a stop comes.
+        import session_tidy
+        daemon = (os.getpid(), 0, 0, 0, 0, shell.process(os.getpid())['start'])
+        endpoint, token = str(self.fx.fx.root / 'host.sock'), 'token'
+        heard, selected = [], ['-']
+
+        def host(connection):
+            request = json.loads(connection.makefile().readline())
+            heard.append((request['event'], request['sid'], request['seq']))
+            known = request['event'] in ('start', 'select') or request['sid'] == selected[0]
+            if known:
+                selected[0] = request['sid']
+            connection.sendall(json.dumps({'ok': known, **({} if known else {'reason': 'selection-changed'})}).encode() + b'\n')
+
+        def report(event, seat):
+            selected[0] = seat
+            heard.clear()
+            self.assertTrue(shell.publish_binding({**self.fx.binding, 'sid': seat}))
+            with mock.patch.object(pane_ownership, '_caller_runtime', return_value=(daemon, True)), \
+                    mock.patch.object(session_tidy, 'is_worker', return_value=False), \
+                    mock.patch.object(codex, 'process_for_thread', return_value=None), \
+                    mock.patch('fleet.collectors.procscan.read_environ', return_value={
+                        'HEARTING_SHELL_SOCKET': endpoint, 'HEARTING_SHELL_TOKEN': token}):
+                shell.lifecycle('codex', event, self.resumed, env={}, seq=40)
+            return list(heard)
+
+        with socket.socket(socket.AF_UNIX) as server, self.reopened(['codex', 'resume', self.resumed]):
+            server.bind(endpoint)
+            server.listen()
+
+            def serve():
+                while True:
+                    try:
+                        connection, _ = server.accept()
+                    except OSError:
+                        return
+                    with connection:
+                        host(connection)
+            worker = threading.Thread(target=serve, daemon=True)
+            worker.start()
+            for event in ('prompt', 'stop'):
+                with self.subTest(event):
+                    self.assertEqual(report(event, '-'), [(event, self.resumed, 40), ('select', self.resumed, 40),
+                                                          (event, self.resumed, 41)])
+                    self.assertEqual(selected[0], self.resumed)
+            self.assertEqual(report('prompt', self.resumed), [('prompt', self.resumed, 40)])
+            self.assertEqual(report('start', '-'), [('start', self.resumed, 40)])
+            # A window that shows another thread hears nothing of this one.
+            self.frame_sid = self.old
+            self.assertEqual(report('prompt', '-'), [])
+            server.shutdown(socket.SHUT_RDWR)
+        worker.join(5)
 
     def test_a_narrow_window_answers_as_a_wide_one(self):
         # The frames are the host's own, from screens as a narrow Codex window draws them.
