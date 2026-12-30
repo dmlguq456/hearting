@@ -577,6 +577,43 @@ class KnownListenerOwnerTest(unittest.TestCase):
         self.assertEqual(self.thread_owner(), self.identity)
         self.assertEqual(self.walk.call_count, 3)
 
+    def test_one_display_reading_shares_two_walks_and_the_next_one_looks_again(self):
+        def panes():
+            """What each pane's reading asks, several times over."""
+            return {codex._daemon_session_for_process(self.pid, self.env, fresh=True) for _ in range(3)} | {
+                self.thread_owner(fresh=True) and ROOT for _ in range(3)}
+        with codex.display_ownership_scope():
+            self.assertEqual(panes(), {ROOT})
+        self.assertEqual(self.walk.call_count, 2)                        # one first look, one later look
+        child = self.inherit_listener()
+        self.listener.close()                                            # the thread moved to another process
+        with codex.display_ownership_scope():
+            self.assertIsNone(codex._daemon_session_for_process(self.pid, self.env, fresh=True))
+            self.assertEqual(self.thread_owner(fresh=True)[0], child.pid)
+        self.assertEqual(self.walk.call_count, 4)
+        self.assertEqual(self.thread_owner(fresh=True)[0], child.pid)    # outside, each check looks for itself
+        self.assertEqual(self.walk.call_count, 6)
+
+    def test_a_display_reading_sees_the_thread_a_pane_moved_on_to(self):
+        with codex.display_ownership_scope():
+            self.assertEqual(codex._daemon_session_for_process(self.pid, self.env, fresh=True), ROOT)
+            moved = "01a00000-0000-7000-8000-000000000001"
+            with mock.patch.object(codex, "_daemon_thread_origins", return_value={moved: (self.port, "user")}):
+                self.assertEqual(codex._daemon_session_for_process(self.pid, self.env, fresh=True), moved)
+        self.assertEqual(self.walk.call_count, 2)                        # which thread it is is asked every time
+
+    def test_an_unreadable_look_is_not_shared_with_the_next_pane(self):
+        with codex.display_ownership_scope():
+            with mock.patch.object(codex, "_proc_net_tcp_rows_read", return_value=None):
+                self.assertIsNone(self.thread_owner(fresh=True))
+            self.assertEqual(self.thread_owner(fresh=True), self.identity)
+
+    def test_the_pane_reader_loaded_under_the_other_package_name_shares_the_same_looks(self):
+        import runtime_observation
+        with codex.display_ownership_scope():
+            self.assertIsNotNone(runtime_observation.DISPLAY_OWNERSHIP.get())
+        self.assertIsNone(runtime_observation.DISPLAY_OWNERSHIP.get())
+
     def assert_rejects_sharing_during_recheck(self, lookup):
         def share_before_recheck(_origins):
             self.inherit_listener()

@@ -17,6 +17,35 @@ from runtime_observation import (ObservationContext, file_generation,
                                 stable_read_bytes)  # noqa: E402
 
 
+class SharedTextTest(unittest.TestCase):
+    def setUp(self):
+        import runtime_observation as R
+        from unittest import mock
+        self.R = R
+        self.enterContext(mock.patch.dict(R._SHARED_TEXT, clear=True))
+
+    def test_two_parses_of_one_text_are_equal_to_it_and_hold_each_string_once(self):
+        import json
+        raw = json.dumps({"route_id": "rt-1", "nodes": [{"id": "execute", "note": None, "n": 1.5, "ok": True}],
+                          "long": "x" * 1000})
+        first, second = (self.R.share_text(json.loads(raw)) for _ in range(2))
+        self.assertEqual(first, json.loads(raw))
+        self.assertEqual(json.dumps(second), raw)                        # the order of keys too
+        self.assertIs(first["nodes"][0]["id"], second["nodes"][0]["id"])
+        self.assertIs(list(first)[0], list(second)[0])
+        self.assertIsNot(first["nodes"], second["nodes"])                # a holder still owns its containers
+        self.assertNotIn("x" * 1000, self.R._SHARED_TEXT)
+
+    def test_the_table_stays_bounded_and_forgets_strings_only_one_value_uses(self):
+        from unittest import mock
+        with mock.patch.object(self.R, "_SHARED_TEXT_ENTRIES", 8):
+            kept = [self.R.share_text(["shared-by-all", "only-%d" % number]) for number in range(40)]
+        self.assertLess(len(self.R._SHARED_TEXT), 16)
+        self.assertIn("shared-by-all", self.R._SHARED_TEXT)
+        self.assertEqual(len({id(row[0]) for row in kept}), 1)
+        self.assertEqual([row[1] for row in kept], ["only-%d" % number for number in range(40)])
+
+
 class PassObservationTest(unittest.TestCase):
     def test_a_changed_effective_uid_has_its_own_observation(self):
         from runtime_observation import observation_read_scope, observe_once

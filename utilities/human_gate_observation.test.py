@@ -177,6 +177,18 @@ class PendingWaitTest(unittest.TestCase):
         route = dict(self.route, route_id="rt-unrelated")
         self.assertEqual(H.pending_human_waits(route, jobs=self.jobs), [])
 
+    def test_parsed_journals_are_not_kept_beside_the_judgments_made_from_them(self):
+        ledgers = []
+        with tempfile.TemporaryDirectory() as directory:
+            for number in range(H._JOURNAL_CACHE_LIMIT + 20):
+                path = Path(directory) / f"{number}.jsonl"
+                path.write_text(json.dumps({"route_id": f"rt-{number}"}) + "\n")
+                ledgers.append(H.SimpleNamespace(journal_path=path))
+                self.assertEqual(H._journal(ledgers[-1]), [{"route_id": f"rt-{number}"}])
+            self.assertLessEqual(len(H._JOURNAL_CACHE), H._JOURNAL_CACHE_LIMIT)
+            self.assertFalse(H._OBSERVATION_CACHE.keys() & H._JOURNAL_CACHE.keys())
+            self.assertEqual(H._journal(ledgers[0]), [{"route_id": "rt-0"}])     # and is read again when asked for
+
     def test_journal_parse_cache_invalidates_on_same_size_rewrite(self):
         import workflow_state as WS
         ledger = WS.WorkflowLedger(self.route["route_id"], self.route["route_hash"], jobs=self.jobs)
