@@ -1891,10 +1891,12 @@ def _leave_supervisor_duty(args, attempts):
 
 def _record_parent_session_ended(args, attempts, duty_id, outcome=None):
     from dispatch_supervision import materialize
+    from session_move import left
     if _observer_ownership_lost(args):
         raise ObserverOwnershipLost("completion-observer-ownership-lost")
     try:
-        materialize(args.jobs, attempts, reason=PARENT_SESSION_ENDED)
+        if not left("codex", args.parent_session_id):   # a window that moved is told on the other server
+            materialize(args.jobs, attempts, reason=PARENT_SESSION_ENDED)
     except (OSError, ValueError, pending_delivery.PendingDeliveryError):
         pass
     _leave_supervisor_duty(args, attempts)

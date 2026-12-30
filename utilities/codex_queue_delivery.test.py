@@ -1131,11 +1131,50 @@ class NativePeerObservationTest(unittest.TestCase):
         cases.append(("group-write-control", endpoint, "native-home-unsafe"))
 
         for name, endpoint, reason in cases:
-            with self.subTest(source=name):
+            with self.subTest(source=name), mock.patch.object(QUEUE, "_own_group", return_value=False):
                 observation = QUEUE._observe_peer_message(
                     endpoint, THREAD, CLIENT_ID, timeout=1, expected_message="peer")
                 self.assertEqual(observation.status, "unknown")
                 self.assertEqual(observation.reason, reason)
+
+    def test_a_home_that_only_the_users_own_group_may_write_is_read(self):
+        # Ubuntu and Debian give each user a group of their own and a umask of 002. A Codex home made under it is
+        # 0775, and no receipt in it was ever seen (12-30, on two of four servers).
+        entry = self.entry("turn-1", "item-1", 1, CLIENT_ID)
+        home, endpoint, state, history, _rollout = native_fixture(self.root, entries=[entry], projected_ordinal=10)
+        def look(own):
+            with mock.patch.object(QUEUE, "_own_group", return_value=own):
+                seen = QUEUE._observe_peer_message(endpoint, THREAD, CLIENT_ID, timeout=1, expected_message="peer")
+            return seen.status, seen.reason if seen.status != "matched" else ""
+        home.chmod(0o775)
+        self.assertEqual((look(True), look(False)), (("matched", ""), ("unknown", "native-home-unsafe")))
+        state.chmod(0o664)
+        history.chmod(0o664)
+        self.assertEqual((look(True)), ("matched", ""))
+        home.chmod(0o777)
+        self.assertEqual(look(True), ("unknown", "native-home-unsafe"))
+
+    def test_a_delivery_is_found_by_its_label_or_by_every_message_that_names_it(self):
+        name = "delivery-" + "a" * 64
+        entries = [self.entry("turn-1", "item-1", 1, name, message="its own words, no id"),
+                   self.entry("turn-1", "item-2", 2, "delivery-peer-1", message="a peer who quotes " + name),
+                   self.entry("turn-1", "item-3", 3, "typed-by-hand", message="a person who quotes " + name)]
+        _home, endpoint, _state, _history, _rollout = native_fixture(self.root, entries=entries, projected_ordinal=10)
+        self.assertEqual(QUEUE.received_texts(endpoint, THREAD, name, labelled=True), ["its own words, no id"])
+        self.assertEqual(QUEUE.received_texts(endpoint, THREAD, "delivery-" + "b" * 64, labelled=True), [])
+        self.assertIn("a peer who quotes " + name, QUEUE.received_texts(endpoint, THREAD, name))
+
+    def test_only_a_group_with_nobody_else_in_it_is_the_users_own(self):
+        import grp
+        import pwd
+        def own(gid=1000, name="ann", members=()):
+            QUEUE._own_group.cache_clear()
+            with mock.patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_name="ann", pw_gid=1000)), \
+                 mock.patch.object(grp, "getgrgid", return_value=SimpleNamespace(gr_name=name, gr_mem=list(members))):
+                return QUEUE._own_group(gid)
+        self.addCleanup(QUEUE._own_group.cache_clear)
+        self.assertEqual((own(), own(members=["ann"])), (True, True))
+        self.assertEqual((own(members=["ann", "bob"]), own(name="users"), own(gid=1001)), (False, False, False))
 
     def test_1601_turn_never_attempted_pending_with_large_tool_items_queues_once(self):
         turn_ids = [f"turn-{index}" for index in range(1601)]

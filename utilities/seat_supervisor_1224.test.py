@@ -1088,6 +1088,21 @@ class CodexParentTest(Completion, unittest.TestCase):
                     self.assertEqual(self._runner_wakes(meta), [(self.harness, S)] if supervised else [])
 
 
+    def test_a_courier_whose_window_only_moved_leaves_no_word_that_it_ended(self):
+        # 12-30: the word stayed in the box of a window that had gone to another server, and once back it was
+        # refused a retire for a result it had read there.
+        meta = self.team("courier", transport="headless", execution_surface="registered-headless", launch_claimed="1",
+                         launch_started="1", unit="_kernel/owner", managed_sealed_batch_id="batch-courier")
+        args = SimpleNamespace(jobs=self.jobs, parent_session_id=A)
+        def words():
+            folder = jobs.pending.record_directory(self.jobs.parent, A)
+            return [one for one in (jobs.pending.read(self.jobs.parent, A, path.stem) for path in folder.glob("delivery-*.json"))
+                    if one["receipt"].get("reason") == "parent-session-ended"] if folder.is_dir() else []
+        for moved, left in ((True, 0), (False, 1)):
+            with self.subTest(moved=moved), mock.patch("session_move.left", return_value=moved):
+                jobs.codex_completion._record_parent_session_ended(args, {meta["attempt_id"]}, None)
+                self.assertEqual(len(words()), left)
+
     def test_the_word_of_a_courier_that_stops_does_not_follow_a_window_that_only_moved(self):
         import dispatch_supervision
         import peer_servers
