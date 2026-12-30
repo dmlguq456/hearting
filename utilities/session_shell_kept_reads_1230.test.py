@@ -234,6 +234,7 @@ watchers.get('/tmp/pending').watch.event('rename','299.json');
 assert.deepEqual(queued,[false,true,false,false]);
 observeFiles(Array.from({length:100},(_,i)=>'/tmp/'+i+'/row.json'));
 assert.equal(watchers.size,WATCH_FOLDERS);
+assert(watchers.has('/tmp/63')&&!watchers.has('/tmp/64'));
 """
         subprocess.run(["node", "-e", code], check=True, timeout=15)
 
