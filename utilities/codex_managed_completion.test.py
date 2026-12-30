@@ -4471,6 +4471,19 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
         send.assert_not_called()
         self.assertEqual(module.pending_delivery.read(self.root, origin, path.stem)["state"], "acked")
 
+    def test_the_thread_that_took_over_records_what_its_predecessor_read(self):
+        module, _watcher, path, origin, _target = self.queued_before("accepted", origin="read-it", target="read-it")
+        self.edge("codex", origin, "took-over")
+        import dispatch_seat_handover as handover
+        handover._LINEAGE_GRAPH_CACHE.clear()
+        args = SimpleNamespace(jobs=self.jobs, parent_session_id="took-over", interval=0.05, sealed_batch_id="",
+                               queue_socket=self.root / "private.sock")
+        watcher = module.NoticeWatcher(args, {"att-waited-for"}, None)
+        self.assertEqual(self.look(module, watcher, consumed={"id": "turn"}), [])
+        self.assertEqual(module.pending_delivery.read(self.root, origin, path.stem)["state"], "acked")
+        stranger = module.NoticeWatcher(SimpleNamespace(**{**vars(args), "parent_session_id": "stranger"}), set(), None)
+        self.assertEqual(stranger._candidate_paths(), [])
+
     def test_the_last_look_only_records_receipts(self):
         module, watcher, _path, _sid, _target, _meta = self.notice()
         watcher.stop.set()

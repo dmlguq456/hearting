@@ -41,6 +41,7 @@ from dispatch_completion_join import (  # noqa: E402
 )
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
 import dispatch_batch_obligations as batch_obligations  # noqa: E402
+import dispatch_session_sweep  # noqa: E402
 from dispatch_supervision import StopWaiting
 import codex_queue_delivery
 from codex_queue_dispatch import resolve_queue_socket
@@ -305,6 +306,7 @@ class NoticeWatcher:
         self.attempts = set(attempts)
         self.epoch = int(capability["epoch"]) if capability else 0
         self._folders: dict[str, tuple] | None = None  # storage key -> (change time, {path: (mark, record)})
+        self._inherited: set[Path] = set()  # what this thread answers for now, wherever it was queued
         self._full_look_at = 0.0
         self._deferred: dict[Path, tuple[str, float]] = {}  # record -> (its target, that target's next try)
         self._unreachable: set[Path] = set()  # records whose last try found no queue endpoint
@@ -360,7 +362,7 @@ class NoticeWatcher:
         for storage in list(self._folders):
             files = self._read_folder(storage, full)
             mine = {path: record for path, (_mark, record) in files.items()
-                    if record and (self._carries(record) or self._queued_here(record))}
+                    if record and (self._carries(record) or self._queued(path, record))}
             selected += [(path, storage) for path, record in mine.items()
                          if (not self._rests(path, storage, record, full) if self._carries(record) else full)]
             if storage != self.recipient and not mine:
@@ -395,6 +397,12 @@ class NoticeWatcher:
                     storage_keys.add(identity.get("storage_recipient") or identity.get("storage_sid"))
             except (OSError, ValueError, RuntimeError):
                 pass
+            addressed, _count = dispatch_session_sweep.addressed_records(
+                self.root, CODEX_QUEUE_PARENT_DELIVERY, self.recipient)
+            for record in addressed:
+                storage = record[dispatch_session_sweep.STORAGE_KEY]
+                storage_keys.add(storage)
+                self._inherited.add(pending_delivery.record_path(self.root, storage, record["delivery_id"]))
         return {key for key in storage_keys if isinstance(key, str) and key}
 
     def _read_folder(self, storage: str, full: bool) -> dict[Path, tuple]:
@@ -430,25 +438,25 @@ class NoticeWatcher:
             record = json.loads(path.read_text(encoding="utf-8"))
             carrier = (CODEX_QUEUE_PARENT_DELIVERY if getattr(self.args, "queue_socket", None)
                        else MANAGED_SESSION_PARENT_DELIVERY)
-            set(record["attempt_ids"])
+            set(record["attempt_ids"]), dict(record.get(pending_delivery.SUBMISSION_FENCE_FIELD) or {})
             return record if (notice_receipt.is_notice(record["receipt"]) and record["recipient_kind"] == carrier
                               and record["state"] in pending_delivery.OPEN_STATES) else None
         except (ValueError, TypeError, KeyError):
             return None  # not a record a carrier can use
 
-    def _fence_state(self, record: dict) -> str:
-        """The state of a submission to this thread that a watcher once made of ``record``, or ``""``."""
-        fence = record.get(pending_delivery.SUBMISSION_FENCE_FIELD)
-        return str(fence.get("state")) if (isinstance(fence, dict) and getattr(self.args, "queue_socket", None)
-                                           and fence.get("target_thread_id") == self.recipient) else ""
-
-    def _queued_here(self, record: dict) -> bool:
-        return self._fence_state(record) in {"prepared", "accepted"}
+    def _queued(self, path: Path, record: dict) -> bool:
+        """An earlier watcher put it in this thread's queue, or in that of a thread this one took over."""
+        fence = record.get(pending_delivery.SUBMISSION_FENCE_FIELD) or {}
+        return (bool(getattr(self.args, "queue_socket", None)) and fence.get("state") in {"prepared", "accepted"}
+                and (fence.get("target_thread_id") == self.recipient or path in self._inherited))
 
     def _carries(self, record: dict) -> bool:
-        if record["receipt"]["kind"] == "notice":  # an answer to a question is the peer courier's, always
-            return "answer_binding" not in record["receipt"] and self._fence_state(record) == "not-accepted"
-        return bool(self.attempts & set(record.get("attempt_ids") or self.attempts))
+        if record["receipt"]["kind"] != "notice":
+            return bool(self.attempts & set(record.get("attempt_ids") or self.attempts))
+        # Refused by this thread's queue; an answer to a question is the peer courier's all the same.
+        fence = record.get(pending_delivery.SUBMISSION_FENCE_FIELD) or {}
+        return (bool(getattr(self.args, "queue_socket", None)) and "answer_binding" not in record["receipt"]
+                and (fence.get("state"), fence.get("target_thread_id")) == ("not-accepted", self.recipient))
 
     def _native_notice_text(self, record, storage_key, lang=None):
         from dispatch_recipient_receipt import receipt_marker
