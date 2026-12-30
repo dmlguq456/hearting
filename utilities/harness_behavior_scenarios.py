@@ -1344,7 +1344,7 @@ class Run:
                 if verdict == "gap" and declared:
                     verdict = "fail"
                     self.note(f"declared carrier {declared} did not deliver")
-                elif verdict == "gap" and self.harness in self.scenario.known_gaps:
+                elif verdict == "gap" and self.harness in self.scenario.known_gaps and self.scenario.is_known(self):
                     verdict = "known-gap"
                     self.note(f"written down in core/ADAPTATION.md: {self.scenario.known_gaps[self.harness]}")
                 row["verdict"] = verdict
@@ -1446,6 +1446,10 @@ class Scenario:
     # ``{harness: words of core/ADAPTATION.md}`` that write this scenario's gap down as that harness's limit.  Such a
     # row reads ``known-gap``; every other row that is not ``pass`` or ``not-applicable`` is something to look at.
     known_gaps: dict[str, str] = {}
+
+    def is_known(self, run: Run) -> bool:
+        """Whether this run's gap is the one written down, where the scenario's ``gap`` covers more than that."""
+        return True
 
     def script(self, run: Run):
         def answer(record, earlier):

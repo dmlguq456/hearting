@@ -121,7 +121,11 @@ class InterruptChangeRecord(Scenario):
     name = "interrupt-change-record"
     summary = ("The user interrupts a turn after its command changed a tracked file; the "
                "turn's automatic change record still closes with that change.")
-    known_gaps = {"claude": "| PG-36 | Claude, OpenCode |"}
+    known_gaps = {"claude": 'Claude stays a runtime limit: `Stop` "Does not run if the stoppage occurred due to a user interrupt"'}
+
+    def is_known(self, run):
+        # The turn's record began and only its end is missing; no record at all is another fault.
+        return bool((run.evidence.get("state_after") or {}).get("turn_started_at"))
 
     def prepare(self, run):
         _git_repo(run)

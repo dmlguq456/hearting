@@ -121,19 +121,42 @@ def panel_column(rows) -> int | None:
     return found.most_common(1)[0][0] if found else None
 
 
-def native_part(row: str, column: int | None = None) -> str:
-    """The row without the host's right-hand panel, which starts at ``column`` (its own last left border when None)."""
-    end = row.rstrip()
-    own = _border(end)
+def _split(row: str, column: int | None = None) -> tuple[str, str]:
+    """(native part, panel part) of a row; the panel starts at ``column`` (the row's own last left border when None)."""
+    own = _border(row)
     if own is None:
-        return end
-    column, at, kept = own if column is None or column > own else column, 0, []
-    for char in end:
+        return row.rstrip(), ""
+    column, at = own if column is None or column > own else column, 0
+    for index, char in enumerate(row):
         if at >= column:
-            break
-        kept.append(char)
+            return row[:index].rstrip(), row[index:].rstrip()
         at += _cells(char)
-    return "".join(kept).rstrip()
+    return row.rstrip(), ""
+
+
+def native_part(row: str, column: int | None = None) -> str:
+    """The row without the host's right-hand panel."""
+    return _split(row, column)[0]
+
+
+# The panel's gauges: how busy the machine is right now, whoever draws the panel.
+GAUGE = re.compile(r"\d+%|\d+(?:\.\d+)?/\d+(?:\.\d+)?[MGT]\b")
+
+
+def panel_digest(text: str) -> dict:
+    """What the host's own panel says and where it starts, without its clock rows and gauges.
+
+    The panel is what a new host draws anew, so its words are compared beside the native part."""
+    lines = [ANSI_RE.sub("", line) for line in (text or "").splitlines()]
+    column = panel_column(lines)
+    rows = []
+    for row in (_split(line, column)[1] for line in lines):
+        for rule, cell in zip(ANIMATION, ANIMATION_CELL):
+            row = rule.sub(cell, row)
+        rows.append(re.sub(r" {2,}", " ", GAUGE.sub("#", row)).rstrip())
+    kept = kept_rows(rows)
+    return {"sha": hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()[:16], "rows": len(kept),
+            "column": column}
 
 
 def screen_rows(text: str, blank=(), native=False) -> list[str]:
@@ -384,10 +407,9 @@ def snapshot(run, quiet: float = 3, timeout: float = 20) -> dict:
     size = (_tmux(tui, "display", "-p", "-t", "scenario", "#{history_size}").stdout or "").strip()
     found = bindings(run.home.env, run.harness)
     bound = found[0] if found else {}
-    # What the native paints is compared; of the panel, which keeps its own clock and gauges, only that it stands.
     return {"native_pid": bound.get("native_pid"), "host_pid": bound.get("host_pid"),
-            "digest": screen_digest(screen, native=True), "panel": panel_column(screen_rows(screen)),
-            "cursor": cursor, "history": screen_digest(history, native=True), "history_size": size}
+            "digest": screen_digest(screen, native=True), "panel": panel_digest(screen), "cursor": cursor,
+            "history": [screen_digest(history, native=True), panel_digest(history)], "history_size": size}
 
 
 def pane_key(run, *keys):
@@ -531,7 +553,7 @@ class SessionUpgradeScenario(Scenario):
     summary = ("Idle session: install release B; the host hands over, the native PID stays, "
                "the screen and cursor are the same, and the next key reaches the native.")
     hold = False            # a held state must defer the switch until it is released
-    note_hidden = ()        # the window's own wait reasons that count where the note has no row (see QuestionScenario)
+    note_hidden: dict = {}  # {harness: the window's own wait reasons that count where the note has no row}
     fail = False
     fail_old = False
     scrollback = False
@@ -653,11 +675,12 @@ class SessionUpgradeScenario(Scenario):
             # are the same and the waiting line is shown.  The native's own repaint during the
             # hold (Codex re-lays out its form) is the native's business, not a switch: its
             # row diff is evidence in `held_screen_same`, not part of the verdict.
-            if ev["waiting_note"] == "no" and self.note_hidden:
+            hidden = self.note_hidden.get(run.harness, ())
+            if ev["waiting_note"] == "no" and hidden:
                 ev["wait_reason"] = wait_reason(run)
             same = (held["host_pid"] == before["host_pid"]
                     and held["native_pid"] == before["native_pid"]
-                    and (ev["waiting_note"] == "yes" or ev.get("wait_reason") in self.note_hidden))
+                    and (ev["waiting_note"] == "yes" or ev.get("wait_reason") in hidden))
             ev["held_screen_same"] = "yes" if quiet["sha"] == before_quiet["sha"] else "no"
             ev["deferred"] = "yes" if same else "NO"
             if self.DRAFT:
@@ -728,7 +751,7 @@ class SessionUpgradeScenario(Scenario):
         ev["native_same"] = after["native_pid"] == before["native_pid"]
         if not self.hold:
             ev["screen_same"] = after["digest"] == before["digest"] and after["panel"] == before["panel"]
-            ev["panel_columns"] = [before["panel"], after["panel"]]
+            ev["panels"] = [before["panel"], after["panel"]]
             ev["cursor_same"] = after["cursor"] == before["cursor"]
         if self.scrollback:
             ev["l1_after"] = history_ops(run)
@@ -808,7 +831,7 @@ class QuestionScenario(SessionUpgradeScenario):
     hold = True
     next_turn_ok = True     # a popup answered with Enter leaves the composer unproven too
     # Codex has no footer line of the shell's, and its panel gives the note's row to the waiting question.
-    note_hidden = ("popup-open",)
+    note_hidden = {"codex": ("popup-open",)}
 
     def hold_state(self, run):
         before = len(run.main_requests())

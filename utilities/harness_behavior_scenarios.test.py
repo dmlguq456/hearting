@@ -257,6 +257,18 @@ class KnownGapTest(unittest.TestCase):
         self.assertEqual(verdict("claude", "gap", declared="claude-parent-runtime"), "fail")
 
 
+    def test_a_gap_wider_than_the_written_one_stays_a_gap(self):
+        hb._load_extra()
+        known = lambda name, harness, evidence: hb.SCENARIOS[name]().is_known(  # noqa: E731
+            SimpleNamespace(harness=harness, evidence=evidence))
+        self.assertTrue(known("notice-mid-turn", "opencode", {"carrier": "later-request-without-prompt"}))
+        self.assertFalse(known("notice-mid-turn", "opencode", {"carrier": "next-prompt"}))       # a person had to type
+        self.assertTrue(known("interrupt-change-record", "claude", {"state_after": {"turn_started_at": 1.0}}))
+        self.assertFalse(known("interrupt-change-record", "claude", {}))                         # no record at all
+        self.assertTrue(known("subagent-model", "opencode", {"pinned": {"sub_models": ["hearting-balanced"]}}))
+        self.assertFalse(known("subagent-model", "opencode", {"pinned": {"sub_models": [hb.FIXTURE_MODEL]}}))
+
+
 class OneLineNoticeTest(unittest.TestCase):
     """OpenCode's window shows a finished work as one `↳` line; the notice itself rides the same request's context."""
 

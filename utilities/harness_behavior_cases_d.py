@@ -112,6 +112,9 @@ class NoticeMidTurnScenario(Scenario):
                "at the next tool boundary of the same turn.")
     known_gaps = {"opencode": "its notice timing are not closed here"}
 
+    def is_known(self, run):
+        return run.evidence.get("carrier") == "later-request-without-prompt"      # late, yet with nobody typing
+
     def __init__(self):
         nonce = uuid.uuid4().hex[:8]
         self.token = f"SCENARIO-NOTICE-MIDTURN-{nonce}"

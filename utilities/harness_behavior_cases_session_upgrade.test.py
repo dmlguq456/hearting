@@ -129,6 +129,18 @@ class DigestTest(unittest.TestCase):
         self.assertNotEqual(digest(before), digest(after.replace("three", "threw")))
         self.assertIsNone(su.panel_column(["no panel here", "nor here"]))
 
+    def test_the_panels_words_are_compared_and_only_its_clock_and_gauges_are_not(self):
+        def screen(*side):
+            return "\n".join(f"{'native':<40}{row}" for row in ("┌ ● claude ─────────────┐", *side, "└───────────────────────┘"))
+        shown = screen("│  MODEL  fixture ─ 12% │", "│  SAID   05:39 go      │", "│ box  0 92% 24/48G     │")
+        later = screen("│  MODEL  fixture ─ 12% │", "│  SAID   05:41 go      │", "│ box  0 100% 9/48G     │")
+        self.assertEqual(su.panel_digest(shown), su.panel_digest(later))
+        for broken in (screen("│ Error: panel failed   │", "│  SAID   05:39 go      │", "│ box  0 92% 24/48G     │"),
+                       screen("│                       │", "│  SAID   05:39 go      │", "│                       │"),
+                       "\n".join(["native"] * 5)):
+            self.assertNotEqual(su.panel_digest(shown)["sha"], su.panel_digest(broken)["sha"])
+        self.assertEqual(su.screen_digest(shown, native=True)["sha"], su.screen_digest(later, native=True)["sha"])
+
     def test_native_part_cuts_at_the_panel_left_border(self):
         self.assertEqual(su.native_part("abc    │ x │"), "abc")
         self.assertEqual(su.native_part("abc    ┌── ┐"), "abc")
@@ -404,15 +416,17 @@ class VerdictTest(unittest.TestCase):
         text = "native screen\nDRAFT-KEPT-HERE\nNew release waiting"
 
     def drive(self, scenario, *, changes, draft_on_screen=True, same_pids=True,
-              held_text=None, held_host_pid=10, wait_reason=None):
+              held_text=None, held_host_pid=10, wait_reason=None, harness="claude", panel_after="p"):
         """``changes``: one answer per ``wait_host_change`` call (after release, then after the next prompt)."""
         answers = iter(changes)
         run = self.Run()
+        run.harness = harness
         run.text = "native screen" + ("\nDRAFT-KEPT-HERE" if draft_on_screen else "") + "\nNew release waiting"
         run.held_text = held_text
-        snap = {"host_pid": 10, "native_pid": 20, "digest": "d", "cursor": (1, 1), "history": "h", "history_size": 0}
-        after = dict(snap, host_pid=11 if any(changes) else 10)
-        shots = iter([snap, dict(snap, host_pid=held_host_pid), after])
+        snap = {"host_pid": 10, "native_pid": 20, "digest": "d", "cursor": (1, 1), "history": "h", "history_size": 0,
+                "panel": "p"}
+        after = dict(snap, host_pid=11 if any(changes) else 10, panel=panel_after)
+        shots = iter([snap, dict(snap, host_pid=held_host_pid), after] if scenario.hold else [snap, after])
         patches = {
             "snapshot": lambda *a, **k: next(shots),
             "session_id": lambda run: "sid",
@@ -482,11 +496,18 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(ev["waiting_note"], "no")
 
     def test_the_windows_own_wait_reason_stands_for_a_hidden_note_only_under_the_answer_popup(self):
-        hidden = {"changes": [True], "held_text": "native screen\nDRAFT-KEPT-HERE"}
+        hidden = {"changes": [True], "held_text": "native screen\nDRAFT-KEPT-HERE", "harness": "codex"}
+        # Claude and OpenCode have a row of their own for the note: there a missing one is a missing one.
+        self.assertEqual(self.drive(su.QuestionScenario(), wait_reason="popup-open", **{**hidden, "harness": "claude"})[0], "fail")
         self.assertEqual(self.drive(su.QuestionScenario(), wait_reason="popup-open", **hidden)[0], "pass")
         self.assertEqual(self.drive(su.QuestionScenario(), wait_reason="native-busy", **hidden)[0], "fail")
         self.assertEqual(self.drive(su.TurnScenario(), wait_reason="popup-open", **hidden)[0], "fail")
         self.assertEqual(self.drive(su.QuestionScenario(), wait_reason="popup-open", held_host_pid=11, **hidden)[0], "fail")
+
+    def test_an_idle_switch_whose_panel_says_something_else_fails(self):
+        self.assertEqual(self.drive(su.SessionUpgradeScenario(), changes=[True])[0], "pass")
+        verdict, ev = self.drive(su.SessionUpgradeScenario(), changes=[True], panel_after="other words")
+        self.assertEqual((verdict, ev["screen_same"]), ("fail", False))
 
     def test_a_lost_draft_byte_fails(self):
         scenario = su.DraftScenario()
