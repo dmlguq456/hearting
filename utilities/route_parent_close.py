@@ -758,7 +758,8 @@ def _route_runs(route, path, attempts):
     """Compute runs ``attempts`` started for this route, as ``(attempt_id, resource)``; None for a run it took over.
 
     Every record is read, side by side: a folder name's time comes from the clock of the server
-    that started the run, so it rules nothing out. A record that cannot be read is passed over."""
+    that started the run, so it rules nothing out. One record that cannot be read is passed over;
+    a folder that cannot be listed is an OSError, never "no runs"."""
     compute = _compute()
     try:
         config = compute.load_config()
@@ -769,10 +770,7 @@ def _route_runs(route, path, attempts):
     root = Path(config["run_root"])
     if not root.is_dir():
         return []
-    try:
-        names = os.listdir(root)
-    except OSError:
-        return []
+    names = os.listdir(root)
     handed_over = _handed_over_runs(route, path) if _took_over(route) else set()
     own, route_file = str(route["route_id"]).encode(), str(path.resolve())
 

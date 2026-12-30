@@ -4695,6 +4695,22 @@ class ParentCloseTest(unittest.TestCase):
             result = self.close()
         self.assertEqual((result["state"], [r["run_id"] for r in result["resources"]]), ("cancelled", ["own-run"]))
 
+    def test_a_run_folder_that_cannot_be_listed_is_not_an_empty_one(self):
+        self.row("att-owner")
+        root = self._run_records(own__run=(self.aid("att-owner"), str(self.path)))
+        def stale(actual):
+            def call(path=".", *args):
+                if str(path) == str(root):
+                    raise OSError(errno.ESTALE, os.strerror(errno.ESTALE))
+                return actual(path, *args)
+            return call
+        with mock.patch.object(os, "listdir", stale(os.listdir)), mock.patch.object(os, "scandir", stale(os.scandir)):
+            with self.assertRaises(OSError):
+                self.close(stop_resources=True)
+        # Nothing was recorded as closed, so the same close finds the run once the folder answers.
+        self.assertIsNone(CLOSE.intent(self.route, self.jobs))
+        self.assertEqual([r["run_id"] for r in self.close()["resources"]], ["own-run"])
+
     def test_a_process_with_a_run_id_is_never_stopped_even_while_its_folder_is_out_of_sight(self):
         agent = self.process("att-owner")
         meta = self.row("att-owner", process=agent)
