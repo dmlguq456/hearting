@@ -1393,8 +1393,9 @@ A legacy hash collision is diagnostic
      the path it had: renamed on one file system, otherwise copied and compared
      by size and SHA-256 before the original goes with the folder.
      `moved-worktree.json` there names the worktree, branch, commit, time and
-     files, and the command that makes the folder again. A failure puts
-     everything back and keeps the folder. The folder stays when this host has no usable
+     files, and the command that makes the folder again. A failed move puts
+     the results back and keeps the folder. If Git stops during removal of a
+     dirty checkout, the verified copy stays available. The folder stays when this host has no usable
      `raw_data_root` for results, the place is taken, a file looks like a secret
      (including `env` and names starting with `env.`), an unsupported file type
      or nested repository is inside, or there are more than 100,000 files.
