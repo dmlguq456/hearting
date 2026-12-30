@@ -761,7 +761,7 @@ class Parented(jobs.Native, jobs.Cases):
         self.native_setup()
         self.over = set()
         # The fixture's passes stand in for ``presence`` with "present" for everybody; here it is read, from open windows.
-        for patch in (mock.patch.object(one.observation, "_session_liveness_probe", side_effect=lambda: self.probe),
+        for patch in (mock.patch.object(one.observation, "_session_liveness_probe", side_effect=lambda **_seen: self.probe),
                       mock.patch.object(jobs, "peer_address", SimpleNamespace(presence=None)),
                       mock.patch("peer_address.native_sessions", side_effect=lambda: [
                           {"harness": harness, "sid": sid, "pid": os.getpid(), "env": {}, "binding": None}
@@ -1272,10 +1272,10 @@ class RunEnd(Parented):
                 self.ended(boss)                    # it said it ended, unread: the session's own again
                 self.assertEqual(self.binding(record), (self.harness, A))
 
-    def given_to_the_starter(self, name, *, answered=True):
+    def given_to_the_starter(self, name, *, answered=True, **options):
         """``A`` is open and its own carrier puts its run's end into its conversation; nothing settles it yet.
         ``answered``: its model went on from there, not to the usage limit."""
-        pm, record = jobs.peer_message, self.run_end(name)
+        pm, record = jobs.peer_message, self.run_end(name, **options)
         if self.harness == "opencode":
             self.shown(A, self.plugin(A), died=not answered)
             return record
@@ -1343,6 +1343,39 @@ class RunEnd(Parented):
         self.assertIn("walk is over", self.next(S2))
         self.assertNotIn("walk is over", self.next(S))
 
+    def test_the_run_a_finished_job_left_going_is_told_where_its_holders_seat_went(self):
+        """A handover names the jobs that are not over. One that is, with its detached run still going, is on none."""
+        self.over.clear()
+        doc, _path = self.route("left")
+        self.row("att-left", "rt-left", doc=doc)
+        lineage = {"kind": "attempt-parent", "attempt_id": "att-left", "harness": self.harness, "session_id": A}
+        records = [REAL_NOTIFY(self.harness, A, key=key % (self.harness, A), subject=name, text="%s of left" % name,
+                               required_action="read-notice", jobs=self.jobs, lineage=lineage)
+                   for name, key in (("checkpoint", "experiment:left:checkpoint:row:600:1:%s:%s"),
+                                     ("final", "experiment:left:final:row:1:%s:%s"))]
+
+        def told():
+            return {self.binding(record) for record in records}
+
+        def goes_on(old, new):
+            self.assertIsNotNone(jobs.handover.record_retire_handover(
+                old, self.sessions[old], new, self.sessions[new], jobs=self.jobs,
+                successor_seat=one.tidy.Seat("pane", "seat-of-" + new)))
+            self.forget()
+
+        self.assertEqual(told(), {(self.harness, A)})
+        goes_on(A, jobs.X)
+        self.assertEqual(told(), {(self.harness, A)}, "its window is open: what it left going is its own")
+        self.gone(A)
+        self.assertEqual(told(), {(self.sessions[jobs.X], jobs.X)})
+        goes_on(jobs.X, S)
+        self.gone(jobs.X)
+        self.assertEqual(told(), {(self.sessions[S], S)}, "and on from there")
+        self.assertIn("final of left", self.next(S))
+        self.assertEqual([self.state(record) for record in records], ["acked", "acked"])
+        self.gone(S)
+        self.assertEqual(told(), {(self.sessions[S], S)}, "nobody is left: it waits for the last")
+
 
 class ClaudeRunEndTest(RunEnd, unittest.TestCase):
     harness = "claude"
@@ -1361,6 +1394,18 @@ class CodexRunEndTest(RunEnd, unittest.TestCase):
                 self.lease_ends()
                 self.assertIn(name, self.next(boss))
                 self.assertEqual(self.queue.get(A, []), [], "opened again it reads nothing twice")
+
+    def test_one_unread_in_the_queue_of_a_finished_jobs_window_goes_on_with_its_seat_too(self):
+        self.over.clear()
+        doc, _path = self.route("late")
+        self.row("att-late", "rt-late", doc=doc)
+        self.given_to_the_starter("late", lineage={
+            "kind": "attempt-parent", "attempt_id": "att-late", "harness": "codex", "session_id": A})
+        self.assertIsNotNone(jobs.handover.record_retire_handover(
+            A, "codex", S, self.sessions[S], jobs=self.jobs, successor_seat=one.tidy.Seat("pane", "seat-of-" + S)))
+        self.gone(A)
+        self.lease_ends()
+        self.assertIn("late is over", self.next(S))
 
     def test_the_courier_of_another_window_leaves_it_to_the_runner_which_says_whose_it_was(self):
         boss = next(sid for sid in (S, jobs.X, jobs.Y) if self.sessions[sid] == "codex")
