@@ -1378,6 +1378,19 @@ def matching_tidy_claim(seat: Seat, harness: str, sid: str, prompt: str, sequenc
                default=None)
 
 
+def typed_by_hearting_now(seat: Seat, claim: Optional[dict], sequence: int, now: float) -> bool:
+    """Whether this very prompt is the line Hearting types after it tidied the window.
+
+    ``claim`` is ``matching_tidy_claim``'s. The person can type the same words later, and the old claim
+    still matches them: one that arrived at another prompt, or was sent long ago, is not this prompt."""
+    from session_tidy_clear import CONTINUE_WINDOW_SEC
+    if (not claim or claim.get("origin") not in ("continue", "status-only")
+            or now - float(claim.get("ts", 0) or 0) > CONTINUE_WINDOW_SEC):
+        return False
+    return all(row.get("arrival_seq") in (None, sequence) for row in _read_ledger_lines(seat)
+               if row.get("event") == "tidy-claim" and row.get("claim_id") == claim.get("claim_id"))
+
+
 def real_prompt_frontier(seat: Seat, harness: str, sid: str, *, raw: Optional[bytes] = None) -> Optional[dict]:
     """Latest actual user prompt for this exact session, independent of ledger throttling."""
     seat = session_seat(seat, harness, sid)
@@ -4991,6 +5004,10 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                                      if not str(n.get("id")).startswith("came:"))
             notice_block = "\n".join([*came[-1:], *filter(None, [_cut_bytes(notice_block, NOTICE_MAX_BYTES)[0]])])
             parts.append(notice_block)
+        with contextlib.suppress(Exception):
+            if event == "prompt" and typed_by_hearting_now(session_seat(seat, harness, sid), self_request, sequence, now):
+                # Every harness records it as typed by the person: without this line the session takes it for their word.
+                parts.append(_ui_translator()("tidy.card.typed"))
         card_seat = seat
         project_fallback = seat.kind == "project" and not _native_session_key(harness, sid)
         own_card = read_latest_card(seat) if project_fallback else None
@@ -5046,7 +5063,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             memory = card.get("memory_refs") if isinstance(card.get("memory_refs"), dict) else None
             taken_rev = int(consumed.get("memory_revision", 0) or 0) if isinstance(consumed, dict) else 0
             memory_due = bool(memory) and eligible and int(memory.get("revision", 0) or 0) > taken_rev
-            used = len(notice_block.encode("utf-8")) + (1 if notice_block else 0)
+            used = sum(len(part.encode("utf-8")) + 1 for part in parts)
             # The verified route and the existing resume command, one line, with the card B receives.
             if handover is not None and (card_due or handed):
                 resume_text = handover.resume_line(seat, harness, sid)
