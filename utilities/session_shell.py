@@ -7,7 +7,7 @@ control call checks current process births and the connected peer again.
 from __future__ import annotations
 
 import fnmatch
-from functools import partial
+from functools import partial, wraps
 import hashlib
 import contextlib
 import json
@@ -1947,6 +1947,12 @@ _REQUEST_VIEWS = 24
 PAST_SECONDS = 7 * 86400      # how long a closed request stays one this window can read again
 
 
+def _pending_row(peer, ref):
+    """``(the pending row of ref, its path)``: the panel's shared reading of it, where this ledger reader has one."""
+    drawn = getattr(peer, "drawn_pending", None)
+    return drawn(ref) if drawn is not None else (peer._read_pending(ref), str(peer._pending_path(ref)))
+
+
 def _request_deliveries(peer, record, watched, *more):
     """The pending rows of a request's own messages (its revisions, its answers, the cancel notice and ``more`` refs), by ref."""
     refs = [revision["transfer_ref"] for revision in record["revisions"]]
@@ -1958,8 +1964,8 @@ def _request_deliveries(peer, record, watched, *more):
         if not isinstance(ref, str) or not ref:
             continue
         try:
-            rows[ref] = peer._read_pending(ref)
-            watched[str(peer._pending_path(ref))] = None
+            rows[ref], path = _pending_row(peer, ref)
+            watched[path] = None
         except Exception:
             rows[ref] = None
     return rows
@@ -2039,7 +2045,7 @@ def _add_discussion_groups(peer_request, views, watched, now):
             for view in group:
                 view["group"] = records
             for item in records:
-                watched[str(peer_request._record_path(item["id"]))] = None
+                watched[peer_request.record_path_shown(item["id"])] = None
 
 
 def _topic_rounds(views, discussions):
@@ -2059,7 +2065,7 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
     ``errors`` (the panel keeps it beside its content, never on screen)."""
     try:
         import peer_request
-        listing = peer_request.session_requests(harness, sid, read_context=read_context)
+        listing = peer_request.session_requests(harness, sid, read_context=read_context, closed_within=PAST_SECONDS)
     except Exception as exc:  # noqa: BLE001 - a display read never stops the panel
         if errors is not None:
             errors.append("%s: %s" % (type(exc).__name__, str(exc)[:96]))
@@ -2090,7 +2096,7 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
                 sent = current["followups"][-1]
             rows = _request_deliveries(peer, record, watched, sent)
             with contextlib.suppress(Exception):
-                watched[str(peer_request._record_path(record["id"]))] = None
+                watched[peer_request.record_path_shown(record["id"])] = None
             gone = False
             if side == "out" and not closed and sent:
                 try:
@@ -2310,6 +2316,41 @@ def block_labels(editor: int) -> dict:
     return labels
 
 
+_PANEL_READS = None     # what this backend's one window read and shows (``runtime_observation.KeptReads``)
+
+
+def _one_draw(projection):
+    """One look at what every read of a projection shares, and each reading of the last one kept while the files
+    it came from are the same (12-30: all windows are woken together by files they share, mostly with nothing new
+    of their own)."""
+    @wraps(projection)
+    def draw(*args, **options):
+        global _PANEL_READS
+        registry_root()
+        from runtime_observation import KeptReads
+        if _PANEL_READS is None:
+            _PANEL_READS = KeptReads()
+        with _PANEL_READS.draw():
+            return projection(*args, **options)
+    return draw
+
+
+def _display_reads():
+    """The question reads of one draw, over the one lineage observation its other readers share."""
+    import human_wait_state
+    from peer_read_context import PeerReadContext
+    from runtime_observation import current_draw
+    lineage = PeerReadContext(compact_lineage=True, one_lineage_look=True)
+    draw = current_draw()
+    if draw is not None:
+        draw.lineage = lineage
+    with contextlib.suppress(Exception):    # (a reader that needs it looks again and says so itself)
+        import dispatch_seat_handover
+        dispatch_seat_handover._pass_lineage_graph(lineage, reuse_compact=True)
+    return human_wait_state.PanelQuestionReads(lineage)
+
+
+@_one_draw
 def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=None,
                      columns=100, rows=30, state="unknown", expanded=True, native_context=None,
                      native_badges=None, retained_questions=(), pane_binding=None, answer_busy=False,
@@ -2320,7 +2361,6 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     registry_root()
     import human_wait_state
     import session_tidy
-    from peer_read_context import PeerReadContext
     from fleet.prompt_line import last_input
     from fleet.session_tags import assigned_tag
     from fleet.session_line import line_segments
@@ -2333,7 +2373,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     from fleet.session_panel import MEMORY_ITEMS, discussion_rows, presentation, request_rows, resource_rows, resource_summary, usage_rows
     from fleet.session_line import peer_message_rows
     read_sid, read_pid, read_start, parked = _panel_read_target(harness, sid, native_pid, native_start)
-    display_reads = human_wait_state.PanelQuestionReads(PeerReadContext())
+    display_reads = _display_reads()
     elsewhere, request_errors = [], []
     with display_reads.lineage.pinned_lineage():
         counts, route = human_wait_state.cached_statusline(harness, read_sid, display_reads=display_reads)
@@ -2564,7 +2604,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     def pending_of(ref):
         peer = _peer_message()
         watched.append(str(peer._pending_path(ref)))
-        return peer._read_pending(ref)
+        return _pending_row(peer, ref)[0]
     panel["messages"] = peer_message_rows(received_plain, sent_plain, assigned_tag, limit=8, own=(harness, sid),
                                           pending_of=pending_of)
     panel["messages_new"] = messages_since_input(panel["messages"], display)

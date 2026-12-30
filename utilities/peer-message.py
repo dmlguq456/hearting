@@ -2203,6 +2203,46 @@ def _pending_target_matches(row, recipient):
     return not _valid_pane_bound_endpoint(original) or target.get("pane_id") == original.get("pane_id")
 
 
+def pending_read_inputs():
+    """``(what identifies the directories, files_of)``: everything ``_read_pending`` reads of a row,
+    for a display that asks again only when it changed. ``files_of(ref)`` names the row first, then its
+    transfer and its body under every root they may be in, there or not."""
+    def identity(path):
+        try:
+            info = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return info.st_dev, info.st_ino, info.st_mode, info.st_uid
+
+    pending = str(_pending_dir())
+    homes = [os.path.join(str(root), "peer-messages") for root in _peer_payload_roots()]
+    folders = [(os.path.join(home, "transfers"), os.path.join(home, "payloads")) for home in homes]
+    also = tuple((path, identity(path)) for path in [pending, *homes, *(path for pair in folders for path in pair)])
+
+    def files_of(ref):
+        return [os.path.join(pending, ref + ".json"),
+                *(path for transfers, payloads in folders
+                  for path in (os.path.join(transfers, ref + ".json"), os.path.join(payloads, ref + ".txt")))]
+    return also, files_of
+
+
+def drawn_pending(ref):
+    """``(the row of ref, its path)``: ``_read_pending``, which a drawing panel does again only when one of the
+    files that row is read from changed (``runtime_observation.KeptReads``). The row is shared: read, never written."""
+    from runtime_observation import current_draw, kept_read, once_a_draw
+    if current_draw() is not None and isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{32}", ref):
+        try:
+            also, files_of = once_a_draw("pending-inputs", pending_read_inputs)
+            files = files_of(ref)
+        except Exception:  # noqa: BLE001 -- read as any other caller reads it
+            pass
+        else:
+            # (a pane loads this module under two names: each reader keeps its own. Nothing read is "no row", which stands.)
+            return kept_read(("pending", ref, _read_pending), files, lambda: _read_pending(ref), also=also,
+                             keep=lambda _row: True), files[0]
+    return _read_pending(ref), str(_pending_path(ref))
+
+
 class UnsupportedPendingSchema(ValueError):
     """A valid pending row written by a newer reader; preserve it for takeover."""
 
@@ -7721,19 +7761,31 @@ def kept_targets(marker):
 def _iter_marker_files(base):
     """Yield ``(harness, path, data)`` for every ``peer-steward/<harness>/*.json`` under
     the dispatch state root ``base``; ``data`` is None when the file is unreadable."""
+    from runtime_observation import failed_read
     root = Path(base) / "peer-steward"
     try:
         harness_dirs = sorted(root.iterdir())
+    except FileNotFoundError:
+        return
     except OSError:
+        failed_read()
         return
     for hdir in harness_dirs:
         # Duty stores share the marker root but contain no harness markers.
         if hdir.name in {"obligations", "runner-duties"} or not hdir.is_dir():
             continue
-        for f in sorted(hdir.glob("*.json")):
+        try:
+            files = sorted(f for f in hdir.iterdir() if f.name.endswith(".json"))
+        except OSError:
+            failed_read()
+            continue
+        for f in files:
             try:
                 with open(f, encoding="utf-8") as fh:
                     data = json.load(fh)
+            except OSError:
+                failed_read()
+                data = None
             except Exception:
                 data = None
             yield hdir.name, f, data if isinstance(data, dict) else None
