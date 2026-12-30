@@ -830,8 +830,7 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
 
         def resume(duty, _store, **_kw):
             self.ran.append(duty["id"])
-            if on_duty:
-                on_duty(duty["id"], time.monotonic())
+            return on_duty(duty["id"], time.monotonic()) if on_duty else None
 
         def notices(duties, _store, **_kw):
             for duty in duties:
@@ -1041,15 +1040,18 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
         self.assertEqual(len(self.passes), 2)
         self.assertLess(self.passes[1] - self.passes[0], 10.0)
 
-    def pass_gaps(self, count, *, took=6.0, wake_every=1.0, at_rest=None, **options):
+    def pass_gaps(self, count, *, took=6.0, wake_every=1.0, at_rest=None, in_pass=None, **options):
         """The seconds between ``count`` + 1 passes; ``at_rest(passes, seconds)`` runs at each
-        select of a rest, that many seconds after its pass ended."""
+        select of a rest, that many seconds after its pass ended, and ``in_pass(passes)`` as a pass
+        ends, after all it settles."""
         begun, ended = [], []
 
         def during_pass():
             now = time.monotonic() + self.clock.offset
             begun.append(now - took)
             ended.append(now)
+            if in_pass:
+                in_pass(len(self.passes))
 
         def on_rest(_number, _timeout):
             if len(self.passes) > count:
@@ -1058,18 +1060,56 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 at_rest(len(self.passes), time.monotonic() + self.clock.offset - ended[-1])
 
         self.store.update(self.old["id"], state="complete", delivery="not-required", cleanup="complete")
+        self.duty("steward-check-open", "steward-check", {})   # the runner goes on while something is open
         self.passes, self.rests = [], []
         self.run_loop(took=took, on_rest=on_rest, during_pass=during_pass, wake_every=wake_every, **options)
         return [later - earlier for earlier, later in zip(begun, begun[1:])]
 
     def test_a_pass_that_changed_nothing_earns_three_times_its_length_while_wakes_come(self):
-        self.message("sid-gone")
         first, second, third = self.pass_gaps(3)
         self.assertAlmostEqual(first, 12.0, delta=1.5)   # what the first pass found was new
         for gap in (second, third):
             self.assertGreater(gap, 23.0)
             self.assertLess(gap, 27.0)
         self.assertAlmostEqual(self.pass_gaps(2, took=20.0)[1], 50.0, delta=2.0)   # the longest rest stays
+
+    def test_what_waits_for_a_session_not_here_is_never_tried_more_than_a_minute_apart(self):
+        waiting = self.message("sid-gone")
+        for took, passes in ((1.0, 45), (4.7, 14), (9.0, 10)):
+            with self.subTest(took=took):
+                forget_recipients()
+                tries = []
+
+                def on_duty(ran, at):
+                    if ran == waiting:
+                        tries.append(at + self.clock.offset)
+
+                self.pass_gaps(passes, took=took, on_duty=on_duty)
+                apart = [later - earlier for earlier, later in zip(tries, tries[1:])]
+                self.assertGreater(len(apart), 1)
+                self.assertLessEqual(max(apart), 60.0)
+                self.assertGreater(max(apart), 30.0, "and not much sooner")
+
+    def test_only_what_is_still_open_ends_a_rest(self):
+        """A message found unknown is tried again after a second, then two; its receipt may close it first."""
+        unknown = self.duty("message-unknown", "message", {"ref": "4" * 32})["id"]
+        self.store.update(unknown, state="unknown", observation={"reason": "target-name-not-found"})
+        self.assertAlmostEqual(self.pass_gaps(2)[1], 12.0, delta=1.5)
+
+        def receipt(passes):
+            if passes == 1:
+                self.store.update(unknown, state="complete", delivery="received", cleanup="complete")
+
+        self.store.update(unknown, state="unknown", observation={"reason": "target-pane-unresolved"})
+        self.assertGreater(self.pass_gaps(3, in_pass=receipt)[-1], 23.0)
+
+    def test_what_a_session_here_could_not_take_keeps_the_shorter_rest(self):
+        question = self.completion("asks", "claude")
+        self.running = [{"harness": "claude", "sid": "sid-parent-asks"}]
+        held = steward._HELD_HERE
+        self.assertAlmostEqual(
+            self.pass_gaps(2, on_duty=lambda ran, _at: held if ran == question else None)[1], 12.0, delta=1.5)
+        self.assertGreater(self.pass_gaps(2)[1], 23.0, "nothing waits for it")
 
     def test_what_only_a_pass_starts_begins_one_as_soon_as_before(self):
         """An execution, a row, a question for a running job's parent, a window's first input, a retire."""
@@ -1108,6 +1148,19 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 else:
                     self.assertTrue(done)
                     self.assertLess(gaps[1], 6.0 + done[0] + 2.5)
+        ends = subprocess.Popen(["sleep", "600"])
+        self.addCleanup(ends.wait)
+        self.addCleanup(ends.kill)
+        self.completion("ends-in-pass", "opencode", pid=str(ends.pid),
+                        pid_start=str(steward.process_start_ticks(ends.pid)))
+
+        def in_pass(passes):
+            if passes == 2:
+                ends.kill()
+                ends.wait()
+
+        with self.subTest("ended while the pass was on, past its settling"):
+            self.assertAlmostEqual(self.pass_gaps(2, in_pass=in_pass)[1], 12.0, delta=1.5)
         for duty_id, kind, intent in (("message-first-input", "message", {"ref": "3" * 32}),
                                       ("retire-old", "retire", {"phase": "waiting"})):
             with self.subTest(duty_id), mock.patch.object(steward, "_resume_retire_obligation"):
@@ -1174,18 +1227,20 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
             if number == 6:
                 self.assertEqual(counts[-3:], [counts[-1]] * 3, "nothing changed for some wakes")
                 target["agent_status"] = "idle"
-            if number == 8:
+            if number == 9:
                 raise self.Stop
             steward.shared_readiness.wake_runner(self.store.root)
 
         def watched(*args, **kwargs):
             published.append(target["agent_status"])
+            if published.count("idle") == 1:
+                raise OSError("no space left for a moment")
             return publish(*args, **kwargs)
 
         with mock.patch.object(steward, "_publish_watch_readiness", side_effect=watched):
             self.run_loop(took=40.0, on_rest=on_rest, watched=target)
         self.assertLessEqual(published.count("working"), 3, "the pass, the first wake, and the word it wrote")
-        self.assertGreaterEqual(published.count("idle"), 1, "its turn ended: the next wake says so")
+        self.assertGreaterEqual(published.count("idle"), 2, "the next wake says so, and again when that failed")
         self.assertEqual(steward._read_json(paths.observation)["native_wait"]["agent_state"], "idle")
 
 
@@ -1203,12 +1258,15 @@ class AwayRecipientTest(peer._TmpRootMixin, unittest.TestCase):
         forget_recipients()
         self.store = steward.peer_obligations.ObligationStore(self.tmp_root)
         self.running, self.now, self.retry, self.tried = [], 100.0, {}, []
+        self.after_try = lambda _duty_id: None
         for name in ("_resume_message_obligation", "_resume_registered_obligation"):
             consumer = getattr(steward, name)
 
             def tries(duty, *args, _consumer=consumer, **kwargs):
                 self.tried.append(duty["id"])
-                return _consumer(duty, *args, **kwargs)
+                said = _consumer(duty, *args, **kwargs)
+                self.after_try(duty["id"])
+                return said
 
             self.enterContext(mock.patch.object(steward, name, side_effect=tries))
         self.enterContext(mock.patch.object(steward, "_pass_native_sessions",
@@ -1230,13 +1288,73 @@ class AwayRecipientTest(peer._TmpRootMixin, unittest.TestCase):
         waiting = {self.message("sid-gone"), self.message("sid-other"), self.completion(
             "ended", "opencode", closed=True), self.completion("runs", "opencode")}
         self.assertEqual(self.look(), waiting)
-        self.assertEqual(self.look(after=15.0), set(), "a pass goes by without them")
-        passes = [self.look(after=15.0) for _ in range(16)]   # four minutes
-        self.assertLess(max(map(len, passes[4:])), len(waiting), "no pass has all of them to try at once")
-        for duty in waiting:   # an hour or thirty days may be over
-            tried = [number for number, ran in enumerate(passes) if duty in ran]
-            self.assertEqual({later - earlier for earlier, later in zip(tried, tried[1:])}, {4})
+        self.look(after=1.0)   # what the first try wrote down is looked at once more
+        late = self.message("sid-late")   # one that came half a minute after the others
+        for _ in range(3):
+            self.assertLessEqual(self.look(after=10.0), {late}, "a pass goes by without them")
+        waiting.add(late)
+        tried = [self.look(after=10.0) for _ in range(24)]   # four minutes
+        self.assertEqual({frozenset(ran) for ran in tried}, {frozenset(), frozenset(waiting)}, "all in one pass")
+        times = [10.0 * number for number, ran in enumerate(tried) if ran]
+        self.assertTrue(all(45.0 <= later - earlier <= 60.0 for earlier, later in zip(times, times[1:])), times)
         self.assertEqual({self.store.get(duty)["state"] for duty in waiting}, {"pending"})
+
+    def test_an_hour_and_thirty_days_come_no_more_than_a_minute_late(self):
+        self.enterContext(mock.patch.object(steward.peer_obligations, "ensure_normal_runner", return_value=True))
+        began, (_text, ref) = time.time(), steward.peer_message.prepare_peer_message(
+            "a letter", {"harness": "claude", "session_id": "sid-sender", "name": "sender"},
+            {"harness": "claude", "session_id": "sid-gone", "name": "gone"}, defer=True)
+        message = steward._schedule_message_obligation(steward.peer_message._read_pending(ref), "gone")["id"]
+        clock = mock.patch.multiple(steward.time, time=lambda: began + self.now,
+                                    time_ns=lambda: int((began + self.now) * 1e9))
+
+        def told():
+            return self.store.get("delay-" + ref) is not None
+
+        def closed():
+            return self.store.get(message)["state"] == "cancelled"
+
+        with clock, mock.patch("peer_steward_native.native_gone", return_value=True):   # no process, no conversation
+            for due, happened in ((3600.0, told), (30 * 86400.0, closed)):
+                with self.subTest(due=due):
+                    self.now = due - 20.0
+                    for _ in range(3):
+                        self.look(after=5.0)
+                    self.now = due - 0.1
+                    self.look()
+                    self.assertFalse(happened())
+                    while not happened() and self.now < due + 600.0:
+                        self.look(after=5.0)
+                    self.assertLessEqual(self.now - due, 60.0)
+
+    def test_what_another_carrier_writes_during_a_try_is_looked_at_by_the_next_pass(self):
+        import dispatch_pending_delivery as pending_delivery
+        ended, message = self.completion("ended", "opencode", closed=True), self.message("sid-gone")
+        ref = self.store.get(message)["intent"]["ref"]
+        self.look()
+        self.look(after=1.0)
+
+        def another_carrier(duty_id):
+            self.after_try = lambda _duty_id: None
+            if duty_id == ended:
+                record, = pending_delivery.record_directory(
+                    self.tmp_root, "sid-parent-ended").glob("delivery-*.json")
+                pending_delivery.claim(self.tmp_root, "sid-parent-ended", record.stem, claim_owner="another-courier",
+                                       lease_seconds=30, require_generation_proof=False, jobs=self.jobs_path)
+            else:
+                row = steward.peer_message._read_pending(ref)
+                steward.peer_message._save_pending(dict(row, held={"reason": "busy", "at": 1.0}))
+
+        for duty in (ended, message):
+            with self.subTest(duty):
+                only = [self.store.get(duty)]
+                with mock.patch.object(self.store, "list", return_value=only):
+                    self.retry.clear()
+                    self.after_try = another_carrier
+                    self.assertEqual(self.look(after=1.0), {duty})
+                    self.assertEqual(self.look(after=1.0), {duty}, "no try has seen what was written")
+                    self.look(after=1.0)
+                    self.assertEqual(self.look(after=1.0), set())
 
     def test_whatever_it_waits_for_has_it_tried_by_the_next_pass(self):
         import dispatch_pending_delivery as pending_delivery
@@ -1265,8 +1383,8 @@ class AwayRecipientTest(peer._TmpRootMixin, unittest.TestCase):
                 ("its job ended", lambda: self.close("runs"), runs)):
             with self.subTest(name):
                 self.running = list(self.running)
-                self.look(after=7.0)
-                self.look(after=61.0)
+                for after in (7.0, 61.0, 1.0):
+                    self.look(after=after)
                 self.assertNotIn(expected, self.look(after=1.0))
                 happens()
                 self.assertIn(expected, self.look(after=1.0))
@@ -1282,18 +1400,21 @@ class AwayRecipientTest(peer._TmpRootMixin, unittest.TestCase):
     def test_a_wake_reads_a_message_again_only_when_it_or_the_sessions_changed(self):
         from peer_read_context import PeerReadContext
         duties = [self.message("sid-%d" % number) for number in range(20)]
-        read, reads = steward.peer_message._read_pending, []
+        read, reads, letters = steward.peer_message._read_pending, [], steward.peer_message._pending_dir()
 
-        def counted(ref, **kwargs):
-            reads.append(ref)
-            return read(ref, **kwargs)
+        def opened(real):
+            def counted(path, *args, **kwargs):
+                if isinstance(path, (str, Path)) and Path(path).parent == letters and str(path).endswith(".json"):
+                    reads.append(Path(path).stem)
+                return real(path, *args, **kwargs)
+            return counted
 
         def wake():
             reads.clear()
             return [duty["id"] for duty in steward._woken_duties(
                 self.store, set(duties), 0.0, PeerReadContext(registry_append_only=True))]
 
-        with mock.patch.object(steward.peer_message, "_read_pending", side_effect=counted):
+        with mock.patch("builtins.open", opened(open)), mock.patch.object(os, "open", opened(os.open)):
             self.assertEqual(wake(), [])
             self.assertEqual((wake(), len(reads)), ([], 0))
             ref = self.store.get(duties[3])["intent"]["ref"]
