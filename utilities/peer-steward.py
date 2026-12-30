@@ -9779,7 +9779,16 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks,
                 expected_phases={obs.get("phase", "waiting")}, skip_unchanged=True)
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
             pass
-    batch = [item for item in group if item[0]["id"] not in awaiting][:NOTICE_BATCH_LIMIT]
+
+    def handed_over(item):
+        """Whether a courier put it into a native queue itself, for this holder or an earlier one, and was never told
+        that the queue took it. It is not sent again and takes no other's place."""
+        try:
+            return not (item[0].get("observation") or {}).get("transfer_ref") and pending.read_submission_fence(
+                root, item[2], item[4]["delivery_id"]) is not None
+        except (OSError, pending.PendingDeliveryError):
+            return False   # the claim below reads it again
+    batch = [item for item in group if item[0]["id"] not in awaiting and not handed_over(item)][:NOTICE_BATCH_LIMIT]
     if not batch:
         return
     # Resume needs idle/empty; ordinary notices keep their existing steering
@@ -10545,6 +10554,11 @@ def _steward_relation_pass():
         return contextlib.nullcontext()
 
 
+# The readiness thread rests this many times the CPU a look took, so that it takes no more than a tenth of a core: one
+# finished attempt whose row stayed open cost it half a second a look, every second, for four days (12-31).
+READINESS_REST = 9
+
+
 def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
     """Keep attempt projections independent of slow obligation reconciliation."""
     from peer_read_context import PeerReadContext
@@ -10556,6 +10570,7 @@ def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
     while not stop_event.is_set():
         if not _runner_lock_current(store, lock_fd):
             return
+        began = time.thread_time()
         store.begin_read_pass()
         try:
             duties = store.list(kinds={shared_readiness.DUTY_KIND},
@@ -10574,7 +10589,9 @@ def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
             duties = ()
         finally:
             store.end_read_pass()
-        stop_event.wait(1.0 if duties else 2.0)
+        # A dear look rests in proportion, within the age at which a projection is written again.
+        stop_event.wait(max(1.0 if duties else 2.0, min(
+            shared_readiness.MAX_AGE_SECONDS / 3, READINESS_REST * (time.thread_time() - began))))
 
 
 def _follow_moved_windows(store, read_context, *, runner_gone=bool):
