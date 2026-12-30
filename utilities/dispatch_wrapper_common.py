@@ -327,6 +327,9 @@ def prepare_raw_data_root_with_source(
     values = os.environ if environ is None else environ
     candidate, reason = worker_bootstrap.raw_data_dir_resolution(
         artifact_root, runtime_dir, values, source_root=source_root)
+    if reason == "configured":
+        with suppress(OSError):  # `assets/raw`; any other root was there a moment ago
+            Path(candidate).parent.mkdir(exist_ok=True)
     prepared = worker_bootstrap.prepare_raw_data_dir(candidate, runtime_dir)
     if reason == "configured" and prepared != candidate:
         reason = "prepare-failed"

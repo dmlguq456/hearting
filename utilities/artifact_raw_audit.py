@@ -225,7 +225,8 @@ def check_write_roots(raw_out: Any, report_out: Any, groups: Sequence[Mapping[st
     """Refuse a write root inside an audited root or an audited project's move destination."""
     forbidden = [os.path.realpath(g["physical"]) for g in groups]
     if db_root:
-        forbidden += [os.path.join(os.path.realpath(os.fspath(db_root)), g["project"]) for g in groups]
+        forbidden += [os.path.join(os.path.realpath(g.get("db_root") or os.fspath(db_root)), g["project"])
+                      for g in groups]
     resolved = []
     for label, value in (("raw-out", raw_out), ("report-out", report_out)):
         path = os.path.realpath(os.fspath(value))
@@ -1554,7 +1555,7 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
                 gone[left]["bytes"] += int(cand.get("bytes") or 0)
                 deleted_in[(root, cycle_rel)] = True
                 continue
-            dest, layout = destination_for(db, group["project"], os.path.basename(root), rel)
+            dest, layout = destination_for(group.get("db_root") or db, group["project"], os.path.basename(root), rel)
             hold: List[str] = []
             result = hashed.get(cand["id"] + "\0" + root)
             sha, size = None, cand.get("bytes")
@@ -3221,6 +3222,12 @@ def _run(args: argparse.Namespace) -> int:
     if args.command == "move-list":
         groups = alias_map(_roots(args))
         db_root = _resolve_db_root(args.db_root)
+        if not args.db_root:
+            import worker_bootstrap
+            for group in groups:                # a project with its own `assets/raw` moves there
+                place, *others = worker_bootstrap.raw_data_project_dirs(group["physical"], db_root)
+                if others:
+                    group["db_root"] = str(place.parent)
         check_write_roots(raw, report, groups, db_root)
         result = move_list(raw / "candidates.jsonl.gz", raw / "hashes.jsonl.gz", groups, db_root, th,
                            scan_roots=_scanned_roots(report / "scan-summary.json"))

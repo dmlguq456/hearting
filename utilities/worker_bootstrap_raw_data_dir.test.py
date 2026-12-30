@@ -51,6 +51,10 @@ def _project(root: Path, name: str = "proj") -> Path:
     return artifacts
 
 
+def _tree(root: Path) -> list[str]:
+    return sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+
+
 class RawDataDirCandidateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="raw-dir-")
@@ -363,6 +367,79 @@ class RawDataDirCandidateTest(unittest.TestCase):
         self.assertNotIn("runtime_dir", no_runtime)
 
 
+class AssetsRawDataDirTest(unittest.TestCase):
+    """A repository at `<home>/code/<repository>` beside `<home>/assets/` keeps its raw data in `<home>/assets/raw`."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="raw-assets-")
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name).resolve()
+        self.home = self.base / "home"
+        self.data = self.base / "data"
+        self.assets = self.base / "work/Speech/assets"
+        for folder in (self.home, self.data, self.assets):
+            folder.mkdir(parents=True)
+        self.artifacts = _project(self.base / "work/Speech/code", "repo-a")
+        self.env = {"HOME": str(self.home)}
+        _write_hosts(self.home, f"raw_data_root: {self.data}")
+
+    def found(self, artifacts=None, **kwargs):
+        return W.raw_data_dir_resolution(artifacts or self.artifacts, "/runtime", self.env, **kwargs)
+
+    def prepared(self, artifacts=None):
+        import dispatch_wrapper_common as DWC
+        return DWC.prepare_raw_data_root_with_source(str(artifacts or self.artifacts), "/runtime", self.env)
+
+    def test_each_repository_of_a_project_gets_its_own_folder_below_assets(self):
+        other = _project(self.base / "work/Speech/code", "repo-b")
+        before = _tree(self.base)
+        for artifacts, name in ((self.artifacts, "repo-a"), (other, "repo-b")):
+            place = str(self.assets / "raw" / name)
+            self.assertEqual(self.found(artifacts), (place, "configured"))
+            self.assertEqual(self.found(artifacts, source_root=artifacts.parent.with_name(f"{name}-wt") / "x"),
+                             (place, "configured"))
+        self.assertEqual(_tree(self.base), before)                 # asking makes nothing
+        self.assertEqual(self.prepared(), (str(self.assets / "raw/repo-a"), "configured"))
+        self.assertEqual(_tree(self.assets), ["raw", "raw/repo-a"])
+        self.assertEqual(self.found(), (str(self.assets / "raw/repo-a"), "configured"))
+        self.assertEqual(_tree(self.data), [])
+
+    def test_a_linked_name_and_linked_assets_lead_to_the_same_folder(self):
+        alias = self.base / "alias"
+        alias.symlink_to(self.artifacts.parent, target_is_directory=True)
+        self.assertEqual(self.found(alias / ".agent_reports"), (str(self.assets / "raw/repo-a"), "configured"))
+        disk = self.base / "disk"
+        self.assets.rename(disk)
+        self.assets.symlink_to(disk, target_is_directory=True)
+        self.assertEqual(self.prepared(), (str(disk / "raw/repo-a"), "configured"))
+
+    def test_every_other_layout_and_a_host_without_the_line_are_as_before(self):
+        def kept(artifacts, name):
+            self.assertEqual(self.found(artifacts), (str(self.data / name), "configured"))
+        plain = _project(self.base / "work", "plain")
+        kept(plain, "plain")
+        (self.base / "work/assets").mkdir()                        # `assets` alone is not the layout
+        kept(plain, "plain")
+        kept(_project(self.base / "work/None/code", "repo-c"), "repo-c")     # no `assets/`
+        (self.base / "work/None/assets").write_text("a file")
+        kept(self.base / "work/None/code/repo-c/.agent_reports", "repo-c")
+        (self.base / "work/Src/assets").mkdir(parents=True)
+        kept(_project(self.base / "work/Src/src", "repo-d"), "repo-d")       # the holder is not `code`
+        kept(_project(self.base / "work/Speech", "code"), "code")            # the repository itself is `code`
+        for line, reason in ((None, "not-configured"), ("raw_data_root:", "not-configured"),
+                             ("raw_data_root: relative", "setting-invalid")):
+            _write_hosts(self.home, line)
+            self.assertEqual(self.found(), ("/runtime", reason))
+            self.assertEqual(self.prepared(), ("/runtime", reason))
+        self.assertEqual(_tree(self.assets), [])
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores mode bits")
+    def test_assets_that_cannot_be_written_fall_back_and_say_so(self):
+        self.assets.chmod(0o555)
+        self.addCleanup(self.assets.chmod, 0o755)
+        self.assertEqual(self.prepared(), ("/runtime", "root-unusable"))
+
+
 class MadeRawDataDirTest(unittest.TestCase):
     """The project folder a launch made is removed at its close, only empty and only when unused."""
 
@@ -556,14 +633,22 @@ class AdapterRawDataGrantTest(unittest.TestCase):
         route_spec.loader.exec_module(route_module)
         from fixtures.opencode_native_context import launch_context
         sandboxes = {"claude": "adapter-default", "codex": "workspace-write", "opencode": "adapter-default"}
-        for harness, configured in [(h, c) for h in ADAPTERS for c in ("data", "home", None)]:
+        for harness, configured in [(h, c) for h in ADAPTERS for c in ("data", "home", "assets", "assets-worktree", None)]:
             with self.subTest(harness=harness, configured=configured), \
                     tempfile.TemporaryDirectory(prefix="raw-grant-") as td:
                 root = Path(td).resolve()
-                source = root / "original"
-                source.mkdir()
+                in_assets = str(configured).startswith("assets")
+                source = root / ("Speech/code/original" if in_assets else "original")
+                source.mkdir(parents=True)
                 artifact = source / ".agent_reports"
                 artifact.mkdir()
+                worktree = source
+                if configured == "assets-worktree":            # the work runs in a copy of the repository
+                    worktree = source.with_name("original-wt") / "job"
+                    for command in (["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "base"],
+                                    ["worktree", "add", "-q", "-b", "job", str(worktree)]):
+                        subprocess.run(["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                        *command], check=True, capture_output=True)
                 jobs = root / "jobs.log"
                 logs = root / "logs"
                 fakebin = root / "bin"
@@ -577,6 +662,10 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                 if configured:
                     _write_hosts(home, f"raw_data_root: {raw_root}")
                 expected_raw = raw_root / "original"
+                if in_assets:
+                    raw_root = root / "Speech/assets/raw"          # the first launch makes `raw`
+                    raw_root.parent.mkdir()
+                    expected_raw = raw_root / "original"
                 attempt = fixture_processes.unique_attempt_id(f"att-parent-raw-{harness}")
                 child_attempt = fixture_processes.unique_attempt_id(f"att-child-raw-{harness}")
                 sandbox = sandboxes[harness]
@@ -585,7 +674,7 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                     "parent_sandbox": sandboxes[child], "child_harness": child,
                     "launch_authority": "conductor", "status": "supported",
                     "probe_source": f"{child}-runtime-fixture", "probe_time": "2026-10-24T00:00:00Z",
-                    "failure_class": "", "checked_worktree": str(source),
+                    "failure_class": "", "checked_worktree": str(worktree),
                     "failure_scope": "none", "codex_command": "ok" if child == "codex" else "not-applicable",
                     "retry_on_isolated_worktree": 0,
                 } for child in ADAPTERS]
@@ -598,7 +687,7 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, {**base_env, "AGENT_DISPATCH_ATTEMPT_ID": attempt}, clear=True):
                     route = route_module.compose_route(
                         capability="autopilot-code", capability_mode="dev", shape="staged", graph="plan",
-                        slug="raw-dir-fixture", cwd=source, artifact_root=artifact, unassigned=True,
+                        slug="raw-dir-fixture", cwd=worktree, artifact_root=artifact, unassigned=True,
                         children=list(ADAPTERS), parent_harness=harness,
                         dispatch_evidence={"tuples": evidence_rows, "native_subagent": []})
                 AP.activate(artifact, repository_id="repo_" + "a" * 32, artifact_root_id="root_" + "b" * 32,
@@ -608,6 +697,8 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                 node = next(row for row in route["nodes"] if row["id"] == "plan")
                 digest = hashlib.sha256(str(artifact.resolve()).encode("utf-8")).hexdigest()
                 expected_runtime = root / "xdg" / "hearting" / "dispatch" / "project-runtimes" / digest
+                if worktree != source:
+                    expected_runtime = source / ".agent_runtime"
                 with mock.patch.dict(os.environ, {**base_env, "AGENT_DISPATCH_ATTEMPT_ID": attempt}, clear=True):
                     producer_env = AP.prepare_route_artifact_env(route_path, start=True, jobs=jobs)
                 if not configured:
@@ -629,9 +720,9 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                     " print(json.dumps({'type':'step_finish','sessionID':'ses_fixture','part':{'reason':'stop'}}))\n",
                     encoding="utf-8")
                 fake.chmod(0o755)
-                self.seed_parent(jobs, source, attempt, harness, sandbox)
+                self.seed_parent(jobs, worktree, attempt, harness, sandbox)
                 wrapper = self.load_wrapper(harness)
-                argv = ["dispatch-headless.py", "--start", "--worktree", str(source),
+                argv = ["dispatch-headless.py", "--start", "--worktree", str(worktree),
                         "--slug", f"raw-dir-{harness}",
                         "--capability", route["capability"], "--capability-mode", route["capability_mode"],
                         "--intensity", route["effective_intensity"], "--dispatch-depth", "2",

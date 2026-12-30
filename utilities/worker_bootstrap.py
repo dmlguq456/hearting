@@ -582,10 +582,18 @@ def raw_data_root_setting(environ=None) -> str:
     return ""
 
 
-def raw_data_project_dir(artifact_root, setting: str) -> Path:
-    """`<raw_data_root>/<project>`, links resolved; whether it is there or usable is not asked."""
-    project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
-    return Path(os.path.realpath(setting)) / project.name
+def raw_data_project_dirs(artifact_root, setting: str) -> list[Path]:
+    """Where this repository's raw data may lie, links resolved: the first is its place, whether it is there or not.
+
+    That is `<project>/assets/raw/<repository>` for a repository at `<project>/code/<repository>` beside a folder
+    `<project>/assets`; what was written before may still be in `<raw_data_root>/<repository>`, the one place of
+    every other repository. The part below the root is the same, so a record stays true when the folder moves."""
+    repository = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
+    places = [Path(os.path.realpath(setting)) / repository.name]
+    assets = repository.parent.parent / "assets"
+    if repository.parent.name == "code" and os.path.isdir(assets):
+        places.insert(0, Path(os.path.realpath(assets / "raw")) / repository.name)
+    return places
 
 
 def cycle_raw_data_dir(raw_data_dir, artifact_root, cycle_dir) -> str:
@@ -601,7 +609,7 @@ def cycle_raw_data_dir(raw_data_dir, artifact_root, cycle_dir) -> str:
 
 
 def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_root=None) -> tuple[str, str]:
-    """`(path, reason)`: `<raw_data_root>/<project>` when usable, else `runtime_dir` unchanged.
+    """`(path, reason)`: the first of `raw_data_project_dirs` when usable, else `runtime_dir` unchanged.
 
     The project is the directory that holds the resolved artifact root, the
     same directory that names the runtime home, so linked names of one project
@@ -618,13 +626,15 @@ def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_
     try:
         if not Path(setting).is_absolute():
             return fallback, "setting-invalid"
-        root = Path(os.path.realpath(setting))
-        if not root.is_dir() or not os.access(root, os.W_OK | os.X_OK):
+        candidate, *others = raw_data_project_dirs(artifact_root, setting)
+        root = candidate.parent
+        # A launch makes `assets/raw`; the user's own root has to be there.
+        there = root.parent if others and not os.path.lexists(root) else root
+        if not there.is_dir() or not os.access(there, os.W_OK | os.X_OK):
             return fallback, "root-unusable"
         project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
         if project.name in ("", ".", ".."):
             return fallback, "project-folder-unusable"
-        candidate = raw_data_project_dir(artifact_root, setting)
         if candidate.is_symlink() or (candidate.exists() and (
                 not candidate.is_dir() or not os.access(candidate, os.W_OK | os.X_OK))):
             return fallback, "project-folder-unusable"
