@@ -2636,7 +2636,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--jobs", type=int, default=DEFAULT_JOBS,
-        help="parallel suite count (full repository runs are capped at 4)",
+        help="parallel suite count (full repository runs are capped at 4; on a server whose load is "
+             "above its core count a run goes on one suite at a time)",
     )
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     p.add_argument(
@@ -2755,6 +2756,12 @@ def cmd_census(suites: list[Path], root: Path) -> int:
     return 0
 
 
+def server_busy() -> bool:
+    """More work waits on this shared server than it has cores: a run then starts its next suite only
+    when its earlier ones have ended. A CI runner belongs to one run and keeps every slot."""
+    return not os.environ.get("CI") and os.getloadavg()[0] > (os.cpu_count() or 1)
+
+
 def run_profile(
     suites: list[Path],
     root: Path,
@@ -2855,15 +2862,19 @@ def run_profile(
                 pending[pool.submit(run_reaped, idx, suite, env)] = idx
                 return True
 
-            for _ in range(max(1, jobs)):
-                if not submit_next():
-                    break
+            def fill() -> None:
+                while len(pending) < max(1, jobs) and not (pending and server_busy()):
+                    if not submit_next():
+                        break
+
+            fill()
             while pending:
-                completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                # A run that holds back looks again while its own suites still go on.
+                completed, _ = wait(pending, timeout=15, return_when=FIRST_COMPLETED)
                 for fut in completed:
                     idx = pending.pop(fut)
                     results_by_index[idx] = fut.result()
-                    submit_next()
+                fill()
 
         # The pool context has joined every parallel suite before an exclusive
         # suite starts. Preserve the original corpus order in the returned

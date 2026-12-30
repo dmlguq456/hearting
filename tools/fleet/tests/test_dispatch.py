@@ -1525,9 +1525,8 @@ class CwdFallbackEnrichmentTest(unittest.TestCase):
                  mock.patch.object(dispatch, "_claude_job_model", return_value="Opus 4.8"), \
                  mock.patch.object(dispatch, "_job_liveness",
                                     side_effect=lambda *a, **k: "working"):
-                # live_stage() is intentionally left unmocked — it only walks the tmp
-                # worktree (no plans/ dir there → falls back to the raw status), which
-                # stays hermetic (plan D3 note).
+                # The tmp worktree has no plans/ dir, so nothing is derived from artifacts and
+                # the row stays hermetic (plan D3 note).
                 jobs = dispatch.collect(jobs_path=jobs_log)
 
             self.assertEqual(len(jobs), 1)
@@ -2463,7 +2462,7 @@ class CodexAttemptIdentityTest(unittest.TestCase):
                         % (retry, tmp, retry, retry)
                     )
 
-            evidence = dispatch._scan_route_nodes([jobs_log])
+            evidence = dispatch._scan_registry_evidence([jobs_log])[0]
 
         self.assertEqual(evidence["rt-a"]["test"]["slug"], "test-r5")
 
@@ -2552,7 +2551,7 @@ class CodexAttemptIdentityTest(unittest.TestCase):
                     "route_id=rt-a,route_node=test,note=legacy\n"
                 )
 
-            evidence = dispatch._scan_route_nodes([current, legacy])
+            evidence = dispatch._scan_registry_evidence([current, legacy])[0]
 
         self.assertEqual(evidence["rt-a"]["test"]["slug"], "test-current")
         self.assertEqual(evidence["rt-a"]["test"]["note"], "current")

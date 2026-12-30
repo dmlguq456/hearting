@@ -43,8 +43,6 @@ class _EnvMixin:
             "FLEET_TITLE_PRIORITY_MAX_STARTS",
         ):
             os.environ.pop(key, None)
-        codex._TITLE_INDEX.update(stamp=None, map={})
-        codex._CFG.update(ts=0.0, model=None, effort=None)
 
     def tearDown(self):
         for key, value in self.saved.items():
@@ -101,7 +99,6 @@ class CodexCollectorTitleTest(_EnvMixin, unittest.TestCase):
             connection.commit()
         finally:
             connection.close()
-        codex._TITLE_INDEX.update(stamp=None, map={})
 
     def _enrich(self, rollout):
         session = Session(harness="codex", pid=123, cwd="/repo", slug="repo")
@@ -149,84 +146,35 @@ class CodexCollectorTitleTest(_EnvMixin, unittest.TestCase):
 
 class CrossHarnessWorkerTest(_EnvMixin, unittest.TestCase):
 
-    def test_opencode_anchor_cursor_is_lazy_and_scan_bounded(self):
-        class _Cursor:
-            def __init__(self):
-                self.rows = [
-                    (json.dumps({"type": "tool", "text": "ignored"}),),
-                    (json.dumps({"type": "text", "text": "earliest usable anchor"}),),
-                    ("x" * rt.ANCHOR_SCAN_CAP,),
-                ]
-                self.calls = 0
+    def _anchor(self, rows):
+        """The worker's anchor read (``_read_opencode_task_context``) over one session's rows."""
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.execute("CREATE TABLE messages (session_id TEXT, data TEXT)")
+        connection.executemany("INSERT INTO messages VALUES ('sid', ?)", [(row,) for row in rows])
+        queries = []
+        connection.set_trace_callback(queries.append)
+        return rt._read_opencode_task_context(connection, "messages", "data", "sid"), queries
 
-            def fetchone(self):
-                self.calls += 1
-                return self.rows.pop(0) if self.rows else None
+    def test_opencode_anchor_read_is_scan_bounded(self):
+        anchor, queries = self._anchor([
+            json.dumps({"type": "tool", "text": "ignored"}),
+            json.dumps({"type": "text", "text": "earliest usable anchor"}),
+            "x" * rt.ANCHOR_SCAN_CAP,
+        ])
+        self.assertEqual(anchor, "earliest usable anchor")
+        reads = [query for query in queries if query.startswith("SELECT")]
+        self.assertTrue(reads)
+        for query in reads:
+            self.assertIn("substr(t.data,1,%d)" % rt.ANCHOR_SCAN_CAP, query)
 
-            def fetchall(self):
-                raise AssertionError("anchor selection must not materialize all rows")
-
-        class _Connection:
-            def __init__(self):
-                self.cursor = _Cursor()
-                self.query = None
-                self.params = None
-
-            def execute(self, query, params):
-                self.query, self.params = query, params
-                return self.cursor
-
-        connection = _Connection()
-        self.assertEqual(
-            rt._read_opencode_anchor(connection, "messages", "data", "sid"),
-            "earliest usable anchor",
-        )
-        self.assertEqual(connection.cursor.calls, 2)
-        self.assertIn("substr(data, 1, ?)", connection.query)
-        self.assertIn("ORDER BY rowid ASC", connection.query)
-        self.assertEqual(connection.params, (rt.ANCHOR_SCAN_CAP, "sid"))
-
-    def test_opencode_anchor_scan_budget_is_cumulative_before_json_parse(self):
-        class _Cursor:
-            def __init__(self):
-                self.rows = [
-                    ("{" + "x" * (50000 - 1),),
-                    (json.dumps({
-                        "padding": "x" * rt.ANCHOR_SCAN_CAP,
-                        "type": "text",
-                        "text": "anchor beyond the remaining scan budget",
-                    }),),
-                ]
-                self.calls = 0
-
-            def fetchone(self):
-                self.calls += 1
-                return self.rows.pop(0) if self.rows else None
-
-        class _Connection:
-            def __init__(self):
-                self.cursor = _Cursor()
-
-            def execute(self, query, params):
-                self.params = params
-                return self.cursor
-
-        parsed_lengths = []
-        original_loads = rt.json.loads
-        rt.json.loads = lambda payload: (
-            parsed_lengths.append(len(payload)) or original_loads(payload)
-        )
-        connection = _Connection()
-        try:
-            self.assertEqual(
-                rt._read_opencode_anchor(connection, "messages", "data", "sid"),
-                "",
-            )
-        finally:
-            rt.json.loads = original_loads
-        self.assertEqual(connection.cursor.calls, 2)
-        self.assertEqual(parsed_lengths, [50000, rt.ANCHOR_SCAN_CAP - 50000])
-        self.assertEqual(sum(parsed_lengths), rt.ANCHOR_SCAN_CAP)
+    def test_opencode_anchor_scan_budget_is_cumulative(self):
+        # From either end, the junk row is read first and the anchor after it no longer fits.
+        junk = "{" + "x" * (50000 - 1)
+        over = json.dumps({"padding": "x" * 20000, "type": "text",
+                           "text": "anchor beyond the remaining scan budget"})
+        self.assertEqual(self._anchor([junk, over, junk])[0], "")
+        self.assertEqual(self._anchor([over])[0], "anchor beyond the remaining scan budget")
 
     def test_prompt_path_is_forwarded_without_anchor_contents(self):
         prompt_path = os.path.join(self.tmp.name, "task.prompt.txt")
@@ -360,8 +308,8 @@ class CrossHarnessWorkerTest(_EnvMixin, unittest.TestCase):
         original_run_live = render.run_live
         calls = []
         fleet_main.collect_all = lambda harness_filter=None: ([session], [])
-        original_schedule = rt.schedule_sessions
-        rt.schedule_sessions = lambda *_args, **_kwargs: calls.append("called")
+        original_spawn = rt.maybe_spawn
+        rt.maybe_spawn = lambda *_args, **_kwargs: calls.append("called")
         render.run_live = lambda collector, hfilter, section, interval: collector(hfilter) and 0
         # Keep --json's version header off git in the checkout under test.
         original_info = fleet_main.installinfo.collect
@@ -374,7 +322,7 @@ class CrossHarnessWorkerTest(_EnvMixin, unittest.TestCase):
             self.assertEqual(calls, [])
         finally:
             fleet_main.collect_all = original_collect
-            rt.schedule_sessions = original_schedule
+            rt.maybe_spawn = original_spawn
             render.run_live = original_run_live
             fleet_main.installinfo.collect = original_info
 

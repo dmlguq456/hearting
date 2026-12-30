@@ -140,11 +140,6 @@ def _parse_ts(ts):
         return None
 
 
-def _local_midnight():
-    now = datetime.datetime.now()
-    return now.replace(hour=0, minute=0, second=0, microsecond=0)
-
-
 def _is_today(ts, midnight):
     dt = _parse_ts(ts)
     return dt is not None and dt >= midnight
@@ -550,7 +545,7 @@ WHOLE_BODY = 1 << 18   # characters of one body a ``whole`` read takes at most: 
 
 
 def _read_saved_journal(path):
-    """The journal's rows for ``latest_saved``. Undecodable bytes (a half-written line) become
+    """The journal's rows for ``_saved_rows``. Undecodable bytes (a half-written line) become
     replacement characters, so one broken byte costs its own line, not the panel; an unreadable
     journal reads as empty (spec E9 rule 37 (b): no journal, no row)."""
     out = []
@@ -663,16 +658,9 @@ def newest_records(repo, limit, whole=False):
     return rows, watch
 
 
-def latest_saved(repo):
-    """The newest ``add``/``supersede`` journal row of one project, or None, with the journal
-    path (``_saved_rows``' first row)."""
-    rows, path = _saved_rows(repo)
-    return (rows[0] if rows else None), path
-
-
 def recent_saved(repo):
     """Spec E9 rule 46 (c): the newest saved journal rows of one project, newest first, from the
-    same read as ``latest_saved`` (no other file, no other pass), with the journal path."""
+    same read as ``_saved_rows`` (no other file, no other pass), with the journal path."""
     return _saved_rows(repo)
 
 

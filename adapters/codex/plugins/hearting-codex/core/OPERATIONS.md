@@ -1358,18 +1358,79 @@ A legacy hash collision is diagnostic
 3. **Merge belongs to main or the orchestrator, cleanup to the runtime:** merge only after an explicit user signal or while harvesting a background job that main dispatched. Do not self-merge the current turn's substantive branch; finish with the branch and a concise report while preserving main unless the user has already authorized integration. Review `git diff main...<branch>`, skip regressions or duplicated work, resolve conflicts by interpreting both intents rather than choosing a side automatically, stop when ambiguity would revert an established result, and verify the integrated build. “Merge everything” means merge all valid work selectively, not blindly accept every diff.
    - **Worktrees are removed without anyone remembering to.** Once a day the
      peer obligation runner's maintenance pass removes, one at a time and in
-     its own low-priority process, the worktrees Hearting made that nothing has
-     changed for three days and that pass the checks below. Hearting made it
-     when a job in this host's dispatch registry, live or archived, names the
-     folder and it is `<repo>-wt/<name>`; each host looks only at its own.
-     A folder that a running experiment uses, on any server, stays. Branches,
-     PRs and reports stay.
+     its own low-priority process, the worktrees nothing has changed for three
+     days that pass the checks below, merged or not. It looks at every
+     repository a job in this host's dispatch registry, live or archived, ran in,
+     and there at each worktree git lists in `<repo>-wt/<name>`: that is where
+     Hearting puts them, so one a session made there with a git command counts
+     too. A worktree anywhere else is not looked at. Branches, commits, PRs and
+     reports stay in the repository, and nothing is pushed: a commit that only
+     this repository has does not hold the folder, one that no branch holds (a
+     detached HEAD) does.
+   - **What still uses a folder keeps it, on any server.** Besides this host's
+     processes and registry: a process of the same user on another server, which
+     that server's own pass notes in the worktree's git directory and which counts
+     for three days and is checked again under the cleanup claim (`in-use-on`);
+     a run on the `compute-hosts` run root that is
+     unfinished or ended less than three days ago (`active-run`); a GPU process on
+     a configured server that runs in the folder or names it, asked once a pass,
+     where a server that does not answer says nothing (`active-gpu-process`); a
+     route of the project that names the folder and has no end record
+     (`open-project-route`, `retained-work`); a project run record that names it and has not ended
+     (`unfinished-run-record`); and an ignored file written in the last three days
+     (`written-lately`). A record that cannot be read keeps the folder.
+   - **A route lets go of the folder 14 days after its last attempt ends.** An
+     unfinished registered attempt or an open question for the user still keeps
+     it. `BLOCKED` results, undelivered inputs and stalled deliveries hold it for
+     at most those 14 days, whether the route closed or stayed open. A route of
+     reviews alone can let go earlier once its attempts and waits are settled. A
+     route this registry does not know is over when its record has not changed
+     for 14 days.
+   - **One pass at a time has a worktree.** Every server runs its own pass over the
+     same folders. A pass first creates a claim in the worktree's own git
+     directory, and checks, moves and removes under it; another pass leaves the
+     folder. git deletes the claim with the worktree, and a pass that gives up
+     deletes it after the results are back. A claim whose pass was cut off (its
+     process is gone, or it is another server's and three days old) makes the next
+     pass put the results back first. Nothing else does, so a worktree made again
+     under the same name and the earlier results stay as they are.
+   - **Ignored results move before the worktree goes.** Results go to
+     `<raw_data_root>/<project>/worktrees/<name>/` at
+     the path it had: renamed on one file system, otherwise copied and compared
+     by size and SHA-256 before the original goes with the folder.
+     `moved-worktree.json` there names the worktree, branch, commit, time and
+     files, and the command that makes the folder again. A failure puts
+     everything back and keeps the folder. The folder stays when this host has no usable
+     `raw_data_root` for results, the place is taken, a file looks like a secret
+     (including `env` and names starting with `env.`), an unsupported file type
+     or nested repository is inside, or there are more than 100,000 files.
+     A `node_modules/` beside a tracked `package.json` with a tracked lock file
+     there or in a folder above, or one its package manager marked as filled from
+     a lock file tracked beside it, `*.tsbuildinfo` files, `*.egg-info/`, `.next/`
+     beside a tracked `package.json` (both with every link in them), and
+     `.agent_runtime/` containing only a plain `.gitignore` can go with the
+     checkout. So can links to paths outside the worktree
+     (including dangling links), directories containing only those links, and
+     empty directories. The removal row in `worktree-cleanup.jsonl` lists the paths
+     and original targets of discarded links. An internal link counts as a
+     result, and a directory that holds results moves intact. If nothing moves,
+     no raw data directory or move record is created. Run records still hold
+     their original paths. Reading one resolves a moved path to its new place
+     (`utilities/worktree_results.py`).
+   - `utilities/worktree-cleanup.py --check --daily` lists what the next pass
+     would do, one line per folder in every repository, with the files that
+     would move and where. A check writes nothing in the repository.
    - The same checks serve one folder on request
      (`utilities/worktree-cleanup.py --check|--apply --worktree <path>`). They
-     block the primary worktree, dirty/untracked state, ignored files other than
-     rebuildable caches, Git operations, locks, HEADs absent from a freshly
-     fetched remote default branch, local integration commits not present in
-     that remote tip (a local branch merely behind it is fine), a worktree whose
+     block the primary worktree, dirty/untracked state, Git operations, locks,
+     and, for a folder outside `<repo>-wt/` or that changed in the last three
+     days, ignored files other than rebuildable caches and HEADs absent from a
+     freshly fetched remote default branch. Outside the unused standard
+     worktrees, or with an explicit integration ref, local integration commits
+     absent from the remote tip also block removal. For an unused standard
+     worktree without an explicit integration ref, the remote tip reports
+     whether HEAD is merged. Divergence of the local integration branch or a
+     change to its tracking ref does not keep the folder. The checks block a worktree whose
      owner cannot be established, active exact job PIDs or process cwd, and a
      folder named by the `meta.json` of a run on the `compute-hosts` run root
      that is unfinished or ended less than three days ago (an unreadable run
@@ -1379,7 +1440,8 @@ A legacy hash collision is diagnostic
      freshly fetched remote branch directly. A repository with no remote may
      pass `--repository-mode local-only`, which checks the selected local
      integration ref only, records `integration_upstream=local-only`, weakens no
-     other gate, and is not inferred, so the daily pass leaves such folders.
+     other gate, and is not inferred; the daily pass takes the folders of a
+     repository without an `origin` as unmerged.
    - `git worktree remove` deletes ignored files with the folder, so the clean
      check also reads them (`status --ignored=matching`, which counts a wholly
      ignored folder as one entry). Only a short fixed list of rebuildable caches
@@ -1391,8 +1453,9 @@ A legacy hash collision is diagnostic
      git list the folder's contents, so an entry under such a folder counts too);
      names that can hold results (`build/`, `dist/`, `node_modules/`, `.venv/`,
      checkpoints) are never on it, and nothing selects or extends the list. Any
-     other ignored file blocks with `ignored-files`, `artifact_harvest_required=1`,
-     and the count, total size and largest paths (control characters in a name
+     other ignored file that does not move blocks with `ignored-files`,
+     `artifact_harvest_required=1`, the reason it stays (`stays`), and the
+     count, total size and largest paths (control characters in a name
      are escaped); move or delete them, then run `--check` again. The final
      recheck before removal reads them again. A tracked file marked
      `skip-worktree` or `assume-unchanged` is hidden from `status` yet deleted
@@ -1405,7 +1468,7 @@ A legacy hash collision is diagnostic
      cannot tell users apart (the checkout is then protected by candidate
      selection, not by this check). The process scan looks only at this host's
      `/proc`: use of the same worktree from another host sharing the storage is
-     not seen. In the process scan, a same-user process whose cwd the kernel
+     seen only through the records and the GPU look above. In the process scan, a same-user process whose cwd the kernel
      refuses to show although its uid and gid (real, effective and saved) all
      equal the running user's (a non-dumpable login-session process or the user
      service manager) is counted as `unreadable_pids=N` instead of making the
@@ -1425,8 +1488,8 @@ A legacy hash collision is diagnostic
      not an empty regular file still hold it.
    - Cleanup does not copy or harvest agent artifacts: workers wrote them to
      the canonical root from the start. A stale matching open registry row is
-     reconciled to `done,note=cleanup-merged` only after every other safety
-     gate passes. `--all-eligible` considers only worktrees referenced by the
+     reconciled to `done,note=cleanup-merged` (`cleanup-unmerged` for a folder
+     that was not merged) only after every other safety gate passes. `--all-eligible` considers only worktrees referenced by the
      selected jobs registry; `git worktree lock` is an explicit keep veto.
      One cleanup pass may reuse stable repository and inventory observations;
      apply rechecks mutable Git, process and registry safety before removal.
@@ -3188,7 +3251,7 @@ progress or turn unavailable observations into readiness. Only a session that
 Fleet flags as steward (`role_flag`) receives it; marker evidence for a target in another
 repository is communication and yields no request. While that request
 is undelivered no second one is made, a long gap still yields one request and no
-catch-up, and a visible human-answer wait defers it. The carrier's screen check keeps
+catch-up, and a question open on the panel defers nothing. The carrier's screen check keeps
 drafts, open questions and approval forms untouched, and a steward stopped with Esc
 still receives the request; `steward off` in the session holding the role is how a
 steward is stopped. `last_checked`

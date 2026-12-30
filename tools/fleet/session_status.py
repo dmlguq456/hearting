@@ -12,10 +12,9 @@ document would stand.  ``watch`` is for the panel's existing file watch (no poll
 each session campaign's folder as one folder target (a trailing separator) so a new document redraws.
 
 The value does not read the document (11-20: the panel has the button alone, no preview): it is whether a document stands, its
-title and its age.  ``parse_groups`` / ``read_groups`` (the document's lists: what is in progress, what waits for the person,
-what ended lately, what comes later) are kept for the popup's coming list and are not called on the panel's refresh path.
+title and its age.
 
-``popup_doc(view, width)`` is the popup's document part: the document's rows (``popup_doc_rows``) and, for the
+``popup_doc(view, width)`` is the popup's document part: the document's rows and, for the
 campaign document Hearting generates (its first line is the marker and it was read whole), ``listing``: the
 list screen the popup opens on (11-21, design C; 11-22: what is in progress first, no question among it), as entries the host lays out
 by its state (which row is chosen, which groups and items are open).  Any other document (a hand-written page,
@@ -25,8 +24,8 @@ a cut one, none) has no listing and the popup draws exactly the rows it always d
 does not read what the button read: it stands only where the claim names a status document inside this
 folder's own artifact root (else ``None``, and the popup reads).
 
-``popup_rows(view, status, width)`` is the popup's body: Fleet's status lines for this project exactly as
-its project page draws them (``pages.repo_status_lines``), an empty row, then the whole document
+The popup's body is ``popup_head_rows(status, width)``, Fleet's status lines for this project exactly as
+its project page draws them (``pages.repo_status_lines``) and an empty row, then the whole document
 (``transcript.doc_rows``: Fleet cards, fences as written, markdown tables aligned).  Rows are lists of
 ``(text, key)`` segments; ``key`` is a Fleet palette key (``None`` for padding).  Nothing here writes,
 asks, gates or starts a process; ``project_status`` and ``artifact_campaign_documents``
@@ -59,8 +58,6 @@ _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}_")
 _ROOTS = {}            # session folder -> (resolved at, artifact root or None)
 _KEYS = {}             # (root, route id) -> its campaign key (a route's key never changes)
 _FOLDERS = {}          # (root, campaign key) -> (resolved at, campaign folder or None)
-GROUP_ITEMS = 6        # titles kept per group (the panel shows eight at most in all)
-GROUP_TITLE = 200      # cells of a title kept
 
 
 def clear_cache():
@@ -217,60 +214,6 @@ def _group_kind(title):
     return None
 
 
-def parse_groups(text):
-    """The lists of a status document as ``[{kind, name, count, items}]`` in the panel's order.
-
-    Read: the top-level bullets under a heading of a list (``하는 중``, ``결정 기다리는 것``, ``끝난 일``, ``예정`` and the near
-    spellings above; one of each kind, the first).  A bullet that is only a note in parentheses (``(… 접어 둠)``) is no title.
-    A list with no title is left out, except the one that waits for the person: its heading with nothing under it says
-    nothing waits (count 0).  Nothing is invented: a document with no such heading gives ``[]``."""
-    found, current, level, fence = {}, None, 0, False
-    for raw in str(text).splitlines():
-        if raw.strip().startswith(("```", "~~~")):
-            fence = not fence
-            continue
-        if fence:                       # what a code fence holds is no heading and no job
-            continue
-        heading = _HEADING.match(raw.strip())
-        if heading:
-            depth, words = len(heading.group(1)), project_status._plain(heading.group(2))
-            if depth == 1:
-                current = None
-                continue
-            kind = _group_kind(words)
-            if kind is not None and kind not in found:
-                current, level = kind, depth
-                found[kind] = []
-            elif current is not None and depth <= level:
-                current = None
-            continue
-        if current is None or raw[:1] in (" ", "\t"):
-            continue
-        bullet = _BULLET.match(raw)
-        if not bullet:
-            continue
-        title = project_status._plain(bullet.group(1))
-        if title and not (title.startswith(("(", "（")) and title.endswith((")", "）"))):
-            found[current].append(title)
-    groups = []
-    for kind in ("running", "waiting", "done", "next"):
-        titles = found.get(kind)
-        if titles is None or not (titles or kind == "waiting"):
-            continue
-        items = [transcript.clean(title)[:GROUP_TITLE] for title in titles[:GROUP_ITEMS]]
-        groups.append({"kind": kind, "name": ui_text("fleet.status.group." + kind), "count": len(titles), "items": items})
-    return groups
-
-
-def read_groups(path):
-    """``parse_groups`` of the document's first 64 KiB; ``[]`` if unreadable.  (Kept for the popup's list; the panel's refresh does not call it.)"""
-    try:
-        lines, _cut = read_text(path)
-        return parse_groups("\n".join(lines)) if lines is not None else []
-    except Exception:  # noqa: BLE001 -- a document that cannot be read gives no section, never a failed button
-        return []
-
-
 # 11-20 (the person: "현황은 영어로"): the panel's other section names (REPO, GIT, PEERS, SESSION, ROUTE, MESSAGES, MEM) are English whatever
 # language is declared, so this one is too.  Fleet's explorer keeps ``fleet.repo.status`` (there every section name follows the language).
 STATUS_WORD = "STATUS"
@@ -402,20 +345,6 @@ def read_text(path):
     return lines, cut
 
 
-def popup_rows(view, status, width):
-    """The popup's rows at ``width`` cells: Fleet's status lines, an empty row, then the document.
-
-    ``status`` is the project's Fleet status (``live._repo_status``'s ``status`` for its repo; ``None``
-    or empty when Fleet holds none).  Without a document: Fleet's ``fleet.repo.no_status`` word, and the
-    place the document would stand when a campaign is known.  The two parts are also read apart
-    (``popup_head_rows``, ``popup_doc_rows``): the document needs nothing of Fleet's collection.  A
-    document that cannot be read is one dim ``?`` here; the shell's popup reads it apart and answers
-    that failure instead (``None`` from ``popup_doc_rows``), so it is neither drawn as an empty status
-    nor kept for the next opening."""
-    rows = popup_doc_rows(view, width)
-    return popup_head_rows(status, width) + ([[("?", "dim")]] if rows is None else rows)
-
-
 def popup_head_rows(status, width):
     """Fleet's status lines and the empty row under them; no row when Fleet holds no status."""
     status = _clean_all(status) if isinstance(status, Mapping) else {}
@@ -423,18 +352,11 @@ def popup_head_rows(status, width):
     return [[(transcript.clean(text), key) for text, key in row] for row in rows]
 
 
-def popup_doc_rows(view, width):
-    """The document's rows at ``width`` cells (``popup_rows`` without Fleet's lines above them).
-
-    ``None`` when the document cannot be read (``read_text`` gave nothing): the caller answers the
-    failure rather than drawing a row that looks like a document, and remembers nothing."""
-    return popup_doc(view, width)[0]
-
-
 def popup_doc(view, width, now=None, want_list=False):
     """``(rows, listing)``: the document's rows at ``width`` cells and, when asked, its list screen, from one read.
 
-    ``rows`` is ``None`` when the document cannot be read (see ``popup_doc_rows``).  ``listing`` is ``None`` unless
+    ``rows`` is ``None`` when the document cannot be read (``read_text`` gave nothing): the caller answers the
+    failure rather than drawing a row that looks like a document, and remembers nothing.  ``listing`` is ``None`` unless
     ``want_list`` and the document is the generated campaign page (marker on its first line) read whole; then it is
     ``[entry]`` (see ``listing_entries``).  Without ``want_list`` the rows are the ones the popup always drew and no list
     is made at all: the document read whole (``full document ›``) asks this way.  With a list, ``rows`` is a function that makes

@@ -35,6 +35,12 @@ CLEAR_NOW = 1793262080.5  # binary-exact, so the recorded microsecond seq is exa
 CLEAR_US = 1793262080500000
 
 
+def tui_pane(session_id):
+    """The pane of the foreground Codex TUI that proves ``session_id`` (the live endpoint read), or None."""
+    pair = projection._codex_tui_endpoint(session_id)
+    return pair and pair[0]
+
+
 def screen(thread_ids, *, prompt=True, clipped=False):
     if isinstance(thread_ids, str):
         thread_ids = [thread_ids]
@@ -444,24 +450,24 @@ class CodexFooterBindingTest(unittest.TestCase):
         self.frontend_env[42002]["PWD"] = "/fixture/shared-cwd"
         scan = self.scan_panes([42001, 42002])
         with scan[0], scan[1], scan[2]:
-            self.assertEqual(projection._codex_tui_pane(THREAD_B), "wA:p2")
+            self.assertEqual(tui_pane(THREAD_B), "wA:p2")
             self.screens["wA:p1"] = [screen(THREAD_A), screen(THREAD_A)]
             self.screens["wA:p2"] = [screen(THREAD_B), screen(THREAD_B)]
-            self.assertIsNone(projection._codex_tui_pane(TREE_ROOT))
+            self.assertIsNone(tui_pane(TREE_ROOT))
 
     def test_duplicate_selection_in_two_panes_remains_ambiguous(self):
         self.add_frontend(42101, "wA:p1", THREAD_A)
         self.add_frontend(42102, "wA:p2", THREAD_A)
         scan = self.scan_panes([42101, 42102])
         with scan[0], scan[1], scan[2]:
-            self.assertIsNone(projection._codex_tui_pane(THREAD_A))
+            self.assertIsNone(tui_pane(THREAD_A))
 
     def test_same_pane_id_on_different_sockets_is_not_one_unique_endpoint(self):
         self.add_frontend(42111, "wA:p1", THREAD_A, socket_path="/isolated/first.sock")
         self.add_frontend(42112, "wA:p1", THREAD_A, socket_path="/isolated/second.sock")
         scan = self.scan_panes([42111, 42112])
         with scan[0], scan[1], scan[2]:
-            self.assertIsNone(projection._codex_tui_pane(THREAD_A))
+            self.assertIsNone(tui_pane(THREAD_A))
 
     def test_hidden_footer_uses_process_identity_and_a_visible_difference_refuses(self):
         pid, pane = 42121, "wA:ptitle"
@@ -487,7 +493,7 @@ class CodexFooterBindingTest(unittest.TestCase):
         scan = self.scan_panes([pid])
         with scan[0], scan[1], scan[2], \
                 mock.patch.dict(os.environ, {"HERDR_SOCKET_PATH": "/wrong-service.sock"}, clear=True):
-            self.assertEqual(projection._codex_tui_pane(THREAD_A), pane)
+            self.assertEqual(tui_pane(THREAD_A), pane)
             self.assertIsNone((self.info_reads[-1][1] or {}).get("HERDR_SOCKET_PATH"))
             self.assertEqual(os.environ["HERDR_SOCKET_PATH"], "/wrong-service.sock")
 
@@ -496,10 +502,10 @@ class CodexFooterBindingTest(unittest.TestCase):
         self.add_frontend(pid, pane, THREAD_A)
         scan = self.scan_panes([pid])
         with scan[0], scan[1], scan[2]:
-            self.assertEqual(projection._codex_tui_pane(THREAD_A), pane)
+            self.assertEqual(tui_pane(THREAD_A), pane)
             self.native[pid] = THREAD_B
             self.screens[pane] = [screen(THREAD_B), screen(THREAD_B)]
-            self.assertEqual(projection._codex_tui_pane(THREAD_B), pane)
+            self.assertEqual(tui_pane(THREAD_B), pane)
 
     def test_stale_inherited_pane_hint_cannot_claim_another_foreground_group(self):
         pid, pane = 42161, "wB:p-old"
@@ -514,14 +520,14 @@ class CodexFooterBindingTest(unittest.TestCase):
         self.frontend_env[pid]["HERDR_PANE_ID"] = "wB:p-old"
         scan = self.scan_panes([pid])
         with scan[0], scan[1], scan[2]:
-            self.assertIsNone(projection._codex_tui_pane(THREAD_A))
+            self.assertIsNone(tui_pane(THREAD_A))
 
     def test_shared_server_is_never_the_foreground_owner(self):
         self.add_frontend(42202, "wB:p9", THREAD_A)
         self.add_service(42201, "wB:p9")
         scan = self.scan_panes([42201, 42202])
         with scan[0], scan[1], scan[2]:
-            self.assertEqual(projection._codex_tui_pane(THREAD_A), "wB:p9")
+            self.assertEqual(tui_pane(THREAD_A), "wB:p9")
 
     def test_shared_caller_keeps_sender_thread_but_dual_root_has_no_pane(self):
         owner, pane, service = 42211, "wB:p-loader", 42212
@@ -608,7 +614,7 @@ class CodexFooterBindingTest(unittest.TestCase):
         scan = self.scan_panes([pid])
 
         def observe_once(sid, include_session, **lifecycle):
-            selected_pane = projection._codex_tui_pane(sid)
+            selected_pane = tui_pane(sid)
             if selected_pane:
                 projection._report("codex", sid, selected_pane, include_session, **lifecycle)
 

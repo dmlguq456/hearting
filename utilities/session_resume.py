@@ -332,11 +332,14 @@ def _human_wait(harness, sid):
 
 @lru_cache(maxsize=1)
 def _wait_index(path, generation):
-    # Retain identities only, never the question text or the full cache object.
+    # Retain identities only, never the question text or the full cache object. A registered question
+    # (kind ``message``) is answered on the panel and holds nothing in its window: it is no wait here.
     import human_wait_state
     view = human_wait_state.cached_view(request=False)
-    return (frozenset(key for key, ids in view.get("by_session", {}).items() if ids),
-            view.get("observed_at")) if view else (frozenset(), None)
+    if not view:
+        return frozenset(), None
+    asked = {item.get("id") for item in view["items"] if item.get("kind") == "message"}
+    return frozenset(key for key, ids in view["by_session"].items() if set(ids) - asked), view["observed_at"]
 
 
 def open_work(harness, sid):

@@ -67,10 +67,6 @@ tools/capability_topology.test.py	2.88
 tools/check_sd_procedure_hooks.test.py	1.32
 tools/check_surface_budget.test.py	0.68
 tools/check_utility_census.test.py	0.71
-tools/dispatch_refusal_census.test.py	0.52
-tools/e2e_latency/live.test.py	0.79
-tools/e2e_latency/t3.test.py	0.60
-tools/e2e_latency/t4.test.py	2.38
 tools/entry-skill-layer.test.py	1.81
 tools/field_weights_table.test.py	0.29
 tools/figure-semantic-verify.test.py	3.23
@@ -141,7 +137,6 @@ tools/fleet/tests/test_explorer_order.py	0.85
 tools/fleet/tests/test_explorer_output.py	1.42
 tools/fleet/tests/test_explorer_overview_composition.py	6.16
 tools/fleet/tests/test_explorer_overview_reopen.py	1.69
-tools/fleet/tests/test_explorer_panes.py	0.77
 tools/fleet/tests/test_explorer_peers.py	4.19
 tools/fleet/tests/test_explorer_peers_steward.py	1.34
 tools/fleet/tests/test_explorer_pending_activity.py	1.51
@@ -237,7 +232,6 @@ tools/fleet/tests/test_fleet2_collection_memo.py	3.47
 tools/fleet/tests/test_fleet2_detail_continuation.py	2.39
 tools/fleet/tests/test_fleet2_detail_readiness.py	2.37
 tools/fleet/tests/test_fleet2_persisted_replay.py	1.22
-tools/fleet/tests/test_fleet2_replay_actions.py	0.98
 tools/fleet/tests/test_fleet_hot_path.py	3.55
 tools/fleet/tests/test_fleet_intervene.py	3.89
 tools/fleet/tests/test_fleet_now_view.py	3.52
@@ -441,8 +435,6 @@ tools/install/user_model_config.test.py	0.64
 tools/install/user_rules.test.py	0.55
 tools/lab_config_provenance.test.py	20.82
 tools/ledger_invariant.test.py	1.56
-tools/measure_e2e_latency.test.py	7.17
-tools/measure_unit_pilot.test.py	0.78
 tools/memory/empty-store-guard.test.sh	1.96
 tools/memory/inject.test.sh	44.07
 tools/memory/mem_bootstrap_context.test.sh	50.43
@@ -534,7 +526,6 @@ tools/run_tests.test.py	171.70
 tools/runtime_memory_boundary.test.py	1.15
 tools/scope_placeholders.test.py	0.48
 tools/smoke_attestation.test.py	8.60
-tools/stage_advance_census.test.py	0.98
 tools/sync_bootstrap_dispatch.test.py	0.24
 utilities/allocation_policy.test.py	8.60
 utilities/allocation_reason.test.py	15.79
@@ -641,7 +632,6 @@ utilities/codex_managed_completion.test.py	115.89
 utilities/codex_managed_dispatch.test.py	12.61
 utilities/codex_managed_entry.test.py	15.19
 utilities/codex_managed_gateway.test.py	10.82
-utilities/codex_parent_completion_replay.test.py	9.25
 utilities/codex_parent_id_format.test.py	0.28
 utilities/codex_permission_profile.test.py	3.30
 utilities/codex_queue_delivery.test.py	1.63
@@ -653,7 +643,6 @@ utilities/codex_tui_config.test.py	0.45
 utilities/codex_tui_exit.test.py	1.83
 utilities/codex_turn_carrier.test.py	5.09
 utilities/commit_policy.test.py	4.24
-utilities/completion_close_probe.test.py	1.74
 utilities/completion_summary.test.py	4.92
 utilities/compose_input_sources.test.py	14.41
 utilities/compose_route.test.py	17.35
@@ -806,9 +795,7 @@ utilities/harness_status_registry_reads.test.py	3.15
 utilities/harness_status_resource_runs.test.py	3.80
 utilities/headless_model_policy.test.py	2.30
 utilities/hearting_gates.test.py	2.09
-utilities/herdr_integration_live_driver.test.py	2.41
 utilities/herdr_observation.test.py	0.79
-utilities/herdr_opencode_live_driver.test.py	0.53
 utilities/hook_perf_budget.test.py	109.21
 utilities/human_gate_m1_m4.test.py	2.37
 utilities/human_gate_observation.test.py	3.61
@@ -849,7 +836,6 @@ utilities/native_question_redirect.test.py	9.36
 utilities/native_subagent_redirect.test.py	7.76
 utilities/nested_dispatch_eligibility.test.py	1.89
 utilities/non_git_default.test.py	7.99
-utilities/non_git_headless_acceptance.test.py	0.75
 utilities/notice_cross_language.test.py	3.85
 utilities/notice_headline_1230.test.py	4.23
 utilities/notice_text.test.py	2.76

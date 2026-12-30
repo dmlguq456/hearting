@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from tools.fleet.explorer.frame import draw
-from tools.fleet.explorer.input import ExplorerInput
+from tools.fleet.tests.explorer_fixture import ExplorerInput
 from tools.fleet.explorer.state import NavState, reduce
 from tools.fleet.explorer.view_model import load_fixture
 from tools.fleet.tests.test_explorer_peers import SEPARATOR, _arrow_glyph_delta, _card_boxes
@@ -385,22 +385,6 @@ class CoreTransitions(unittest.TestCase):
         state, _ = reduce(state, {"type": "mouse", "phase": "release", "button": 0,
                                   "x": 12, "y": 10}, frame)
         self.assertEqual(state.drag, ())
-
-    def test_incremental_mouse_packets_preserve_scroll_sign_and_split(self):
-        decoder = ExplorerInput()
-        self.assertEqual(decoder.feed(b"\x1b[<64;10"), ())
-        first = decoder.feed(b";8M\x1b[<65;10;8M")
-        self.assertEqual([(row["type"], row["direction"]) for row in first],
-                         [("wheel", 1), ("wheel", -1)])
-        drag = decoder.feed(b"\x1b[<0;10;8M\x1b[<32;10;11M\x1b[<0;10;11m")
-        self.assertEqual([row["phase"] for row in drag], ["press", "press", "release"])
-        self.assertEqual([row["motion"] for row in drag], [False, True, False])
-
-    def test_page_and_home_end_sequences_decode_as_explorer_scroll_keys(self):
-        decoder = ExplorerInput()
-        events = decoder.feed(b"\x1b[5~\x1b[6~\x1b[H\x1b[F")
-        self.assertEqual([row["key"] for row in events],
-                         ["pageup", "pagedown", "home", "end"])
 
     def test_body_keys_and_tree_wheel_use_separate_viewport_offsets(self):
         from types import SimpleNamespace

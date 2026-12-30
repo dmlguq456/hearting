@@ -59,9 +59,7 @@ class IncrementalLifecycleTest(unittest.TestCase):
             self._write(path, _event("task_started", fixture["turn_id"]), note)
             sess = Session(harness="codex", pid=43210, cwd=tmp)
             codex._PROC_PATHS[sess.pid] = path
-            with mock.patch.object(codex, "_config_model_effort", return_value=(None, None)), \
-                 mock.patch.object(codex, "_thread_titles", return_value={}), \
-                 mock.patch.object(codex, "_thread_subagents", return_value={}), \
+            with mock.patch.object(codex, "_thread_subagents", return_value={}), \
                  mock.patch.object(codex, "_tail_token_count", return_value=None), \
                  mock.patch.object(codex, "_tail_open_tool_call", return_value=None), \
                  mock.patch.object(codex, "_tail_pending_request_user_input", return_value=None):

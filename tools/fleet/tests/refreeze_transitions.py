@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from tools.fleet.explorer.frame import draw
-from tools.fleet.explorer.input import ExplorerInput
+from tools.fleet.tests.explorer_fixture import ExplorerInput
 from tools.fleet.explorer.state import NavState, reduce
 from tools.fleet.explorer.view_model import load_fixture
 from tools.fleet.tests import test_explorer_transitions as T

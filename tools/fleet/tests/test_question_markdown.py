@@ -108,6 +108,19 @@ class Markdown(unittest.TestCase):
         self.assertLess(text.index("동문 · 작업 메모:"), text.index("연못 · 차이: −5 m"))
         self.assertEqual(" ".join(text.split("연못 · 작업 메모:")[1].split()), "Café 앞 표지판")
 
+    def test_a_choice_that_names_itself_recommended_is_marked_once(self):
+        from tools.fleet.config import ui_text
+        from tools.fleet.session_block import question_presentations
+        mark = " (" + ui_text("fleet.session_block.recommended") + ")"
+        for name, shown in (("한 장으로 (권장)", "한 장으로"), ("한 장으로(추천)", "한 장으로"),
+                            ("One page (Recommended)", "One page"), ("권장 설정으로", "권장 설정으로")):
+            with self.subTest(name=name):
+                question = {"question": "?", "choices": [name, "둘째 (권장)"], "recommended": 0}
+                question_presentations([{"answerable": True, "questions": [question]}], 60)
+                rows = ["".join(part for part, _ in line) for line in question["display"]["options"]]
+                self.assertEqual(rows, ["1  " + shown + mark, "2  둘째 (권장)"])
+                self.assertEqual(question["choices"][0], name)      # an answer keeps the name as written
+
     def test_fleet_detail_keeps_the_cells_and_raw_choice_hits(self):
         from tools.fleet.explorer.grid import CellGrid
         from tools.fleet.explorer.state import NavState

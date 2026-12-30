@@ -67,7 +67,7 @@ class ZenGoFetchTest(OpenCodeV1Test):
     def setUp(self):
         super().setUp()
         self.cache = {"ts": 0.0, "ok_ts": 0.0, "data": None,
-                      "scope": zen_go_usage._usage_account_scope()}
+                      "scope": zen_go_usage._runtime().selected_go_usage_observation().provider_scope or "unscoped"}
         cache_patcher = mock.patch.object(zen_go_usage, "_cache", self.cache)
         cache_patcher.start()
         self.addCleanup(cache_patcher.stop)
@@ -578,7 +578,7 @@ class ZenGoAccountUsageTest(OpenCodeV1Test):
     def setUp(self):
         super().setUp()
         self.cache = {"ts": 0.0, "ok_ts": 0.0, "data": None,
-                      "scope": zen_go_usage._usage_account_scope()}
+                      "scope": zen_go_usage._runtime().selected_go_usage_observation().provider_scope or "unscoped"}
         self.saved = dict(zen_go_usage._cache)
         zen_go_usage._cache.clear()
         zen_go_usage._cache.update(self.cache)

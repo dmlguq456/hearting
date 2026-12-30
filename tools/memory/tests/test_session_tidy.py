@@ -3111,6 +3111,39 @@ class MemoryLayerTest(TidyCase):
                             self.assertNotIn(guidance, late)
                             self.assertNotIn("[첫 답]", late)
 
+    def test_the_continue_hearting_types_is_named_as_its_own_and_the_persons_is_not(self):
+        """A harness records both as typed by the person, so only this line tells the session whose word it is."""
+        said = st._ui_translator()("tidy.card.typed")
+        words = clear.CONTINUE_TEXT
+        for harness in st.HARNESSES:
+            with self.subTest(harness=harness):
+                pane, sid = f"{PANE}-typed-{harness}", f"typed-{harness}"
+                self.card(sid, "진행 중: 카드 시험\n다음 할 일: 검증", harness=harness, pane=pane)
+                with self.library({"HERDR_PANE_ID": pane}):
+                    seat = self.logical_seat(st.resolve_seat(harness, str(self.cwd)), harness, sid)
+
+                    def typed(text=words):
+                        return st.run_hook(harness, "prompt", sid, cwd=str(self.cwd), prompt_text=text)
+
+                    def claim(name, sent_ago=0):
+                        st.record_tidy_claim(
+                            seat, harness=harness, sid=sid, claim_id=name, nonce=name, token=name,
+                            digest=hashlib.sha256(words.encode("utf-8")).hexdigest(), origin="continue",
+                            operation_id="", sent_seq=st.read_prompt_seq(seat), state="sending",
+                            now=st.now_epoch() - sent_ago)
+                    self.assertNotIn(said, typed())                       # the person, before any tidy
+                    st.run_hook(harness, "compact", sid, cwd=str(self.cwd))
+                    claim("first")
+                    own = typed()
+                    self.assertIn(said, own.splitlines())
+                    self.assertIn("[세션 카드]", own)
+                    self.assertLess(own.index(said), own.index("[세션 카드]"))
+                    self.assertLessEqual(len(own.encode("utf-8")), st.INJECTION_MAX_BYTES)
+                    self.assertNotIn(said, typed("다른 말"))
+                    self.assertNotIn(said, typed())                       # the person's own, minutes later
+                    claim("old", sent_ago=clear.CONTINUE_WINDOW_SEC + 60)
+                    self.assertNotIn(said, typed())                       # sent long ago: nobody can tell
+
     def test_seat_lineage_three_harnesses_returns_sources_cards_and_locations(self):
         rows = [
             {"event": "start", "harness": "claude", "sid": "claude-old", "ts": 1,
