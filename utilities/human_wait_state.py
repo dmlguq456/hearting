@@ -6897,6 +6897,7 @@ def _ensure_producer():
     try:
         end_with_test(subprocess.Popen(
                          [sys.executable, str(Path(__file__).resolve()), "--refresh-cache", "--lock-fd", str(fd)],
+                         cwd=str(root),   # not the asking window's folder, which it would keep in use
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, close_fds=True, pass_fds=(fd,),
                          start_new_session=True))

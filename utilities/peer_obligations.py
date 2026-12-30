@@ -4481,7 +4481,9 @@ def _ensure_runner(root, *, service_current=None, use_remembered=False,
         process = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            # The runner is a shared service, not the starting worker's descendant: without its attempt tag.
+            # The runner is a shared service, not the starting worker's descendant: without its attempt tag,
+            # and not in its folder, which would stay in use after the worker ended.
+            cwd=str(state_root),
             close_fds=True, pass_fds=(fd,), start_new_session=True, env=governance_environment(child_env),
         )
         end_with_test(process)

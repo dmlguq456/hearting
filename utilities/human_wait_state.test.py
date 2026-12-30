@@ -843,6 +843,8 @@ class HumanWaitStateTests(unittest.TestCase):
             self.assertTrue(state._ensure_producer())
             self.assertFalse(state._ensure_producer())
             self.assertEqual(len(fd_holder), 1)
+        # It outlives the window that asked for it, so it does not hold that window's worktree.
+        self.assertEqual(spawner.call_args.kwargs["cwd"], str(state.state_root()))
         for held_fd in fd_holder:
             os.close(held_fd)
 
