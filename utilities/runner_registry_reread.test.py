@@ -20,6 +20,8 @@ spec = importlib.util.spec_from_file_location("runner_registry_reread_steward", 
 steward = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = steward
 spec.loader.exec_module(steward)
+import peer_session_fixture  # noqa: E402
+peer_session_fixture.notices_in_thread(steward)
 import dispatch_registry_cache as cache
 from peer_read_context import PeerReadContext
 

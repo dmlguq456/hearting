@@ -40,6 +40,8 @@ _STEWARD_SPEC = importlib.util.spec_from_file_location(
     "peer_steward_under_runner_lifecycle_test", ROOT / "utilities/peer-steward.py")
 peer_steward = importlib.util.module_from_spec(_STEWARD_SPEC)
 _STEWARD_SPEC.loader.exec_module(peer_steward)
+import peer_session_fixture  # noqa: E402
+peer_session_fixture.notices_in_thread(peer_steward)
 
 
 def _pidfd_handoff_available():

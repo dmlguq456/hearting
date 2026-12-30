@@ -12,6 +12,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import select
 from pathlib import Path
 import sys
 import threading
@@ -827,7 +828,7 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
             for patch in (
                 mock.patch.object(steward, "__name__", "__main__"),  # the running script owns the pipe
                 mock.patch.object(steward, "time", Clock()),
-                mock.patch.object(steward, "select", SimpleNamespace(select=wait)),
+                mock.patch.object(steward, "select", SimpleNamespace(**{**vars(select), "select": wait})),
                 mock.patch.object(steward, "_runner_readiness_loop"),
                 mock.patch.object(steward, "_steward_check_module"),
                 mock.patch.object(steward, "_discover_session_notice_duties", side_effect=discover),
@@ -878,7 +879,7 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 def on_rest(number, _timeout):
                     if number > 1:
                         while not seen and time.monotonic() - made[0] < 10:
-                            time.sleep(0.01)   # a notice goes on its own thread, not by the wake
+                            time.sleep(0.01)   # a notice goes by its own process, not by the wake
                         raise self.Stop
 
                 self.run_loop(took=40.0, on_rest=on_rest, on_duty=on_duty)
@@ -993,17 +994,20 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
 
                 def on_rest(number, _timeout):
                     if number == 1:
-                        self.assertFalse(asked[0].is_set())
+                        self.assertEqual(asked, [])
                         if not took:   # past the rest a short pass earns
                             time.sleep(time.monotonic() - self.passes[0] + 0.2)
                         self.assertTrue(steward.shared_readiness.wake_runner(self.store.root))
                     else:
                         raise self.Stop
 
-                with mock.patch.object(steward, "_runner_notice_loop",
-                                       side_effect=lambda *args: asked.append(args[-1])):
+                def notices(_state_root, wake_fd):
+                    while wake := os.read(wake_fd, 1):   # nothing more once the runner has ended
+                        asked.append(wake)
+
+                with mock.patch.object(steward, "_runner_notice_loop", side_effect=notices):
                     self.run_loop(took=took, on_rest=on_rest, rest_cap=60.0)
-                self.assertTrue(asked[0].is_set())
+                self.assertEqual(len(asked), 1)
                 self.assertEqual(len(self.passes), passes)
 
     def test_after_a_short_pass_a_wake_starts_the_next_pass(self):

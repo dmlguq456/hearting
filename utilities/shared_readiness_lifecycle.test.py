@@ -47,6 +47,8 @@ def _load(name, path):
 
 
 peer_steward = _load("lifecycle_peer_steward", HERE / "peer-steward.py")
+import peer_session_fixture  # noqa: E402
+peer_session_fixture.notices_in_thread(peer_steward)
 
 # Communication and watch work never reaches Herdr. A `herdr` on PATH logs any call and
 # fails it, so a regression shows as a logged call instead of a silent fallback.
