@@ -51,8 +51,13 @@ _REQUEST_TTL = 60.0
 # the registry and the route files are stat'ed every _REGISTRY_WAKE_SECONDS. A wake starts the pass
 # no sooner than _REGISTRY_MIN_GAP after the previous one ended, and never sooner than that pass
 # took, so busy sources cost at most half of one core.
+# A working worker writes a line into its stream every second or two, all the while it works, so for a
+# stream alone the pass rests longer: _STREAM_REST times what the last one took, up to _STREAM_GAP seconds.
+# Anything else that changes in that time still starts the pass at once.
 _REGISTRY_WAKE_SECONDS = 1.0
 _REGISTRY_MIN_GAP = 0.5
+_STREAM_REST = 7
+_STREAM_GAP = 10.0
 _ROUTE_DEMAND_LIMIT = 64
 _ROUTE_DEMAND_MAX_BYTES = 32 * 1024
 _ROUTE_DEMAND_TTL = 600.0
@@ -7531,12 +7536,13 @@ def _existing_directory(path):
 def _wake_sources(snapshot=None, *, registry_paths=None, route_paths=None):
     """What the next pass should wake on, from what this pass read.
 
-    Returns ``(local_paths, local_patterns, processes, remote_paths)``: sorted tuples that are a
+    Returns ``(local_paths, local_patterns, processes, remote_paths, streams)``: sorted tuples that are a
     pure function of the inputs (no time, order or counter), so an idle producer computes the
     same value every pass and the listener is never rebuilt. A path that does not exist yet stays
     in the list (the listener watches its nearest existing parent); only a process that is no
     longer the one recorded is left out. ``remote_paths`` are files on a network mount, which are
-    stat'ed instead of watched. Without a snapshot only the registry, the S4 signal directory
+    stat'ed instead of watched; ``streams`` are the paths, of either kind, that a working worker keeps
+    writing. Without a snapshot only the registry, the S4 signal directory
     and the S1 state directories are named.
     """
     from claude_process_identity import is_local_path, read_mount_table
@@ -7558,7 +7564,7 @@ def _wake_sources(snapshot=None, *, registry_paths=None, route_paths=None):
         patterns.update((os.path.join(root, harness), "") for harness in ("claude", "codex", "opencode"))
     except Exception:
         pass
-    processes = set()
+    processes, streams = set(), set()
     if snapshot is not None:
         from tools.fleet.collectors.procscan import read_proc_start
         opencode = False
@@ -7567,13 +7573,13 @@ def _wake_sources(snapshot=None, *, registry_paths=None, route_paths=None):
                 continue
             stream = getattr(job, "_transcript_path", None)
             if stream:
-                paths.add(os.path.abspath(str(stream)))
+                streams.add(os.path.abspath(str(stream)))
             opencode = opencode or getattr(job, "harness", None) == "opencode"
         if opencode:
             try:
                 from tools.fleet.collectors import opencode as opencode_collector
                 database = opencode_collector._db()
-                paths.update((database, database + "-wal"))
+                streams.update((str(database), str(database) + "-wal"))
             except Exception:
                 pass
         for item in (*tuple(getattr(snapshot, "jobs", ()) or ()),
@@ -7582,6 +7588,8 @@ def _wake_sources(snapshot=None, *, registry_paths=None, route_paths=None):
             if isinstance(pid, int) and pid > 0 and start and read_proc_start(pid) == str(start):
                 processes.add((pid, str(start)))
         processes = set(sorted(processes)[:_WAKE_PROCESS_LIMIT])
+    streams -= {str(path) for path in paths}
+    paths.update(streams)
     local, local_patterns, remote = set(), set(), set()
     kinds = {}
     # One read of the mount table serves every directory of this call (a pass names about a
@@ -7606,7 +7614,7 @@ def _wake_sources(snapshot=None, *, registry_paths=None, route_paths=None):
         else:
             remote.add(directory)
     return (tuple(sorted(local)), tuple(sorted(local_patterns)),
-            tuple(sorted(processes)), tuple(sorted(remote)))
+            tuple(sorted(processes)), tuple(sorted(remote)), tuple(sorted(streams)))
 
 
 def _remember_wake_sources(snapshot=None):
@@ -7637,8 +7645,8 @@ def _arm_wake_events():
     if events is None:
         return
     try:
-        local_paths, local_patterns, processes, _remote = _NEXT_WAKE or _wake_sources(None)
-        events.configure(local_paths, local_patterns, processes)
+        local_paths, local_patterns, processes, _remote, streams = _NEXT_WAKE or _wake_sources(None)
+        events.configure(local_paths, local_patterns, processes, streams)
         if events.ready.wait(1.0):
             events.take_changed()
         else:
@@ -7653,7 +7661,7 @@ def _source_generation():
     return tuple(registry or ()) + tuple(_stat_row(path) for path in _WATCH_STAT)
 
 
-def _sleep_until_registry_change(delay, generation, ready_at):
+def _sleep_until_registry_change(delay, generation, ready_at, stream_at=0.0):
     """Sleep `delay` seconds, or less once a watched source changed.
 
     A route's start, stage change and close, a worker's tool call, an answer-wait
@@ -7661,7 +7669,8 @@ def _sleep_until_registry_change(delay, generation, ready_at):
     (no timer), the registry and network files by a stat every second compared with
     `generation`. The pass that follows still reads everything; the 30 second cadence
     stays as the fallback. A change is honoured no earlier than `ready_at`, so a source
-    that keeps changing gets at most one pass per pass duration.
+    that keeps changing gets at most one pass per pass duration. While only workers'
+    streams have changed, the sleep goes on until `stream_at`.
     """
     global _LAST_WAKE_REASON
     events = _wake_events()
@@ -7669,24 +7678,31 @@ def _sleep_until_registry_change(delay, generation, ready_at):
         time.sleep(delay)   # nothing to watch yet: the cadence alone
         _LAST_WAKE_REASON = "cadence"
         return
-    deadline = time.monotonic() + delay
+    began = time.monotonic()
+    deadline, beat, ended_by = began + delay, began + _REGISTRY_WAKE_SECONDS, "cadence"
     while True:
         now = time.monotonic()
         if now >= deadline:
-            _LAST_WAKE_REASON = "cadence"
+            _LAST_WAKE_REASON = ended_by
             return
-        step = min(_REGISTRY_WAKE_SECONDS, deadline - now)
-        woke = False
-        if events is not None:
-            woke = events.wait_changed(step)
-        else:
+        step = max(0.0, min(beat, deadline) - now)
+        changed, streams_only = None, False
+        if events is None:
             time.sleep(step)
-        if woke:
-            _LAST_WAKE_REASON = "event"
-        elif generation and _source_generation() != generation:
-            _LAST_WAKE_REASON = "stat"
-        else:
+        elif events.wait_changed(step):
+            changed, streams_only = "event", events.only_streams()
+        # (A stream's lines come faster than the beat: they do not put off the look at the registry.)
+        if (changed is None or streams_only) and time.monotonic() >= beat:
+            beat = time.monotonic() + _REGISTRY_WAKE_SECONDS
+            moved = {row[0] for row in set(_source_generation()) ^ set(generation)} if generation else ()
+            if moved:
+                changed, streams_only = "stat", moved <= set((_NEXT_WAKE or ((),) * 5)[4])
+        if changed is None:
             continue
+        if streams_only and time.monotonic() < stream_at:
+            deadline, ended_by = min(deadline, stream_at), changed
+            continue
+        _LAST_WAKE_REASON = changed
         remaining = ready_at - time.monotonic()
         if remaining > 0:
             time.sleep(min(remaining, max(0.0, deadline - time.monotonic())))
@@ -7790,8 +7806,9 @@ def _producer_loop(fd: int) -> None:
             delay = min(30.0, max(1.0, 600.0 - idle))
             if boundary is not None:
                 delay = min(delay, max(1.0, boundary))
-            _sleep_until_registry_change(delay, generation,
-                                         time.monotonic() + max(_REGISTRY_MIN_GAP, duration))
+            ended = time.monotonic()
+            _sleep_until_registry_change(delay, generation, ended + max(_REGISTRY_MIN_GAP, duration),
+                                         ended + max(duration, min(_STREAM_GAP, _STREAM_REST * duration)))
             if not root.is_dir():
                 return
             generation, duration = _timed_refresh()
