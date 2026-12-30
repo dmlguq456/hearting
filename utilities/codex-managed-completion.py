@@ -41,7 +41,6 @@ from dispatch_completion_join import (  # noqa: E402
 )
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
 import dispatch_batch_obligations as batch_obligations  # noqa: E402
-import dispatch_session_sweep  # noqa: E402
 from dispatch_supervision import StopWaiting
 import codex_queue_delivery
 from codex_queue_dispatch import resolve_queue_socket
@@ -290,10 +289,7 @@ def _join_checkpoint(args, attempts):
 class NoticeWatcher:
     """The courier of the gates and stops of the jobs this observer waits for.
 
-    A route-free notice (kind `notice`) has a duty of its own and only the runner carries it. Older
-    releases' watchers queued those too, and the runner never passes the submission fence that left.
-    So one of those is finished here as before: its receipt is recorded once the thread has read it,
-    and one the queue refused is sent again under the same fence.
+    A route-free notice (kind `notice`) has a duty of its own: only the runner carries it.
     """
 
     def __init__(
@@ -305,8 +301,8 @@ class NoticeWatcher:
         self.owner = f"codex-notice:{os.getpid()}"
         self.attempts = set(attempts)
         self.epoch = int(capability["epoch"]) if capability else 0
-        self._folders: dict[str, tuple] | None = None  # storage key -> (change time, {path: (mark, record)})
-        self._inherited: set[Path] = set()  # what this thread answers for now, wherever it was queued
+        self._changed_at: int | None = None  # this thread's folder as it was last listed
+        self._files: dict[Path, tuple] = {}  # its records then: path -> (file mark, the open gate or stop)
         self._full_look_at = 0.0
         self._deferred: dict[Path, tuple[str, float]] = {}  # record -> (its target, that target's next try)
         self._unreachable: set[Path] = set()  # records whose last try found no queue endpoint
@@ -329,91 +325,41 @@ class NoticeWatcher:
 
     def close(self) -> None:
         self.stop.set()
-        self.thread.join(timeout=min(max(self.args.interval * 2, 4.0), 5.0))  # its last look included
+        self.thread.join(timeout=min(max(self.args.interval * 2, 0.2), 5.0))
 
     def _run(self) -> None:
         if not self.recipient:
             return
-        ending = False
-        while not ending:
-            ending = self.stop.is_set()
-            if ending:
-                self._full_look_at = 0.0  # what the thread read since the last full look is recorded
+        while not self.stop.is_set():
             try:
                 for path, storage_key in self._candidate_paths():
-                    self._one(path, storage_key=storage_key, observe_only=ending)
+                    self._one(path, storage_key=storage_key, record=self._files[path][1])
             except (OSError, ValueError) as exc:
                 self._record_error(type(exc).__name__)
             self.stop.wait(min(max(self.args.interval, 0.05), 2.0))
 
     def _candidate_paths(self) -> list[tuple[Path, str]]:
-        """The open notices to carry now and, at a full look, those queued ones only to be observed.
+        """The open gates and stops of these jobs that something can be done for now.
 
-        A folder is listed again only after it changed and a file read again only after it did: a
-        record is written by replacing its file. The full look also heals a change those times
-        missed; a receipt waits for it because being read by the thread writes nothing here.
+        They are stored under their registered parent, this thread. Its folder is listed again only
+        after it changed and a file read again only after it did: a record is written by replacing
+        its file. A full look now and then heals a change those times missed.
         """
         full = time.monotonic() >= self._full_look_at
         if full:
             self._full_look_at = time.monotonic() + NOTICE_FULL_LOOK_SECONDS
-        if self._folders is None:
-            self._folders = dict.fromkeys(self._storage_keys(), (None, {}))
-        selected = []
-        for storage in list(self._folders):
-            files = self._read_folder(storage, full)
-            mine = {path: record for path, (_mark, record) in files.items()
-                    if record and (self._carries(record) or self._queued(path, record))}
-            selected += [(path, storage) for path, record in mine.items()
-                         if (not self._rests(path, storage, record, full) if self._carries(record) else full)]
-            if storage != self.recipient and not mine:
-                del self._folders[storage]  # nothing an older watcher left there is unfinished
-        return sorted(selected)
+        self._read_folder(full)
+        return [(path, self.recipient) for path, (_mark, record) in sorted(self._files.items())
+                if record and self._carries(record) and not self._rests(path, record, full)]
 
-    def _rests(self, path: Path, storage: str, record: dict, full: bool) -> bool:
-        """Whether this unchanged record still waits for its lease, its retry time, a receiver or the
-        endpoint: its file is not opened then. A full look still asks for a leased one's receipt."""
-        if path in self._unreachable:
-            if _control_socket_connection_failed(self.args.queue_socket):
-                return True
-            self._unreachable.discard(path)
-        if record["state"] != "pending" and pending_delivery.claim_is_live(record):
-            return not full
-        target = queue_target(self.args.jobs, self.attempts, self.recipient, record=record, storage_key=storage)
-        deferred_target, until = self._deferred.get(path, ("", 0.0))
-        return (not target and not full) or (target == deferred_target and time.monotonic() < until)
-
-    def _storage_keys(self) -> set[str]:
-        """This thread's folder, and once at the start every folder an older watcher queued from.
-
-        A gate or a stop of these jobs is stored under their registered parent, this thread.
-        """
-        storage_keys = {self.recipient}
-        if getattr(self.args, "queue_socket", None):
-            try:
-                from peer_obligations import ObligationStore
-                store = ObligationStore(self.root, allow_state_root_creation=False)
-                for duty in store.list(kinds={"run-notice", "session-notice"}):
-                    identity = duty["intent"].get("identity") or {}
-                    storage_keys.add(identity.get("storage_recipient") or identity.get("storage_sid"))
-            except (OSError, ValueError, RuntimeError):
-                pass
-            addressed, _count = dispatch_session_sweep.addressed_records(
-                self.root, CODEX_QUEUE_PARENT_DELIVERY, self.recipient)
-            for record in addressed:
-                storage = record[dispatch_session_sweep.STORAGE_KEY]
-                storage_keys.add(storage)
-                self._inherited.add(pending_delivery.record_path(self.root, storage, record["delivery_id"]))
-        return {key for key in storage_keys if isinstance(key, str) and key}
-
-    def _read_folder(self, storage: str, full: bool) -> dict[Path, tuple]:
-        directory = pending_delivery.record_directory(self.root, storage)
-        changed_at, known = self._folders[storage]
+    def _read_folder(self, full: bool) -> None:
+        directory = pending_delivery.record_directory(self.root, self.recipient)
         try:
-            now_changed_at = directory.stat().st_mtime_ns
-            if now_changed_at == changed_at and not full:
-                return known
+            changed_at = directory.stat().st_mtime_ns
+            if changed_at == self._changed_at and not full:
+                return
             # A write in the same clock tick would leave the folder's time as it is.
-            settled = time.time_ns() - now_changed_at > 100_000_000
+            settled = time.time_ns() - changed_at > 100_000_000
             files = {}
             with os.scandir(directory) as entries:
                 for entry in entries:
@@ -423,40 +369,44 @@ class NoticeWatcher:
                     try:
                         info = entry.stat(follow_symlinks=False)
                         mark = (info.st_ino, info.st_mtime_ns, info.st_size)
-                        files[path] = (known[path] if known.get(path, (None,))[0] == mark
-                                       else (mark, self._open_notice(path)))
+                        known = self._files.get(path)
+                        files[path] = known if known and known[0] == mark else (mark, self._open_notice(path))
                     except OSError:
                         settled = False  # gone or unreadable just now: listed again on the next pass
         except OSError:
-            return known
-        self._folders[storage] = (now_changed_at if settled else None, files)
-        return files
+            return
+        self._changed_at, self._files = changed_at if settled else None, files
 
     def _open_notice(self, path: Path) -> dict | None:
-        """One open notice of this observer's carrier; None for any other record."""
+        """One open gate or stop of this observer's carrier; None for any other record."""
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
             carrier = (CODEX_QUEUE_PARENT_DELIVERY if getattr(self.args, "queue_socket", None)
                        else MANAGED_SESSION_PARENT_DELIVERY)
-            set(record["attempt_ids"]), dict(record.get(pending_delivery.SUBMISSION_FENCE_FIELD) or {})
-            return record if (notice_receipt.is_notice(record["receipt"]) and record["recipient_kind"] == carrier
+            set(record["attempt_ids"])
+            return record if (notice_receipt.is_notice(record["receipt"]) and record["receipt"]["kind"] != "notice"
+                              and record["recipient_kind"] == carrier
                               and record["state"] in pending_delivery.OPEN_STATES) else None
         except (ValueError, TypeError, KeyError):
             return None  # not a record a carrier can use
 
-    def _queued(self, path: Path, record: dict) -> bool:
-        """An earlier watcher put it in this thread's queue, or in that of a thread this one took over."""
-        fence = record.get(pending_delivery.SUBMISSION_FENCE_FIELD) or {}
-        return (bool(getattr(self.args, "queue_socket", None)) and fence.get("state") in {"prepared", "accepted"}
-                and (fence.get("target_thread_id") == self.recipient or path in self._inherited))
-
     def _carries(self, record: dict) -> bool:
-        if record["receipt"]["kind"] != "notice":
-            return bool(self.attempts & set(record.get("attempt_ids") or self.attempts))
-        # Refused by this thread's queue; an answer to a question is the peer courier's all the same.
-        fence = record.get(pending_delivery.SUBMISSION_FENCE_FIELD) or {}
-        return (bool(getattr(self.args, "queue_socket", None)) and "answer_binding" not in record["receipt"]
-                and (fence.get("state"), fence.get("target_thread_id")) == ("not-accepted", self.recipient))
+        return (record["receipt"]["kind"] != "notice"
+                and bool(self.attempts & set(record.get("attempt_ids") or self.attempts)))
+
+    def _rests(self, path: Path, record: dict, full: bool) -> bool:
+        """Whether this unchanged record only waits: for its lease, the endpoint, its retry time or a receiver."""
+        if record["state"] != "pending" and pending_delivery.claim_is_live(record):
+            # One that was queued is looked for in the thread's history on every pass.
+            return not record.get(pending_delivery.SUBMISSION_FENCE_FIELD)
+        if path in self._unreachable:
+            if _control_socket_connection_failed(self.args.queue_socket):
+                return True
+            self._unreachable.discard(path)
+        target = queue_target(self.args.jobs, self.attempts, self.recipient,
+                              record=record, storage_key=self.recipient)
+        deferred_target, until = self._deferred.get(path, ("", 0.0))
+        return (not target and not full) or (target == deferred_target and time.monotonic() < until)
 
     def _native_notice_text(self, record, storage_key, lang=None):
         from dispatch_recipient_receipt import receipt_marker
@@ -475,7 +425,8 @@ class NoticeWatcher:
     def _historical_notice_receipt(self, record, storage_key):
         """Observe the original queue before current recipient/claim admission."""
         delivery_id = record["delivery_id"]
-        fence = pending_delivery.read_submission_fence(self.root, storage_key, delivery_id)
+        fence = (record.get(pending_delivery.SUBMISSION_FENCE_FIELD)  # a public copy leaves it out
+                 or pending_delivery.read_submission_fence(self.root, storage_key, delivery_id))
         if not fence and not record.get("attempts"):
             return False
         identity = pending_delivery.received_ack_identity(record, storage_key, delivery_id)
@@ -504,20 +455,28 @@ class NoticeWatcher:
             raise mismatch
         return False
 
-    def _one(self, path: Path, *, storage_key: str | None = None, observe_only: bool = False) -> None:
+    def _one(self, path: Path, *, storage_key: str | None = None, record: dict | None = None) -> None:
         sent = False
         retry_failure = "notice-not-consumed"
         storage_key = storage_key or self.recipient
         try:
             queue_socket = getattr(self.args, "queue_socket", None)
-            record = json.loads(path.read_text(encoding="utf-8"))
+            record = record or json.loads(path.read_text(encoding="utf-8"))
             receipt = record.get("receipt") if isinstance(record, dict) else None
-            if not notice_receipt.is_notice(receipt):
+            if not notice_receipt.is_notice(receipt) or not self._carries(record):
                 return
             if queue_socket and self._historical_notice_receipt(record, storage_key):
                 return
-            if observe_only or not self._carries(record):
-                return  # Another carrier's to send; one already queued here was observed above.
+            # Reclaim only after checking the live monotonic deadline.  The
+            # old carrier's lease may still be valid, so a fresh watcher must
+            # preserve that claim; using deadline+1 here incorrectly steals a
+            # live lease. Sent-ambiguous is made eligible for the existing
+            # gateway lookup/no-resend path, not for a blind second send.
+            if (record.get("state") in {"claimed", "sent-ambiguous"}
+                    and (type(record.get("claim_deadline_ns")) is not int
+                         or pending_delivery.claim_is_live(record))):
+                raise pending_delivery.PendingDeliveryError(
+                    "pending-delivery-claim-refused", "lease-not-expired")
             capability = (
                 {"epoch": 1} if queue_socket
                 else negotiate_human_gate(self.args)
@@ -534,16 +493,6 @@ class NoticeWatcher:
             if not target or not queue_socket and target != self.recipient:
                 raise CompletionError("notice-recipient-unavailable")  # a gateway reaches its own thread only
             retry_context = f"{storage_key}:{claim_epoch}:{target}"
-            # Reclaim only after checking the live monotonic deadline.  The
-            # old carrier's lease may still be valid, so a fresh watcher must
-            # preserve that claim; using deadline+1 here incorrectly steals a
-            # live lease. Sent-ambiguous is made eligible for the existing
-            # gateway lookup/no-resend path, not for a blind second send.
-            if (record.get("state") in {"claimed", "sent-ambiguous"}
-                    and (type(record.get("claim_deadline_ns")) is not int
-                         or pending_delivery.claim_is_live(record))):
-                raise pending_delivery.PendingDeliveryError(
-                    "pending-delivery-claim-refused", "lease-not-expired")
             expected_attempts = set(record.get("attempt_ids") or self.attempts)
             notice_receipt.validate_pending_record(
                 record, jobs=self.args.jobs,
@@ -586,7 +535,6 @@ class NoticeWatcher:
                 expected_sealed_batch_id=str(receipt.get("sealed_batch_id") or ""),
             )
             if queue_socket:
-                from dispatch_notice_state import keep_claim
                 from dispatch_recipient_receipt import claimed_send_current
                 body, _legacy = self._native_notice_text(claimed, storage_key)
                 fresh_target = queue_target(
@@ -610,10 +558,6 @@ class NoticeWatcher:
                     if not claimed_send_current(self.root, storage_key, claimed,
                             self.owner, "codex", target, jobs=self.args.jobs):
                         raise CompletionError("native-queue-target-changed")
-                    if receipt["kind"] == "notice" and not keep_claim(
-                            self.root, storage_key, claimed["delivery_id"], claimed,
-                            self.owner, jobs=self.args.jobs):
-                        raise CompletionError("notice-obligation-resolved")
                     prepared = pending_delivery.prepare_submission_fence(
                         self.root, storage_key, claimed["delivery_id"],
                         claim_owner=self.owner, expected_identity=fence_identity)

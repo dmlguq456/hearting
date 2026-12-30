@@ -1133,10 +1133,8 @@ blockage and asks for a disposition if evidence cannot resolve it; notification
 acceptance never cancels an attempt or authorizes retry. Gate and supervision
 notices share claim/send/acceptance mechanics, with separate semantic validators.
 The Codex completion observer carries those of the batch it waits for and nothing
-else: an ordinary notice has its own duty and only the common runner carries it;
-the observer only finishes one an older release's observer had queued, by
-recording its receipt, or been refused, by sending it under that fence. While
-every member's registry row, exact process and route journal stay as its last
+else: an ordinary notice has its own duty and only the common runner carries it.
+While every member's registry row, exact process and route journal stay as its last
 whole round saw them, that observer reads only these, for up to a minute; any
 change starts the next whole round at its next interval.
 A recovery receipt binds the work and parent; its courier proves the current
