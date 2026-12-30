@@ -12,6 +12,7 @@ Hearting item may be best-effort deleted after full identity and body checks.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import os
@@ -750,13 +751,28 @@ class _PeerObservation:
         self.reason = reason
 
 
+@functools.lru_cache(maxsize=8)
+def _own_group(gid: int) -> bool:
+    """Whether this group is the user's alone, as Ubuntu and Debian make one per user. Their umask leaves its write
+    bit on, and that lets nobody else write."""
+    try:
+        import grp
+        import pwd
+        user, group = pwd.getpwuid(os.geteuid()), grp.getgrgid(gid)
+    except (ImportError, KeyError):
+        return False
+    return (gid == user.pw_gid and group.gr_name == user.pw_name
+            and not set(group.gr_mem) - {user.pw_name})
+
+
 def _native_file(path: Path, *, directory: bool = False) -> bool:
     try:
         info = path.lstat()
     except OSError:
         return False
     kind_ok = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
-    return (kind_ok and info.st_uid == os.geteuid() and not info.st_mode & 0o022)
+    return (kind_ok and info.st_uid == os.geteuid() and not info.st_mode & 0o002
+            and (not info.st_mode & 0o020 or _own_group(info.st_gid)))
 
 
 def _native_rollout_file(path: Path, *, trusted_home: Path) -> bool:
@@ -924,10 +940,12 @@ def native_history_unknown(path: Path, thread_id: str, client_message_id: str, *
     return _observe_peer_message(path, thread_id, client_message_id, timeout=timeout).status == "unknown"
 
 
-def received_texts(path: Path, thread_id: str, delivery_id: str) -> list[str]:
-    """The texts of this thread's own user messages that Hearting queued and that name ``delivery_id``. Another
-    process asks this read-only; a store that cannot be read shows none."""
-    observed = _observe_peer_message(path, thread_id, None, timeout=1.0, naming=delivery_id)
+def received_texts(path: Path, thread_id: str, delivery_id: str, *, labelled: bool = False) -> list[str]:
+    """The texts of this thread's own user messages that Hearting queued and that name ``delivery_id``, or, when
+    ``labelled``, the one queued under that id. Another process asks this read-only; a store that cannot be read
+    shows none."""
+    observed = _observe_peer_message(path, thread_id, delivery_id if labelled else None, timeout=1.0,
+                                     naming=None if labelled else delivery_id)
     return [item["content"][0]["text"] for item in (observed.turn or {}).get("items", ())]
 
 

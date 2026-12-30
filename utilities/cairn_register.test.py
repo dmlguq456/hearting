@@ -2496,6 +2496,18 @@ class PersonLinesTests(CairnRegisterTests):
                     self.assertNotIn('link', data['bundle'])
                     self.no_place_of_files(data['for_person'])
 
+    def test_a_received_folder_of_documents_names_them(self):
+        books = self.base / 'books'
+        books.mkdir()
+        for name in ('b.pdf', 'a.pdf'):
+            (books / name).write_bytes(b'%PDF-1.4 ' + name.encode())
+        self.assertTrue(self.person(str(books))[0].endswith('(v1) in Cairn artifacts, under ‘건넨 것’ (handed over) '
+                                                            '· 2 files: a.pdf, b.pdf'))
+        self.assertTrue(self.person('--status', str(books))[0].endswith(' · 2 files: a.pdf, b.pdf'))
+        for name in 'cdefg':
+            (books / f'{name}.pdf').write_bytes(b'%PDF-1.4')
+        self.assertTrue(self.person(str(books))[0].endswith(' · 7 files: a.pdf, b.pdf, c.pdf, d.pdf, e.pdf, …'))
+
     def test_a_page_cairn_does_not_have_is_given_the_reason_and_its_link(self):
         for number, (modes, words) in enumerate((('error', 'Cairn registration waiting (v1)'),
                                                  ('rejected-plain', 'Cairn registration refused (v1)'))):

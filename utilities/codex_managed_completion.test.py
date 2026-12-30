@@ -4808,6 +4808,42 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
         self.assertEqual([record["delivery_id"] in told for record in records], [True] * 3)
         self.assertEqual([watcher.error_count_total for watcher in watchers], [0] * 4)
 
+    def test_a_notice_the_windows_queue_took_closes_by_its_conversation_and_holds_back_no_other(self):
+        # 12-30: a window had read 28 notices its watchers put into its queue, none was closed, and once only the
+        # runner sent notices, the window's next ones waited behind them for good.
+        import dispatch_recipient_receipt as receipts
+        sid = "queued-window"
+        read, unseen, fresh = (self.ordinary(sid, label=label)[1] for label in ("read", "unseen", "fresh"))
+        module = load_completion_module()
+        pending, texts = module.pending_delivery, {}
+        for record in (read, unseen):
+            owner, delivery = "codex-notice:gone", record["delivery_id"]
+            claimed = pending.claim(self.root, sid, delivery, claim_owner=owner, lease_seconds=0.05,
+                                    require_generation_proof=False, jobs=self.jobs)
+            identity = pending.submission_fence_identity(claimed, sid)
+            pending.prepare_submission_fence(self.root, sid, delivery, claim_owner=owner, expected_identity=identity)
+            pending.record_submission_accepted(self.root, sid, delivery, claim_owner=owner,
+                                               expected_identity=identity, queue_submission_id="item-" + delivery[-6:])
+        texts[read["delivery_id"]] = ["the notice's own words\n" + receipts.receipt_marker(read, sid)]
+        texts[unseen["delivery_id"]] = ["another notice's words\n" + receipts.receipt_marker(read, sid)]
+        time.sleep(0.1)                                            # past both leases
+        def state(record):
+            return pending.read(self.root, sid, record["delivery_id"])["state"]
+        told = []
+        import codex_queue_delivery
+        with mock.patch.object(codex_queue_delivery, "received_texts",
+                               side_effect=lambda _socket, _sid, delivery, labelled: texts[delivery]):
+            for _round in range(2):
+                with self.courier("codex", sid, receive=True) as sent:
+                    _notice_fixture().peer_steward._reconcile_obligations(self.store, self.duties(sid))
+                told += [message["text"] for message in sent]
+            self.assertEqual((state(read), state(unseen), state(fresh)), ("acked", "claimed", "acked"))
+            self.assertEqual([[record["delivery_id"] in text for record in (read, unseen, fresh)] for text in told],
+                             [[False, False, True]])               # one message, with the new notice alone
+            texts[unseen["delivery_id"]] = ["the notice's own words\n" + receipts.receipt_marker(unseen, sid)]
+            _notice_fixture().peer_steward._reconcile_obligations(self.store, self.duties(sid))
+        self.assertEqual(state(unseen), "acked")                   # seen there later, closed then
+
     def test_a_queued_stop_gets_its_receipt_at_the_pass_after_it_is_read(self):
         module, watcher, path, sid, _target, _meta = self.notice()
         pending, adds = module.pending_delivery, []

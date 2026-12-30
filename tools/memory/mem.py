@@ -3875,7 +3875,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
 
 
 def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
-                      per_record_bytes=1600, topics=None, turn=""):
+                      per_record_bytes=1600, topics=None, turn="", task=""):
     """Return the bounded preference text of a worker's first prompt.
 
     Runtime-only and read-only: it opens the database with ``mode=ro`` and never
@@ -3928,7 +3928,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
             return [(*(meta[key] for key in ("id", "tier", "type", "scope")), body, meta["headline"],
                      meta["tags"], matched) for meta, body, matched in found]
 
-        chosen, latest = map(shown, reach.worker(this, con, project, labels, bodies=limit, turn=turn))
+        chosen, latest = map(shown, reach.worker(this, con, project, labels, bodies=limit, turn=turn, task=task))
         rows += chosen
         known = _bootstrap_known(labels, project, con)  # the project is always known
         seen, uncollected = {row[0] for row in rows}, set()
@@ -13418,19 +13418,22 @@ def _cli_main():
         if out:
             print(out)
     elif args.cmd == "bootstrap-context":
+        task = ""
+        if args.examples_stdin:      # the task stays out of argv; one that cannot be read costs no rule
+            with contextlib.suppress(OSError, ValueError):
+                task = sys.stdin.read(1200)
         try:
-            out = bootstrap_context(args.query, cwd=args.cwd, limit=args.limit,
-                                    max_bytes=args.max_bytes, topics=args.topic, turn=args.turn)
+            out = bootstrap_context(args.query, cwd=args.cwd, limit=args.limit, max_bytes=args.max_bytes,
+                                    topics=args.topic, turn=args.turn, task=task)
         except Exception:
             out = ""
-        # The worker gets both sections in one call. Keep the task out of
-        # argv and only append complete example titles in otherwise unused space.
+        # The worker gets both sections in one call: only complete example titles, in otherwise unused space.
         room = min(args.max_bytes, BOOTSTRAP_MAX_UTF8_BYTES) - len(out.encode("utf-8")) - 2
         if args.examples_stdin and args.topic and room > len(_EXAMPLE_HEADING.encode("utf-8")):
             # A timeout during the optional read must not lose the completed rules.
             print(out, end="\0", flush=True)
             try:
-                examples = personal_examples(sys.stdin.read(1200), args.topic,
+                examples = personal_examples(task, args.topic,
                                              cwd=args.cwd, reader="worker")
             except Exception:
                 examples = ""

@@ -995,8 +995,9 @@ def expire_pending_for_ended_successor(
     After a handover the launch-time process says nothing about who receives the
     result. ``successor`` is the ``(harness, session id)`` the caller read as the
     current recipient: it must still be the end of the confirmed lineage, and the
-    session itself must have ended. The same exact row and record checks as the
-    dead-recipient rule apply; the caller owns how old the delivery must be.
+    session itself must have ended or be gone from this server. The same exact row
+    and record checks as the dead-recipient rule apply; the caller owns how old the
+    delivery must be.
 
     Returns expired, pending (the session's end is unconfirmed), protected
     (another successor or identity changed), or skipped (incomplete/unreadable).
@@ -1061,8 +1062,8 @@ def _expire_exact_pending(
     if current is None:
         return "protected"
     if successor is not None:
-        from peer_steward_native import native_lifetime
-        if native_lifetime(*successor) != "ended":
+        from peer_steward_native import native_gone, native_lifetime
+        if native_lifetime(*successor) != "ended" and not native_gone(*successor):
             return "pending"
     else:
         try:

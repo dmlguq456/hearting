@@ -8,6 +8,7 @@ names are unchanged.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import functools
 import importlib.util
 import itertools
 import sys
@@ -9153,6 +9154,42 @@ class RegisteredDeliverySettlementTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual((follower["state"], follower["delivery"], follower["observation"]["reason"]),
                          ("complete", "expired", "successor-session-ended"))
 
+    def test_a_completion_closes_when_its_last_holder_is_gone_from_this_server(self):
+        import claude_process_identity
+        import dispatch_pending_delivery as pending
+        import peer_address
+
+        fixture = ClosedParentNativeHandoverTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        store, duty, second, _carrier, delivery_id = self._job_handed_over_twice(fixture)
+        home = Path(os.environ["HOME"])
+        self.assertTrue(home.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()), home)
+        (home / ".claude" / "projects").mkdir(parents=True, exist_ok=True)
+        path = pending.record_path(fixture.jobs_path.parent, fixture.PARENT, delivery_id)
+        with pending._record_reference_lock(path) as value:
+            made = peer_steward.datetime.datetime.now(peer_steward.datetime.timezone.utc) \
+                - peer_steward.datetime.timedelta(days=31)
+            value["timestamp_provenance"]["record_materialized_at_utc"] = made.isoformat(timespec="milliseconds")
+            pending._write_unlocked(path, value)
+
+        def resume(census):
+            with mock.patch.object(claude_process_identity, "claude_session_census", return_value=census), \
+                 mock.patch.object(peer_address, "presence", return_value="absent"), \
+                 mock.patch.object(peer_steward, "cmd_prompt", side_effect=AssertionError("sent")), \
+                 mock.patch.object(peer_steward, "_current_shell_binding",
+                                   return_value=(None, "attachment-missing")):
+                self._resume_with_agents(store.get(duty["id"]), store)
+            return store.get(duty["id"])
+
+        self._open_for(store, duty["id"], 40)
+        for census in ((False, set(), {"unread"}), (True, {second}, set())):
+            self.assertIn(resume(census)["state"], {"pending", "unknown"})
+        closed = resume((True, set(), set()))
+        self.assertEqual((closed["state"], closed["delivery"], closed["observation"]["reason"]),
+                         ("complete", "expired", "successor-session-ended"))
+        self.assertEqual(pending.read(fixture.jobs_path.parent, fixture.PARENT, delivery_id)["state"], "expired")
+
     def test_malformed_or_foreign_outcome_remains_pending(self):
         import dispatch_completion_join as join
         import artifact_lifecycle
@@ -9429,7 +9466,7 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
                 def pause(*_args, **_kwargs):
                     deadline = time.monotonic() + 20
                     while self.progress(duties, native) != expected and time.monotonic() < deadline:
-                        time.sleep(0.02)   # the notice thread works while discovery is held here
+                        time.sleep(0.02)   # the notices go while discovery is held here
                     reached.append(self.progress(duties, native))
                     raise self.PausePass()
                 with lock_path.open("w") as lock, self.transport("terminal-A") as native, \
@@ -9441,11 +9478,12 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
                             state_root=self.tmp_root, lock_fd=lock.fileno()))
                 self.assertEqual(reached, [expected])
 
-    # 12-30: an answer waited 232 seconds for one settlement on the runner's main thread.
+    # 12-30: an answer waited 232 seconds for one settlement on the runner's main thread. Here the
+    # notice process is a thread of the test (peer_session_fixture.notices_in_thread).
     THREADS = {"hearting-obligation-notices", "hearting-obligation-readiness"}
 
     def run_loop(self, *, passes, settle=None, service_exec=None):
-        """The real runner with its real threads, courier and claims for ``passes`` passes.
+        """The real runner with its real helpers, courier and claims for ``passes`` passes.
 
         ``settle`` stands for what the main thread does at the end of a pass. Returns the
         names of the threads that tried notices."""
@@ -9480,7 +9518,7 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
             self.assertEqual(peer_steward.cmd_obligation_runner(SimpleNamespace(
                 state_root=self.tmp_root, lock_fd=lock.fileno(),
                 service_current="/fixture/current" if service_exec else None)), 0)
-        self.assertFalse(self.alive(), "no thread outlives the runner")
+        self.assertFalse(self.alive(), "no helper outlives the runner")
         return tried
 
     def alive(self):
@@ -9550,70 +9588,50 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
                          "it goes once the window is free, before the settlement ends")
         self.assertLess(waited, 6.0, "the growing wait, not the main thread, decides")
 
-    def test_two_threads_that_offer_one_transfer_write_it_once(self):
+    def _offer_in_two_processes(self, offer, *, times=1):
+        """Call ``offer`` ``times`` times in this process and in a fork of it, which has the same
+        doubles, both at once: the runner's message duty and its notice process may do so."""
+        ready, go = os.pipe(), os.pipe()
+        other = os.fork()
+        if not other:
+            try:
+                os.write(ready[1], b"r")
+                os.read(go[0], 1)
+                for _ in range(times):
+                    offer()
+            finally:
+                os._exit(0)
+        os.read(ready[0], 1)
+        os.write(go[1], b"g")
+        try:
+            for _ in range(times):
+                offer()
+        finally:
+            _pid, status = os.waitpid(other, 0)
+            for fd in (*ready, *go):
+                os.close(fd)
+        self.assertEqual(status, 0)
+
+    def _written(self, native):
+        """Have both processes record what the window or the queue was given."""
+        written = self.tmp_root / "written"
+        written.touch()
+
+        def record(*_args, **_kwargs):
+            with written.open("a") as stream:
+                stream.write("one\n")
+            return mock.DEFAULT
+
+        native.side_effect = record
+        return lambda: len(written.read_text().splitlines())
+
+    def test_two_processes_that_offer_one_transfer_write_it_once_and_leave_no_reservation(self):
         _record, duty = self.notice("run-notice", "offered-twice")
         with self.transport("terminal-A") as native:
             native.host.status = {**native.host.status, "state": "working"}
             peer_steward._resume_session_notice_obligations([duty], self.store)
             native.assert_not_called()
-            native.host.status = {**native.host.status, "state": "idle"}
-            row = peer_steward.peer_message._read_pending(
-                self.store.get(duty["id"])["observation"]["transfer_ref"])
-            both = threading.Barrier(2, timeout=20)
-            attachment, _reason = native.host.exact_binding("claude", "terminal-A")
-            answers = []
-
-            def offer():
-                both.wait()
-                answers.append(peer_steward._offer_to_window(
-                    row["ref"], row, "claude", "terminal-A", attachment))
-
-            offers = [threading.Thread(target=offer) for _ in range(2)]
-            for one in offers:
-                one.start()
-            for one in offers:
-                one.join(20)
-            self.assertEqual(len(answers), 2)
-            native.assert_called_once()
-
-    @contextlib.contextmanager
-    def _another_thread_offers_meanwhile(self, offer):
-        """``begin()`` starts a second thread's ``offer``, which stops while it holds the row's file
-        lock, as its own reservation does for a moment; leaving the block lets it go on."""
-        import session_shell
-        held, go_on = threading.Event(), threading.Event()
-
-        def holding(real):
-            @contextlib.contextmanager
-            def pending_lock(*args, **kwargs):
-                with real(*args, **kwargs):
-                    if threading.current_thread() is other and not go_on.is_set():
-                        held.set()
-                        go_on.wait(20)
-                    yield
-            return pending_lock
-
-        other = threading.Thread(target=offer)
-
-        def begin():
-            other.start()
-            held.wait(0.5)   # never comes when the offers take turns
-
-        with contextlib.ExitStack() as stack:
-            for module in (peer_steward.peer_message, session_shell._peer_message()):
-                stack.enter_context(mock.patch.object(module, "pending_lock", holding(module.pending_lock)))
-            try:
-                yield begin
-            finally:
-                go_on.set()
-                if other.ident is not None:
-                    other.join(20)
-
-    def test_an_offer_refused_while_the_other_thread_offers_leaves_no_reservation(self):
-        _record, duty = self.notice("run-notice", "refused-while-offered")
-        with self.transport("terminal-A") as native:
-            native.host.status = {**native.host.status, "state": "working"}
-            peer_steward._resume_session_notice_obligations([duty], self.store)
+            written = self._written(native)
             native.host.status = {**native.host.status, "state": "idle"}
             ref = self.store.get(duty["id"])["observation"]["transfer_ref"]
             row = peer_steward.peer_message._read_pending(ref)
@@ -9623,49 +9641,441 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
                 with contextlib.suppress(OSError):
                     peer_steward._offer_to_window(ref, row, "claude", "terminal-A", attachment)
 
-            # The window's screen changed after the row was handed to its host.
-            native.host.result = {"ok": False, "reason": "input-changed", "not_started": True}
-            with self._another_thread_offers_meanwhile(offer) as begin:
-                native.side_effect = lambda *_a, **_k: begin() if native.call_count == 1 else None
-                offer()
+            # The window's screen changed after the row was handed to its host, each time.
+            inject, native.host.before_input = native.host.before_input, (
+                lambda _binding: {"ok": False, "reason": "input-changed", "not_started": True})
+            self._offer_in_two_processes(offer, times=20)
             after = peer_steward.peer_message._read_pending(ref)
-            self.assertEqual((after["state"], after.get("rpc_claim")), ("pending", None))
-            native.host.result = {"ok": True}
-            native.side_effect = None
-            native.reset_mock()
-            for _ in range(3):
-                peer_steward._resume_session_notice_obligations([self.store.get(duty["id"])], self.store)
-            native.assert_called_once()
+            self.assertEqual((after["state"], after.get("rpc_claim"), written()), ("pending", None, 0))
+            native.host.before_input = inject
+            self._offer_in_two_processes(offer)
+            self.assertEqual(written(), 1)
 
-    def test_a_codex_offer_refused_while_the_other_thread_offers_leaves_no_reservation(self):
+    def test_two_processes_that_offer_one_codex_transfer_queue_it_once_and_leave_no_reservation(self):
         import codex_queue_delivery as queue
         pm = peer_steward.peer_message
         _text, ref = pm.prepare_peer_message(
             "answer for a Codex thread", {"harness": "claude", "session_id": "sid-sender", "name": "s"},
             {"harness": "codex", "session_id": "sid-codex"}, defer=True)
-        calls, begin = [], []
 
         def offer():
             with contextlib.suppress(OSError):
                 peer_steward._offer_to_codex(ref, "sid-codex", None, None)
 
-        def refused(*_args, **_kwargs):
-            calls.append(threading.current_thread().name)
-            if len(calls) == 1:
-                begin[0]()
-            raise queue.QueueDeliveryError("queue-endpoint-unavailable")
-
         with mock.patch.object(peer_steward, "_proven_pane", return_value=None), \
              mock.patch.object(peer_steward, "_codex_shell_start_gate", return_value=False), \
              mock.patch.object(peer_steward, "_codex_submission", return_value={}), \
              mock.patch("codex_queue_dispatch.resolve_queue_socket", return_value="/fixture/queue.sock"), \
-             mock.patch.object(queue, "send_at_least_once", side_effect=refused):
-            with self._another_thread_offers_meanwhile(offer) as start:
-                begin.append(start)
-                offer()
+             mock.patch.object(queue, "send_at_least_once",
+                               side_effect=queue.QueueDeliveryError("queue-endpoint-unavailable")) as send:
+            self._offer_in_two_processes(offer, times=20)
             after = pm._read_pending(ref)
-        self.assertEqual((after["state"], after.get("rpc_claim")), ("pending", None))
-        self.assertEqual(len(calls), 2, "the other thread's offer had its own turn after this one")
+            self.assertEqual((after["state"], after.get("rpc_claim")), ("pending", None))
+            send.return_value = {"status": "queued"}
+            written = self._written(send)
+            self._offer_in_two_processes(offer)
+            self.assertEqual((pm._read_pending(ref)["state"], written()), ("queued", 1))
+
+    def _notice_for(self, sid, key):
+        before = {duty["id"] for duty in self.store.list()}
+        _legacy_notice("claude", sid, key=key, subject="notice", text="for " + sid, jobs=self.jobs_path)
+        duty, = (duty for duty in self.store.list() if duty["id"] not in before)
+        return duty["id"]
+
+    def test_a_wake_tries_the_new_notices_and_those_whose_recipient_runs_here(self):
+        here, away = self._notice_for("terminal-A", "busy"), self._notice_for("gone-Z", "nobody")
+        selection = {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture",
+                     "last_group": None}
+        with self.transport("terminal-A") as native:
+            native.host.status = {**native.host.status, "state": "working"}
+            tried, _open = peer_steward._notice_round(self.store, selection)
+            self.assertEqual(tried, {here, away})
+            new = self._notice_for("gone-Y", "new")
+            again, still_open = peer_steward._notice_round(self.store, selection, tried)
+            self.assertEqual(again, {here, new})
+            self.assertEqual({duty["id"] for duty in still_open}, {here, away, new})
+            with mock.patch.object(peer_steward, "_pass_native_sessions", return_value=None):
+                again, _open = peer_steward._notice_round(self.store, selection, tried | {new})
+            self.assertEqual(again, {here, away, new}, "without the table nobody is known to be away")
+
+    def test_only_a_round_for_everything_looks_for_windows_that_went_on_elsewhere(self):
+        self._notice_for("gone-Z", "waiting")
+        selection = {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture",
+                     "last_group": None}
+        with self.transport("terminal-A"), mock.patch.object(peer_steward, "_follow_moved_windows") as follow:
+            tried, _open = peer_steward._notice_round(self.store, selection)
+            self.assertEqual(follow.call_count, 1)
+            peer_steward._notice_round(self.store, selection, tried)
+            self.assertEqual(follow.call_count, 1, "a wake or a new notice does not")
+            for duty in self.store.list():
+                self.store.update(duty["id"], state="complete", delivery="not-required", cleanup="complete")
+            peer_steward._notice_round(self.store, selection)
+            self.assertEqual(follow.call_count, 2, "with no notice open too")
+
+    @contextlib.contextmanager
+    def _notice_loop(self):
+        """The notice loop beside the test; yields ``wake()`` and the ids each round tried."""
+        rounds, round_ = [], peer_steward._notice_round
+
+        def watched(*args):
+            tried, still_open = round_(*args)
+            rounds.append((time.monotonic(), "every" if len(args) < 3 or args[2] is None else "wake", tried))
+            return tried, still_open
+
+        (self.store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME).touch()
+        with mock.patch.object(peer_steward, "_notice_round", side_effect=watched):
+            process, wake_fd = peer_steward._start_notice_process(self.tmp_root)
+            try:
+                yield (lambda: os.write(wake_fd, b"\0")), rounds
+            finally:
+                os.close(wake_fd)
+                process.wait()
+
+    def test_wakes_do_not_retry_a_notice_nobody_here_can_take(self):
+        away = self._notice_for("gone-Z", "nobody")
+        for rest, looks in ((10 ** 6, 1), (0, None)):   # its rest is not over yet, or already is
+            with self.subTest(rest=rest), self.transport("terminal-A"), \
+                 mock.patch.object(peer_steward, "RUNNER_NOTICE_REST", rest), \
+                 self._notice_loop() as (wake, rounds):
+                deadline = time.monotonic() + 20
+                while not rounds and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                until = rounds[0][0] + 0.9   # before the next round for everything is due
+                while time.monotonic() < until:
+                    wake()
+                    time.sleep(0.05)
+                first, *others = [tried for at, _why, tried in rounds if at < until]
+                self.assertEqual(first, {away})
+                self.assertEqual({frozenset(tried) for tried in others}, {frozenset()})
+                if looks:
+                    self.assertEqual(len(others), looks)
+                else:
+                    self.assertGreater(len(others), 1)
+
+    def test_two_rounds_for_everything_are_no_more_than_fifteen_seconds_apart(self):
+        """What only such a round sends, a job's end for a window that moved away, waits no longer."""
+        now, sent = [0.0], []
+
+        class Pipe:
+            def register(self, *_args):
+                pass
+
+            def poll(self, wait):
+                now[0] += wait / 1000
+                return [] if wait or len(sent) < 12 else [(0, peer_steward.select.POLLHUP)]
+
+        def round_(*_args):
+            now[0] += 0.6   # the notices of this server's own windows come first
+            sent.append(now[0])
+            return set(), []
+
+        (self.store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME).touch()
+        with mock.patch.object(peer_steward.select, "poll", Pipe), \
+             mock.patch.object(peer_steward, "_notice_round", side_effect=round_), \
+             mock.patch.object(peer_steward.time, "monotonic", side_effect=lambda: now[0]):
+            peer_steward._runner_notice_loop(self.tmp_root, 0)
+        waits = [after - before for before, after in zip(sent, sent[1:])]
+        self.assertGreater(max(waits), 10, "it grows while nothing changes")
+        self.assertLess(max(waits), 15)
+
+    def test_a_notice_goes_soon_after_its_seat_went_on_to_a_session_that_runs_here(self):
+        import dispatch_recipient_inbox as inbox
+        self._notice_for("A", "seat-goes-on")
+        with self.transport("B") as native, self._notice_loop() as (_wake, rounds):
+            deadline = time.monotonic() + 20
+            while len(rounds) < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            native.assert_not_called()   # the next round for everything is three seconds away
+            SessionNoticeIntegrationCorrectionTest.edge(self, "claude", "A", "B")
+            inbox.bump_edge_generation(self.tmp_root)
+            moved = time.monotonic()
+            while not native.call_count and time.monotonic() - moved < 10:
+                time.sleep(0.01)
+            self.assertEqual(native.call_count, 1)
+            self.assertLess(time.monotonic() - moved, 2.0)
+
+    def _month_old(self, duty_id, **changes):
+        duty = self.store.get(duty_id)
+        duty.update(accepted_at=duty["accepted_at"] - 31 * 86400, **changes)
+        self.store._write_record(self.store._record_path(duty_id), duty)
+
+    def test_a_month_old_notice_goes_to_a_session_that_is_open_again(self):
+        import peer_steward_native
+        duty_id = self._notice_for("terminal-A", "opened-again")
+        self._month_old(duty_id)
+        # The record of its earlier end is still there, with the same session id.
+        with self.transport("terminal-A") as native, \
+             mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"):
+            peer_steward._notice_round(self.store, {"runner_incarnation": "fixture"})
+        self.assertEqual(native.call_count, 1)
+        self.assertNotEqual(self.store.get(duty_id)["state"], "complete")
+
+    def test_a_session_opened_again_between_two_month_old_notices_keeps_the_second(self):
+        import peer_steward_native
+        ids = {self._notice_for("gone-Z", key) for key in ("one", "two")}
+        for duty_id in ids:
+            self._month_old(duty_id)
+        update = self.store.update
+
+        def opened_again_at_the_first_close(duty_id, **changes):
+            if changes.get("state") == "complete":
+                native.host.attach("claude", "gone-Z")
+            return update(duty_id, **changes)
+
+        with self.transport("terminal-A") as native, \
+             mock.patch.object(self.store, "update", side_effect=opened_again_at_the_first_close), \
+             mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"):
+            peer_steward._notice_round(self.store, {"runner_incarnation": "fixture"})
+        self.assertEqual(native.call_count, 1, "the second one goes to the window that is open again")
+        closed = {duty_id for duty_id in ids if self.store.get(duty_id)["state"] == "complete"}
+        self.assertEqual(len(closed), 1)
+
+    def test_a_seat_that_goes_on_meanwhile_keeps_its_month_old_notices(self):
+        import peer_steward_native
+        edge = functools.partial(SessionNoticeIntegrationCorrectionTest.edge, self, "claude")
+        for goes_on, closed in (("after the first close", 1), ("while the first is looked at", 0)):
+            with self.subTest(goes_on), self.transport("terminal-A") as native:
+                gone, onward = "gone-%d" % closed, "onward-%d" % closed
+                native.host.attach("claude", onward)
+                ids = {self._notice_for(gone, "%s-%d" % (gone, number)) for number in range(2)}
+                for duty_id in ids:
+                    self._month_old(duty_id)
+                update, looks = self.store.update, []
+
+                def closing(duty_id, **changes):
+                    done = update(duty_id, **changes)
+                    if closed and changes.get("state") == "complete" and len(looks) < 3:
+                        edge(gone, onward)
+                    return done
+
+                def ended(*_args, **_kwargs):
+                    looks.append(1)
+                    if not closed and len(looks) == 2:   # the pass has said so, and it is asked anew
+                        edge(gone, onward)
+                    return "ended"
+
+                selection = {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture",
+                             "last_group": None}
+                with mock.patch.object(self.store, "update", side_effect=closing), \
+                     mock.patch.object(peer_steward_native, "native_lifetime", side_effect=ended):
+                    peer_steward._notice_round(self.store, selection)
+                    self.assertEqual(sum(self.store.get(duty_id)["state"] == "complete" for duty_id in ids), closed)
+                    native.assert_not_called()
+                    peer_steward._notice_round(self.store, selection)
+                self.assertEqual(native.call_count, 1, "the others go to the session that took the seat on")
+
+    def test_a_round_closes_one_month_old_notice_and_the_next_rounds_the_others(self):
+        import peer_steward_native
+        ids = {self._notice_for("gone-Z", "old-%d" % number) for number in range(3)}
+        for duty_id in ids:
+            self._month_old(duty_id)
+        with self.transport("terminal-A"), \
+             mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"):
+            left = []
+            for _ in range(3):
+                left.append(len(peer_steward._notice_round(self.store, {"runner_incarnation": "fixture"})[1]))
+        self.assertEqual(left, [2, 1, 0])
+
+    def _waiting_in_a_codex_queue(self, notices):
+        for number in range(notices):   # in one transfer that still waits for its receipt
+            self.assertIsNotNone(_legacy_notice("codex", "sid-codex", key="waits-%d" % number, subject="notice",
+                                                text="waits", jobs=self.jobs_path))
+        for duty in self.store.list():
+            self.store.update(duty["id"], observation={"transfer_ref": "a" * 32, "phase": "waiting"})
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for patch in (mock.patch.object(peer_steward.peer_message, "_read_pending", return_value={
+                          "state": "queued", "receipt": "native-queue-accepted", "handed_over_at": 1.0}),
+                      mock.patch("codex_queue_dispatch.resolve_queue_socket", return_value="/fixture/queue.sock")):
+            stack.enter_context(patch)
+        return {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture", "last_group": None}
+
+    def test_no_queue_question_begins_when_the_runner_ends_while_the_local_record_is_read(self):
+        import codex_queue_delivery as queue
+        gone, reads = [], []
+
+        def prompted(*_args):
+            reads.append(1)
+            if len(reads) == 2:
+                gone.append(1)
+            return True
+
+        selection = dict(self._waiting_in_a_codex_queue(4), runner_gone=lambda: bool(gone))
+        with mock.patch.object(peer_steward, "_prompted_since", side_effect=prompted), \
+             mock.patch.object(peer_steward, "_codex_turn_in_progress", return_value=False) as turn, \
+             mock.patch.object(queue, "list_queue", return_value=[]) as asked:
+            peer_steward._notice_round(self.store, selection)
+        self.assertEqual((asked.call_count, turn.call_count, len(reads)), (1, 0, 2))
+
+    def test_a_queue_of_many_slow_pages_is_asked_for_a_second_in_all(self):
+        import codex_queue_delivery as queue
+
+        def page(_path, _method, _params, *, timeout, deadline=None, **_kwargs):
+            time.sleep(min(0.4, timeout))
+            return {"data": [], "nextCursor": "more"}
+
+        selection = self._waiting_in_a_codex_queue(1)
+        with mock.patch.object(peer_steward, "_prompted_since", return_value=True), \
+             mock.patch.object(queue, "_rpc", side_effect=page) as asked:
+            began = time.monotonic()
+            peer_steward._notice_round(self.store, selection)
+        self.assertLess(time.monotonic() - began, 2.0)
+        self.assertLessEqual(asked.call_count, 3)
+
+    def test_a_notice_whose_native_submission_is_not_settled_holds_back_no_other(self):
+        import dispatch_pending_delivery as pending
+        fenced, _duty = self.notice("run-notice", "submitted-before")
+        claim = pending.claim(self.tmp_root, "terminal-A", fenced["delivery_id"], claim_owner="another-courier",
+                              lease_seconds=30, require_generation_proof=False, jobs=self.jobs_path)
+        pending.prepare_submission_fence(
+            self.tmp_root, "terminal-A", fenced["delivery_id"], claim_owner="another-courier",
+            expected_identity=pending.submission_fence_identity(claim, "terminal-A"))
+        others = [self.notice("run-notice", "other-%d" % number)[0] for number in range(3)]
+        with self.transport("terminal-A") as native:
+            peer_steward._notice_round(self.store, {"runner_incarnation": "fixture"})
+        self.assertEqual(native.call_count, 1)
+        states = {record["delivery_id"]: pending.read(self.tmp_root, "terminal-A", record["delivery_id"])["state"]
+                  for record in (fenced, *others)}
+        self.assertEqual(states.pop(fenced["delivery_id"]), "claimed", "it is neither sent again nor let go")
+        self.assertEqual(set(states.values()), {"sent-ambiguous"})
+
+    def test_a_notice_already_claimed_is_sent_when_the_runner_ends(self):
+        import dispatch_recipient_receipt as receipts
+        for number in range(2):
+            self._notice_for("terminal-%s" % "AB"[number], "one-of-two-%d" % number)
+        gone, current = [], receipts.claimed_send_current
+
+        def claimed(*args, **kwargs):
+            gone.append(1)
+            return current(*args, **kwargs)
+
+        with self.transport("terminal-A") as native, \
+             mock.patch.object(receipts, "claimed_send_current", side_effect=claimed):
+            native.host.attach("claude", "terminal-B")
+            peer_steward._notice_round(self.store, {
+                "runner_incarnation": "fixture", "state_root": str(self.tmp_root.resolve()),
+                "last_group": None, "runner_gone": lambda: bool(gone)})
+        self.assertEqual(native.call_count, 1, "the one in hand, and no other")
+
+    def test_no_other_queue_question_begins_once_the_runner_ends_during_one(self):
+        import codex_queue_delivery as queue
+        self._waiting_in_a_codex_queue(4)
+        (self.store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME).touch()
+        asked = []
+
+        def list_queue(*_args, **_kwargs):
+            asked.append(time.monotonic())
+            if len(asked) == 1:
+                os.close(wake_fd)   # the runner ends while the queue is asked
+            return []
+
+        with mock.patch.object(peer_steward, "_prompted_since", return_value=True), \
+             mock.patch.object(peer_steward, "_codex_turn_in_progress", return_value=False) as turn, \
+             mock.patch.object(queue, "list_queue", side_effect=list_queue):
+            gate = threading.Event()
+            loop = peer_steward._runner_notice_loop
+            with mock.patch.object(peer_steward, "_runner_notice_loop",
+                                   side_effect=lambda *args: gate.wait(20) and loop(*args)):
+                process, wake_fd = peer_steward._start_notice_process(self.tmp_root)
+                gate.set()
+                process.wait()
+        self.assertEqual((len(asked), turn.call_count), (1, 0))
+
+    def test_new_notices_do_not_put_off_the_look_at_everything(self):
+        self._notice_for("gone-Z", "waiting")
+        with self.transport("terminal-A"), self._notice_loop() as (_wake, rounds):
+            until = time.monotonic() + 3.5
+            while time.monotonic() < until:
+                self._notice_for("gone-%.3f" % time.monotonic(), "one-of-many")
+                time.sleep(0.4)
+            everything = [at for at, why, _tried in rounds if why == "every"]
+        self.assertGreaterEqual(len(everything), 3, rounds)
+
+    def test_a_wake_takes_a_notice_whose_recipient_could_not_be_read_before(self):
+        import dispatch_seat_handover as handover
+        duty_id = self._notice_for("terminal-A", "unread-lineage")
+        selection = {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture",
+                     "last_group": None}
+        with self.transport("terminal-A") as native:
+            with mock.patch.object(handover, "record_recipient_binding", return_value=None):
+                tried, _open = peer_steward._notice_round(self.store, selection)
+            native.assert_not_called()
+            peer_steward._notice_round(self.store, selection, tried)
+            self.assertEqual((tried, native.call_count), ({duty_id}, 1))
+
+    def test_one_transfer_of_several_notices_is_offered_once_a_round(self):
+        duties = [self.notice("run-notice", "together-%d" % number)[1] for number in range(4)]
+        with self.transport("terminal-A") as native:
+            native.host.status = {**native.host.status, "state": "working"}
+            peer_steward._resume_session_notice_obligations(duties, self.store)
+            self.assertEqual(len({self.store.get(duty["id"])["observation"]["transfer_ref"]
+                                  for duty in duties}), 1)
+            with mock.patch.object(peer_steward, "_offer_to_window",
+                                   return_value=("not-idle-empty", "busy")) as offer:
+                peer_steward._notice_round(self.store, {"runner_incarnation": "fixture"})
+        self.assertEqual(offer.call_count, 1)
+
+    def test_no_other_transfer_begins_once_the_runner_ends_during_one(self):
+        for how in ("killed", "replaced"):
+            with self.subTest(runner=how), self.transport("terminal-A") as native:
+                native.host.status = {**native.host.status, "state": "working"}
+                for number in range(3):   # each one prepared by itself: three transfers to one window
+                    _record, duty = self.notice("run-notice", "%s-%d" % (how, number))
+                    peer_steward._resume_session_notice_obligations([duty], self.store)
+                (self.store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME).touch()
+                offering, let_go, offers = threading.Event(), threading.Event(), []
+
+                def offer(ref, *_args):
+                    offers.append(ref)
+                    offering.set()
+                    let_go.wait(20)
+                    return "not-idle-empty", "busy"
+
+                helpers = peer_steward._RunnerHelpers(SimpleNamespace(state_root=self.tmp_root, lock_fd=-1))
+                with mock.patch.object(peer_steward, "_offer_to_window", side_effect=offer):
+                    helpers.start("")
+                    self.assertTrue(offering.wait(20))
+                    process, wake_fd = helpers._notices
+                    if how == "killed":
+                        os.close(wake_fd)   # all that is left of a runner that died
+                        helpers._notices = None
+                        let_go.set()
+                        process.wait()
+                    else:
+                        stopping = threading.Thread(target=helpers.stop)
+                        stopping.start()
+                        time.sleep(0.2)
+                        self.assertTrue(stopping.is_alive(), "the one being offered is finished first")
+                        let_go.set()
+                        stopping.join(20)
+                self.assertEqual(len(offers), 1)
+                self.assertFalse(self.alive())
+
+    def test_a_round_goes_no_further_once_the_runner_is_gone(self):
+        self._notice_for("gone-Y", "first")
+        self._notice_for("gone-Z", "second")
+        gone = iter((False, False, False, True))   # two notices read, one group tried
+        selection = {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture",
+                     "last_group": None, "runner_gone": lambda: next(gone)}
+        with self.transport("terminal-A"), \
+             mock.patch.object(peer_steward, "_send_notice_group", return_value=False) as send:
+            peer_steward._notice_round(self.store, selection)
+        self.assertEqual(send.call_count, 1)
+
+    def test_a_month_old_notice_closes_on_its_recipients_end_unless_its_receipt_is_there(self):
+        import peer_steward_native
+        closed = ("complete", "recipient-session-ended-notice-preserved")
+        for state, end in (("unverified", closed), ("queued", closed),
+                           ("received", ("unknown", "received-notice-history-unbound"))):   # the receipt's own path
+            with self.subTest(transfer=state):
+                duty_id = self._notice_for("gone-" + state, "month-old-" + state)
+                self._month_old(duty_id, observation={"transfer_ref": "a" * 32, "phase": "waiting"})
+                with self.transport("terminal-A"), \
+                     mock.patch.object(peer_steward.peer_message, "_read_pending", return_value={"state": state}), \
+                     mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"):
+                    peer_steward._notice_round(self.store, {"runner_incarnation": "fixture"})
+                after = self.store.get(duty_id)
+                self.assertEqual((after["state"], after["observation"].get("reason")), end)
 
     def test_a_notice_accepted_during_a_round_is_not_counted_as_tried(self):
         _record, first = self.notice("run-notice", "before-the-round")
@@ -9679,7 +10089,23 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(tried, {first["id"]}, "the next look sees the other one as new")
         self.assertEqual({duty["id"] for duty in still_open}, {first["id"], made[0]["id"]})
 
-    def test_a_notice_is_sent_once_while_both_threads_run_and_a_replacement_starts(self):
+    def test_a_session_not_proven_ended_is_not_asked_about_again_every_round(self):
+        import peer_steward_native
+        duty_id = self._notice_for("gone-Z", "month-old")
+        self._month_old(duty_id)
+        selection = {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture",
+                     "last_group": None}
+        with self.transport("terminal-A"), \
+             mock.patch.object(peer_steward_native, "native_lifetime", return_value="unknown") as lifetime:
+            for _ in range(3):
+                peer_steward._notice_round(self.store, selection)
+            self.assertEqual(lifetime.call_count, 1)
+            lifetime.return_value = "ended"
+            selection["not_ended"] = dict.fromkeys(selection["not_ended"], 0.0)   # its ten minutes are over
+            peer_steward._notice_round(self.store, selection)
+        self.assertEqual(self.store.get(duty_id)["state"], "complete")
+
+    def test_a_notice_is_sent_once_while_the_helpers_run_and_a_replacement_starts(self):
         import dispatch_pending_delivery as pending
         record, duty = self.notice("run-notice", "sent-once")
         sending, replaced = threading.Event(), []
@@ -9695,7 +10121,7 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
             before_exec()
             replaced.append((self.alive(), native.call_count,
                              self.store.get(duty["id"])["observation"].get("transfer_ref")))
-            return False   # the exec failed: this runner goes on with new threads
+            return False   # the exec failed: this runner goes on with new helpers
 
         with self.transport("terminal-A") as native, \
              mock.patch.object(peer_steward, "RUNNER_NOTICE_LOOK_S", 0.01):
@@ -9705,7 +10131,7 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
             self.assertEqual(native.call_count, 1, "one transfer, however often it is looked at")
         self.assertEqual(len(replaced), 5)
         self.assertEqual({(frozenset(alive), sent) for alive, sent, _ref in replaced}, {(frozenset(), 1)},
-                         "the send is finished and no thread is left when the replacement starts")
+                         "the send is finished and no helper is left when the replacement starts")
         self.assertEqual(len({ref for _alive, _sent, ref in replaced}), 1)
         self.assertTrue(replaced[0][2])
         self.assertGreater(len(tried), 1)

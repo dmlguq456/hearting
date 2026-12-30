@@ -1164,6 +1164,30 @@ def session_activity(session_id):
     return None
 
 
+def session_absent(session_id):
+    """Whether OpenCode's database was read and holds no such session (False when unread)."""
+    import contextlib
+    if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
+        return False
+    read = False
+    try:
+        with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % _db(), uri=True,
+                                                timeout=0.2)) as con:
+            for table in ("session_v2", "session"):
+                try:
+                    row = con.execute("SELECT 1 FROM %s WHERE id = ?" % table, (session_id,)).fetchone()
+                except sqlite3.OperationalError as exc:
+                    if "no such table" in str(exc):
+                        continue
+                    return False
+                if row:
+                    return False
+                read = True
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+    return read
+
+
 def _keeper_key(sess):
     """Prefer an exact TUI selection, then earliest process start and lowest PID."""
     kind = getattr(sess, "_opencode_bind_kind", None)

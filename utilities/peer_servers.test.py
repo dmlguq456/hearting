@@ -153,11 +153,12 @@ elif argv[0] == "look":     # one look of the runner at that work; then what its
             with contextlib.redirect_stdout(io.StringIO()):
                 steward._resume_registered_obligation(duty, store)
     main, began = len(peer_servers._NOTICES), time.monotonic()
-    steward._notice_round(store, {"runner_incarnation": "1:1:1"})
+    steward._notice_round(store, {"runner_incarnation": "1:1:1",         # ("--ending": the runner ends at the first call)
+                                  "runner_gone": lambda: "--ending" in argv and len(peer_servers._NOTICES) > main})
     said = {"here": here, "main": main, "seconds": time.monotonic() - began}
     for child in peer_servers._NOTICES:
         child.wait(60)
-    for attempt in [one for one in argv[1:] if one != "--settling"]:
+    for attempt in [one for one in argv[1:] if not one.startswith("--")]:
         row = join.current_attempt_row(jobs, attempt)
         record = join.pending_delivery.read(jobs.parent, row.metadata["parent_sid"], row.metadata.get("delivery_id") or "delivery-none") or {}
         said[attempt] = [record.get("state"), record.get("acked_by"), store.get(peer_obligations.stable_duty_id("registered-batch", {
@@ -628,6 +629,16 @@ class FollowWindowTest(_Servers):
                 self.assertIn("attempt_id=att-two status=done", self.take("node-c", who)[0]["text"])
                 self.look("att-one", "att-two")
                 self.assertEqual(self.take("node-c", who), [])
+
+    def test_a_runner_that_ends_starts_no_other_call(self):
+        for attempt in ("att-one", "att-two"):
+            self.work(attempt, "done")
+        self.move()
+        said = self.look("att-one", "att-two", "--ending")
+        self.assertEqual(sorted(said[one][0] for one in ("att-one", "att-two")), ["acked", "pending"])
+        self.assertEqual(len(self.take("node-c", "claude:" + ALICE)), 1)
+        self.look("att-one", "att-two")                         # the next runner's
+        self.assertEqual(len(self.take("node-c", "claude:" + ALICE)), 1)
 
     def test_it_waits_while_that_server_is_away(self):
         self.work("att-one", "done")

@@ -157,6 +157,23 @@ def native_lifetime(harness, session_id, *, pid=None, pid_start=None, pid_namesp
         return "unknown"
 
 
+def native_gone(harness, session_id, *, observation=None):
+    """Whether a session whose end cannot be told is gone from this server: no process holds it
+    under a complete reading and its conversation is not here under any name.
+
+    A harness removes old transcripts itself, and with one goes the proof that its session
+    ended, so what waits for that session would stay open for good. The caller decides how old
+    that must be (``peer_obligations.undeliverable_due``).
+    """
+    observation = end_observation() if observation is None else observation
+    try:
+        # The complete reading first: a session somebody holds needs no second look.
+        return (observation is not None and observation.gone(harness, session_id)
+                and native_lifetime(harness, session_id, observation=observation) == "unknown")
+    except Exception:
+        return False
+
+
 def _turn_stopped(sid, turn_id):
     """Whether this Codex conversation says that somebody stopped the turn; a service that went down says nothing.
     It raises when it cannot be read: that is no word that nobody did."""
@@ -655,6 +672,20 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
             if ref and out == "delivery-peer-" + ref:
                 store.forget_transfer(duty["id"], ref)
     return out is False
+
+
+def settle_queued_notice(root, storage, record, sid) -> None:
+    """Close a notice the completion courier put into a Codex window's own queue, once that conversation holds it.
+    It went under its own delivery id, as the notice's text and its marker line."""
+    import codex_queue_delivery
+    from codex_queue_dispatch import resolve_queue_socket
+    from dispatch_recipient_receipt import MARKER_LINE_RE, SOURCE_BY_HARNESS, receipt_marker, settle_native_receipt
+    marker = receipt_marker(record, storage)
+    texts = codex_queue_delivery.received_texts(resolve_queue_socket(), sid, record["delivery_id"], labelled=True)
+    settle_native_receipt(root, storage, "codex", sid, record, {
+        "harness": "codex", "session_id": sid, "source": SOURCE_BY_HARNESS["codex"],
+        "bindings": MARKER_LINE_RE.findall(marker) if any(marker in text.split("\n") for text in texts) else [],
+    }, acked_by=f"native-receipt:codex:{sid}")
 
 
 def settle_received(jobs, attempt) -> None:
