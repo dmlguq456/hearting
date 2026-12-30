@@ -996,6 +996,20 @@ class CorrectOwnerRouteTest(unittest.TestCase):
         start.assert_called_once()
         self.assertEqual(len(UC.entries(self.jobs, ROUTE_ID)), 1)
 
+    def test_a_route_whose_work_folder_was_removed_says_so_and_starts_nothing(self):
+        gone = str(self.root / "repo-wt" / "gone")
+        result, start = self.call(route={**self.route, "cwd": gone})
+        code, receipt = result
+        self.assertEqual((code, receipt["state"], receipt["reason"]), (69, "not-admitted", f"worktree-missing:{gone}"))
+        start.assert_not_called()
+        # A text whose turn already ran still answers with that turn, folder or no folder.
+        entry = UC.entries(self.jobs, ROUTE_ID)[0]
+        ran = UC.attempt_id_for(ROUTE_ID, UC.OWNER, entry["id"])
+        self.rows[ran] = ("done", owner(ran, continues_attempt_id=FIRST, failure_class="pass"))
+        (code, receipt), start = self.call(route={**self.route, "cwd": gone})
+        self.assertEqual((code, receipt["state"]), (0, "already-asked"))
+        start.assert_not_called()
+
     def test_the_same_text_after_its_turn_ran_starts_nothing(self):
         self.call()
         entry = UC.entries(self.jobs, ROUTE_ID)[0]

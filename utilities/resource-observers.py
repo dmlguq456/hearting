@@ -159,6 +159,14 @@ def watch_resource(registry, run_id, *, sleep=time.sleep):
     return 0
 
 
+def run_directories(root, skip=()):
+    """The run directories on the shared run root, without those named in `skip`."""
+    for directory in root.iterdir():
+        if (directory.name not in skip and not directory.name.startswith('.') and not directory.is_symlink()
+                and directory.is_dir() and (directory / 'meta.json').is_file()):
+            yield directory
+
+
 def reconcile():
     results = []
     compute = load_tool('compute-hosts')
@@ -166,13 +174,8 @@ def reconcile():
         config = compute.load_config()
         compute._refuse_namespace_self(config, 'resource-observers')
         root = config['run_root']
-        entries = root.iterdir() if root.is_dir() else []
         now = time.time()
-        for directory in entries:
-            if directory.name.startswith('.') or directory.is_symlink() or not directory.is_dir():
-                continue
-            if not (directory / 'meta.json').is_file():
-                continue
+        for directory in run_directories(root) if root.is_dir() else ():
             try:
                 ended = (directory / 'exit_code').stat().st_mtime
             except OSError:
