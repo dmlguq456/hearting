@@ -1410,10 +1410,54 @@ class PersonalExampleAtUseTest(LegacyExamplesFixture):
         self.assertEqual(opened.returncode, 0, opened.stderr)
         self.assertIn(self.BODY, opened.stdout)
         self.assertLessEqual(len(new[new.index("# Memory candidates"):].rstrip().encode()), 600)
+        reach_measure = self.reach_measure()
+        counted = {}
+        for label, block, cmd in (("before", old, f"mem show {shlex.quote(rid)}"), ("after", new, command)):
+            transcript = self.iso.root / (label + ".jsonl")
+            rows = [
+                {"type": "user", "timestamp": "1", "message": {"content": prompt}},
+                {"type": "attachment", "timestamp": "2", "attachment": {
+                    "type": "hook_additional_context", "hookEvent": "UserPromptSubmit", "content": block}},
+                {"type": "assistant", "timestamp": "3", "message": {"content": [
+                    {"type": "tool_use", "input": {"command": cmd}}]}},
+            ]
+            transcript.write_text("".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+                                          for row in rows))
+            session = reach_measure.scan_session(transcript)
+            counts = reach_measure.count_candidates({"synthetic": {"session": session}})
+            self.assertEqual((1, 2, 1), (counts["injections"], counts["lines"], counts["lines_opened_same_turn"]))
+            counted[label] = session[2][0]["cands"]
+        self.assertEqual(counted["before"], counted["after"])
+        print("synthetic-counted:", counted["after"])
         for prompt in ("색깔과 화면의 배치를 바꿔 줘", "<cross-session-message from=\"peer\">재고 주문 시점</cross-session-message>"):
             self.assertEqual(hook(oldhome, "old-" + prompt, prompt), hook(env["AGENT_HOME"], "new-" + prompt, prompt))
 
+    def reach_measure(self):
+        measure = str(ROOT / "tools" / "memory" / "measure")
+        if measure not in sys.path:
+            sys.path.insert(0, measure)
+        import reach_measure
+        return reach_measure
+
+    def test_long_korean_ids_keep_both_lines_with_the_id_written_once(self):
+        """Writing the id twice pushed this case line out of 600 bytes (521 -> 534 -> one line)."""
+        import mem_base
+        ordinary = "decision_decision-" + "가" * 35 + "_abcdef"
+        rid = "personal-example_personal-example-" + "나" * 31 + "_abcdef"
+        rows = [(ordinary, "durable", "decision", "다" * 30), (rid, "durable", "personal-example", "라" * 30)]
+        text, shown = mem_base._render_candidate_block(rows)
+        self.assertEqual(2, shown, text)
+        self.assertLessEqual(len(text.encode()), 600)
+        line = text.splitlines()[-1]
+        self.assertEqual(1, line.count(rid))
+        head = f"- [durable/personal-example] `mem show {shlex.quote(rid)}`: 라"
+        self.assertTrue(line.startswith(head), line)
+        self.assertEqual(("durable", "personal-example", rid), self.reach_measure().candidate_of(line)[:3])
+        twice = head.replace("] `", f"] {rid}: `").replace("`: ", "` ")
+        self.assertGreater(len((text[:text.index(line)] + twice).encode()), 600)
+
     def test_example_lookup_uses_the_probe_deadline(self):
+        self.seed("Synthetic note about the stock delivery.", "--headline", "Stock delivery note")
         self.case()
         code = '''import sys
 sys.path.insert(0, sys.argv[1])
@@ -1433,12 +1477,62 @@ def slow(*args, **kwargs):
     assert kwargs["deadline"] == 100.05
     now[0] = 100.06
     return ("fake", "durable", "personal-example", "Stock reorder point")
+now[0] = 100.0
 with patch.object(mem, "personal_examples", side_effect=slow):
-    assert mem.candidates("stock reorder point", typed=True, project=mem.project_key(), deadline=100.05) == []
+    shown = mem.candidates("stock delivery note", typed=True, session_id="late-case",
+                           project=mem.project_key(), deadline=100.05)
+assert [row[3] for row in shown] == ["Stock delivery note"], shown
 '''
         result = self.iso.run([sys.executable, "-c", code, str(ROOT / "tools/memory")], cwd=self.proj)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("# Memory candidates", result.stdout)
+        self.assertIn("Stock delivery note", result.stdout)
+        self.assertNotIn("personal-example", result.stdout)
+
+    def test_locked_native_identity_cannot_spend_the_example_deadline(self):
+        self.case()
+        home = self.iso.root / "codex-state"
+        home.mkdir()
+        db = sqlite3.connect(home / "state_1.sqlite")
+        try:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)")
+            db.execute("INSERT INTO threads VALUES ('synthetic-root')")
+            db.commit()
+            db.execute("BEGIN EXCLUSIVE")
+            code = '''import sys, time, sqlite3
+sys.path.insert(0, sys.argv[1])
+import mem
+from unittest.mock import patch
+identity = mem._session_identity()
+assert "codex" in identity.session_ids()
+waits, real = [], sqlite3.connect
+def connect(target, *args, **kwargs):
+    if "state_1.sqlite" in str(target):
+        waits.append(kwargs["timeout"])
+    return real(target, *args, **kwargs)
+with patch.object(identity.sqlite3, "connect", side_effect=connect):
+    start = time.monotonic()
+    result = mem.personal_examples("stock reorder point", (), project="synthetic", _lead=True,
+                                   deadline=start + 0.05)
+    elapsed = time.monotonic() - start
+    assert result == "", result
+    assert elapsed < 0.4, elapsed
+    assert len(waits) == 1 and 0 < waits[0] <= 0.05, waits
+    # A longer allowance, or none, keeps the lookup's own half second; unreadable stays worker scope.
+    assert mem._example_worker_reader(time.monotonic() + 30) is True
+    assert mem._example_worker_reader() is True
+    assert waits[1:] == [0.5, 0.5], waits
+    # A spent deadline reads nothing and grants no scope.
+    assert mem._example_worker_reader(time.monotonic() - 1) is None
+    assert len(waits) == 3, waits
+print("locked identity elapsed seconds:", round(elapsed, 3))
+'''
+            result = self.iso.run([sys.executable, "-c", code, str(ROOT / "tools/memory")], cwd=self.proj,
+                                  extra={"CODEX_HOME": str(home), "CODEX_THREAD_ID": "synthetic-root"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            print(result.stdout.strip())
+        finally:
+            db.close()
 
     def test_labels_and_shapes_already_stored_show_without_a_label(self):
         shapes = (("field:재고-관리", "화분 재고 주문 시점 배송 지연"),

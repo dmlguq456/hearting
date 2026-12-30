@@ -3231,8 +3231,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     if typed and not sent and query and (deadline is None or _probe_clock() < deadline):
         case = personal_examples(query, (), project=project, _lead=True, deadline=deadline) or None
         if deadline is not None and _probe_clock() >= deadline:
-            _print_prompt_text(correction, hook)
-            return []
+            case = None  # a late example is left out; the ordinary lines read in time stay
 
     def lines_of(rows):  # the example takes the last place; the first ordinary line keeps its own
         lines, left_out = reach.prompt_lines([row for row in rows if row != case], unfit)
@@ -3720,7 +3719,7 @@ def _example_words(text, labels):
     return list(words)
 
 
-def _example_worker_reader():
+def _example_worker_reader(deadline=None):
     """Only a known native root or a session without a native ID receives main scope."""
     if not _exchange_main_session():
         return True
@@ -3729,7 +3728,10 @@ def _example_worker_reader():
         if identity is None:
             return True
         for harness, (native_id, _source) in identity.session_ids().items():
-            if identity.known_sub_session_root(harness, native_id) != native_id:
+            left = None if deadline is None else deadline - _probe_clock()
+            if left is not None and left <= 0:
+                return None
+            if identity.known_sub_session_root(harness, native_id, timeout=left) != native_id:
                 return True
         return False
     except Exception:
@@ -3803,7 +3805,9 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
               if t.casefold().startswith(("field:", "unit:"))]
     terms = None if query is None else _example_words(
         query[:CANDIDATE_MAX_QUERY_CHARS], labels)[:CANDIDATE_MAX_FTS_TERMS]
-    worker = _example_worker_reader()
+    worker = _example_worker_reader(deadline)
+    if worker is None:
+        return ""
     if worker:
         reader = "worker"
     if terms is not None and len(terms) < 2:
