@@ -34,6 +34,7 @@ def _suite(name):
 
 one = _suite("one_owner_question_1224")
 import session_notice  # noqa: E402
+from peer_steward_native import received_by_a_holder  # noqa: E402
 REAL_NOTIFY = session_notice.notify                       # before any test stands in for it
 REAL_PROBE = one.observation._session_liveness_probe      # who is there by the processes, before any test stands in for it
 steward, pm, handover, waits, peer_request = one.steward, one.pm, one.handover, one.waits, one.peer_request
@@ -1272,21 +1273,21 @@ class RunEnd(Parented):
                 self.ended(boss)                    # it said it ended, unread: the session's own again
                 self.assertEqual(self.binding(record), (self.harness, A))
 
-    def given_to_the_starter(self, name, *, answered=True, **options):
-        """``A`` is open and its own carrier puts its run's end into its conversation; nothing settles it yet.
+    def given_to_the_starter(self, name, *, answered=True, who=A, **options):
+        """``A``, or ``who`` has its job, is open and its own carrier puts the run's end into its conversation; nothing settles it yet.
         ``answered``: its model went on from there, not to the usage limit."""
         pm, record = jobs.peer_message, self.run_end(name, **options)
         if self.harness == "opencode":
-            self.shown(A, self.plugin(A), died=not answered)
+            self.shown(who, self.plugin(who), died=not answered)
             return record
         self.runner_tells()
         (row,) = [row for row in self.transfers() if name in pm.pasted_text(row)]
         if self.harness == "claude":                    # pasted into its window, and nothing confirmed the paste
             pm._save_pending(dict(row, state="unverified", receipt="pty-write-unconfirmed"))
-            self.shown(A, pm.pasted_text(row), died=not answered)
+            self.shown(who, pm.pasted_text(row), died=not answered)
         else:                                           # put into its queue, as the courier's add does
             self._app_server(None, "thread/queue/add", {
-                "threadId": A, "clientUserMessageId": "delivery-peer-" + row["ref"],
+                "threadId": who, "clientUserMessageId": "delivery-peer-" + row["ref"],
                 "input": [{"type": "text", "text": pm.pasted_text(row, strict=True)}]})
         return record
 
@@ -1324,6 +1325,80 @@ class RunEnd(Parented):
                 self.ended(A, *({S, jobs.X, jobs.Y} - {boss}))
                 self.lease_ends()
                 self.assertIn(name, self.next(boss))
+
+    def left_going(self, name):
+        """The lineage of a run that a finished job of ``A`` left going."""
+        doc, _path = self.route(name)
+        self.row("att-" + name, "rt-" + name, doc=doc)
+        return {"kind": "attempt-parent", "attempt_id": "att-" + name, "harness": self.harness, "session_id": A}
+
+    def fresh_seats(self):
+        """A seat goes on once: each case starts from its own."""
+        self.doCleanups()
+        self.setUp()
+        self.over.clear()
+
+    def seat_goes(self, old, new):
+        self.assertIsNotNone(jobs.handover.record_retire_handover(
+            old, self.sessions[old], new, self.sessions[new], jobs=self.jobs,
+            successor_seat=one.tidy.Seat("pane", "seat-of-" + new)))
+        self.forget()
+
+    def test_one_the_last_window_read_is_not_given_to_the_one_that_took_its_seat(self):
+        """It closed before anything settled what it had read. The seat may have gone on more than once since."""
+        for first in ("hook", "runner"):
+            for onward in ((S,), (jobs.X,), (jobs.Y,), (jobs.X, S)):
+                with self.subTest(first=first, onward=[self.sessions[sid] for sid in onward]):
+                    self.fresh_seats()
+                    name = "read-%s-%s" % (first, "-".join(onward))
+                    record = self.given_to_the_starter(name, lineage=self.left_going(name))
+                    if self.harness == "codex":
+                        self.codex_reads(A)
+                    for old, new in zip((A, *onward), onward):
+                        self.seat_goes(old, new)
+                        self.gone(old)
+                    self.lease_ends()
+                    self.assertEqual(self.binding(record), (self.sessions[onward[-1]], onward[-1]))
+                    if first == "runner":
+                        self.runner_tells()
+                    self.assertNotIn(name, self.next(onward[-1]))
+                    self.runner_tells()
+                    self.assertEqual([row[:2] for row in self.told() if name in row[2] and row[1] != A], [])
+                    self.assertEqual(self.state(record), "acked")
+
+    def test_nor_one_a_window_read_that_was_handed_the_job_and_no_seat(self):
+        """The window that had the job last took it by ``assign``: the starter's seat never went there."""
+        for to in (S2, jobs.X, jobs.Y):
+            with self.subTest(to=self.sessions[to]):
+                self.fresh_seats()
+                name = "handed-" + self.sessions[to]
+                lineage = self.left_going(name)
+                self.assertEqual(self.hand(S, "rt-" + name)[0], 0)
+                record = self.given_to_the_starter(name, who=S, lineage=lineage)
+                if self.harness == "codex":
+                    self.codex_reads(S)
+                self.seat_goes(S, to)
+                self.gone(S)
+                self.lease_ends()
+                self.assertEqual(self.binding(record), (self.sessions[to], to))
+                self.runner_tells()
+                self.assertNotIn(name, self.next(to))
+                self.assertEqual([row[:2] for row in self.told() if name in row[2] and row[1] == to], [])
+                self.assertTrue(received_by_a_holder(self.jobs.parent, A, self.stored(record), self.jobs))
+                self.assertEqual(self.state(record), "acked")
+
+    def test_one_the_last_window_never_answered_goes_on_with_its_seat(self):
+        if self.harness != "opencode":
+            return      # as for a supervisor: Codex's history is the receipt, and a Claude notice's own words count as one
+        for to in (S, jobs.X, jobs.Y):
+            with self.subTest(to=self.sessions[to]):
+                self.fresh_seats()
+                name = "limit-" + self.sessions[to]
+                self.given_to_the_starter(name, answered=False, lineage=self.left_going(name))
+                self.seat_goes(A, to)
+                self.gone(A)
+                self.lease_ends()
+                self.assertIn(name, self.next(to))
 
     def test_a_job_handed_on_twice_takes_its_unread_runs_end_along(self):
         """The session that had the job in between was handed the notice and did not read it: it is no supervisor."""
@@ -1406,6 +1481,7 @@ class CodexRunEndTest(RunEnd, unittest.TestCase):
         self.gone(A)
         self.lease_ends()
         self.assertIn("late is over", self.next(S))
+        self.assertEqual(self.queue.get(A, []), [], "opened again it reads nothing twice")
 
     def test_the_courier_of_another_window_leaves_it_to_the_runner_which_says_whose_it_was(self):
         boss = next(sid for sid in (S, jobs.X, jobs.Y) if self.sessions[sid] == "codex")
