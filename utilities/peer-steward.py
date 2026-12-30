@@ -4575,23 +4575,37 @@ def session_reopened(harness, sid):
                 _goes_on_reopened(watch_id, _read_json(paths.arm) or {}, receipt)
 
 
-def hand_over_role(predecessor, successor, seat):
+def supervision_scope(predecessor):
+    """What a handoff of this session moves, named before any of it moves: what the still-open session
+    takes up afterwards is its own, however often the move is run again."""
+    import dispatch_seat_handover as handover
+    old = (predecessor["harness"], predecessor["session_id"])
+    return {"targets": [list(peer_message._named_target(role.get("generation"), entry))
+                        for role in handover.resolved_steward_relations(*old, strict=True)
+                        for entry in role.get("targets") or ()],
+            "watches": [reference["watch_id"] for reference in handover.resolved_watch_references(*old, strict=True)]}
+
+
+def hand_over_role(predecessor, successor, seat, scope):
     """An accepted handoff carries the predecessor's supervision: its role, and its open watches
     whether or not it holds one.
 
     Each watch ends here only once the successor's own stands, so it is always on one side; a failure
     raises and the acceptance runs this again. A result the predecessor has not read yet goes to the
-    successor too, once: its own copy is acknowledged unread."""
+    successor too, once: its own copy is acknowledged unread. Only what ``scope``
+    (`supervision_scope`) names moves."""
     import dispatch_seat_handover as handover
     old = (predecessor["harness"], predecessor["session_id"])
     heir = {"harness": successor["harness"], "sid": successor["session_id"]}
-    peer_message.hand_over_steward(*old, heir["harness"], heir["sid"], seat=seat)
+    peer_message.hand_over_steward(*old, heir["harness"], heir["sid"], seat=seat, only=scope)
     for reference in handover.resolved_watch_references(*old, strict=True):
         watch_id, agent = reference["watch_id"], reference.get("agent") or {}
         paths = _watch_paths(watch_id)
         arm = _read_json(paths.arm)
         if not isinstance(arm, dict):
             continue  # under another state root, which this seat's close leaves alone too
+        if watch_id not in scope["watches"] and arm.get("followed_from") not in scope["watches"]:
+            continue  # armed since the move was named
         carried = None
         if ((agent.get("harness"), agent.get("session_id")) != (heir["harness"], heir["sid"])
                 and not any(_watch_ending(paths, reason) for reason in (_TARGET_RELEASED, "steward-replaced"))):
@@ -4605,7 +4619,7 @@ def hand_over_role(predecessor, successor, seat):
             peer_message.settle_watch_transfers(watch_id, *old)
         if carried:  # one not attached now is attached by the runner's next pass
             _spawn_watch_observer(carried, _read_json(_watch_paths(carried).arm))
-    peer_message.release_closed_session(*old, reason="handed-over", settle_watch=functools.partial(
+    peer_message.release_closed_session(*old, reason="handed-over", only=scope, settle_watch=functools.partial(
         settle_steward_exited_watch, reason=_TARGET_RELEASED))
 
 

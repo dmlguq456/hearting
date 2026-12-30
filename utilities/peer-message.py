@@ -7931,13 +7931,19 @@ def _record_validated_receiver_notice(trailer, recipient, project, summary, refs
     return _record(args, exact_receiver_evidence=proof)
 
 
-def _release_role_relations(harness, session_id, *, seat=None):
+def _named_target(generation, entry):
+    """How a handoff names one target of a role: by when it was chosen, which a follow of the target keeps."""
+    return (generation, entry.get("ts"))
+
+
+def _release_role_relations(harness, session_id, *, seat=None, named=None):
     """Revoke the role generations ``session_id`` holds; return ``(selected, fresh)``.
 
     ``selected`` counts the relations chosen for release (already-released ones are
     idempotent), ``fresh`` counts those this call actually revoked. Only the holder lets
     a role go: one already handed to a successor (origin is this session, holder is not)
     stays. A relation without a seat key is skipped. Failures raise ``RuntimeError``.
+    ``named`` (a handoff's ``_named_target`` set): a relation with a target outside it stays.
     """
     import dispatch_seat_handover as handover
     import session_tidy as tidy
@@ -7979,7 +7985,9 @@ def _release_role_relations(harness, session_id, *, seat=None):
                         if (row.get("holder") or {}).get("harness") == harness
                         and (row.get("holder") or {}).get("sid") == session_id}
             selected = [relation for relation in selected
-                        if handover._role_identity(relation) in held_now]
+                        if handover._role_identity(relation) in held_now
+                        and (named is None or all(_named_target(relation["generation"], entry) in named
+                                                  for entry in relation.get("targets") or ()))]
             relations_by_seat[key] = selected
             for relation in selected:
                 if not handover.record_steward_release(
@@ -8002,21 +8010,30 @@ def open_roles_of(harness, session_id):
             if me in (row.get("origin"), row.get("holder"))]
 
 
-def hand_over_steward(harness, session_id, successor_harness, successor_id, *, seat=None):
+def hand_over_steward(harness, session_id, successor_harness, successor_id, *, seat=None, only=None):
     """Carry the roles this session holds into its handoff successor's own marker.
 
     The predecessor closes, so its place moves: this is no new grant and asks the repository census
     for none. Targets keep their evidence and times; the two sessions of the handoff are no targets
     of it. The caller lets the predecessor's roles go afterwards (`release_closed_session`), so a crash
     in between loses none and a rerun finishes it. False when there is no role to carry; a role that
-    cannot be read raises, it is not "none"."""
+    cannot be read raises, it is not "none".
+
+    ``only`` (`peer-steward.supervision_scope`) names the targets to carry: one the predecessor has
+    taken up since stays in its own marker, alone."""
     import dispatch_seat_handover as handover
     import session_tidy as tidy
+    named = None if only is None else {tuple(target) for target in only["targets"]}
     with contextlib.ExitStack() as locks:
         if seat is not None:  # the order every role writer takes: seat, then grant
             locks.enter_context(tidy.seat_lock(seat.key, wait=10.0))
         locks.enter_context(_steward_grant_lock())
         held = handover.resolved_steward_relations(harness, session_id, strict=True)
+        if named is not None:
+            held = [dict(role, targets=[entry for entry in role.get("targets") or ()
+                                        if _named_target(role.get("generation"), entry) in named])
+                    for role in held]
+            held = [role for role in held if role["targets"]]
         if not held:
             return False
         if not _check_on(successor_harness, successor_id):
@@ -8049,7 +8066,20 @@ def hand_over_steward(harness, session_id, successor_harness, successor_id, *, s
         tmp.write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
         # destructive-ok: reason=atomic publish of the successor's steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
         os.replace(tmp, path)
-        if not all(role.get("seat_key") for role in held):
+        since = {}
+        if named is not None:
+            old_path = steward_marker_path(harness, session_id)
+            old = tidy.read_json(old_path)
+            if isinstance(old, dict):
+                was = kept_targets(old)
+                generation = handover.steward_marker_generation(old)
+                since = {key: entry for key, entry in was.items() if _named_target(generation, entry) not in named}
+                if since and len(since) < len(was):
+                    old_tmp = old_path.with_name(old_path.name + ".tmp")
+                    old_tmp.write_text(json.dumps(dict(old, targets=since), ensure_ascii=False), encoding="utf-8")
+                    # destructive-ok: reason=targets carried to the successor's marker just above; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+                    os.replace(old_tmp, old_path)
+        if not since and not all(role.get("seat_key") for role in held):
             # A role on a marker without a seat has no ledger to record its release: the marker is all of it.
             # destructive-ok: reason=role carried to the successor's marker just above; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
             steward_marker_path(harness, session_id).unlink(missing_ok=True)
@@ -8311,7 +8341,7 @@ def steward_session_end_proof(harness, session_id, *, observation=None):
         return "unknown"
 
 
-def release_closed_session(harness, session_id, *, reason, settle_watch=None):
+def release_closed_session(harness, session_id, *, reason, settle_watch=None, only=None):
     """Settle a closed holder; natural exit retains resumable role history.
 
     Explicit retire/clear let go of the roles it is the holder of,
@@ -8324,7 +8354,8 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
     retired by the steward-check runner (`_role_held` reads ``holder-changed``) and
     registered for the successor. A relation failure is reported as
     ``roles="unresolved"`` and the rest still runs. ``OSError`` propagates so the
-    caller can retry the whole (idempotent) routine."""
+    caller can retry the whole (idempotent) routine. ``only`` (a handoff's
+    `peer-steward.supervision_scope`): what the session holds beyond it is left alone."""
     import dispatch_seat_handover as handover
 
     summary = {"roles": 0, "marker": "absent", "watches": 0, "skipped": 0}
@@ -8334,7 +8365,8 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
         summary["marker"] = "retained"
     else:
         try:
-            selected, fresh = _release_role_relations(harness, session_id)
+            selected, fresh = _release_role_relations(
+                harness, session_id, named=None if only is None else {tuple(target) for target in only["targets"]})
             summary["roles"] = selected
         except RuntimeError:
             selected, fresh = 0, 0
@@ -8354,6 +8386,8 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
         _steward_check("settle_session", harness, session_id, reason=reason)
     state_root = str(peer_state_root())
     for watch in handover.resolved_watch_references(harness=harness, sid=session_id):
+        if only is not None and watch["watch_id"] not in only["watches"]:
+            continue
         if str(watch.get("storage_root")) != state_root:
             summary["skipped"] += 1
             continue

@@ -2037,12 +2037,17 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward, replay=Fa
         sources = [(context["predecessor"]["harness"], context["predecessor"]["session_id"]),
                    st._handover_origin(relation)]  # a successor that ended held the seat until this one
         try:
-            for harness, sid in dict.fromkeys(source for source in sources if source):
-                steward.hand_over_role({"harness": harness, "session_id": sid}, successor, successor_seat)
+            if "supervision_named" not in acceptance:  # once, before any of it moves
+                acceptance["supervision_named"] = [
+                    [harness, sid, steward.supervision_scope({"harness": harness, "session_id": sid})]
+                    for harness, sid in dict.fromkeys(source for source in sources if source)]
+                peer._save_pending(row)
+            for harness, sid, scope in acceptance["supervision_named"]:
+                steward.hand_over_role({"harness": harness, "session_id": sid}, successor, successor_seat, scope)
         except (OSError, ValueError, RuntimeError, st.StateError) as exc:
             raise ValueError("handoff-role-unsettled") from exc  # replayed like an unread registry
         acceptance["supervision_moved"] = True
-        peer._save_pending(row)  # said before the reply and the retire, either of which can stop here
+        del acceptance["supervision_named"]  # in the one save that says it moved
     if source_gone:
         if (relation is not None and completed != "normal-exit" and not acceptance.get("settled")
                 and not _handoff_window_gone(successor, steward)):

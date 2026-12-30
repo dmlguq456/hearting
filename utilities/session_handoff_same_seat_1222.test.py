@@ -896,10 +896,10 @@ class OpenWindowRoleTest(WatchBase):
     """12-29, the person: "인계할때 감독 관계는 인계 안하니?". A supervisor handed its work to a window already open;
     the old window closed like after any handoff and its supervision was let go with it."""
 
-    def supervises(self, harness, sid, target, pane):
+    def supervises(self, harness, sid, target, pane, ts="2026-12-28T01:36:07Z"):
         seat = self.tidy._pane_seat_of(pane).as_dict()
         self.assertTrue(peer_message.grant_steward(
-            harness, sid, target, "watch", "2026-12-28T01:36:07Z", "watch", steward_seat=seat)["written"])
+            harness, sid, target, "watch", ts, "watch", steward_seat=seat)["written"])
 
     def supervised(self, harness, sid):
         return sorted(entry["session_id"] for row in self.handover.resolved_steward_relations(harness, sid)
@@ -985,6 +985,56 @@ class OpenWindowRoleTest(WatchBase):
         row, = self._pending_handoffs()
         self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
         self.assertEqual(self.supervised("claude", "predecessor"), ["child"])
+
+    def takes_up_after(self):
+        """The old window, still open, supervises a new target and watches again."""
+        self.supervises("claude", "predecessor", {"harness": "codex", "session_id": "since", "name": "since"},
+                        "w1:p1", ts="2026-12-29T09:00:00Z")
+        self.watch("codex:child", "--until", "blocked")
+        return sorted(entry["session_id"] for row in
+                      self.handover.resolved_steward_relations("claude", "predecessor") for entry in row["targets"])
+
+    def open_watches(self):
+        return sorted((arm["steward"]["session_id"], arm["until"]) for arm in self.arms()
+                      if not self.steward._watch_paths(arm["watch_id"]).receipt.exists())
+
+    def cut_off_then_taken_up(self, stopped, raised):
+        """The acceptance stops at ``stopped``, the old window takes something up, and two replays finish it."""
+        self.hand_to_the_open_window()
+        with stopped, self.assertRaisesRegex(raised, "handoff-role-unsettled|interrupted"):
+            self.accept()
+        mine = self.takes_up_after()
+        row, = self._pending_handoffs()
+        for _ in range(2):
+            self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+        self.assertEqual(self.supervised("claude", "successor"), ["child", "its-own"])
+        self.assertEqual(self.open_watches(), [("predecessor", ["blocked"]), ("successor", ["idle"])])
+        return mine, self.supervised("claude", "predecessor")
+
+    def test_a_handoff_cut_off_before_it_said_it_moved_moves_nothing_taken_up_since(self):
+        save = peer_message._save_pending
+
+        def cut(row, *args, **kwargs):
+            if (row.get("acceptance") or {}).get("supervision_moved") is True:
+                raise OSError("interrupted")
+            return save(row, *args, **kwargs)
+        mine, kept = self.cut_off_then_taken_up(mock.patch.object(peer_message, "_save_pending", side_effect=cut),
+                                                (OSError, ValueError))
+        self.assertEqual(kept, mine)
+        self.assertIn("since", kept)
+
+    def test_a_handoff_stopped_midway_moves_nothing_taken_up_since(self):
+        write = self.steward._write_json_atomic
+
+        def full(path, value):
+            if (value.get("steward") or {}).get("session_id") == "successor":
+                raise OSError("no space")
+            return write(path, value)
+        _mine, kept = self.cut_off_then_taken_up(
+            mock.patch.object(self.steward, "_write_json_atomic", side_effect=full), ValueError)
+        self.assertIn("since", kept)
+        self.assertNotIn("its-own", kept)
+        self.assertNotIn("successor", kept)  # what did move is no longer the old window's
 
     def test_a_request_moves_no_supervision(self):
         self.seat("claude", "claude")
