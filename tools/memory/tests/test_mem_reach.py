@@ -253,8 +253,14 @@ class OpenWorkTest(ReachCase):
         utilities.mkdir()
         for name in ("artifact_identity.py", "artifact_root_selection.py", "claude_project_dir.py"):
             shutil.copyfile(ROOT / "utilities" / name, utilities / name)
+        commit = "9acd976c3a649ff49f52faf3521e3542444d087f"
+        held = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "--name-only", f"{commit}:tools/memory"],
+                              capture_output=True, text=True, check=True).stdout.split()
         for name in (path.name for path in (ROOT / "tools/memory").glob("*.py")):
-            before = subprocess.run(["git", "-C", str(ROOT), "show", f"9acd976c3a649ff49f52faf3521e3542444d087f:tools/memory/{name}"],
+            if name not in held:        # a module that came later
+                (target / name).unlink()
+                continue
+            before = subprocess.run(["git", "-C", str(ROOT), "show", f"{commit}:tools/memory/{name}"],
                                     capture_output=True, check=True)
             (target / name).write_bytes(before.stdout)
         self.promise("my obligation " + self.LONG, tier="working", entities=json.dumps(["maker-session:codex:mine"]))

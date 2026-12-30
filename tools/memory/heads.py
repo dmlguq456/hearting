@@ -198,11 +198,11 @@ def linked(mem, con, project, fields) -> dict:
 
 
 def takes_none(rtype, source) -> bool:
-    """Whether such a record is put under no head: a type tidy never touches, the user's list of parts itself, or the
-    names the project had before."""
-    from mem_base import NAMES_SOURCE, NAMES_TYPE
-    return structure.plain(rtype) in structure.PROTECTED_TYPES or (rtype, source) in (
-        (structure.PARTS_TYPE, structure.PARTS_SOURCE), (NAMES_TYPE, NAMES_SOURCE))
+    """Whether such a record is put under no head: a type tidy never touches, the user's list of parts itself, or a
+    list the runtime keeps for itself."""
+    from mem_base import own_list
+    return (structure.plain(rtype) in structure.PROTECTED_TYPES or own_list(rtype, source)
+            or (rtype, source) == (structure.PARTS_TYPE, structure.PARTS_SOURCE))
 
 
 def _routing_labels(key) -> list:
