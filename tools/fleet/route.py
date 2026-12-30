@@ -560,7 +560,9 @@ def _route_header(route_file):
     cached = _ROUTE_HEADERS.get(path)
     if cached is not None and cached[0] == generation:
         return cached[1]
-    route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+    held = _CACHE.get(os.path.abspath(path))      # ``load`` holds the document this same file is
+    route = (held[1] if held is not None and held[0] == generation and held[1] is not None
+             else json.loads(Path(route_file).read_text(encoding="utf-8")))
     header = (route.get("route_id"), route.get("artifact_root", ""), route.get("route_id", ""))
     if len(_ROUTE_HEADERS) >= _ROUTE_HEADER_LIMIT and path not in _ROUTE_HEADERS:
         _ROUTE_HEADERS.pop(next(iter(_ROUTE_HEADERS)))
