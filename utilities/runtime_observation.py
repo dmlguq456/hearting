@@ -71,6 +71,43 @@ def retained_size(value, limit=None):
     return total
 
 
+# Equal strings of different parsed files, each held once (``share_text``). JSON shares a repeated key
+# only inside one document, and thousands of kept records repeat the same keys, paths and states.
+_SHARED_TEXT = {}
+_SHARED_TEXT_ENTRIES = 1 << 16
+_SHARED_TEXT_CHARS = 256
+
+
+def _drop_unshared_text():
+    """Forget the strings at most one kept value still uses; those gain nothing by being here."""
+    # Five references are this table's (key, value) and this loop's (list, name, call).
+    kept = {text: text for text in list(_SHARED_TEXT) if sys.getrefcount(text) > 6}
+    _SHARED_TEXT.clear()
+    if len(kept) <= _SHARED_TEXT_ENTRIES // 2:
+        _SHARED_TEXT.update(kept)
+
+
+def share_text(value):
+    """The same parsed JSON value, its strings shared with the equal ones other kept values hold.
+
+    For a value a cache is about to keep. Containers are new, so the caller must be their only owner.
+    """
+    if len(_SHARED_TEXT) >= _SHARED_TEXT_ENTRIES:
+        _drop_unshared_text()
+    share = _SHARED_TEXT.setdefault
+
+    def walk(item):
+        kind = type(item)
+        if kind is str:
+            return share(item, item) if len(item) <= _SHARED_TEXT_CHARS else item
+        if kind is dict:
+            return {share(key, key) if type(key) is str else key: walk(child) for key, child in item.items()}
+        if kind is list:
+            return [walk(child) for child in item]
+        return item
+    return walk(value)
+
+
 class ProjectionCache(OrderedDict):
     """LRU ownership with entry and byte charges (exact or schema-derived)."""
 
@@ -117,6 +154,9 @@ class ProjectionCache(OrderedDict):
         self.weights.clear()
         self.bytes = 0
 
+
+# The socket-owner looks one display reading shares (``collectors.codex.display_ownership_scope``).
+DISPLAY_OWNERSHIP = ContextVar("display_ownership", default=None)
 
 _PASS_READS = ContextVar("pass_observations", default=None)
 _PASS_READ_BYTES = 768 * 1024

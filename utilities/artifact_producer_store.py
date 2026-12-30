@@ -1043,6 +1043,40 @@ def _artifact_index_observation(root: Path, *, cycle_id: str | None = None,
         routes_valid=observed.routes_valid if route_key is not None else True)
 
 
+# {record path: (generation, route_id)} of the records `list_cycle_records` read to learn whose they are.
+# A record is replaced whole, so its generation names its content; only the id is kept, and a record
+# whose id is asked for is read again.
+_CYCLE_ROUTE_IDS: Dict[str, Tuple[Tuple[int, ...], str]] = {}
+_CYCLE_ROUTE_IDS_LIMIT = 65536
+
+
+def _generation(path: str) -> Optional[Tuple[int, ...]]:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_cycle_record_of_route(root: Path, directory: str, cycle_id: str, route_ids) -> Optional[Dict[str, Any]]:
+    """`read_cycle_record` when the record belongs to one of `route_ids`, else None."""
+    path = f"{directory}/{cycle_id}.json"
+    before = _generation(path)
+    held = _CYCLE_ROUTE_IDS.get(path)
+    if held is not None and held[0] == before and held[1] not in route_ids:
+        return None
+    record = read_cycle_record(root, cycle_id)
+    route_id = record.get("route_id") if record is not None else None
+    # A record that is missing or changed under the read is not kept: the next call reads it again.
+    if before is not None and isinstance(route_id, str) and _generation(path) == before:
+        if len(_CYCLE_ROUTE_IDS) >= _CYCLE_ROUTE_IDS_LIMIT:
+            _CYCLE_ROUTE_IDS.clear()
+        _CYCLE_ROUTE_IDS[path] = (before, route_id)
+    else:
+        _CYCLE_ROUTE_IDS.pop(path, None)
+    return record if route_id in route_ids else None
+
+
 def cycle_records_before_lock(root: Path) -> Dict[str, Tuple[int, Dict[str, Any]]]:
     """Every cycle record with the inode its name had, for `list_cycle_records(prior=...)`.
 
@@ -1099,8 +1133,9 @@ def list_cycle_records(root: Path, *, route_ids=None, prior=None) -> List[Dict[s
         known = {row.get("cycle_id") for row in rows}
         candidates = (matching | (set(index.cycle_ids) - projected)) - known - {None}
     for cycle_id in sorted(candidates):
-        record = read_cycle_record(root, cycle_id)
-        if record is not None and (route_ids is None or record.get("route_id") in route_ids):
+        record = (read_cycle_record(root, cycle_id) if route_ids is None
+                  else _read_cycle_record_of_route(root, str(directory), cycle_id, route_ids))
+        if record is not None:
             rows.append(record)
     return rows
 

@@ -80,6 +80,68 @@ class DirectoryLookupTest(F.ProducerTestBase):
         self.assertLessEqual(len(reads), 4, reads)
         self.assertFalse(any(name.startswith("cyc_0000") or name == "rt-0000000000000000.json" for name in reads))
 
+    def test_an_admitted_cycle_without_a_route_row_is_read_once_and_every_change_of_it_is_seen(self):
+        """What the wait list does each pass: many cycles the route index does not name, all of other routes."""
+        ids = [f"cyc_{number:032x}" for number in range(1, 41)]
+        path = lambda cycle_id: self.cycles / f"{cycle_id}.json"
+
+        def publish(cycle_id, route_id, state="open"):
+            # as `_write_cycle_record` does: a whole new file under the same name
+            fresh = path(cycle_id).with_suffix(".new")
+            fresh.write_text(json.dumps({"cycle_id": cycle_id, "route_id": route_id, "state": state}))
+            os.replace(fresh, path(cycle_id))
+        for cycle_id in ids:
+            publish(cycle_id, "rt-other")
+        import artifact_producer_store as store
+        observed = store._ArtifactIndexObservation(None, (), (), tuple(ids), (), (), True, "", 1)
+        reads, original = [], store._read_json
+
+        def read(target):
+            if Path(target).parent == self.cycles:
+                reads.append(Path(target).stem)
+            return original(target)
+
+        def asked():
+            reads.clear()
+            with mock.patch.object(store, "_artifact_index_observation", return_value=observed), \
+                    mock.patch.object(store, "_read_json", side_effect=read):
+                return sorted((row["cycle_id"], row["state"])
+                              for row in store.list_cycle_records(self.root, route_ids={"rt-mine"}))
+        self.assertEqual(asked(), [])
+        self.assertEqual(asked(), [])
+        self.assertEqual(reads, [])                                      # nothing changed: nothing is opened
+        publish(ids[0], "rt-mine")                                       # replaced, and now of this route
+        self.assertEqual(asked(), [(ids[0], "open")])
+        self.assertEqual(set(reads), {ids[0]})
+        publish(ids[0], "rt-mine", "done")                               # the same size, another state
+        self.assertEqual(asked(), [(ids[0], "done")])
+        before = path(ids[1]).stat()                                     # rewritten in place, same size, old time put back
+        path(ids[1]).write_text(path(ids[1]).read_text().replace("rt-other", "rt-mines"))
+        os.utime(path(ids[1]), ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(path(ids[1]).stat().st_size, before.st_size)
+        asked()
+        self.assertIn(ids[1], reads)
+        new = "cyc_" + "f" * 32                                          # a record that was not there
+        publish(new, "rt-mine")
+        self.assertEqual(asked(), [(ids[0], "done"), (new, "open")])
+        path(ids[0]).unlink()                                            # and one that is gone
+        self.assertEqual(asked(), [(new, "open")])
+
+    def test_the_verified_index_is_parsed_once_per_file_and_read_again_when_replaced(self):
+        self.children()
+        path = I._path(self.routes, "route-children")
+        first = I._load(path)
+        with mock.patch.object(I, "_load_file", side_effect=AssertionError("parsed again")):
+            self.assertIs(I._load(path), first)
+        stamp = path.stat()
+        damaged = path.with_suffix(".new")                               # same size and time, another file
+        damaged.write_text(path.read_text().replace('"version":1', '"version":9'))
+        os.utime(damaged, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        os.replace(damaged, path)
+        self.assertIsNone(I._load(path))
+        path.unlink()
+        self.assertIsNone(I._load(path))
+
     def test_missing_stale_corrupt_and_foreign_indexes_match_the_scan(self):
         b = self._continuation(self.a)
         expected = self.children()

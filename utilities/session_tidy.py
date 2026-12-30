@@ -905,6 +905,16 @@ def seat_ledger_read_scope(parse_cache=None):
 
 
 @contextlib.contextmanager
+def seat_ledger_parse_scope(parse_cache):
+    """Reuse the parse of a ledger while its file, or the bytes a reader brings, are the ones parsed before."""
+    token = _LEDGER_PARSE_SCOPE.set(parse_cache)
+    try:
+        yield
+    finally:
+        _LEDGER_PARSE_SCOPE.reset(token)
+
+
+@contextlib.contextmanager
 def seat_ledger_readonly_scope():
     """Avoid defensive row copies for trusted readers that only inspect ledger data."""
     token = _LEDGER_READ_ONLY.set(True)
@@ -947,8 +957,31 @@ class _LedgerLines(list):
     usable = True
 
 
+def _shared_lines(rows):
+    """Freshly parsed rows about to be kept, their repeated strings held once."""
+    from runtime_observation import share_text
+    if type(rows) is _LedgerLines:
+        rows[:] = [share_text(row) for row in rows]
+    return rows
+
+
 class LedgerParseCache:
-    """Bounded disposable parses for passive scans; observed bytes stay authoritative."""
+    """Bounded disposable parses for passive scans; observed bytes stay authoritative.
+
+    The bytes themselves are not held beside their rows, only their length and digest: ``(size, whether
+    they end a line, SHA-256)``, or None for a ledger that is not there.
+    """
+
+    @staticmethod
+    def _seen(raw):
+        return None if raw is None else (len(raw), raw.endswith(b"\n"), hashlib.sha256(raw).digest())
+
+    @classmethod
+    def _appended(cls, seen, raw):
+        """The bytes after the ``seen`` ones when ``raw`` only goes on from them, else None."""
+        if seen is None or raw is None or len(raw) <= seen[0] or seen[0] and not seen[1]:
+            return None
+        return raw[seen[0]:] if hashlib.sha256(raw[:seen[0]]).digest() == seen[2] else None
 
     def __init__(self):
         from collections import OrderedDict
@@ -971,18 +1004,22 @@ class LedgerParseCache:
             before = None
         with self.lock:
             held = self.entries.get(key)
-            raw = (held[1] if held is not None and before is not None
-                   and self.generations.get(key) == before else None)
-        if raw is None:
+            current = held is not None and before is not None and self.generations.get(key) == before
+            if current:
+                self.entries.move_to_end(key)
+        if current:
+            seen, rows = held[1], self._answer(held[2], read_only)
+        else:
             raw = reader(path)
-        rows = self.parse(path, raw, parser, read_only=read_only)
+            seen, rows = self._seen(raw), self.parse(path, raw, parser, read_only=read_only)
         try:
             after = generation()
         except OSError:
             after = None
         with self.lock:
             held = self.entries.get(key)
-            if (held is not None and held[0] is parser and held[1] == raw
+            # (a ledger that is there but gave no bytes is a read that failed: the next one reads it again)
+            if (held is not None and held[0] is parser and held[1] == seen and seen is not None
                     and before is not None and before == after):
                 self.generations[key] = before
             else:
@@ -993,31 +1030,36 @@ class LedgerParseCache:
         key = os.fspath(path)
         with self.lock:
             previous = self.entries.get(key)
-        if previous is not None and previous[0] is parser and previous[1] == raw:
+        seen = self._seen(raw)
+        if previous is not None and previous[0] is not parser:
+            previous = None
+        suffix = self._appended(previous[1], raw) if previous is not None else None
+        if previous is not None and previous[1] == seen:
             rows = previous[2]
-        elif (previous is not None and previous[0] is parser
-              and isinstance(raw, bytes) and isinstance(previous[1], bytes)
-              and (not previous[1] or previous[1].endswith(b"\n"))
-              and raw.startswith(previous[1])):
-            suffix = parser(raw[len(previous[1]):])
-            rows = _LedgerLines([*previous[2], *suffix])
-            rows.usable = previous[2].usable and suffix.usable
+        elif suffix is not None:
+            added = _shared_lines(parser(suffix))
+            rows = _LedgerLines([*previous[2], *added])
+            rows.usable = previous[2].usable and added.usable
         else:
-            rows = parser(raw)
-        size = len(raw or b"")
+            rows = _shared_lines(parser(raw))
+        size = seen[0] if seen else 0
         with self.lock:
             old = self.entries.pop(key, None)
-            if old is None or old[0] is not parser or old[1] != raw:
+            if old is None or old[0] is not parser or old[1] != seen:
                 self.generations.pop(key, None)
-            if old is not None:
-                self.bytes -= len(old[1] or b"")
+            if old is not None and old[1]:
+                self.bytes -= old[1][0]
             if size <= 2 * 1024 * 1024:
-                self.entries[key] = (parser, raw, rows)
+                self.entries[key] = (parser, seen, rows)
                 self.bytes += size
             while len(self.entries) > 2048 or self.bytes > 32 * 1024 * 1024:
                 _key, retired = self.entries.popitem(last=False)
                 self.generations.pop(_key, None)
-                self.bytes -= len(retired[1] or b"")
+                self.bytes -= retired[1][0] if retired[1] else 0
+        return self._answer(rows, read_only)
+
+    @staticmethod
+    def _answer(rows, read_only):
         if not read_only:
             return copy.deepcopy(rows)
         # Physical relation joins may extend the list, never its row records.
