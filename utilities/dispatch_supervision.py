@@ -906,6 +906,34 @@ def confirmed_execution_attempts(jobs, attempts) -> set[str]:
     return confirmed
 
 
+def running_batch_evidence(jobs, attempts):
+    """What the next join judges a wholly running batch by; None when a member needs that full look.
+
+    Each member's registry row, its exact process judged live as the join judges it, and its route's
+    journal, where a raised gate or a parent's close is written first. While this stays equal a join
+    can only say "still running" again, so its caller may rest on it instead of proving the route,
+    the lineage and every process of the host once more.
+    """
+    from runtime_observation import file_generation
+    from workflow_state import WorkflowLedger
+    try:
+        rows, evidence = _rows(Path(jobs), attempts), []
+        for aid in sorted(attempts):
+            status, meta = rows[aid]
+            if status not in {"open", "running"} or _settlement_decision(status, meta)[0].state != "alive":
+                return None
+            route = meta.get("owner_route_id") or meta.get("route_id")
+            try:
+                journal = route and file_generation(WorkflowLedger(
+                    route, meta.get("owner_route_hash") or meta.get("route_hash", ""), jobs=jobs).journal_path)
+            except FileNotFoundError:
+                journal = None
+            evidence.append((aid, status, meta, journal))
+        return evidence
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 _REASON_PID = re.compile(r"^(proc\w*-\w+):\d+:")
 
 

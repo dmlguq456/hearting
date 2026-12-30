@@ -266,7 +266,7 @@ class AnswerUndeliveredTest(unittest.TestCase):
     def test_a_managed_codex_watcher_leaves_answers_to_the_peer_courier(self):
         # Review 1926, round 1, #6 (main's first answer too): with an app-server queue, the managed watcher took an
         # answer's delivery, queued only its private marker and settled it `acked`; the answer stayed `submitted` and
-        # its body never reached the session. Answers now go by the peer courier only; other notices are unchanged.
+        # its body never reached the session. Answers go by the peer courier only, as every ordinary notice does (12-30).
         import importlib.util
         from types import SimpleNamespace
         spec = importlib.util.spec_from_file_location("answer_undelivered_managed",
@@ -308,9 +308,8 @@ class AnswerUndeliveredTest(unittest.TestCase):
                 note = session_notice.notify("codex", sid, key="fixture-notice:" + case, subject="fixture",
                                              text="an ordinary notice", jobs=self.f.jobs)
                 watch()
-                self.assertEqual([text.splitlines()[0] for text in queued], ["fixture: an ordinary notice "
-                                                                            "(required_action=read-notice)"])
-                self.assertEqual(pending.read(self.f.root, sid, note["delivery_id"])["state"], "acked")
+                self.assertEqual(queued, [], "nor for any other notice with a duty of its own")
+                self.assertEqual(pending.read(self.f.root, sid, note["delivery_id"])["state"], "pending")
 
     # -- B: an older release's courier ends a new-shaped answer ---------------------------------
 
