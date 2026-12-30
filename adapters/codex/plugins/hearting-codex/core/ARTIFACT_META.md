@@ -700,7 +700,9 @@ that is not UTF-8 text stop the hand-over with the list to fix. Links to other
 pages, icons, manifests, preload or prefetch hints and guessed module imports
 are only reported. A folder hands over its visible regular files. Its entry
 is `index.html` or the only HTML page at the top level. In a folder with no
-HTML pages, the first relative file path in lexicographic order opens first.
+HTML pages, the first relative file path in lexicographic order opens first,
+and every file (at most ten) is named to the person: with its own link, or in
+the one line of a page Cairn has received.
 A single file carries itself and any references it reaches, including linked
 pages. Hand over the folder when a page loads files by script (`fetch()`).
 Files are served in place, so an edit shows on reload. Handing the same folder

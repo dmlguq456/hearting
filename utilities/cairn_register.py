@@ -245,6 +245,7 @@ HOST_RE = re.compile(r'[a-z0-9-]{1,40}')
 ENVELOPE, ENCODING = 'hearting-inbox.json', 'plain'
 MAX_INBOX_FILE = 256 << 10                  # inbox.json or a result, written by another program; more is not read
 MAX_LABEL = 60                              # Cairn's limit for a version label
+MAX_NAMED = 5                                # files of a folder of documents named in the person's one line
 INBOX_SECONDS = 10.0                        # one command's whole wait for the shared folder, everything it does there
 RESULT_LATE_SECONDS = 120.0                 # a shared folder may show a result this much later than it was written
 # Cairn on another registered server (`CairnServer`): the waiting copy as a tar on standard input, one answer line back.
@@ -2610,7 +2611,8 @@ class Turn:
         stale = [self.t('show.cairn.stale')] if info and info.get('stale') else []
         if info and info.get('state') == 'accepted':
             said = received_line(info, self.t, None if listed or info.get('again') else self._section(info))
-            return [said + (' · ' + self.t('show.person.app_off') if _app_away(info.get('reached')) else '')] + stale
+            return [said + _documents(bundle, self.t)
+                    + (' · ' + self.t('show.person.app_off') if _app_away(info.get('reached')) else '')] + stale
         if not said and self.store is not None:
             said = self.t('show.cairn.no_record')
         return ([head + said] if said else []) + stale + [head + x for x in links]
@@ -3127,6 +3129,15 @@ def received_line(info: dict, t, section: str | None) -> str:
     key = 'show.person.' + (section or 'there')
     return t(key, title=info.get('title') or info.get('artifact_id'), label=info.get('label') or '?') \
         + _not_taken(info, t)
+
+
+def _documents(bundle: dict, t) -> str:
+    """What a folder without a page holds, by name: its title alone does not say that there is more than one file."""
+    names = bundle.get('documents') or []
+    if not names:
+        return ''
+    shown, more = names[:MAX_NAMED], bundle['files'] - len(names[:MAX_NAMED])
+    return ' · ' + t('show.person.documents', count=bundle['files'], names=', '.join(shown) + (', …' if more > 0 else ''))
 
 
 def _not_taken(info: dict, t) -> str:

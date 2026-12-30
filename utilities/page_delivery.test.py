@@ -20,7 +20,7 @@ import unittest
 import uuid
 from pathlib import Path
 from unittest import mock
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -630,6 +630,30 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(laptop['url'], 'file://' + str(target) + '/%EB%B6%84%EC%84%9D%20%EA%B2%B0%EA%B3%BC.html')
         again = self.show_json(str(self.page))['bundle']['laptop']
         self.assertEqual(again['dir'], laptop['dir'])             # the same hand-over reuses its folder
+
+    def test_every_document_of_a_folder_without_a_page_is_named_and_opens(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'ssh_port': 2222, 'dir': '~/agent_delivery'})
+        books = self.base / 'work' / 'books'
+        books.mkdir()
+        for name in ('교재.pdf', '슬라이드 1.pdf'):
+            (books / name).write_bytes(b'%PDF-1.4 ' + name.encode())
+        first = self.show_json(str(books), '--name', 'books')
+        opened = {}
+        for line in first['for_person']:
+            name, _, link = line.partition(' — ')
+            opened[name] = Path(unquote(link[link.index('file://') + len('file://'):])).read_bytes()
+        self.assertEqual(opened, {p.name: p.read_bytes() for p in books.iterdir()})
+        listed = (self.laptop_home / 'agent_delivery' / 'index.html').read_text(encoding='utf-8')
+        for name in opened:
+            href = re.search(rf'<a href="([^"]+)">{re.escape(name)}</a>', listed).group(1)
+            self.assertEqual((self.laptop_home / 'agent_delivery' / unquote(href)).read_bytes(), opened[name])
+        # A long folder names the first ten and counts the rest; a page and one file alone read as before.
+        for number in range(11):
+            (books / f'그림 {number:02}.png').write_bytes(b'x')
+        lines = self.show_json(str(books))['for_person']
+        self.assertEqual((len(lines), lines[-1]), (11, '3 more files are in the same folder'))
+        for path in (self.page, books / '교재.pdf'):
+            self.assertEqual(len(self.show_json(str(path))['for_person']), 1, path)
 
     def test_a_new_hand_over_forgets_the_last_laptop_arrival(self):
         laptop = {'ssh_host': 'localhost', 'ssh_port': 2222, 'dir': '~/agent_delivery'}
