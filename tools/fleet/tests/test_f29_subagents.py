@@ -159,14 +159,12 @@ class CodexSubagentTest(unittest.TestCase):
 
     def setUp(self):
         codex._SUBAGENT_INDEX.clear()
-        codex._TITLE_INDEX.update(stamp=None, map={})
         codex._PROC_PATHS.clear()
         codex._LIFECYCLE_CACHE.clear()
         codex._LIFECYCLE_CACHE_EVICTIONS = 0
 
     def tearDown(self):
         codex._SUBAGENT_INDEX.clear()
-        codex._TITLE_INDEX.update(stamp=None, map={})
         codex._PROC_PATHS.clear()
         codex._LIFECYCLE_CACHE.clear()
         codex._LIFECYCLE_CACHE_EVICTIONS = 0
@@ -336,9 +334,7 @@ class CodexSubagentTest(unittest.TestCase):
                     }) + "\n")
             sess = Session(harness="codex", pid=4321, cwd=tmp)
             codex._PROC_PATHS[sess.pid] = rollout
-            with mock.patch.object(codex, "_config_model_effort", return_value=(None, None)), \
-                 mock.patch.object(codex, "_thread_titles", return_value={}), \
-                 mock.patch.object(codex, "_thread_subagents", return_value={}), \
+            with mock.patch.object(codex, "_thread_subagents", return_value={}), \
                  mock.patch.object(codex, "_tail_token_count", return_value=None):
                 codex.enrich(sess)
         self.assertEqual(sess.task_lifecycle, "task_complete")

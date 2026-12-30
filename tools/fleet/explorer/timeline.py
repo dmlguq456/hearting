@@ -2,9 +2,8 @@
 
 The person's prompts, the NOW values and the session's other events (route start and end,
 questions, messages with other sessions) in time order, oldest first (``rows``); the
-conversation a prompt or NOW row stands for (``passage``); the folded view of a list taller
-than its room (``fold``); and how far a harness's own view must step to reach a prompt
-(``scroll_steps``). The popup draws only what these return.
+conversation a prompt or NOW row stands for (``passage``); and the folded view of a list taller
+than its room (``fold``). The popup draws only what these return.
 
 Every source is an existing record, read the way the panel and Fleet already read it:
 
@@ -48,7 +47,6 @@ SENT_READ_MAX = 1024 * 1024   # tail of one monthly sender shard
 SENT_MONTHS = 3
 MESSAGES_MAX = 400
 DIVIDER_MERGE_SEC = 120       # SessionStart(compact) and its compact event are one compaction
-SCAN_BLOCK = 4 * 1024 * 1024
 
 # What each harness's own view counts when it steps through prompts (11-16 study,
 # DESIGN-NOW-REAL-SCROLL-1116; read from installed releases and sources, never run). Each value
@@ -1154,177 +1152,3 @@ def _opencode_prompt(db, sid, at, text, *, after=None, window=600):
         if best is None or abs(message["at"] - at) <= abs(best["at"] - at):
             best = message
     return best
-
-
-# ---------------------------------------------------------------------------------------------
-# Steps a harness's own view needs to reach a prompt (computed only; no key is sent)
-# ---------------------------------------------------------------------------------------------
-
-def scroll_steps(story, index):
-    """How far the harness's own conversation view must step to stand on a row's prompt.
-
-    ``story`` is ``rows``' list and ``index`` the pressed row (a prompt, or a NOW whose prompt is
-    used). Returns ``{"ok": True, "harness", "sid", "count", "steps", "texts"}``: ``count`` is the
-    number of prompts the harness counts from that prompt to the newest, the prompt included;
-    ``steps`` the keys its view takes (Claude: ``{`` presses from the bottom; Codex: ``←`` after its
-    backtrack preview highlights the newest; OpenCode: ``↓`` in its timeline dialog, newest first);
-    ``texts`` each counted prompt's first 20 cells, oldest first, to check on screen. When the
-    move cannot happen it returns ``{"ok": False, "reason": …}`` with ``earlier-generation``,
-    ``no-prompt``, ``invalid-target`` (the row's sid is not a session id), ``no-transcript``,
-    ``prompt-not-found``, ``not-counted`` (the harness does not
-    stop at this prompt) or ``compacted-reopened`` (Claude reopened after a compaction that came
-    after the prompt, so its view starts below it). This never raises.
-    """
-    try:
-        row = story[index]
-    except (IndexError, TypeError, KeyError):
-        return {"ok": False, "reason": "no-prompt"}
-    if not isinstance(row, dict):
-        return {"ok": False, "reason": "no-prompt"}
-    if row.get("kind") == "now":
-        key = row.get("prompt")
-        row = next((item for item in story if isinstance(item, dict) and item.get("key") == key), None)
-    if not isinstance(row, dict) or row.get("kind") != "prompt":
-        return {"ok": False, "reason": "no-prompt"}
-    if row.get("generation", 0) != 0:
-        return {"ok": False, "reason": "earlier-generation"}
-    harness, sid = row.get("harness"), row.get("sid")
-    if harness in HARNESSES and not _safe(sid):
-        return {"ok": False, "reason": "invalid-target", "harness": harness, "sid": sid}
-    try:
-        if harness == "opencode":
-            found = _opencode_steps(sid, row)
-        elif harness in ("claude", "codex"):
-            found = _jsonl_steps(harness, sid, row, story)
-        else:
-            found = {"ok": False, "reason": "no-prompt"}
-    except Exception as exc:  # noqa: BLE001
-        found = {"ok": False, "reason": "unreadable", "detail": type(exc).__name__}
-    return {**found, "harness": harness, "sid": sid}
-
-
-def _cells(text, width=20):
-    """The first ``width`` cells of a prompt's first line as the person sees it (runtime blocks
-    in front of it left out, secrets masked)."""
-    from .output import clip
-    return clip(_first_line_plain(text), width)
-
-
-def _jsonl_steps(harness, sid, row, story):
-    if harness == "claude" and _compacted_reopened(story, row):
-        return {"ok": False, "reason": "compacted-reopened"}
-    path = _tidy_transcripts().locate_transcript(harness, sid)
-    if path is None:
-        return {"ok": False, "reason": "no-transcript"}
-    start = (row.get("open") or {}).get("from")
-    start = start if _cursor(start) is not None else _offset_at(path, row.get("at"))
-    if start is None:
-        return {"ok": False, "reason": "prompt-not-found"}
-    found, matched = _prompt_offset(path, harness, start, row.get("text") or "")
-    if not matched:
-        seen, raw_match = _prompt_offset(path, harness, start, row.get("text") or "", counted=False)
-        return {"ok": False, "reason": "not-counted" if raw_match else "prompt-not-found"}
-    texts = [_cells(text) for text in _scan_user_texts(path, harness, found)]
-    count = len(texts)
-    return {"ok": True, "count": count, "steps": count if harness == "claude" else count - 1, "texts": texts}
-
-
-_MARKERS = {"claude": (b'"type":"user"', b'"type": "user"', b"queued_command"),
-            "codex": (b'"user_message"',)}
-
-
-def _scan_user_texts(path, harness, start):
-    """The counted prompt texts from ``start`` to the end of a JSONL file. Only lines holding a
-    user row's marker are parsed (a quoted marker inside a string is escaped, so never matches),
-    and a Claude tool result is passed over without parsing."""
-    markers, texts = _MARKERS[harness], []
-    with open(path, "rb") as handle:
-        handle.seek(start)
-        rest = b""
-        while True:
-            block = handle.read(SCAN_BLOCK)
-            data = rest + block
-            cut = data.rfind(b"\n") + 1 if block else len(data)
-            data, rest = data[:cut], data[cut:]
-            nexts, done = [data.find(marker) for marker in markers], 0
-            while True:
-                live = [at for at in nexts if at >= 0]
-                if not live:
-                    break
-                at = min(live)
-                which = nexts.index(at)
-                if at < done:
-                    nexts[which] = data.find(markers[which], done)
-                    continue
-                left = data.rfind(b"\n", 0, at) + 1
-                right = data.find(b"\n", at)
-                right = len(data) if right < 0 else right
-                done = right
-                nexts[which] = data.find(markers[which], done)
-                if harness == "claude" and (data.find(b'"type":"tool_result"', left, right) >= 0
-                                            or data.find(b'"type": "tool_result"', left, right) >= 0):
-                    continue
-                text = _user_text(harness, data[left:right])
-                if text is not None:
-                    texts.append(text)
-            if not block:
-                return texts
-
-
-def _compacted_reopened(story, row):
-    """A compaction after the prompt followed by a reopening of the same session (Claude's view then
-    starts at its compaction line), as this session's ledger recorded it."""
-    try:
-        tidy = _utility("session_tidy")
-        ledger = tidy._read_ledger_lines(_seat(tidy, row["harness"], row["sid"]), include_physical_relations=False)
-    except Exception:
-        return False
-    compact = None
-    for item in ledger:
-        if not isinstance(item, dict) or (item.get("harness"), item.get("sid")) != (row["harness"], row["sid"]):
-            continue
-        at = _number(item.get("ts"))
-        if at is None or at <= row["at"]:
-            continue
-        if item.get("event") == "compact" or item.get("event") == "start" and item.get("source") == "compact":
-            compact = at if compact is None else min(compact, at)
-        elif (compact is not None and item.get("event") == "start"
-              and item.get("source") in ("resume", "startup") and at > compact + DIVIDER_MERGE_SEC):
-            return True
-    return False
-
-
-def _opencode_counted(message):
-    if message["role"] != "user":
-        return False
-    if message.get("synthetic"):
-        return False
-    text = message.get("text") or ""
-    try:
-        source = _utility("session_tidy").runtime_turn_source(text)
-    except Exception:
-        source = ""
-    if source == "notification":
-        return False
-    if not SCROLL_RULES["opencode_counts_injected"] and source in ("peer", "runtime"):
-        return False
-    return True
-
-
-def _opencode_steps(sid, row):
-    db = _tidy_transcripts().locate_transcript("opencode", sid)
-    if db is None:
-        return {"ok": False, "reason": "no-transcript"}
-    target = _opencode_prompt(db, sid, row.get("at"), row.get("text") or "")
-    if target is None:
-        return {"ok": False, "reason": "prompt-not-found"}
-    if not _opencode_counted(target):
-        return {"ok": False, "reason": "not-counted"}
-    newer = []
-    for message in _opencode_messages(db, sid):
-        if message["cursor"] <= target["cursor"]:
-            break
-        if _opencode_counted(message):
-            newer.append(_cells(message["text"]))
-    texts = [_cells(target["text"])] + list(reversed(newer))
-    return {"ok": True, "count": len(texts), "steps": len(texts) - 1, "texts": texts}

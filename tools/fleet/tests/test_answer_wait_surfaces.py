@@ -19,7 +19,6 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "utilities"))
 
 import human_wait_state
-from fleet.explorer.system import job_summary, system_lines
 from fleet.explorer.tables import answer_wait_word
 from fleet.refresh import fleet_answer_wait_view
 from fleet import herdr_projection
@@ -32,16 +31,23 @@ def _has_hit(vm, state, action, cols=140, rows=45):
     return any(hit.action == tuple(action) for hit in draw(vm, state, cols, rows).hits)
 
 
+def _screen(snapshot, state_view="OVERVIEW"):
+    """An explorer screen as Fleet draws it from the snapshot."""
+    from fleet.explorer.frame import draw
+    from fleet.explorer.live import build_view_model
+    from fleet.explorer.state import NavState
+    return "\n".join(draw(build_view_model(snapshot), NavState(view=state_view), 168, 45).text_rows())
+
+
 class AnswerWaitSurfaceTests(unittest.TestCase):
-    def test_status_and_system_lines_use_the_screen_language_wait_word(self):
+    def test_the_status_row_uses_the_screen_language_wait_word(self):
         snapshot = {"jobs": [], "answer_waits": {"complete": True, "total": 1,
                                                  "items": [{"stale": "current", "source": "S2"}]}}
         for language, word in (("ko", "◑답 대기"), ("en", "◑ to answer")):
             with self.subTest(language), mock.patch("fleet.config.ui_language", return_value=language):
-                self.assertIn(f"{word} 1", job_summary(snapshot))
-                self.assertIn(f"{word} 1", system_lines(snapshot))
+                self.assertIn(f"{word} 1", _screen(snapshot))
         with mock.patch("fleet.config.ui_language", return_value="en"):
-            self.assertNotIn("답 대기", job_summary(snapshot) + "".join(system_lines(snapshot)))
+            self.assertNotIn("답 대기", _screen(snapshot))
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -227,7 +233,7 @@ try {
         self.assertIsNone(view["total"])
         self.assertNotIn("PRIVATE-", repr(view))
 
-    def test_global_count_and_unattributed_description_hide_private_question(self):
+    def test_global_count_with_an_unattributed_wait_hides_the_private_question(self):
         raw = self.result()
         raw["unattributed"] = ["S3:old-owner"]
         raw["total"] = 2
@@ -239,17 +245,8 @@ try {
         raw["items"][0]["stale"] = "current"
         view = fleet_answer_wait_view(raw)
         snapshot = SimpleNamespace(jobs=[], sessions=[], answer_waits=view, compute_hosts=None)
-        self.assertIn("답 필요 2", job_summary(snapshot))
-        self.assertNotIn(answer_wait_word(), job_summary(snapshot))
-        lines = system_lines(snapshot)
-        self.assertIn(f"{answer_wait_word()} 2", lines)
-        self.assertIn("귀속 못 한 항목 1", lines)
-        line = next(line for line in lines if "owner 답 대기" in line)
-        self.assertIn("Claude", line)
-        self.assertIn("경로 23456789", line)
-        self.assertIn("시도 abcdefgh", line)
-        self.assertIn("1분 미만 경과", line)
-        rendered = "\n".join(lines)
+        rendered = _screen(snapshot) + _screen(snapshot, "QUESTIONS")
+        self.assertIn(f"{answer_wait_word()} 2", rendered)
         self.assertNotIn("PRIVATE-BLOCKER-SENTINEL", rendered)
         self.assertNotIn("SECRET", rendered)
         self.assertNotIn("PRIVATE-BLOCKER-SENTINEL", repr(snapshot.answer_waits))
@@ -339,9 +336,7 @@ try {
         self.assertEqual([item["id"] for item in second["items"]], ids_before)
         snapshot = SimpleNamespace(jobs=[], sessions=[], answer_waits=fleet_answer_wait_view(view),
                                    compute_hosts=None)
-        summary = job_summary(snapshot)
-        self.assertIn(f"{answer_wait_word()} 1", summary)
-        self.assertIn("답 필요 3", summary)
+        self.assertIn(f"{answer_wait_word()} 4", _screen(snapshot))
         # Fleet's head is the sum of what its session rows wait on (their current waits, the
         # way the collector attaches them), blocked owners aside: three rows, one wait each.
         rows = {}
@@ -364,9 +359,8 @@ try {
         self.assertEqual([item["id"] for item in view["items"] if item.get("answer") == "sent"], ["s4"])
         self.assertEqual(view["total"], 3)
         self.assertNotIn("claude\0c", human_wait_state._read_cache_file()["by_session"])
-        summary = job_summary(SimpleNamespace(jobs=[], sessions=[], answer_waits=fleet_answer_wait_view(view),
-                                              compute_hosts=None))
-        self.assertIn("답 필요 2", summary)
+        sent = SimpleNamespace(jobs=[], sessions=[], answer_waits=fleet_answer_wait_view(view), compute_hosts=None)
+        self.assertIn(f"{answer_wait_word()} 3", _screen(sent))
         self.assertEqual(fleet_answer_wait_view(view)["items"][-1].get("answer"), "sent")
 
     def test_fleet_reader_does_not_fall_back_to_private_projection_cache(self):
@@ -412,11 +406,10 @@ try {
 
         self.assertEqual(human_wait_state.cached_count("claude", "sid-a", now=101),
                          (-1, 1))
-        self.assertIn(f"{answer_wait_word()} ?", job_summary(snapshot))
-        self.assertNotIn(f"{answer_wait_word()} 0", job_summary(snapshot))
-        lines = system_lines(snapshot)
-        self.assertIn(f"{answer_wait_word()} ? · 관측 미완료", lines)
-        self.assertNotIn(f"{answer_wait_word()} 0", lines)
+        for view_name in ("OVERVIEW", "QUESTIONS"):
+            drawn = _screen(snapshot, view_name)
+            self.assertIn(f"{answer_wait_word()} ?", drawn, view_name)
+            self.assertNotIn(f"{answer_wait_word()} 0", drawn, view_name)
 
     def test_dispatch_owner_row_uses_the_shared_wait_item_chip(self):
         job = SimpleNamespace(interaction_observations=[{"kind": "decision", "item_id": "S3:a"}])

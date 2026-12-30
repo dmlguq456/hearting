@@ -4,7 +4,7 @@ The native records are opened, cut and masked by the shared ``utilities/attempt_
 (``resolve_sources`` / ``read_entries`` / ``format_stream``); nothing here parses a transcript. This
 module turns the shared ``Line`` values into one physical row each (``OutputLine``), keeps the rows
 of the scope being read, and reports the health of every source. ``OutputReader`` is used from the
-selection pump's worker only; ``render_output`` and the row helpers are pure and run on the curses
+selection pump's worker only; the row helpers are pure and run on the curses
 thread.
 """
 
@@ -17,7 +17,7 @@ import re
 import sys
 import time
 import unicodedata
-from typing import Iterable, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 from ..config import ui_text
 from .types import Health
@@ -78,69 +78,6 @@ def clip(text: str, width: int, ellipsis: str = "…") -> str:
         out.append(char)
         used += cells
     return "".join(out) + (ellipsis if width >= cell_width(ellipsis) else "")
-
-
-def fit_row(text: str, omitted: int, width: int) -> str:
-    """One physical row: the first line, ``(+k more)`` for the lines left out, a right ``…`` when it does not fit.
-
-    The marker is always kept: the first line is cut to leave room for it, then ``…`` follows it.
-    """
-    text = text.replace("\n", " ")
-    if not omitted:
-        return clip(text, width)
-    marker = ui_text("fleet.output.more_lines", count=omitted)
-    if cell_width(text) + cell_width(marker) <= width:
-        return text + marker
-    # One cell stays free after the ``…``: in a terminal that draws it two cells wide it still fits.
-    room = width - cell_width(marker) - cell_width("…") - 1
-    if room <= 0:
-        return clip(text + marker, width)
-    out, used = [], 0
-    for char in text:
-        cells = cell_width(char)
-        if used + cells > room:
-            break
-        out.append(char)
-        used += cells
-    return "".join(out) + marker + "…"
-
-
-def _record(record):
-    if isinstance(record, OutputLine):
-        return record.text, record.omitted_lines
-    if isinstance(record, str):
-        return record, 0
-    return str(getattr(record, "text", record)), int(getattr(record, "omitted_lines", 0) or 0)
-
-
-def render_output(records: Iterable[object], width: int, height: int, *, scroll: Optional[int] = 0) -> Tuple[str, ...]:
-    """Records as one physical row each, then a viewport. ``scroll`` is the first row shown; ``None``
-    (never scrolled) follows the newest rows."""
-    rows = [fit_row(*_record(record), width) for record in records]
-    height = max(0, height)
-    last = max(0, len(rows) - height)
-    start = last if scroll is None else max(0, min(int(scroll), last))
-    return tuple(rows[start:start + height])
-
-
-def attempt_summary_lines(job):
-    """Keep the existing dispatch summary fields available in PR-1 output."""
-    def value(name):
-        return job.get(name) if isinstance(job, dict) else getattr(job, name, None)
-    fields = []
-    for name, label in (("title", "작업"), ("summary", "요약"), ("stage", "단계"),
-                        ("status", "상태"), ("liveness", "생존"),
-                        ("summary_ts", "요약 시각")):
-        item = value(name)
-        if item not in (None, ""):
-            fields.append(f"{label}: {item}")
-    decision = value("attempt_decision")
-    if isinstance(decision, dict):
-        for key, label in (("outcome", "결과"), ("action", "다음"), ("responsible", "담당"), ("reason", "근거")):
-            item = decision.get(key)
-            if item:
-                fields.append(f"{label}: {item}")
-    return tuple(fields)
 
 
 # -- native records -> rows -----------------------------------------------------------------------
@@ -532,10 +469,6 @@ def _dialogue_rows(text, label, abbr):
 def _is_attempt_log(path, harness):
     base = os.path.basename(path)
     return ".att-" in base and base.endswith(f".{harness}.jsonl")
-
-
-def _generation_state(reader, key):
-    return reader.scopes.setdefault(("generation-cache",), OrderedDict())
 
 
 def _read_transcript(harness, path, sid, label, abbr):

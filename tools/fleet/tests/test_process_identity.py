@@ -820,8 +820,6 @@ class NativeResumeArgvTest(unittest.TestCase):
                 self.assertEqual(P.native_resume_wire_argv(argv, case["harness"], case["sid"]),
                                  case["expected"])
                 self.assertEqual(argv, case["argv"])
-                self.assertEqual(P.is_native_resume_argv(argv, case["harness"], case["sid"]),
-                                 case["expected"] is not None)
 
     def test_bad_executables_foreign_wrappers_wrong_sid_and_bounded_inputs_are_rejected(self):
         cases = (
@@ -836,7 +834,6 @@ class NativeResumeArgvTest(unittest.TestCase):
         )
         for argv, harness, sid in cases:
             with self.subTest(argv=argv[:3], harness=harness, sid=sid):
-                self.assertFalse(P.is_native_resume_argv(argv, harness, sid))
                 self.assertIsNone(P.native_resume_wire_argv(argv, harness, sid))
         self.assertIsNone(P.native_resume_wire_argv(["claude", "--fork-session"],
                                                     "claude", "x" * 8192))

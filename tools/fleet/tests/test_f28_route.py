@@ -205,18 +205,18 @@ class CollectRouteFieldsTest(unittest.TestCase):
         """code-test verification.md §10 — the exact defect: `v93-reading-face-d1-test-r6`
         (rt-f942824768304759) is a DONE row in the fixture — `dispatch.collect()`'s returned
         `jobs` therefore carries NO live job for that route_id (the row never survives
-        `_scan_jobs_log`'s terminal-row filter). Before the fix, `route.collect_views()` had no
+        `_scan_jobs_log`'s terminal-row filter). Before the fix, the route view had no
         way to find `real_codex_staged.json` at all in that situation and produced a
         `source="heuristic", nodes=[]` degrade view for a perfectly valid, hash-verified
-        record — this pins the fix (`_scan_route_nodes` now carries `route_file` in its
-        evidence, and `resolve_records` consults it when no live job does).
+        record — this pins the fix (`_scan_registry_evidence` now carries `route_file` in its
+        evidence, and the record loader consults it when no live job does).
 
         v16: the explicit-invalid degrade view's `source` was renamed `heuristic` ->
         `unknown` (plan Step 1.2.3); the substance of this pin — a hash-verified record for
         a route with no live job must still resolve to the real record, not a degrade view
         at all — is unchanged.
 
-        Found during this route's execution: `_scan_route_nodes` was gating `route_file`/
+        Found during this route's execution: `_scan_registry_evidence` was gating `route_file`/
         `route_hash`/`parent` behind this row's OWN attempt-contract-v3 validity, so any
         legacy-schema terminal row (like this fixture's, which predates
         `attempt_schema_version=2`) never surfaced its route_file at all and this pin's
@@ -232,7 +232,9 @@ class CollectRouteFieldsTest(unittest.TestCase):
                 jobs = dispatch.collect(jobs_path=jobs_path)
             self.assertFalse(any(j.route_id == "rt-f942824768304759" for j in jobs),
                              "fixture precondition: this route has no LIVE job at all")
-            views = route.collect_views(jobs, dispatch.collect.last_route_nodes)
+            evidence = dispatch.collect.last_route_nodes
+            records = projection._load_evidence_records(evidence, {})
+            views = route.build_views(jobs, evidence, records, time.time())
         view = next(v for v in views if v["route_id"] == "rt-f942824768304759")
         self.assertNotEqual(view["source"], "unknown")
         self.assertTrue(view["nodes"], "the sealed record must resolve with real nodes")

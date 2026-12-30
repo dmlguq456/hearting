@@ -162,11 +162,6 @@ class CellGrid:
             if left < right:
                 self.hits.append(Hit(y, left, right, tuple(action)))
 
-    def replace_hits(self, hits):
-        self.hits = []
-        for y, x0, x1, action in hits:
-            self.add_hit(y, x0, x1, action)
-
     def rows_text(self):
         return tuple("".join(cell[0] for cell in row) for row in self.cells)
 

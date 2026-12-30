@@ -115,14 +115,6 @@ def recent_memory(cwd, limit=2):
     return out, [path]
 
 
-def latest_memory(cwd):
-    """The newest of ``recent_memory`` (spec E9 rule 37 (b)), or None, and the journal path."""
-    if not cwd:
-        return None, []
-    rows, paths = recent_memory(cwd, 1)
-    return (rows[0] if rows else None), paths
-
-
 def open_count(work):
     """The ``N open`` number of a work list: the repo total, not the bounded list length."""
     return int(getattr(work, "total", len(work or ())))

@@ -127,7 +127,8 @@ class RouteBreadcrumbTest(unittest.TestCase):
         child = DispatchJob(key="code-plan", slug="v10-idle-conductor-plan", cwd="/x",
                             parent_slug="v10-idle-conductor", depth=2, liveness="idle",
                             route_id=_REAL_RID, route_file=_REAL_CLAUDE, route_node="plan")
-        views = route.collect_views([child], dispatch.collect.last_route_nodes)
+        record, _diagnostic = projection._route_record(child)
+        views = route.build_views([child], dispatch.collect.last_route_nodes, {_REAL_RID: record}, 1_000_000.0)
         self.assertEqual(views[0]["nodes"][0]["state"], "pending")
 
     def test_t2_5_narrow_width_overflow_zero(self):

@@ -56,8 +56,7 @@ _NOTICE_CONTINUATION = re.compile(
     r"(?:이어서|재개|작업)\s*(?:해(?:요|\s*줘|\s*주세요)?|하자)\s*[.!~]*\s*"
 )
 # Credentials a pasted prompt may carry. URL userinfo and Bearer values are masked by
-# `attempt_view.sanitize`; `sk-` keys as in `codex_parent_completion_replay._stderr_summary`;
-# the token prefixes as in `tools/install/extensions.py` SECRET_PATTERNS.
+# `attempt_view.sanitize`; the token prefixes as in `tools/install/extensions.py` SECRET_PATTERNS.
 _SECRETS = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S),
     re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
