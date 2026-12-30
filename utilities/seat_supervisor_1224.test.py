@@ -1016,6 +1016,44 @@ class Completion(Parented):
                 self.assertEqual([(told["to"]["harness"], told["to"]["session_id"]) for told in self.sealed()
                                   if told["dispatch_notice"]["attempt_id"] == attempt], [(self.sessions[S], S)])
 
+    def follows(self, meta):
+        """What one runner pass gives to be brought to ``A``, whose window went on to another server: ``(state, text)``."""
+        import peer_servers
+        store = jobs.peer_obligations.ObligationStore(self.jobs.parent)
+        with mock.patch("session_move.left", side_effect=lambda _harness, sid: sid == A), \
+                mock.patch.object(peer_servers, "own_name", return_value="node-b"), \
+                mock.patch("notice_text.language", return_value="en"), \
+                mock.patch.object(peer_servers, "follow_window") as follow:
+            self.runner_sends(meta)
+            self.assertEqual((self.sealed(), follow.call_count), ([], 0), "nobody here is told in its place")
+            for _round in range(2):              # the second look finds the first call still on its way
+                jobs.peer_steward._notice_round(store, {"runner_incarnation": "1:1:1"})
+        (_message, window, text, _root, storage, identity), = [call.args for call in follow.call_args_list]
+        self.assertEqual((window, storage), ((self.harness, A), A))
+        self.assertEqual(jobs.pending.read(self.jobs.parent, A, identity["delivery_id"])["state"], "claimed")
+        return text
+
+    def test_a_parent_whose_window_went_on_to_another_server_is_told_there_and_not_its_supervisor(self):
+        meta = self.job("moved")
+        self.supervise(S)
+        self.ended(A)
+        text = self.follows(meta)
+        self.assertIn("attempt_id=%s status=done" % meta["attempt_id"], text)
+        self.assertEqual(self.kept(meta), "claimed")
+
+    def test_so_is_what_a_job_that_still_runs_asks(self):
+        meta = self.team("asks", transport="headless", execution_surface="registered-headless", launch_claimed="1",
+                         launch_started="1", unit="_kernel/owner", managed_sealed_batch_id="batch-asks")
+        jobs.peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
+        with mock.patch.object(self, "supervise", lambda *argv: jobs.Native.supervise(self, *argv)):
+            self.asks_person(meta)
+        self.supervise(S)
+        self.ended(A)
+        text = self.follows(meta)
+        self.assertIn("gate=", text)
+        self.assertIn("It waits for the person's answer on node-b: in the panel or Fleet there", text)
+        self.assertNotIn("workflow-supervisor.py", text)
+
     def test_a_running_jobs_questions_and_alerts_stay_with_its_parent(self):
         meta = self.running("runs", **self.intent("att-runs", True))
         self.supervise(S)
@@ -1048,6 +1086,24 @@ class CodexParentTest(Completion, unittest.TestCase):
                         mock.patch("dispatch_batch_obligations.courier_open", return_value=True):
                     jobs.codex_completion._record_parent_session_ended(args, {meta["attempt_id"]}, None)
                     self.assertEqual(self._runner_wakes(meta), [(self.harness, S)] if supervised else [])
+
+
+    def test_the_word_of_a_courier_that_stops_does_not_follow_a_window_that_only_moved(self):
+        import dispatch_supervision
+        import peer_servers
+        meta = self.team("courier", transport="headless", execution_surface="registered-headless", launch_claimed="1",
+                         launch_started="1", unit="_kernel/owner", managed_sealed_batch_id="batch-courier")
+        jobs.peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
+        self.ended(A)
+        for reason, follows in (("parent-session-ended", 0), ("process-unverifiable", 1)):
+            with self.subTest(reason=reason), mock.patch("session_move.left", side_effect=lambda _harness, sid: sid == A), \
+                    mock.patch("dispatch_notice_state.notice_is_current", return_value=True), \
+                    mock.patch("dispatch_batch_obligations.courier_open", return_value=True), \
+                    mock.patch.object(peer_servers, "follow_window") as follow:
+                dispatch_supervision.materialize(self.jobs, {meta["attempt_id"]}, reason=reason)
+                self.runner_sends(meta)
+                jobs.peer_steward._notice_round(jobs.peer_obligations.ObligationStore(self.jobs.parent), {"runner_incarnation": "1:1:1"})
+                self.assertEqual(follow.call_count, follows)
 
 
 class OpenCodeParentTest(Completion, unittest.TestCase):

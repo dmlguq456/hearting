@@ -18,6 +18,9 @@ only tells where a window at that address is now. A conversation the person ende
 A server that took a conversation and let it go to a third one later has a ``.moved-`` name of its own that is newer
 than the one here.
 
+Registered work stays on this server: what runs ends here, what rests is started again here. The names say where its
+window went (``left``), and the runner here brings the end notice to it there (``peer_servers.follow_window``).
+
 Codex's shared service holds a conversation after its window is gone. ``codex archive`` makes it let go, so for Codex
 ``<file>`` is where that command puts it, and ``codex unarchive`` takes it from there when it is opened.
 
@@ -28,6 +31,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import dataclasses
+import glob
 import hashlib
 import importlib.util
 import json
@@ -126,6 +130,7 @@ class _Window:
     asked: bool = False      # a hand-over may have reached the other server
     there: bool | None = False  # the other server took it; None: nobody could say
     onward: str = ""         # the server it went on to from there
+    stays: list = dataclasses.field(default_factory=list)  # registered work that this server keeps
 
     @property
     def side(self):
@@ -208,6 +213,20 @@ def _took(window, names):
     if later and not _real(names):
         window.onward = later[-1]["server"]
     return bool(_real(names) or later)
+
+
+def left(harness, sid):
+    """Whether this conversation went on to another server, or its window is being closed for that right now.
+
+    Then what is kept here for it is still its own: nobody ended it. One that came back has its real name again."""
+    kept = {"claude": _KEPT[0], "codex": _KEPT[1]}.get(harness)
+    names = [str(path) for path in Path.home().glob(kept % glob.escape(sid) + "*")] if kept and sid else []
+    if harness == "codex" and names:  # its real name is in the other folder while it can be opened
+        names += [str(path) for path in Path.home().glob(_KEPT[2] % glob.escape(sid) + "*")]
+    moved, closing = _marks(names, "moved"), _marks(names, "closing")
+    if moved and not _real(names):
+        return True
+    return bool(closing) and int(closing[-1]["when"]) > (int(moved[-1]["when"]) if moved else 0)
 
 
 # --- which windows ---------------------------------------------------------
@@ -336,23 +355,66 @@ def _look(host, windows):
 
 
 def _waits_on(steward, window):
-    """``(reason, work)``: what the window's exit would wait on. What could only not be seen is looked at again."""
+    """``(reason, work)``: what the window's exit would wait on. What could only not be seen is looked at again.
+
+    Registered work that goes on without the window keeps nothing here: ``window.stays`` names it."""
     identity = {"harness": window.harness, "session_id": window.sid, "pane": window.pane,
                 "server": steward._HERDR_SESSION}
     for look in range(1, LOOKS + 1):
-        work = []
-        reason = steward.window_waits_on(identity, blockers=work)
+        work, window.stays = [], []
+        reason = steward.window_waits_on(identity, blockers=work, stays=window.stays)
         if look == LOOKS or not _UNSEEN.search(reason):
             return reason, work
         time.sleep(LOOK_AGAIN_SECONDS)
 
 
+def _staying(window, server, t):
+    """What becomes of the registered work this window leaves here, each a line; a route is named in one of them."""
+    named = set()
+    for key, which in (("session_move.stays", lambda work: work.process == "live"),
+                       ("session_move.unread", lambda work: work.delivery),
+                       ("session_move.unsure", lambda work: work.process != "quiescent"),
+                       ("session_move.rests", lambda work: True)):
+        names = sorted({work.route_id or work.attempt_id for work in window.stays if which(work)} - named)
+        named.update(names)
+        if names:
+            yield t(key, server=server, work=", ".join(names[:5]) + (" … (%d)" % len(names) if names[5:] else ""))
+
+
+def _programs(window):
+    """What the conversation's own command tool started and what still runs below its harness, by name and minutes.
+
+    Nobody registered it and it would end with the window. (Hearting's waiting hooks are not run by that tool.)"""
+    peer_address._tools_path()
+    from fleet.collectors import procscan
+    tree = procscan.proc_tree()
+    below = procscan.children_index(tree)
+    if window.harness == "claude":
+        own = [pid for row in peer_address.native_sessions() if (row["harness"], row["sid"]) == ("claude", window.sid)
+               for pid in below.get(row["pid"], ()) if any("/shell-snapshots/" in word for word in procscan._read_argv(pid) or ())]
+    else:  # the shared service runs the commands of every window; each command knows its conversation
+        own = [pid for pid, (parent, _age, comm) in tree.items()
+               if parent in tree and tree[parent][2].startswith("codex") and not procscan._exec_is_helper(pid, comm)
+               and procscan.read_environ(pid).get("CODEX_THREAD_ID") == window.sid]
+    names = []
+    for pid in own:
+        age = tree[pid][1]
+        while below.get(pid):
+            pid = below[pid][0]
+        words = procscan._read_argv(pid) or [tree[pid][2]]        # (of the rest only a script's name: it may hold a secret)
+        words = words[:1] + [word for word in words[1:3] if word.endswith((".py", ".sh", ".js"))][:1]
+        names.append("%s (%d min)" % (" ".join(map(os.path.basename, words)), age // 60))
+    return ", ".join(names)
+
+
 def _busy(steward, window, t):
     """What an open window still has to do here, each a line."""
+    programs = _programs(window)
+    if programs:
+        yield t("session_move.no.programs", programs=programs)
     waits, work = _waits_on(steward, window)
     if work:
-        names = sorted({route or attempt for attempt, route, _why in work})
-        yield t("session_move.no.work", work=", ".join(names))
+        yield t("session_move.no.work", work=", ".join(sorted({route or attempt for attempt, route, _why in work})))
     elif waits:
         yield t("session_move.no.busy", reason=waits)
     me = {"harness": window.harness, "session_id": window.sid}
@@ -467,6 +529,10 @@ def _drop_notes(window):
 
 def _close(steward, window, server, now):
     """The window's normal exit, until no process has the session. A signal waits, so that its end is known."""
+    t = ui_text.translator()
+    programs = _programs(window)
+    if programs:  # started since the look
+        raise _Stopped("%s - %s" % (window.shown, t("session_move.no.programs", programs=programs)))
     _note_closing(window, server, now)
     came = []
     _on_signal(lambda *_: came.append(True))
@@ -481,8 +547,18 @@ def _close(steward, window, server, now):
             observation={"phase": "cancelled", "reason": "session-move-stopped"})
         if duty["state"] != "cancelled":  # its exit keys are sent already: it does close
             gone = _until(lambda: _is_free(window), EXIT_SECONDS)
+            if not gone:  # nobody answers a late question of its harness by ending what runs in it
+                duty = steward.peer_obligations.ObligationStore().update(
+                    booked[1], state="cancelled", cleanup="complete", expected_phases={"waiting", "exit-requested"},
+                    observation={"phase": "cancelled", "reason": "session-move-stopped"})
+        said += " " + str((duty.get("observation") or {}).get("reason") or "")
     _on_signal(signal.default_int_handler)
     if not gone:
+        _, declined, tasks = said.partition("retire-declined-background-work stopped-background=")
+        if declined:  # its harness asked about what still runs in it, and it was left open
+            lines = json.JSONDecoder().raw_decode(tasks)[0]
+            named = [line for line in lines if " · " in line] or lines
+            raise _Stopped("%s - %s" % (window.shown, t("session_move.no.programs", programs=", ".join(named))))
         raise _Stopped("%s: %s" % (window.shown, " ".join(said.split())))
     window.live = False
     if came:
@@ -764,6 +840,8 @@ def _move(targets, server, dry_run, say, t):
         say(t("session_move.plan", server=server, tab=todo[0].label or "-", count=len(todo), size="%.1f" % size))
         for window in todo:
             say("  %s  %s" % (window.shown, window.cwd))
+            for line in _staying(window, server, t):
+                say("    " + line)
         if left:
             say(t("session_move.supervision", others=", ".join(left)))
     if dry_run:

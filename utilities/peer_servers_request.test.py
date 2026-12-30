@@ -60,7 +60,7 @@ PROGRAM = servers.HEARTING.replace("argv = sys.argv[3:]\n", "from types import S
 
 class RequestsBetweenServersTest(unittest.TestCase):
     setUpClass = classmethod(servers.PeerServersTest.setUpClass.__func__)
-    for _name in ("setUp", "program", "ways", "run_on", "take", "kept", "calls", "prompt"):
+    for _name in ("setUp", "program", "ways", "run_on", "take", "kept", "calls", "prompt", "lost_after_find"):
         locals()[_name] = getattr(servers.PeerServersTest, _name)
 
     def server(self, name, live, tags):
@@ -270,15 +270,6 @@ class RequestsBetweenServersTest(unittest.TestCase):
         self.assertEqual(([one["n"] for one in record["revisions"]], record["revisions"][1]["followups"], record["unheard"]), ([1, 2], [], []))
         self.assertEqual((self.take("node-c", PEER), len(self.kept("node-c"))), ([], 2))
         self.assertIn("followup=1", self.request(rq, "--rev", "smaller", text="Half").stdout)     # settled: said once more is meant
-
-    def lost_after_find(self, way="cut"):
-        """The look-up is answered; the call that seals goes ``way`` (``cut``: it runs there and its answer is lost)."""
-        self.program(self.root / "bin/ssh", servers.SSH.replace(
-            'way = json.load', 'asked = sys.stdin.read() if "__arrive" in argv[-1] else ""\nway = json.load', 1).replace(
-            'if way == "off":', 'if \'"op": "find"\' in asked: way = "open"\nif way == "off":', 1).replace(
-            'stdout=subprocess.DEVNULL if way == "cut" else None)', 'input=asked.encode(), '
-            'stdout=subprocess.DEVNULL if way == "cut" else None)', 1))
-        self.ways({"node-b>node-c": way})
 
     # --- (4): a new revision, a follow-up and a cancel
 

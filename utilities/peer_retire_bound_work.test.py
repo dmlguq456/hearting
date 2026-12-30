@@ -46,6 +46,9 @@ sys.modules[spec.name] = steward
 spec.loader.exec_module(steward)
 
 
+REAL_QUIESCENCE = processes._attempt_process_quiescence_impl       # before any test stands in for it
+
+
 class RetireBoundWorkTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -188,6 +191,137 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.write_rows(("done", active))
         self.assert_refused("pending", [(active, "registered-process-live")],
                             "이 세션이 맡긴 일의 프로세스가 아직 실행 중입니다")
+
+    def test_what_goes_on_without_its_window(self):
+        told = {"parent_completion_delivery": "codex-native-queue"}
+        owner, stage = self.row("owner", **told), self.row("stage", parent_completion_delivery="parent-runtime-supervised")
+        alone = self.row("alone", route=False, route_id="rt-other", **told)
+        working = self.row("working", parent_completion_delivery="parent-runtime-supervised", dispatch_depth="2",
+                           parent_attempt_id=owner["attempt_id"])
+        polled = self.row("polled", route=False, parent_completion_delivery="poll-fallback")
+        live = lambda *rows: processes.ProcessTableScan(  # noqa: E731
+            {row["attempt_id"]: ((424243, "30", "S"),) for row in rows}, {})
+        for name, rows, running, held in (
+                ("a running owner and its last stage", (owner, stage), (owner,), ()),
+                ("a route that nothing runs of", (owner, stage), (), ()),
+                ("a stage that runs for its owner", (owner, working), (working,), ()),
+                ("one that runs beside one that rests", (owner, alone), (alone,), ()),
+                ("work whose end is told to nobody", (polled,), (polled,), (polled,))):
+            with self.subTest(name):
+                self.scan = live(*running)
+                self.write_rows(*(("open", row) for row in rows))
+                with processes.process_table_scan_scope(fresh=True):
+                    work, _state = obligations.bound_work_for_pane(
+                        self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs, retiring=True)
+                waits, going = obligations.without_window(work)
+                self.assertLessEqual({item.attempt_id for item in waits}, {row["attempt_id"] for row in held})
+                self.assertEqual(bool(waits), bool(held), work)
+                self.assertLessEqual({row["attempt_id"] for row in running if row not in held}, {item.attempt_id for item in going})
+                self.assertEqual(len(waits) + len(going), len(work))
+                self.assertTrue(work)
+
+    def test_work_whose_process_cannot_be_read_stays_where_its_end_is_told(self):
+        for carrier, goes in (("codex-native-queue", True), ("poll-fallback", False)):
+            with self.subTest(carrier=carrier), patch.object(processes, "_attempt_process_quiescence_impl",
+                    return_value=processes.ProcessQuiescence("unverifiable", "process-identity-missing")):
+                self.write_rows(("open", self.row("unseen", note="-", failure_class="-", parent_completion_delivery=carrier)))
+                with processes.process_table_scan_scope(fresh=True):
+                    work, _state = obligations.bound_work_for_pane(
+                        self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs, retiring=True)
+                self.assertEqual([(item.reason, item.process) for item in work], [("registered-route-open", "unverifiable")])
+                self.assertEqual([len(part) for part in obligations.without_window(work)], [0, 1] if goes else [1, 0])
+
+    def test_work_registered_and_never_launched_rests(self):
+        for carrier in ("poll-fallback", "codex-native-queue"):
+            with self.subTest(carrier=carrier), patch.object(processes, "_attempt_process_quiescence_impl", REAL_QUIESCENCE):
+                self.jobs.unlink(missing_ok=True)
+                row = self.row("registered", attempt_schema_version="2", dispatch_depth="1", transport="headless",
+                               execution_surface="registered-headless", registered_worker="1", launch_fence="registry-v1",
+                               fallback_hop="same-harness-headless", parent_completion_delivery=carrier)
+                for key in ("pid", "pid_start", "note", "failure_class"):
+                    del row[key]
+                self.assertTrue(dispatch.claim_attempt_row(
+                    self.jobs, row["attempt_id"], "\t".join(self.fields("open", row)), launch=False))
+                with processes.process_table_scan_scope(fresh=True):
+                    work, _state = obligations.bound_work_for_pane(
+                        self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs, retiring=True)
+                self.assertEqual([(item.reason, item.process) for item in work], [("registered-route-open", "quiescent")])
+                self.assertEqual([len(part) for part in obligations.without_window(work)], [0, 1])
+
+    def test_a_row_that_stays_is_told_by_its_own_facts_whatever_its_route_says(self):
+        """Every mix of what a row may show: whether it runs, its result, its route, and who is told."""
+        seen = set()
+        for process in ("live", "ended", "never started", "taken up and not seen"):
+            for result in ("", "unread", "unknown") if process == "ended" else ("",):
+                for route in ("open", "open, a newer row", "closed", "gone", "none"):
+                    for told in (True, False):
+                        with self.subTest(process=process, result=result, route=route, told=told):
+                            self.outcome_path.unlink(missing_ok=True)
+                            self.route_path.write_text(json.dumps(self.route))
+                            never = {"launch_claimed": "0"}
+                            carrier, other = ({"parent_completion_delivery": name} for name in (
+                                ("codex-native-queue", "codex-managed-gateway")[::1 if told else -1]))
+                            row = self.row("this", route=route != "none", **carrier)
+                            status = "done" if process == "ended" else "open"
+                            if process == "live":
+                                self.scan = processes.ProcessTableScan({row["attempt_id"]: ((424243, "30", "S"),)}, {})
+                            elif process != "ended":
+                                for key in ("pid", "pid_start", "note", "failure_class"):
+                                    del row[key]
+                                row.update(never if process == "never started" else {"launch_claimed": "1"})
+                            if result == "unknown":
+                                row["delivery_intent"] = "1"
+                            elif result == "unread":
+                                row.update({"route_id": "rt-none", "route_node": "execute"} if route == "none" else {})
+                                row.update(dispatch._delivery_intent_values(self.fields("done", row), row))
+                                self.create_delivery(row).stat()
+                            newer = self.row("newer", **other)      # what it is told says nothing of this one
+                            for key in ("pid", "pid_start", "note", "failure_class"):
+                                del newer[key]
+                            rows = [(status, row)] + ([("open", {**newer, **never})] if route == "open, a newer row" else [])
+                            self.write_rows(*rows)
+                            if route == "closed":
+                                self.closed_pass(row)
+                            elif route == "gone":
+                                self.route_path.unlink()
+                            quiescence = (REAL_QUIESCENCE if status == "open" and process != "live" else
+                                          lambda *_a, **_k: processes.ProcessQuiescence("quiescent", "fixture"))
+                            with patch.object(processes, "_attempt_process_quiescence_impl", quiescence), \
+                                    processes.process_table_scan_scope(fresh=True):
+                                work, state = obligations.bound_work_for_pane(
+                                    self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs, retiring=True)
+                            self.scan = processes.ProcessTableScan({}, {})
+                            self.assertEqual(state, "observed")
+                            held, going = obligations.without_window(work)
+                            runs = process in ("live", "taken up and not seen")
+                            stays = result != "unknown" and (told or not runs and not result)
+                            mine = [item for item in work if item.attempt_id == row["attempt_id"]]
+                            self.assertEqual([item for item in held if item.attempt_id == row["attempt_id"]], [] if stays else mine)
+                            self.assertEqual([item for item in going if item.attempt_id != row["attempt_id"]],
+                                             [item for item in work if item.attempt_id != row["attempt_id"]])
+                            if runs or result:
+                                self.assertTrue(mine)
+                            for item in work:                    # a retire waits for each of them, as it did
+                                self.assertNotEqual(obligations.completion_readiness(item).state, "ready")
+                            seen.update((item.reason, stays) for item in mine)
+        self.assertEqual({reason for reason, _stays in seen}, {
+            "registered-process-live", "registered-process-unknown", "registered-route-open", "registered-route-unknown",
+            "registered-delivery-unread", "registered-delivery-unknown"})
+
+    def test_a_result_nobody_read_stays_only_when_it_is_brought_after_the_window(self):
+        for carrier, follows in (("codex-native-queue", True), ("codex-managed-gateway", False)):
+            with self.subTest(carrier=carrier):
+                row = self.row("unread", note="completed-marker")
+                row["parent_completion_delivery"] = carrier
+                row.update(dispatch._delivery_intent_values(self.fields("done", row), row))
+                self.closed_pass(row)
+                self.write_rows(("done", row))
+                self.create_delivery(row)
+                with processes.process_table_scan_scope(fresh=True):
+                    work, _state = obligations.bound_work_for_pane(
+                        self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs, retiring=True)
+                self.assertEqual([item.reason for item in work], ["registered-delivery-unread"])
+                self.assertEqual([len(part) for part in obligations.without_window(work)], [0, 1] if follows else [1, 0])
 
     def test_one_answer_about_a_window_is_one_look(self):
         # Every row stated the session ledgers twice and walked /proc by itself: 43 rows took 10 s,

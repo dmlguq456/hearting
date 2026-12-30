@@ -5091,6 +5091,10 @@ def prompt_origin(text, harness, session_id):
                 return None
             return {**base, "kind": "runtime-completion", "name": "Hearting runtime",
                     "producer_binding": legacy_binding, "legacy": True}
+        if producer is None and sender.get("server") and not sender.get("session_id") \
+                and sender.get("name") == "Hearting runtime":
+            # Another server's runner, to a window that came here from there (peer_servers.follow_window).
+            return {**base, "kind": "runtime-completion", "name": "Hearting runtime"}
         if (producer is not None or sender.get("harness") not in {"claude", "codex", "opencode"}
                 or not sender.get("session_id")):
             return None

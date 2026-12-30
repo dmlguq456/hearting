@@ -5188,6 +5188,26 @@ class NextLegReceiptTest(unittest.TestCase):
         with_info = self._receipt(apply_followup=followup)
         self.assertEqual(JOIN.canonical_receipt_digest(plain), JOIN.canonical_receipt_digest(with_info))
 
+    def test_a_session_on_another_server_reads_no_command_of_this_registry(self):
+        summary = ("Finished: move it\nResult: PASS. Checked twice\nTo fix something: /usr/bin/python3.11 /home/u/.local/share/h/utilities/"
+                   "capability-route.py correct --attempt-id att-1 --message-file <file>\nRecord: /nas/report.md")
+        done = {"children": [{"attempt_id": "owner", "required_action": "advance-completed", "next_leg": self.NEXT_LEG}]}
+        with mock.patch.object(JOIN, "_failure_lines", return_value=([], False)), \
+                mock.patch.object(JOIN, "_completion_work_followup",
+                                  return_value=JOIN.runtime_v1_followup_prefix(True, "en") + "\n" + summary + "\nNext: "
+                                  + self.NEXT_LEG["compose_command"]):
+            text = JOIN.moved_followup_text(done, jobs="/x/jobs.log", lang="en")
+        self.assertEqual(text.splitlines()[1:], ["Finished: move it", "Result: PASS. Checked twice", "Record: /nas/report.md",
+                                                 "Next: " + self.NEXT_LEG["compose_command"]])
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        jobs = Path(tmp.name) / "jobs.log"
+        jobs.write_text(row("done", "owner", "parent", "task", process_metadata={"dispatch_depth": "1", "worker_type": "owner"}))
+        failed = {"children": [{"attempt_id": "owner", "required_action": "inspect-done-failure"}]}
+        self.assertIn("utilities/", JOIN.completion_followup_text(failed, jobs=str(jobs)))
+        with mock.patch.object(JOIN, "_own_end", return_value={"verdict": "BLOCKED", "blocker": "which of the two?", "artifact": "/nas/report.md"}):
+            self.assertEqual(JOIN.moved_followup_text(failed, jobs=str(jobs)),
+                             "owner - Verdict: BLOCKED. Blocker: which of the two?. Report: /nas/report.md")
+
     def _receipt(self, **child_extra):
         child = {"attempt_id": "att-0000000000000000000000000000bbbb", "status": "done", "readiness": "ready",
                  "reason": "registry-closed", "required_action": "advance-completed", "harness": "claude",

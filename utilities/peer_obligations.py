@@ -3788,6 +3788,9 @@ class ObligationStore:
                             "native_request_context_conflict"):
                     if key in current_observation:
                         observation[key] = current_observation[key]
+                if "follows" in current_observation:
+                    # The words already on their way to another server stay what they were.
+                    observation.setdefault("follows", current_observation["follows"])
                 if "retire_held_told" in current_observation:
                     # A later wait replaces the observation, not what was already reported.
                     observation.setdefault("retire_held_told",
@@ -4564,6 +4567,18 @@ def pane_readiness(
     return completion_readiness(observation, purpose=purpose)
 
 
+def without_window(bound) -> tuple[tuple, tuple]:
+    """``(held, going)``: the bound work of a window that goes on on another server, split into what still needs the
+    window here and what does not.
+
+    Each row is judged by its own facts, not by the reason a retire waits for it. One that runs, or may, and one with
+    a result nobody read go on without the window where its session is told of it, or of its owner's end for a stage;
+    one whose result cannot be read keeps it. Of any other nothing is lost, whatever its route says."""
+    going = tuple(work for work in bound if isinstance(work, RetireWorkBlocker) and work.delivery != "unknown" and (
+        work.told or work.process == "quiescent" and not work.delivery))
+    return tuple(work for work in bound if work not in going), going
+
+
 def execution_attempts_for_processes(processes: Iterable[dict]) -> tuple[str, ...]:
     """Read only the exact foreground processes' existing dispatch tags."""
     from dispatch_contract import ATTEMPT_DESCENDANT_ENV, _runtime_ancestry_proc_stat
@@ -4671,10 +4686,11 @@ def _retire_bound_work(jobs, view, rows):
     """Check only live processes, open routes and current unread results."""
     from capacity_auto_resume import pending_capacity_resume
     from dispatch_attempt_policy import TERMINAL_STATES
-    from dispatch_contract import observed_attempt_liveness
+    from dispatch_contract import attempt_row_never_started, observed_attempt_liveness
     from dispatch_completion_join import route_free_delivery
     from dispatch_notice_state import bound_route, closed_outcome
     from dispatch_replacement import effective_attempts
+    from harness_capabilities import HARNESSES, parent_completion
     from owner_route_binding import CURRENT_ROUTE_STATUSES, resolve_owner_route_lifecycle
 
     def binding(metadata):
@@ -4721,6 +4737,7 @@ def _retire_bound_work(jobs, view, rows):
         return max(ranked)[-1] if ranked else None
 
     unread, unknown = _retire_deliveries(jobs, rows)
+    carriers = {parent_completion(harness)["carrier"] for harness in HARNESSES}
     for status, metadata in rows:
         attempt = metadata["attempt_id"]
         route = metadata.get("route_id") or metadata.get("owner_route_id", "")
@@ -4728,11 +4745,18 @@ def _retire_bound_work(jobs, view, rows):
             process = observed_attempt_liveness(status, metadata).process_state
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             process = "unknown"
+        never_started = all(attempt_row_never_started(list(record.fields))
+                            for record in view.completion_attempt_records(attempt))
+        answering = _retire_answering_row(view, metadata)
+        facts = {"told": answering.get("parent_completion_delivery") in carriers, "answers": answering["attempt_id"],
+                 "process": "quiescent" if never_started and process != "live" else process,
+                 "delivery": ("" if process == "live" else         # (what runs has no result yet)
+                              "unread" if attempt in unread else "unknown" if attempt in unknown else "")}
         if process == "live":
-            yield RetireWorkBlocker(attempt, route, "pending", "registered-process-live")
+            yield RetireWorkBlocker(attempt, route, "pending", "registered-process-live", **facts)
             continue
         if attempt in unread:
-            yield RetireWorkBlocker(attempt, route, "pending", "registered-delivery-unread")
+            yield RetireWorkBlocker(attempt, route, "pending", "registered-delivery-unread", **facts)
             continue
         try:
             route_open = False
@@ -4749,13 +4773,13 @@ def _retire_bound_work(jobs, view, rows):
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             route_open, route_known = False, False
         if route_open:
-            yield RetireWorkBlocker(attempt, route, "pending", "registered-route-open")
+            yield RetireWorkBlocker(attempt, route, "pending", "registered-route-open", **facts)
         elif process != "quiescent":
-            yield RetireWorkBlocker(attempt, route, "unknown", "registered-process-unknown")
+            yield RetireWorkBlocker(attempt, route, "unknown", "registered-process-unknown", **facts)
         elif attempt in unknown:
-            yield RetireWorkBlocker(attempt, route, "unknown", "registered-delivery-unknown")
+            yield RetireWorkBlocker(attempt, route, "unknown", "registered-delivery-unknown", **facts)
         elif not route_known:
-            yield RetireWorkBlocker(attempt, route, "unknown", "registered-route-unknown")
+            yield RetireWorkBlocker(attempt, route, "unknown", "registered-route-unknown", **facts)
 
 
 def _conflicting_retire_rows(view, attempt):
