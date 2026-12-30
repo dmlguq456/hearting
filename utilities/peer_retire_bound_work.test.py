@@ -189,6 +189,29 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.assert_refused("pending", [(active, "registered-process-live")],
                             "이 세션이 맡긴 일의 프로세스가 아직 실행 중입니다")
 
+    def test_what_goes_on_without_its_window(self):
+        told = {"parent_completion_delivery": "codex-native-queue"}
+        owner, stage = self.row("owner", **told), self.row("stage", parent_completion_delivery="parent-runtime-supervised")
+        alone = self.row("alone", route=False, route_id="rt-other", **told)
+        polled = self.row("polled", route=False, parent_completion_delivery="poll-fallback")
+        live = lambda *rows: processes.ProcessTableScan(  # noqa: E731
+            {row["attempt_id"]: ((424243, "30", "S"),) for row in rows}, {})
+        for name, rows, running, held in (
+                ("a running owner and its last stage", (owner, stage), (owner,), ()),
+                ("a route that waits for its window", (owner, stage), (), (owner, stage)),
+                ("another job that waits", (owner, alone), (alone,), (owner,)),
+                ("work whose end is told to nobody", (polled,), (polled,), (polled,))):
+            with self.subTest(name):
+                self.scan = live(*running)
+                self.write_rows(*(("open", row) for row in rows))
+                with processes.process_table_scan_scope(fresh=True):
+                    work, _state = obligations.bound_work_for_pane(
+                        self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs, retiring=True)
+                waits, going = obligations.without_window(work)
+                self.assertLessEqual({item.attempt_id for item in waits}, {row["attempt_id"] for row in held})
+                self.assertEqual(bool(waits), bool(held), work)
+                self.assertLessEqual({row["attempt_id"] for row in running if row not in held}, {item.attempt_id for item in going})
+
     def test_one_answer_about_a_window_is_one_look(self):
         # Every row stated the session ledgers twice and walked /proc by itself: 43 rows took 10 s,
         # several times over before a window closed (12-30).

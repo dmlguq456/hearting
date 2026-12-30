@@ -118,6 +118,50 @@ elif argv[0] == "duty":
     print(json.dumps(steward.peer_obligations.ObligationStore().get(steward._message_obligation_id(argv[1]))))
 elif argv[0] == "row":
     print(json.dumps(steward.peer_message._read_pending(argv[1])))
+elif argv[0] == "work":     # registered work of this session: started ("open"), or ended and its notice kept for it
+    import dispatch_contract as contract, dispatch_completion_join as join
+    from harness_capabilities import parent_completion
+    root = contract.resolve_dispatch_state_root(contract.resolve_agent_home())
+    jobs, attempt, state = root / "jobs.log", argv[1], argv[2]
+    os.umask(0o077)
+    root.mkdir(parents=True, exist_ok=True)
+    if not jobs.exists() or attempt not in jobs.read_text():
+        meta = {"attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless", "registered_worker": "1",
+                "execution_surface": "registered-headless", "fallback_hop": "same-harness-headless", "attempt_id": attempt,
+                "parent_attempt_id": "att-parent", "worker_type": "stage", "harness": argv[3], "parent_sid": me[1],
+                "parent_harness": me[0], "parent_completion_delivery": parent_completion(me[0])["carrier"],
+                "parent_runtime_pid": "999999991", "parent_runtime_pid_start": "123456789", "artifact_root": home,
+                "route_id": "rt-" + "a" * 16, "route_hash": "sha256:" + "a" * 64, "route_node": attempt}
+        with open(jobs, "a") as rows:
+            rows.write("2026-12-30T00:00:00Z\topen\t%s\t%s\texecute\t%s\n" % (
+                home, home, ",".join("%s=%s" % item for item in meta.items())))
+        assert peer_obligations.retain_registered_completion(jobs, attempt, me[1])
+    if state == "done":
+        assert contract.close_attempt_row(jobs, attempt, "fixture-complete")
+        assert join.materialize_after_terminal_close(jobs, attempt)
+elif argv[0] == "look":     # one look of the runner at that work; then what its notice and its duty say
+    import contextlib, io, dispatch_contract as contract, dispatch_completion_join as join, peer_servers, session_shell
+    jobs = contract.resolve_dispatch_state_root(contract.resolve_agent_home()) / "jobs.log"
+    store, here = peer_obligations.ObligationStore(), []
+    steward._current_shell_binding = lambda h, s: ({"sid": s, "harness": h}, None)
+    session_shell.control = lambda *a, **k: {"ok": True, "state": "idle", "empty": True}
+    steward.cmd_prompt = lambda args, **k: here.append(open(args.body_file).read()) or 3
+    peer_servers.FOLLOW_SECONDS = 2
+    began = time.monotonic()
+    for duty in store.list(kinds={"registered-batch"}):
+        with contextlib.redirect_stdout(io.StringIO()):
+            steward._resume_registered_obligation(duty, store)
+    seconds = time.monotonic() - began
+    for child in peer_servers._NOTICES:
+        child.wait(60)
+    said = {"here": here, "seconds": seconds}
+    for attempt in argv[1:]:
+        row = join.current_attempt_row(jobs, attempt)
+        record = join.pending_delivery.read(jobs.parent, row.metadata["parent_sid"], row.metadata.get("delivery_id") or "delivery-none") or {}
+        said[attempt] = [record.get("state"), record.get("acked_by"), store.get(peer_obligations.stable_duty_id("registered-batch", {
+            "jobs": str(jobs.resolve()), "attempt_id": attempt, "session_id": row.metadata["parent_sid"],
+            "harness": row.metadata["parent_harness"], "server": "default"}))["state"]]
+    print(json.dumps(said))
 elif argv[0] == "ready":
     steward.peer_message.note_display_ready({"harness": me[0], "session_id": me[1]})
 else:
@@ -125,7 +169,7 @@ else:
 '''
 
 
-class PeerServersTest(unittest.TestCase):
+class _Servers(unittest.TestCase):
     @classmethod
     def setUpClass(cls):     # every command is its own process: they share the compiled modules
         cls.bytecode = tempfile.TemporaryDirectory()
@@ -183,10 +227,21 @@ class PeerServersTest(unittest.TestCase):
     def kept(self, server):
         return list((self.root / server).glob(".local/state/**/peer-messages/pending/*.json"))
 
+    def lost_after_find(self, way="cut"):
+        """The look-up is answered; the call that seals goes ``way`` (``cut``: it runs there and its answer is lost)."""
+        self.program(self.root / "bin/ssh", SSH.replace(
+            'way = json.load', 'asked = sys.stdin.read() if "__arrive" in argv[-1] else ""\nway = json.load', 1).replace(
+            'if way == "off":', 'if \'"op": "find"\' in asked: way = "open"\nif way == "off":', 1).replace(
+            'stdout=subprocess.DEVNULL if way == "cut" else None)', 'input=asked.encode(), '
+            'stdout=subprocess.DEVNULL if way == "cut" else None)', 1))
+        self.ways({"node-b>node-c": way})
+
     def calls(self):
         log = self.root / "ssh.log"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+
+class PeerServersTest(_Servers):
     def test_a_notice_goes_over_and_its_answer_comes_back(self):
         body = "[notice] it's \"quoted\"\n$(touch %s/ran) `id` \\ 'end'\n한글 줄" % self.root
         sent = self.prompt("2b", body)
@@ -515,6 +570,111 @@ class PeerServersTest(unittest.TestCase):
         path.write_text(sealed)
         self.assertEqual(passes(ref)["told"], 1)
         self.assertEqual(passes(ref)["told"], 0)
+
+
+class FollowWindowTest(_Servers):
+    """The end of registered work finds the window that started it, on whichever server that is now."""
+
+    MARK = ".moved-node-c-wA.tA1.pA1.1798570392"
+    KEPT = {"claude": ".claude/projects/-w/%s.jsonl", "codex": ".codex/archived_sessions/rollout-2026-12-30T01-02-03-%s.jsonl"}
+
+    def move(self, harness="claude", there="node-c"):
+        """What ``session move`` leaves: the window is open there, and here its conversation has the other name."""
+        path = self.root / "node-b" / (self.KEPT[harness] % ALICE + self.MARK)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}\n")
+        self.server("node-b", [], {"74": (harness, ALICE)})
+        self.server("node-a", [], {})
+        self.server("node-c", [["claude", BOB, "wB:pB3", "peer-b"]], {"2b": ("claude", BOB)})
+        live = json.loads((self.root / there / "live.json").read_text())
+        self.server(there, live + [[harness, ALICE, "wC:pC7", "lead"]], {"74": (harness, ALICE)})
+        return path
+
+    def work(self, attempt, state, worker="opencode", who="claude:" + ALICE):
+        done = self.run_on("node-b", who, "work", attempt, state, worker)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def look(self, *attempts):
+        done = self.run_on("node-b", None, "look", *attempts)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_it_reaches_the_window_there_once_and_is_received_here_only_then(self):
+        for harness in ("claude", "codex"):
+            with self.subTest(harness=harness):
+                self.setUp()
+                who = "%s:%s" % (harness, ALICE)
+                self.work("att-one", "open", who=who)
+                self.work("att-two", "open", "codex", who=who)
+                self.move(harness)
+                said = self.look("att-one", "att-two")          # both still run: nothing to say
+                self.assertEqual((said["att-one"], said["att-two"], self.calls()), ([None, None, "pending"],) * 2 + ([],))
+                self.work("att-one", "done")
+                said = self.look("att-one", "att-two")
+                self.assertEqual(said["att-one"][:2], ["acked", "held-on-node-c:" + who])
+                self.assertEqual((said["att-two"], said["here"]), ([None, None, "pending"], []))
+                got, = self.take("node-c", who)
+                self.assertIn("attempt_id=att-one status=done", got["text"])
+                self.assertIn("This work is on node-b, which this window has left", got["text"])
+                self.assertIn("@node-b Hearting runtime ; ref=", got["text"])
+                self.assertEqual(got["origin"], "Hearting runtime")              # not the person's own words
+                self.assertNotRegex(got["text"], r"utilities/[\w-]+\.py")      # no command that only node-b can answer
+                self.assertEqual(self.look("att-one", "att-two")["att-one"][2], "complete")
+                self.work("att-two", "done")
+                self.look("att-one", "att-two")
+                self.assertIn("attempt_id=att-two status=done", self.take("node-c", who)[0]["text"])
+                self.look("att-one", "att-two")
+                self.assertEqual(self.take("node-c", who), [])
+
+    def test_it_waits_while_that_server_is_away(self):
+        self.work("att-one", "done")
+        self.move()
+        self.ways({"node-b>node-c": "off"})
+        for _ in range(2):
+            self.assertEqual(self.again("att-one")[1:], [None, "pending"])
+        self.assertEqual(self.kept("node-c"), [])
+        self.lost_after_find()                                  # it arrives, and the answer is lost
+        self.assertEqual(self.again("att-one")[0], "claimed")
+        self.assertEqual(len(self.kept("node-c")), 1)
+        self.ways({})
+        self.assertEqual(self.again("att-one")[0], "acked")
+        self.assertEqual(len(self.take("node-c", "claude:" + ALICE)), 1)
+
+    def again(self, attempt):
+        """The next look after the wait that a call without an answer leaves."""
+        time.sleep(2)
+        return self.look(attempt)[attempt]
+
+    def test_a_slow_server_holds_nobody_up(self):
+        self.work("att-one", "done")
+        self.move()
+        self.ways({"node-b>node-c": "hang", "node-b>node-a": "hang"})
+        said = self.look("att-one")
+        self.assertEqual(said["att-one"][0], "claimed")
+        self.assertLess(said["seconds"], 5)
+
+    def test_it_goes_on_to_the_third_server_with_the_window(self):
+        self.work("att-one", "done")
+        self.move(there="node-a")
+        self.assertEqual(self.look("att-one")["att-one"][:2], ["acked", "held-on-node-a:claude:" + ALICE])
+        self.assertEqual(len(self.take("node-a", "claude:" + ALICE)), 1)
+
+    def test_a_window_that_came_back_is_told_here(self):
+        self.work("att-one", "done")
+        path = self.move()
+        path.rename(str(path)[:-len(self.MARK)])
+        self.server("node-b", [["claude", ALICE, "wA:pA9", "lead"]], {"74": ("claude", ALICE)})
+        self.server("node-c", [], {})
+        said = self.look("att-one")
+        self.assertIn("attempt_id=att-one status=done", said["here"][0])
+        self.assertNotIn("which this window has left", said["here"][0])
+        self.assertEqual(self.calls(), [])
+
+    def test_a_window_the_person_ended_is_not_looked_for(self):
+        self.work("att-one", "done")
+        self.server("node-b", [], {})
+        self.assertEqual(self.look("att-one")["att-one"][0], "expired")
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":

@@ -172,7 +172,7 @@ elif argv[2] == "retire":                         # (here alone: the driver send
 
 # The command itself, with what it reads of live processes taken from the world, and a kill at a named step.
 DRIVER = r'''
-import json, os, signal, sys
+import json, os, signal, sys, types
 sys.path.insert(0, "@UTIL@")
 import peer_address, peer_servers, session_move
 home, (cut, *argv) = os.environ["HOME"], sys.argv[1:]
@@ -186,9 +186,13 @@ peer_address.presence = lambda h, sid, **_: "present" if sid in world().get("ali
 load = session_move._load_steward
 def steward():
     module = load()
-    def waits(identity, blockers=None):           # ("busy": what each look in turn says, then nothing any more)
+    def waits(identity, blockers=None, stays=None):   # ("busy": what each look in turn says, then nothing any more)
         sid = identity["session_id"]
         blockers += [tuple(one) for one in world().get("work", {}).get(sid, [])]
+        runs = world().get("runs", {}).get(sid, [])
+        blockers += [tuple(one) for one in runs if stays is None]
+        if stays is not None:
+            stays += [types.SimpleNamespace(attempt_id=one[0], route_id=one[1]) for one in runs]
         said = world().get("busy", {}).get(sid, [])[looks.count(sid):]
         looks.append(sid)
         return said[0] if said else "bound-registered-work-pending" if blockers else ""
@@ -660,6 +664,42 @@ class SessionMoveTest(unittest.TestCase):
         self.world(self.here, work={BEN: [["att-1", "rt-77", "open"], ["att-2", "", "open"]]})
         self.refused("[b2] Claude - work it started is still open: att-2, rt-77")
 
+    def test_work_that_still_runs_stays_here_and_its_window_moves(self):
+        runs = {BEN: [["att-1", "rt-77", "registered-process-live"], ["att-2", "rt-77", "registered-route-open"],
+                      ["att-3", "", "registered-process-live"]]}
+        self.world(self.here, runs=runs)
+        line = "  [b2] Claude  %s\n    맡긴 작업은 여기서 마저 돌고, 끝나면 node-c 서버로 옮겨 간 창에 알립니다: att-3, rt-77\n" % self.work
+        for extra in (("--dry-run",), ()):
+            done = self.move("w1:t2", *extra, lang="ko")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn(line, done.stdout)
+            self.assertEqual(done.stdout.count("맡긴 작업"), 1)          # the others started none
+        self.assert_there()
+
+    def test_the_names_say_whether_a_conversation_left(self):
+        def left(harness, sid):
+            code = "import sys; sys.path.insert(0, %r); import session_move; print(session_move.left(%r, %r))" % (str(HERE), harness, sid)
+            return subprocess.run([sys.executable, "-c", code], env={"HOME": str(self.here), "PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"},
+                                  capture_output=True, text=True, check=True, timeout=60).stdout.strip() == "True"
+
+        shelf = self.here / ".codex/archived_sessions"
+        shelf.mkdir(parents=True)
+        for harness, sid, path, kept in (("claude", ANN, self.here / FILES[ANN], self.here / FILES[ANN]),
+                                         ("codex", COD, self.here / FILES[COD], shelf / os.path.basename(FILES[COD]))):
+            with self.subTest(harness):
+                self.assertFalse(left(harness, sid))                       # open here, or ended here
+                closing = Path("%s.closing-node-c-w1.t2.p3.1700000000" % kept)
+                os.symlink(kept.name, closing)
+                self.assertTrue(left(harness, sid))                        # its window is being closed for the move
+                moved = Path("%s.moved-node-c-w1.t2.p3.1700000000" % kept)
+                path.rename(moved)
+                self.assertTrue(left(harness, sid))
+                closing.unlink()
+                self.assertTrue(left(harness, sid))
+                shutil.copy(moved, path)                                   # it came home again
+                self.assertFalse(left(harness, sid))
+        self.assertFalse(left("opencode", "ses_1"))
+
     def test_an_undelivered_message_keeps_it(self):
         env = {"HOME": str(self.here), "PATH": os.environ["PATH"], "HEARTING_TEST_ISOLATED": "1", "PYTHONDONTWRITEBYTECODE": "1"}
         subprocess.run([sys.executable, "-c", (
@@ -781,8 +821,9 @@ class WordsTest(unittest.TestCase):
         with mock.patch.object(steward, "_retire_target", return_value=("idle", identity, 0, None)), \
                 mock.patch.object(steward, "_retire_turn", return_value=("idle", "herdr")), \
                 mock.patch.object(steward, "_pane_readiness", return_value=ready) as readiness:
-            work = []
-            self.assertEqual(steward.window_waits_on(identity, blockers=work), "registered-route-open")
+            work, stays = [], []
+            self.assertEqual(steward.window_waits_on(identity, blockers=work, stays=stays), "registered-route-open")
+        self.assertIs(readiness.call_args.kwargs["stays"], stays)
         self.assertEqual(work, [("att-1", "rt-1", "registered-route-open")])
         self.assertEqual(readiness.call_args.kwargs["purpose"], "retire")
 

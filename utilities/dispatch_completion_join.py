@@ -1107,6 +1107,10 @@ def _expire_exact_pending(
                                   else successor[0])
                 if presence(parent_harness, holder) != "absent":
                     return "pending"
+                from peer_obligations import undeliverable_due
+                from session_move import left
+                if left(parent_harness, holder) and not undeliverable_due(pending_delivery.made_at(fresh_record)):
+                    return "protected"  # its window went on to another server, where the runner brings this
             expired = pending_delivery.expire_if_due(
                 root, recipient_key, delivery_id,
                 actor="dispatch-reconcile",
@@ -1949,13 +1953,18 @@ def unit_leg_report_line(metadata, *, jobs=None) -> str:
     "" for any other row, a leg that named no readable report, or an unreadable route."""
     if not finishes_route(metadata) or metadata.get("worker_type") in {"owner", "frame"}:
         return ""
+    artifact = _own_end(metadata).get("artifact")
+    return f"Report: {artifact}" if artifact else ""
+
+
+def _own_end(metadata) -> dict:
+    """What this attempt's own end says (``worker_bootstrap.attempt_outcome``); {} when it cannot be read."""
     try:
         import worker_bootstrap
         route = json.loads(Path(metadata.get("owner_route_file") or metadata["route_file"]).read_text())
-        artifact = worker_bootstrap.attempt_outcome(route, metadata).get("artifact")
+        return worker_bootstrap.attempt_outcome(route, metadata)
     except (OSError, ValueError, KeyError, TypeError):
-        return ""
-    return f"Report: {artifact}" if artifact else ""
+        return {}
 
 
 def unit_leg_reason_line(metadata) -> str:
@@ -2070,6 +2079,37 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
                              lang: str | None = None) -> str:
     if not include_provider_failure:
         return _completion_work_followup(receipt, jobs=jobs, legacy=True, lang=lang)  # exact shipped body for replay matching
+    lines, refused = _failure_lines(receipt, jobs, legacy_refusal_tail)
+    lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer, refused=refused,
+                                           legacy_refusal_tail=legacy_refusal_tail, lang=lang))
+    return "\n".join(lines)
+
+
+# A command of this server's registry, from the end of the sentence before it: it names an attempt or a route.
+_REGISTRY_COMMAND = re.compile(
+    r"[^.\n]*\S*python\S* \S*/utilities/[\w-]+\.py\b[^\n]*? --(?:jobs|attempt|attempt-id|route)[ =][^\n]*")
+
+
+def moved_followup_text(receipt: dict, *, jobs: str, lang: str | None = None) -> str:
+    """:func:`completion_followup_text` for a session that went on to another server: how the work ended and where its
+    report is, without the commands that only this server's registry can answer."""
+    text = completion_followup_text(receipt, jobs=jobs, lang=lang)
+    if text.startswith(runtime_v1_followup_forms(False) + runtime_v1_followup_forms(True)):
+        lines = _REGISTRY_COMMAND.sub("", text).splitlines()
+    else:
+        lines = [line.split(" `start` on the route")[0] for line in _failure_lines(receipt, jobs)[0]
+                 if not line.startswith("Blocker reported by ")]      # said below, for an owner as well
+        for child in receipt.get("children") or ():
+            with suppress(OSError, ValueError, KeyError, JoinContractError):
+                end = _own_end(exact_attempt_row(Path(jobs), child["attempt_id"]).metadata)
+                said = [f"{name}: {end[key]}" for name, key in (
+                    ("Verdict", "verdict"), ("Blocker", "blocker"), ("Report", "artifact")) if end.get(key)]
+                lines.append(f"{child['attempt_id']} - " + ". ".join(said) if said else "")
+    return "\n".join(line for line in lines if line.strip())
+
+
+def _failure_lines(receipt: dict, jobs: str, legacy_refusal_tail: bool = False) -> tuple[list[str], bool]:
+    """``(lines, refused)``: why each failed child ended, and whether a provider refused the content."""
     lines = []
     refused = False
     suppress_blocker_lines = _receipt_has_blocked_owner(jobs, receipt.get("children"))
@@ -2086,9 +2126,7 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
                 lines.append(cause)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)
-    lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer, refused=refused,
-                                           legacy_refusal_tail=legacy_refusal_tail, lang=lang))
-    return "\n".join(lines)
+    return lines, refused
 
 
 def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False, ignore_answer: bool = False, refused: bool = False, legacy_refusal_tail: bool = False, lang: str | None = None) -> str:

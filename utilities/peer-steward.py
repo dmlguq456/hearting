@@ -3017,9 +3017,9 @@ def retire_waits_on(duty_id):
     return window_waits_on((duty.get("intent") or {}).get("identity") or {}, _retire_booked_foreground(duty))
 
 
-def window_waits_on(identity, booked=None, blockers=None):
+def window_waits_on(identity, booked=None, blockers=None, stays=None):
     """What a retire of the window ``identity`` names would wait on now (``""``: nothing); it books nothing.
-    ``blockers`` (a list) takes the ``(attempt, route, why)`` of its open work."""
+    ``blockers`` (a list) takes the ``(attempt, route, why)`` of its open work; ``stays`` is ``_pane_readiness``'s."""
     global _HERDR_SESSION
     old_server, server = _HERDR_SESSION, identity.get("server") or "default"
     _HERDR_SESSION = None if server == "default" else server
@@ -3032,7 +3032,7 @@ def window_waits_on(identity, booked=None, blockers=None):
             return "target-identity-changed"
         readiness = _pane_readiness(identity["pane"], state, expected_harness=identity["harness"],
                                     expected_pane=identity["pane"], expected_sid=ident["session_id"],
-                                    purpose="retire", unselected_seat=booked)
+                                    purpose="retire", unselected_seat=booked, stays=stays)
         if readiness.state != "ready":
             if blockers is not None:
                 blockers.extend(readiness.blockers)
@@ -3042,6 +3042,16 @@ def window_waits_on(identity, booked=None, blockers=None):
                 _retire_screen_reason(identity["pane"], identity["harness"], _retire_seat(foreground)))
     finally:
         _HERDR_SESSION = old_server
+
+
+def _window_moves(harness, sid):
+    """Whether this conversation goes on on another server (``session_move.left``), so that its registered work here
+    neither holds its window nor loses the session to tell. What cannot be read moves nothing."""
+    try:
+        import session_move
+        return session_move.left(harness, sid)
+    except (ImportError, OSError, ValueError):
+        return False
 
 
 def _retire_followup_successor_pane(duty):
@@ -3710,13 +3720,15 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
                          expected_phases={"waiting"}, skip_unchanged=True,
                          observation={"phase": "waiting", "reason": reason or "target-identity-changed"})
             return
-        # The same booked pane and seat as the command reads (see cmd_retire).
+        # The same booked pane and seat, and the same work that may stay, as the command reads (see cmd_retire).
+        moves = _window_moves(ident["harness"], observed["session_id"])
         readiness = _pane_readiness(ident["pane"], state,
                                     expected_harness=ident["harness"],
                                     expected_sid=observed["session_id"],
                                     purpose="retire",
                                     read_context=read_context,
-                                    unselected_seat=_retire_booked_foreground(duty))
+                                    unselected_seat=_retire_booked_foreground(duty),
+                                    stays=[] if moves else None)
         if readiness.state != "ready":
             store.update(duty["id"], state="unknown" if readiness.state == "unknown" else "pending",
                          expected_phases={"waiting"}, skip_unchanged=True,
@@ -3949,10 +3961,12 @@ def cmd_retire(args):
         return finish(reason or f"agent-{retire_state}-{state_source}", pending=True)
     # From here the booked pane and its booked attachment are read as themselves: a
     # target's name finds no shell seat, and the framed pane would read as an empty box.
+    stays = [] if _window_moves(harness, ident["session_id"]) else None
+
     def retire_readiness():
         return _pane_readiness(pane, state, expected_harness=harness, expected_pane=pane,
                                expected_sid=ident["session_id"], purpose="retire",
-                               unselected_seat=booked_foreground)
+                               unselected_seat=booked_foreground, stays=stays)
 
     readiness = retire_readiness()
     if readiness.state != "ready":
@@ -3996,6 +4010,10 @@ def cmd_retire(args):
                           pending=True, blockers=readiness.blockers)
         if wait := _handoff_retire_deferral(duty):
             return finish(_retire_send_stopped(store, duty_id, wait, sent), pending=True)
+        for work in stays or ():  # the runner tells the session of its end from now on
+            if work.told and not peer_obligations.retain_registered_completion(
+                    _watch_selected_jobs_path(), work.attempt_id, ident["session_id"]):
+                return finish(_retire_send_stopped(store, duty_id, "registered-delivery-unknown", sent), pending=True)
         sent, stop, unknown = _send_retire_keys(store, duty, pane, harness, identity, seat, seen.get("epoch"))
         if stop == "retire-duty-changed":
             return finish(stop, pending=True)
@@ -6391,7 +6409,7 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
                     purpose="completion", target_observation=None, pane_info=None,
                     native_session_id=None, registry_append_only=False, read_context=None,
                     server=None, authority_out=None, selected_authority=None,
-                    unselected_seat=None):
+                    unselected_seat=None, stays=None):
     """Use the shared projection with exact native identity and registered bindings.
 
     Before a harness's first input herdr reports no session, and for a Codex TUI
@@ -6404,7 +6422,11 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
     ``unselected_seat`` is a retire's booked foreground when it booked an unselected
     seat (:func:`_unselected_seat`). Re-read now, that same seat in the same shell
     birth still has had no turn, so its ``unknown`` is no turn here too; a selected
-    seat's ``unknown`` and the bound-work checks stay as they are."""
+    seat's ``unknown`` and the bound-work checks stay as they are.
+
+    ``stays`` (a list), for a window that goes on on another server: it takes the bound
+    work that goes on here without the window (``peer_obligations.without_window``),
+    and that work holds the window no more."""
     try:
         if authority_out is not None:
             authority_out.update(rows=[], handover_keys=[])
@@ -6493,6 +6515,8 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
                     expected_handover_keys=(selected_authority.get("handover_keys")
                                             if isinstance(selected_authority, dict)
                                             else None))
+            if stays is not None:
+                bound, stays[:] = peer_obligations.without_window(bound)
         return peer_obligations.pane_readiness(
             server=server or _HERDR_SESSION or "default", pane=pane or "",
             harness=harness or "", session_id="" if unbound else sid or "", pid_birth=birth,
@@ -7722,7 +7746,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
     if (not notice_id and intent["carrier"] == "codex-native-queue" and recipient_harness == "codex"
             and recipient_sid == held_by[0]):      # (a supervisor is this runner's to tell)
         import dispatch_batch_obligations
-        if dispatch_batch_obligations.courier_open(jobs, row.attempt_id):
+        if (dispatch_batch_obligations.courier_open(jobs, row.attempt_id)
+                and not _window_moves(recipient_harness, recipient_sid)):
             return  # Its courier follows a Codex receiver itself; two senders would queue two copies.
     # A `lapsed` or `ended` arm is not watched, even while its holder carries another row's wake.
     if (not notice_id and holder and (arm or {}).get("state") not in {"lapsed", "ended"}
@@ -7736,7 +7761,10 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         # native process); positive death is still proven by the expiry rule below.
         presence = peer_address.presence(recipient_harness, recipient_sid,
                                          sessions=_pass_native_sessions(read_context))
-        if presence != "present":
+        # Its window went on to another server: what was kept for it goes there, below, for the days a letter waits.
+        moved = (presence == "absent" and _window_moves(recipient_harness, recipient_sid)
+                 and not (record and peer_obligations.undeliverable_due(pending.made_at(record))))
+        if presence != "present" and not moved:
             fresh = fresh_recipient_row()
             if fresh is None:
                 return
@@ -7815,7 +7843,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                          skip_unchanged=True)
             return
         pane = recipient_harness + ":" + recipient_sid
-        if transferred_is_current and transferred and transferred.get("state") == "pending":
+        if not moved and transferred_is_current and transferred and transferred.get("state") == "pending":
             if fresh_recipient_row() is None:
                 return
             _schedule_message_obligation(transferred, pane)
@@ -7844,9 +7872,9 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         if fresh_row is None:
             return
         row = fresh_row
-        if gate and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid):
+        if gate and not moved and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid):
             return  # Its queue would show the question after this turn, answered or not; the rest that follows gets it.
-        if recipient_harness == "claude" and (gate or not notice_id and row.status == "done"):
+        if not moved and recipient_harness == "claude" and (gate or not notice_id and row.status == "done"):
             # A Claude completion or gate is injected only through a resting shell. Anywhere
             # else the record stays pending: holding it under this 30 s claim would
             # keep the turn's Stop and the next input from carrying it.
@@ -7862,10 +7890,12 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             pending.reclaim(jobs.parent, storage_recipient, delivery_id,
                             now_ns=time.monotonic_ns())
         claim_owner = owner
+        import peer_servers
         try:
             claimed_members = pending.claim_ready_batch(
                 jobs.parent, storage_recipient, delivery_id, claim_owner=claim_owner,
-                lease_seconds=30, jobs=jobs, require_generation_proof=False,
+                lease_seconds=peer_servers.FOLLOW_SECONDS if moved else 30,
+                jobs=jobs, require_generation_proof=False,
                 retry_context=f"{recipient_harness}:{recipient_sid}:{pane}:{duty['id']}")
         except pending.PendingDeliveryError:
             # Positive holds and claims owned by another carrier leave every
@@ -7967,6 +7997,12 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                 claim_owner, recipient_harness, recipient_sid, jobs=jobs)
                 for member in claimed_members):
             release_members()
+            return
+        if moved:
+            store.update(duty["id"], skip_unchanged=True, observation={
+                "reason": "recipient-on-another-server", "session_id": recipient_sid})
+            peer_servers.follow_window(peer_message, (recipient_harness, recipient_sid),
+                                       [(jobs.parent, member_context)], storage_recipient)
             return
         first_member = transfer_members[0]
         producer_binding = {

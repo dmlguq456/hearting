@@ -1876,6 +1876,30 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(world.actions(), [])
         self.assertIn("reason=bound-registered-work-pending", line)
 
+    def test_a_window_that_goes_to_another_server_leaves_its_running_work_here(self):
+        from dispatch_contract import ObservedAttemptLiveness
+        import session_move
+        row = ("2026-12-30T00:00:00Z\topen\trepo\t-\tslug\tattempt_schema_version=2,dispatch_depth=1,transport=headless,"
+               "execution_surface=registered-headless,registered_worker=1,fallback_hop=same-harness-headless,harness=opencode,"
+               "worker_type=stage,attempt_id=att-goes-on,parent_sid=old-sid,parent_harness=codex,parent_completion_delivery=%s\n")
+        liveness = ObservedAttemptLiveness("alive", "fixture", "live", "fixture")
+        for moves, carrier, closes in ((True, "codex-native-queue", True), (False, "codex-native-queue", False),
+                                       (True, "poll-fallback", False)):
+            with self.subTest(moves=moves, carrier=carrier), \
+                    mock.patch.object(session_move, "left", return_value=moves), \
+                    split_patch("dispatch_contract.observed_attempt_liveness", return_value=liveness):
+                self.jobs_path.write_text(row % carrier)
+                world = _RetireWorld()
+                rc, line = self.retire(world)
+                self.assertEqual(rc, 0, line)
+                self.assertIn("retired=true" if closes else "reason=bound-registered-work-pending", line)
+                self.assertEqual(bool(world.actions()), closes)
+                duties = peer_steward.peer_obligations.ObligationStore().list(kinds={"registered-batch"})
+                self.assertEqual([duty["intent"]["identity"]["attempt_id"] for duty in duties],
+                                 ["att-goes-on"] if closes else [])          # the runner tells of its end from now on
+                for path in peer_steward.peer_obligations.ObligationStore().root.glob("registered-batch-*.json"):
+                    path.unlink()
+
     def host_retire(self, world, answer):
         """Retire with a shell seat whose host answers `retire-keys` with `answer`."""
         import session_shell

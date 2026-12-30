@@ -63,6 +63,9 @@ CONNECT_SECONDS = 4
 FIND_SECONDS = 8
 SEND_SECONDS = 15
 BACK_SECONDS = 4
+# How long the runner's own notice is one child's to bring, before the next one may: a search and a send, each perhaps
+# by way of a third server.
+FOLLOW_SECONDS = 90
 # Only what is open now is used: no password prompt, no host key accepted or rewritten.
 SSH_OPTIONS = ("-T", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
                "-o", "ConnectTimeout=%d" % CONNECT_SECONDS)
@@ -485,7 +488,7 @@ def ask_record(steward, me, record, op, asked, ref=None):
                                         steward._from_name(me["harness"], me["session_id"]), "", own)}, SEND_SECONDS)
 
 
-def _start_call(ref, server, asked):
+def _start_call(ref, server, asked, **more):
     """One bounded call to another server in a child of its own, tried once; nobody waits for it."""
     child = subprocess.Popen([sys.executable, str(_HERE / "peer-steward.py"), "__server-notice"],
                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -493,7 +496,7 @@ def _start_call(ref, server, asked):
     end_with_test(child)
     _NOTICES[:] = [one for one in _NOTICES if one.poll() is None] + [child]
     with contextlib.suppress(OSError):
-        child.stdin.write(json.dumps({"ref": ref, "server": server, "asked": asked}).encode())
+        child.stdin.write(json.dumps({"ref": ref, "server": server, "asked": asked, **more}).encode())
         child.stdin.close()
 
 
@@ -814,9 +817,43 @@ def tell_sender(steward, row, body):
     _start_call(row["ref"], sender["server"], asked)
 
 
+def follow_window(peer_message, window, batches, storage):
+    """Bring what the runner claimed for ``window``, ``(harness, session id)``, to the server it went on to
+    (``session_move``), found as a message typed to its old address finds it (:func:`place`).
+
+    A child asks (:func:`_start_call`), so nothing else the runner hands over waits for that server. The records are
+    received once it holds the text. Without that answer the claim runs out after ``FOLLOW_SECONDS``, and the runner's
+    next look sends the same text under the same ref, which goes in once (:func:`_taken`)."""
+    from dispatch_session_sweep import IDENTITY_KEY, moved_delivery_context
+    own = servers()[0] or socket.gethostname()
+    body = moved_delivery_context(batches, own)
+    ref = hashlib.sha256("\n".join((*window, body)).encode("utf-8")).hexdigest()[:32]
+    known = argparse.Namespace(peer_message=peer_message)
+    _start_call(ref, None, {
+        "schema": 1, "op": "send", "address": "%s:%s" % window, "expect": list(window), "body": body, "ref": ref,
+        "refs": [], "from": _envelope(known, "runtime", None, "Hearting runtime", "", own)}, claimed={
+            "storage": storage, "records": [[str(root), record["delivery_id"], record[IDENTITY_KEY]] for root, records in batches for record in records]})
+
+
+def _follow(asked, claimed):
+    """The child of :func:`follow_window`."""
+    import dispatch_pending_delivery as pending
+    placed = place(asked["address"], dict(zip(("harness", "session_id"), asked["expect"])), None) or {}
+    answer = ask(placed["host"], asked, SEND_SECONDS) if "host" in placed else {}
+    # ("delivery-given-up": it is there, and that session finds it at its next prompt.)
+    if answer.get("prompted") in ("true", "queued") or answer.get("reason") == "delivery-given-up":
+        for root, delivery_id, identity in claimed["records"]:
+            with contextlib.suppress(OSError, pending.PendingDeliveryError):
+                pending.ack_received(Path(root), claimed["storage"], delivery_id, expected_identity=identity,
+                                     acked_by="held-on-%s:%s" % (placed["server"], asked["address"]))
+
+
 def server_notice(steward):
-    """``peer-steward __server-notice``: the child ``tell_sender`` started."""
+    """``peer-steward __server-notice``: the child ``tell_sender`` or ``follow_window`` started."""
     told = json.loads(sys.stdin.buffer.read())
+    if "claimed" in told:
+        _follow(told["asked"], told["claimed"])
+        return 0
     host = servers()[1].get(told["server"])
     answer = ask(host, told["asked"], SEND_SECONDS) if host else {"unanswered": "server-not-registered"}
     outcome = answer.get("unanswered") or "%s:%s" % (answer.get("prompted"), answer.get("reason"))

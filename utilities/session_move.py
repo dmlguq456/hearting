@@ -18,6 +18,9 @@ only tells where a window at that address is now. A conversation the person ende
 A server that took a conversation and let it go to a third one later has a ``.moved-`` name of its own that is newer
 than the one here.
 
+Registered work that still runs stays on this server and ends here. The names say where its window went (``left``), and
+the runner here brings the end notice to it there (``peer_servers.follow_window``).
+
 Codex's shared service holds a conversation after its window is gone. ``codex archive`` makes it let go, so for Codex
 ``<file>`` is where that command puts it, and ``codex unarchive`` takes it from there when it is opened.
 
@@ -28,6 +31,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import dataclasses
+import glob
 import hashlib
 import importlib.util
 import json
@@ -125,6 +129,7 @@ class _Window:
     asked: bool = False      # a hand-over may have reached the other server
     there: bool | None = False  # the other server took it; None: nobody could say
     onward: str = ""         # the server it went on to from there
+    stays: list = dataclasses.field(default_factory=list)  # registered work that ends here without its window
 
     @property
     def side(self):
@@ -207,6 +212,20 @@ def _took(window, names):
     if later and not _real(names):
         window.onward = later[-1]["server"]
     return bool(_real(names) or later)
+
+
+def left(harness, sid):
+    """Whether this conversation went on to another server, or its window is being closed for that right now.
+
+    Then what is kept here for it is still its own: nobody ended it. One that came back has its real name again."""
+    kept = {"claude": _KEPT[0], "codex": _KEPT[1]}.get(harness)
+    names = [str(path) for path in Path.home().glob(kept % glob.escape(sid) + "*")] if kept and sid else []
+    if harness == "codex" and names:  # its real name is in the other folder while it can be opened
+        names += [str(path) for path in Path.home().glob(_KEPT[2] % glob.escape(sid) + "*")]
+    moved, closing = _marks(names, "moved"), _marks(names, "closing")
+    if moved and not _real(names):
+        return True
+    return bool(closing) and int(closing[-1]["when"]) > (int(moved[-1]["when"]) if moved else 0)
 
 
 # --- which windows ---------------------------------------------------------
@@ -335,12 +354,14 @@ def _look(host, windows):
 
 
 def _waits_on(steward, window):
-    """``(reason, work)``: what the window's exit would wait on. What could only not be seen is looked at again."""
+    """``(reason, work)``: what the window's exit would wait on. What could only not be seen is looked at again.
+
+    Registered work that goes on without the window keeps nothing here: ``window.stays`` names it."""
     identity = {"harness": window.harness, "session_id": window.sid, "pane": window.pane,
                 "server": steward._HERDR_SESSION}
     for look in range(1, LOOKS + 1):
-        work = []
-        reason = steward.window_waits_on(identity, blockers=work)
+        work, window.stays = [], []
+        reason = steward.window_waits_on(identity, blockers=work, stays=window.stays)
         if look == LOOKS or not _UNSEEN.search(reason):
             return reason, work
         time.sleep(LOOK_AGAIN_SECONDS)
@@ -350,8 +371,7 @@ def _busy(steward, window, t):
     """What an open window still has to do here, each a line."""
     waits, work = _waits_on(steward, window)
     if work:
-        names = sorted({route or attempt for attempt, route, _why in work})
-        yield t("session_move.no.work", work=", ".join(names))
+        yield t("session_move.no.work", work=", ".join(sorted({route or attempt for attempt, route, _why in work})))
     elif waits:
         yield t("session_move.no.busy", reason=waits)
     me = {"harness": window.harness, "session_id": window.sid}
@@ -756,6 +776,9 @@ def _move(targets, server, dry_run, say, t):
         say(t("session_move.plan", server=server, tab=todo[0].label or "-", count=len(todo), size="%.1f" % size))
         for window in todo:
             say("  %s  %s" % (window.shown, window.cwd))
+            if window.stays:
+                names = sorted({work.route_id or work.attempt_id for work in window.stays})
+                say("    " + t("session_move.stays", server=server, work=", ".join(names)))
         if left:
             say(t("session_move.supervision", others=", ".join(left)))
     if dry_run:

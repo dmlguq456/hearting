@@ -1016,6 +1016,43 @@ class Completion(Parented):
                 self.assertEqual([(told["to"]["harness"], told["to"]["session_id"]) for told in self.sealed()
                                   if told["dispatch_notice"]["attempt_id"] == attempt], [(self.sessions[S], S)])
 
+    def follows(self, meta):
+        """What one runner pass gives to be brought to ``A``, whose window went on to another server: ``(state, text)``."""
+        import peer_servers
+        from dispatch_session_sweep import moved_delivery_context
+        with mock.patch("session_move.left", side_effect=lambda _harness, sid: sid == A), \
+                mock.patch("dispatch_batch_obligations.courier_open", return_value=True), \
+                mock.patch.object(peer_servers, "follow_window") as follow:
+            self.runner_sends(meta)
+        self.assertEqual(self.sealed(), [], "nobody here is told in its place")
+        _message, window, batches, storage = follow.call_args.args
+        self.assertEqual((window, storage), ((self.harness, A), A))
+        (_root, (record,)), = batches
+        held = jobs.pending.read(self.jobs.parent, A, record["delivery_id"])
+        self.assertEqual(held["state"], "claimed")
+        return moved_delivery_context(batches, "node-b", lang="en")
+
+    def test_a_parent_whose_window_went_on_to_another_server_is_told_there_and_not_its_supervisor(self):
+        meta = self.job("moved")
+        self.supervise(S)
+        self.ended(A)
+        text = self.follows(meta)
+        self.assertIn("attempt_id=%s status=done" % meta["attempt_id"], text)
+        self.assertEqual(self.kept(meta), "claimed")
+
+    def test_so_is_what_a_job_that_still_runs_asks(self):
+        meta = self.team("asks", transport="headless", execution_surface="registered-headless", launch_claimed="1",
+                         launch_started="1", unit="_kernel/owner", managed_sealed_batch_id="batch-asks")
+        jobs.peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
+        with mock.patch.object(self, "supervise", lambda *argv: jobs.Native.supervise(self, *argv)):
+            self.asks_person(meta)
+        self.supervise(S)
+        self.ended(A)
+        text = self.follows(meta)
+        self.assertIn("gate=", text)
+        self.assertIn("It waits for the person's answer on node-b: in the panel or Fleet there", text)
+        self.assertNotIn("workflow-supervisor.py", text)
+
     def test_a_running_jobs_questions_and_alerts_stay_with_its_parent(self):
         meta = self.running("runs", **self.intent("att-runs", True))
         self.supervise(S)

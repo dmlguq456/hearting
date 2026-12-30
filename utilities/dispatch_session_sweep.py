@@ -1781,6 +1781,44 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
     return "\n\n".join(blocks)
 
 
+def moved_delivery_context(batches: list[tuple[Path, list[dict]]], server: str, *, lang: str | None = None) -> str:
+    """:func:`delivery_context` for a window that went on to another server; ``server`` is this one, where the work is.
+
+    It names no command that works only here, and says so last. The same records always give the same bytes: the
+    other server tells by them that a text sent again is the one it holds (``peer_servers.follow_window``)."""
+    from dispatch_recipient_receipt import receipt_marker
+
+    lang = lang or notice_text.language()
+    done, waiting = [], []
+    for root, records in batches:
+        for record in records:
+            receipt = record["receipt"]
+            if receipt.get("kind") == "supervision":
+                line = notice_text.text(
+                    "notice.moved.attention", "{attempt} needs a look on {server}: {reason}.", lang,
+                    attempt=receipt["owner_attempt_id"], server=server, reason=receipt["reason"])
+            else:
+                line = _bounded_receipt_text({**record, "attempts": 1}, lang)
+            line = "- " + line + "\n" + receipt_marker(record, record[STORAGE_KEY])
+            if is_completion_record(record):
+                from dispatch_completion_join import moved_followup_text
+                done += [line, moved_followup_text(receipt, jobs=str(record_jobs(root, record) or ""), lang=lang)]
+                continue
+            waiting.append(line)
+            if is_human_gate_record(record):
+                waiting.append(notice_text.text(
+                    "notice.moved.gate", "It waits for the person's answer on {server}: in the panel or Fleet there, "
+                    "or with `hearting run questions`.", lang, server=server))
+    if done:
+        done.insert(0, notice_text.text("notice.header.completion", COMPLETION_DELIVERY_HEADER, lang))
+    if waiting:
+        waiting.insert(0, notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang))
+    where = notice_text.text(
+        "notice.moved.where", "This work is on {server}, which this window has left: commands that name it work only "
+        "there. Give what is left to fix or to do as new work.", lang, server=server)
+    return "\n".join(filter(None, [*done, *waiting, where]))
+
+
 def split_carried(batches: list[tuple[Path, list[dict]]], text: str) -> tuple[list, set[int], str]:
     """Split claimed batches against ``text``, the input that opened this turn.
 

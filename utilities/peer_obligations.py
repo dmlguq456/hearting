@@ -8,7 +8,7 @@ from contextlib import contextmanager
 import copy
 from datetime import datetime
 import fcntl
-from functools import cache
+from functools import cache, partial
 import hashlib
 import importlib.util
 import json
@@ -4564,6 +4564,16 @@ def pane_readiness(
     return completion_readiness(observation, purpose=purpose)
 
 
+def without_window(bound) -> tuple[tuple, tuple]:
+    """``(held, going)``: a closing window's bound work, split into what still needs the window and what goes on here
+    without it: a route with a live registered process, whose end the session is told of."""
+    waits = [work for work in bound if isinstance(work, RetireWorkBlocker) and work.state == "pending"]
+    live, told = ({work.route_id or work.attempt_id for work in waits if which(work)} for which in (
+        lambda work: work.reason == "registered-process-live", lambda work: work.told))
+    going = tuple(work for work in waits if (work.route_id or work.attempt_id) in live & told)
+    return tuple(work for work in bound if work not in going), going
+
+
 def execution_attempts_for_processes(processes: Iterable[dict]) -> tuple[str, ...]:
     """Read only the exact foreground processes' existing dispatch tags."""
     from dispatch_contract import ATTEMPT_DESCENDANT_ENV, _runtime_ancestry_proc_stat
@@ -4675,6 +4685,7 @@ def _retire_bound_work(jobs, view, rows):
     from dispatch_completion_join import route_free_delivery
     from dispatch_notice_state import bound_route, closed_outcome
     from dispatch_replacement import effective_attempts
+    from harness_capabilities import HARNESSES, parent_completion
     from owner_route_binding import CURRENT_ROUTE_STATUSES, resolve_owner_route_lifecycle
 
     def binding(metadata):
@@ -4721,18 +4732,21 @@ def _retire_bound_work(jobs, view, rows):
         return max(ranked)[-1] if ranked else None
 
     unread, unknown = _retire_deliveries(jobs, rows)
+    carriers = {parent_completion(harness)["carrier"] for harness in HARNESSES}
     for status, metadata in rows:
         attempt = metadata["attempt_id"]
         route = metadata.get("route_id") or metadata.get("owner_route_id", "")
+        holds = partial(RetireWorkBlocker, attempt, route,
+                        told=metadata.get("parent_completion_delivery") in carriers)
         try:
             process = observed_attempt_liveness(status, metadata).process_state
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             process = "unknown"
         if process == "live":
-            yield RetireWorkBlocker(attempt, route, "pending", "registered-process-live")
+            yield holds("pending", "registered-process-live")
             continue
         if attempt in unread:
-            yield RetireWorkBlocker(attempt, route, "pending", "registered-delivery-unread")
+            yield holds("pending", "registered-delivery-unread")
             continue
         try:
             route_open = False
@@ -4749,13 +4763,13 @@ def _retire_bound_work(jobs, view, rows):
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             route_open, route_known = False, False
         if route_open:
-            yield RetireWorkBlocker(attempt, route, "pending", "registered-route-open")
+            yield holds("pending", "registered-route-open")
         elif process != "quiescent":
-            yield RetireWorkBlocker(attempt, route, "unknown", "registered-process-unknown")
+            yield holds("unknown", "registered-process-unknown")
         elif attempt in unknown:
-            yield RetireWorkBlocker(attempt, route, "unknown", "registered-delivery-unknown")
+            yield holds("unknown", "registered-delivery-unknown")
         elif not route_known:
-            yield RetireWorkBlocker(attempt, route, "unknown", "registered-route-unknown")
+            yield holds("unknown", "registered-route-unknown")
 
 
 def _conflicting_retire_rows(view, attempt):
