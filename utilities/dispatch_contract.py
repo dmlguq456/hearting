@@ -122,7 +122,7 @@ from dispatch_contract_base import (  # noqa: F401
     REVIEW_OUTPUT_BINDING_SCHEMA_VERSION, REVIEW_POST_CLAIM_METADATA_KEYS,
     ReviewAdmissionCleanup, ReviewHolderDisposition, ROUTE_IDENTITY_METADATA_KEYS,
     review_input_producer_id, route_state_next_action, ROUTE_STATE_REFUSAL_REASONS,
-    line_may_hold, row_has_attempt, row_is_subsession,
+    line_may_hold, row_attempt_id, row_has_attempt, row_is_subsession,
     sealed_launch_home, SealedForegroundOutcome, SESSION_CHAIN_ID_RE,
     SOURCE_LINEAGE_ROW_FIELD_KEYS, source_lineage_row_fields, STANDARD_PLUS_INTENSITIES,
     SUBSESSION_ID_RE, SUPERVISOR_LEASE_KIND, SUPERVISOR_LEASE_NONCE_RE,
@@ -212,7 +212,7 @@ from dispatch_contract_registry import (  # noqa: F401
 from dispatch_contract_launch import (  # noqa: F401
     _abort_fenced_launch, _dependencies_kept, _launch_cancellation_routes,
     _launch_completion_input, _launch_completion_marker_input, _LAUNCH_COMPLETION_READS,
-    _launch_completion_reads, _launch_dependencies, _launch_identity_complete,
+    _launch_completion_reads, _launch_dependencies, _launch_identity_complete, _launch_inputs_kept,
     _launch_parent_observation, _launch_registry_transaction, _launch_row, _launch_row_value,
     _launch_serialization_lock, _merge_review_cleanup_group_proof,
     _parent_binding_is_live_from_metadata, _parent_liveness_evidence,
@@ -462,10 +462,8 @@ def _commit_launch_preparation(jobs, fresh, prepared, *, parent_binding, preclai
     index, current_fields, current_meta = _launch_row(
         fresh, metadata["attempt_id"], reason=f"attempt-{phase}-row-not-unique")
     _launch_local_fences(jobs, current_meta, routes)
-    parsed = _RegistryParse()  # the two readings share almost every row
     if (_launch_row_value(current_fields) != _launch_row_value(fields)
-            or not _dependencies_kept(jobs, _launch_dependencies(lines, fields, (preclaim,), reads, parsed),
-                                      _launch_dependencies(fresh, fields, (preclaim,), reads, parsed))):
+            or not _launch_inputs_kept(jobs, lines, fresh, fields, (preclaim,), reads, _RegistryParse())):
         raise DispatchContractError(f"attempt-{phase}-identity-changed", metadata["attempt_id"])
     if parent_binding is not None:
         # A parent can exit while we wait for jobs.lock even when its row is
@@ -883,9 +881,8 @@ def _commit_attempt_row(
                     return False
         def pin_preparation():
             callbacks = (mutation_precheck, preclaim if launch else None)
-            if not _dependencies_kept(
-                    jobs, _launch_dependencies(prepared_lines, row_fields, callbacks, prepared_reads, parsed),
-                    _launch_dependencies(lines, row_fields, callbacks, prepared_reads, parsed)):
+            if not _launch_inputs_kept(
+                    jobs, prepared_lines, lines, row_fields, callbacks, prepared_reads, parsed):
                 raise DispatchContractError("attempt-registration-dependency-changed", attempt_id)
 
         automatic_replacement = prepared_replacement

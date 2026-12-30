@@ -150,7 +150,8 @@ def _atomic_registry_replace(jobs: Path, lines: list[str]) -> None:
     """
     from dispatch_registry_cache import (common_prefix_line_aligned, hold_registry_write,
                                          record_lineage, registry_key)
-    data = ("\n".join(lines) + "\n").encode("utf-8")
+    # Row by row: one non-ASCII row would make the joined text four times as slow to encode.
+    data = b"\n".join([*(line.encode("utf-8") for line in lines), b""])
     parent_key = child_key = anchor = None
     prefix = 0
     try:
@@ -563,6 +564,8 @@ def seal_cancellation_quiescence_receipt(
         lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
         matches: list[tuple[int, list[str], dict[str, str]]] = []
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6:
                 continue

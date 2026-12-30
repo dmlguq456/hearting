@@ -543,6 +543,8 @@ def _close_attempt_row(
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         lines = registry_file_lines(jobs)
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6 or fields[1] not in {"open", "running"}:
                 continue
@@ -611,6 +613,8 @@ def existing_attempt_launch_state(jobs: Path, attempt_id: str) -> tuple[str, str
     open_metadata: dict[str, str] | None = None
     open_fields: list[str] | None = None
     for line in lines:
+        if not line_may_hold(line, attempt_id):
+            continue
         fields = line.split("\t")
         if len(fields) != 6:
             continue
@@ -854,9 +858,11 @@ def _commit_attempt_terminal(
     ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         matches: list[tuple[int, list[str], dict[str, str]]] = []
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6:
                 continue
@@ -1012,7 +1018,7 @@ def launch_reap_watch(
                 "reap-watch-foreground-seal-invalid", "type"
             )
         try:
-            lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = registry_file_lines(jobs)
         except OSError as exc:
             raise DispatchContractError(
                 "reap-watch-foreground-seal-invalid", "registry"
@@ -1139,9 +1145,11 @@ def _close_attempt_row_if(
     ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         matches = []
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6:
                 continue
@@ -1273,11 +1281,13 @@ def close_refused_chain_rows(
         ensure_global_registry_writable(jobs)
         with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = registry_file_lines(jobs)
             for attempt_id in attempt_ids:
                 try:
                     found = None
                     for index, line in enumerate(lines):
+                        if not line_may_hold(line, attempt_id):
+                            continue
                         fields = line.split("\t")
                         if len(fields) == 6 and parse_registry_metadata(fields[5]).get("attempt_id") == attempt_id:
                             found = (index, fields)
@@ -1417,8 +1427,10 @@ def annotate_attempt_row_if(
                 time.sleep(0.1)
         else:  # no tries asked: wait like every other writer
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6 or fields[1] not in statuses:
                 continue

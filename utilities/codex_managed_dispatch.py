@@ -285,6 +285,8 @@ def registered_parent_delivery(jobs: Path, attempt_id: str) -> str:
         raise ManagedDispatchError("managed-registry-unreadable") from exc
     observed = ""
     for line in lines:
+        if attempt_id not in line:
+            continue
         fields = line.split("\t")
         if len(fields) != 6:
             continue
