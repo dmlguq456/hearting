@@ -420,10 +420,9 @@ class ProjectRecords:
 
 
 class Routes:
-    """Whether a route that never got its end record is over all the same, so that its folder can go: every
-    attempt of it in this host's registry, live or archived, has ended, and none waits for an answer or a
-    delivery. A route of reviews is over then; any other one OVER_AFTER_SECONDS after its last attempt. A
-    route this registry does not know is judged by its record alone: unchanged for that long."""
+    """Keep active attempts and open human questions. Ended attempts stop holding a folder after
+    OVER_AFTER_SECONDS. An open route of reviews can let go earlier if nothing is waiting for delivery
+    or a response. A route this registry does not know is judged by the age of its record."""
 
     def __init__(self, jobs: Path):
         self.jobs, self.archived = jobs, {}
@@ -439,35 +438,39 @@ class Routes:
                                        for fields in found if len(fields) == 6]
         return [(fields, meta) for fields, meta in (*self.archived[route_id], *rows) if route_id in route_ids(meta)]
 
-    def over(self, route_id: str, rows, route: dict | None = None, record: Path | None = None) -> bool:
+    def finished(self, attempts, *, review_release=False, record: Path | None = None) -> bool:
         from worker_home_retention import _ended_ns, _Row
-        attempts = self.attempts(route_id, rows)
-        if any(fields[1] not in ENDED_STATES or attempt_waits(self.jobs, meta, "over") for fields, meta in attempts):
-            return False
         if not attempts:
-            last = record.stat().st_mtime if record else None
-        elif all(meta.get("worker_type") == "review" for _fields, meta in attempts):
-            last = 0
-        else:
-            ended = [_ended_ns(_Row("", fields)) for fields, _meta in attempts]
-            last = None if None in ended else max(ended) / 1e9
-        return (last is not None and time.time() - last > OVER_AFTER_SECONDS
-                and not (route is not None and self._asks_a_person(route_id, route)))
+            return record is not None and time.time() - record.stat().st_mtime > OVER_AFTER_SECONDS
+        if any(fields[1] not in ENDED_STATES for fields, _meta in attempts):
+            return False
+        ended = [_ended_ns(_Row("", fields)) for fields, _meta in attempts]
+        if None not in ended and time.time() - max(ended) / 1e9 >= OVER_AFTER_SECONDS:
+            return True
+        return review_release and all(meta.get("worker_type") == "review"
+                                      and not attempt_waits(self.jobs, meta, "over") for _fields, meta in attempts)
 
-    def row_over(self, meta: dict, rows, state: str, cause: str) -> bool:
-        """The same for the route a registry row names; `state` and `cause` are its `_route_evidence`."""
+    def over(self, route_id: str, rows, route: dict, record: Path) -> bool:
+        return (self.finished(self.attempts(route_id, rows), review_release=True, record=record)
+                and not self._asks_a_person(route_id, route))
+
+    def row_duty(self, fields, meta, rows, state, cause) -> bool:
         from dispatch_notice_state import bound_route
+        if state == "none":
+            return not self.finished([(fields, meta)]) and attempt_waits(self.jobs, meta, state)
+        if state == "unknown" and cause != "route-file-missing":
+            return True
         names, route = route_ids(meta), None
-        if state == "open":
+        if state != "unknown":  # the binding may have advanced; use the verified current route
             bound = bound_route(meta, self.jobs) if names else None
             if bound is None:
-                return False
+                return state != "closed" or attempt_waits(self.jobs, meta, state)
             route = bound[1]
             names = names | {route["route_id"]}
-        elif (state, cause) != ("unknown", "route-file-missing"):
-            return False
-        return bool(names) and all(
-            self.over(name, rows, route if route and route["route_id"] == name else None) for name in names)
+        if names and all(self.finished(self.attempts(name, rows), review_release=state in {"open", "unknown"})
+                         for name in names):
+            return route is not None and self._asks_a_person(route["route_id"], route)
+        return state != "closed" or attempt_waits(self.jobs, meta, state)
 
     def _asks_a_person(self, route_id: str, route: dict) -> bool:
         from human_gate_observation import pending_human_waits
@@ -650,6 +653,8 @@ class CleanupPass:
                 gitdir / "locked", gitdir / "index.lock", gitdir / "HEAD.lock",
                 self.common / "packed-refs.lock", self.common / ("refs/heads/" + branch + ".lock"))):
             checked.reasons.append("locked")
+        if reason := remote_use(gitdir, time.time()):
+            checked.reasons.append(reason)
         checked.eligible = not checked.reasons
         return checked
 
@@ -844,12 +849,7 @@ def parse_registry(jobs: Path, target: Path, *, rows=None) -> tuple[int, list[in
 
 
 def registry_duty(jobs, target, rows, routes: Routes | None = None):
-    """A dead PID is not release of a route, paused result or retained answer.
-    Three kinds of leftover no longer hold a worktree forever: a route that is
-    over without its end record (`Routes`), an owner input request still
-    unfinished once its route is closed (no replacement owner can take it; the
-    text stays in the state folder), and the zero-byte tombstone the 2026-09/10
-    pruner left where a finished delivery's record had been."""
+    """A registered obligation can hold a folder even if its process is gone. See `Routes`."""
     from worker_home_retention import _route_evidence
     routes, judged = routes or Routes(jobs), set()
     for fields, meta in rows:
@@ -858,14 +858,12 @@ def registry_duty(jobs, target, rows, routes: Routes | None = None):
         if fields[1] not in OPEN_STATES | ENDED_STATES:
             return True
         state, _age, cause = _route_evidence(jobs, meta)
-        if state in {"open", "pending", "unknown"}:
-            # The rows of one route file share its answer; an owner row without one may have moved to another route.
-            same = (meta.get("route_file") or meta.get("attempt_id"), frozenset(route_ids(meta)), state)
-            if same not in judged and not routes.row_over(meta, rows, state, cause):
-                return True
-            judged.add(same)
-        elif attempt_waits(jobs, meta, state):
+        # Open routes share a decision; recent closed routes and unbound rows can have per-attempt duties.
+        same = (meta.get("route_file") or meta.get("attempt_id"), frozenset(route_ids(meta)), state, cause)
+        if same not in judged and routes.row_duty(fields, meta, rows, state, cause):
             return True
+        if state in {"open", "pending", "unknown"}:
+            judged.add(same)
     return False
 
 
@@ -1861,18 +1859,22 @@ def last_use(target: Path, gitdir: Path, now: float) -> str:
     entry added or removed), the HEAD and index git rewrites on a checkout, commit or reset, or a process
     another server saw in it (`note_processes`). An edit that left no such trace shows as `dirty` or
     `ignored-files` instead. Unreadable means in use."""
-    here = IN_USE + socket.gethostname()  # this server's processes are looked at directly
     try:
         changed = max(os.lstat(path).st_mtime for path in (target, gitdir / "HEAD", gitdir / "index"))
         if now - changed <= UNUSED_AFTER_SECONDS:
             return "recently-changed"
-        with os.scandir(gitdir) as items:
-            for item in items:
-                if (item.name.startswith(IN_USE) and item.name != here
-                        and now - item.stat(follow_symlinks=False).st_mtime <= UNUSED_AFTER_SECONDS):
-                    return f"in-use-on: {item.name[len(IN_USE):]}"
+        return remote_use(gitdir, now)
     except OSError:
         return "recently-changed"
+
+
+def remote_use(gitdir: Path, now: float) -> str:
+    here = IN_USE + socket.gethostname()  # this server's processes are looked at directly
+    with os.scandir(gitdir) as items:
+        for item in items:
+            if (item.name.startswith(IN_USE) and item.name != here
+                    and now - item.stat(follow_symlinks=False).st_mtime <= UNUSED_AFTER_SECONDS):
+                return f"in-use-on: {item.name[len(IN_USE):]}"
     return ""
 
 

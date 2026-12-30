@@ -1364,7 +1364,8 @@ A legacy hash collision is diagnostic
    - **What still uses a folder keeps it, on any server.** Besides this host's
      processes and registry: a process of the same user on another server, which
      that server's own pass notes in the worktree's git directory and which counts
-     for three days (`in-use-on`); a run on the `compute-hosts` run root that is
+     for three days and is checked again under the cleanup claim (`in-use-on`);
+     a run on the `compute-hosts` run root that is
      unfinished or ended less than three days ago (`active-run`); a GPU process on
      a configured server that runs in the folder or names it, asked once a pass,
      where a server that does not answer says nothing (`active-gpu-process`); a
@@ -1372,12 +1373,13 @@ A legacy hash collision is diagnostic
      (`open-project-route`, `retained-work`); a project run record that names it and has not ended
      (`unfinished-run-record`); and an ignored file written in the last three days
      (`written-lately`). A record that cannot be read keeps the folder.
-   - **A route that is over holds nothing, end record or not.** Every attempt of
-     it in this host's registry, live or archived, has ended, and none waits for
-     an answer (a `BLOCKED` result, an unfinished owner input, a raised gate) or a
-     delivery. A route of reviews alone is over then; any other, also one whose
-     record is gone, 14 days after its last attempt. A route this registry does not
-     know is over when its record has not changed for 14 days.
+   - **A route lets go of the folder 14 days after its last attempt ends.** An
+     unfinished registered attempt or an open question for the user still keeps
+     it. `BLOCKED` results, undelivered inputs and stalled deliveries hold it for
+     at most those 14 days, whether the route closed or stayed open. A route of
+     reviews alone can let go earlier once its attempts and waits are settled. A
+     route this registry does not know is over when its record has not changed
+     for 14 days.
    - **One pass at a time has a worktree.** Every server runs its own pass over the
      same folders. A pass first creates a claim in the worktree's own git
      directory, and checks, moves and removes under it; another pass leaves the

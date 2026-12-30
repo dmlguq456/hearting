@@ -952,11 +952,31 @@ cleanup.sweep(cleanup.Path(jobs))
         self.as_server("server-a")
         self.assertEqual((path.exists(), self.hashes(self.place("exp"))), (False, before))
 
+    def test_a_merged_folder_without_local_main_stays_if_another_server_notes_it_after_planning(self):
+        path = self.tree("exp", results=False, merged=True)
+        run(["git", "-C", str(self.fx.repo), "checkout", "-qb", "side"])
+        run(["git", "-C", str(self.fx.repo), "branch", "-qD", "main"])
+        self.age(path)
+        other = self.root / "state-a" / "jobs.log"
+        other.parent.mkdir()
+        other.write_text(self.jobs.read_text())
+        claim = RESULTS.claim
+
+        def note_before_claim(*args, **kwargs):
+            said = self.as_server("server-a", other, processes=((4242, "1", path),))
+            self.assertIn("reasons=active-process", said)
+            return claim(*args, **kwargs)
+
+        with mock.patch.object(RESULTS, "claim", side_effect=note_before_claim):
+            said = self.as_server("server-b")
+        self.assertTrue(path.is_dir(), said)
+        self.assertIn("reasons=in-use-on: server-a", said)
+
 
 class Over(Case):
     """A route that never got its end record holds its folder only while something can still come of it."""
 
-    def route(self, name, cwd, *, record=True, gate=False):
+    def route(self, name, cwd, *, record=True, gate=False, closed=False):
         from route_identity import route_hash
         routes = self.fx.repo / ".agent_reports" / ".runtime" / "routes"
         routes.mkdir(parents=True, exist_ok=True)
@@ -966,6 +986,9 @@ class Over(Case):
         file = routes / f"{route['route_id']}.json"
         if record:
             file.write_text(json.dumps(route))
+        if closed:
+            file.with_suffix(".outcome.json").write_text(json.dumps({
+                "route_id": route["route_id"], "route_hash": route["route_hash"]}))
         if gate:
             from workflow_state import WorkflowLedger
             journal = WorkflowLedger(route["route_id"], jobs=self.jobs).journal_path
@@ -1004,10 +1027,17 @@ class Over(Case):
             "dead-15": (15, {}, dead, True),
             "dead-13": (13, {}, dead, False),
             "fail-15": (15, {}, {"note": "dead-worker-fail", "failure_class": "fail"}, True),
-            "blocked-15": (15, {}, {"note": "dead-worker-blocked", "failure_class": "blocked"}, False),
+            "blocked-15": (15, {}, {"note": "dead-worker-blocked", "failure_class": "blocked"}, True),
+            "blocked-review-15": (15, {}, {"worker_type": "review", "note": "dead-worker-blocked",
+                                            "failure_class": "blocked"}, True),
+            "blocked-review-13": (13, {}, {"worker_type": "review", "note": "dead-worker-blocked",
+                                            "failure_class": "blocked"}, False),
             "asks-15": (15, {"gate": True}, dead, False),
             "running-15": (15, {}, {"status": "running"}, False),
-            "input-15": (15, {}, dead, False),
+            "input-15": (15, {}, dead, True),
+            "delivery-15": (15, {"closed": True}, {}, True),
+            "delivery-13": (13, {"closed": True}, {}, False),
+            "delivery-asks-15": (15, {"closed": True, "gate": True}, {}, False),
             "no-record-15": (15, {"record": False}, dead, True),
             "no-record-13": (13, {"record": False}, dead, False),
             "far-15": (15, {}, None, True),
@@ -1025,6 +1055,8 @@ class Over(Case):
             path = trees[name] = self.tree(name, results=False, named=False)
             file, route = self.route(name, path, **how)
             if attempt is not None:
+                if name.startswith("delivery-"):
+                    attempt = self.pending_delivery(name, route)
                 self.attempt(name, path, route, days, **attempt)
             elif file.exists():  # another server's: only its record can say when anything last happened
                 os.utime(file, (time.time() - days * 86400,) * 2)
@@ -1035,6 +1067,20 @@ class Over(Case):
         self.assertEqual(said["dead-13"][2].split(" ")[0], "retained-work,open-project-route")
         self.sweep()
         self.assertEqual({name: "keep" if path.exists() else "remove" for name, path in trees.items()}, expected)
+
+    def pending_delivery(self, name, route):
+        import dispatch_pending_delivery as pending
+        digest = pending.recipient_digest(name)
+        delivery = "delivery-" + hashlib.sha256(name.encode()).hexdigest()[:32]
+        attempt = f"att-{name}"
+        receipt = {"schema_version": 1, "kind": "x", "state": "attention"}
+        pending.create(self.state, recipient_kind=sorted(pending.RECIPIENT_KINDS)[0], recipient_key=name,
+                       delivery_id=delivery, session_generation="", session_generation_supported="0",
+                       attempt_ids=[attempt], parent_attempt_id="-", route_id=route["route_id"],
+                       route_node="stage", receipt=receipt, receipt_digest=pending._canonical_receipt_digest(receipt),
+                       row_revisions={attempt: "rev"})
+        self.assertEqual(pending.read(self.state, name, delivery)["state"], "pending")
+        return {"delivery_intent": "1", "delivery_id": delivery, "delivery_recipient_digest": digest}
 
 
 class RunRecords(Case):
