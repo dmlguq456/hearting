@@ -1168,22 +1168,23 @@ class SourceSubjectTest(unittest.TestCase):
         subprocess.run(["git", "-C", str(sub), "commit", "-qm", "submodule"], check=True)
         oid = subprocess.check_output(["git", "-C", str(sub), "rev-parse", "HEAD"], text=True).strip()
         self.git("update-index", "--add", "--cacheinfo", f"160000,{oid},vendor")
-        original_reader = SUBJECT._read_regular
+        original_snapshot = SUBJECT._snapshot_once
         for change in ("edit", "new-source"):
             with self.subTest(change=change):
                 (self.repo / "z.py").write_text("parent = 'before'\n", encoding="utf-8")
                 changed = False
 
-                def change_submodule(path):
+                def change_submodule(root, *args, **kwargs):
                     nonlocal changed
-                    if path == self.repo / "z.py" and not changed:
+                    result = original_snapshot(root, *args, **kwargs)
+                    if root == sub and not changed:   # the submodule is read; the parent's walk goes on
                         changed = True
                         nested_path = sub / ("library.py" if change == "edit" else "late_source.py")
                         nested_path.write_text("x = 'after'\n", encoding="utf-8")
-                        path.write_text("parent = 'after'\n", encoding="utf-8")
-                    return original_reader(path)
+                        (self.repo / "z.py").write_text("parent = 'after'\n", encoding="utf-8")
+                    return result
 
-                with mock.patch.object(SUBJECT, "_read_regular", side_effect=change_submodule):
+                with mock.patch.object(SUBJECT, "_snapshot_once", side_effect=change_submodule):
                     current = self.observe()
                 self.assertTrue(changed)
                 self.assertEqual(current["digest"], self.observe()["digest"])
