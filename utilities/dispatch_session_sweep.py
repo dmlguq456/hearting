@@ -1716,7 +1716,6 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, first_line: bool
 def _delivery_text(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True,
                    ignore_answer: bool = False, legacy_refusal_tail: bool = False,
                    lang: str | None = None) -> str:
-
     lang = lang or notice_text.language()
     gate_lines: list[tuple[str, str]] = []
     notice_records: list[tuple[Path, dict]] = []

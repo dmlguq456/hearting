@@ -49,7 +49,7 @@ def forms(key: str, english: str, /, **fields) -> tuple[str, ...]:
     return tuple(dict.fromkeys(text(key, english, lang, **fields) for lang in LANGUAGES))
 
 
-# The line above a delivery's own text says to the person what happened (`dispatch_session_sweep.delivery_first_line`);
+# The line above a delivery's own text says to the person what happened (`delivery_first_line`);
 # a run's notice carries its own (`session_notice.HEADLINE`). Everything under it is the text as it was before the line,
 # so a reader of sent text looks under it, and a text sent without one reads the same.
 _OPENINGS = (("notice.headline.opening", "Hearting notice — "), ("notice.headline.batch_opening", "Hearting notices — "))
