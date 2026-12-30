@@ -249,6 +249,28 @@ class RetainedIntentTest(Fixture):
                 fresh, fresh_ref = self.request(body)
                 self.assertNotEqual((fresh, fresh_ref), (original, ref))
 
+    def test_start_body_file_is_the_first_input_of_a_codex_thread(self):
+        body = "first work\n\nwith a second paragraph"
+        path = self.tmp_root / "first.md"
+        path.write_text(body)
+
+        def launched(args):
+            args.pane = self.pane
+            print(f"started=true agent=codex name=worker pane={args.pane} session_id={self.sid}")
+            return 0
+
+        self.patch(steward, "_start_request", side_effect=launched)
+        self.patch(steward, "_FIRST_INPUT_RECEIPT_SECONDS", new=0)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(said):
+            status = steward.main(["start", "worker", "--kind", "codex", "--beside", OTHER_PANE,
+                                   "--body-file", str(path)])
+        self.assertEqual(status, 0, said.getvalue())
+        self.assertIn("first_input=waiting reason=", said.getvalue())
+        ref = REF.search(said.getvalue())[1]
+        self.assert_adds(ref)
+        self.assertIn(body, self.turns[SID]["items"][0]["content"][0]["text"])
+
     def test_07_same_pane_new_recipient_has_a_new_ref(self):
         ref = self.prompt("same prompt at the same address")
         self.mark_first(ref, received=True)
