@@ -234,7 +234,7 @@ class ReviewVerdictRecordTest(unittest.TestCase):
                 self.report.write_text(stacked(text, "FAIL", "PASS", aid))
                 self.row(aid, "PASS")
                 self.assertEqual(artifact_declared_verdict(self.report, aid), "PASS")
-                self.assertNotIn("review_verdict_conflict", self.handoff(aid))
+                self.assertEqual(self.handoff(aid)["verdict"], "PASS")
                 log = self.f.base / f"{aid}.jsonl"
                 ended = log.read_text()
                 log.write_text(json.dumps({"type": "turn.started"}) + "\n")   # its own call, before its handoff
@@ -252,7 +252,7 @@ class ReviewVerdictRecordTest(unittest.TestCase):
                 self.report.write_text(stacked(text, "PASS", "FAIL", aid))
                 self.row(aid, "PASS")   # even a PASS handoff does not pass over the round's own FAIL
                 self.assertEqual(artifact_declared_verdict(self.report, aid), "FAIL")
-                self.assertEqual(self.handoff(aid)["review_verdict_conflict"], "artifact-fail-envelope-pass")
+                self.assertEqual(self.handoff(aid)["verdict"], "FAIL")
                 with self.assertRaisesRegex(ValueError, "^" + REFUSED + "$"):
                     self.complete(aid)
                 self.assertEqual((self.dir / "plan-check.json").read_bytes(), accepted)
@@ -300,7 +300,7 @@ class ReviewVerdictRecordTest(unittest.TestCase):
                 self.report = self.f.artifact / "reviews/unread-pass.md"
                 self.report.write_text(text.replace("{body}", LONG + "\n").replace("{aid}", passed))
                 self.row(passed, "PASS")
-                self.assertNotIn("review_verdict_conflict", self.handoff(passed))
+                self.assertEqual(self.handoff(passed)["verdict"], "PASS")
                 self.complete(passed)
                 marker, ready = self.gate()
                 self.assertEqual((marker["attempt_id"], ready.state), (passed, "ready"), ready)
