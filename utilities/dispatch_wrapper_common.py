@@ -24,6 +24,7 @@ import subprocess
 import sys
 import frame_repository
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -494,6 +495,16 @@ def prepare_review_output_request(args) -> None:
 
 def process_start_ticks(pid: int) -> str:
     return dispatch_contract.process_start_ticks(pid) or ""
+
+
+class Beside:
+    """One check started while another is waited for; `result` gives its value, or raises its error,
+    where the check stood before, so the first refusal of a launch stays the first."""
+
+    def __init__(self, check, *arguments, **options):
+        pool = ThreadPoolExecutor(max_workers=1)
+        self.result = pool.submit(check, *arguments, **options).result
+        pool.shutdown(wait=False)
 
 
 def seed_launch_heartbeat(args: argparse.Namespace, jobs: Path, pid: int, start: str) -> str:

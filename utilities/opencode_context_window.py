@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Mapping
 
@@ -565,6 +566,37 @@ def _v2_snapshot(*, cwd: str, env: Mapping[str, str], command: str,
     raise OpenCodeContextError("OpenCode V2 model snapshot remained unavailable", stage=stage)
 
 
+def last_applied_limits(rows, model: str | None, context_window: str | int) -> dict[str, int | None] | None:
+    """The limits the newest registry row of this model and requested window was launched with, or None."""
+    named = f"opencode_context_window_native_model={model}"
+    for row in reversed(rows):
+        if named not in row:
+            continue
+        meta = dict(part.split("=", 1) for part in row.rpartition("\t")[2].split(",") if "=" in part)
+        if (meta.get("opencode_context_window_native_model") != model
+                or meta.get("opencode_context_window_request") != str(context_window)):
+            continue
+        values = {key: meta.get(f"opencode_context_window_applied_limit_{key}", "")
+                  for key in ("context", "input", "output")}
+        if all(value == "absent" or value.isdigit() for value in values.values()):
+            return {key: None if value == "absent" else int(value) for key, value in values.items()}
+    return None
+
+
+def _likely_capped_config(model: str | None, *, config_content: str, context_window: str | int,
+                          limits: Mapping[str, int | None] | None) -> str | None:
+    """The capped config this launch will have if the runtime's limits are still ``limits``, or None.
+
+    Only a guess: what was asked with it is used when the runtime's own answer gives the same config."""
+    if limits is None or model in (None, "inherit"):
+        return None
+    try:
+        return apply_context_override(config_content, model, context_window, limits,
+                                      provider_key="providers", provider_keys=("providers", "provider"))[0]
+    except OpenCodeContextError:
+        return None
+
+
 def _verify_final_limits(model: str, applied: Mapping[str, int | None],
                          final: Mapping[str, int | None]) -> None:
     """Reject a higher-priority managed layer that defeats the inline cap."""
@@ -867,8 +899,11 @@ def prepare_launch_context(*, model: str, context_window: str | int,
                            config_content: str, cwd: str,
                            environ: Mapping[str, str] | None = None,
                            command: str | None = None,
-                           variant: str | None = None) -> dict[str, object]:
-    """Inspect the installed runtime's effective model limit and prepare its cap."""
+                           variant: str | None = None,
+                           likely_limits: Mapping[str, int | None] | None = None) -> dict[str, object]:
+    """Inspect the installed runtime's effective model limit and prepare its cap.
+
+    ``likely_limits`` (`last_applied_limits`) only lets the check of the cap start early."""
     env = dict(os.environ if environ is None else environ)
     native_command = _installed_command(command, environ=env)
     env["OPENCODE_CONFIG_CONTENT"] = config_content
@@ -889,6 +924,16 @@ def prepare_launch_context(*, model: str, context_window: str | int,
         model_variant = model.partition("#")[2] if isinstance(model, str) else ""
         effective_variant = (variant if variant not in (None, "", "runtime-default")
                              else (model_variant or variant))
+        # Each snapshot starts a server of its own, for one to two seconds. The second one checks the
+        # capped config, which the model's last launch usually foretells, so both are asked together.
+        likely = _likely_capped_config(model, config_content=config_content,
+                                       context_window=context_window, limits=likely_limits)
+        if likely is not None:
+            pool = ThreadPoolExecutor(max_workers=1)
+            likely_after = pool.submit(
+                _v2_snapshot, cwd=cwd, env={**env, "OPENCODE_CONFIG_CONTENT": likely},
+                command=native_command, model=model, stage="after")
+            pool.shutdown(wait=False)
         before_info = _v2_snapshot(
             cwd=cwd, env=env, command=native_command,
             model=None if model == "inherit" else model, stage="before",
@@ -907,8 +952,10 @@ def prepare_launch_context(*, model: str, context_window: str | int,
             config_content, selected_model, context_window, native_limits,
             provider_key="providers", provider_keys=("providers", "provider"),
         )
+        if likely is not None and updated != likely:
+            wait([likely_after])   # its server has ended before another is started
         final_env = {**env, "OPENCODE_CONFIG_CONTENT": updated}
-        after_info = _v2_snapshot(
+        after_info = likely_after.result() if updated == likely else _v2_snapshot(
             cwd=cwd, env=final_env, command=native_command,
             model=None if model == "inherit" else selected_model, stage="after",
         )

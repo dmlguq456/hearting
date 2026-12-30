@@ -1088,6 +1088,17 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
             child_spawned="0",
         )
     fence_failure_read_fd, fence_failure_write_fd = os.pipe()
+
+    def close_fence_failure_write():
+        """Close the wrapper's end once: a number closed again may by then be another file's."""
+        nonlocal fence_failure_write_fd
+        fd, fence_failure_write_fd = fence_failure_write_fd, -1
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
     if args.launch_lifecycle == h.FOREGROUND_SCOPED:
         args.foreground_timeout = timeout_by_end(args.foreground_timeout, os.environ)
     args.watchdog_budget = h.begin_finite_watchdog(args.foreground_timeout)
@@ -1129,10 +1140,7 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
                     }, jobs=jobs,
                 )
             finally:
-                try:
-                    os.close(fence_failure_write_fd)
-                except OSError:
-                    pass
+                close_fence_failure_write()
             return args.review_watchdog_handle.process
         try:
             return subprocess.Popen(
@@ -1145,10 +1153,7 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
                 stderr=subprocess.DEVNULL,
             )
         finally:
-            try:
-                os.close(fence_failure_write_fd)
-            except OSError:
-                pass
+            close_fence_failure_write()
     launch_metadata = {
         **args.launch_lifecycle_resolution.metadata(),
         "runtime_sandbox": spec.runtime_sandbox(),
@@ -1201,11 +1206,8 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
             post_claim=lambda identity: h.acquire_review_lease_after_claim(args, jobs, identity),
         )
     except h.DispatchContractError as exc:
-        for fd in (fence_failure_read_fd, fence_failure_write_fd):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        close_fence_failure_write()
+        os.close(fence_failure_read_fd)
         if exc.reason == "attempt-launch-already-claimed":
             h.cancel_governor_reservation(
                 governor, governor_root, reservation_token
@@ -1248,11 +1250,8 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
             child_spawned="1" if outcome == "post-release-failed" else "0",
         )
     except OSError as exc:
-        for fd in (fence_failure_read_fd, fence_failure_write_fd):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        close_fence_failure_write()
+        os.close(fence_failure_read_fd)
         h.annotate_attempt_row(
             jobs, args.attempt_id, {"launch_outcome": "never-launched"}
         )

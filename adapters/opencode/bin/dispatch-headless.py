@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "utilities"))
 import opencode_context_window as opencode_context
 import opencode_runtime
+from dispatch_registry_cache import registry_file_lines
 from worker_runtime_home import prepare_worker_home
 from dispatch_contract import (
     _atomic_registry_replace,
@@ -1007,8 +1008,8 @@ def resolve_agent_home() -> Path:
     )
 
 
-def check_runtime_projection(worktree: str) -> int:
-    result = subprocess.run(
+def run_projection_check(worktree: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
         [str(ROOT / "adapters" / "opencode" / "bin" / "preflight.sh"), "headless", "--check", worktree],
         cwd=ROOT,
         text=True,
@@ -1016,6 +1017,10 @@ def check_runtime_projection(worktree: str) -> int:
         stderr=subprocess.PIPE,
         check=False,
     )
+
+
+def check_runtime_projection(worktree: str, started: WRAPPER_COMMON.Beside | None = None) -> int:
+    result = run_projection_check(worktree) if started is None else started.result()
     if result.returncode != 0:
         if result.stdout:
             print(result.stdout, end="")
@@ -1070,6 +1075,14 @@ def validate_dispatch_metadata(args: argparse.Namespace) -> int:
 
 def bind_internal_eligibility_probe(args: argparse.Namespace) -> None:
     WRAPPER_COMMON.bind_internal_eligibility_probe(args, "opencode")
+
+
+def probe_launch_version(args: argparse.Namespace, action: str) -> tuple[int, int, int]:
+    registry = resolve_global_registry(args.agent_home, args.jobs, args.dispatch_depth, action)
+    return opencode_runtime.probe_launch_version(
+        binary="opencode", cwd=args.worktree, state_root=dispatch_state_root(registry.path),
+        environ=dict(os.environ),
+    )
 
 
 def validate_route_record(args: argparse.Namespace) -> int:
@@ -1146,6 +1159,11 @@ def main(argv: list[str]) -> int:
     rc = DISPATCH_MAIN.bind_owner_route(_ADAPTER, args, "opencode")
     if rc is not None:
         return rc
+    # Both ask the installed runtime and wait for it; each is judged at its own place below.
+    version_probe = projection_check = None
+    if args.start and shutil.which("opencode") is not None:
+        version_probe = WRAPPER_COMMON.Beside(probe_launch_version, args, action)
+        projection_check = WRAPPER_COMMON.Beside(run_projection_check, args.worktree)
     rc = validate_route_record(args)
     if rc != 0:
         return rc
@@ -1167,11 +1185,7 @@ def main(argv: list[str]) -> int:
         try:
             runtime_registry = resolve_global_registry(
                 args.agent_home, args.jobs, args.dispatch_depth, action)
-            runtime_state = dispatch_state_root(runtime_registry.path)
-            runtime_version = opencode_runtime.probe_launch_version(
-                binary="opencode", cwd=args.worktree, state_root=runtime_state,
-                environ=os.environ,
-            )
+            runtime_version = version_probe.result()
         except opencode_runtime.OpenCodeRuntimeError:
             if args.attempt_id and "runtime_registry" in locals():
                 close_job_row(Path(runtime_registry.path), args.slug, args.worktree,
@@ -1193,7 +1207,7 @@ def main(argv: list[str]) -> int:
     if args.start and shutil.which("opencode") is None:
         return fail("opencode-command-unavailable", 69, worktree=args.worktree)
     if args.start:
-        rc = check_runtime_projection(args.worktree)
+        rc = check_runtime_projection(args.worktree, projection_check)
         if rc != 0:
             return rc
 
@@ -1345,6 +1359,9 @@ def main(argv: list[str]) -> int:
                 config_content=str(dispatch_env.get("OPENCODE_CONFIG_CONTENT") or "{}"),
                 cwd=args.worktree,
                 environ=dispatch_env,
+                likely_limits=opencode_context.last_applied_limits(
+                    registry_file_lines(jobs), args.resolved_model_settings["model"],
+                    args.resolved_model_settings["context_window"]),
             )
             selected_mode = args.resolved_model_settings.get("context_window_execution_mode")
             observed_mode = context_capture.get("execution_mode")
