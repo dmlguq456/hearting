@@ -209,10 +209,9 @@ class CodexDispatchTerminalTest(unittest.TestCase):
                 result = self.inspect(self.write_log(verdict="PASS", blocker=blocker, artifact=str(artifact), sandbox=False))
                 self.assertEqual(result["reason"], "pass-blocker-not-none")
 
-    def test_a_review_artifact_that_declares_fail_contradicts_a_pass_envelope(self):
+    def test_a_review_whose_report_says_fail_is_that_fail_whatever_its_handoff_said(self):
         # P-4: the round that shipped as a pass. Envelope PASS, artifact body
-        # opening with `## 평결: FAIL`. The envelope keeps its authority (the
-        # verdict field is untouched) but the contradiction is named.
+        # opening with `## 평결: FAIL`. The report is the review; the handoff's word is noted.
         artifact = self.root / "phase_review.md"
         artifact.write_text("## 평결: FAIL\n\nblocking: one\n", encoding="utf-8")
         result = inspect_terminal_attempt(
@@ -221,9 +220,9 @@ class CodexDispatchTerminalTest(unittest.TestCase):
             artifact_root_metadata=self.root,
             worker_type="review",
         )
-        self.assertEqual(result["verdict"], "PASS")
-        self.assertEqual(result["review_artifact_verdict"], "FAIL")
-        self.assertEqual(result["review_verdict_conflict"], "artifact-fail-envelope-pass")
+        self.assertEqual((result["verdict"], result["review_artifact_verdict"]), ("FAIL", "FAIL"))
+        self.assertEqual((result["failure_note"], result["failure_class"]), (terminal.REVIEW_BLOCKING_NOTE, "fail"))
+        self.assertEqual(result["envelope_normalized"], "artifact-fail-envelope-pass")
 
     def test_structured_review_verdict_cannot_hide_behind_a_pass_envelope(self):
         artifact = self.root / "review.json"
@@ -236,9 +235,10 @@ class CodexDispatchTerminalTest(unittest.TestCase):
                     self.write_log(verdict="PASS",blocker="none",artifact=str(artifact),sandbox=False),
                     worktree=self.worktree,artifact_root_metadata=self.root,worker_type="review")
                 self.assertEqual(result["review_artifact_verdict"],declared)
-                self.assertEqual(bool(result.get("review_verdict_conflict")),declared!="PASS")
+                self.assertEqual((result["verdict"]=="FAIL",result.get("review_verdict_conflict")),
+                                 (declared=="FAIL","artifact-blocked-envelope-pass" if declared=="BLOCKED" else None))
 
-    def test_only_a_review_worker_and_only_the_harmful_direction_conflict(self):
+    def test_only_a_review_workers_report_and_only_its_fail_stands_over_the_handoff(self):
         fail_artifact = self.root / "review-fail.md"
         fail_artifact.write_text("## 평결: FAIL\n", encoding="utf-8")
         pass_artifact = self.root / "review-pass.md"
@@ -251,27 +251,25 @@ class CodexDispatchTerminalTest(unittest.TestCase):
             self.write_log(verdict="PASS", blocker="none", artifact=str(fail_artifact), sandbox=False),
             worktree=self.worktree, artifact_root_metadata=self.root, worker_type="stage")
         self.assertNotIn("review_artifact_verdict", stage)
-        self.assertNotIn("review_verdict_conflict", stage)
+        self.assertEqual(stage["verdict"], "PASS")
 
         # an artifact that declares nothing changes nothing
         quiet = inspect_terminal_attempt(
             self.write_log(verdict="PASS", blocker="none", artifact=str(quiet_artifact), sandbox=False),
             worktree=self.worktree, artifact_root_metadata=self.root, worker_type="review")
-        self.assertEqual(quiet["review_artifact_verdict"], "unstated")
-        self.assertNotIn("review_verdict_conflict", quiet)
+        self.assertEqual((quiet["review_artifact_verdict"], quiet["verdict"]), ("unstated", "PASS"))
 
-        # agreement is not a conflict
+        # agreement changes nothing
         agreed = inspect_terminal_attempt(
             self.write_log(verdict="PASS", blocker="none", artifact=str(pass_artifact), sandbox=False),
             worktree=self.worktree, artifact_root_metadata=self.root, worker_type="review")
-        self.assertNotIn("review_verdict_conflict", agreed)
+        self.assertEqual((agreed["verdict"], agreed.get("envelope_normalized")), ("PASS", None))
 
         # a FAIL envelope over a PASS artifact already blocks on its own
         blocking = inspect_terminal_attempt(
             self.write_log(verdict="FAIL", blocker="one", artifact=str(pass_artifact), sandbox=False),
             worktree=self.worktree, artifact_root_metadata=self.root, worker_type="review")
-        self.assertEqual(blocking["failure_note"], terminal.REVIEW_BLOCKING_NOTE)
-        self.assertNotIn("review_verdict_conflict", blocking)
+        self.assertEqual((blocking["verdict"], blocking["failure_note"]), ("FAIL", terminal.REVIEW_BLOCKING_NOTE))
 
     def test_the_declared_verdict_reads_one_heading_not_review_prose(self):
         artifact = self.root / "prose.md"

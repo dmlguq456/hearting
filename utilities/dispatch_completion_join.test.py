@@ -6440,20 +6440,24 @@ class RouteCompletionEvidenceReviewConflictTest(unittest.TestCase):
         artifact, reason = JOIN.route_completion_evidence(
             self.metadata(worker_type="review"), worktree=str(self.worktree))
         self.assertIsNone(artifact)
-        self.assertEqual(
-            reason, "evidence-review-verdict-conflict:artifact-fail-envelope-pass")
+        self.assertEqual(reason, "evidence-not-pass")
 
-    def test_join_keeps_conflicting_review_open_and_never_runs_completion(self):
-        self.artifact.write_text("## 평결: FAIL\n", encoding="utf-8")
-        metadata = {**self.metadata(worker_type="review"), "route_file": "/unused", "route_node": "review"}
-        child = JOIN.ChildRow(0, "open", "review", "att-review", "2026\topen\t/repo\t" + str(self.worktree) + "\treview\t", metadata)
-        with mock.patch.object(JOIN, "settle_exited_owner_terminal", return_value=None), \
-             mock.patch.object(JOIN, "_close_invalid_envelope_child") as close, \
-             mock.patch.object(JOIN, "complete_route_with_budget") as execute:
-            reason = JOIN.close_finished_child(child, jobs=self.base / "jobs.log")
-        self.assertEqual(reason, "evidence-review-verdict-conflict:artifact-fail-envelope-pass")
-        close.assert_not_called()
-        execute.assert_not_called()
+    def test_join_closes_a_pass_over_its_own_reports_refusal_and_never_runs_completion(self):
+        for said, note, why in (("FAIL", "completed-review-blocking", "typed-review-blocking"),
+                                ("BLOCKED", "dead-invalid-envelope",
+                                 "evidence-review-verdict-conflict:artifact-blocked-envelope-pass")):
+            with self.subTest(report=said):
+                self.artifact.write_text(f"## 평결: {said}\n", encoding="utf-8")
+                metadata = {**self.metadata(worker_type="review"), "route_file": "/unused", "route_node": "review"}
+                child = JOIN.ChildRow(0, "open", "review", "att-review",
+                                      "2026\topen\t/repo\t" + str(self.worktree) + "\treview\t", metadata)
+                with mock.patch.object(JOIN, "settle_exited_owner_terminal", return_value=None), \
+                     mock.patch.object(JOIN, "_close_invalid_envelope_child", return_value=True) as close, \
+                     mock.patch.object(JOIN, "complete_route_with_budget") as execute:
+                    reason = JOIN.close_finished_child(child, jobs=self.base / "jobs.log")
+                self.assertEqual(reason, "", "closed, so its parent is told")
+                self.assertEqual((close.call_args.kwargs["note"], close.call_args.kwargs["reason"]), (note, why))
+                execute.assert_not_called()
 
     def test_agreement_and_non_review_workers_are_untouched(self):
         self.artifact.write_text("## 평결: PASS\n", encoding="utf-8")

@@ -1089,6 +1089,20 @@ def inspect_terminal_value(parsed, *, worktree, artifact_root_metadata,
         parsed["artifact_shape"] = "directory" if artifact_path.is_dir() else "file"
         parsed["artifact_path_b64"] = _encode_path(artifact_path)
 
+    if (worker_type == REVIEW_WORKER_TYPE and parsed.get("artifact_state") == "readable"
+            and parsed.get("artifact_shape") == "file"):
+        declared = parsed["review_artifact_verdict"] = artifact_declared_verdict(
+            artifact_path, str((artifact_binding or {}).get("attempt_id") or ""))
+        conflict = review_artifact_conflict(str(parsed.get("verdict")), declared)
+        if conflict and declared == "FAIL":
+            # The report is the review. A PASS handed off over the report's own FAIL is that FAIL, closed and told like
+            # any other: kept as a conflict, its row stayed open and nobody was told (12-27, for four days).
+            parsed.update(verdict="FAIL", blocker="the report says FAIL; the handoff said PASS",
+                          blocker_reason="worker-reported", failure_class="fail", failure_note="dead-worker-fail",
+                          envelope_normalized=",".join(filter(None, (parsed.get("envelope_normalized"), conflict))))
+        elif conflict:
+            parsed["review_verdict_conflict"] = conflict
+
     if review_blocking_handoff(parsed, worker_type):
         parsed["failure_note"] = REVIEW_BLOCKING_NOTE
 
@@ -1096,19 +1110,6 @@ def inspect_terminal_value(parsed, *, worktree, artifact_root_metadata,
         parsed.update(verdict="PASS", assessment_verdict="FAIL", assessment_blocker=parsed.get("blocker"),
                       blocker="none", blocker_reason="none", failure_class="pass", failure_note="",
                       envelope_normalized=",".join(filter(None, (parsed.get("envelope_normalized"), "completed-audit-with-findings"))))
-
-    if (
-        worker_type == REVIEW_WORKER_TYPE
-        and parsed.get("artifact_state") == "readable"
-        and parsed.get("artifact_shape") == "file"
-        and "assessment_verdict" not in parsed   # a finished review's negative judgment is no PASS envelope
-    ):
-        declared = artifact_declared_verdict(
-            artifact_path, str((artifact_binding or {}).get("attempt_id") or ""))
-        parsed["review_artifact_verdict"] = declared
-        conflict = review_artifact_conflict(str(parsed.get("verdict")), declared)
-        if conflict:
-            parsed["review_verdict_conflict"] = conflict
 
     if include_failure_detail and parsed["verdict"] in {"FAIL", "BLOCKED"}:
         blocker = str(parsed.get("blocker", ""))
