@@ -1544,7 +1544,7 @@ class _LazyProcessTableScan:
 
 
 @contextmanager
-def process_table_scan_scope(*, fresh=False, lazy=False):
+def process_table_scan_scope(*, fresh=False, lazy=False, kept=None):
     """Observe-only batch path: one ``/proc`` walk for observations in one scope.
 
     `attempt_tagged_descendants` and `process_group_observation` are single-shot
@@ -1558,13 +1558,17 @@ def process_table_scan_scope(*, fresh=False, lazy=False):
     to disappear must stay outside it (`process_table_scan_outside`). A nested
     scope joins the enclosing pass unless it asks for a fresh observation between
     cleanup effects. ``lazy`` takes the walk on the first observation instead of on
-    entry, so a pass that observes nothing walks nothing.
+    entry, so a pass that observes nothing walks nothing. ``kept``, a dict one pass
+    owns, keeps that lazy walk for the pass's next scope: a pass that also acts opens
+    the scope around its questions only, and still walks once.
     """
 
     if not fresh and _PROCESS_TABLE_SCAN.get() is not None:
         yield
         return
-    token = _PROCESS_TABLE_SCAN.set(_LazyProcessTableScan() if lazy else scan_process_table())
+    token = _PROCESS_TABLE_SCAN.set(
+        kept.setdefault("scan", _LazyProcessTableScan()) if kept is not None
+        else _LazyProcessTableScan() if lazy else scan_process_table())
     try:
         yield
     finally:

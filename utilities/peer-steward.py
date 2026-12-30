@@ -7642,8 +7642,13 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             store.update(duty["id"], state="complete", delivery=record["state"], cleanup="complete")
             return
         from dispatch_supervision import notice_is_current
-        if not notice_is_current(record):
+        # A stalled attempt's processes are looked for in the whole process table, twice a notice.
+        with read_context.process_scan() if read_context is not None else contextlib.nullcontext():
+            current = notice_is_current(record)
+        if not current:
             owner = "retained-rewake:" + duty["id"]
+            if record["state"] != "pending":  # a carrier that died with it, before a reboot too
+                pending.reclaim(jobs.parent, storage_recipient, notice_id, now_ns=time.monotonic_ns())
             claimed = pending.claim(jobs.parent, storage_recipient, notice_id,
                 claim_owner=owner, lease_seconds=30, require_generation_proof=False, jobs=jobs)
             keep_claim(jobs.parent, storage_recipient, notice_id, claimed, owner, jobs=jobs)
