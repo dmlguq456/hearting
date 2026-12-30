@@ -51,6 +51,16 @@ class SharedScriptTest(unittest.TestCase):
                         "SCENARIO-WATCH-TARGET-DONE", kind="tool")
         self.assertEqual(done.text, "target turn done")
 
+    def test_a_queued_notice_is_read_in_its_old_and_new_form(self):
+        """A release from before the words-first notice still sends the old one-line form."""
+        old = "[peer-steward] watch_id=0123456789abcdef state=idle target=01a2c66d; exact watch receipt is available"
+        new = "[5a] 창의 차례가 끝났습니다.\n[peer-steward] watch_id=0123456789abcdef state=idle target=01a2c66d"
+        for body in (old, new):
+            with self.subTest(body=body):
+                self.earlier = [record(ARM, ARM)]
+                self.earlier.append(record(ARMED, ARMED, kind="tool"))
+                self.assertIn(self.scenario.NEXT, self.ask(body, body).shell or "")
+
     def test_steward_arms_once_even_after_target_turns(self):
         init = "SCENARIO-WATCH-TARGET INIT"
         self.ask(init, init)
