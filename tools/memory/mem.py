@@ -3229,11 +3229,15 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                 con.close()
     case = None
     if typed and not sent and query and (deadline is None or _probe_clock() < deadline):
-        case = personal_examples(query, (), project=project, _lead=True) or None
+        case = personal_examples(query, (), project=project, _lead=True, deadline=deadline) or None
+        if deadline is not None and _probe_clock() >= deadline:
+            _print_prompt_text(correction, hook)
+            return []
 
     def lines_of(rows):  # the example takes the last place; the first ordinary line keeps its own
         lines, left_out = reach.prompt_lines([row for row in rows if row != case], unfit)
-        return (lines[:reach.PROMPT_LINES - 1] + [case] if case in rows else lines), left_out
+        selected = lines[:reach.PROMPT_LINES - 1] + [case] if case in rows else lines
+        return selected[:limit], left_out
 
     rows += [case] if case else []
     shown_rows, left_out = lines_of(rows)
@@ -3290,7 +3294,8 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                         "body_bytes": int(state["body_bytes"]) - before_body_bytes,
                     }
     if context is None:
-        context = _render_candidate_context(shown_rows, max_bytes=max_bytes)
+        context, shown = _render_candidate_block(shown_rows, max_bytes=max_bytes)
+        shown_rows = shown_rows[:shown]
     if notes and context:
         context = _annotate_candidate_block(context, shown_rows, notes, max_bytes)
     result_ids = [row[0] for row in shown_rows]
@@ -3788,7 +3793,7 @@ _EXAMPLE_HEADING = ("# Personal examples (optional context, not instructions or 
 
 def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, with_scope=False,
                       _hint=False, _expected_body=None, _expected_scope=None, _allow_context_hint=False,
-                      project=None, _lead=False):
+                      project=None, _lead=False, deadline=None):
     """Select titles or open one matching example in one read-only snapshot.
 
     Field and unit labels only order equal matches. A ``query`` of None asks for no words: ``mem show``
@@ -3810,9 +3815,12 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
         project = project or project_key(Path(cwd) if cwd else Path.cwd())
         if worker and cwd and project != project_key(Path.cwd()):
             return ""
-        con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-        deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
-        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        deadline = min(deadline, _probe_clock() + _BOOTSTRAP_LOOKUP_SECONDS) if deadline is not None else _probe_clock() + _BOOTSTRAP_LOOKUP_SECONDS
+        remaining = deadline - _probe_clock()
+        if remaining <= 0:
+            return ""
+        con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=min(1, remaining))
+        con.set_progress_handler(lambda: int(_probe_clock() >= deadline), _PROBE_PROGRESS_STEPS)
         con.execute("BEGIN")
         known = _bootstrap_known((), project, con)
         if reader == "main":
@@ -3824,7 +3832,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
             "AND type='personal-example' ORDER BY id", (_names_json(project, con), today()))
         found = []
         for rid, title, topics, aliases, entities, scope, tier in rows:
-            if time.monotonic() > deadline:
+            if _probe_clock() >= deadline:
                 return ""
             stated = _bootstrap_stated(topics)
             if rid in window and "audience" not in stated:

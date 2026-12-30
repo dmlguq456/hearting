@@ -4,6 +4,10 @@ import os
 import sys
 import json
 import sqlite3
+import re
+import shlex
+import shutil
+import subprocess
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
              "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
@@ -1301,7 +1305,7 @@ class PersonalExampleAtUseTest(LegacyExamplesFixture):
         both = self.probe(None, "--typed", sid="one-session", extra={"MEM_CANDIDATE_BODY": "1"})
         first, second = self.lines(both)
         self.assertEqual(self.lines(plain)[0], first)
-        self.assertEqual(f"- [durable/personal-example] {rid}: Stock reorder point", second)
+        self.assertEqual(f"- [durable/personal-example] `mem show {shlex.quote(rid)}`: Stock reorder point", second)
         self.assertNotIn("private reorder body", both)
         block = both[both.index("# Memory candidates"):]
         self.assertLessEqual(len(block.rstrip("\n").encode()), 600)
@@ -1310,6 +1314,131 @@ class PersonalExampleAtUseTest(LegacyExamplesFixture):
         self.assertNotIn(rid, self.probe(None, "--typed", sid="one-session"))
         self.assertTrue(set(ordinary) & set(both.replace(":", " ").split()))
         self.assertIn(self.BODY, self.ok("show", rid).stdout)
+
+    def test_printed_command_opens_only_the_shown_case_and_rechecks_visibility(self):
+        rid = self.case("재고 주문 시점 " + "긴제목" * 20)
+        other = self.case("Stock reorder delivery backup")
+        text = self.probe("재고 주문 시점 확인", "--typed")
+        line, = self.lines(text)
+        command = re.search(r"`(mem show .*?)`:", line).group(1)
+        self.assertEqual(["mem", "show", rid], shlex.split(command))
+        self.assertIn("재고 주문 시점", line)
+        self.assertNotIn(self.BODY, text)
+        self.assertNotIn(other, line)
+        shell = 'mem() { python3 "$MEM_TEST_SCRIPT" "$@"; }; ' + command
+        env = {"MEM_TEST_SCRIPT": str(ROOT / "tools/memory/mem.py")}
+        opened = self.iso.run(["sh", "-c", shell], cwd=self.proj, extra=env)
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertIn(self.BODY, opened.stdout)
+        self.sql("UPDATE records SET status='superseded' WHERE id=?", (rid,))
+        hidden = self.iso.run(["sh", "-c", shell], cwd=self.proj, extra=env)
+        self.assertNotIn(self.BODY, hidden.stdout)
+
+    def test_limit_and_recorded_ids_follow_complete_visible_lines(self):
+        normal = self.seed("Synthetic note about the stock delivery.", "--headline", "Stock delivery note")
+        rid = self.case()
+        single = self.probe(None, "--typed", "--limit", "1")
+        self.assertEqual(1, len(self.lines(single)))
+        self.assertIn(normal, single)
+        self.assertNotIn(rid, single)
+        event_path = self.iso.root / "candidate-event.jsonl"
+        for setting in ("0", "1"):
+            text = self.probe(None, "--typed", "--max-bytes", "120",
+                              extra={"MEM_CANDIDATE_DEDUP": setting, "MEM_RECALL_EVENTS": str(event_path)})
+            event = json.loads(event_path.read_text().splitlines()[-1])
+            self.assertEqual([x for x in (normal, rid) if x in text], event["result_ids"])
+            self.assertNotIn("mem show 'personal", text)
+
+    def test_example_command_is_a_single_literal_shell_argument(self):
+        import mem_base
+        for rid in ("id space", "id'$(touch nope)", "id`touch nope`", "-option"):
+            with self.subTest(rid=rid):
+                text, count = mem_base._render_candidate_block([(rid, "durable", "personal-example", "제목")])
+                self.assertEqual(1, count)
+                line = text.splitlines()[-1]
+                fenced = line.split("] ", 1)[1].split(": 제목", 1)[0]
+                fence = re.match(r"`+", fenced).group()
+                command = fenced[len(fence):-len(fence)]
+                args = shlex.split(command)
+                self.assertEqual(["mem", "show", *(["--"] if rid.startswith("-") else []), rid], args)
+                shell = subprocess.run(["sh", "-c", 'mem() { printf "%s\\n" "$@"; }; ' + command],
+                                       cwd=self.iso.root, text=True, capture_output=True, check=True)
+                self.assertEqual(args[1:], shell.stdout.splitlines())
+                self.assertFalse((self.iso.root / "nope").exists())
+                prefix_bytes = len(text.splitlines()[0].encode()) + 1 + len((line.split(": 제목")[0]).encode())
+                cut, shown = mem_base._render_candidate_block([(rid, "durable", "personal-example", "제목")], prefix_bytes - 1)
+                self.assertEqual(0, shown)
+                self.assertNotIn("mem show", cut.splitlines()[-1] if len(cut.splitlines()) > 1 else "")
+                # One or two remaining bytes cannot hold the first Korean character.
+                for spare in (1, 2):
+                    cut, shown = mem_base._render_candidate_block(
+                        [(rid, "durable", "personal-example", "제목")], prefix_bytes + 3 + spare)
+                    self.assertEqual(0, shown)
+
+    def test_before_and_after_use_same_store_and_real_prompt_hook(self):
+        self.seed("Synthetic note about the stock delivery.", "--headline", "Stock delivery note")
+        rid = self.case("재고 주문 시점 " + "긴제목" * 12)
+        oldhome = self.iso.root / "old-hook-runtime"
+        env = self.hook_env()
+        shutil.copytree(env["AGENT_HOME"], oldhome)
+        for name in ("mem.py", "mem_base.py"):
+            result = subprocess.run(["git", "-C", str(ROOT), "show",
+                                     f"9c68bd912f8feab61ef79495875c6dd2c3198506:tools/memory/{name}"],
+                                    capture_output=True)
+            if result.returncode:
+                self.skipTest("pre-change revision is unavailable")
+            contents = result.stdout
+            (oldhome / "tools" / "memory" / name).write_bytes(contents)
+        prompt = "재고 주문 시점과 stock delivery를 확인해 줘"
+        def hook(home, sid, text):
+            return self.iso.run(["bash", str(ROOT / "hooks/mem-recall-inject.sh"), "--runtime", "claude",
+                                 "--session-id", sid, "--cwd", str(self.proj), "--prompt", text],
+                                extra={"AGENT_HOME": str(home)}, cwd=self.proj).stdout
+        old = hook(oldhome, "old-typed", prompt)
+        new = hook(env["AGENT_HOME"], "new-typed", prompt)
+        old_lines, new_lines = self.lines(old), self.lines(new)
+        self.assertEqual(2, len(old_lines), old)
+        self.assertEqual(old_lines[0], new_lines[0])
+        self.assertIn(rid, old_lines[1])
+        self.assertIn(f"mem show {shlex.quote(rid)}", new_lines[1])
+        self.assertIn("재고 주문 시점", new_lines[1])
+        print("synthetic-before:", old_lines[1])
+        print("synthetic-after:", new_lines[1])
+        command = re.search(r"`(mem show .*?)`:", new_lines[1]).group(1)
+        opened = self.iso.run(["sh", "-c", 'mem() { python3 "$MEM_TEST_SCRIPT" "$@"; }; ' + command],
+                              extra={"MEM_TEST_SCRIPT": str(ROOT / "tools/memory/mem.py")}, cwd=self.proj)
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertIn(self.BODY, opened.stdout)
+        self.assertLessEqual(len(new[new.index("# Memory candidates"):].rstrip().encode()), 600)
+        for prompt in ("색깔과 화면의 배치를 바꿔 줘", "<cross-session-message from=\"peer\">재고 주문 시점</cross-session-message>"):
+            self.assertEqual(hook(oldhome, "old-" + prompt, prompt), hook(env["AGENT_HOME"], "new-" + prompt, prompt))
+
+    def test_example_lookup_uses_the_probe_deadline(self):
+        self.case()
+        code = '''import sys
+sys.path.insert(0, sys.argv[1])
+import mem
+from unittest.mock import patch
+now = [100.0]
+mem._probe_clock = lambda: now[0]
+real_connect = mem.sqlite3.connect
+timeouts = []
+def connect(*args, **kwargs):
+    timeouts.append(kwargs["timeout"])
+    return real_connect(*args, **kwargs)
+with patch.object(mem.sqlite3, "connect", side_effect=connect):
+    mem.personal_examples("stock reorder point", (), project=mem.project_key(), _lead=True, deadline=100.05)
+assert timeouts and 0 < timeouts[0] <= 0.05, timeouts
+def slow(*args, **kwargs):
+    assert kwargs["deadline"] == 100.05
+    now[0] = 100.06
+    return ("fake", "durable", "personal-example", "Stock reorder point")
+with patch.object(mem, "personal_examples", side_effect=slow):
+    assert mem.candidates("stock reorder point", typed=True, project=mem.project_key(), deadline=100.05) == []
+'''
+        result = self.iso.run([sys.executable, "-c", code, str(ROOT / "tools/memory")], cwd=self.proj)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("# Memory candidates", result.stdout)
 
     def test_labels_and_shapes_already_stored_show_without_a_label(self):
         shapes = (("field:재고-관리", "화분 재고 주문 시점 배송 지연"),
