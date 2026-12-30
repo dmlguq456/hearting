@@ -1362,6 +1362,29 @@ class PreservedResourceHandoffReplayTest(unittest.TestCase):
         # The captured file itself was never rewritten.
         self.assertEqual(json.loads((self.base / "compute-runs" / VAR_REMOTE / "meta.json").read_text()), meta)
 
+    def test_closing_a_successor_asks_who_holds_a_run_before_the_registry_lock(self):
+        # Each answer reads other routes' files; the lock is what every other task waits for.
+        self._install_compute_meta()
+        self._inherit()
+        inside, asked = [], []
+        def probe(actual):
+            def call(*args, **kwargs):
+                asked.append(actual.__name__)
+                with open(str(self.jobs) + ".lock", "a") as handle:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        inside.append(actual.__name__)
+                return actual(*args, **kwargs)
+            return call
+        with mock.patch.object(CLOSE, "_owner", return_value=(REPLACEMENT, False)), \
+             mock.patch.object(CLOSE, "pin_handoff_holder", probe(CLOSE.pin_handoff_holder)):
+            value = CLOSE.request(self.r1, self.r1_path, jobs=self.jobs)
+        self.assertIn("pin_handoff_holder", asked)
+        self.assertEqual(inside, [])
+        self.assertLessEqual({("resource", VAR_RUN), ("compute", VAR_REMOTE)},
+                             {(item["kind"], item["run_id"]) for item in value["resources"]})
+
     # --------------------- compute-hosts settlement by the new owner (C)
     def _compute_shaped_var_row(self):
         """Turn the var row into a finished compute-hosts row *before* any inheritance.

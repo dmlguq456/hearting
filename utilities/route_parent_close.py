@@ -5,6 +5,7 @@ outside producer artifacts. The journal is not an artifact protection scheme.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import importlib.util
 import json
@@ -222,10 +223,11 @@ def _owner(route, path, jobs, rows):
     import owner_route_binding as OWNER
     import route_authority as AUTH
     candidates = []
+    cwd = str(Path(route["cwd"]).resolve())
     for aid, (fields, meta) in rows.items():
         if meta.get("worker_type") != "owner":
             continue
-        if str(Path(fields[3]).resolve()) != str(Path(route["cwd"]).resolve()):
+        if str(Path(fields[3]).resolve()) != cwd:
             continue
         # `start --route` registers its owner with the route's own keys (route_id/route_hash)
         # rather than an owner_route_* binding; with no current binding that row is this route's owner.
@@ -570,6 +572,44 @@ def stop_route_legs(route, *, jobs=None, grace=0.3, kill_wait=0.5):
             "route_id": route["route_id"], "stopped_attempts": stopped, "pending_attempts": pending}
 
 
+def _close_attempts(route, path, jobs, rows, stop_resources):
+    """``(owner, attempts)`` this close would stop, or None when it stops nothing; refuses who may not."""
+    owner, succeeded = _owner(route, path, jobs, rows)
+    if succeeded:
+        return None
+    roots = [owner] if owner else []
+    if not roots:
+        # Frame and unit routes have no owner yet (or at all). An OPEN
+        # unit leg finishes its route on its own, so a default close
+        # claims it in the same journal before any signal; run and
+        # stopped legs of a full stop keep the --stop-resources gate.
+        identity = route["route_id"], route["route_hash"]
+        worktree = Path(route["cwd"]).resolve()
+        for aid, (fields, meta) in rows.items():
+            is_frame_leg = meta.get("worker_type") == "frame"
+            is_unit_leg = (route.get("capability") == "unit" and DC.finishes_route(meta)
+                           and meta.get("worker_type") != "owner")
+            if not (is_frame_leg or is_unit_leg):
+                continue
+            if (meta.get("dispatch_depth") != "1"
+                    or (meta.get("route_id"), meta.get("route_hash")) != identity
+                    or Path(fields[3]).resolve() != worktree):
+                continue
+            if fields[1] in OPEN:
+                if is_unit_leg or stop_resources:
+                    _require_stopper(rows, aid, jobs)
+                    roots.append(aid)
+            elif stop_resources and _user_stopped(meta):
+                # A full stop also ends what a stopped leg left (its summary owner,
+                # linked resources), so every leg needs its parent. Without the flag,
+                # `stop_route_legs` closes stopped legs from any session.
+                _require_stopper(rows, aid, jobs)
+                roots.append(aid)
+    if not roots:
+        return None
+    return owner, set().union(*(_owned_attempts(route, rows, aid) for aid in roots))
+
+
 def request(route, path, *, jobs=None, stop_resources=False, summary=None, commit=None):
     """Serialize the intent with PASS and actual launch claims; no signal here."""
     jobs, path = jobs_path(jobs), Path(path)
@@ -583,50 +623,31 @@ def request(route, path, *, jobs=None, stop_resources=False, summary=None, commi
         outcome = path.with_suffix(".outcome.json")
         if outcome.exists() and json.loads(outcome.read_text()).get("terminal_gate_proven") is True:
             return None
+        # Authority first, then every file read, both before the registry lock: other work
+        # registers and settles under it. Inside, the same judgment is made again on the
+        # locked rows; a run started in between is found by `continue_close`, like a later one.
+        chosen = _close_attempts(route, path, jobs, _rows(jobs), stop_resources)
+        if chosen is None:
+            return None
+        registered = _registry_rows(route, jobs)
+        runs = _route_runs(route, path, chosen[1])
         jobs.parent.mkdir(parents=True, exist_ok=True)
         with Path(str(jobs) + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             rows = _rows(jobs)
-            owner, succeeded = _owner(route, path, jobs, rows)
-            if succeeded:
+            chosen = _close_attempts(route, path, jobs, rows, stop_resources)
+            if chosen is None:
                 return None
-            roots = [owner] if owner else []
-            if not roots:
-                # Frame and unit routes have no owner yet (or at all). An OPEN
-                # unit leg finishes its route on its own, so a default close
-                # claims it in the same journal before any signal; run and
-                # stopped legs of a full stop keep the --stop-resources gate.
-                identity = route["route_id"], route["route_hash"]
-                worktree = Path(route["cwd"]).resolve()
-                for aid, (fields, meta) in rows.items():
-                    is_frame_leg = meta.get("worker_type") == "frame"
-                    is_unit_leg = (route.get("capability") == "unit" and DC.finishes_route(meta)
-                                   and meta.get("worker_type") != "owner")
-                    if not (is_frame_leg or is_unit_leg):
-                        continue
-                    if (meta.get("dispatch_depth") != "1"
-                            or (meta.get("route_id"), meta.get("route_hash")) != identity
-                            or Path(fields[3]).resolve() != worktree):
-                        continue
-                    if fields[1] in OPEN:
-                        if is_unit_leg or stop_resources:
-                            _require_stopper(rows, aid, jobs)
-                            roots.append(aid)
-                    elif stop_resources and _user_stopped(meta):
-                        # A full stop also ends what a stopped leg left (its summary owner,
-                        # linked resources), so every leg needs its parent. Without the flag,
-                        # `stop_route_legs` closes stopped legs from any session.
-                        _require_stopper(rows, aid, jobs)
-                        roots.append(aid)
-            if not roots:
-                return None
-            attempts = set().union(*(_owned_attempts(route, rows, aid) for aid in roots))
+            owner, attempts = chosen
             value = {"route": route, "route_file": str(path.resolve()),
                      "owner_attempt_id": owner, "attempts": sorted(attempts),
                      "stop_resources": bool(stop_resources), "at": WS.now_iso(),
                      "summary": summary, "head_commit": commit}
-            value["resources"] = linked_resources(route, path, jobs, attempts)
-            value["protected_resources"] = known_resources(route, path, jobs, attempts)
+            value["resources"] = _linked(route, path, jobs, attempts, registered, runs)
+            # Every pass reads the registries again, so this copy only stands in for one that
+            # cannot be read later. An ended run has nothing left to protect.
+            value["protected_resources"] = [
+                r for r in _known(registered) if r["row"].get("status") not in {"succeeded", "failed"}]
             # Capture escaped payloads before stopping their launcher or agent.
             value["resource_branches"] = resource_branches(value["resources"])
             value["workflow_processes"] = sorted(_workflow_processes(route, ledger)[0])
@@ -654,8 +675,14 @@ def request(route, path, *, jobs=None, stop_resources=False, summary=None, commi
             return value
 
 
-def linked_resources(route, path, jobs, attempts, *, all_known=False):
-    """Discover existing run records, never GPU census or a project-name match."""
+_READERS = 32      # small files on a shared mount: waiting, not work
+
+
+def _registry_rows(route, jobs):
+    """Every run of the resource registries this machine indexes or this route's watches name, as
+    ``(registry, run_id, row, held)``. ``held`` is a run this route holds whoever started it: a
+    watch in its ledger names it, or an owner-pin handoff passed it on."""
+    import dispatch_resource_wait as OWNER_RESOURCE
     import resource_run_registry as RR
     registries, _ = RR.indexed_paths()
     ledger = WS.WorkflowLedger(route["route_id"], route["route_hash"], jobs=jobs)
@@ -672,69 +699,136 @@ def linked_resources(route, path, jobs, attempts, *, all_known=False):
             registries.append(Path(armed["resource_registry"]))
             if armed.get("predecessor_kind") == "resource" and armed.get("predecessor_id"):
                 named.add((str(Path(armed["resource_registry"])), armed["predecessor_id"]))
-    import dispatch_resource_wait as OWNER_RESOURCE
-    result = []
-    for registry in sorted(set(registries)):
+
+    def read(registry):
         try:
-            data = json.loads(registry.read_text())
+            return registry, json.loads(registry.read_text())
         except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict) or not isinstance(data.get("runs"), dict):
-            continue
-        for rid, run in data.get("runs", {}).items():
-            if not isinstance(run, dict):
-                continue
-            owner = run.get("owner_wait") or {}
-            exact = not (run.get("route") != str(path.resolve())
-                    or run.get("parent_attempt_id") not in attempts
-                    or run.get("jobs") not in {None, "", str(jobs)}
-                    or owner.get("route_hash", route["route_hash"]) != route["route_hash"]
-                    or run.get("node") not in {n["id"] for n in route.get("nodes", [])})
-            held = (str(registry), rid) in named
-            holder = (OWNER_RESOURCE.resource_holder(run)
-                      if not exact and not held and not all_known else None)
-            inherited = bool(holder and holder.get("observed", True) and holder.get("inherited")
-                             and (holder.get("route_id"), holder.get("route_hash"))
-                             == (route["route_id"], route["route_hash"]))
-            if not all_known and not exact and not held and not inherited:
-                continue
-            result.append({"kind": "resource", "run_id": rid, "registry": str(registry),
-                           "row": {**run, "_registry": str(registry)}})
-    # compute-hosts already records route + starting attempt in each run's meta.
+            return registry, None
+
+    with ThreadPoolExecutor(_READERS) as pool:
+        found = list(pool.map(read, sorted(set(registries))))
+    rows, took_over = [], _took_over(route)
+    for registry, data in found:
+        if isinstance(data, dict) and isinstance(data.get("runs"), dict):
+            rows += [(str(registry), rid, run, (str(registry), rid) in named
+                      or took_over and _holds(route, OWNER_RESOURCE.resource_holder(run)))
+                     for rid, run in data["runs"].items() if isinstance(run, dict)]
+    return rows
+
+
+def _resource(registry, rid, run):
+    return {"kind": "resource", "run_id": rid, "registry": registry, "row": {**run, "_registry": registry}}
+
+
+def _known(registered):
+    return [_resource(registry, rid, run) for registry, rid, run, _held in registered]
+
+
+def known_resources(route, path, jobs, attempts):
+    """What a stop must recognise as someone's run: every registered resource row.
+
+    Compute runs need no list: their processes carry a run id, and `_agent_processes` leaves
+    those alone whoever started the run."""
+    return _known(_registry_rows(route, jobs))
+
+
+def _took_over(route):
+    """Only the successor of an owner-pin handoff holds runs another route started (`pin_handoff_holder`)."""
+    return (route.get("continuation_contract_version") == 1
+            and str(route.get("reason") or "").startswith("owner-pin-handoff:"))
+
+
+def _holds(route, holder):
+    return bool(holder.get("observed", True) and holder.get("inherited")
+                and (holder.get("route_id"), holder.get("route_hash")) == (route["route_id"], route["route_hash"]))
+
+
+def _handed_over_runs(route, path):
+    """Compute runs the previous route's outcome kept: `pin_handoff_holder` moves no other one here.
+    None when that list cannot be read, so that every record is asked."""
+    try:
+        outcome = json.loads(path.resolve().with_name(route["source_route_id"] + ".outcome.json").read_text())
+        return {item["run_id"] for item in outcome["resources"] if item.get("kind") == "compute"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def _route_runs(route, path, attempts):
+    """Compute runs ``attempts`` started for this route, as ``(attempt_id, resource)``; None for a run it took over.
+
+    Every record is read, side by side: a folder name's time comes from the clock of the server
+    that started the run, so it rules nothing out. One record that cannot be read is passed over;
+    a folder that cannot be listed is an OSError, never "no runs"."""
     compute = _compute()
     try:
         config = compute.load_config()
     except compute.ConfigError:
-        return result
+        return []
     if compute._namespace_self(config):
-        return result
-    for meta_path in config["run_root"].glob("*/meta.json"):
+        return []
+    root = Path(config["run_root"])
+    if not root.is_dir():
+        return []
+    names = os.listdir(root)
+    handed_over = _handed_over_runs(route, path) if _took_over(route) else set()
+    own, route_file = str(route["route_id"]).encode(), str(path.resolve())
+
+    def read(name):
+        asked = handed_over is None or name in handed_over
         try:
-            meta = json.loads(meta_path.read_text())
+            data = (root / name / "meta.json").read_bytes()
+            meta = json.loads(data) if asked or own in data else None
         except (OSError, ValueError):
-            continue
+            return None
         if not isinstance(meta, dict):
-            continue
+            return None
         provenance = meta.get("provenance") or {}
         binding = provenance.get("route") or {}
-        exact = (binding.get("route_id") == route["route_id"]
-                 and binding.get("route_file") == str(path.resolve())
-                 and provenance.get("attempt_id") in attempts)
-        holder = None if exact or all_known else OWNER_RESOURCE.compute_holder(
-            provenance, run_id=meta_path.parent.name)
-        inherited = bool(holder and holder.get("observed", True) and holder.get("inherited")
-                         and (holder.get("route_id"), holder.get("route_hash"))
-                         == (route["route_id"], route["route_hash"]))
-        if all_known or exact or inherited:
-            state = compute._run_state(config, meta_path.parent.name)
-            result.append({"kind": "compute", "run_id": meta_path.parent.name,
-                           "state": "stopped" if state["stop_reason"] else state["state"],
-                           "config": str(compute.config_path()), "record": str(meta_path)})
-    return result
+        exact = binding.get("route_id") == route["route_id"] and binding.get("route_file") == route_file
+        return (name, provenance, exact) if exact or asked else None
+
+    def resource(found):
+        name, attempt = found
+        state = compute._run_state(config, name)
+        return attempt, {"kind": "compute", "run_id": name,
+                         "state": "stopped" if state["stop_reason"] else state["state"],
+                         "config": str(compute.config_path()), "record": str(root / name / "meta.json")}
+
+    import dispatch_resource_wait as OWNER_RESOURCE
+    with ThreadPoolExecutor(_READERS) as pool:
+        runs = []
+        for name, provenance, exact in filter(None, pool.map(read, names)):
+            if (handed_over is None or name in handed_over) and _holds(
+                    route, OWNER_RESOURCE.compute_holder(provenance, run_id=name)):
+                runs.append((name, None))
+            elif exact and provenance.get("attempt_id") in attempts:
+                runs.append((name, provenance["attempt_id"]))
+        return list(pool.map(resource, runs))
 
 
-def known_resources(route, path, jobs, attempts):
-    return linked_resources(route, path, jobs, attempts, all_known=True)
+def _linked(route, path, jobs, attempts, registered, runs):
+    """The runs of ``attempts`` among what was read; opens no file, so it may run under the registry lock."""
+    result = []
+    route_file, nodes = str(path.resolve()), {n["id"] for n in route.get("nodes", [])}
+    for registry, rid, run, held in registered:
+        owner = run.get("owner_wait") or {}
+        exact = not (run.get("route") != route_file
+                or run.get("parent_attempt_id") not in attempts
+                or run.get("jobs") not in {None, "", str(jobs)}
+                or owner.get("route_hash", route["route_hash"]) != route["route_hash"]
+                or run.get("node") not in nodes)
+        if exact or held:
+            result.append(_resource(registry, rid, run))
+    # compute-hosts already records route + starting attempt in each run's meta.
+    return result + [found for attempt, found in runs if attempt is None or attempt in attempts]
+
+
+def linked_resources(route, path, jobs, attempts, registered=None):
+    """Discover existing run records, never GPU census or a project-name match."""
+    return _linked(route, path, jobs, attempts,
+                   _registry_rows(route, jobs) if registered is None else registered,
+                   _route_runs(route, path, attempts))
 
 
 def _compute():
@@ -771,7 +865,32 @@ def _own_processes():
             continue
 
 
-def _branch(run, seeds=()):
+_RESOURCE_TAGS = (b"HEARTING_RESOURCE_RUN_ID=", b"HEARTING_RESOURCE_REGISTRY=")
+
+
+class _ProcessWalk:
+    """One reading of the process table and of each process's resource-run tag, shared by every branch asked of it."""
+
+    def __init__(self):
+        self.children, self.tagged, self.listed, self.tags_read = [], {}, True, True
+        try:
+            for child, start, parent in _own_processes():
+                self.children.append((child, start, parent))
+                try:
+                    env = DC.process_environ(child)
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+                except (OSError, ValueError):
+                    self.tags_read = False
+                    continue
+                tags = [[item[len(name):] for item in env if item.startswith(name)] for name in _RESOURCE_TAGS]
+                for pair in ((rid, registry) for rid in tags[0] for registry in tags[1]):
+                    self.tagged.setdefault(pair, set()).add((child, start))
+        except (OSError, ValueError, IndexError):
+            self.listed = False
+
+
+def _branch(run, seeds=(), walk=None):
     """Exact root/descendant identities, including descendants in another group."""
     if not _namespace_authoritative(run):
         return set(), False
@@ -791,42 +910,37 @@ def _branch(run, seeds=()):
         return selected, False
     if visible == "present" and actual == start and state != "Z":
         selected.add((pid, start))
-    children = []
-    try:
-        for child, start, parent in _own_processes():
-            children.append((child, start, parent))
-            if not (run.get("run_id") and run.get("_registry")):
-                continue
-            try:
-                env = DC.process_environ(child)
-            except (FileNotFoundError, ProcessLookupError, PermissionError):
-                continue
-            if (b"HEARTING_RESOURCE_RUN_ID=" + run["run_id"].encode() in env
-                    and b"HEARTING_RESOURCE_REGISTRY=" + run["_registry"].encode() in env):
-                selected.add((child, start))
-    except (OSError, ValueError, IndexError):
+    walk = walk or _ProcessWalk()
+    if run.get("run_id") and run.get("_registry"):
+        selected |= walk.tagged.get((run["run_id"].encode(), run["_registry"].encode()), set())
+        if not walk.tags_read:
+            return selected, False
+    if not walk.listed:
         return selected, False
     while True:
-        descendants = {(p, s) for p, s, parent in children if parent in {p for p, _ in selected}}
+        parents = {p for p, _ in selected}
+        descendants = {(p, s) for p, s, parent in walk.children if parent in parents} if parents else set()
         if descendants <= selected:
             return selected, True
         selected |= descendants
 
 
 def resource_branches(resources):
-    return {r["run_id"]: sorted(_branch(r["row"])[0])
-            for r in resources if r["kind"] == "resource"}
+    rows = [r for r in resources if r["kind"] == "resource"]
+    walk = _ProcessWalk() if rows else None
+    return {r["run_id"]: sorted(_branch(r["row"], walk=walk)[0]) for r in rows}
 
 
 def _protected_records(resources):
-    protected = {}
+    protected, walk = {}, None
     for resource in resources:
         if resource["kind"] != "resource":
             continue
         run = resource["row"]
         if not _namespace_authoritative(run):
             continue  # A foreign namespace's PID is never a local PID authority.
-        branch, _ = _branch(run)
+        walk = walk or _ProcessWalk()
+        branch, _ = _branch(run, walk=walk)
         protected.update(dict.fromkeys(branch, resource))
         supervision = run.get("supervision") or {}
         if supervision.get("pid") and supervision.get("starttime"):
@@ -837,7 +951,7 @@ def _protected_records(resources):
                     protected[watcher] = resource
             else:
                 protected.update(dict.fromkeys(
-                    _branch({**run, "pid": watcher[0], "starttime": watcher[1]})[0], resource))
+                    _branch({**run, "pid": watcher[0], "starttime": watcher[1]}, walk=walk)[0], resource))
     return protected
 
 
@@ -926,8 +1040,11 @@ def _drain_workflow(value, ledger, resources, grace, kill_wait):
         time.sleep(0.02)
 
 
-def _classify_agent_processes(meta, resources, *, terminal=False):
-    """Filter resource branches before selecting exact agent PID/start pairs."""
+def _classify_agent_processes(meta, resources, *, terminal=False, any_compute=False):
+    """Filter resource branches before selecting exact agent PID/start pairs.
+
+    ``any_compute``: a process that carries a compute run id is no agent even when ``resources``
+    does not name its run. Continuation asks without it, and counts only the runs it is given."""
     if meta.get("launch_claimed") == "0" and not meta.get("pid"):
         return [], True, {}
     identities = DC.authoritative_process_identities(meta)
@@ -957,7 +1074,7 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
             return [(identity.pid, actual)], True, {}
         return [], False, {}  # An ambiguous resource cannot become an agent target.
     preserved = {pair: record for pair, record in _protected_records(resources).items()
-                 if pair in members}
+                 if pair in members} if members else {}
     members -= preserved.keys()
     # Resource-run environment tags also identify a re-setsid branch.
     run_ids = {r["run_id"] for r in resources}
@@ -974,8 +1091,9 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
                 observed = False
                 continue
             env = []
-        matches = sorted(rid for rid in run_ids
-                         if b"HEARTING_COMPUTE_RUN_ID=" + rid.encode() in env)
+        tag = b"HEARTING_COMPUTE_RUN_ID="
+        tags = {item[len(tag):].decode(errors="surrogateescape") for item in env if item.startswith(tag)}
+        matches = sorted(tags & run_ids)
         if matches:
             # Keep cleanup's existing selection. Continuation preserves only a
             # registered compute record, never a resource-only ID used as a compute tag.
@@ -983,6 +1101,8 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
                 if rid in compute_records:
                     preserved[(pid, start)] = compute_records[rid]
                     break
+            continue
+        if any_compute and any(tags):  # an ordinary tmux launch clears the name to ""
             continue
         agents.append((pid, start))
     return agents, observed, preserved
@@ -1029,7 +1149,10 @@ def unobservable_pending(result):
 
 
 def _agent_processes(meta, resources, *, terminal=False):
-    agents, observed, _ = _classify_agent_processes(meta, resources, terminal=terminal)
+    """The attempt's own processes, which a stop may signal. A compute run's are never among them,
+    whoever started it and whether or not its record can be seen: only `compute-hosts` gives a
+    process a run id (`_non_resource_targets` reads it the same way)."""
+    agents, observed, _ = _classify_agent_processes(meta, resources, terminal=terminal, any_compute=True)
     return agents, observed
 
 
@@ -1462,11 +1585,12 @@ def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=Non
     if prior:
         return _finish_close(value, prior, jobs, only=attempt_id)
     stop_resources = value["stop_resources"]
-    resources = _resources_for_close(value, jobs)
+    registered = _registry_rows(route, jobs)
+    resources = _resources_for_close(value, jobs, registered)
     protected = {(r["kind"], r["run_id"], r.get("registry")): r
                  for r in value.get("protected_resources", [])}
     protected.update({(r["kind"], r["run_id"], r.get("registry")): r
-        for r in known_resources(route, path, jobs, set(value["attempts"]))})
+        for r in _known(registered)})
     protected.update({(r["kind"], r["run_id"], r.get("registry")):
         {**r, "parent_close_linked": True} for r in resources})
     protected_resources = list(protected.values())
@@ -2037,9 +2161,10 @@ def recover_attempt(jobs, metadata):
     return continue_close(value, jobs=jobs, attempt_id=metadata.get("attempt_id")) if value else None
 
 
-def _resources_for_close(value, jobs):
+def _resources_for_close(value, jobs, registered=None):
     recorded = {(r["kind"], r["run_id"]): r for r in value.get("resources", [])}
-    current = linked_resources(value["route"], Path(value["route_file"]), jobs, set(value["attempts"]))
+    current = linked_resources(value["route"], Path(value["route_file"]), jobs, set(value["attempts"]),
+                               registered)
     recorded.update({(r["kind"], r["run_id"]): r for r in current})
     return list(recorded.values())
 
