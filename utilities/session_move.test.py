@@ -8,6 +8,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import concurrent.futures
+import contextlib
 import hashlib
 import importlib.util
 import itertools
@@ -180,7 +181,7 @@ elif argv[2] == "prompt":
 
 # The command itself, with what it reads of live processes taken from the world, and a kill at a named step.
 DRIVER = r'''
-import json, os, signal, sys, types
+import json, os, signal, sys, time, types
 sys.path.insert(0, "@UTIL@")
 import peer_address, peer_servers, session_move
 home, (cut, *argv) = os.environ["HOME"], sys.argv[1:]
@@ -242,6 +243,15 @@ if cut != "-":                                     # "_send:2:before": killed as
             os.kill(os.getpid(), signal.SIGKILL if when == "after" else signal.SIGTERM)
         return done
     setattr(session_move, step, killed)
+def pausing(step, real):                           # the process left behind waits before the named step
+    def paused(*args):
+        while world().get("pause") == step:
+            open(home + "/paused", "w").close()
+            time.sleep(0.05)
+        return real(*args)
+    return paused
+for step in ("_let_go", "_hand_over", "_tell_and_open") if argv[:1] == ["--behind"] else ():
+    setattr(session_move, step, pausing(step, getattr(session_move, step)))
 real_send = session_move._send
 def send(host, window):                            # the open window goes on writing while its first copy is made
     real_send(host, window)
@@ -488,7 +498,7 @@ class SessionMoveTest(unittest.TestCase):
         self.assertEqual(int(stat[3]), behind["pid"])     # a session of its own, and what started it has ended
         again = self.move("74", **self.IN_ANN)            # typed again in the same answer: one waits already
         self.assertEqual(again.returncode, 1, again.stdout)
-        self.assertIn("An earlier move of these windows already waits", again.stdout)
+        self.assertIn("An earlier move of these windows still waits or runs; this one was not added.", again.stdout)
         time.sleep(1)
         self.assertEqual(self.snapshot(), before)         # while it answers, nothing is moved
         panes = self.world(self.here)["panes"]            # a window that came to the tab since then stays
@@ -503,12 +513,35 @@ class SessionMoveTest(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor() as pool:
             done = list(pool.map(lambda _: self.move("74", **self.IN_ANN), range(4)))
         self.assertEqual(sorted(one.returncode for one in done), [0, 1, 1, 1])
-        self.assertEqual(sum("already waits" in one.stdout for one in done), 3)
+        self.assertEqual(sum("An earlier move" in one.stdout for one in done), 3)
         self.assertEqual(len(self.left_behind()), 1)
         self.world(self.here, answers=[])
         self.until(lambda: not self.left_behind())
         self.assert_there((ANN,))
         self.assertFalse((self.here / "letters").exists())
+
+    def test_a_conversation_that_is_being_moved_is_moved_by_nobody_else(self):
+        def check(test, step):
+            test.world(test.here, answers=[ANN, COD], pause=step)
+            test.assertEqual(test.move("74", "b2", **test.IN_ANN).returncode, 0)
+            behind = test.behind()
+            test.world(test.here, answers=[COD])          # it closes both windows, and stops before that step
+            test.until((test.here / "paused").exists)
+            before = test.snapshot()
+            for typed_in in ({}, {"CODEX_THREAD_ID": COD}):                             # in a shell, and by another agent
+                done = test.move(*(("a1", "b2") if typed_in else ("b2",)), **typed_in)
+                test.assertEqual(done.returncode, 1, done.stdout)
+                test.assertIn("An earlier move of these windows still waits or runs", done.stdout)
+            test.assertEqual(test.snapshot(), before)
+            test.world(test.here, pause="")
+            test.is_over(behind)
+            test.assert_there((ANN, BEN))
+            test.assertEqual(test.windows(test.here), [COD])
+            test.world(test.here, answers=[])
+            test.assertEqual(test.move("a1", "b2").returncode, 0)                       # by now it can be asked again
+            test.assert_there()
+
+        self.each(check, [("_let_go",), ("_hand_over",), ("_tell_and_open",)])
 
     def left_behind(self):
         """The processes that were left behind and still run, by the home folder they run in."""
@@ -526,7 +559,7 @@ class SessionMoveTest(unittest.TestCase):
         done = self.move("74", **self.IN_ANN)
         self.assertEqual(done.returncode, 1)
         self.assertIn("Not moved. The windows here are as they were.\n  [Errno 2] No such file or directory", done.stdout)
-        self.assertNotIn("already waits", done.stdout)
+        self.assertNotIn("An earlier move", done.stdout)
 
     def test_what_else_keeps_the_window_that_asks_is_said_right_away(self):
         self.world(self.here, answers=[ANN], work={ANN: [["att-1", "rt-77", "open"]]})       # its own turn hides it
@@ -908,7 +941,8 @@ class SessionMoveTest(unittest.TestCase):
                 ("claude", claude, waits, ANN, ""), ("claude", claude, waits + " & " + tool, ANN, "sleep (0 min)"),
                 ("codex", codex, "sleep 60", COD, "sleep (0 min)"), ("codex", codex, "sleep 60", BEN, "")):
             with self.subTest(harness=harness, said=said), subprocess.Popen(
-                    [str(exe), "-c", below + " & wait"], start_new_session=True, env={**os.environ, "CODEX_THREAD_ID": COD}) as window:
+                    [str(exe), "-c", below + " & wait"], start_new_session=True,
+                    env={**os.environ, **({"CODEX_THREAD_ID": COD} if harness == "codex" else {})}) as window:
                 try:
                     time.sleep(0.5)
                     self.assertEqual(programs(harness, window.pid, sid), said)
@@ -916,17 +950,25 @@ class SessionMoveTest(unittest.TestCase):
                     os.killpg(window.pid, signal.SIGKILL)
         # The command that asks is itself run by that tool, and is not what keeps its window, nor is what reads its
         # output. Another one in the same shell does.
-        for (harness, exe, sid), (typed, said) in itertools.product((("claude", claude, ANN), ("codex", codex, COD)), (
+        for case, ((harness, exe), (typed, said)) in enumerate(itertools.product((("claude", claude), ("codex", codex)), (
                 ("$move", ""), ("$move 2>&1 | cat | cat", ""),
                 ("sleep 5 & $move; kill $!", "sleep (0 min)"), ("sleep 5 < /dev/null & $move 2> /dev/null | cat; kill $!", "sleep (0 min)"),
-                ("exec $move", ""), ("sleep 2 < /dev/null > /dev/null 2>&1 & exec $move", "sleep (0 min)"))):
+                ("exec $move", ""), ("sleep 2 < /dev/null > /dev/null 2>&1 & exec $move", "sleep (0 min)")))):
+            # Each case has a session of its own, and what it started is over with it.
+            sid = ANN if harness == "claude" else COD[:-2] + "%02d" % case
             with self.subTest(harness=harness, typed=typed):
                 move = "\"$@\""
                 asks = "exe=$0 code=$1 kind=$2 sid=$3; sh -c ': /home/u/.claude/shell-snapshots/snapshot-zsh-1.sh; %s; :' sh \"$exe\" -c \"$code\" \"$kind\" $$ \"$sid\"; :" % typed.replace("$move", move)
-                done = subprocess.run([str(exe), "-c", asks, sys.executable, code, harness, sid],
-                                      env={"HOME": str(self.here), "PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1", "CODEX_THREAD_ID": COD},
-                                      capture_output=True, text=True, timeout=60)
-                self.assertEqual((done.returncode, done.stdout), (0, said + "\n"), done.stderr)
+                env = {"HOME": str(self.here), "PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}
+                with subprocess.Popen([str(exe), "-c", asks, sys.executable, code, harness, sid], text=True, start_new_session=True,
+                                      env={**env, **({"CODEX_THREAD_ID": sid} if harness == "codex" else {})},
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as window:
+                    try:
+                        out, err = window.communicate(timeout=60)
+                    finally:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(window.pid, signal.SIGKILL)
+                self.assertEqual((window.returncode, out), (0, said + "\n"), err)
 
     def test_the_names_say_whether_a_conversation_left(self):
         def left(harness, sid):
@@ -963,12 +1005,17 @@ class SessionMoveTest(unittest.TestCase):
             ) % (str(HERE), str(HERE / "peer-message.py"), code)], env=env, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
 
         sent = "print(m.prepare_peer_message(%r, {'harness': 'claude', 'session_id': %r}, {'harness': 'claude', 'session_id': %r}, defer=True)[1])"
-        first, second = (message(sent % (body, AWAY, ANN)) for body in ("hello", "a notice"))
+        first, second, closed = (message(sent % (body, AWAY, ANN)) for body in ("hello", "a notice", "too late"))
         self.assertEqual(self.move("74", "--dry-run").returncode, 0)                  # nobody brings them any more
         # A message has a duty of its own, and a notice the one of what it tells about: no ref of it says that name.
         duties = ("message-" + first, "delay-" + "0" * 32)
         message("store.create('%s', 'message', {}, {'ref': '%s'})" % (duties[0], first))
         message("store.create('%s', 'message', {}, {}); store.update('%s', observation={'transfer_ref': '%s'})" % (duties[1], duties[1], second))
+        # One that was closed as undeliverable has an open duty until its sender was told; nobody brings it here.
+        row = next(self.here.rglob("pending/%s.json" % closed))
+        row.write_text(json.dumps({**json.loads(row.read_text()), "created": time.time() - 31 * 86400}))
+        message("store.create('message-%s', 'message', {}, {'ref': '%s'}); store.update('message-%s', state='cleanup-pending', "
+                "delivery='failed', observation={'ref': '%s', 'reason': 'recipient-ended-with-successor'})" % ((closed,) * 4))
         waits = "[74] Claude - 2 message(s) have not reached it yet"
         self.refused(waits)
         # An index that does not name them any more is not believed, and is left as it is, as everything else.
@@ -980,6 +1027,8 @@ class SessionMoveTest(unittest.TestCase):
             self.assertEqual(self.state(), before)
             if gone:
                 shutil.rmtree(gone) if gone.is_dir() else gone.unlink()
+        listed = "due = %r; print(len([r for r in m._pending_rows(recipient={'harness': 'claude', 'session_id': %r}) if r['ref'] in due]))"
+        self.assertEqual(message(listed % ((first, second, closed), ANN)), "2")       # as the session's own list has it
         message("[store.update(one, state='complete') for one in %r]" % (duties,))
         self.assertEqual(self.move("74").returncode, 0)
         self.assert_there((ANN,))

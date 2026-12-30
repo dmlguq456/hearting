@@ -71,7 +71,7 @@ SPARE_KB = 1 << 20   # what stays free there beside the conversations
 
 _STEWARD = [sys.executable, str(_HERE / "peer-steward.py")]
 _BEHIND = [sys.executable, str(Path(__file__).resolve())]
-_HELD = []  # in the process left behind: the locks that say it is the one for these conversations (`_leave_behind`)
+_HELD = []  # the files that this process keeps locked: it is the one that moves these conversations (`_claim`)
 _WHOSE = re.compile(r"_(SESSION|THREAD|PANE|TAB)_ID$|^TMUX_PANE$")  # what says of a process which window it belongs to
 # Where each harness keeps a conversation, below the home folder. `%s` is its session id.
 _KEPT = (
@@ -504,7 +504,7 @@ def _open_duties(store):
             yield from store._read_active_without_index(root).values()
             return
         for name in names:
-            with contextlib.suppress(ValueError):
+            with contextlib.suppress(OSError, ValueError):
                 if not name.startswith(".") and (duty := store.get(name)):
                     yield duty
 
@@ -522,7 +522,7 @@ def _letters(steward, window):
             row = message._read_pending(ref, roots=[store.state_root], state_root=store.state_root)
             count += bool(row and row["state"] != "received" and message._same_transfer_session(
                 message.pending_delivery_recipient(row, read_context=look, asker=me), me)
-                and not message._delivery_settled(row, read_context=look))
+                and not message._delivery_over(row))
     return count
 
 
@@ -685,12 +685,12 @@ def _close(steward, window, server, now):
 
 def _let_go(window, server, number):
     """Take the real name off, once no process has the session or holds the file."""
-    _free()  # (nobody can ask for these any more: their windows are closed)
     if window.file != window.base:
         _must(_run(None, _codex("archive", window.sid)))
         window.file = window.base
     path = os.path.realpath(Path.home() / window.base)
-    holders = "ls -l /proc/[0-9]*/fd 2> /dev/null | grep -F -- " + shlex.quote("-> " + path)
+    holders = "ls -l $(ls -d /proc/[0-9]*/fd | grep -vx /proc/%d/fd) 2> /dev/null | grep -F -- %s" % (
+        os.getpid(), shlex.quote("-> " + path))  # (this process keeps it open for its lock)
     if not _until(lambda: _is_free(window) and path not in _run(None, holders).stdout, CLOSE_SECONDS):
         raise _Stopped("%s: %s" % (window.shown, path))
     window.gone = ".moved-%s-%s" % (server, number)
@@ -871,14 +871,16 @@ def _go(steward, host, todo, own, server, now):
     return copied
 
 
-def _survey(steward, targets, server, host, t):
+def _survey(steward, targets, server, host, dry_run, t):
     """``(windows, why, here, there)``: the conversations the addresses name, why any of them is out of the question,
-    and what each server has for the rest."""
+    and what each server has for the rest. Unless it is a dry run, nobody else moves them from this look on."""
     open_now, this_tab = _open_windows(steward)
     windows, strangers = _choose(open_now, targets or [this_tab], server)
     for window in windows:
         _locate(steward, window, server)
     movable = [window for window in windows if window.movable]
+    if not dry_run and not _HELD:  # (the process left behind has them already)
+        _claim(movable)
     with concurrent.futures.ThreadPoolExecutor() as pool:
         here, there = pool.map(lambda side: _look(side, movable), (None, host))
     why = [t("session_move.no.window", window=target) for target in strangers]
@@ -931,37 +933,37 @@ def move(targets, server, dry_run=False):
         return _move(targets, server, dry_run, _say, ui_text.translator())
     except KeyboardInterrupt:  # nothing was changed yet, or windows were being opened: the same command goes on
         return 130
+    finally:
+        _free()
 
 
-def _leave_behind(windows, server, say, t):
-    """Leave one process that moves these conversations once the window that asked has ended its answer.
-
-    It is no part of that window: neither its parent nor its environment says so. It takes over a lock on the file of
-    each conversation, so there is one such process for each; the kernel ends the lock with it."""
-    windows = sorted(windows, key=lambda window: not window.asks)
-    with contextlib.ExitStack() as opened:
-        try:
-            files = [opened.enter_context(open(Path.home() / window.file, "rb+")) for window in windows]
-            for file in files:
-                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            peer_servers.end_with_test(subprocess.Popen(
-                [*_BEHIND, server, ",".join(str(file.fileno()) for file in files), *(window.address for window in windows)],
-                env={name: value for name, value in os.environ.items() if not _WHOSE.search(name)}, cwd=Path.home(),
-                pass_fds=[file.fileno() for file in files], start_new_session=True,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        except BlockingIOError:
-            say(t("session_move.waiting"))
-            return 1
-        except OSError as stop:
-            say("\n  ".join([t("session_move.refused"), str(stop)]))
-            return 1
-    say(t("session_move.later", server=server, minutes=ANSWER_SECONDS // 60))
-    return 0
+def _claim(windows):
+    """Keep a lock on the file of each conversation until this process has settled where it is, or has ended: only one
+    moves it. ``BlockingIOError``: another one does. The lock goes with the file through every name it gets."""
+    for window in windows:
+        path = Path.home() / window.file
+        _HELD.append(os.open(path, os.O_RDWR))
+        fcntl.flock(_HELD[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.stat(path)  # it still has the name it was found by
 
 
 def _free():
     while _HELD:
         os.close(_HELD.pop())
+
+
+def _leave_behind(windows, server, say, t):
+    """Leave one process that moves these conversations once the window that asked has ended its answer.
+
+    It is no part of that window: neither its parent nor its environment says so. It takes the locks over."""
+    peer_servers.end_with_test(subprocess.Popen(
+        [*_BEHIND, server, ",".join(map(str, _HELD)),
+         *(window.address for window in sorted(windows, key=lambda window: not window.asks))],
+        env={name: value for name, value in os.environ.items() if not _WHOSE.search(name)}, cwd=Path.home(),
+        pass_fds=_HELD, start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    say(t("session_move.later", server=server, minutes=ANSWER_SECONDS // 60))
+    return 0
 
 
 def _kept(steward, addresses, server, t):
@@ -1005,6 +1007,10 @@ def _behind(server, held, *addresses):
 
 
 def _move(targets, server, dry_run, say, t):
+    def refused(*reasons):
+        say("\n  ".join([t("session_move.refused"), *reasons]))
+        return 1
+
     own, others = peer_servers.servers()
     own, host = own or socket.gethostname(), others.get(server)
     if host is None:
@@ -1013,7 +1019,13 @@ def _move(targets, server, dry_run, say, t):
     say(t("session_move.looking", server=server))
     steward = _load_steward()
 
-    windows, why, here, there = _survey(steward, targets, server, host, t)
+    try:
+        windows, why, here, there = _survey(steward, targets, server, host, dry_run, t)
+    except BlockingIOError:
+        say(t("session_move.waiting"))
+        return 1
+    except OSError as stop:
+        return refused(str(stop))
     answered = not isinstance(there, str)
     for window in windows:
         window.there = answered and bool(window.gone) and _took(window, there["names " + window.sid].split())
@@ -1024,8 +1036,7 @@ def _move(targets, server, dry_run, say, t):
 
     resting = all(window.live or window.elsewhere for window in todo)  # else an earlier run closed one
     if why and (dry_run or resting):
-        say("\n  ".join([t("session_move.refused"), *why]))
-        return 1
+        return refused(*why)
     if todo and not why:
         size = sum(int(here["size " + window.sid]) for window in todo) / 1024
         say(t("session_move.plan", server=server, tab=todo[0].label or "-", count=len(todo), size="%.1f" % size))
@@ -1044,7 +1055,10 @@ def _move(targets, server, dry_run, say, t):
             say(t("session_move.answering"))
         return 0
     if asked_within:
-        return _leave_behind(windows, server, say, t)
+        try:
+            return _leave_behind(windows, server, say, t)
+        except OSError as stop:
+            return refused(str(stop))
 
     _on_signal(signal.default_int_handler)
     copied = 0

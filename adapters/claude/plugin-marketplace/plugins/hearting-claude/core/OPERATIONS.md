@@ -4246,7 +4246,8 @@ it, or of the shell) closes resting Claude and Codex windows here and opens the 
 new tab of the server's usual Herdr. A window can be told to move the tab it is in: everything below is
 checked at once, and when only its own running turn is left, the command says to end that turn and leaves
 one process that moves the conversations chosen then as soon as it has ended. That process waits 10
-minutes at most and writes no record; if it did not move them, a message in that window says why.
+minutes at most and writes no record; if it did not move them, a message in that window says why. Whoever
+moves a conversation keeps its file locked until the end, so a second move of it is refused meanwhile.
 The whole file (and Claude's folder beside it) is copied with rsync while the window is open;
 then the window makes its normal exit, the file's name here gets the end `.moved-<server>-<number>`,
 the rest is sent, and the other server checks every sha256 and gives its copy the real name with one
