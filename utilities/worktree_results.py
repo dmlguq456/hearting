@@ -6,7 +6,13 @@ the path it had in the worktree, and one record beside it (`moved-worktree.json`
 
 A result is in at least one of the two places at every moment. On one file system each entry is renamed. On
 another it is copied, read back and compared, and the worktree's own copy goes only with the folder. The record
-is written before the first file moves, so a pass that was cut off is put back by the next one (`put_back`).
+is written before the first file moves.
+
+Several servers clean the same folders. A pass works on a worktree only while its claim, a file in that
+worktree's own git directory, is there (`claim`): the check, the move and the removal all happen under it. git
+deletes the claim with the worktree, and a pass that gives up deletes it once the results are back. A claim
+whose pass was cut off is what tells the next one to put the results back, so a worktree made again under the
+same name, whose git directory is new, is never taken for the old one.
 
 `moved_path` answers a path inside a removed worktree with the place its result has now. Run records keep the
 path they were written with.
@@ -28,12 +34,14 @@ import shutil
 import socket
 import stat
 import time
+import uuid
 
 RECORD = "moved-worktree.json"
 FOLDER = "worktrees"
+CLAIM = "hearting-cleanup"  # in the worktree's own git directory
 FILE_LIMIT = 100_000      # an entry list longer than this is not one run's results: the folder stays
 FREE_SPACE_LEFT = 1 << 30  # a copy never fills the other disk
-# Another server's unfinished move is left to that server for this long.
+# Another server's claim is left to that server for this long.
 OTHER_HOST_SECONDS = 3 * 86400
 _CHUNK = 4 << 20
 # A small text file with one of these words in its name reads as a login or a token.
@@ -52,9 +60,9 @@ class Plan:
     """What would move, and the ignored files that go with the checkout."""
 
     def __init__(self, worktree: Path, place: Path | None, entries: list[str], files: list[dict],
-                 method: str | None, discarded: list[dict]):
+                 method: str | None, discarded: list[dict], discarded_links: list[dict]):
         self.worktree, self.place, self.entries, self.files = worktree, place, entries, files
-        self.method, self.discarded = method, discarded
+        self.method, self.discarded, self.discarded_links = method, discarded, discarded_links
         self.bytes = sum(row["size"] for row in files)
 
 
@@ -143,6 +151,8 @@ def _external_link(worktree: Path, row: dict) -> bool:
 
 
 def _partition(worktree: Path, groups: dict[str, list[dict]], is_tracked):
+    """(entries that move, their files, files that go with the checkout, those of them that are links a tool
+    does not make again)."""
     @functools.lru_cache(maxsize=None)
     def generated_directory(directory: Path) -> bool:
         if directory.name.endswith(".egg-info"):
@@ -156,23 +166,23 @@ def _partition(worktree: Path, groups: dict[str, list[dict]], is_tracked):
                         and next(entries, None) is None)
         return False
 
-    def disposable(row):
-        if "link" in row:
-            return _external_link(worktree, row)
+    def generated(row):
         path = Path(row["path"])
-        return path.name.endswith(".tsbuildinfo") or any(
+        return "link" not in row and path.name.endswith(".tsbuildinfo") or any(
             generated_directory(parent) for parent in path.parents
             if parent.name.endswith(".egg-info") or parent.name in {".next", ".agent_runtime"})
 
-    kept, files, discarded = [], [], []
+    kept, files, discarded, links = [], [], [], []
     for entry, rows in groups.items():
-        if all(disposable(row) for row in rows):
+        outside = [row for row in rows if not generated(row)]
+        if all("link" in row and _external_link(worktree, row) for row in outside):
             discarded.extend(rows)
+            links.extend(outside)
         else:
             # A result keeps the ignored directory intact, including its links and empty subfolders.
             kept.append(entry)
             files.extend(rows)
-    return kept, _by_path(files), _by_path(discarded)
+    return kept, _by_path(files), _by_path(discarded), _by_path(links)
 
 
 def _by_path(rows):
@@ -185,22 +195,20 @@ def _existing(path: Path) -> Path:
     return path
 
 
-def plan(worktree: Path, primary: Path, entries: list[str], *, unused_since: float, is_tracked) -> Plan:
+def plan(worktree: Path, primary: Path, entries: list[str], *, unused_since: float, is_tracked,
+         left: tuple[Path, dict] | None = None) -> Plan:
     """Reads only. Raises StaysError with the reason the results, and so the folder, stay: also when one was
-    written after `unused_since`, which is all that shows of a training on another server."""
+    written after `unused_since`, which is all that shows of a training on another server. `left` is what a
+    cut-off pass moved (`interrupted`): only a check sees one, a removal puts it back first."""
     entries = [entry.rstrip("/") for entry in entries]
-    entries, files, discarded = _partition(worktree, _walk(worktree, entries), is_tracked)
-    left = unfinished(worktree, primary)  # only a check sees one: a removal puts it back first
+    entries, files, discarded, links = _partition(worktree, _walk(worktree, entries), is_tracked)
     # Recent links still count as activity. Rebuildable caches go with the checkout.
-    newest = max(chain(files, (row for row in discarded if "link" in row)),
-                 key=lambda row: row["mtime_ns"], default=None)
+    newest = max(chain(files, links), key=lambda row: row["mtime_ns"], default=None)
     if newest is not None and newest["mtime_ns"] > unused_since * 1e9:
         raise StaysError(f"written-lately: {newest['path']}")
     if not files and left is None:
-        return Plan(worktree, None, [], [], None, discarded)
+        return Plan(worktree, None, [], [], None, discarded, links)
     place = place_for(worktree, primary)
-    if left is not None and _mover_may_live(left[1], place):
-        raise StaysError(f"another-pass-is-moving-it: {place}")
     if left is None and os.path.lexists(place):
         raise StaysError(f"place-taken: {place}")
     if RECORD in entries:
@@ -211,7 +219,7 @@ def plan(worktree: Path, primary: Path, entries: list[str], *, unused_since: flo
         entries += [entry for entry in left[1]["entries"] if entry not in entries]
     above = _existing(place)
     method = "rename" if os.stat(above).st_dev == os.stat(worktree).st_dev else "copy"
-    made = Plan(worktree, place, entries, files, method, discarded)
+    made = Plan(worktree, place, entries, files, method, discarded, links)
     if method == "copy":
         _require_space(made)
     return made
@@ -243,15 +251,15 @@ def _mover() -> dict:
             "start": (process_row.row(os.getpid()) or {}).get("start")}
 
 
-def _write(place: Path, record: dict) -> None:
+def _write(path: Path, record: dict) -> None:
     """Replace the record; the bytes are on disk before anything it speaks of happens."""
-    new = place / (RECORD + ".new")
+    new = path.with_name(path.name + ".new")
     with new.open("w", encoding="utf-8") as handle:
         json.dump(record, handle, indent=1)
         handle.write("\n")
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(new, place / RECORD)
+    os.replace(new, path)
 
 
 def _load(path: str) -> dict:
@@ -270,22 +278,148 @@ def recreate_command(primary, worktree, branch: str, head: str) -> str:
     return shlex.join(["git", "-C", str(primary), "worktree", "add", *from_what])
 
 
+# The claim.
+
+def git_dir(worktree: Path) -> Path | None:
+    """A linked worktree's own git directory, as its `.git` file names it; None when that cannot be read."""
+    try:
+        link = (worktree / ".git").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    return Path(os.path.normpath(worktree / link.removeprefix("gitdir: ").strip()))
+
+
+class Claim:
+    """This pass's hold on one worktree. `place` in the file says where its results may be meanwhile."""
+
+    def __init__(self, gitdir: Path, names: list[str], record: dict):
+        self.gitdir, self.names, self.record = gitdir, names, record
+
+    def moving_to(self, place: Path | None) -> None:
+        self.record["place"] = str(place or "")
+        _write(self.gitdir / self.names[-1], self.record)
+
+    def release(self) -> None:
+        """Not while results may still be away: then the claim stays, and the next pass puts them back."""
+        if not self.record["place"]:
+            for name in self.names:  # the first one first: see `claim`
+                (self.gitdir / name).unlink(missing_ok=True)
+
+
+def _claims(gitdir: Path) -> tuple[list[dict], str]:
+    """(the claims from the first to the one that counts, the name a next one has to take). A claim that takes
+    over a cut-off one is named after that one's token."""
+    found, name = [], CLAIM
+    while True:
+        path = gitdir / name
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return found, name
+        info = os.stat(path)
+        try:
+            record = dict(json.loads(text))
+        except (TypeError, ValueError):
+            record = {}  # it is being written, or its pass was cut off right there: nothing moved under it
+        record.setdefault("token", f"{info.st_ino}-{info.st_mtime_ns}")
+        found.append({**record, "name": name, "mtime": info.st_mtime})
+        name = f"{CLAIM}.{record['token']}"
+
+
+def _claim_may_live(held: dict) -> bool:
+    import process_row
+    mover = held.get("mover") or {}
+    if mover.get("host") != socket.gethostname():
+        return time.time() - held["mtime"] < OTHER_HOST_SECONDS
+    pid = mover.get("pid")
+    if type(pid) is not int or not process_row.exists(pid):
+        return False
+    row = process_row.row(pid)
+    return row is None or row["start"] == mover.get("start")
+
+
+def _cut_off(gitdir: Path) -> tuple[list[dict], str]:
+    """`_claims`, all of them cut off. Raises StaysError while another pass holds the worktree."""
+    found, name = _claims(gitdir)
+    if found and _claim_may_live(found[-1]):
+        raise StaysError(f"another-pass-holds-it: {(found[-1].get('mover') or {}).get('host', 'unknown')}")
+    return found, name
+
+
+def _left(worktree: Path, claims: list[dict]) -> tuple[Path, dict] | None:
+    """`(place, record)` of what a cut-off pass moved out of this worktree and nobody put back."""
+    place = next((held["place"] for held in reversed(claims) if "place" in held), "")
+    if not place:
+        return None
+    place = Path(place)
+    if not place.parent.parent.parent.is_dir():
+        raise StaysError(f"raw-data-root-not-there: {place}")
+    try:
+        record = _load(str(place / RECORD))
+    except FileNotFoundError:
+        return None  # it was cut off before the first file moved, or everything is back
+    if record.get("worktree") != str(worktree) or record.get("state") not in ("moving", "moved"):
+        return None
+    return place, record
+
+
+def interrupted(worktree: Path, gitdir: Path) -> tuple[Path, dict] | None:
+    """What `claim` would put back. Reads only."""
+    return _left(worktree, _cut_off(gitdir)[0])
+
+
+def claim(worktree: Path, gitdir: Path) -> Claim:
+    """Take the worktree for this pass, first putting back what a cut-off pass moved. Raises StaysError when
+    another pass has it. Creating a file that must not exist yet is what one server alone wins, also on NFS;
+    and a cut-off claim is followed, not replaced, so that only one pass can take over from it."""
+    before, name = _cut_off(gitdir)
+    record = {"token": uuid.uuid4().hex, "mover": _mover()}
+    try:
+        handle = (gitdir / name).open("x", encoding="utf-8")
+    except FileExistsError:
+        raise StaysError("another-pass-holds-it: it was first") from None
+    try:
+        with handle:
+            json.dump(record, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if before and [held["token"] for held in _claims(gitdir)[0]][:1] != [before[0]["token"]]:
+            # The pass that took over in between is done and let go.
+            raise StaysError("another-pass-holds-it: it was first")
+        left = _left(worktree, before)
+        if left is not None:
+            put_back(worktree, *left)
+        made = Claim(gitdir, [held["name"] for held in before] + [name], record)
+        made.moving_to(None)
+    except BaseException:  # the cut-off claim counts again, and still says where the results are
+        (gitdir / name).unlink(missing_ok=True)
+        raise
+    return made
+
+
+def settle(worktree: Path, gitdir: Path) -> None:
+    """Put back what a cut-off pass moved, if one left its claim. Raises StaysError while another pass holds it."""
+    if os.path.lexists(gitdir / CLAIM):
+        claim(worktree, gitdir).release()
+
+
 # Moving.
 
 class Moved:
     """A move in progress or done: the plan and its record. `put_back` undoes it, `finish` closes it."""
 
-    def __init__(self, made: Plan, record: dict):
-        self.plan, self.record = made, record
+    def __init__(self, made: Plan, record: dict, held: Claim):
+        self.plan, self.record, self.claim = made, record, held
 
     def put_back(self) -> None:
         put_back(self.plan.worktree, self.plan.place, self.record)
+        with contextlib.suppress(FileNotFoundError):  # git already took the worktree apart
+            self.claim.moving_to(None)
 
     def finish(self) -> None:
         self.record.update(state="removed", removed_at=_now())
-        self.record.pop("mover", None)
         self.record.pop("folder_times", None)
-        _write(self.plan.place, self.record)
+        _write(self.plan.place / RECORD, self.record)
 
 
 def _open_place(place: Path, record: dict) -> None:
@@ -297,13 +431,13 @@ def _open_place(place: Path, record: dict) -> None:
             (fresh / name).unlink(missing_ok=True)
         fresh.rmdir()
     fresh.mkdir()
-    _write(fresh, record)
+    _write(fresh / RECORD, record)
     if os.path.lexists(place):
         raise StaysError(f"place-taken: {place}")
     os.rename(fresh, place)
 
 
-def move(made: Plan, *, primary: Path, branch: str, head: str) -> Moved:
+def move(made: Plan, held: Claim, *, primary: Path, branch: str, head: str) -> Moved:
     """Move the planned results. On any failure they are back where they were and the error is raised."""
     parents = {str(Path(entry).parent) for entry in made.entries} | {"."}
     times = {rel: [(info := os.stat(made.worktree / rel)).st_atime_ns, info.st_mtime_ns] for rel in parents}
@@ -311,11 +445,16 @@ def move(made: Plan, *, primary: Path, branch: str, head: str) -> Moved:
         "schema_version": 1, "state": "moving", "worktree": str(made.worktree), "primary_worktree": str(primary),
         "branch": branch, "head": head, "moved_at": _now(), "method": made.method,
         "recreate": recreate_command(primary, made.worktree, branch, head),
-        "entries": made.entries, "folder_times": times, "mover": _mover(), "files": made.files}
-    moved = Moved(made, record)
+        "entries": made.entries, "folder_times": times, "files": made.files}
+    moved = Moved(made, record, held)
+    held.moving_to(made.place)
     try:
         _open_place(made.place, record)
+    except StaysError:
+        held.moving_to(None)
+        raise
     except OSError as exc:
+        held.moving_to(None)
         raise StaysError(f"place-not-writable: {exc}") from exc
     try:
         if made.method == "rename":
@@ -328,12 +467,12 @@ def move(made: Plan, *, primary: Path, branch: str, head: str) -> Moved:
                 _rename_back(made.worktree, made.place, made.entries)
                 _require_space(made)
                 made.method = record["method"] = "copy"
-                _write(made.place, record)
+                _write(made.place / RECORD, record)
         if made.method == "copy":
             _copy(made)
         _restore_times(made.worktree, times)
         record["state"] = "moved"
-        _write(made.place, record)
+        _write(made.place / RECORD, record)
     except BaseException:
         moved.put_back()
         raise
@@ -428,17 +567,10 @@ def _drop_folders(place: Path) -> None:
     place.rmdir()
 
 
-def _is_worktree(folder: Path) -> bool:
-    try:
-        link = (folder / ".git").read_text(encoding="utf-8")
-        return (folder / link.removeprefix("gitdir: ").strip() / "HEAD").is_file()
-    except (OSError, UnicodeError):
-        return False
-
-
 def put_back(worktree: Path, place: Path, record: dict) -> None:
     """Undo a move whose worktree is still there. What cannot go back stays where it is, with the record."""
-    if not _is_worktree(worktree):
+    gitdir = git_dir(worktree)
+    if gitdir is None or not (gitdir / "HEAD").is_file():
         return  # git already took it apart: the results stay in their new place
     if not os.path.lexists(place):
         return
@@ -448,45 +580,6 @@ def put_back(worktree: Path, place: Path, record: dict) -> None:
         _drop_copies(worktree, place, record["files"])
     _drop_folders(place)
     _restore_times(worktree, record.get("folder_times") or {})
-
-
-def _mover_may_live(record: dict, place: Path) -> bool:
-    import process_row
-    mover = record.get("mover") or {}
-    if mover.get("host") != socket.gethostname():
-        return time.time() - (place / RECORD).stat().st_mtime < OTHER_HOST_SECONDS
-    pid = mover.get("pid")
-    if type(pid) is not int or not process_row.exists(pid):
-        return False
-    row = process_row.row(pid)
-    return row is None or row["start"] == mover.get("start")
-
-
-def unfinished(worktree: Path, primary: Path) -> tuple[Path, dict] | None:
-    """A move out of `worktree` that was cut off: `(place, record)`. None when there is none."""
-    from worker_bootstrap import raw_data_root_setting
-    setting = raw_data_root_setting()
-    if not setting:
-        return None
-    place = _place(primary, worktree.name, setting)
-    try:
-        record = _load(str(place / RECORD))
-    except (OSError, ValueError):
-        return None
-    if record.get("worktree") != str(worktree) or record.get("state") not in ("moving", "moved"):
-        return None
-    return place, record
-
-
-def settle(worktree: Path, primary: Path) -> None:
-    """Put back what a cut-off pass moved. Raises StaysError while its mover may still be at work."""
-    left = unfinished(worktree, primary)
-    if left is None:
-        return
-    place, record = left
-    if _mover_may_live(record, place):
-        raise StaysError(f"another-pass-is-moving-it: {place}")
-    put_back(worktree, place, record)
 
 
 # Finding a result again.

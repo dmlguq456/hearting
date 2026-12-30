@@ -24,6 +24,7 @@ import stat
 import unicodedata
 import importlib.util
 import signal
+import socket
 import uuid
 import threading
 import time
@@ -48,11 +49,19 @@ from dispatch_contract import (
 )
 
 OPEN_STATES = {"open", "running"}
+ENDED_STATES = {"done", "killed", "cancelled"}
 MAX_AUDIT_BYTES = 1024 * 1024
 KEEP_AUDIT_BYTES = 512 * 1024
 OBSERVATION_TIMEOUT = 60
 # The daily pass leaves a checkout alone until this long after its last change.
 UNUSED_AFTER_SECONDS = 3 * 86400
+# A route whose attempts all ended this long ago holds no folder any more: work that stopped at a usage
+# limit goes on within a week.
+OVER_AFTER_SECONDS = 14 * 86400
+# `git worktree remove` deletes every file of the folder, one by one on a network drive.
+REMOVE_TIMEOUT = 1800
+# In a worktree's own git directory: when a process of that server was last seen in the folder.
+IN_USE = "hearting-in-use."
 
 
 # Plain mutable classes, not @dataclass: this module is hyphenated (loaded
@@ -131,7 +140,7 @@ def observation_lifecycle():
     return _OBSERVATION_LIFECYCLE
 
 
-def observe_command(argv):
+def observe_command(argv, timeout=None):
     """Private child boundary: the existing subreaper owns only this probe.
 
     Its descendant helper deliberately includes all immediate children. Running
@@ -150,7 +159,7 @@ def observe_command(argv):
     try:
         result = subprocess.run(argv, stdin=subprocess.DEVNULL,
                                 env={**os.environ, lifecycle.SCOPE_ENV: scope},
-                                timeout=OBSERVATION_TIMEOUT, check=False)
+                                timeout=timeout or OBSERVATION_TIMEOUT, check=False)
         status = result.returncode
     except subprocess.TimeoutExpired:
         print("observation timed out: " + " ".join(argv), file=sys.stderr)
@@ -182,6 +191,7 @@ def run(
     cwd: Path | None = None,
     check: bool = True,
     env: dict[str, str] | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     # Fork the small observer after loading the shared lifecycle once. This
     # gives it a private child boundary without interpreter/registry startup
@@ -215,14 +225,14 @@ def run(
                             os.chdir(cwd)
                         os.environ.clear()
                         os.environ.update(child_env)
-                        status = observe_command(argv)
+                        status = observe_command(argv, timeout)
                     except BaseException as exc:
                         print(f"observation interrupted: {exc}", file=sys.stderr)
                         status = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 125
                     os._exit(status if status >= 0 else 128 - status)
             else:
                 process = subprocess.Popen(
-                    [sys.executable, str(Path(__file__).resolve()), "_observe", str(OBSERVATION_TIMEOUT),
+                    [sys.executable, str(Path(__file__).resolve()), "_observe", str(timeout or OBSERVATION_TIMEOUT),
                      json.dumps(argv)], cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
                     stdout=output, stderr=errors,
                     start_new_session=True, env=child_env)
@@ -367,14 +377,15 @@ class RunRecords:
 
 class ProjectRecords:
     """What the project's own records say still uses a folder, whichever server wrote them: a route with no
-    end record, and a run record whose run has not ended. Each file is read once a pass."""
+    end record that is not over all the same (`Routes`), and a run record whose run has not ended. Each file
+    is read once a pass."""
 
     ROUTE = re.compile(r"(rt-[0-9a-f]+)\.json\Z")
     ENDED = frozenset({"finished", "succeeded", "failed", "exited", "error", "crashed", "completed", "done",
                        "stopped", "killed", "cancelled"})
 
-    def __init__(self, primary: Path):
-        self.primary, self.seen, self.held = primary, None, []
+    def __init__(self, primary: Path, routes: Routes):
+        self.primary, self.routes, self.seen, self.held = primary, routes, None, []
 
     def _files(self, *below):
         from artifact_root_selection import select_artifact_root
@@ -386,31 +397,96 @@ class ProjectRecords:
         except FileNotFoundError:
             return root, set()
 
-    def user(self, target: Path, *, again: bool = False) -> tuple[str, str] | None:
-        """(reason, record name). `again` also reads the records that appeared since."""
+    def user(self, target: Path, rows, *, again: bool = False) -> tuple[str, str] | None:
+        """(reason, record name). `rows` is this host's registry; `again` also reads the records that
+        appeared since."""
         if self.seen is None or again:
             self.seen = self.seen or set()
             folder, names = self._files(".runtime", "routes")
             for name in sorted(names - self.seen):
                 route = self.ROUTE.match(name)
                 if route and f"{route[1]}.outcome.json" not in names:
-                    self.held.append(("open-project-route", route[1], record_text(folder / name)))
+                    self.held.append(("open-project-route", route[1], record_text(folder / name), folder / name))
                     self.seen.add(name)
             folder, names = self._files("resource-runs")
             for name in sorted(names - self.seen):
                 if name.endswith(".json") and not name.startswith("."):
                     text = record_text(folder / name)
                     if json.loads(text).get("status") not in self.ENDED:
-                        self.held.append(("unfinished-run-record", name[:-len(".json")], text))
+                        self.held.append(("unfinished-run-record", name[:-len(".json")], text, None))
                     self.seen.add(name)
-        return next(((reason, name) for reason, name, text in self.held if names_folder(target, text)), None)
+        return next(((reason, name) for reason, name, text, route in self.held if names_folder(target, text)
+                     and not (route and self.routes.over(name, rows, json.loads(text), route))), None)
+
+
+class Routes:
+    """Whether a route that never got its end record is over all the same, so that its folder can go: every
+    attempt of it in this host's registry, live or archived, has ended, and none waits for an answer or a
+    delivery. A route of reviews is over then; any other one OVER_AFTER_SECONDS after its last attempt. A
+    route this registry does not know is judged by its record alone: unchanged for that long."""
+
+    def __init__(self, jobs: Path):
+        self.jobs, self.archived = jobs, {}
+
+    def attempts(self, route_id: str, rows) -> list:
+        from dispatch_registry_archive import archived_rows
+        if route_id not in self.archived:
+            unreadable = []
+            found = [raw.split("\t") for raw in archived_rows(self.jobs, route_id, unreadable=unreadable)]
+            if unreadable:
+                raise RuntimeError(f"registry archive cannot be read: {unreadable[0]}")
+            self.archived[route_id] = [(fields, parse_registry_metadata(fields[5]))
+                                       for fields in found if len(fields) == 6]
+        return [(fields, meta) for fields, meta in (*self.archived[route_id], *rows) if route_id in route_ids(meta)]
+
+    def over(self, route_id: str, rows, route: dict | None = None, record: Path | None = None) -> bool:
+        from worker_home_retention import _ended_ns, _Row
+        attempts = self.attempts(route_id, rows)
+        if any(fields[1] not in ENDED_STATES or attempt_waits(self.jobs, meta, "over") for fields, meta in attempts):
+            return False
+        if not attempts:
+            last = record.stat().st_mtime if record else None
+        elif all(meta.get("worker_type") == "review" for _fields, meta in attempts):
+            last = 0
+        else:
+            ended = [_ended_ns(_Row("", fields)) for fields, _meta in attempts]
+            last = None if None in ended else max(ended) / 1e9
+        return (last is not None and time.time() - last > OVER_AFTER_SECONDS
+                and not (route is not None and self._asks_a_person(route_id, route)))
+
+    def row_over(self, meta: dict, rows, state: str, cause: str) -> bool:
+        """The same for the route a registry row names; `state` and `cause` are its `_route_evidence`."""
+        from dispatch_notice_state import bound_route
+        names, route = route_ids(meta), None
+        if state == "open":
+            bound = bound_route(meta, self.jobs) if names else None
+            if bound is None:
+                return False
+            route = bound[1]
+            names = names | {route["route_id"]}
+        elif (state, cause) != ("unknown", "route-file-missing"):
+            return False
+        return bool(names) and all(
+            self.over(name, rows, route if route and route["route_id"] == name else None) for name in names)
+
+    def _asks_a_person(self, route_id: str, route: dict) -> bool:
+        from human_gate_observation import pending_human_waits
+        from route_identity import route_hash
+        from workflow_state import WorkflowLedger
+        WorkflowLedger(route_id, jobs=self.jobs).journal()  # raises when it cannot be read
+        # Its questions are found by its seal, so a record without a matching one cannot say it has none.
+        return route_hash(route) != route.get("route_hash") or bool(pending_human_waits(route, jobs=self.jobs))
+
+
+def route_ids(meta: dict) -> set[str]:
+    return {meta[key] for key in ("route_id", "owner_route_id", "batch_route_id") if meta.get(key, "-") not in ("", "-")}
 
 
 class CleanupPass:
     """Stable observations for one check/apply call, never removal authority."""
 
     def __init__(self, repo: Path, jobs: Path, runs: RunRecords | None = None, *, told: bool = True,
-                 repositories: set[Path] | None = None, read_only: bool = False):
+                 repositories: set[Path] | None = None, read_only: bool = False, processes=None):
         self.runs = runs or RunRecords()
         self.told = told  # whether a person reads the verdicts
         self.jobs, self.repositories = jobs, repositories
@@ -421,9 +497,11 @@ class CleanupPass:
             raise RuntimeError("git reported no registered worktrees")
         self.primary = self.entries[0].path
         self.common = common_git_dir(repo)
-        self.records = ProjectRecords(self.primary)
+        self.routes = Routes(jobs)
+        self.records = ProjectRecords(self.primary, self.routes)
         self.rows = registry_rows(jobs)
-        self.processes = process_snapshot()
+        # A pass's own snapshot serves the first look at each folder, unless something in it was unclear.
+        self.processes = processes if processes and processes[0] == "procfs" else process_snapshot()
         self.remote_defaults = {}
         self.remote_commits = {}
         self.remote_urls = {}
@@ -765,50 +843,64 @@ def parse_registry(jobs: Path, target: Path, *, rows=None) -> tuple[int, list[in
     return stale, sorted(set(active))
 
 
-def registry_duty(jobs, target, rows):
+def registry_duty(jobs, target, rows, routes: Routes | None = None):
     """A dead PID is not release of a route, paused result or retained answer.
-    Two kinds of leftover no longer hold a worktree forever: an owner input
-    request still unfinished once its route is closed (no replacement owner can
-    take it; the text stays in the state folder), and the zero-byte tombstone
-    the 2026-09/10 pruner left where a finished delivery's record had been."""
-    from dispatch_attempt_policy import readable_result, terminal_conflict_pending
-    from worker_home_retention import _route_evidence, _delivery_state
-    import dispatch_owner_input as owner_input
+    Three kinds of leftover no longer hold a worktree forever: a route that is
+    over without its end record (`Routes`), an owner input request still
+    unfinished once its route is closed (no replacement owner can take it; the
+    text stays in the state folder), and the zero-byte tombstone the 2026-09/10
+    pruner left where a finished delivery's record had been."""
+    from worker_home_retention import _route_evidence
+    routes, judged = routes or Routes(jobs), set()
     for fields, meta in rows:
         if lexical(fields[3]) != target:
             continue
-        if fields[1] not in OPEN_STATES | {"done", "killed", "cancelled"}:
+        if fields[1] not in OPEN_STATES | ENDED_STATES:
             return True
-        if terminal_conflict_pending(meta):
-            return True
-        route_state, _age, _cause = _route_evidence(jobs, meta)
-        if route_state in {"open", "pending", "unknown"}:
-            return True
-        if readable_result(meta) and route_state != "closed":
-            return True
-        if _delivery_state(dispatch_state_root(jobs), meta,
-                           legacy_empty_tombstone=True)[0] in {"open", "pending", "unknown"}:
-            return True
-        if meta.get("attempt_id"):
-            path = owner_input._path(jobs, meta["attempt_id"])
-            try:
-                if path.is_symlink():
-                    return True
-                value = json.loads(path.read_text())
-            except FileNotFoundError:
-                continue
-            except (OSError, ValueError):
+        state, _age, cause = _route_evidence(jobs, meta)
+        if state in {"open", "pending", "unknown"}:
+            # The rows of one route file share its answer; an owner row without one may have moved to another route.
+            same = (meta.get("route_file") or meta.get("attempt_id"), frozenset(route_ids(meta)), state)
+            if same not in judged and not routes.row_over(meta, rows, state, cause):
                 return True
-            if (not isinstance(value, dict) or value.get("schema_version") != 1
-                    or value.get("attempt_id") != meta["attempt_id"]):
-                return True
-            requests = value.get("requests", [])
-            if not isinstance(requests, list) or any(not isinstance(item, dict) for item in requests):
-                return True
-            if route_state != "closed" and any(
-                    item.get("state") != "turn-completed" for item in requests):
-                return True
+            judged.add(same)
+        elif attempt_waits(jobs, meta, state):
+            return True
     return False
+
+
+def attempt_waits(jobs, meta, route_state) -> bool:
+    """Whether this ended attempt still waits for a review of its result, an answer, or a delivery."""
+    from dispatch_attempt_policy import readable_result, terminal_conflict_pending
+    from worker_home_retention import _delivery_state
+    import dispatch_owner_input as owner_input
+    if terminal_conflict_pending(meta):
+        return True
+    result = readable_result(meta)
+    # A worker's own FAIL is an end; its BLOCKED is a question.
+    if result and route_state != "closed" and not (result == "FAIL" and route_state == "over"):
+        return True
+    if _delivery_state(dispatch_state_root(jobs), meta,
+                       legacy_empty_tombstone=True)[0] in {"open", "pending", "unknown"}:
+        return True
+    if not meta.get("attempt_id"):
+        return False
+    path = owner_input._path(jobs, meta["attempt_id"])
+    try:
+        if path.is_symlink():
+            return True
+        value = json.loads(path.read_text())
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    if (not isinstance(value, dict) or value.get("schema_version") != 1
+            or value.get("attempt_id") != meta["attempt_id"]):
+        return True
+    requests = value.get("requests", [])
+    if not isinstance(requests, list) or any(not isinstance(item, dict) for item in requests):
+        return True
+    return route_state != "closed" and any(item.get("state") != "turn-completed" for item in requests)
 
 
 def pid_is_live(pid: int, pid_start: str | None = None) -> bool:
@@ -1053,14 +1145,24 @@ NODE_LOCKS = {".package-lock.json": ("package-lock.json", "npm-shrinkwrap.json")
 
 
 def is_installed_packages(path: str, target: Path) -> bool:
-    """A `node_modules/` its package manager filled from a lock file that git tracks beside it: one
-    install brings it back, and it can hold hundreds of thousands of files."""
+    """A `node_modules/` that one install brings back, and that can hold hundreds of thousands of files: git
+    tracks the `package.json` beside it and a lock file there or in a folder above (one lock file serves every
+    package of a workspace), or its package manager left its mark inside and git tracks the lock file beside it."""
     folder = target / path
     if not path.endswith("/") or folder.name != "node_modules":
         return False
-    locks = [str(Path(path).parent / lock) for mark, names in NODE_LOCKS.items()
-             if (folder / mark).is_file() for lock in names]
-    return bool(locks) and bool(run(["git", "-C", str(target), "ls-files", "-z", "--", *locks]).stdout)
+    beside = Path(path).parent
+
+    def tracked(names) -> bool:
+        return bool(run(["git", "--literal-pathspecs", "-C", str(target), "ls-files", "-z", "--",
+                         *map(str, names)]).stdout)
+
+    locks = {lock for names in NODE_LOCKS.values() for lock in names}
+    if tracked([beside / "package.json"]) and tracked(
+            above / lock for above in (beside, *beside.parents) for lock in sorted(locks)):
+        return True
+    marked = [beside / lock for mark, names in NODE_LOCKS.items() if (folder / mark).is_file() for lock in names]
+    return bool(marked) and tracked(marked)
 
 
 def measure_ignored(target: Path, paths: list[str]) -> tuple[int, int, list[tuple[int, str]], bool]:
@@ -1182,27 +1284,28 @@ def evaluate(
         verdict.reasons.append("active-process")
     if scan_kind in {"unavailable", "lsof-error", "procfs-unknown"}:
         verdict.reasons.append("process-scan-unavailable")
-    if registry_duty(jobs, target, rows):
+    routes = context.routes if context else Routes(jobs)
+    if registry_duty(jobs, target, rows, routes):
         verdict.reasons.append("retained-work")
     runs = context.runs if context else RunRecords()
 
-    records = context.records if context else ProjectRecords(primary)
+    records = context.records if context else ProjectRecords(primary, routes)
 
-    def check_runs(again=False):
+    def check_runs(rows, again=False):
         try:  # the process scan sees only this host
             if runs.uses(target):
                 verdict.reasons.append("active-run")
             if where := runs.gpu_user(target):
                 verdict.reasons.append("active-gpu-process")
                 verdict.stays = where
-            if held := records.user(target, again=again):
+            if held := records.user(target, rows, again=again):
                 verdict.reasons.append(held[0])
                 verdict.stays = held[1]
         except (OSError, RuntimeError, ValueError) as exc:
             verdict.reasons.append("run-scan-unavailable")
             verdict.stays = str(exc)
 
-    check_runs()
+    check_runs(rows)
     if verdict.reasons:
         return verdict
 
@@ -1391,10 +1494,12 @@ def evaluate(
             ["git", "-C", str(primary), "for-each-ref", "--count=1", f"--contains={entry.head}", "refs/heads"]).stdout:
         verdict.reasons.append("commit-without-branch")
 
-    # Last, because it reads the names and metadata of the remaining ignored files.
-    if moved is None and not verdict.reasons and (blocking or (
-            context is not None and context.scratch is not None and may_go_unmerged()
-            and worktree_results.unfinished(target, primary))):
+    # Last, because it reads the names and metadata of the remaining ignored files. Only a check can find a
+    # move that was cut off: a removal has put it back by now, under its claim.
+    left = None
+    if moved is None and not verdict.reasons and context is not None and context.scratch is not None:
+        left = worktree_results.interrupted(target, worktree_gitdir)
+    if moved is None and not verdict.reasons and (blocking or left):
         def is_tracked(path):
             listed = run(["git", "--literal-pathspecs", "-C", str(target), "ls-files", "-z", "--", str(path)])
             return str(path) in listed.stdout.split("\0")
@@ -1402,7 +1507,7 @@ def evaluate(
         try:
             verdict.plan = worktree_results.plan(target, primary, blocking,
                                                  unused_since=time.time() - UNUSED_AFTER_SECONDS,
-                                                 is_tracked=is_tracked)
+                                                 is_tracked=is_tracked, left=left)
         except worktree_results.StaysError as exc:
             verdict.reasons.append("ignored-files")
             verdict.stays = str(exc)
@@ -1415,7 +1520,7 @@ def evaluate(
         # process born (or chdir) during those checks is still a keep veto.
         latest_rows = registry_rows(jobs)
         relevant = lambda source: tuple(fields for fields, _meta in source if lexical(fields[3]) == target)
-        if relevant(latest_rows) != relevant(rows) or registry_duty(jobs, target, latest_rows):
+        if relevant(latest_rows) != relevant(rows) or registry_duty(jobs, target, latest_rows, routes):
             verdict.reasons.append("registry-changed-or-retained")
         scan_kind, cwd_pids, verdict.unreadable_pids = process_cwds(target)
         _stale, pids = parse_registry(jobs, target, rows=latest_rows)
@@ -1429,7 +1534,7 @@ def evaluate(
             verdict.reasons.append("locked")
         if git_operation(target) != "none":
             verdict.reasons.append("git-operation-changed")
-        check_runs(again=True)  # a run started during the Git checks still keeps the folder
+        check_runs(latest_rows, again=True)  # a run started during the Git checks still keeps the folder
     verdict.eligible = not verdict.reasons
     return verdict
 
@@ -1504,16 +1609,18 @@ def append_audit(audit: Path, record: dict[str, object]) -> None:
 
 
 def printable(text: str) -> str:
-    """Control characters in a file name must not split or rewrite an output line."""
+    """Control characters in a file name must not split or rewrite an output line, and a byte that is no
+    UTF-8 (a lone surrogate here) must not stop it."""
     return "".join(
-        ch if unicodedata.category(ch) not in ("Cc", "Zl", "Zp")
+        f"\\x{ord(ch) - 0xdc00:02x}" if 0xdc80 <= ord(ch) <= 0xdcff
+        else ch if unicodedata.category(ch) not in ("Cc", "Zl", "Zp")
         else {"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(ch, f"\\x{ord(ch):02x}" if ord(ch) < 256 else f"\\u{ord(ch):04x}")
         for ch in text)
 
 
 def emit(verdict: Verdict, status: str, reconciled: int = 0) -> None:
     print(f"status={status}")
-    print(f"worktree={verdict.path}")
+    print(f"worktree={printable(str(verdict.path))}")
     print(f"primary_worktree={verdict.primary}")
     print(f"integration_ref={verdict.integration_ref}")
     print(f"integration_upstream={verdict.upstream}")
@@ -1570,19 +1677,29 @@ def registered_job_worktrees(jobs: Path, repo: Path, *, context: CleanupPass | N
 
 def take_away(target: Path, context: CleanupPass, jobs: Path, integration_ref: str | None,
               repository_mode: str, verdict: Verdict):
-    """Recheck, move the results, recheck, remove. Returns (verdict, detail, move): the folder is gone when
-    the verdict is still eligible, and otherwise its results are back in it."""
+    """Claim the folder, recheck, move the results, recheck, remove. Returns (verdict, detail, move): the
+    folder is gone when the verdict is still eligible, and otherwise its results are back in it."""
     import worktree_results
-    detail, moved, removed = "", None, False
+    detail, claim, moved, removed, unsettled = "", None, None, False, False
     try:
+        gitdir = worktree_results.git_dir(target)
+        if gitdir is None:
+            raise RuntimeError("worktree registration changed")
+        claim = worktree_results.claim(target, gitdir)
         verdict = context.before_remove(target, jobs, integration_ref, repository_mode, verdict)
         plan = verdict.plan
         if verdict.eligible and plan is not None and plan.files:
-            moved = worktree_results.move(plan, primary=verdict.primary, branch=verdict.branch, head=verdict.head)
+            moved = worktree_results.move(plan, claim, primary=verdict.primary, branch=verdict.branch,
+                                          head=verdict.head)
             verdict = context.before_remove(target, jobs, integration_ref, repository_mode, verdict, moved=moved)
             verdict.plan = plan
         if verdict.eligible:
-            result = run(["git", "-C", str(verdict.primary), "worktree", "remove", str(target)], check=False)
+            try:
+                result = run(["git", "-C", str(verdict.primary), "worktree", "remove", str(target)], check=False,
+                             timeout=REMOVE_TIMEOUT)
+            except UnsettledObservation:
+                unsettled = True  # git may still be deleting: nothing goes back into the folder now
+                raise
             removed = result.returncode == 0
             if not removed:
                 verdict.reasons.append("remove-failed")
@@ -1593,12 +1710,17 @@ def take_away(target: Path, context: CleanupPass, jobs: Path, integration_ref: s
         verdict.reasons.append("fresh-evidence-or-remove-error")
         detail = str(exc)
     finally:
-        if moved is not None and not removed:
+        if moved is not None and not removed and not unsettled:
             try:
                 moved.put_back()
             except (OSError, RuntimeError) as exc:
                 verdict.reasons.append("results-not-put-back")
                 detail = f"{detail} {exc}".strip()
+        if claim is not None and not removed and not unsettled:
+            if verdict.active_pids:
+                note_in_use(target)  # before another server's pass can claim the folder
+            with contextlib.suppress(OSError):  # a claim left behind counts as cut off once this process ends
+                claim.release()
     verdict.eligible = not verdict.reasons
     return verdict, detail, moved
 
@@ -1610,16 +1732,17 @@ def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
     Returns (failures, the primary checkout of the folder when it was removed)."""
     import worktree_results
     try:
-        if apply:
-            worktree_results.settle(target, context.primary)
+        gitdir = worktree_results.git_dir(target) if apply else None
+        if gitdir is not None:
+            worktree_results.settle(target, gitdir)
         verdict = evaluate(target, jobs, integration_ref, repository_mode, context=context)
     except (OSError, RuntimeError, ValueError) as e:
         if isinstance(e, UnsettledObservation):
             raise
         print("status=blocked")
-        print(f"worktree={target}")
+        print(f"worktree={printable(str(target))}")
         print("reasons=evidence-error")
-        print(f"detail={e}")
+        print(f"detail={printable(str(e))}")
         return 1, None
 
     if not verdict.eligible:
@@ -1633,7 +1756,7 @@ def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
     if not verdict.eligible:
         emit(verdict, "blocked")
         if detail:
-            print(f"detail={detail}")
+            print(f"detail={printable(detail)}")
         return 1, None
     if moved is not None:
         with contextlib.suppress(OSError):  # the record already says where everything is
@@ -1668,8 +1791,7 @@ def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
         record.update(results_to=str(moved.plan.place), results_files=len(moved.plan.files),
                       results_bytes=moved.plan.bytes)
     if verdict.plan is not None:
-        discarded_links = [{"path": row["path"], "link": row["link"]}
-                           for row in verdict.plan.discarded if "link" in row]
+        discarded_links = [{"path": row["path"], "link": row["link"]} for row in verdict.plan.discarded_links]
         if discarded_links:
             record["discarded_links"] = discarded_links
     if reconciliation_error:
@@ -1708,6 +1830,7 @@ def made_worktrees(jobs: Path) -> dict[Path, list[tuple[Path, Path]] | Exception
     """{shared git directory: [(folder, its git directory)]} for every linked worktree in the place Hearting puts
     them, `<repository>-wt/<name>`, of each repository this host's registry names. git lists them, so one that
     another server or a person made there is found too. A repository git cannot list holds its error instead."""
+    from worktree_results import git_dir
     found: dict[Path, list[tuple[Path, Path]] | Exception] = {}
     for named in sorted(named_repositories(jobs)):
         if not os.path.isdir(worktree_place(named)) or not os.path.isdir(named / ".git"):
@@ -1727,25 +1850,50 @@ def made_worktrees(jobs: Path) -> dict[Path, list[tuple[Path, Path]] | Exception
         for entry in entries:
             if entry.path.parent != worktree_place(primary):
                 continue
-            try:
-                link = (entry.path / ".git").read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
-                continue  # not on this host, or already gone
-            gitdir = Path(os.path.normpath(entry.path / link.removeprefix("gitdir: ").strip()))
-            if gitdir.parent == common / "worktrees":
+            gitdir = git_dir(entry.path)  # None: not on this host, or already gone
+            if gitdir is not None and gitdir.parent == common / "worktrees":
                 here.append((entry.path, gitdir))
     return found
 
 
-def unused(target: Path, gitdir: Path, now: float) -> bool:
-    """Nothing changed the checkout for UNUSED_AFTER_SECONDS: neither its folder (an entry added or
-    removed) nor the HEAD and index git rewrites on a checkout, commit or reset. An edit that left no
-    such trace shows as `dirty` or `ignored-files` instead. Unreadable means in use."""
+def last_use(target: Path, gitdir: Path, now: float) -> str:
+    """What changed or used the checkout in the last UNUSED_AFTER_SECONDS, "" for nothing: its folder (an
+    entry added or removed), the HEAD and index git rewrites on a checkout, commit or reset, or a process
+    another server saw in it (`note_processes`). An edit that left no such trace shows as `dirty` or
+    `ignored-files` instead. Unreadable means in use."""
+    here = IN_USE + socket.gethostname()  # this server's processes are looked at directly
     try:
         changed = max(os.lstat(path).st_mtime for path in (target, gitdir / "HEAD", gitdir / "index"))
+        if now - changed <= UNUSED_AFTER_SECONDS:
+            return "recently-changed"
+        with os.scandir(gitdir) as items:
+            for item in items:
+                if (item.name.startswith(IN_USE) and item.name != here
+                        and now - item.stat(follow_symlinks=False).st_mtime <= UNUSED_AFTER_SECONDS):
+                    return f"in-use-on: {item.name[len(IN_USE):]}"
     except OSError:
-        return False
-    return now - changed > UNUSED_AFTER_SECONDS
+        return "recently-changed"
+    return ""
+
+
+def unused(target: Path, gitdir: Path, now: float) -> bool:
+    return not last_use(target, gitdir, now)
+
+
+def note_processes(processes) -> None:
+    """Tell the other servers which worktrees in the usual place a process of this one stands in, of any
+    repository: their passes cannot see it."""
+    for folder in {above for _pid, _start, cwd in processes[1] for above in (cwd, *cwd.parents)
+                   if above.parent.name.endswith("-wt")}:
+        note_in_use(folder)
+
+
+def note_in_use(folder: Path) -> None:
+    from worktree_results import git_dir
+    gitdir = git_dir(folder)
+    if gitdir is not None and gitdir.parent.name == "worktrees":
+        with contextlib.suppress(OSError):
+            (gitdir / (IN_USE + socket.gethostname())).touch()
 
 
 def sweep(jobs: Path) -> None:
@@ -1759,13 +1907,15 @@ def sweep(jobs: Path) -> None:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return  # the previous pass is still working
-        for target, context, _reason in daily_folders(jobs, read_only=False):
+        processes = process_snapshot()
+        note_processes(processes)
+        for target, context, _reason in daily_folders(jobs, read_only=False, processes=processes):
             if context is not None:
                 remove_one(target, context, jobs, state / "worktree-cleanup.jsonl", integration_ref=None,
                            repository_mode="remote", apply=True)
 
 
-def daily_folders(jobs: Path, *, read_only: bool):
+def daily_folders(jobs: Path, *, read_only: bool, processes=None):
     """(folder, its repository's pass, why it stays without a closer look) for all of `made_worktrees`;
     the pass is None for one that stays. One look at the remote serves all of a repository's unmerged folders."""
     import worktree_results
@@ -1778,13 +1928,13 @@ def daily_folders(jobs: Path, *, read_only: bool):
         for target, gitdir in found:
             try:
                 if not read_only:
-                    worktree_results.settle(target, common.parent)
-                if not unused(target, gitdir, time.time()):
-                    yield target, None, "recently-changed"
+                    worktree_results.settle(target, gitdir)
+                if reason := last_use(target, gitdir, time.time()):
+                    yield target, None, reason
                     continue
                 if context is None:
                     context = CleanupPass(target, jobs, runs, told=False,
-                                          repositories={common.parent}, read_only=read_only)
+                                          repositories={common.parent}, read_only=read_only, processes=processes)
                     heads = {entry.path: entry.head for entry in context.entries}
                 merged = context.holds(heads.get(target, ""))
             except (OSError, RuntimeError, ValueError) as exc:

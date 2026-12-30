@@ -1565,8 +1565,9 @@ class RetainedWorkRuleTests(unittest.TestCase):
 
     def test_finished_owner_input_never_holds_even_an_open_route_by_itself(self):
         self.owner_input([{"state": "turn-completed"}])
-        # The open route is what holds it; closing it frees the rest.
-        self.assertTrue(self.duty(**self.route(closed=False)))
+        # The open route is what holds it; closing it frees the rest. One of reviews alone holds nothing.
+        self.assertTrue(self.duty(worker_type="owner", **self.route(closed=False)))
+        self.assertFalse(self.duty(**self.route(closed=False)))
         self.assertFalse(self.duty(**self.route(closed=True)))
 
     # -- A: a zero-byte legacy tombstone reads as a finished delivery

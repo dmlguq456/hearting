@@ -130,6 +130,10 @@ class Case(unittest.TestCase):
                 if path.is_file() and not path.is_symlink() and path.name not in (".git", RESULTS.RECORD)
                 and (path.suffix == ".pth" or "log" in path.parts)}
 
+    @staticmethod
+    def git_dir(path):
+        return Path((path / ".git").read_text().split("gitdir: ", 1)[1].strip())
+
     def assert_kept(self, path, before, reason=None, *, out=""):
         self.assertTrue((path / ".git").exists())
         self.assertEqual(self.hashes(path), before)
@@ -311,6 +315,65 @@ class Goes(Case):
         self.assertEqual((with_lock.exists(), without.exists()), (False, False))
         self.assertFalse(self.place("locked").exists())
         self.assertTrue((self.place("loose") / "node_modules/pkg/index.js").is_file())
+
+    def workspace(self, name, *, lock):
+        """An app of a workspace: its packages link into the store at the top, where the one lock file is."""
+        path = self.tree(name, results=False)
+        app = path / "apps" / "home"
+        (path / "node_modules" / ".pnpm" / "next").mkdir(parents=True)
+        (path / "node_modules" / ".pnpm" / "next" / "index.js").write_text("x\n")
+        (app / ".next" / "node_modules").mkdir(parents=True)
+        (app / ".next" / "server.js").write_text("x\n")
+        (app / ".next" / "node_modules" / "next-1").symlink_to("../../../../node_modules/.pnpm/next")
+        (app / "node_modules").mkdir()
+        (app / "node_modules" / "next").symlink_to("../../../node_modules/.pnpm/next")
+        for manifest in [path / "package.json", app / "package.json"] + [path / "pnpm-lock.yaml"] * lock:
+            manifest.write_text("{}\n")
+        run(["git", "-C", str(path), "add", "."])
+        run(["git", "-C", str(path), "commit", "-qm", "workspace"])
+        for item in (*path.rglob("node_modules/**/*"), *path.rglob(".next/**/*")):
+            os.utime(item, (0, 0), follow_symlinks=False)
+        self.age(path)
+        return path
+
+    def test_a_workspace_app_goes_without_moving_its_build_and_its_installed_packages(self):
+        locked, loose = self.workspace("locked", lock=True), self.workspace("loose", lock=False)
+        self.assertIn(["remove", str(locked), "unmerged"], self.preview())
+        self.sweep()
+        self.assertEqual((locked.exists(), loose.exists()), (False, False))
+        self.assertFalse(self.place("locked").exists())
+        rows = {row["worktree"]: row for row in map(json.loads, self.fx.audit.read_text().splitlines())}
+        self.assertNotIn("discarded_links", rows[str(locked)])
+        # Without the lock file nothing says which packages these were.
+        self.assertEqual(sorted(str(item.relative_to(self.place("loose"))) for item in self.place("loose").rglob("*")
+                                if item.is_symlink() or item.is_file()),
+                         ["apps/home/node_modules/next", RESULTS.RECORD, "node_modules/.pnpm/next/index.js"])
+
+    def test_a_removal_that_takes_longer_than_a_read_may_is_not_cut_off(self):
+        path, real_git, shim = self.tree("exp"), shutil.which("git"), self.root / "slow" / "git"
+        shim.parent.mkdir()
+        shim.write_text(f'#!/bin/sh\n[ "$4" = remove ] && sleep 4\nexec {real_git} "$@"\n')
+        shim.chmod(0o755)
+        before = self.hashes(path)
+        with mock.patch.dict(os.environ, {"PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}"}), \
+                mock.patch.object(CLEANUP, "OBSERVATION_TIMEOUT", 3):
+            out = self.sweep()
+        self.assertEqual((path.exists(), self.hashes(self.place("exp"))), (False, before), out)
+
+    def test_a_name_that_is_not_utf8_does_not_stop_the_folders_after_it(self):
+        first, second = self.tree("a-first"), self.tree("b-second")
+        with open(os.fsencode(first / "model" / "log") + b"/\xb0\xe1.txt", "w"):
+            pass  # written just now, so its name is in the reason to stay
+        self.age(first)
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8:strict"}
+        check = run([str(BASE.SCRIPT), "--check", "--daily", "--jobs", str(self.jobs)], check=False, env=env)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn("written-lately: model/log/\\xb0\\xe1.txt)\n", check.stdout)
+        code = CutOff.STOP.replace("cleanup.sweep(", "cleanup.run = real\ncleanup.sweep(")
+        done = run([sys.executable, "-c", code, str(ROOT / "utilities"), str(BASE.SCRIPT), str(self.jobs), "whole"],
+                   check=False, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((first.exists(), second.exists()), (True, False))
 
     def test_a_detached_folder_goes_only_when_a_branch_holds_its_commit(self):
         held, loose = self.tree("held"), self.tree("loose")
@@ -659,16 +722,319 @@ cleanup.sweep(cleanup.Path({jobs!r}))
         (path / "source.txt").write_text("edited\n")
         self.assert_kept(path, before, "reasons=dirty", out=self.sweep())
 
-    def test_a_move_another_server_or_a_live_process_is_making_is_left_alone(self):
+    def test_a_worktree_another_server_or_a_live_process_holds_is_left_alone(self):
         path = self.tree("exp")
         self.cut_off(copy=False)
-        record = self.place("exp") / RESULTS.RECORD
-        row = json.loads(record.read_text())
+        claim = self.git_dir(path) / RESULTS.CLAIM
+        row = json.loads(claim.read_text())
         for mover in ({"host": "another-server", "pid": 1, "start": "1"}, RESULTS._mover()):
-            record.write_text(json.dumps({**row, "mover": mover}))
-            now = everything(path, self.place("exp"))
+            claim.write_text(json.dumps({**row, "mover": mover}))
+            now = everything(path, self.place("exp"), self.git_dir(path))
+            self.assertIn("another-pass-holds-it: ", self.preview()[0][2])
             self.sweep()
-            self.assertEqual(everything(path, self.place("exp")), now)
+            self.assertEqual(everything(path, self.place("exp"), self.git_dir(path)), now)
+
+    STOP = """
+import importlib.util, os, sys
+utilities, script, jobs, stage = sys.argv[1:]
+sys.path.insert(0, utilities)
+spec = importlib.util.spec_from_file_location("cleanup", script)
+cleanup = importlib.util.module_from_spec(spec); spec.loader.exec_module(cleanup)
+import worktree_results as results
+def then_stop(function):
+    def stopping(*args, **kwargs):
+        function(*args, **kwargs)
+        os._exit(9)
+    return stopping
+if stage == "claimed":
+    results.claim = then_stop(results.claim)
+elif stage == "moved":
+    results.move = then_stop(results.move)
+elif stage == "finish":
+    results.Moved.finish = then_stop(lambda self: None)
+else:
+    real = cleanup.run
+    def removing(argv, **kwargs):
+        if argv[3:5] != ["worktree", "remove"]:
+            return real(argv, **kwargs)
+        os.unlink(os.path.join(argv[5], "source.txt"))
+        if stage == "removing-late":
+            os.unlink(os.path.join(argv[5], ".git"))
+        os._exit(9)
+    cleanup.run = removing
+cleanup.sweep(cleanup.Path(jobs))
+"""
+
+    def stop_at(self, stage):
+        done = run([sys.executable, "-c", self.STOP, str(ROOT / "utilities"), str(BASE.SCRIPT), str(self.jobs), stage],
+                   check=False)
+        self.assertEqual(done.returncode, 9, done.stderr)
+
+    def test_wherever_a_pass_is_cut_off_the_next_one_finds_every_result_in_one_place(self):
+        for stage in ("claimed", "moved", "removing", "removing-late"):
+            for elsewhere in (False, True):
+                with self.subTest(stage=stage, elsewhere=elsewhere):
+                    path = self.tree(f"{stage}-{'far' if elsewhere else 'here'}")
+                    before, place, gitdir = self.hashes(path), self.place(path.name), self.git_dir(path)
+                    self.stop_at(stage)
+                    claim = gitdir / RESULTS.CLAIM
+                    if elsewhere:  # the pass ran on another server, two days ago and then four
+                        claim.write_text(json.dumps({**json.loads(claim.read_text()), "mover": {
+                            "host": "another-server", "pid": 1, "start": "1"}}))
+                        os.utime(claim, (time.time() - 2 * 86400,) * 2)
+                        now = everything(path, gitdir)
+                        self.sweep()
+                        self.assertEqual(everything(path, gitdir), now)
+                        os.utime(claim, (time.time() - 4 * 86400,) * 2)
+                    out = self.sweep()
+                    in_folder = self.hashes(path) if path.exists() else {}
+                    in_place = self.hashes(place) if place.exists() else {}
+                    # A checkout git had begun to delete is changed, so it stays, with its results.
+                    self.assertEqual((in_folder, in_place), (before, {}) if stage == "removing" else ({}, before), out)
+                    self.assertEqual(path.exists(), stage.startswith("removing"))
+                    if stage == "removing":
+                        self.assertFalse(claim.exists())
+                    run(["git", "-C", str(self.fx.repo), "worktree", "remove", "--force", str(path)], check=False)
+
+    def test_a_worktree_made_again_and_the_earlier_results_are_left_alone(self):
+        path = self.tree("exp")
+        before, place = self.hashes(path), self.place("exp")
+        self.stop_at("finish")
+        record = json.loads((place / RESULTS.RECORD).read_text())
+        self.assertEqual((path.exists(), record["state"]), (False, "moved"))
+        run(["sh", "-c", record["recreate"]])
+        (path / "model" / "log" / "run1").mkdir(parents=True)
+        (path / "model" / "log" / "run1" / "epochs.jsonl").write_text("a second training\n")
+        for days in (0, 4):  # in use, and then unused: its results have nowhere to go
+            self.age(path, days)
+            os.utime(path / "model" / "log" / "run1" / "epochs.jsonl", (time.time() - days * 86400,) * 2)
+            now = everything(path, place)
+            self.sweep()
+            self.assertEqual(everything(path, place), now)
+        for rel in before:
+            (path / rel).write_bytes(b"a second training")
+        self.sweep()
+        self.assertEqual(self.hashes(place), before)
+        self.assertEqual({(path / rel).read_bytes() for rel in before}, {b"a second training"})
+
+    CLAIMANT = """
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+import worktree_results as results
+from pathlib import Path
+print("ready", flush=True)
+sys.stdin.readline()
+try:
+    results.claim(Path(sys.argv[2]), Path(sys.argv[3]))
+    print("won", flush=True)
+except results.StaysError:
+    print("lost", flush=True)
+sys.stdin.readline()
+os._exit(9)
+"""
+
+    def test_one_pass_alone_wins_a_worktree_and_one_alone_takes_over_from_a_cut_off_one(self):
+        path = self.tree("exp")
+        gitdir = self.git_dir(path)
+        for _round in range(4):  # nobody's at first; then cut off, by the winner of the round before
+            passes = [subprocess.Popen([sys.executable, "-c", self.CLAIMANT, str(ROOT / "utilities"), str(path), str(gitdir)],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(6)]
+            for each in passes:
+                self.assertEqual(each.stdout.readline(), "ready\n")
+            for each in passes:
+                each.stdin.write("go\n")
+                each.stdin.flush()
+            said = [each.stdout.readline().strip() for each in passes]
+            for each in passes:
+                each.communicate("end\n")
+            self.assertEqual(sorted(said), ["lost"] * 5 + ["won"])
+        self.sweep()
+        self.assertFalse(path.exists())
+
+
+class TwoServers(Case):
+    """Two hosts clean the same network folder; each sees its own processes only."""
+
+    CHILD = """
+import importlib.util, os, socket, sys, time
+host, utilities, script, jobs, flags, target = sys.argv[1:]
+socket.gethostname = lambda: host
+sys.path.insert(0, utilities)
+spec = importlib.util.spec_from_file_location("cleanup", script)
+cleanup = importlib.util.module_from_spec(spec); spec.loader.exec_module(cleanup)
+import worktree_results as results
+def flag(name):
+    open(os.path.join(flags, name), "w").close()
+def wait(name):
+    end = time.time() + 30
+    while not os.path.exists(os.path.join(flags, name)):
+        if time.time() > end:
+            sys.exit("no " + name)
+        time.sleep(0.01)
+arrived = []
+cleanup.process_snapshot = lambda: ("procfs", tuple(arrived), 0)
+if host == "server-a":
+    move, back = results.move, results.Moved.put_back
+    def moving(*args, **kwargs):
+        wait("b-judged")
+        done = move(*args, **kwargs)
+        flag("a-moved")
+        wait("b-looked-again")
+        arrived.append((4242, "1", cleanup.Path(target)))  # a person opens the folder on this server
+        return done
+    def putting_back(self):
+        back(self)
+        flag("a-put-back")
+    results.move, results.Moved.put_back = moving, putting_back
+else:
+    take, look = cleanup.take_away, cleanup.CleanupPass.before_remove
+    def looking(*args, **kwargs):
+        verdict = look(*args, **kwargs)
+        flag("b-looked-again")
+        wait("a-put-back")
+        return verdict
+    def taking(*args, **kwargs):
+        flag("b-judged")
+        wait("a-moved")
+        try:
+            return take(*args, **kwargs)
+        finally:
+            flag("b-looked-again")
+    cleanup.take_away, cleanup.CleanupPass.before_remove = taking, looking
+cleanup.sweep(cleanup.Path(jobs))
+"""
+
+    def as_server(self, host, jobs=None, processes=()):
+        with mock.patch("socket.gethostname", return_value=host), \
+                mock.patch.object(CLEANUP, "process_snapshot", return_value=("procfs", processes, 0)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            CLEANUP.sweep(jobs or self.jobs)
+        return out.getvalue()
+
+    def test_a_pass_that_judged_the_folder_before_the_other_moved_its_results_leaves_it(self):
+        path = self.tree("exp")
+        before, flags, other = self.hashes(path), self.root / "flags", self.root / "state-b"
+        flags.mkdir()
+        other.mkdir()
+        (other / "jobs.log").write_text(self.jobs.read_text())
+        passes = [subprocess.Popen([sys.executable, "-c", self.CHILD, host, str(ROOT / "utilities"), str(BASE.SCRIPT),
+                                    str(jobs), str(flags), str(path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                  for host, jobs in (("server-a", self.jobs), ("server-b", other / "jobs.log"))]
+        said = [each.communicate()[0] for each in passes]
+        self.assertEqual([each.returncode for each in passes], [0, 0], said)
+        self.assert_kept(path, before, "reasons=active-process", out=said[0])
+        self.assertIn("another-pass-holds-it: server-a", said[1])
+        self.assertEqual(sorted(item.name for item in self.git_dir(path).glob("hearting-*")), ["hearting-in-use.server-a"])
+        self.as_server("server-b", other / "jobs.log")  # and later the same day: it knows of that person now
+        self.assert_kept(path, before)
+
+    def test_a_folder_a_process_of_another_server_stands_in_stays(self):
+        path = self.tree("exp")
+        before, other = self.hashes(path), self.root / "state-b" / "jobs.log"
+        other.parent.mkdir()
+        other.write_text("")  # that server's registry does not know the repository
+        roots = (self.fx.repo, self.fx.wt_root, self.raw)
+        actor = subprocess.Popen(["sleep", "300"], cwd=path / "model")
+        try:
+            now = everything(*roots)
+            self.assertEqual(self.preview()[0][:3], ["keep", str(path), "active-process"])
+            self.assertEqual(everything(*roots), now)
+        finally:
+            actor.kill()
+            actor.wait()
+        self.as_server("server-b", other, processes=((actor.pid, "1", path / "model"),))
+        self.as_server("server-a")
+        self.assert_kept(path, before)
+        self.assertEqual(self.preview()[0][:3], ["keep", str(path), "in-use-on: server-b"])
+        # On its own server the process is looked at directly, so there the folder waits for no three days.
+        stamp = self.git_dir(path) / "hearting-in-use.server-b"
+        os.utime(stamp, (time.time() - 4 * 86400,) * 2)
+        self.as_server("server-a")
+        self.assertEqual((path.exists(), self.hashes(self.place("exp"))), (False, before))
+
+
+class Over(Case):
+    """A route that never got its end record holds its folder only while something can still come of it."""
+
+    def route(self, name, cwd, *, record=True, gate=False):
+        from route_identity import route_hash
+        routes = self.fx.repo / ".agent_reports" / ".runtime" / "routes"
+        routes.mkdir(parents=True, exist_ok=True)
+        route = {"schema_version": 1, "cwd": str(cwd), "nodes": [], "name": name}
+        route["route_hash"] = route_hash(route)
+        route["route_id"] = "rt-" + hashlib.sha256(name.encode()).hexdigest()[:16]
+        file = routes / f"{route['route_id']}.json"
+        if record:
+            file.write_text(json.dumps(route))
+        if gate:
+            from workflow_state import WorkflowLedger
+            journal = WorkflowLedger(route["route_id"], jobs=self.jobs).journal_path
+            journal.parent.mkdir(parents=True)
+            journal.write_text(json.dumps({
+                "route_id": route["route_id"], "route_hash": route["route_hash"], "at": "2026-12-01T00:00:00Z",
+                "workflow_state": "BLOCKED_HUMAN_GATE", "evidence": {"gate": "plan-review"}}) + "\n")
+        return file, {"route_file": str(file), "route_id": route["route_id"], "route_hash": route["route_hash"]}
+
+    def attempt(self, name, path, route, days, *, status="done", archived=False, **meta):
+        from datetime import datetime, timedelta, timezone
+        at = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat().replace("+00:00", "Z")
+        fields = {"attempt_schema_version": "2", "attempt_id": f"att-{name}", "dispatch_depth": "1",
+                  "worker_type": "owner", "harness": "codex", **route, **meta}
+        line = f"{at}\t{status}\t{self.fx.repo}\t{path}\t{name}\t" + ",".join(f"{k}={v}" for k, v in fields.items())
+        if archived:
+            segment = self.state / "archive" / "registry-2026-12"
+            segment.mkdir(parents=True, exist_ok=True)
+            with (segment / "rows.jsonl").open("a") as rows:
+                rows.write(json.dumps({"raw": line}) + "\n")
+        else:
+            with self.jobs.open("a") as jobs:
+                jobs.write(line + "\n")
+
+    def test_what_is_over_goes_and_what_can_still_go_on_stays(self):
+        with (self.fx.repo / ".git" / "info" / "exclude").open("a") as handle:
+            handle.write(".agent_reports/\n")
+        dead = {"note": "dead-runtime-error"}
+        blocking = {"worker_type": "review", "note": "completed-review-blocking"}
+        cases = {  # name: (days since its last attempt, how the route is recorded, the attempt, goes)
+            "review-blocking": (4, {}, blocking, True),
+            "review-archived": (4, {}, {**blocking, "archived": True}, True),
+            "review-running": (4, {}, {**blocking, "status": "open"}, False),
+            "review-undelivered": (4, {}, {**blocking, "delivery_intent": "1", "delivery_id": "delivery-" + "b" * 32,
+                                           "delivery_recipient_digest": "a" * 64}, False),
+            "dead-15": (15, {}, dead, True),
+            "dead-13": (13, {}, dead, False),
+            "fail-15": (15, {}, {"note": "dead-worker-fail", "failure_class": "fail"}, True),
+            "blocked-15": (15, {}, {"note": "dead-worker-blocked", "failure_class": "blocked"}, False),
+            "asks-15": (15, {"gate": True}, dead, False),
+            "running-15": (15, {}, {"status": "running"}, False),
+            "input-15": (15, {}, dead, False),
+            "no-record-15": (15, {"record": False}, dead, True),
+            "no-record-13": (13, {"record": False}, dead, False),
+            "far-15": (15, {}, None, True),
+            "far-13": (13, {}, None, False),
+        }
+        import dispatch_owner_input
+        retained = dispatch_owner_input._path(self.jobs, "att-input-15")
+        retained.parent.mkdir(parents=True, exist_ok=True)
+        retained.write_text(json.dumps({"schema_version": 1, "attempt_id": "att-input-15",
+                                        "requests": [{"state": "retained"}]}))
+        with self.jobs.open("a") as jobs:
+            jobs.write(BASE.DailySweepTests.row(self, self.fx.repo) + "\n")
+        trees = {}
+        for name, (days, how, attempt, _goes) in cases.items():
+            path = trees[name] = self.tree(name, results=False, named=False)
+            file, route = self.route(name, path, **how)
+            if attempt is not None:
+                self.attempt(name, path, route, days, **attempt)
+            elif file.exists():  # another server's: only its record can say when anything last happened
+                os.utime(file, (time.time() - days * 86400,) * 2)
+
+        expected = {name: "remove" if goes else "keep" for name, (*_rest, goes) in cases.items()}
+        said = {Path(row[1]).name: row for row in self.preview()[:-1]}
+        self.assertEqual({name: row[0] for name, row in said.items()}, expected, said)
+        self.assertEqual(said["dead-13"][2].split(" ")[0], "retained-work,open-project-route")
+        self.sweep()
+        self.assertEqual({name: "keep" if path.exists() else "remove" for name, path in trees.items()}, expected)
 
 
 class RunRecords(Case):

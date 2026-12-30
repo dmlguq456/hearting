@@ -1362,29 +1362,46 @@ A legacy hash collision is diagnostic
      this repository has does not hold the folder, one that no branch holds (a
      detached HEAD) does.
    - **What still uses a folder keeps it, on any server.** Besides this host's
-     processes and registry: a run on the `compute-hosts` run root that is
+     processes and registry: a process of the same user on another server, which
+     that server's own pass notes in the worktree's git directory and which counts
+     for three days (`in-use-on`); a run on the `compute-hosts` run root that is
      unfinished or ended less than three days ago (`active-run`); a GPU process on
      a configured server that runs in the folder or names it, asked once a pass,
      where a server that does not answer says nothing (`active-gpu-process`); a
-     route record of the project that names the folder and has no end record
-     (`open-project-route`); a project run record that names it and has not ended
+     route of the project that names the folder and has no end record
+     (`open-project-route`, `retained-work`); a project run record that names it and has not ended
      (`unfinished-run-record`); and an ignored file written in the last three days
      (`written-lately`). A record that cannot be read keeps the folder.
+   - **A route that is over holds nothing, end record or not.** Every attempt of
+     it in this host's registry, live or archived, has ended, and none waits for
+     an answer (a `BLOCKED` result, an unfinished owner input, a raised gate) or a
+     delivery. A route of reviews alone is over then; any other, also one whose
+     record is gone, 14 days after its last attempt. A route this registry does not
+     know is over when its record has not changed for 14 days.
+   - **One pass at a time has a worktree.** Every server runs its own pass over the
+     same folders. A pass first creates a claim in the worktree's own git
+     directory, and checks, moves and removes under it; another pass leaves the
+     folder. git deletes the claim with the worktree, and a pass that gives up
+     deletes it after the results are back. A claim whose pass was cut off (its
+     process is gone, or it is another server's and three days old) makes the next
+     pass put the results back first. Nothing else does, so a worktree made again
+     under the same name and the earlier results stay as they are.
    - **Ignored results move before the worktree goes.** Results go to
      `<raw_data_root>/<project>/worktrees/<name>/` at
      the path it had: renamed on one file system, otherwise copied and compared
      by size and SHA-256 before the original goes with the folder.
      `moved-worktree.json` there names the worktree, branch, commit, time and
      files, and the command that makes the folder again. A failure puts
-     everything back and keeps the folder, and a pass that was cut off is put
-     back by the next one. The folder stays when this host has no usable
+     everything back and keeps the folder. The folder stays when this host has no usable
      `raw_data_root` for results, the place is taken, a file looks like a secret
      (including `env` and names starting with `env.`), an unsupported file type
      or nested repository is inside, or there are more than 100,000 files.
-     A `node_modules/` its package manager filled from a lock file tracked beside
-     it, `*.tsbuildinfo` files, `*.egg-info/`, `.next/` beside a tracked
-     `package.json`, and `.agent_runtime/` containing only a plain `.gitignore`
-     can go with the checkout. So can links to paths outside the worktree
+     A `node_modules/` beside a tracked `package.json` with a tracked lock file
+     there or in a folder above, or one its package manager marked as filled from
+     a lock file tracked beside it, `*.tsbuildinfo` files, `*.egg-info/`, `.next/`
+     beside a tracked `package.json` (both with every link in them), and
+     `.agent_runtime/` containing only a plain `.gitignore` can go with the
+     checkout. So can links to paths outside the worktree
      (including dangling links), directories containing only those links, and
      empty directories. The removal row in `worktree-cleanup.jsonl` lists the paths
      and original targets of discarded links. An internal link counts as a
