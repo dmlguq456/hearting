@@ -52,6 +52,13 @@ from route_plan import is_depth0_leg  # noqa: E402
 BRIEF = "Review PR #1 and say what blocks it.\n"
 
 
+def sent_followups(receipt, jobs):
+    """Every wording a matcher that goes by the text accepts, the current one first (`COMPLETION_MATCH_VARIANTS`)."""
+    import notice_text
+    return JOIN.with_sent_wordings(JOIN.completion_followup_text(receipt, jobs=str(jobs), lang=lang, **options)
+                                   for lang in notice_text.languages() for options in JOIN.COMPLETION_MATCH_VARIANTS)
+
+
 class UnitLegBase(F.FramedBase):
     def unit_route(self, unit="qa/code-review", **overrides):
         arguments = dict(capability=None, capability_mode=None, shape=None, graph=None, slug="unit-launch",
@@ -495,7 +502,7 @@ class UnitInterruptedCorrectionTest(UnitLegBase):
         # The body delivered before this line existed stays an exact match.
         before = notice.removeprefix(line + "\n").replace(
             closing, "No replacement launch or manual workflow/cycle finalization is implied.")
-        self.assertIn(before, JOIN.completion_match_followups(receipt, jobs=str(self.jobs)))
+        self.assertIn(before, sent_followups(receipt, self.jobs))
 
         first = W.start_work(self.route, self.path, self.jobs, run=self.launch)
         self.assertEqual((first["state"], len(self.commands)), ("running", 1), first)
@@ -1325,7 +1332,7 @@ class UnitFinishTest(UnitLegBase):
         self.assertIn("Retrying with the same harness and model is likely to return the same refusal.",
                       delivered)
         self.assertTrue(delivered.endswith(self._REFUSED_TAIL_OLD), delivered)
-        variants = JOIN.completion_match_followups(receipt, jobs=str(jobs))
+        variants = sent_followups(receipt, jobs)
         self.assertEqual(variants[0], current)        # the current body stays first
         self.assertIn(delivered, variants)
 
@@ -1359,7 +1366,7 @@ class UnitFinishTest(UnitLegBase):
         self.assertIn(self._REFUSED_TAIL_NEW, current)
         delivered = current.replace(self._REFUSED_TAIL_NEW, self._REFUSED_TAIL_OLD)
         self.assertNotEqual(delivered, current)
-        variants = JOIN.completion_match_followups(receipt, jobs=str(jobs))
+        variants = sent_followups(receipt, jobs)
         self.assertEqual(variants[0], current)
         self.assertIn(delivered, variants)
         self.assertNotIn("Blocker reported by", "\n".join(variants))

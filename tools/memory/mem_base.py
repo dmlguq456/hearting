@@ -1614,15 +1614,10 @@ def _graveyard_prepare(con, rid, action="prune", canonical=None):
 
 def _v2_restore_candidate(con, rid):
     """Reconstruct an effective tombstone's exact prior state from its DAG."""
-    envelopes = [
-        {"op_id": op_id,
-         "payload": protocol_v2.canonical_loads(bytes(payload))}
-        for op_id, payload in con.execute(
-            "SELECT op_id,payload_bytes FROM sync_objects ORDER BY op_id")
-    ]
+    envelopes = _sync_envelopes(con)
     if not envelopes:
         return None
-    folded = protocol_v2.fold_operations(envelopes)
+    folded = protocol_v2.fold_once(envelopes)
     if folded.classification.hard_failures:
         raise sync_v2.SyncInvariantError(
             "cannot restore through a protocol hard failure"
@@ -2222,13 +2217,19 @@ def _inject_block(entries, max_chars):
 
 
 # ---------- sync ----------
-def _sync_envelopes(con):
-    """Every stored operation as its envelope's bytes; whoever folds them parses and checks each once."""
-    return [
-        protocol_v2.envelope_bytes(op_id, bytes(payload))
-        for op_id, payload in con.execute(
-            "SELECT op_id,payload_bytes FROM sync_objects ORDER BY op_id")
-    ]
+def _sync_envelopes(con, held=None):
+    """Every stored operation as its envelope's bytes; whoever folds them parses and checks each once.
+
+    ``held`` maps IDs to operations already checked: one with exactly the stored bytes stands for them.
+    """
+    held = held or {}
+    envelopes = []
+    for op_id, payload in con.execute(
+            "SELECT op_id,payload_bytes FROM sync_objects ORDER BY op_id"):
+        raw = protocol_v2.envelope_bytes(op_id, bytes(payload))
+        checked = held.get(op_id)
+        envelopes.append(checked if getattr(checked, "raw", None) == raw else raw)
+    return envelopes
 
 
 def _ingest_remote_objects(con, snapshot):

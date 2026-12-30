@@ -579,7 +579,7 @@ def said(harness, sid, *, most, whole=False, questions_of=None):
     found, gsid, generation, seen = [], sid, 0, set()
     while gsid and gsid not in seen and generation < GENERATIONS and len(found) < most:
         seen.add(gsid)
-        found.extend(_guard(_typed_rows, harness, gsid))
+        found.extend(_newest_typed(harness, gsid, most))
         found.extend(_guard(_answered_rows, harness, gsid, questions_of))
         if len(found) >= most:
             break
@@ -605,6 +605,15 @@ def _predecessor(harness, sid):
     tidy = _utility("session_tidy")
     prior = tidy.confirmed_predecessor_identity(_seat(tidy, harness, sid), harness, sid)
     return prior.get("sid") if isinstance(prior, dict) and prior.get("harness") == harness and _safe(prior.get("sid")) else None
+
+
+def _newest_typed(harness, sid, most):
+    """The newest ``most`` of ``_typed_rows``; a drawing panel reads the file again only when it changed."""
+    def read():
+        return sorted(_guard(_typed_rows, harness, sid), key=lambda row: row["at"], reverse=True)[:most]
+    rows = _guard_one(lambda: _utility("runtime_observation").kept_read(
+        ("typed", harness, sid, most), [titles.timeline_path(sid, harness=harness)], read, also=titles.read_timeline, keep=bool))
+    return [dict(row) for row in (read() if rows is None else rows)]
 
 
 def _typed_rows(harness, sid):

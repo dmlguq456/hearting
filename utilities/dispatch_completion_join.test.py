@@ -7177,6 +7177,13 @@ class SettlementBackoffTest(unittest.TestCase):
         self.assertGreater(gaps[3], gaps[2], gaps)
 
 
+def sent_followups(receipt, jobs):
+    """Every wording a matcher that goes by the text accepts, the current one first (`COMPLETION_MATCH_VARIANTS`)."""
+    import notice_text
+    return JOIN.with_sent_wordings(JOIN.completion_followup_text(receipt, jobs=str(jobs), lang=lang, **options)
+                                   for lang in notice_text.languages() for options in JOIN.COMPLETION_MATCH_VARIANTS)
+
+
 class WorkContinuationReceiptTest(unittest.TestCase):
     def setUp(self):
         from route_identity import route_hash, route_id_from_hash
@@ -7276,7 +7283,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
 
     def test_blocked_owner_delivered_body_without_blocker_line_stays_a_match_variant(self):
         # Delivery recovery matches an already-sent body against
-        # completion_match_followups. A BLOCKED owner's delivered body (the
+        # COMPLETION_MATCH_VARIANTS. A BLOCKED owner's delivered body (the
         # blocked_owner_followup text) predates the blocker line added for
         # depth-2 children; the line must not push that body out of the
         # variants, or recovery cannot recognize it (duplicate injection,
@@ -7294,7 +7301,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
                                         artifact_root=str(reports), log_file=str(log))
         delivered = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
         self.assertNotIn("Blocker reported by", delivered)
-        variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        variants = sent_followups(receipt, self.jobs)
         self.assertIn(delivered, variants)
         self.assertEqual(variants[0], delivered)
         # Answered (a correction is retained): the delivered unanswered body
@@ -7302,7 +7309,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         # current body carries no blocker line either.
         with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
             answered_current = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
-            answered_variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+            answered_variants = sent_followups(receipt, self.jobs)
         self.assertNotIn("Blocker reported by", answered_variants[0])
         self.assertIn(answered_current, answered_variants)
         self.assertIn(delivered, answered_variants)
@@ -7329,7 +7336,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         # What the earlier release put on each carrier, before anyone answered.
         single = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
         self.assertIn("\n" + line + "\n", single)
-        batch = codex_queue_delivery.native_batch_unit_bodies(root, session, [view])[0]
+        batch = codex_queue_delivery.native_batch_unit_body(root, session, [view])
         history = sweep.delivery_context([(root, [view])])
         single, batch, history = (text.replace(line, sent_line) for text in (single, batch, history))
         for text in (single, batch, history):
@@ -7341,10 +7348,12 @@ class WorkContinuationReceiptTest(unittest.TestCase):
                  mock.patch("dispatch_replacement._retained_corrections", return_value=kept):
                 current = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
                 self.assertEqual(line in current, not answered)
-                variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+                variants = sent_followups(receipt, self.jobs)
                 self.assertEqual(variants[0], current)
                 self.assertIn(single, variants)
-                self.assertIn(batch, codex_queue_delivery.native_batch_unit_bodies(root, session, [view]))
+                self.assertTrue(codex_queue_delivery.wholly_ours(
+                    root, session, codex_queue_delivery.native_client_message_id(session, [record["delivery_id"]], batch=True),
+                    [{"type": "text", "text": batch}]))
                 self.assertEqual(
                     [item["text"] for item in sweep._opencode_delivery_expectations(
                         [root], "opencode-turn", session, messages)], [history])
@@ -7371,7 +7380,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
                      mock.patch("dispatch_replacement._retained_corrections", return_value=kept):
                     self.assertNotIn(shipped.splitlines()[-1],
                                      JOIN.completion_followup_text(receipt, jobs=str(self.jobs)))
-                    self.assertIn(shipped, JOIN.completion_match_followups(receipt, jobs=str(self.jobs)))
+                    self.assertIn(shipped, sent_followups(receipt, self.jobs))
 
     def test_mixed_blocked_owner_receipt_delivered_body_stays_a_match_variant(self):
         # The suppression above is per child: a sibling BLOCKED frame in the
@@ -7425,13 +7434,13 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         delivered = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
         self.assertNotIn("Blocker reported by", delivered)
         self.assertIn("ended BLOCKED", delivered)
-        variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        variants = sent_followups(receipt, self.jobs)
         self.assertIn(delivered, variants)
         self.assertNotIn("Blocker reported by", "\n".join(variants))
         # Answered (a correction is retained): the delivered body must still
         # match, through the ignore_answer variant, both with and without it.
         with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
-            answered_variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+            answered_variants = sent_followups(receipt, self.jobs)
         self.assertIn(delivered, answered_variants)
         self.assertNotIn("Blocker reported by", "\n".join(answered_variants))
 

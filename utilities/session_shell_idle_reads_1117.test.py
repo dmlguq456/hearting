@@ -296,8 +296,9 @@ class CompactPredecessors(Isolated):
                 key = f"seat-{number:03d}"
                 self.append(key, {"ts": 9, "harness": "claude", "sid": f"s-{number}", "event": "prompt"})
                 shell.panel_projection("claude", "claude-c")
-                publication.assert_called_once()
-                build.assert_called_once()
+                # (12-30: a prompt moves no seat, so the held relation rows still answer)
+                publication.assert_not_called()
+                build.assert_not_called()
                 read.assert_called_once()
                 self.assertEqual(read.call_args.args[0], self.sessions / (key + ".jsonl"))
                 publication.reset_mock()
@@ -324,6 +325,8 @@ class CompactPredecessors(Isolated):
                         path.write_bytes(b"{not json")
                     else:
                         path.unlink()
+                    # (a panel that has the rows needs no publication while the ledgers stand: 12-30; one that starts reads them)
+                    handover._LINEAGE_GRAPH_CACHE.clear()
                     panel = shell.panel_projection("claude", "claude-c")
                     self.assertEqual([row["id"] for row in panel["panel"]["requests"]], [request_id])
                     full_read.assert_called_once_with(self.sessions)

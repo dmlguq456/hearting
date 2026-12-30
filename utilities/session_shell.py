@@ -7,7 +7,7 @@ control call checks current process births and the connected peer again.
 from __future__ import annotations
 
 import fnmatch
-from functools import partial
+from functools import partial, wraps
 import hashlib
 import contextlib
 import json
@@ -418,12 +418,17 @@ def _model_controls(data):
     following = follow.Follow.read(data, None)
     controls = {}
     for harness, profiles in data["profile_map"].items():
-        cells = {}
+        cells, newest = {}, {}
+        aliases = ((data.get("catalog_sources") or {}).get(harness) or {}).get("aliases") or {}
         for profile in data["profiles"]:
-            cell = following.cell(harness, profile) if following else None
+            named = (profiles.get(profile) or ("",))[0]
+            if named in aliases:       # a name for the newest of its family: nothing to follow or keep
+                newest[profile] = aliases[named]
+                continue
+            cell = following.settable(harness, profile) if following else None
             if cell:
-                cells.setdefault(cell["target"], {"profile": profile, "state": cell["state"],
-                                                  "undo": follow.undo_request(cell)})
+                cells.setdefault(cell["target"], {"profile": profile, "profiles": [], "state": cell["state"],
+                                                  "undo": follow.undo_request(cell)})["profiles"].append(profile)
         names = data["model_choices"].get(harness, ())
         controls[harness] = {
             "profiles": {key: profiles.get(key) for key in data["profiles"]},
@@ -432,6 +437,8 @@ def _model_controls(data):
             "context": data["context"].get(harness),
             "windows": [data["token_units"][k] for k in models.CONTEXT_CHOICES if k in data["token_units"]],
             "follow": cells,
+            "newest": newest,
+            "aliases": {name: model for name, model in aliases.items() if name in names},
         }
     return controls
 
@@ -490,7 +497,7 @@ def panel_model_settings(updates=None):
         if kind in ("profile", "profile-off") and (harness, name) in marks:
             mark_index, source, preference = marks[harness, name]
             if (kind != "profile" or preference not in ("keep", "follow")
-                    or view["follow"].get(source, {}).get("profile") != name):
+                    or name not in view["follow"].get(source, {}).get("profiles", ())):
                 continue
             profile_mark = (source, preference)
             indices.append(mark_index)
@@ -1181,12 +1188,18 @@ def _close_first_input(peer, ref, harness, session_id, *, by_window=False):
     return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
 
 
+def _opened_for(row) -> bool:
+    """Whether Hearting opened the row's window for it: a typed handoff, or `start`'s first text."""
+    return isinstance(row.get("handoff"), dict) or row.get("start_input") is True
+
+
 def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
     """A row bound to a window with no session yet: its first input.
 
     Only the native process that held the window when the row was sealed takes it (the row's
-    ``first_input_process``: same pid and birth). Codex admits only a typed handoff in its
-    untouched startup seat. On OpenCode it also takes only the home round it was sealed in (the
+    ``first_input_process``: same pid and birth). Codex admits only a typed handoff, or the first
+    text of the `start` that opened the window, in its untouched startup seat.
+    On OpenCode it also takes only the home round it was sealed in (the
     seat's ``round``). While that native's seat is in that round its host submits one row through
     the ordinary ``inject`` (idle, empty composer, no other first input of the round in flight): the
     earliest sealed of the round's waiting rows, so a request sent first is the first input. The
@@ -1202,7 +1215,7 @@ def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
     is never submitted here."""
     proof = peer.pending_first_input_process(row) if row else None
     if (proof is None or proof["harness"] != harness
-            or harness != "opencode" and not (harness == "codex" and isinstance(row.get("handoff"), dict))):
+            or harness != "opencode" and not (harness == "codex" and _opened_for(row))):
         return {"ok": False, "reason": "target-session-unresolved", "not_started": True}
     if row.get("first_input_closed"):
         return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
@@ -1223,7 +1236,11 @@ def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
     if seat["sid"] != "-":
         if harness == "codex":
             # The typed handoff courier uses the native queue if the SID was
-            # observed before submission. An input already sent waits for ACK.
+            # observed before submission. An input already sent waits for ACK. A `start`'s
+            # first text is bound to that session here and leaves by the same queue.
+            if row.get("start_input") and peer._first_input_process_is_current(proof, seat["sid"]):
+                peer.bind_pending_recipient(ref, {"harness": harness, "session_id": seat["sid"],
+                    "pane_id": proof["pane_id"]}, process_proof=proof, unsubmitted=True)
             return {"ok": False, "reason": FIRST_INPUT_WAIT, "not_started": True}
         peer.bind_window_rows(proof, {"harness": harness, "session_id": seat["sid"]}, rows)
         current = peer._read_pending(ref)
@@ -1930,6 +1947,12 @@ _REQUEST_VIEWS = 24
 PAST_SECONDS = 7 * 86400      # how long a closed request stays one this window can read again
 
 
+def _pending_row(peer, ref):
+    """``(the pending row of ref, its path)``: the panel's shared reading of it, where this ledger reader has one."""
+    drawn = getattr(peer, "drawn_pending", None)
+    return drawn(ref) if drawn is not None else (peer._read_pending(ref), str(peer._pending_path(ref)))
+
+
 def _request_deliveries(peer, record, watched, *more):
     """The pending rows of a request's own messages (its revisions, its answers, the cancel notice and ``more`` refs), by ref."""
     refs = [revision["transfer_ref"] for revision in record["revisions"]]
@@ -1941,8 +1964,8 @@ def _request_deliveries(peer, record, watched, *more):
         if not isinstance(ref, str) or not ref:
             continue
         try:
-            rows[ref] = peer._read_pending(ref)
-            watched[str(peer._pending_path(ref))] = None
+            rows[ref], path = _pending_row(peer, ref)
+            watched[path] = None
         except Exception:
             rows[ref] = None
     return rows
@@ -2022,7 +2045,7 @@ def _add_discussion_groups(peer_request, views, watched, now):
             for view in group:
                 view["group"] = records
             for item in records:
-                watched[str(peer_request._record_path(item["id"]))] = None
+                watched[peer_request.record_path_shown(item["id"])] = None
 
 
 def _topic_rounds(views, discussions):
@@ -2042,7 +2065,7 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
     ``errors`` (the panel keeps it beside its content, never on screen)."""
     try:
         import peer_request
-        listing = peer_request.session_requests(harness, sid, read_context=read_context)
+        listing = peer_request.session_requests(harness, sid, read_context=read_context, closed_within=PAST_SECONDS)
     except Exception as exc:  # noqa: BLE001 - a display read never stops the panel
         if errors is not None:
             errors.append("%s: %s" % (type(exc).__name__, str(exc)[:96]))
@@ -2073,7 +2096,7 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
                 sent = current["followups"][-1]
             rows = _request_deliveries(peer, record, watched, sent)
             with contextlib.suppress(Exception):
-                watched[str(peer_request._record_path(record["id"]))] = None
+                watched[peer_request.record_path_shown(record["id"])] = None
             gone = False
             if side == "out" and not closed and sent:
                 try:
@@ -2293,6 +2316,41 @@ def block_labels(editor: int) -> dict:
     return labels
 
 
+_PANEL_READS = None     # what this backend's one window read and shows (``runtime_observation.KeptReads``)
+
+
+def _one_draw(projection):
+    """One look at what every read of a projection shares, and each reading of the last one kept while the files
+    it came from are the same (12-30: all windows are woken together by files they share, mostly with nothing new
+    of their own)."""
+    @wraps(projection)
+    def draw(*args, **options):
+        global _PANEL_READS
+        registry_root()
+        from runtime_observation import KeptReads
+        if _PANEL_READS is None:
+            _PANEL_READS = KeptReads()
+        with _PANEL_READS.draw():
+            return projection(*args, **options)
+    return draw
+
+
+def _display_reads():
+    """The question reads of one draw, over the one lineage observation its other readers share."""
+    import human_wait_state
+    from peer_read_context import PeerReadContext
+    from runtime_observation import current_draw
+    lineage = PeerReadContext(compact_lineage=True, one_lineage_look=True)
+    draw = current_draw()
+    if draw is not None:
+        draw.lineage = lineage
+    with contextlib.suppress(Exception):    # (a reader that needs it looks again and says so itself)
+        import dispatch_seat_handover
+        dispatch_seat_handover._pass_lineage_graph(lineage, reuse_compact=True)
+    return human_wait_state.PanelQuestionReads(lineage)
+
+
+@_one_draw
 def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=None,
                      columns=100, rows=30, state="unknown", expanded=True, native_context=None,
                      native_badges=None, retained_questions=(), pane_binding=None, answer_busy=False,
@@ -2303,7 +2361,6 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     registry_root()
     import human_wait_state
     import session_tidy
-    from peer_read_context import PeerReadContext
     from fleet.prompt_line import last_input
     from fleet.session_tags import assigned_tag
     from fleet.session_line import line_segments
@@ -2316,7 +2373,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     from fleet.session_panel import MEMORY_ITEMS, discussion_rows, presentation, request_rows, resource_rows, resource_summary, usage_rows
     from fleet.session_line import peer_message_rows
     read_sid, read_pid, read_start, parked = _panel_read_target(harness, sid, native_pid, native_start)
-    display_reads = human_wait_state.PanelQuestionReads(PeerReadContext())
+    display_reads = _display_reads()
     elsewhere, request_errors = [], []
     with display_reads.lineage.pinned_lineage():
         counts, route = human_wait_state.cached_statusline(harness, read_sid, display_reads=display_reads)
@@ -2547,7 +2604,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     def pending_of(ref):
         peer = _peer_message()
         watched.append(str(peer._pending_path(ref)))
-        return peer._read_pending(ref)
+        return _pending_row(peer, ref)[0]
     panel["messages"] = peer_message_rows(received_plain, sent_plain, assigned_tag, limit=8, own=(harness, sid),
                                           pending_of=pending_of)
     panel["messages_new"] = messages_since_input(panel["messages"], display)
@@ -4189,7 +4246,7 @@ def _backend_operation(request: dict) -> dict:
         first_input = bool(
             isinstance(claim, dict) and claim.get("first_input") is True and sid == "-"
             and first_owner
-            and (harness != "codex" or isinstance(row.get("handoff"), dict))
+            and (harness != "codex" or _opened_for(row))
             and claim.get("recipient") == {"harness": harness, "session_id": None,
                                            "pane_id": proof["pane_id"]})
         if (not row or row.get("state") != "pending" or row.get("no_trailer")

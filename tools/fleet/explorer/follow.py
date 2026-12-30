@@ -102,10 +102,11 @@ def normalize(answer):
     list does not know) is left out unless it carries a record of a follow or a refused model (see
     ``_shown``): nothing else about following is drawn for it. So is a cell the
     answer cannot tell (``followable`` null, no list) that has nothing to show (see ``_shown``). A key the answer
-    lacks, or holds a value this does not know, leaves out only what it would have told."""
+    lacks, or holds a value this does not know, leaves out only what it would have told.
+    ``settable`` has those quiet cells too: the settings window names the state of every profile."""
     if not _seq(answer):
         return None
-    cells, notes, read_only = {}, [], []
+    cells, settable, notes, read_only = {}, {}, [], []
     for item in answer:
         if (not isinstance(item, Mapping) or item.get("harness") not in HARNESSES
                 or not _seq(item.get("cells"))):
@@ -113,12 +114,13 @@ def normalize(answer):
         harness = item["harness"]
         found = [cell for cell in map(_cell, item["cells"]) if cell is not None]
         cells[harness] = [cell for cell in found if _shown(cell)]
+        settable[harness] = [cell for cell in found if cell["followable"] is not False or _shown(cell)]
         if item.get("read_only") is True:
             read_only.append(harness)
         note = _note(item.get("cli"))
         if note:
             notes.append(note)
-    return {"cells": cells, "cli": notes, "read_only": read_only}
+    return {"cells": cells, "settable": settable, "cli": notes, "read_only": read_only}
 
 
 def model_names(follow):
@@ -200,6 +202,8 @@ class Follow:
         self.today = today if isinstance(today, datetime.date) else None
         self._cells = {harness: {cell["target"]: cell for cell in cells}
                        for harness, cells in (follow or {}).get("cells", {}).items()}
+        self._settable = {harness: {cell["target"]: cell for cell in cells}
+                          for harness, cells in ((follow or {}).get("settable") or {}).items()}
         self._targets = targets if isinstance(targets, Mapping) else {}
         self.cli = tuple((follow or {}).get("cli", ()))
         self.read_only = frozenset((follow or {}).get("read_only") or ())
@@ -213,6 +217,10 @@ class Follow:
         return cls(follow, models.get("profile_target"), today_of(clock))
 
     # -- the table's cells ---------------------------------------------------------------
+
+    def settable(self, harness, profile):
+        """The cell whose following a person can set, also one with nothing to show yet."""
+        return self._settable.get(harness, {}).get(self.target(harness, profile)) or self.cell(harness, profile)
 
     def target(self, harness, profile):
         """The core cell a table cell gets its value from: ``profile/<name>`` or ``tier/<name>``."""

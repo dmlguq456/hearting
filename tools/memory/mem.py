@@ -9262,6 +9262,8 @@ def doctor(json_output=False):
         policy = sync_v2.remote_policy(_sync_environment(), connection=con)
         sync_snapshot = sync_v2.sync_status(con, policy=policy)
         stale_line = _exchange_stale_line(con)
+        waiting_note = (_exchange_waiting_note(con)
+                        if sync_snapshot.get("reason") == "unconfirmed-outbox" else "")
         # ① PRAGMA integrity_check
         rows = con.execute("PRAGMA integrity_check").fetchall()
         verdict = rows[0][0] if rows else "unknown"
@@ -9422,7 +9424,7 @@ def doctor(json_output=False):
             _doctor_check(results, "dump-freshness", "OK", f"dump max(updated)={dump_max}")
 
     sync_level = int(sync_snapshot.get("exit_code", 2))
-    sync_message = f"{sync_snapshot.get('status')}: {sync_snapshot.get('reason') or 'ok'}"
+    sync_message = f"{sync_snapshot.get('status')}: {sync_snapshot.get('reason') or 'ok'}{waiting_note}"
     if stale_line:
         sync_message += f" | {stale_line}"
     _doctor_check(
@@ -9940,10 +9942,10 @@ def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
             sync_v2.register_writer_functions(con, protocol_major=2,
                                               cutover_authority=True)
         try:
-            envelopes = _sync_envelopes(con)
+            envelopes = _sync_envelopes(con, snapshot.operations)
         finally:
             con.close()
-        result = protocol_v2.fold_operations(envelopes)
+        result = protocol_v2.fold_once(envelopes)
         con = get_con()
         if cutover_authority:
             sync_v2.register_writer_functions(con, protocol_major=2,
@@ -10897,6 +10899,26 @@ def _exchange_read_trigger():
         pass
 
 
+def _age_seconds(raw):
+    when = datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    return (datetime.datetime.now(datetime.timezone.utc) - when).total_seconds()
+
+
+def _exchange_waiting_note(con):
+    """`` (3 waiting, oldest 2 min)``: how much has not gone out, and since when."""
+    try:
+        count, oldest = con.execute(
+            "SELECT COUNT(*), MIN(queued_at) FROM sync_outbox WHERE state<>'confirmed'").fetchone()
+        minutes = max(0, int(_age_seconds(oldest) // 60))
+    except (sqlite3.Error, ValueError):
+        return ""
+    age = (f"{minutes} min" if minutes < 60 else
+           f"{minutes // 60} h" if minutes < 48 * 60 else f"{minutes // 1440} days")
+    return f" ({count} waiting, oldest {age})"
+
+
 def _exchange_stale_line(con):
     """One line when a remote exchange is configured, work is waiting, and nothing
     has gone up for ``EXCHANGE_STALE_DAYS``; ``None`` when healthy or not applicable.
@@ -10915,14 +10937,8 @@ def _exchange_stale_line(con):
             "SELECT confirmed_at FROM sync_peer_state WHERE peer_id='origin'"
         ).fetchone()
 
-        def _age_days(raw):
-            when = datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-            if when.tzinfo is None:
-                when = when.replace(tzinfo=datetime.timezone.utc)
-            return (datetime.datetime.now(datetime.timezone.utc) - when).total_seconds() / 86400
-
-        waiting = _age_days(oldest)   # a write queued just now is not a stall
-        since = _age_days(peer[0]) if peer and peer[0] else waiting
+        waiting = _age_seconds(oldest) / 86400   # a write queued just now is not a stall
+        since = _age_seconds(peer[0]) / 86400 if peer and peer[0] else waiting
         if waiting < 1 or since < EXCHANGE_STALE_DAYS:
             return None
         state = _exchange_state_load()
@@ -10969,14 +10985,34 @@ def _exchange_consume_notice():
         pass
 
 
+def _exchange_unsent():
+    """The operations of this store the remote has not confirmed."""
+    con = get_con()
+    try:
+        return {row[0] for row in con.execute(
+            "SELECT op_id FROM sync_outbox WHERE state<>'confirmed'")}
+    finally:
+        con.close()
+
+
 def _exchange_run_once(apply_expiry, repair_projects=()):
-    """One routine pass. Returns ``(ok, reason)``; ok is None when merely busy."""
+    """One routine pass. Returns ``(ok, reason)``; ok is None when merely busy.
+
+    ``(True, "unconfirmed-outbox")``: everything written before the pass went out, and
+    what another process wrote while it ran still waits for the next one.
+    """
     global _LAST_SYNC_STATUS
     _LAST_SYNC_STATUS = None
     try:
         with _sync_process_lock():
+            before = _exchange_unsent()
             _sync_locked(json_output=True, routine=True, apply_expiry=apply_expiry,
                          routine_projects=repair_projects)
+            status = _LAST_SYNC_STATUS or {}
+            if (status.get("reason") == "unconfirmed-outbox"
+                    and (status.get("phases") or {}).get("remote-confirm") == "ok"
+                    and before.isdisjoint(_exchange_unsent())):
+                return True, "unconfirmed-outbox"
     except _SyncLockBusy:
         return None, "local sync busy"
     except (OSError, sync_v2.SyncError) as exc:
@@ -11111,7 +11147,8 @@ def _exchange_worker_run(window):
                         generation > repair_snapshot.get(key, 0)
                         for key, generation in pending_intents.items())
                     again = bool(ok and runs < EXCHANGE_MAX_RUNS
-                                 and (int(_exchange_num(state, "dirty_gen")) > started_gen
+                                 and (reason   # written while the pass ran
+                                      or int(_exchange_num(state, "dirty_gen")) > started_gen
                                       or new_repair_generation))
                     # A recovery record written while this pass ran, or anything else asked for while the
                     # recovery place went alone.

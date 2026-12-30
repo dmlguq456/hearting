@@ -3133,8 +3133,10 @@ The default remains off; Codex keeps native queue delivery.
 Six invariants govern the role:
 
 An already valid steward relation follows a confirmed same-seat session handover through
-the existing seat ledger; a handoff to a new session moves it into that successor's own
-marker and carries its open watches on from their armed baseline. The ledger preserves the original explicit/watch/start evidence,
+the existing seat ledger; an accepted handoff, to a new session in the same seat or to a
+window already open, moves it into that successor's own marker and carries its open watches
+on from their armed baseline, because every handoff closes its predecessor. A peer message
+or request is no handoff and moves neither. The ledger preserves the original explicit/watch/start evidence,
 its generation and exact target, and any unresolved watch identity while resolving the
 current holder and recipient from the confirmed successor chain. Registered parent,
 receipt, signature and storage identities remain anchored to their original

@@ -84,8 +84,14 @@ def subject_command(subject, command):
     return subject if not command or command.casefold() in subject.casefold() else subject + ' ' + command
 
 
-def cycle_title(root, record, read_json, *, validation_cache=None):
-    """Read only this campaign's metadata; reuse canonical field validation."""
+_NO_RECORD = {}     # one object, so a member without a record is the same dependency every pass
+
+
+def cycle_title(root, record, read_json, *, validation_cache=None, campaign_members=None):
+    """Read only this campaign's metadata; reuse canonical field validation.
+
+    ``campaign_members`` is one pass's dict: jobs of the same campaign share its cycle records.
+    """
     from .collectors import dispatch
     cid, camp = record.get('cycle_id'), record.get('campaign_id')
     cycle, campaign, declarations, campaign_record = {}, {}, {}, {}
@@ -116,9 +122,13 @@ def cycle_title(root, record, read_json, *, validation_cache=None):
                     # Same member paths as producer/'cycles'/<key>.json, without a
                     # Path object per historical cycle on every detail pass.
                     cycles = os.path.join(str(producer), 'cycles')
-                    members = {key: read_json(os.path.join(cycles, key + '.json')) or {}
-                               for key in (doc.get('cycles') or {})
-                               if isinstance(key, str) and re.fullmatch(r'cyc_[0-9a-f]{32}', key)}
+                    shared = campaign_members if campaign_members is not None else {}
+                    members = shared.get((cycles, camp))
+                    if members is None:
+                        members = shared[(cycles, camp)] = {
+                            key: read_json(os.path.join(cycles, key + '.json')) or _NO_RECORD
+                            for key in (doc.get('cycles') or {})
+                            if isinstance(key, str) and re.fullmatch(r'cyc_[0-9a-f]{32}', key)}
                     try:
                         validate = artifact_meta._validate_meta_doc
                         load = lambda: validate(doc, identity['artifact_root_id'], camp, members)

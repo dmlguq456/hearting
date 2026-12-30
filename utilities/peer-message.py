@@ -2203,6 +2203,46 @@ def _pending_target_matches(row, recipient):
     return not _valid_pane_bound_endpoint(original) or target.get("pane_id") == original.get("pane_id")
 
 
+def pending_read_inputs():
+    """``(what identifies the directories, files_of)``: everything ``_read_pending`` reads of a row,
+    for a display that asks again only when it changed. ``files_of(ref)`` names the row first, then its
+    transfer and its body under every root they may be in, there or not."""
+    def identity(path):
+        try:
+            info = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return info.st_dev, info.st_ino, info.st_mode, info.st_uid
+
+    pending = str(_pending_dir())
+    homes = [os.path.join(str(root), "peer-messages") for root in _peer_payload_roots()]
+    folders = [(os.path.join(home, "transfers"), os.path.join(home, "payloads")) for home in homes]
+    also = tuple((path, identity(path)) for path in [pending, *homes, *(path for pair in folders for path in pair)])
+
+    def files_of(ref):
+        return [os.path.join(pending, ref + ".json"),
+                *(path for transfers, payloads in folders
+                  for path in (os.path.join(transfers, ref + ".json"), os.path.join(payloads, ref + ".txt")))]
+    return also, files_of
+
+
+def drawn_pending(ref):
+    """``(the row of ref, its path)``: ``_read_pending``, which a drawing panel does again only when one of the
+    files that row is read from changed (``runtime_observation.KeptReads``). The row is shared: read, never written."""
+    from runtime_observation import current_draw, kept_read, once_a_draw
+    if current_draw() is not None and isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{32}", ref):
+        try:
+            also, files_of = once_a_draw("pending-inputs", pending_read_inputs)
+            files = files_of(ref)
+        except Exception:  # noqa: BLE001 -- read as any other caller reads it
+            pass
+        else:
+            # (a pane loads this module under two names: each reader keeps its own. Nothing read is "no row", which stands.)
+            return kept_read(("pending", ref, _read_pending), files, lambda: _read_pending(ref), also=also,
+                             keep=lambda _row: True), files[0]
+    return _read_pending(ref), str(_pending_path(ref))
+
+
 class UnsupportedPendingSchema(ValueError):
     """A valid pending row written by a newer reader; preserve it for takeover."""
 
@@ -7398,6 +7438,16 @@ def mark_steward(harness, session_id, to, kind, ts, source=None):
 _SEAT_UNRESOLVED = object()
 
 
+def _first_to_leave(targets):
+    """The entries of a marker over its limit, the first to drop in front: sessions proved to have ended, then the
+    rest, oldest first. (12-30: a day of short windows pushed out the two that a steward still had. One that went on
+    to another server is not known to have ended, though nothing holds it here.)"""
+    from human_gate_observation import _session_liveness_probe
+    state = _session_liveness_probe()
+    return sorted(targets, key=lambda k: (state(targets[k].get("harness"), targets[k].get("session_id")) != "ended",
+                                          targets[k].get("ts") or ""))
+
+
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
                   steward_seat=_SEAT_UNRESOLVED, admit=None, chosen=None, same=None):
     """Raise (or extend) the session's steward marker with one evidence entry.
@@ -7509,8 +7559,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                              if entry.get(field) and not (entry.get("session_id") and to.get("pane")
                                                           and entry.get("pane") != to["pane"])})
         if len(targets) > _STEWARD_TARGETS_MAX:
-            oldest = sorted(targets, key=lambda k: targets[k].get("ts") or "")
-            for k in oldest[: len(targets) - _STEWARD_TARGETS_MAX]:
+            for k in _first_to_leave(targets)[: len(targets) - _STEWARD_TARGETS_MAX]:
                 targets.pop(k, None)
         data["targets"] = targets
         data["updated"] = ts
@@ -7712,19 +7761,31 @@ def kept_targets(marker):
 def _iter_marker_files(base):
     """Yield ``(harness, path, data)`` for every ``peer-steward/<harness>/*.json`` under
     the dispatch state root ``base``; ``data`` is None when the file is unreadable."""
+    from runtime_observation import failed_read
     root = Path(base) / "peer-steward"
     try:
         harness_dirs = sorted(root.iterdir())
+    except FileNotFoundError:
+        return
     except OSError:
+        failed_read()
         return
     for hdir in harness_dirs:
         # Duty stores share the marker root but contain no harness markers.
         if hdir.name in {"obligations", "runner-duties"} or not hdir.is_dir():
             continue
-        for f in sorted(hdir.glob("*.json")):
+        try:
+            files = sorted(f for f in hdir.iterdir() if f.name.endswith(".json"))
+        except OSError:
+            failed_read()
+            continue
+        for f in files:
             try:
                 with open(f, encoding="utf-8") as fh:
                     data = json.load(fh)
+            except OSError:
+                failed_read()
+                data = None
             except Exception:
                 data = None
             yield hdir.name, f, data if isinstance(data, dict) else None
@@ -8010,11 +8071,11 @@ def open_roles_of(harness, session_id):
 
 
 def hand_over_steward(harness, session_id, successor_harness, successor_id, *, seat=None):
-    """Carry the roles this session holds into its same-seat successor's own marker.
+    """Carry the roles this session holds into its handoff successor's own marker.
 
     The predecessor closes, so its place moves: this is no new grant and asks the repository census
-    for none. Targets keep their evidence and times; the two sessions of the seat are no targets of
-    it. The caller lets the predecessor's roles go afterwards (`release_closed_session`), so a crash
+    for none. Targets keep their evidence and times; the two sessions of the handoff are no targets
+    of it. The caller lets the predecessor's roles go afterwards (`release_closed_session`), so a crash
     in between loses none and a rerun finishes it. False when there is no role to carry; a role that
     cannot be read raises, it is not "none"."""
     import dispatch_seat_handover as handover

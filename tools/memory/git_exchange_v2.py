@@ -819,8 +819,8 @@ class GitExchange:
                     f"invalid protocol operation: {exc.code}"
                 ) from exc
             operations[op_id] = operation
-            raw_objects[path] = raw
-            self._stored[raw] = oid
+            raw_objects[path] = operation.raw   # the same bytes, held once for every snapshot
+            self._stored[operation.raw] = oid
         classification = classify_operations(operations.values())
         if classification.hard_failures:
             codes = ",".join(item.code for item in classification.hard_failures[:8])

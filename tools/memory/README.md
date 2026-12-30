@@ -339,6 +339,9 @@ working-expiry, without a migrate, a full index rebuild or a duplicate scan:
   foreground `mem` command prints one line about it, once; the same reason is
   not repeated within six hours. Unsent changes retry on the next write or read.
   Write and read exit codes never change.
+  What another command wrote while the run was going is not a failure: the same
+  worker sends it in its follow-up. `mem doctor` says how many changes wait and
+  how old the oldest is.
 - **Emergency switch.** `MEM_EXCHANGE_AUTO=0` turns both triggers off;
   `mem sync` still works.
 - **Files** at the top of the store, all mode 0600: `.exchange-state.json`,
