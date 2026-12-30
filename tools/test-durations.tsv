@@ -739,9 +739,6 @@ utilities/dispatch_stage_advance_crash.test.py	1.98
 utilities/dispatch_stall_delivery.test.py	6.99
 utilities/dispatch_state_root_rotation.test.py	6.31
 utilities/dispatch_steward_projection.test.py	0.83
-utilities/dispatch_subsession_advance.test.py	2.03
-utilities/dispatch_subsession_advance_crash.test.py	1.05
-utilities/dispatch_subsession_handoff.test.py	0.28
 utilities/dispatch_summary.test.py	41.52
 utilities/dispatch_summary_codex.test.py	1.53
 utilities/dispatch_supervision.test.py	21.47
@@ -1034,8 +1031,6 @@ utilities/sd161_revision_preview.test.py	4.74
 utilities/seat_supervisor_1224.test.py	58.14
 utilities/seat_takeover_goals_talk_1229.test.py	8.88
 utilities/select_python.test.py	10.40
-utilities/serial_chain_successor_start.test.py	2.65
-utilities/serial_chain_supervisor.test.py	35.82
 utilities/session_handoff_identity_recovers_1229.test.py	12.90
 utilities/session_handoff_same_seat_1222.test.py	30.89
 utilities/session_handoff_team_route_1223.test.py	5.28

@@ -276,8 +276,7 @@ TIMING_WORDS = {
     "next-owner-turn": ("Queued corrections are delayed until the next owner turn. "
                         "An owner parked on its children gets that turn at its next wait checkpoint, "
                         "within about 30 seconds, and the children keep running; an owner waiting only on "
-                        "resources gets it within seconds. A serial sub-session chain starts no further "
-                        "sub-session while a correction waits, so there it waits for the running sub-session."),
+                        "resources gets it within seconds."),
 }
 ONE_SHOT_WORDS = (" This is a one-shot owner: another turn is not guaranteed. "
                   "A next-owner-turn correction may remain undelivered when this turn ends.")

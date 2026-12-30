@@ -1122,7 +1122,7 @@ class ReviewRoundCapTest(unittest.TestCase):
                     "--adapter", "claude", "--slug", "slug-gap", "--action", "dry-run",
                     "--prompt-text", "Close the remaining items.",
                     "--subsession-id", "ss-gap-1", "--subsession-index", "1",
-                    "--subsession-count", "1", "--subsession-mode", "serial",
+                    "--subsession-count", "2", "--subsession-mode", "parallel",
                     "--subsession-purpose", "gap-retry",
                     "--session-chain-id", "chain-gap", "--phase-brief", "brief",
                     "--narrow-verify", "true", "--expected-round-trips", "1",
@@ -1421,7 +1421,7 @@ class ReviewRoundCapTest(unittest.TestCase):
                     "--adapter", "claude", "--slug", "slug-sub", "--action", "dry-run",
                     "--prompt-text", "Perform a fresh independent pass.",
                     "--subsession-id", "sub-1", "--subsession-index", "1",
-                    "--subsession-count", "1", "--subsession-mode", "serial",
+                    "--subsession-count", "2", "--subsession-mode", "parallel",
                     "--session-chain-id", "chain-1", "--phase-brief", "brief",
                     "--narrow-verify", "true", "--expected-round-trips", "1",
                     "--stage-authority", "0", "--attempt-id", "att-sub-1"]
@@ -1456,7 +1456,7 @@ class ReviewRoundCapTest(unittest.TestCase):
                     "--adapter", "claude", "--slug", "test-gap-g1", "--action", "dry-run",
                     "--prompt-text", "Finish only the unfinished gate items.",
                     "--subsession-id", "ss-gap-1", "--subsession-index", "1",
-                    "--subsession-count", "2", "--subsession-mode", "serial",
+                    "--subsession-count", "2", "--subsession-mode", "parallel",
                     "--session-chain-id", "ssc-gap-1", "--phase-brief", "brief",
                     "--narrow-verify", "true", "--expected-round-trips", "1",
                     "--stage-authority", "0", "--attempt-id", "att-gap-1"]
@@ -1575,7 +1575,7 @@ class SubsessionChainSealTest(unittest.TestCase):
                     "--prompt-text", "Perform a fresh independent pass.",
                     "--subsession-id", subsession_id,
                     "--subsession-index", str(index),
-                    "--subsession-count", "5", "--subsession-mode", "serial",
+                    "--subsession-count", "2", "--subsession-mode", "parallel",
                     "--session-chain-id", "ssc-fixture", "--phase-brief", "brief",
                     "--narrow-verify", "true", "--expected-round-trips", "1",
                     "--stage-authority", "0", "--attempt-id", attempt_id]
@@ -1596,7 +1596,7 @@ class SubsessionChainSealTest(unittest.TestCase):
     def _manifest(**session):
         base = {"subsession_id": "ss-fixture", "index": 1, "attempt_id": "att-sub-1"}
         base.update(session)
-        return {"chain_id": "ssc-fixture", "mode": "serial", "sessions": [base]}
+        return {"chain_id": "ssc-fixture", "mode": "parallel", "sessions": [base]}
 
     def _assert_refused(self, code, printed):
         self.assertEqual(code, 64)
@@ -1639,7 +1639,7 @@ class SubsessionChainSealTest(unittest.TestCase):
         )
 
     def test_register_action_is_not_gated(self):
-        # `stage-session-chain.py` persists the manifest AFTER its register loop,
+        # Admission persists the manifest after registration,
         # so gating `register` would refuse the legitimate path outright.
         node = dict(make_node(depth=1, dispatch_fallback=[]), id="plan-check",
                     kind="review-worker", unit="qa/code-review",
@@ -1658,7 +1658,7 @@ class SubsessionChainSealTest(unittest.TestCase):
                     "--action", "register",
                     "--prompt-text", "Perform a fresh independent pass.",
                     "--subsession-id", "ss-fixture", "--subsession-index", "1",
-                    "--subsession-count", "5", "--subsession-mode", "serial",
+                    "--subsession-count", "2", "--subsession-mode", "parallel",
                     "--session-chain-id", "ssc-fixture", "--phase-brief", "brief",
                     "--narrow-verify", "true", "--expected-round-trips", "1",
                     "--stage-authority", "0", "--attempt-id", "att-sub-1"]
@@ -1686,7 +1686,6 @@ class SubsessionChainSealTest(unittest.TestCase):
         # every parallel slice is refused here for a reason that looks nothing
         # like its cause.
         import subdivision_batch_admission as SBA
-        import dispatch_subsession_advance as SUBSESSION
         self.assertIsNone(SBA.raise_if_parallel_entry_fail_closed())
         source = (Path(N.ROOT) / "utilities" / "subdivision_batch_admission.py").read_text(
             encoding="utf-8"
@@ -1694,7 +1693,7 @@ class SubsessionChainSealTest(unittest.TestCase):
         self.assertIn("persist_chain_manifest(Path(jobs), admission.manifest)", source)
         self.assertEqual(
             SBA.chain_manifest_pointer_path(Path("/x/jobs.log"), "ssc-a"),
-            SUBSESSION.chain_manifest_pointer_path(Path("/x/jobs.log"), "ssc-a"),
+            N.chain_manifest_pointer_path(Path("/x/jobs.log"), "ssc-a"),
         )
 
 

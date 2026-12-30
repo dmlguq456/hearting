@@ -22,7 +22,7 @@ from dispatch_lifecycle import (
 import review_round_cap as REVIEW_ROUND_CAP
 import route_authority as ROUTE_AUTHORITY
 from dispatch_registry_archive import moved_rows
-import dispatch_subsession_advance as SUBSESSION
+from stage_session_contract import chain_manifest_pointer_path, load_chain_manifest
 
 _route_spec = importlib.util.spec_from_file_location(
     "capability_route", ROOT / "utilities" / "capability-route.py"
@@ -856,7 +856,7 @@ def replacement_task(args, route, node, jobs):
 
 
 def main():
- p=argparse.ArgumentParser(); p.add_argument("--route",help="default: this owner's current route"); p.add_argument("--node",required=True); p.add_argument("--adapter",choices=("claude","codex","opencode"),required=True); p.add_argument("--action",choices=("dry-run","register","start"),default="dry-run"); p.add_argument("--start",dest="action",action="store_const",const="start",help="same as --action start"); p.add_argument("--slug",help="default: <parent>-<node>"); p.add_argument("--qa",default=None); p.add_argument("--parent"); p.add_argument("--jobs"); p.add_argument("--prompt-text",default="Execute the selected immutable route node and emit its completion evidence."); p.add_argument("--subsession-id"); p.add_argument("--subsession-index",type=int); p.add_argument("--subsession-count",type=int); p.add_argument("--subsession-mode",choices=("serial","parallel")); p.add_argument("--subsession-purpose",choices=("planned","gap-retry"),default="planned"); p.add_argument("--session-chain-id"); p.add_argument("--phase-brief"); p.add_argument("--stage-authority",choices=(0,1),type=int,default=1); p.add_argument("--fixed-file",action="append",default=[]); p.add_argument("--narrow-verify"); p.add_argument("--expected-round-trips",type=int); p.add_argument("--state-dir"); p.add_argument("--subsession-worktree"); p.add_argument("--attempt-id"); p.add_argument("--producer-generation"); p.add_argument("--pair-model-profile"); p.add_argument("adapter_args",nargs=argparse.REMAINDER)
+ p=argparse.ArgumentParser(); p.add_argument("--route",help="default: this owner's current route"); p.add_argument("--node",required=True); p.add_argument("--adapter",choices=("claude","codex","opencode"),required=True); p.add_argument("--action",choices=("dry-run","register","start"),default="dry-run"); p.add_argument("--start",dest="action",action="store_const",const="start",help="same as --action start"); p.add_argument("--slug",help="default: <parent>-<node>"); p.add_argument("--qa",default=None); p.add_argument("--parent"); p.add_argument("--jobs"); p.add_argument("--prompt-text",default="Execute the selected immutable route node and emit its completion evidence."); p.add_argument("--subsession-id"); p.add_argument("--subsession-index",type=int); p.add_argument("--subsession-count",type=int); p.add_argument("--subsession-mode",choices=("parallel",)); p.add_argument("--subsession-purpose",choices=("planned","gap-retry"),default="planned"); p.add_argument("--session-chain-id"); p.add_argument("--phase-brief"); p.add_argument("--stage-authority",choices=(0,1),type=int,default=1); p.add_argument("--fixed-file",action="append",default=[]); p.add_argument("--narrow-verify"); p.add_argument("--expected-round-trips",type=int); p.add_argument("--state-dir"); p.add_argument("--subsession-worktree"); p.add_argument("--attempt-id"); p.add_argument("--producer-generation"); p.add_argument("--pair-model-profile"); p.add_argument("adapter_args",nargs=argparse.REMAINDER)
  from review_input import add_arguments, drop_inapplicable, resolve_input
  add_arguments(p)
  a=p.parse_args()
@@ -960,18 +960,9 @@ def main():
   # (`complete_subsession_stage` reads the manifest, finds nothing, and the
   # chain stalls with the slice's work already done). Observed in W7G.
   #
-  # Safe for both live start surfaces: `stage-session-chain.py` persists the
-  # manifest AFTER its register loop and BEFORE it starts index 1, and the
-  # supervisor advance of indexes 2..N reads that same sealed pointer much
-  # later.
-  #
-  # PARALLEL SUBDIVISION (SD-103, routing-flex): `subdivision_batch_admission.
-  # start_admitted_batch` seals the manifest at the same pointer after every
-  # slice registered and before the first start, so a parallel slice passes
-  # this gate for the same reason a serial one does. `SubsessionChainSealTest.
-  # test_parallel_admission_persists_before_start` pins that.
-  manifest=SUBSESSION.load_chain_manifest(registry.path,a.session_chain_id)
-  pointer=SUBSESSION.chain_manifest_pointer_path(registry.path,a.session_chain_id)
+  # Batch admission seals the manifest after registration and before starting the slices.
+  manifest=load_chain_manifest(registry.path,a.session_chain_id)
+  pointer=chain_manifest_pointer_path(registry.path,a.session_chain_id)
   sealed=None
   if isinstance(manifest,dict):
    for session in (manifest.get("sessions") or []):

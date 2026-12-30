@@ -54,6 +54,7 @@ from dispatch_contract import (  # noqa: E402
     process_table_scan_scope,
     residue_live_pids,
     tagged_residue_receipt,
+    row_is_registered_only,
 )
 from claude_project_dir import resolve_session_transcript
 try:
@@ -61,7 +62,6 @@ try:
 except Exception:  # a monitor must never fail to import over a bookkeeping helper
     _note_worker_home_view = None
 from dispatch_completion_join import read_supervisor_phase_state, read_join_observation  # noqa: E402
-from dispatch_subsession_advance import row_is_registered_only  # noqa: E402
 from dispatch_attempt_policy import decide_attempt, terminal_conflict_pending  # noqa: E402
 import dispatch_registry_cache as _dispatch_registry_cache  # noqa: E402
 from runtime_observation import ProjectionCache, retained_size, observe_once, share_text  # noqa: E402

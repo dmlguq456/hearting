@@ -144,6 +144,22 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def chain_manifest_pointer_path(jobs: Path, chain_id: str) -> Path:
+    """The canonical manifest pointer for admitted slices."""
+
+    return jobs.parent / "session_chains" / f"{chain_id}.json"
+
+
+def load_chain_manifest(jobs: Path, chain_id: str) -> dict | None:
+    path = chain_manifest_pointer_path(jobs, chain_id)
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def sealed_pointer_bytes(manifest: dict[str, Any]) -> bytes:
     """Return the exact bytes used by the canonical chain pointer writer."""
 
@@ -156,185 +172,6 @@ def slice_text_sha256(value: str) -> str:
 
 def slice_files_sha256(values: list[str]) -> str:
     return slice_text_sha256("\0".join(sorted(values)))
-
-
-GAP_RETRY_PURPOSE = "gap-retry"
-
-
-def _worker_adapter(manifest: dict[str, Any]) -> str | None:
-    """The worker harness the route's parent moved the worker pin to (`start --pin worker=`),
-    or None when it never moved it: a session derived after that change launches there, one
-    derived before keeps its source session's adapter."""
-    try:
-        import route_authority
-        route = json.loads(Path(manifest["route_file"]).read_text(encoding="utf-8"))
-        harness = route_authority.changed_pin_harness(route, "worker")
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return harness if harness in ADAPTERS else None
-
-
-def derive_gap_retry_manifest(
-    manifest: dict[str, Any], failed_subsession_ids
-) -> dict[str, Any]:
-    """AC 29: derive the gap-retry chain from ONLY the failed slices.
-
-    SD-103: a failed slice does not roll back its successful siblings; the owner
-    opens a `gap-retry` sub-session carrying the failed slices' `fixed_files` and
-    nothing else. Deriving that manifest here — instead of hand-copying it at the
-    call site — is what makes "exactly the failed slice's files" a property of
-    the production path rather than of one fixture's assignment statement.
-
-    Identities are derived deterministically from the parent manifest's hash and
-    the failed slice id, so re-deriving the same retry is byte-identical and
-    resumable. A retry of one slice is a `serial` chain (a parallel subdivision
-    is a 2..N contract); two or more stay `parallel`.
-
-    The parent's leg binding (`node`, or `leg_index` as the positional spelling)
-    is carried through unchanged. A gap-retry is a SUBSET of the parent's slices,
-    never a re-partition, so the failed slice's leg name stays valid -- and
-    `dispatch-batch._bind_subdivision_sessions` (N1) refuses any manifest session
-    that names neither. Dropping the key here would make the one recovery path
-    SD-103 13.30.5 declares refusable at admission the moment two slices fail
-    (a single failure falls to `serial` and never reaches the binding gate,
-    which is why the seam stayed invisible).
-    """
-    if "_manifest_sha256" not in manifest:
-        raise StageSessionError("gap-retry-source-manifest-not-loaded")
-    wanted = list(dict.fromkeys(failed_subsession_ids))
-    if not wanted:
-        raise StageSessionError("gap-retry-requires-a-failed-slice")
-    by_id = {session["subsession_id"]: session for session in manifest["sessions"]}
-    unknown = [item for item in wanted if item not in by_id]
-    if unknown:
-        raise StageSessionError("gap-retry-unknown-slice:" + ",".join(sorted(unknown)))
-    parent = manifest["_manifest_sha256"]
-    moved = _worker_adapter(manifest)
-    sessions = []
-    for offset, session_id in enumerate(wanted, 1):
-        source = by_id[session_id]
-        retry_id = f"ss-gap-{parent[:16]}-{offset}"
-        phase_brief = source["phase_brief"]
-        report_path = source.get("report_path")
-        if report_path:
-            brief_path = Path(phase_brief)
-            brief_text = brief_path.read_text(encoding="utf-8")
-            if not any(_REPORT_LINE.fullmatch(line) for line in brief_text.splitlines()):
-                continued_brief = Path(manifest["_manifest_path"]).parent / f"{retry_id}.brief.md"
-                continued_brief.write_text(
-                    brief_text.rstrip("\n")
-                    + f"\n\nreport: {report_path} (continues the assigned artifact report)\n",
-                    encoding="utf-8",
-                )
-                phase_brief = str(continued_brief)
-        derived = {
-            "subsession_id": retry_id,
-            "attempt_id": f"att-gap-{parent[:16]}-{offset}",
-            "adapter": moved or source["adapter"],
-            "slug": f"gap-{parent[:8]}-{offset}",
-            "phase_brief": phase_brief,
-            # The whole point of the derivation: the retry's fence is exactly
-            # the failed slice's, never widened to the parent union.
-            "fixed_files": list(source["fixed_files"]),
-            "narrow_verify": source["narrow_verify"],
-            "expected_round_trips": source["expected_round_trips"],
-            "subsession_purpose": GAP_RETRY_PURPOSE,
-            "gap_retry_of": session_id,
-        }
-        if "node" in source:
-            # The stable spelling: a leg name survives subsetting unchanged.
-            derived["node"] = source["node"]
-        elif "leg_index" in source:
-            # The positional spelling cannot survive subsetting verbatim --
-            # `_bind_subdivision_sessions` indexes into the RETRY's leg list,
-            # which is as long as the retry (the admission count check pairs
-            # sessions with legs 1:1). Re-index onto the retry's own ordering,
-            # which is `wanted` order, so the key still names one leg.
-            derived["leg_index"] = offset - 1
-        sessions.append(derived)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "stage-session-chain",
-        "chain_id": f"ssc-gap-{parent[:16]}",
-        "mode": "parallel" if len(sessions) > 1 else "serial",
-        "worktree": manifest["worktree"],
-        "route_file": manifest["route_file"],
-        "route_id": manifest["route_id"],
-        "route_hash": manifest["route_hash"],
-        "route_node": manifest["route_node"],
-        "completion_gate": manifest["completion_gate"],
-        "gap_retry_of_manifest_sha256": parent,
-        "sessions": sessions,
-    }
-
-
-def derive_continuation_manifest(
-    manifest: dict[str, Any], unfinished_indexes, *, ran=(), notes=None, brief_dir: Path,
-) -> dict[str, Any]:
-    """The serial chain that finishes a stopped one, derived instead of hand-written.
-
-    `unfinished_indexes` are the sessions that did not pass, in order: one in `ran` (it ran
-    and did not pass) is run again as a `gap-retry` of itself, one that never started runs
-    as planned. A session that passed is not repeated. `notes` maps an index to the lines
-    its retry must know (what the previous attempt finished and what it left); they are
-    appended to a copy of its brief under `brief_dir`, the original brief is kept.
-    Identities derive from the source manifest's hash, so deriving again is
-    byte-identical and the same continuation is reused."""
-    if "_manifest_sha256" not in manifest:
-        raise StageSessionError("continuation-source-manifest-not-loaded")
-    by_index = {session["index"]: session for session in manifest["sessions"]}
-    wanted = [index for index in dict.fromkeys(unfinished_indexes) if index in by_index]
-    if not wanted:
-        raise StageSessionError("continuation-requires-an-unfinished-session")
-    parent = manifest["_manifest_sha256"]
-    moved = _worker_adapter(manifest)
-    sessions = []
-    for offset, index in enumerate(wanted, 1):
-        source = by_index[index]
-        derived = {key: source[key] for key in (
-            "adapter", "fixed_files", "narrow_verify", "expected_round_trips",
-        )}
-        derived["adapter"] = moved or derived["adapter"]
-        derived.update({
-            "subsession_id": f"ss-cont-{parent[:16]}-{offset}",
-            "attempt_id": f"att-cont-{parent[:16]}-{offset}",
-            "slug": f"cont-{parent[:8]}-{offset}",
-            "phase_brief": source["phase_brief"],
-            "continues": source["subsession_id"],
-        })
-        if index in ran:
-            derived["subsession_purpose"] = GAP_RETRY_PURPOSE
-            derived["gap_retry_of"] = source["subsession_id"]
-        lines = (notes or {}).get(index) or []
-        report_path = source.get("report_path")
-        original_brief = Path(source["phase_brief"])
-        brief_text = original_brief.read_text(encoding="utf-8").rstrip("\n")
-        has_report_line = any(_REPORT_LINE.fullmatch(line) for line in brief_text.splitlines())
-        if lines or (report_path and not has_report_line):
-            brief = Path(brief_dir) / f"{derived['subsession_id']}.brief.md"
-            brief.parent.mkdir(parents=True, exist_ok=True)
-            content = brief_text
-            if lines:
-                content += "\n\n## From the previous attempt\n\n" + "".join(
-                    f"- {line}\n" for line in lines
-                )
-            if report_path and not has_report_line:
-                content += f"\nreport: {report_path} (continues the assigned artifact report)\n"
-            brief.write_text(content, encoding="utf-8")
-            derived["phase_brief"] = str(brief)
-        if "node" in source:
-            derived["node"] = source["node"]
-        sessions.append(derived)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "stage-session-chain",
-        "chain_id": f"ssc-cont-{parent[:16]}",
-        "mode": "serial",
-        **{key: manifest[key] for key in ("worktree", "route_file", "route_id", "route_hash",
-                                          "route_node", "completion_gate")},
-        "continues_manifest_sha256": parent,
-        "sessions": sessions,
-    }
 
 
 def _absolute(value: object, *, base: Path, field: str) -> Path:

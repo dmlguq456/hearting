@@ -219,43 +219,11 @@ def _resolve_report_output(args) -> str:
     return str(resolved)
 
 
-def _predecessor_handoff_path(args) -> str:
-    """Only a serial successor has a predecessor handoff to read."""
-    if (
-        getattr(args, "subsession_mode", None) != "serial"
-        or (getattr(args, "subsession_index", 0) or 0) < 2
-    ):
-        return ""
-    route_file = getattr(args, "route_file", None)
-    if not route_file or not getattr(args, "session_chain_id", None):
-        return ""
-    route = json.loads(Path(route_file).read_text(encoding="utf-8"))
-    import dispatch_subsession_handoff
-
-    return str(dispatch_subsession_handoff.handoff_path(
-        Path(route["artifact_root"]), route["route_id"], args.session_chain_id,
-    ))
-
-
-# SD-119 R3: a chain-scoped sub-session's worker contract obligation is that
-# `dispatch_subsession_handoff.classify_handoff()` returning anything but
-# `"ok"` already keeps this index from ever starting (dispatch_subsession_
-# advance.py's chain-advance gate refuses claim/register/start beforehand) --
-# so by construction a bound successor session is never mid-edit without a
-# handoff that classified `ok` at start time. The worker contract obligation
-# layered on top of that server-side gate is procedural, not a second runtime
-# check: the successor MUST read that handoff before its first edit
-# (`roles/worker-contexts/subsession.md`), since it is this session's only carrier of
-# the predecessor's completed items, exact next command, invariants, and
-# forbidden files -- nothing else transfers context across the attempt
-# boundary. `metadata()` below is unchanged by R3.
-
-
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--subsession-id")
     parser.add_argument("--subsession-index", type=int)
     parser.add_argument("--subsession-count", type=int)
-    parser.add_argument("--subsession-mode", choices=("serial", "parallel"))
+    parser.add_argument("--subsession-mode", choices=("parallel",))
     parser.add_argument("--subsession-purpose", choices=("planned", "gap-retry"), default="planned")
     parser.add_argument("--session-chain-id")
     parser.add_argument("--phase-brief")
@@ -446,9 +414,6 @@ def prompt_fragment(args: argparse.Namespace) -> str:
                      + "\n".join(f"  - {file}" for file in readonly) + "\n") if readonly else ""
     report_line = (f"- artifact report: {args.report_file} (write the report here; this is separate from worktree fixed_files)\n"
                    if getattr(args, "report_file", "") else "")
-    predecessor = _predecessor_handoff_path(args)
-    predecessor_line = (f"- read the predecessor chain handoff before editing: {predecessor}\n"
-                        if predecessor else "")
     context = (Path(__file__).resolve().parents[1] / "roles/worker-contexts/subsession.md").read_text(encoding="utf-8")
     return (
         context + "\n"
@@ -461,7 +426,6 @@ def prompt_fragment(args: argparse.Namespace) -> str:
         "- also run any additional checks named in the phase brief\n"
         f"- final handoff: `artifact: {args.state_ledger}` (this ledger, never a source file you edited)\n"
         f"{report_line}"
-        f"{predecessor_line}"
         "- fixed files (exhaustive; out-of-list work stops with a handoff):\n"
         f"{files}\n"
         f"{readonly_line}"

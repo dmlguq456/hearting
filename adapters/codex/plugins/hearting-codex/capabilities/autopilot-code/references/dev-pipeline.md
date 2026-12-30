@@ -360,7 +360,7 @@ to in-session only under the closed rules above.
 (`min_intensity: standard`, `max_slices: 4`, `disjointness: exact-fixed-files`). The firing
 condition is the plan's own declaration: when `plan.md` carries one `slices` block (2–4
 packages with exactly disjoint files, each able to finish independently), do not default to
-one long serial session. Run one command:
+one long session. Run one command:
 `python3 "$AGENT_HOME/utilities/dispatch-batch.py" --parallel-group execute --slices <plan.md> --start`.
 It reads the block, mints the chain and slice ids, writes one phase brief per slice, proves
 exact files, worktree and write-scope containment and pairwise disjointness with the same
@@ -375,10 +375,8 @@ workers; close the gate first, commit after. A `single-session-required` receipt
 disjointness not proven) means "run this stage as one ordinary session": proceed with the
 receipt's `next_action` and record the reason; it is not a failure and no slot, row or
 child was created. A slice that declares a non-worktree `base` is still refused
-(`scope-unproven`, SD-119 R5 unlanded). When the plan's packages share files, subdivision is
-unavailable by contract — a declared serial sub-session split under the same route node is
-then the sanctioned way to bound session length. Record which of the three shapes (parallel
-slices / serial split / single session) was chosen and why in the dev log. The lower-level
+(`scope-unproven`, SD-119 R5 unlanded). If the packages share files, run the stage in one
+session. Record the chosen shape and why in the dev log. The lower-level
 `stage-session-chain.py plan-slices` and `--subdivision-manifest` surfaces still work.
 `core/OPERATIONS.md §5.10` owns the manifest, baseline, and refusal vocabulary.
 
@@ -419,7 +417,7 @@ attempt ID, yield for the typed receipt, and publish exact completion from
 quick reports verify-lite failure without retry. Other graphs may open at most one pipeline-level retry:
 
 1. Record the verdict; detailed context remains in `test_logs/test_report.md` and `_internal/test_reviews/` for code-refine.
-2. Same-route in-place retry (SD-156): do not restore or roll back source and never run `git reset --hard`. Redispatch code-execute in place on the unchanged route with a new attempt identity; `worker-route-guard.py` reads one lineage verdict (`source_lineage_verdict`) against the sealed `source_commit` for every node, regardless of node position or prior registry attempts. `exact` and `descendant` HEAD both pass — a moved `HEAD` needs no retry evidence anymore — and the observed commit, its distance, and its branch are recorded onto the attempt row (`launch_head`, `source_commit_sealed`, `source_commit_distance`, `source_commit_branch`). A `diverged` HEAD is refused (`route-source-commit-mismatch`) with two named recoveries: return to the sealed line of work (switch back to the sealed branch, or use reflog to restore the sealed commit), or compose a new route with `--parent-cycle <current cycle>`. An unverifiable tree (mid-merge, detached, timeout, non-repo) is refused under its own reason and never read as a pass. An SD-104 continuation always re-pins to the observed HEAD when it is `exact`/`descendant` of the inherited pin — there is no longer a decline branch that keeps the old pin; a `diverged` continuation source refuses outright (`continuation-source-commit-diverged`), and an `unverifiable` one leaves the inherited pin untouched. Downstream of `execute`, an impl-review/test/report prompt's diff base is `execute`'s own most recent terminal attempt's recorded `launch_head` — not everything since the sealed `source_commit`, which may include a prior package's commits in a serial execute chain; `pre_node_commits` is the first-parent commits from the sealed `source_commit` up to and including that `diff_base`. In-place re-dispatch on the original route remains available and is still the simpler move when the route is still yours to re-run.
+2. Same-route in-place retry (SD-156): do not restore or roll back source and never run `git reset --hard`. Redispatch code-execute in place on the unchanged route with a new attempt identity; `worker-route-guard.py` reads one lineage verdict (`source_lineage_verdict`) against the sealed `source_commit` for every node, regardless of node position or prior registry attempts. `exact` and `descendant` HEAD both pass — a moved `HEAD` needs no retry evidence anymore — and the observed commit, its distance, and its branch are recorded onto the attempt row (`launch_head`, `source_commit_sealed`, `source_commit_distance`, `source_commit_branch`). A `diverged` HEAD is refused (`route-source-commit-mismatch`) with two named recoveries: return to the sealed line of work (switch back to the sealed branch, or use reflog to restore the sealed commit), or compose a new route with `--parent-cycle <current cycle>`. An unverifiable tree (mid-merge, detached, timeout, non-repo) is refused under its own reason and never read as a pass. An SD-104 continuation always re-pins to the observed HEAD when it is `exact`/`descendant` of the inherited pin — there is no longer a decline branch that keeps the old pin; a `diverged` continuation source refuses outright (`continuation-source-commit-diverged`), and an `unverifiable` one leaves the inherited pin untouched. Downstream of `execute`, an impl-review/test/report prompt's diff base is `execute`'s own most recent terminal attempt's recorded `launch_head`; `pre_node_commits` is the first-parent commits from the sealed `source_commit` up to and including that `diff_base`. In-place re-dispatch on the original route remains available and is still the simpler move when the route is still yours to re-run.
 3. Append the preserved compatibility memo literal at affected steps:
 
    ```html

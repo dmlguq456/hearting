@@ -8,10 +8,8 @@
   unfinished item to the owner without widening scope.
   For a bound artifact-only node, the effective list names its in-scope outputs
   from the phase brief; declared worktree files are read-only inputs, and brief
-  output paths are relative to the cycle output directory. For a bound node
-  that also has source scope, a serial or gap-retry session keeps its fixed
-  files and adds the brief's in-scope artifact outputs; a parallel slice keeps
-  its declared list.
+  output paths are relative to the cycle output directory. When the node also has source scope,
+  each slice keeps its declared fixed-file list.
   When the sealed QA plan requires `done_when` records, the exact primary
   report's `.items.json` sidecar follows that report through the same fence,
   ledger, and any continuation derived from it.
@@ -28,12 +26,6 @@
 - A sub-session has `stage_authority=0`. It may report its own attempt result and
   bounded handoff, but it must not create, claim, or satisfy the route stage's
   completion marker.
-- In a registered serial chain (SD-119), only index 2 or later reads a
-  predecessor handoff, using the exact path supplied in its dispatch prompt.
-  Parallel slices, index 1, and a 1/1 gap-retry have no predecessor handoff.
-  The runtime writes any successor's chain-scoped handoff from the ledger; the
-  worker does not create a separate chain handoff output. Ledger updates and
-  compaction state remain separate from that runtime handoff.
 
 Native helper support inside a sub-session is checked separately from registered
 dispatch and never changes the gate:

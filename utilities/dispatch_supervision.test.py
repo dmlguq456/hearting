@@ -641,9 +641,7 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
                                              process_state="quiescent")
             self.assertFalse(decision.retry_allowed)
 
-    def test_chain_conflict_pauses_without_cancelling_and_is_rechecked_at_claim(self):
-        from types import SimpleNamespace
-        import dispatch_subsession_advance as chain
+    def test_subsession_conflict_is_rechecked_at_claim(self):
         common = dict(stage_authority="0", session_chain_id="ssc-conflict", subsession_count="2",
             subsession_mode="serial", subsession_purpose="planned", phase_brief=str(self.root/"brief"),
             state_ledger=str(self.root/"state"), phase_brief_sha256="1"*64,
@@ -654,10 +652,6 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
         self.jobs.write_text(predecessor+successor)
         contract.reconcile_attempt_terminal(self.jobs, "att-first", "dead-worker-fail", evidence={"failure_class":"fail"})
         before = self.jobs.read_bytes()
-        meta = contract.parse_registry_metadata(self.jobs.read_text().splitlines()[0].split("\t")[5])
-        result = chain.advance_chain_step(self.jobs, ATT_OWNER,
-            {"att-first": SimpleNamespace(attempt_id="att-first", status="done", metadata=meta)})
-        self.assertEqual((result.outcome, result.reason), ("unavailable", "terminal-evidence-conflict"))
         with self.assertRaises(contract.DispatchContractError) as caught:
             contract.claim_attempt_row(self.jobs, "att-second", successor, launch=True)
         self.assertEqual(caught.exception.reason, "terminal-evidence-conflict")

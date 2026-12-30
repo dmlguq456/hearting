@@ -581,7 +581,7 @@ pathlib.Path(result).write_text(json.dumps(dataclasses.asdict(outcome)))
 _REGISTRATION_PROBE = r'''
 import json, os, pathlib, signal, sys, time
 import dispatch_contract as D
-jobs, parent, historical_owner, deadline = sys.argv[1:]
+jobs, parent, deadline = sys.argv[1:]
 jobs = pathlib.Path(jobs)
 deadline = float(deadline)
 binding = D.resolve_live_parent_attempt(jobs, parent_slug=parent,
@@ -624,9 +624,6 @@ def preclaim(lines):
     preclaim_calls += 1
     if not D.parent_attempt_binding_is_live(jobs, binding):
         raise AssertionError("exact parent lost while registering")
-    # Both public observations must be safe inside a normal registration's
-    # existing critical section, including a closed historical owner.
-    D.probe_owner_supervision(jobs, historical_owner)
 aid = "att-fixture-registration-probe"
 row = ("now\topen\t" + os.environ["AGENT_HOME"] + "\t" + os.environ["AGENT_HOME"]
        + "\tregistration-probe\tattempt_schema_version=2,dispatch_depth=2,transport=headless,"
@@ -1375,7 +1372,7 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                     # The probe gives up a second before this run's own
                     # timeout, so its lock evidence still reaches the report.
                     registration_run = subprocess.run([sys.executable, str(probe), str(jobs_path),
-                        foreground_processes[0][4], history_projects[0]["owner_attempt_id"],
+                        foreground_processes[0][4],
                         str(started + probe_timeout - 1)],
                         capture_output=True, text=True, timeout=probe_timeout)
                     registration = json.loads(registration_run.stdout)

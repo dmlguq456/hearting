@@ -1424,7 +1424,7 @@ class DispatchContractTest(unittest.TestCase):
     with Path(str(jobs)+".lock").open("a") as registry_lock:
      real_flock(registry_lock,fcntl.LOCK_EX)
      with mock.patch.object(D.fcntl,"flock",side_effect=no_nested_jobs_lock):
-      self.assertEqual(D.probe_owner_supervision(jobs,attempt).state,"held")
+      self.assertTrue(D.parent_attempt_binding_is_live(jobs,binding))
     sealed_row=jobs.read_text()
     jobs.write_text(sealed_row.replace(
      f"supervisor_lease_nonce={nonce}",f"supervisor_lease_nonce={'e'*64}"))

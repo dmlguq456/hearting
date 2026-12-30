@@ -32,16 +32,6 @@ _CR_SPEC = importlib.util.spec_from_file_location(
 CR = importlib.util.module_from_spec(_CR_SPEC)
 _CR_SPEC.loader.exec_module(CR)
 
-# AC 29 has to cross the admission seam, not stop one step short of it: the
-# binding gate (N1) lives in `dispatch-batch`, so a derived manifest that never
-# reaches it proves nothing about whether the recovery path can be admitted.
-_DB_SPEC = importlib.util.spec_from_file_location(
-    "dispatch_batch", Path(__file__).with_name("dispatch-batch.py")
-)
-DB = importlib.util.module_from_spec(_DB_SPEC)
-_DB_SPEC.loader.exec_module(DB)
-
-
 class SubdivisionContractTest(unittest.TestCase):
     def _fixture(self, td, *, mode="parallel", overlap=False, outside=False,
                  session_count=2, subdivision=True, exact_scope=False):
@@ -94,9 +84,6 @@ class SubdivisionContractTest(unittest.TestCase):
                 "fixed_files": [str(fixed)],
                 "narrow_verify": f"python -m unittest slice_{index}",
                 "expected_round_trips": 2,
-                # N1: an admitted manifest names its leg. The fixture carries it
-                # so a derived gap-retry can be measured against the same gate
-                # the parent had to pass.
                 "node": f"{node['id']}-slice-{index}",
             })
         manifest = {
@@ -746,91 +733,6 @@ class SubdivisionContractTest(unittest.TestCase):
                 self.assertTrue((completion_dir / "execute.json").is_file())
                 history_markers = list(completion_dir.glob("execute.*.json"))
                 self.assertEqual(len(history_markers), 1)
-
-    def test_ac29_gap_retry_uses_only_failed_slice_files(self):
-        # AC 29: the retry manifest is DERIVED by production code from the
-        # failed slice, then validated by the real loader. The previous fixture
-        # assigned `gap["fixed_files"] = failed["fixed_files"]` and compared the
-        # result with itself, which no production path could ever contradict.
-        with tempfile.TemporaryDirectory() as td:
-            worktree, route, node, manifest_path = self._fixture(td)
-            manifest = SSC.load_manifest(manifest_path, route=route, node=node)
-            failed, succeeded = manifest["sessions"][1], manifest["sessions"][0]
-            gap = SSC.derive_gap_retry_manifest(manifest, [failed["subsession_id"]])
-            gap_path = Path(td) / "gap.json"
-            gap_path.write_text(json.dumps(gap, indent=2), encoding="utf-8")
-            loaded = SSC.load_manifest(gap_path, route=route, node=node)
-            self.assertEqual(len(loaded["sessions"]), 1)
-            self.assertEqual(loaded["mode"], "serial")
-            self.assertEqual(
-                loaded["sessions"][0]["fixed_files"], failed["fixed_files"]
-            )
-            self.assertEqual(loaded["sessions"][0]["report_path"], failed["report_path"])
-            self.assertIn(
-                f"report: {failed['report_path']}",
-                Path(loaded["sessions"][0]["phase_brief"]).read_text(encoding="utf-8"),
-            )
-            self.assertEqual(
-                loaded["sessions"][0]["subsession_purpose"], SSC.GAP_RETRY_PURPOSE
-            )
-            self.assertEqual(loaded["sessions"][0]["gap_retry_of"], failed["subsession_id"])
-            # the successful sibling's files are NOT re-opened by the retry
-            for path in succeeded["fixed_files"]:
-                self.assertNotIn(path, loaded["sessions"][0]["fixed_files"])
-            # identities are derived from the parent hash, so re-deriving the
-            # same retry is byte-identical (resumable, not a fresh chain)
-            self.assertEqual(
-                SSC.derive_gap_retry_manifest(manifest, [failed["subsession_id"]]), gap
-            )
-            # two failed slices stay a parallel chain and carry exactly their
-            # own two fences
-            both = SSC.derive_gap_retry_manifest(
-                manifest, [s["subsession_id"] for s in manifest["sessions"]]
-            )
-            self.assertEqual(both["mode"], "parallel")
-            self.assertEqual(
-                sorted(f for s in both["sessions"] for f in s["fixed_files"]),
-                sorted(f for s in manifest["sessions"] for f in s["fixed_files"]),
-            )
-            # B1: the derived manifest has to survive the SAME admission seam the
-            # parent did -- derive -> load_manifest -> _bind_subdivision_sessions
-            # in one chain. Stopping at `load_manifest` is what hid the fact that
-            # the derivation dropped the N1 leg key and made 13.30.5's only
-            # recovery path refusable at admission whenever two slices fail.
-            legs = [{"id": s["node"]} for s in manifest["sessions"]]
-            both_path = Path(td) / "gap-both.json"
-            both_path.write_text(json.dumps(both, indent=2), encoding="utf-8")
-            both_loaded = SSC.load_manifest(both_path, route=route, node=node)
-            bound = DB._bind_subdivision_sessions(both_loaded["sessions"], legs)
-            self.assertEqual([s["node"] for s in bound], [leg["id"] for leg in legs])
-            for slice_, source in zip(bound, manifest["sessions"]):
-                self.assertEqual(slice_["fixed_files"], source["fixed_files"])
-                self.assertEqual(slice_["gap_retry_of"], source["subsession_id"])
-            # and the binding is by NAME, not position: a leg list in the other
-            # order still hands each slice its own fence
-            reversed_bound = DB._bind_subdivision_sessions(
-                both_loaded["sessions"], list(reversed(legs))
-            )
-            self.assertEqual(
-                [s["node"] for s in reversed_bound],
-                [leg["id"] for leg in reversed(legs)],
-            )
-            # a derivation that dropped the leg key would be refused here
-            stripped = json.loads(json.dumps(both))
-            for session in stripped["sessions"]:
-                session.pop("node", None)
-            stripped_path = Path(td) / "gap-unbound.json"
-            stripped_path.write_text(json.dumps(stripped, indent=2), encoding="utf-8")
-            with self.assertRaises(DB.BatchError) as ctx:
-                DB._bind_subdivision_sessions(
-                    SSC.load_manifest(stripped_path, route=route, node=node)["sessions"],
-                    legs,
-                )
-            self.assertEqual(ctx.exception.reason, "subdivision-manifest-session-leg-unbound")
-            with self.assertRaisesRegex(SSC.StageSessionError, "gap-retry-unknown-slice"):
-                SSC.derive_gap_retry_manifest(manifest, ["ss-not-a-slice"])
-            with self.assertRaisesRegex(SSC.StageSessionError, "gap-retry-requires-a-failed-slice"):
-                SSC.derive_gap_retry_manifest(manifest, [])
 
     def test_ac30_resume_by_manifest_hash(self):
         # AC 30: the resume identity is recovered FROM the manifest hash by the
