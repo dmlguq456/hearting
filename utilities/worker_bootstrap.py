@@ -12,6 +12,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -3689,6 +3690,30 @@ def _query_tokens(task: str, worktree: str | None) -> str:
     return " ".join(dict.fromkeys(picked + task_words[:24]))
 
 
+_MEMORY_AHEAD: dict = {}   # request -> (its reading thread, its one-item answer list)
+
+
+def read_memory_ahead(args, environ) -> None:
+    """Start the memory read of this worker's prompt beside the checks that come before the prompt.
+
+    The prompt still asks for the same request and takes this answer only when the request is the
+    same, so an argument a later step changes costs one more read, never another answer."""
+    try:
+        task = (Path(args.prompt_file).read_text(encoding="utf-8") if getattr(args, "prompt_file", None)
+                else getattr(args, "prompt_text", None))
+        request = _memory_request(args, task, environ) if task else None
+        if request is None:
+            return
+        cmd, context, worktree, child_env = _memory_command(*request[0], **request[1])
+        answer: list = []
+        reader = threading.Thread(
+            target=lambda: answer.append(_read_memory(cmd, context, worktree, child_env, 3.0)), daemon=True)
+        _MEMORY_AHEAD[(tuple(cmd), context)] = (reader, answer)
+        reader.start()
+    except Exception:  # noqa: BLE001 - the prompt reads it itself
+        pass
+
+
 def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: float = 3.0,
                             environ=None, labels=(), turn="") -> str:
     """Bounded read-only preference bodies through ``mem bootstrap-context``; failure is ``""``.
@@ -3697,9 +3722,21 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
     work. The user's records for everyone and the latest shared rules come without either; records tagged
     with a label follow the first, declared query groups fill the rest, one record once.
     """
-    q1 = " ".join(BOOTSTRAP_MEMORY_TOPICS[t] for t in topics if t in BOOTSTRAP_MEMORY_TOPICS)
     if not worktree:
         return ""
+    cmd, context, worktree, child_env = _memory_command(
+        topics, task, worktree, root=root, environ=environ, labels=labels, turn=turn)
+    reader, answer = _MEMORY_AHEAD.pop((tuple(cmd), context), (None, None))
+    if reader is not None:
+        reader.join()
+        if answer:
+            return answer[0]
+    return _read_memory(cmd, context, worktree, child_env, timeout_s)
+
+
+def _memory_command(topics, task, worktree, *, root=None, environ=None, labels=(), turn=""):
+    """``(command, standard input, folder, environment)`` of one memory read."""
+    q1 = " ".join(BOOTSTRAP_MEMORY_TOPICS[t] for t in topics if t in BOOTSTRAP_MEMORY_TOPICS)
     mem = Path(root or _REPO_ROOT) / "tools" / "memory" / "mem.py"
     cmd = [sys.executable, str(mem), "bootstrap-context", "--cwd", str(worktree)]
     for label in labels:
@@ -3718,6 +3755,10 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
     # The complete result and TimeoutExpired's partial bytes use the same wire encoding.
     child_env = dict(os.environ if environ is None else environ)
     child_env["PYTHONIOENCODING"] = "utf-8"
+    return cmd, context, worktree, child_env
+
+
+def _read_memory(cmd, context, worktree, child_env, timeout_s: float) -> str:
     try:
         done = subprocess.run(cmd, input=context, capture_output=True, encoding="utf-8",
                               timeout=timeout_s, cwd=str(worktree), env=child_env)
@@ -4397,6 +4438,31 @@ def _work_turn(args) -> str:
     return Path(route).stem if route else str(getattr(args, "attempt_id", None) or "")
 
 
+def _worker_declaration(args, root: Path) -> dict | None:
+    """What this worker's unit declared to be attached; None for a worker that gets no material."""
+    worker_type = getattr(args, "worker_type", None)
+    decl = {}
+    if worker_type in BOOTSTRAP_STAGE_TYPES:
+        decl = unit_bootstrap_declaration(root, getattr(args, "unit", None))
+        gate = getattr(args, "completion_gate", None)
+        if decl.get("gates") and gate not in decl["gates"]:
+            decl = {}
+    if worker_type not in WORKER_TYPES or getattr(args, "unit", None) == _MEMORY_WRITING_UNIT:
+        return None
+    return decl
+
+
+def _memory_request(args, task: str, environ, *, root: Path | None = None, decl: dict | None = None):
+    """The arguments of this worker's one memory read, or None when it gets no material."""
+    root = Path(root or _REPO_ROOT)
+    decl = _worker_declaration(args, root) if decl is None else decl
+    worktree = getattr(args, "worktree", None)
+    if decl is None or not worktree:
+        return None
+    return ((decl.get("memory", ()), task, worktree),
+            {"root": root, "environ": environ, "labels": _work_style_labels(args), "turn": _work_turn(args)})
+
+
 def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None) -> str:
     """Read-only material attached while a worker's prompt is assembled, or ``""``.
 
@@ -4408,16 +4474,9 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
     """
     try:
         root = Path(root or _REPO_ROOT)
-        worker_type = getattr(args, "worker_type", None)
-        decl = {}
-        if worker_type in BOOTSTRAP_STAGE_TYPES:
-            decl = unit_bootstrap_declaration(root, getattr(args, "unit", None))
-            gate = getattr(args, "completion_gate", None)
-            if decl.get("gates") and gate not in decl["gates"]:
-                decl = {}
-        if worker_type not in WORKER_TYPES or getattr(args, "unit", None) == _MEMORY_WRITING_UNIT:
+        decl = _worker_declaration(args, root)
+        if decl is None:
             return ""
-        labels = _work_style_labels(args)
         gate = getattr(args, "completion_gate", None)
         lines = []
         if decl.get("exemplar") in BOOTSTRAP_EXEMPLAR_KINDS:
@@ -4429,8 +4488,8 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
                     "  Follow its section order, layout, tone, and visualization style. "
                     "Take every fact only from your assigned inputs.\n"
                     "  For HTML, skim the structure; do not load embedded media.\n")
-        memory = _bootstrap_memory_block(decl.get("memory", ()), task, getattr(args, "worktree", None),
-                                         root=root, environ=environ, labels=labels, turn=_work_turn(args))
+        request = _memory_request(args, task, environ, root=root, decl=decl)
+        memory = _bootstrap_memory_block(*request[0], **request[1]) if request else ""
         # The optional NUL separator keeps examples outside the saved-rule block.
         memory, _, examples = memory.partition("\0")
         if memory:

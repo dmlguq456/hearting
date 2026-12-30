@@ -9,6 +9,7 @@ caller must not reproduce that context by hand.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -87,7 +88,7 @@ def generate(
             "per value or separate values with commas)"
         )
 
-    rows: list[dict[str, Any]] = []
+    checks: list[argparse.Namespace] = []
     for parent in parents:
         parent_sandbox = NESTED.WRAPPER_PARENT_SANDBOXES[parent][0]
         gpu_owner = False
@@ -107,7 +108,10 @@ def generate(
                 prospective_standard_owner=parent == "codex" and not worker_caller,
                 gpu_resource_owner=gpu_owner,
             )
-            rows.append(NESTED.evaluate(args))
+            checks.append(args)
+    # Each check asks its own installed tool and waits for the answer: side by side, in this order.
+    with ThreadPoolExecutor(max_workers=max(1, len(checks))) as pool:
+        rows: list[dict[str, Any]] = list(pool.map(NESTED.evaluate, checks))
     return {
         "tuples": rows,
         "native_subagent": [],

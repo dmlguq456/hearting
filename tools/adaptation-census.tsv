@@ -352,6 +352,7 @@ utility-deferred	human_gate_receipt.py
 utility-deferred	inline_finish.py
 utility-deferred	inline_finish_fixture.py
 utility-deferred	launch-fence.py
+utility-deferred	launch_command_time.test.py
 utility-deferred	launch_receipt.py
 utility-deferred	memory_structure.py
 utility-deferred	model-config.sh

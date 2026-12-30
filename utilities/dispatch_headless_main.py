@@ -28,6 +28,7 @@ from typing import Any, Callable, Mapping
 
 import dispatch_parent_completion as parent_completion
 import dispatch_registry_cache
+from dispatch_contract_base import line_may_hold, parse_registry_metadata, row_has_attempt
 from dispatch_lifecycle import timeout_by_end
 from launch_receipt import timed_start_call
 # The inheritance rule lives in its own small module so the summary owner and the
@@ -259,12 +260,28 @@ def carry_session(h, args, home, *, jobs: Path, prompt_path: Path, fresh_prompt:
 def record_input_digest(h, args, jobs: Path, text: str) -> None:
     """Record the digest of the input just written, which later proves a kept copy is that input.
 
-    A digest that cannot be recorded costs only that proof, never the launch."""
+    A new row is registered with its digest (`append_job`), so only a row that says something else
+    is written again. A digest that cannot be recorded costs only that proof, never the launch."""
+    digest = input_digest(text)
     try:
-        h.annotate_attempt_row(jobs, args.attempt_id,
-                               {"input_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()})
+        if _recorded_input_digest(jobs, args.attempt_id) != digest:
+            h.annotate_attempt_row(jobs, args.attempt_id, {"input_sha256": digest})
     except (h.DispatchContractError, OSError):
         pass
+
+
+def input_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _recorded_input_digest(jobs: Path, attempt_id: str) -> str | None:
+    """The input digest the registry's row of this attempt holds, or None."""
+    for line in dispatch_registry_cache.registry_file_lines(jobs):
+        if line_may_hold(line, attempt_id):
+            fields = line.split("\t")
+            if len(fields) == 6 and row_has_attempt(fields[5], attempt_id):
+                return parse_registry_metadata(fields[5]).get("input_sha256")
+    return None
 
 
 def assignment_prompt_tail(h, args, task: str, *, heartbeat: str, commit_clause: str) -> str:
@@ -964,6 +981,7 @@ def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: P
                                   **h.governor_refusal_fields(exc))
                 return claim
         reservation_token = claim.reservation_token
+        args.input_sha256 = input_digest(prompt_text)
         try:
             args.attempt_claimed = h.append_job(jobs, args)
             if action == "start" and not args.attempt_claimed:

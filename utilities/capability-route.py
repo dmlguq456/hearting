@@ -2187,6 +2187,10 @@ def main():
     sg.add_argument("--json",action="store_true")
     a=p.parse_args()
     if a.command in {"compose","start"}: dispatch_registry_cache.hold_registry()
+    if a.command=="compose" and a.start and not a.explain:
+        # The start reads the registry after its checks of the installed tools; read it beside them.
+        dispatch_registry_cache.demand_replacement_rows()
+        dispatch_registry_cache.read_ahead(a.jobs or _compose_default_jobs())
     if a.command not in {"verify", "node", "status", "close", "finish", "stages"} and not (a.command == "complete" and a.check):
         dispatch_terminal_commit.require_current_cleanup("route-" + a.command)
     if a.command=="stages":
