@@ -13,8 +13,7 @@ import re
 import stat
 
 from artifact_nofollow import open_relative, open_root
-from artifact_spec_storage import (StorageError, _digest, _parts, held_at, read_files, read_inventory,
-                                   read_open)
+from artifact_spec_storage import StorageError, _digest, _parts, read_files, read_inventory
 
 SCHEMA = 'shared-spec-current/v1'
 
@@ -65,7 +64,8 @@ def _parent(fd, parts, *, create=False):
         raise
 
 
-def _put(fd, parts, raw):
+def _put(fd, parts, raw, dated=None):
+    """Put one whole file in place, with the mtime `dated` when given: its inode, size and mtime as written."""
     parent = _parent(fd, parts, create=True)
     temporary = '.current-' + os.urandom(12).hex()
     try:
@@ -77,9 +77,13 @@ def _put(fd, parts, raw):
             pass
         child = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)
         with os.fdopen(child, 'wb') as stream:
-            stream.write(raw); stream.flush(); os.fsync(stream.fileno())
+            stream.write(raw); stream.flush()
+            if dated is not None: os.utime(stream.fileno(), ns=(dated, dated))
+            os.fsync(stream.fileno())
+            written = _state(os.fstat(stream.fileno()))[:3]
         os.replace(temporary, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
         os.fsync(parent)
+        return written
     finally:
         try:
             os.unlink(temporary, dir_fd=parent)
@@ -88,55 +92,40 @@ def _put(fd, parts, raw):
         os.close(parent)
 
 
-def _names(fd, prefix=''):
-    names = set()
+def _entries(fd, prefix='', moved=0):
+    """Every regular file's stat, with the latest change (ctime) of the folders it is in."""
+    found = {}
     with os.scandir(fd) as entries:
         for entry in entries:
             name = prefix + entry.name
-            mode = entry.stat(follow_symlinks=False).st_mode
-            if stat.S_ISDIR(mode):
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
                 child = open_relative(fd, [entry.name])
                 try:
-                    names.update(_names(child, name + '/'))
+                    found.update(_entries(child, name + '/', max(moved, info.st_ctime_ns)))
                 finally:
                     os.close(child)
-            elif stat.S_ISREG(mode):
+            elif stat.S_ISREG(info.st_mode):
                 # A killed atomic replacement can leave a private temporary
                 # file. Ignore it without adopting or deleting its bytes.
                 if not re.fullmatch(r'\.current-[0-9a-f]{24}', entry.name):
-                    names.add(name)
+                    found[name] = info, moved
             else:
                 raise ValueError('linked or special view entry')
-    return names
+    return found
 
 
-def _view_digest(fd, parts, bound, directories):
-    """`(digest, size)` of one view file; reading it is skipped while it is held unchanged."""
-    held = held_at('/'.join(parts), dir_fd=fd, parts=parts, directories=directories)
-    if held is not None:
-        return held[1], len(held[0])
-    child = open_relative(fd, parts)
-    with os.fdopen(child, 'rb') as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError('view entry is not regular')
-        raw, digest, _still = read_open(stream, info, bound + 1)
-    return digest, len(raw)
+def _state(info):
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def hold_view(root, reference):
-    """Read the view before the admission lock, so `refresh` under it only confirms it."""
-    ref_fd = view_fd = None
+def _holds(fd, row):
+    """Whether the view's file, opened and read, has the recorded bytes."""
     try:
-        ref_fd = _reference_fd(root, reference)
-        view_fd = open_relative(ref_fd, ['current'])
-        directories = set()
-        for name in sorted(_names(view_fd) - {'revision.json'}):
-            size = os.stat(name, dir_fd=view_fd, follow_symlinks=False).st_size
-            _view_digest(view_fd, _parts(name), size, directories)
-    finally:
-        if view_fd is not None: os.close(view_fd)
-        if ref_fd is not None: os.close(ref_fd)
+        raw = _bytes(fd, _parts(row['path']), row['byte_size'])
+    except (OSError, ValueError):
+        return False
+    return (_digest(raw), len(raw)) == (row['sha256'], row['byte_size'])
 
 
 def refresh(root, reference, revision):
@@ -144,10 +133,15 @@ def refresh(root, reference, revision):
 
     Interrupted projection is harmless to admission and immutable reads. An
     old journal replay never rewinds a view belonging to a newer pointer.
+
+    A view file is opened only when the two revisions differ on it or it may have
+    changed since the marker, and a revision file only when the view needs it: the
+    commit has just verified the whole revision.
     """
     ref_fd = view_fd = None
     try:
-        files, record = read_files(root, reference, revision)
+        record = read_inventory(root, reference, revision)
+        wanted = {row['path']: row for row in record['files']}
         ref_fd = _reference_fd(root, reference)
         if _json(ref_fd, ['reference.json']).get('latest_revision_id') != revision:
             return {'state': 'skipped', 'reason': 'newer-latest'}
@@ -156,39 +150,42 @@ def refresh(root, reference, revision):
         except FileExistsError:
             pass
         view_fd = open_relative(ref_fd, ['current'])
-        names = _names(view_fd) - {'revision.json'}
+        view = _entries(view_fd)
+        marked = view.pop('revision.json', None)
         try:
             marker = _json(view_fd, ['revision.json'])
         except FileNotFoundError:
             marker = None
-        old_names = set()
+        old, since = {}, 0
         if marker is not None:
             if marker.get('schema') != SCHEMA or marker.get('reference_id') != reference:
                 raise ValueError('foreign current view')
-            old = read_inventory(root, reference, marker.get('revision_id'))
-            if marker.get('content_digest') != old['content_digest']:
+            previous = read_inventory(root, reference, marker.get('revision_id'))
+            if marker.get('content_digest') != previous['content_digest']:
                 raise ValueError('unbound current view')
-            old_names = {row['path'] for row in old['files']}
-        if names - old_names - set(files):
+            old = {row['path']: row for row in previous['files']}
+            since = marked[0].st_mtime_ns
+        if set(view) - set(old) - set(wanted):
             raise ValueError('unknown current view files')
+
+        def untouched(name):
+            """The old revision put these bytes here, and neither the file nor a folder above it changed since."""
+            info, moved = view.get(name, (None, 0))
+            return (info is not None and old.get(name) == wanted[name] and info.st_size == wanted[name]['byte_size']
+                    and max(info.st_mtime_ns, info.st_ctime_ns, moved) < since)
+
+        stale = [name for name in wanted if not untouched(name) and not _holds(view_fd, wanted[name])]
         # An unmarked interrupted first projection can be resumed only for
         # exact matching bytes; it cannot claim arbitrary existing content.
-        if marker is None:
-            for name in names:
-                if _bytes(view_fd, _parts(name), files[name].byte_size) != files[name].data:
-                    raise ValueError('unowned current view bytes')
-        written = written_bytes = deleted = 0
-        directories = set()
-        for name, file in files.items():
-            try:
-                unchanged = (_view_digest(view_fd, _parts(name), file.byte_size, directories)
-                             == (file.sha256, file.byte_size))
-            except (OSError, ValueError):
-                unchanged = False
-            if not unchanged:
-                _put(view_fd, _parts(name), file.data)
-                written += 1; written_bytes += file.byte_size
-        for name in sorted(names - set(files)):
+        if marker is None and any(name in view for name in stale):
+            raise ValueError('unowned current view bytes')
+        files, _ = read_files(root, reference, revision, paths=stale)
+        deleted, seen = 0, {name: _state(info) for name, (info, _) in view.items() if name in wanted}
+        for name in stale:
+            # As written, not as found afterwards: an edit made before this stat still differs.
+            seen[name] = (*_put(view_fd, _parts(name), files[name].data),
+                          os.stat(name, dir_fd=view_fd, follow_symlinks=False).st_ctime_ns)
+        for name in sorted(set(view) - set(wanted)):
             parts = _parts(name); parent = _parent(view_fd, parts)
             try:
                 os.unlink(parts[-1], dir_fd=parent); os.fsync(parent); deleted += 1
@@ -198,8 +195,15 @@ def refresh(root, reference, revision):
             return {'state': 'unknown', 'reason': 'latest-moved'}
         marker = {'schema': SCHEMA, 'reference_id': reference, 'revision_id': revision,
             'content_digest': record['content_digest']}
-        _put(view_fd, ['revision.json'], (json.dumps(marker, sort_keys=True) + '\n').encode())
-        return {'state': 'updated', 'file_count': written, 'byte_size': written_bytes, 'deleted_files': deleted}
+        # The new marker keeps the last one's date, so whatever changed while the view was being
+        # brought up is read next time, also when this stops here. Only when nothing did is it
+        # dated by when it was put: later than every write above, earlier than the look that says so.
+        _put(view_fd, ['revision.json'], (json.dumps(marker, sort_keys=True) + '\n').encode(), since)
+        put_at = os.stat('revision.json', dir_fd=view_fd, follow_symlinks=False).st_ctime_ns
+        if {name: _state(info) for name, (info, _) in _entries(view_fd).items() if name != 'revision.json'} == seen:
+            os.utime('revision.json', ns=(put_at, put_at), dir_fd=view_fd, follow_symlinks=False)
+        return {'state': 'updated', 'file_count': len(stale), 'byte_size': sum(wanted[name]['byte_size'] for name in stale),
+            'deleted_files': deleted}
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return {'state': 'unknown', 'reason': 'view-unavailable'}
     finally:

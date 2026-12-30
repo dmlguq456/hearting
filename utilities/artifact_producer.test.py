@@ -5387,6 +5387,73 @@ class CompletedSpecPublicationTest(ProducerTestBase):
         published = self._publish(cycle)
         self.assertEqual(published["status"], "admitted", published)
 
+    @contextlib.contextmanager
+    def _spec_opens(self):
+        """Every open of a file under `shared/spec`, by its path there, in the block."""
+        shared, inodes, opened, real = self.root / "shared/spec", [], [], os.fdopen
+        named = lambda: {path.stat().st_ino: path.relative_to(shared).as_posix().split("/", 1)[1]
+                         for path in shared.rglob("*") if path.is_file()}
+        def fdopen(fd, mode="r", *rest, **options):
+            if "r" in mode: inodes.append(os.fstat(fd).st_ino)
+            return real(fd, mode, *rest, **options)
+        before = named()
+        with mock.patch.object(os, "fdopen", fdopen):
+            yield opened
+        names = {**named(), **before}
+        opened.extend(names[inode] for inode in inodes if inode in names)
+
+    def _seeded_code_cycle(self, slug, component, data=None):
+        """A finished code cycle seeded with one component, changed to `data` or left as it was."""
+        spec = importlib.util.spec_from_file_location("spec_transaction_reads", Path(__file__).with_name("spec-transaction.py"))
+        transaction = importlib.util.module_from_spec(spec); spec.loader.exec_module(transaction)
+        route, path = self.route("direct", "autopilot-code", "dev", slug=slug)
+        cycle = P.begin(self.root, route_file=path, capability="autopilot-code", intensity="direct")
+        spec_root = Path(cycle["cycle_dir"]) / "artifacts/spec"
+        transaction.seed_cycle_spec(spec_root, self.root, spec_root / component)
+        if data is not None: (spec_root / component / "prd.md").write_bytes(data)
+        self.close(route, path)
+        P.finalize(self.root, cycle_id=cycle["cycle_id"])
+        return cycle
+
+    def test_a_publication_opens_the_base_once_and_only_the_changed_view_files(self):
+        self.activate()
+        kept = {f"d/part{n}.md": b"# Part %d\n" % n for n in range(6)}
+        _, _, first = self._completed({"c/prd.md": b"# C\n", "d/prd.md": b"# D\n", **kept})
+        base = self._publish(first)["shared_reference_revision_id"]
+        time.sleep(.02)  # the first view was written after its own revision; the second is not
+        self.assertEqual(self._publish(self._seeded_code_cycle("reads-second", "c", b"# C two\n"))["status"], "admitted")
+        changed, unchanged = self._seeded_code_cycle("reads-third", "c", b"# C three\n"), self._seeded_code_cycle("reads-same", "c")
+        payload = lambda opened: sorted(name for name in opened if not name.endswith(".json"))
+        for cycle, status in ((unchanged, "not-applicable"), (changed, "pending")):
+            with self._spec_opens() as opened, \
+                    mock.patch("artifact_producer_shared._covered_spec_publication", return_value=None):
+                self.assertEqual(self._publish(cycle, settle=False)["status"], status)
+            self.assertEqual(payload(opened), [])
+        with self._spec_opens() as opened:
+            published = self._publish(changed)
+        self.assertEqual(published["status"], "admitted", published)
+        opened = payload(opened)
+        self.assertEqual([name for name in opened if name.startswith("current/")], ["current/c/prd.md"])
+        for name in ("d/prd.md", *kept):
+            self.assertEqual(opened.count(f"revisions/{base}/{name}"), 1, name)
+        tree, _ = P._verified_shared_spec(self.root, published["shared_reference_id"], published["shared_reference_revision_id"])
+        self.assertEqual(tree, {**tree, "c/prd.md": b"# C three\n", "d/prd.md": b"# D\n", **kept})
+        view = self.root / "shared/spec" / published["shared_reference_id"] / "current"
+        self.assertEqual({name: (view / name).read_bytes() for name in tree}, tree)
+
+    def test_a_damaged_base_stops_a_publication_but_not_a_cycle_that_publishes_nothing(self):
+        self.activate()
+        _, _, first = self._completed({"c/prd.md": b"# C\n", "d/prd.md": b"# D\n"})
+        base = self._publish(first)
+        changed, unchanged = self._seeded_code_cycle("damage-changed", "c", b"# C two\n"), self._seeded_code_cycle("damage-same", "c")
+        _corruptible(Path(base["admission"]["revision_dir"]) / "d/prd.md").write_bytes(b"# X\n")
+        reference = P._reference_path(self.root, "spec", base["shared_reference_id"]); before = reference.read_bytes()
+        for settle in (False, True):
+            result = self._publish(changed, settle=settle)
+            self.assertEqual((result["status"], result["reason"]), ("pending", "shared-revision-integrity"), result)
+            self.assertEqual(self._publish(unchanged, settle=settle)["status"], "not-applicable")
+        self.assertEqual(reference.read_bytes(), before)
+
     def test_code_missing_seed_remains_pending_when_manifest_records_transaction(self):
         self.activate()
         _, _, base = self._completed({"c/prd.md": b"# Component base\n"})

@@ -22,7 +22,7 @@ import artifact_identity
 import artifact_lifecycle
 import artifact_manifest
 import artifact_directory_bundle
-from artifact_spec_storage import held_reads, held_value, read_files
+from artifact_spec_storage import held_reads, held_value, read_files, read_inventory, StorageError
 
 from artifact_producer_store import (
     _canonical, _copy_tree_files, _digest, _ensure_dir, _fsync_dir, _json_bytes, _KEY_RE,
@@ -627,6 +627,9 @@ def _code_spec_tree_changed(root: Path, record: Mapping[str, Any], source_rel: s
     whole-tree receipt (`spec-transaction` on the bucket top) carries no
     `component_seeds`; it is as complete as a component receipt, so it is not
     asked for one (a whole-tree code cycle stayed unpublished on that question).
+
+    The base answers with the digests in its record, so none of its files is
+    opened here; a publication verifies all of them before it uses one.
     """
     if seed.get("seed_complete") is not True:
         raise ProducerError("shared-base-invalid", "incomplete seed")
@@ -639,24 +642,29 @@ def _code_spec_tree_changed(root: Path, record: Mapping[str, Any], source_rel: s
     components = _spec_seed_components(source_tree)
     reference_id = seed.get("reference_id")
     base_id = _spec_admission_base(root, source_path, reference_id, None)
-    base_tree: Mapping[str, bytes] = {}
+    base: Dict[str, str] = {}
     if base_id is not None:
         if not isinstance(reference_id, str):
             raise ProducerError("shared-base-invalid", "reference identity")
-        base_tree, _base_record = _verified_shared_spec(root, reference_id, base_id)
-    source_tree = _carry_history(base_tree, source_tree)
+        try:
+            base = {row["path"]: row["sha256"] for row in read_inventory(root, reference_id, base_id)["files"]}
+        except StorageError as error:
+            raise ProducerError(error.code, str(error)) from error
+    source = {path: digest for path, digest, _size in source_rows}
+    source[SPEC_BASE_RECEIPT] = source_tree[SPEC_BASE_RECEIPT]  # it says which history was not seeded
+    source = _carry_history(base, source)
 
-    def authoring(tree: Mapping[str, bytes]) -> Dict[str, bytes]:
+    def authoring(tree: Mapping[str, Any]) -> Dict[str, Any]:
         selected = {}
-        for path, data in tree.items():
+        for path, digest in tree.items():
             if path == SPEC_BASE_RECEIPT or "/_internal/versions/" in "/" + path:
                 continue
             if components is not None and path.split("/", 1)[0] not in components:
                 continue
-            selected[path] = data
+            selected[path] = digest
         return selected
 
-    return authoring(source_tree) != authoring(base_tree)
+    return authoring(source) != authoring(base)
 
 
 def _covered_spec_publication(root, record, source_rel, source_path, seed, references,
@@ -993,9 +1001,6 @@ def _prepare_spec_reads(root: Path, cycle_id: str, source: str, reference_id: Op
     for revision_id in dict.fromkeys(wanted):
         if revision_id in ids and not quietly(_legacy_adopted_spec_base, root, reference, revision_id):
             quietly(read_files, root, ref_id, revision_id)
-    if finished is None:
-        import artifact_spec_current
-        quietly(artifact_spec_current.hold_view, root, ref_id)
 
 
 def _admit_shared(

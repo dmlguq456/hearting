@@ -8,7 +8,8 @@ lookup verifies that file; read_revision verifies the entire logical inventory.
 Inside `held_reads()` (one publication) a file already read is not read again
 while its stat mark is the same: the bytes and their digest stay in memory and
 every check still runs on them. A logical file confirmed that way is only
-`lstat`ed, so a share is not asked to open each one again.
+`lstat`ed, so a share is not asked to open each one again. A revision record is
+parsed and checked once for the same bytes.
 """
 from __future__ import annotations
 
@@ -272,15 +273,19 @@ class _Snapshot:
             os.close(self.fd)
             self.fd = None
 
-    def _json(self, parts):
+    def _read(self, parts):
+        """`(bytes, digest)` of one metadata file, opened without following a link."""
         fd = open_relative(self.fd, parts)
         with os.fdopen(fd, 'rb') as handle:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode):
                 raise StorageError('metadata is not regular')
-            raw = read_open(handle, info, META_LIMIT + 1)[0]
+            raw, digest, _still = read_open(handle, info, META_LIMIT + 1)
         if len(raw) > META_LIMIT:
             raise StorageError('metadata exceeds read bound')
+        return raw, digest
+
+    def _json(self, raw):
         value = json.loads(raw)
         if not isinstance(value, dict):
             raise StorageError('metadata is not an object')
@@ -289,8 +294,17 @@ class _Snapshot:
     def header(self, revision, *, initial=False):
         if revision in self.headers:
             return self.headers[revision]
+        held, parts = _HELD.get(), ['revisions', revision, 'revision.json']
         try:
-            record = self._json(['revisions', revision, 'revision.json'])
+            # The record of the revision asked for is opened every time. One that only
+            # lends files is confirmed as those files are, by its stat mark.
+            raw, digest = (not initial and held_at('/'.join(parts), dir_fd=self.fd, parts=parts,
+                                                   directories=self.directories)) or self._read(parts)
+            # What the checks below find depends on nothing but these.
+            checked = 'header', self.reference_id, revision, digest
+            if held is not None and checked in held[0]:
+                return self.headers.setdefault(revision, held[0][checked])
+            record = self._json(raw)
         except (OSError, RuntimeError, ValueError) as error:
             raise StorageError(str(error), code='shared-base-invalid' if initial else 'shared-revision-integrity') from error
         if (record.get('shared_reference_id') != self.reference_id
@@ -331,8 +345,9 @@ class _Snapshot:
             else:
                 raise StorageError('invalid direct storage source')
             sources[name] = (provider, source_path)
-        result = record, entries, sources
-        self.headers[revision] = result
+        result = self.headers[revision] = record, entries, sources
+        if held is not None:
+            held[0][checked] = result
         return result
 
     def roster(self):
@@ -369,7 +384,7 @@ class _Snapshot:
         if provider == self.revision_id:
             raise StorageError('storage source is the same revision')
         if self.reference is None:
-            self.reference = self._json(['reference.json'])
+            self.reference = self._json(self._read(['reference.json'])[0])
         reference = self.reference
         revisions = reference.get('revisions')
         if (reference.get('shared_reference_id') != self.reference_id or not isinstance(revisions, list)
@@ -437,7 +452,8 @@ class _Snapshot:
         expected = entries[logical]
         provider, source_path = sources.get(logical, (self.revision_id, logical))
         if provider != self.revision_id:
-            self._earlier(provider)
+            if provider not in self.headers:  # its record is read once it has passed
+                self._earlier(provider)
             _, prior_entries, prior_sources = self.header(provider)
             prior = prior_entries.get(source_path)
             if (prior is None or source_path in prior_sources
