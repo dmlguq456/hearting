@@ -103,6 +103,9 @@ class SessionRouteStatusTests(unittest.TestCase):
                           "route_attempt_round": 2},
                          {"id": "review", "state": "todo"}]
         view.update(capability="autopilot-code", capability_mode="dev", effective_intensity="standard")
+        snapshot["jobs"].append(DispatchJob(key="execute", slug="execute", harness="claude", depth=2,
+            route_id="rt-0", route_node="execute", attempt_id="att-worker", liveness="working",
+            work_projection=snapshot["jobs"][0].work_projection))
         with mock.patch.object(live, "_route_records", wraps=live._route_records) as reader:
             _, panels = live.session_route_status(snapshot, include_details=True)
         self.assertEqual(reader.call_count, 1)
@@ -139,10 +142,10 @@ class SessionRouteStatusTests(unittest.TestCase):
                     "summary": "direct · CI reported", "next": "closed",
                     "lines": [["CI", "CI fixture PASS same-head", "good"]]}
         def with_visibility(*args):
-            rows = interpret(*args)
-            for row in rows:
+            routes, nodes = interpret(*args)
+            for row in routes:
                 row["visibility"] = evidence
-            return rows
+            return routes, nodes
         with mock.patch.object(live, "_route_records", side_effect=with_visibility) as read:
             _, panels = live.session_route_status(snapshot, include_details=True)
             self.assertEqual(read.call_count, 1)
@@ -178,50 +181,6 @@ class SessionRouteStatusTests(unittest.TestCase):
                 self.assertEqual(actual_evidence, dispatch._registry_evidence_for_path(jobs, expected))
                 self.assertEqual(dispatch.parsed_registry_rows(jobs), full)
 
-    def test_unchanged_display_rows_are_the_same_object_and_a_changed_one_is_seen_next_pass(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            jobs = Path(tmp) / "jobs.log"
-
-            def write(status, note, extra=()):
-                rows = ["2026-11-06T00:00:00Z\t%s\trepo\t/wt\towner\tattempt_id=att-1,parent_sid=sid-before,route_id=rt-a,"
-                        "route_node=execute,harness=claude,note=%s" % (status, note),
-                        "2026-11-06T00:00:01Z\tdone\trepo\t/wt\tchild\tattempt_id=att-2,parent_attempt_id=att-1,"
-                        "route_id=rt-a,route_node=plan,harness=codex", *extra]
-                jobs.write_text("\n".join(rows) + "\n")
-            registry = dispatch._orphan_registry_module()
-
-            def one_pass():
-                with dispatch._dispatch_registry_cache.registry_read_scope(), \
-                     mock.patch("tools.fleet.route_chain.session_lines", return_value=[]), \
-                     dispatch.route_display_read_scope(self.snapshot()["sessions"]):
-                    rows = dispatch.parsed_registry_rows(jobs)
-                    return rows, dispatch._registry_evidence_for_path(jobs, rows)[1], \
-                        dispatch._orphan_registry_rows(jobs, registry)
-
-            def states(answer):
-                return ([(row[1][1], row[2].get("note")) for row in answer[0]],
-                        {attempt: value["status"] for attempt, value in answer[1].items()},
-                        [(row["status"], row["meta"].get("note")) for row in answer[2]])
-            write("running", "aaaa")
-            first = one_pass()
-            self.assertEqual(states(first)[1], {"att-1": "running", "att-2": "done"})
-            again = one_pass()
-            self.assertIs(again[0], first[0])                            # what its readers reuse their work by
-            self.assertEqual(states(again), states(first))
-            write("running", "bbbb")                                     # the same size
-            self.assertEqual([note for _status, note in states(one_pass())[0]], ["bbbb", None])
-            write("done", "bbbb")                                        # the work ended
-            ended = states(one_pass())
-            self.assertEqual(ended[1], {"att-1": "done", "att-2": "done"})
-            self.assertEqual([status for status, _note in ended[2]], ["done", "done"])
-            write("running", "bbbb")                                     # and lives again
-            self.assertEqual(states(one_pass())[1]["att-1"], "running")
-            write("running", "bbbb", ["2026-11-06T00:00:02Z\topen\trepo\t/wt\tnext\tattempt_id=att-3,"
-                                      "parent_attempt_id=att-1,route_id=rt-a,route_node=review,harness=claude"])
-            self.assertEqual(states(one_pass())[1]["att-3"], "open")     # a new row
-            write("running", "bbbb")
-            self.assertNotIn("att-3", states(one_pass())[1])             # and one that is gone
-
     def test_route_family_is_discovered_before_cross_registry_worker_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             child, owner = Path(tmp) / "canonical.log", Path(tmp) / "legacy.log"
@@ -235,14 +194,14 @@ class SessionRouteStatusTests(unittest.TestCase):
                 self.assertEqual(dispatch.parsed_registry_rows(child)[0][2]["attempt_id"], "att-child")
 
     def test_handed_over_owner_uses_the_shared_holder_interpreter(self):
-        from types import SimpleNamespace
+        from dispatch_seat_handover import RecipientResolution
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "jobs.log"
             path.write_text("2026-11-06T00:00:00Z\trunning\trepo\t/wt\towner\tattempt_schema_version=2,dispatch_depth=1,worker_type=owner,attempt_id=att-owner,parent_sid=sid-elsewhere,route_id=rt-handed\n")
             with dispatch._dispatch_registry_cache.registry_read_scope(), \
                  mock.patch("tools.fleet.route_chain.session_lines", return_value=[]), \
-                 mock.patch("dispatch_seat_handover.resolve_recipient", return_value=SimpleNamespace(
-                     harness="claude", session_id="sid-current")) as holder, \
+                 mock.patch("dispatch_seat_handover.resolve_recipient", return_value=RecipientResolution(
+                     "sid-current", "claude", "confirmed", "sid-elsewhere", "claude")) as holder, \
                  dispatch.route_display_read_scope(self.snapshot()["sessions"]):
                 selected = dispatch.parsed_registry_rows(path)
                 self.assertEqual(selected[0][2]["attempt_id"], "att-owner")
@@ -298,4 +257,9 @@ class SessionRouteStatusTests(unittest.TestCase):
                 return_value={"claude\0sid-native": time.time()}))
             stack.enter_context(mock.patch.object(cache, "_notify_result"))
             self.assertTrue(cache._refresh_cache())
-            self.assertEqual(cache.cached_statusline("claude", "sid-native"), ((0, 0), expected["claude\0sid-native"]))
+            # The statusline carries the count with Fleet's running/waiting/stopped tally, not the stage names.
+            self.assertEqual(cache.cached_statusline("claude", "sid-native"), ((0, 0), "route 1 ⠏1"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -85,6 +85,19 @@ class WorkTitlesTest(unittest.TestCase):
                                              lambda value: dispatch._read_cycle_record(value))
             self.assertEqual(job.campaign_label, oracle)
 
+    def test_a_cycle_record_that_could_not_be_read_once_is_read_again(self):
+        job = self.job()
+        dispatch._campaign_labels([job])
+        shown = job.campaign_label
+        self.assertTrue(shown)
+        for cache in (dispatch._CYCLE_RECORD_CACHE, dispatch._CYCLE_ROUTE_PATHS, dispatch._CYCLE_ROUTE_INVENTORIES):
+            cache.clear()
+        with mock.patch.object(dispatch, "open", side_effect=OSError(5, "input/output error"), create=True):
+            dispatch._campaign_labels([job])
+        self.assertNotEqual(job.campaign_label, shown)
+        dispatch._campaign_labels([job])
+        self.assertEqual(job.campaign_label, shown)
+
     def test_complete_cycle_hint_avoids_negative_sweep_and_directory_change_reopens_it(self):
         import directory_record_index as index
         directory = self.root / '.runtime/artifact-producer/v1/cycles'

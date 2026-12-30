@@ -2629,7 +2629,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # (a discussion that is a round of it stands in that box alone: `topic` on its request row, and no box of its own in the requests tab)
     from fleet.discussion_record import box as talk_box, with_talk
     talk, talk_paths = talk_box(harness, read_sid, time.time(), _topic_rounds(request_views, panel["discussions"]), seats)
-    watched[:0] = talk_paths        # (first: the host watches the first 64)
+    watched[:0] = talk_paths
     if talk and talk.get("rounds"):
         panel["discussions"] = [row for row in panel["discussions"] if row["id"] not in talk["rounds"]]
         panel["requests"] = [{**row, "topic": True} if row.get("discussion") in talk["rounds"] else row for row in panel["requests"]]

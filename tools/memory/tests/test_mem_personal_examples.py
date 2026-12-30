@@ -938,10 +938,10 @@ class PersonalExampleImmediateCliTest(LegacyExamplesFixture):
         for harness in ("claude", "codex", "opencode"):
             path = ROOT / "adapters" / harness / ("CLAUDE.md" if harness == "claude" else "AGENTS.md")
             text = path.read_text(encoding="utf-8")
-            self.assertIn("Only when the user explicitly asks to keep their case as an example", text, harness)
+            self.assertIn("only at their explicit request", text, harness)
             self.assertIn("`mem add durable personal-example`", text, harness)
             self.assertIn("literal data", text, harness)
-            self.assertIn("Use the current project unless that case was explicitly made global", text, harness)
+            self.assertIn("Use current project scope unless explicitly global for that case", text, harness)
 
     def test_personal_example_guidance_has_one_heading_per_document(self):
         readme = (ROOT / "tools/memory/README.md").read_text(encoding="utf-8")

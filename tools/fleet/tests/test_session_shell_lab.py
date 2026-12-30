@@ -89,10 +89,13 @@ run(async()=>{
  await counted('many records at once ride one redraw',()=>{for(let n=0;n<20;n++)fs.writeFileSync(input.fresh+n,'{}');},1);
  await counted('a folder the LAB does not watch',()=>{for(const file of input.unrelated)fs.writeFileSync(file,'{}');},0);
  close(c);
- // Seventy paths above it: the host's first 64 are those paths, as without the LAB.
+ // Seventy paths above it, in seven folders: every one is watched as without the LAB, and the LAB's targets too.
  const many=host(),alone=host();
- many.observeFiles(input.seventy.concat(input.lab));alone.observeFiles(input.seventy.slice(0,64));
- assert.equal(shape(many),shape(alone));close(many);close(alone);
+ many.observeFiles(input.seventy.concat(input.lab));alone.observeFiles(input.seventy);
+ const all=JSON.parse(shape(many)),seventy=JSON.parse(shape(alone));
+ assert.equal(seventy.reduce((n,[,targets])=>n+targets.length,0),70);
+ for(const [directory,targets] of seventy)assert.deepEqual(all.find(([d])=>d===directory)[1],targets,directory);
+ assert(all.some(([,targets])=>targets.includes(input.lab[1])),shape(many));close(many);close(alone);
  // Fewer above it: every path above stays, and the LAB's targets follow them.
  const few=host(),above=host();
  few.observeFiles(input.seventy.slice(0,60).concat(input.lab));above.observeFiles(input.seventy.slice(0,60));

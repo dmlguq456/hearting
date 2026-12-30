@@ -232,6 +232,24 @@ class TitlesHelperTest(_ConfigHomeMixin, unittest.TestCase):
         self.assertEqual(
             codex._latest_user_message_offset(path, chunk=len(user)), len(first))
 
+    def test_a_kept_user_boundary_follows_the_rollout_and_keeps_no_failed_read(self):
+        from unittest import mock
+        path = os.path.join(self._tmp.name, "kept.jsonl")
+        user = json.dumps({"type": "response_item",
+                           "payload": {"type": "message", "role": "user", "content": []}}).encode() + b"\n"
+        with open(path, "wb") as handle:
+            handle.write(user)
+        with mock.patch.object(codex, "_latest_user_message_offset", return_value=None):
+            self.assertIsNone(codex._kept_user_message_offset(path))        # a read that failed
+        self.assertEqual(codex._kept_user_message_offset(path), 0)          # is not what the next one says
+        with mock.patch.object(codex, "_latest_user_message_offset", side_effect=AssertionError("read again")):
+            self.assertEqual(codex._kept_user_message_offset(path), 0)
+        with open(path, "ab") as handle:
+            handle.write(user)
+        self.assertEqual(codex._kept_user_message_offset(path), len(user))
+        os.unlink(path)
+        self.assertIsNone(codex._kept_user_message_offset(path))
+
 
 class PriorityTest(_ConfigHomeMixin, unittest.TestCase):
 

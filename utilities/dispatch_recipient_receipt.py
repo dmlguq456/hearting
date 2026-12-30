@@ -108,7 +108,8 @@ def receipt_marker_for_identity(delivery_id: str, identity: dict) -> str:
 def _delivery_heads() -> tuple[str, ...]:
     """Openings only Hearting's own delivery text starts with, each with its separator:
     every shipped ``delivery_context`` block header and its overflow pointer, the
-    completion and gate envelopes, and a needs-attention notice's fixed first words."""
+    completion and gate envelopes, and the fixed first words of a needs-attention notice
+    and of a run notice's own first line."""
     import dispatch_session_sweep as sweep
     import dispatch_supervision
     import human_gate_receipt
@@ -121,8 +122,10 @@ def _delivery_heads() -> tuple[str, ...]:
                sweep._LEGACY_COMPLETION_DELIVERY_HEADER, sweep.OVERFLOW_HEADER,
                "AGENT_HARNESS_COMPLETION_V1", human_gate_receipt.NATIVE_HEAD)
     headers += sweep.delivery_header_forms()
-    return tuple(header + "\n" for header in headers) + notice_text.forms(
-        "notice.header.supervision_attention", dispatch_supervision.NEEDS_ATTENTION_HEAD)
+    return (tuple(header + "\n" for header in headers)
+            + notice_text.forms("notice.header.supervision_attention", dispatch_supervision.NEEDS_ATTENTION_HEAD)
+            + notice_text.forms("notice.headline.opening", "Hearting notice — ")
+            + notice_text.forms("notice.headline.batch_opening", "Hearting notices — "))
 
 
 def _bound_record(delivery_id: str, digest: str, storage_recipient: str, roots) -> dict | None:

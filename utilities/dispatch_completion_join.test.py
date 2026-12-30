@@ -5317,8 +5317,8 @@ class NextLegReceiptTest(unittest.TestCase):
         receipt_only = "Receipt received. The queue was consumed and ACKed."
         self.assertFalse(all(part in receipt_only for part in required))
         repo = Path(JOIN.__file__).resolve().parents[1]
-        contract = ("Close material work with the §0.5 contract: result in one or two sentences",
-                    "keep requested output", "A receipt, queue entry or ACK is not execution")
+        contract = ("For material work, follow §0.5. Give the result in one or two sentences.",
+                    "Keep requested output.", "A receipt, queue entry or ACK is not execution")
         for bootstrap in ("adapters/claude/CLAUDE.md", "adapters/codex/AGENTS.md", "adapters/opencode/AGENTS.md"):
             flat = " ".join((repo / bootstrap).read_text(encoding="utf-8").split())
             missing = [part for part in contract if part not in flat]

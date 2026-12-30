@@ -380,10 +380,15 @@ def children(pid: int) -> set[int] | None:
 
 
 def _linux_row(pid):
-    directory = Path("/proc") / str(pid)
+    directory = f"/proc/{pid}"
     try:
-        info = directory.stat()
-        fields = (directory / "stat").read_text().rsplit(")", 1)[1].split()
+        info = os.stat(directory)
+        fd = os.open(directory + "/stat", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            text = os.read(fd, 1 << 16).decode()
+        finally:
+            os.close(fd)
+        fields = text.rsplit(")", 1)[1].split()
         return {"pid": pid, "start": fields[19], "parent": int(fields[1]), "uid": info.st_uid,
                 "state": fields[0], "tty": int(fields[4]), "pgid": int(fields[2]),
                 "tpgid": int(fields[5])}

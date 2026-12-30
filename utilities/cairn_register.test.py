@@ -2141,7 +2141,7 @@ class EarlierRegistrationTests(CairnRegisterTests):
         self.set_modes('stored rejected-detail')
         done = self.show_page()
         own = self.block(done.stdout)
-        self.assertEqual([x for x in own if 'Cairn' in x], ['  Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)'])
+        self.assertEqual([x for x in own if 'the Cairn server' in x], ['  Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)'])
         self.assertEqual(self.blocks(done.stdout)[0][-2:], [
             '1 Cairn registration that was waiting from before:',
             f'  {self.page_name(other)} · v1 — refused: {self.DETAIL} Fix that page, then hand it over again to register '
@@ -2468,6 +2468,22 @@ class PersonLinesTests(CairnRegisterTests):
         said = '\n'.join(lines)
         for word in ('file://', 'http://', 'https://', '/', str(self.base), 'zz-folder', 'agent_delivery', 'Link', '링크'):
             self.assertNotIn(word, said)
+
+    def test_a_page_that_goes_as_a_document_is_told_which_kinds_there_are(self):
+        said = lambda done: '--kind' in '\n'.join(self.blocks(done.stdout)[0])  # noqa: E731
+        done = self.show_page()
+        self.assertTrue(said(done), done.stdout)
+        self.assertNotIn('--kind', '\n'.join(self.blocks(done.stdout)[1]))             # never among the person's lines
+        self.assertFalse(said(self.show_page()))                                       # the same version: settled
+        self.assertFalse(said(self.run_show('--status')))
+        (self.page_dir / 'index.html').write_text('<title>Page</title><p>second</p>')
+        self.assertFalse(said(self.show_page(None, '--kind', 'report')))
+        (self.page_dir / 'index.html').write_text('<title>Page</title><p>third</p>')
+        self.assertTrue(said(self.show_page(None, '--kind', 'other')))
+        folder = self.base / 'attached'
+        folder.mkdir()
+        (folder / 'table.csv').write_text('a,b\n1,2\n')
+        self.assertFalse(said(self.run_show(str(folder / 'table.csv'))))                # Cairn tells a file by itself
 
     def test_a_received_page_is_given_by_its_title_alone(self):
         for lang, lines in (('en', ('“{}” (v1) in Cairn artifacts, under ‘건넨 것’ (handed over)',

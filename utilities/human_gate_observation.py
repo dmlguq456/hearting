@@ -47,7 +47,10 @@ def _stamp(path):
     try:
         meta = os.lstat(path)
         return (meta.st_dev, meta.st_ino, meta.st_mtime_ns, meta.st_ctime_ns, meta.st_size)
-    except (OSError, TypeError, ValueError):
+    except (FileNotFoundError, NotADirectoryError, TypeError, ValueError):
+        return None
+    except OSError:
+        _note_unread()      # not known to be missing: the answer is the same, and it is not kept
         return None
 
 
@@ -194,6 +197,11 @@ def _generation_candidates(view):
     return result
 
 
+def _sidecar_read(stamp, outcome):
+    """Whether an outcome sidecar that is there (``stamp``) is in ``outcome``."""
+    return stamp is None or bool(outcome and outcome.get("present"))
+
+
 def _route_outcome(route_module, route_file, route_id, route_digest):
     """Reuse route and closure data while all three source stamps stay unchanged."""
     route_path = Path(route_file)
@@ -209,16 +217,32 @@ def _route_outcome(route_module, route_file, route_id, route_digest):
         _ROUTE_OUTCOME_CACHE.move_to_end(key)
         return cached[1], cached[2]
     route_record = route_module.load(route_file, route_digest, route_id)
-    outcome = route_module.load_outcome(route_file, route_id, route_digest) if route_record else None
     if route_record:
         finish_path = (Path(route_record.get("artifact_root", "")) / ".runtime" /
                        "inline-finish" / "v1" / str(route_id) / "finish.json")
-        stamps = (_stamp(route_path), _stamp(outcome_path), _stamp(finish_path))
+        stamps = (*stamps[:2], _stamp(finish_path))     # each before its file is read: a change during it is seen
+    outcome = route_module.load_outcome(route_file, route_id, route_digest) if route_record else None
+    if route_record is None or not _sidecar_read(stamps[1], outcome):
+        _ROUTE_OUTCOME_CACHE.pop(key, None)     # not read this once, or no record: asked for again
+        return route_record, outcome
     _ROUTE_OUTCOME_CACHE[key] = (stamps, route_record, outcome)
     _ROUTE_OUTCOME_CACHE.move_to_end(key)
     while len(_ROUTE_OUTCOME_CACHE) > _ROUTE_CACHE_LIMIT:
         _ROUTE_OUTCOME_CACHE.popitem(last=False)
     return route_record, outcome
+
+
+class _Unread(Exception):
+    """A file that is there gave no text this once."""
+
+
+def _note_unread():
+    """A read failed where a judgment is being made: neither it (``_compute_waits``) nor a panel's is kept."""
+    from runtime_observation import failed_read
+    failed_read()
+    sink = _WAIT_UNREAD.get()
+    if sink is not None:
+        sink.append(True)
 
 
 def _stable_read(path, cache=None):
@@ -230,9 +254,11 @@ def _stable_read(path, cache=None):
     try:
         value = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeError):
+        _note_unread()
         return None
     after = _stamp(path)
     if before != after:
+        _note_unread()
         return None
     return value
 
@@ -245,7 +271,7 @@ def _journal(ledger):
     def parse():
         raw = _stable_read(ledger.journal_path)
         if raw is None:
-            return []
+            raise _Unread
         entries = []
         for line in raw.splitlines():
             try:
@@ -255,7 +281,10 @@ def _journal(ledger):
             if isinstance(item, dict):
                 entries.append(item)
         return entries
-    return _cached(_JOURNAL_CACHE, key, parse, _JOURNAL_CACHE_LIMIT)
+    try:
+        return _cached(_JOURNAL_CACHE, key, parse, _JOURNAL_CACHE_LIMIT)
+    except _Unread:
+        return []
 
 
 def _json_file(path):
@@ -266,12 +295,15 @@ def _json_file(path):
     def parse():
         raw = _stable_read(path, _JSON_CACHE)
         if raw is None:
-            return None
+            raise _Unread
         try:
             return json.loads(raw)
         except (ValueError, TypeError):
             return None
-    return _cached(_OBSERVATION_CACHE, key, parse)
+    try:
+        return _cached(_OBSERVATION_CACHE, key, parse)
+    except _Unread:
+        return None
 
 
 def _record_epoch(value):
@@ -383,7 +415,10 @@ def _inside(path, root):
     try:
         resolved, base = Path(path).resolve(strict=True), Path(root).resolve(strict=True)
         return resolved.is_relative_to(base) and not Path(path).is_symlink()
-    except (OSError, ValueError):
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        _note_unread()
         return False
 
 
@@ -490,6 +525,7 @@ def pending_human_waits(route, *, jobs, outcome=None):
                    if row.get("route_id") == route["route_id"]
                    and row.get("route_hash") == route["route_hash"]]
     except (OSError, ValueError, TypeError, KeyError):
+        _note_unread()
         return []
     terminal = any(row.get("workflow_state") in {"CANCELLED", "COMPLETE", "FAILED_TERMINAL"}
                    for row in journal)
@@ -541,9 +577,10 @@ def pending_human_waits(route, *, jobs, outcome=None):
                         if (_valid_frame_answer(question_path, route, question_path.parent / "answers.native.json")
                                 or _valid_frame_answer(question_path, route, question_path.parent / "answers.json")):
                             continue
+                except FileNotFoundError:
+                    pass    # Missing answer evidence never clears a wait,
                 except (OSError, ValueError, TypeError):
-                    # Invalid/missing answer evidence never clears a wait.
-                    pass
+                    _note_unread()      # nor does an invalid one, or one that could not be read.
         gates.append({"gate_id": gate, "kind": "decision", "source": "hearting-ledger",
                       "waiting_since": waiting_since, "route_id": route["route_id"]})
     return gates
@@ -576,6 +613,7 @@ _WATCH_QUIET_SECONDS = 7 * 24 * 3600
 _TERMINAL_STATES = frozenset(("CANCELLED", "COMPLETE", "FAILED_TERMINAL"))
 _WAIT_READS = contextvars.ContextVar("human_gate_wait_reads", default=None)
 _WAIT_JUDGED = contextvars.ContextVar("human_gate_wait_judged", default=None)
+_WAIT_UNREAD = contextvars.ContextVar("human_gate_wait_unread", default=None)
 _METRICS["route_wait_recomputes"] = 0
 _METRICS["route_wait_reuses"] = 0
 
@@ -617,7 +655,7 @@ def _seen_route_paths(seen_routes, ledger_root=None):
 
 def _journal_file(route_key, ledger_root):
     """The workflow journal this pass's registry selects for the route (None without a ledger root)."""
-    return str(Path(ledger_root) / str(route_key[0]) / "journal.jsonl") if ledger_root is not None else None
+    return os.path.join(ledger_root, str(route_key[0]), "journal.jsonl") if ledger_root is not None else None
 
 
 def _kept_waits(route_key, path, ledger_root):
@@ -654,15 +692,31 @@ def _compute_waits(route_key, raw_record, route_record, outcome, path, ledger_ro
     journal_stamp = _stamp(journal) if journal is not None else None
     reads = []
     judged = {}
+    unread = []
     token, judged_token = _WAIT_READS.set(reads), _WAIT_JUDGED.set(judged)
+    unread_token = _WAIT_UNREAD.set(unread)
     try:
         waits = pending_human_waits(route_record, jobs=path, outcome=outcome)
+        if journal is not None:
+            # For ``_route_settled``, from the journal this judgment just read.
+            ends = _nothing_after_closure(_journal(SimpleNamespace(journal_path=Path(journal))), outcome)
+        if stamps[2] is not None and not (outcome or {}).get("finish_pending"):
+            # The loader leaves out a finish it could not read as if it were done.
+            try:
+                finish = json.loads(_stable_read(files[2]) or "null")
+            except ValueError:
+                finish = None
+            if not isinstance(finish, dict) or finish.get("state") != "finished":
+                _note_unread()
     finally:
+        _WAIT_UNREAD.reset(unread_token)
         _WAIT_JUDGED.reset(judged_token)
         _WAIT_READS.reset(token)
-    if journal is not None:
-        # For ``_route_settled``, from the journal this judgment just read.
-        ends = _nothing_after_closure(_journal(SimpleNamespace(journal_path=Path(journal))), outcome)
+    if unread or not _sidecar_read(stamps[1], outcome):
+        # What a failed read left out would stand until its file changes. The next pass reads again.
+        _WAIT_MEMO.pop(route_key, None)
+        _ROUTE_OUTCOME_CACHE.pop((str(Path(route_key[2]).absolute()), route_key[0], route_key[1]), None)
+    elif journal is not None:
         _WAIT_MEMO[route_key] = (str(path), files, stamps, journal, journal_stamp, tuple(reads),
                                  tuple(dict(wait) for wait in waits), judged.get("closed") is True,
                                  ends)
@@ -847,18 +901,19 @@ class _SkipSource(Exception):
     """A narrowed read does not observe this source."""
 
 
-def _parent_took_result(jobs, attempt, meta, parent):
+def _parent_took_result(jobs, attempt, meta, parent, *, read_context=None):
     """Whether the owner's parent holds its exact ACKed completion receipt (BLOCKED/FAIL too)."""
     try:
         from dispatch_completion_join import acknowledged_attempt_receipt
         return acknowledged_attempt_receipt(
-            jobs, attempt, recipient_sid=str(parent),
+            jobs, attempt, recipient_sid=str(parent), read_context=read_context,
             parent_completion_delivery=str(meta.get("parent_completion_delivery") or "")) is not None
     except Exception:  # noqa: BLE001 -- an unreadable delivery proves nothing; the wait stays
         return False
 
 
-def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None, only_id=None):
+def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None, only_id=None,
+                      read_context=None):
     """Project current and folded older answer waits without changing sources.
 
     ``only_id`` names one S2/S3 wait: the registry is read the same way, but
@@ -871,7 +926,8 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
     for this pass. No answer bodies are returned. Age only folds a wait
     (``human_wait_state.wait_fold``); a proven-ended owner with no successor folds
     it as ownerless. ``owner_liveness(harness, sid)`` defaults to the shared
-    session-end proof.
+    session-end proof. ``read_context`` (a ``PeerReadContext``) lets the caller's whole pass
+    judge every source by one lineage observation; without it each source makes its own.
     """
     from collections import defaultdict
     from time import time as _time
@@ -1012,7 +1068,8 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
             raise _SkipSource
         import human_wait_state
         # A registered question goes on with its seat once the session that asked it has ended.
-        for record, holder in human_wait_state.signals_with_holders(now=instant, health=health, liveness=liveness):
+        for record, holder in human_wait_state.signals_with_holders(now=instant, health=health, liveness=liveness,
+                                                                    read_context=read_context):
             add(_signal_wait(record, holder))
     except _SkipSource:
         pass
@@ -1020,6 +1077,7 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
         health.append({"source": "S4", "state": "unknown", "reason": type(exc).__name__})
 
     pass_paths, pass_read = set(), {}
+    pass_context = read_context
     for jobs in jobs_paths:
         path = Path(jobs)
         try:
@@ -1033,7 +1091,7 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
                 try:
                     from dispatch_seat_handover import effective_parent, effective_parent_harness
                     from peer_read_context import PeerReadContext
-                    read_context = PeerReadContext()
+                    read_context = pass_context if pass_context is not None else PeerReadContext()
                     # One observation of the lineage per pass: every wait below resolves its
                     # owner against the same one (a writer that lands meanwhile is seen by the
                     # next pass), instead of listing and stating every ledger once per wait.
@@ -1113,7 +1171,8 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
                         # A finished owner whose parent already took its result (the exact ACKed
                         # completion receipt) waits for no one: its parent decides what follows,
                         # as with a closed route (11-14). An unproven delivery keeps the wait.
-                        if lineage_read and parent and _parent_took_result(path, attempt, lineage_meta, parent):
+                        if lineage_read and parent and _parent_took_result(path, attempt, lineage_meta, parent,
+                                                                             read_context=read_context):
                             continue
                         deciding.add((route_id, route_digest, route_file))
                         add({"id": "S3:" + str(attempt), "source": "S3",
@@ -1227,7 +1286,9 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
                         health.append({"source": "S2", "route_id": route_id,
                                        "state": "unknown", "reason": type(exc).__name__})
                 if only_id is None:
-                    for stale in [key for key in _WAIT_MEMO if key not in seen_routes]:
+                    # Only what was judged from this registry: another one's routes are not seen here.
+                    for stale in [key for key, entry in _WAIT_MEMO.items()
+                                  if entry[0] == str(path) and key not in seen_routes]:
                         del _WAIT_MEMO[stale]
                     pass_read[str(path)] = tuple(sorted(_seen_route_paths(watched, ledger_root)))
                     pass_paths.update(pass_read[str(path)])

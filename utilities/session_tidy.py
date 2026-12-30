@@ -1261,10 +1261,10 @@ def _read_ledger_lines(seat: Seat, *, include_physical_relations: bool = True,
         physical_rows = parse(physical)
         if physical.exists():
             entries.usable = entries.usable and physical_rows.usable
-        seen = {json.dumps(row, ensure_ascii=False, sort_keys=True) for row in entries}
-        for row in physical_rows:
-            if row.get("event") not in {"handover", "succession", "steward-release"}:
-                continue
+        relations = [row for row in physical_rows
+                     if row.get("event") in {"handover", "succession", "steward-release"}]
+        seen = {json.dumps(row, ensure_ascii=False, sort_keys=True) for row in entries} if relations else ()
+        for row in relations:
             identity = json.dumps(row, ensure_ascii=False, sort_keys=True)
             if identity not in seen:
                 entries.append(row)
@@ -4963,8 +4963,10 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
         notice_block = ""
         if notices:
             t = _ui_translator()
-            notice_block = "\n".join(t("tidy.notice.result", text=n["text"]) for n in notices)
-            notice_block = _cut_bytes(notice_block, NOTICE_MAX_BYTES)[0]
+            came = [n["text"] for n in notices if str(n.get("id")).startswith("came:")]  # (`peer_servers.arrive`)
+            notice_block = "\n".join(t("tidy.notice.result", text=n["text"]) for n in notices
+                                     if not str(n.get("id")).startswith("came:"))
+            notice_block = "\n".join([*came[-1:], *filter(None, [_cut_bytes(notice_block, NOTICE_MAX_BYTES)[0]])])
             parts.append(notice_block)
         card_seat = seat
         project_fallback = seat.kind == "project" and not _native_session_key(harness, sid)

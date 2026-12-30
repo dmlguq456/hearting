@@ -1909,6 +1909,16 @@ def direction_rows(raw, routes, since, now):
     return _direction_entries(raw, routes, since, now)[:_DIRECTION_BOXES]
 
 
+def _settings_words():
+    """The names of the settings window's words (`gear_…`), all the catalog has: a list kept by hand left out the ones
+    added later, which then stood in English in a Korean window (12-30)."""
+    try:
+        from .config import _ui_catalog
+        return [key.rpartition(".")[2] for key in _ui_catalog()._messages() if key.startswith("fleet.session_panel.gear_")]
+    except Exception:  # noqa: BLE001 -- without a readable catalog the window has its own English for each
+        return []
+
+
 def presentation(values, view, harness, sid, columns, *, native_owned=(), display=None, now=None):
     """``now`` (the clock) lets a passed finished route's result leave the ROUTE box after its
     hour; a result that did not pass stands until the person closes it, and the session's human
@@ -1988,21 +1998,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     effort = _effort_text(values.get("effort"))
     model_line += [(" · " + (effort or "?"), _eff_key(values.get("effort"), False) if effort else "dim")]
     labels = {name: ui_text("fleet.session_panel." + name) for name in (
-        *("gear_" + key for key in (
-            "allocation allocation_exponent allocation_gate allocation_owner_pref allocation_policy "
-            "allocation_pref_weight allocation_share_claude allocation_share_codex allocation_share_opencode "
-            "allocation_strategy allocation_window allocation_worker_pref appearance attempts "
-            "back choose cols context_window effort empty find follow hours interval_hint keys loading "
-            "minutes model none panel people pick_hint placement "
-            "policy_absent policy_count policy_edit policy_hint policy_keys policy_result policy_summary "
-            "policy_title policy_translating preview preview_all preview_hide scenes_keys "
-            "profiles restore rows save save_failed "
-            "saved saving search_hint seconds steward_interval steward_max title tokens unread unsaved "
-            "window_group "
-            # 12-22: the settings window's harness connections (the words the command has too follow below).
-            "connect_adjust connect_login_first connection files_in_place harness_off in_terminal usage "
-            "why_absent why_files why_login why_unknown "
-        ).split()),
+        *_settings_words(),
         "settings", "settings_title", "checking", "work", "no_work", "routes",
         "results", "details", "back", "apply", "cancel", "defaults", "layout", "width",
         "narrow", "auxiliary", "height", "side", "bottom", "compact", "summary",

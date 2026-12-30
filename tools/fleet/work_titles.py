@@ -87,10 +87,10 @@ def subject_command(subject, command):
 _NO_RECORD = {}     # one object, so a member without a record is the same dependency every pass
 
 
-def cycle_title(root, record, read_json, *, validation_cache=None, campaign_members=None):
+def cycle_title(root, record, read_json, *, validation_cache=None, campaign_checks=None):
     """Read only this campaign's metadata; reuse canonical field validation.
 
-    ``campaign_members`` is one pass's dict: jobs of the same campaign share its cycle records.
+    ``campaign_checks`` is one pass's dict: jobs of the same campaign share one check of its cycles.
     """
     from .collectors import dispatch
     cid, camp = record.get('cycle_id'), record.get('campaign_id')
@@ -122,19 +122,18 @@ def cycle_title(root, record, read_json, *, validation_cache=None, campaign_memb
                     # Same member paths as producer/'cycles'/<key>.json, without a
                     # Path object per historical cycle on every detail pass.
                     cycles = os.path.join(str(producer), 'cycles')
-                    shared = campaign_members if campaign_members is not None else {}
-                    members = shared.get((cycles, camp))
-                    if members is None:
-                        members = shared[(cycles, camp)] = {
-                            key: read_json(os.path.join(cycles, key + '.json')) or _NO_RECORD
-                            for key in (doc.get('cycles') or {})
-                            if isinstance(key, str) and re.fullmatch(r'cyc_[0-9a-f]{32}', key)}
+                    shared = campaign_checks if campaign_checks is not None else {}
                     try:
-                        validate = artifact_meta._validate_meta_doc
-                        load = lambda: validate(doc, identity['artifact_root_id'], camp, members)
-                        foreign = (validation_cache.read(('meta', str(root), camp),
-                            (validate, doc, identity, *members.values()), load, artifact_meta.MetaError)
-                            if validation_cache is not None else load())
+                        if (cycles, camp) not in shared:
+                            members = {key: read_json(os.path.join(cycles, key + '.json')) or _NO_RECORD
+                                       for key in (doc.get('cycles') or {})
+                                       if isinstance(key, str) and re.fullmatch(r'cyc_[0-9a-f]{32}', key)}
+                            validate = artifact_meta._validate_meta_doc
+                            load = lambda: validate(doc, identity['artifact_root_id'], camp, members)
+                            shared[(cycles, camp)] = (validation_cache.read(('meta', str(root), camp),
+                                (validate, doc, identity, *members.values()), load, artifact_meta.MetaError)
+                                if validation_cache is not None else load())
+                        foreign = shared[(cycles, camp)]
                         if foreign is not None and not foreign:
                             cycle = doc.get('cycles', {}).get(cid, {})
                             campaign = doc.get('campaign', {})

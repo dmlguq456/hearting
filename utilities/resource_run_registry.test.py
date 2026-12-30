@@ -1051,6 +1051,42 @@ class ResourceRegistryTest(unittest.TestCase):
             self.assertIsNone(mismatched["experiment_observation"])
             self.assertIsNone(unrelated["experiment_observation"])
 
+    def test_an_end_its_exit_record_proves_is_told_with_that_exit_before_the_row_is_settled(self):
+        """cnn, 12-30: 42 of 64 ends reached the supervising window as `status=exited; exit=None`, to be looked at; 31 of
+        those runs had succeeded. The end was proved by the exit record, and what the record said was left unread."""
+        import resource_progress
+        import session_notice
+        for code, status, kind in ((0, "succeeded", session_notice.ROUTINE), (3, "failed", session_notice.ATTENTION),
+                                   (None, None, None)):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as td:
+                root, name = Path(td), f"exit-{code}"
+                sentinel = root / "run.exit"
+                if code is not None:
+                    sentinel.write_text(f"{code}\n")
+                (root / "artifact").mkdir()
+                row = {"run_id": name, "pid": 99999999, "starttime": "1", "command_hash": "c" * 64, "status": "running",
+                       "started_at": 100, "artifact_root": str(root / "artifact"), "sentinel": str(sentinel),
+                       "notify": {"harness": "claude", "id": "fixture-supervisor"}}
+                path = root / "resource-runs.json"
+                path.write_text(json.dumps({"schema_version": 1, "runs": {name: row}}))
+                sent = []
+                with mock.patch.object(registry, "classify_identity", return_value=("exited", None, "process-absent")), \
+                     mock.patch("session_notice.notify", side_effect=lambda *a, **k: sent.append(k) or {"state": "pending"}):
+                    view = registry.observe_run_if_due(name, row, path, now=154)
+                public = view["experiment_run_record"]
+                self.assertEqual(json.loads(path.read_text())["runs"][name], row, "a look at a run settles nothing")
+                if code is None:            # gone without a record: still no result
+                    self.assertEqual((public["status"], sent), ("unknown", []))
+                    continue
+                self.assertEqual((public["status"], public["exit_code"]), (status, code))
+                self.assertRegex(sent[0]["text"], rf"={status}; [^;=]+={code};")
+                receipt = {"schema_version": 1, "kind": "notice", "required_action": "read-notice",
+                           **{key: sent[0][key] for key in ("subject", "text", "key", "headline")}}
+                self.assertEqual(session_notice.classify(receipt), kind)
+                t = resource_progress._ui_translator()
+                self.assertEqual(receipt["headline"], t("resource.head.failed" if code else "resource.head.ok", name=name, code=code,
+                                                        duration=t("resource.head.seconds", seconds=54)))
+
     def test_explicit_observer_requires_exact_terminal_evidence_and_reuses_one_notice(self):
         import resource_progress
         import dispatch_pending_delivery

@@ -30,7 +30,7 @@ _UTILITIES = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..
 if os.path.normpath(_UTILITIES) not in map(os.path.normpath, sys.path):
     sys.path.insert(0, os.path.normpath(_UTILITIES))
 from claude_project_dir import encode_project_dir  # noqa: E402
-from claude_process_identity import tap_sids_by_pid  # noqa: E402
+from claude_process_identity import tap_claim_index, tap_sids_by_pid  # noqa: E402
 
 
 def _home():
@@ -585,7 +585,11 @@ def _apply_registry(sess, sj):
 
 def _tap_sids_by_pid(home, pid, proc_start):
     """Exact PID/start claims; modification time cannot choose a conversation."""
-    return tap_sids_by_pid(home, pid, proc_start)
+    if pid is None or not proc_start:
+        return set()
+    from ..pass_scope import cached
+    index = cached(("claude:tap-claims", os.fspath(home)), lambda: tap_claim_index(home))
+    return tap_sids_by_pid(home, pid, proc_start, index=index)
 
 
 def _tap_sid_by_pid(home, pid, proc_start):

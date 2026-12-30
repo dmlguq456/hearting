@@ -866,6 +866,63 @@ class HumanWaitStateTests(unittest.TestCase):
         self.assertEqual(value["items"], [])
         self.assertGreater(value["observed_at"], 0)
 
+    def test_one_pass_judges_every_source_by_one_look_at_the_lineage(self):
+        import dispatch_seat_handover
+        import human_gate_observation
+        asked = []
+
+        def read(*, jobs_paths, owner_liveness, read_context):
+            asked.append(read_context)
+            dispatch_seat_handover._pass_lineage_graph(read_context)
+            state.signals_with_holders(read_context=read_context)
+            return {"items": [], "complete": True, "health": []}
+        with mock.patch.object(human_gate_observation, "read_answer_waits", side_effect=read), \
+             mock.patch.object(dispatch_seat_handover, "_lineage_signature",
+                               wraps=dispatch_seat_handover._lineage_signature) as looks:
+            state._answer_waits([])
+            looks.reset_mock()                                  # (the first of all also builds the lineage)
+            state._answer_waits([])
+            first = looks.call_count
+            state._answer_waits([])
+        self.assertEqual(looks.call_count, 2 * first)           # the next pass looks again
+        with mock.patch.object(dispatch_seat_handover, "_lineage_signature",
+                               wraps=dispatch_seat_handover._lineage_signature) as alone:
+            dispatch_seat_handover._pass_lineage_graph(asked[0].__class__(one_lineage_look=True))
+        self.assertGreater(first, 0)
+        self.assertEqual(first, alone.call_count)               # and one look serves the whole pass
+        self.assertIsNot(asked[0], asked[1])
+
+    def test_the_heap_is_settled_without_keeping_a_cycle(self):
+        import gc
+        import weakref
+
+        class Node:
+            pass
+
+        def cycle():
+            node = Node()
+            node.self = node
+            return weakref.ref(node), node
+        self.addCleanup(gc.unfreeze)
+        with mock.patch.object(state, "_heap_passes", 0):
+            gone, node = cycle()
+            del node
+            kept, held = cycle()
+            state._settle_heap()
+            self.assertIsNone(gone())                           # what a pass left unreachable is collected
+            self.assertIsNotNone(kept())
+            del held                                            # unreachable only after it was set aside
+            state._settle_heap()
+            self.assertIsNotNone(kept())
+            for _ in range(state._WHOLE_HEAP_PASSES):
+                state._settle_heap()
+            self.assertIsNone(kept())                           # the look through everything finds it
+
+    def test_the_producer_gives_the_collector_back_when_it_ends(self):
+        import gc
+        self._idle_producer(display_returns=False)
+        self.assertTrue(gc.isenabled())
+
     def test_a_lineage_generation_change_mid_read_is_reobserved_once_in_place(self):
         # Another session's ledger lands during the observation: the pass fails with
         # lineage-observation-changed and, unretried, publishes no questions at all.
@@ -5351,6 +5408,65 @@ class WakeSourceTests(unittest.TestCase):
         self.assertLess(self.slept(append), 5.0)
         self.assertEqual(state._LAST_WAKE_REASON, "event")
 
+    def working(self, until=6.0):
+        """A worker that writes a line into its stream ten times a second; returns how to stop it."""
+        over = threading.Event()
+        def write():
+            began = time.monotonic()
+            while not over.wait(0.1) and time.monotonic() - began < until:
+                with self.stream.open("a", encoding="utf-8") as handle:
+                    handle.write("{}\n")
+        thread = threading.Thread(target=write, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (over.set(), thread.join()))
+
+    def rested(self, cause, stream_after):
+        generation, began = state._source_generation(), time.monotonic()
+        self.working()
+        timer = threading.Timer(0.5, cause)
+        timer.start()
+        state._sleep_until_registry_change(30.0, generation, 0.0, began + stream_after)
+        timer.join()
+        return time.monotonic() - began
+
+    def test_a_working_worker_alone_starts_the_next_pass_only_after_the_longer_rest(self):
+        self.arm(self.snapshot())
+        took = self.rested(lambda: None, 2.5)
+        self.assertGreaterEqual(took, 2.4)
+        self.assertLess(took, 3.5)
+        self.assertEqual(state._LAST_WAKE_REASON, "event")
+
+    def test_everything_else_ends_the_longer_rest_at_once(self):
+        process, start = self.sleeper()
+        def signal():
+            state.write_signal(state.signal_value("claude", "sid-wake", "seat-wake", "[답변 필요] 깨움?", sequence=1))
+        for name, cause in (("signal", signal), ("registry", lambda: self.registry.write_text("open\nmore\n")),
+                            ("state file", lambda: (self.interactions / "sid-s1.json").write_text("{}")),
+                            ("process", process.terminate)):
+            with self.subTest(name):
+                self.arm(self.snapshot(pid=process.pid, start=start))
+                self.assertLess(self.rested(cause, 5.5), 2.5)
+
+    def test_a_working_worker_does_not_hide_a_registry_on_a_network_mount(self):
+        import claude_process_identity as identity
+        real = identity.is_local_path
+        with mock.patch.object(identity, "is_local_path", side_effect=lambda path, **kw:
+                               os.path.abspath(str(path)) != str(self.registry.parent) and real(path, **kw)):
+            self.arm(self.snapshot())
+        self.assertIn(str(self.registry), state._WATCH_STAT)
+        self.assertLess(self.rested(lambda: self.registry.write_text("open\nmore\n"), 5.5), 3.0)
+        self.assertEqual(state._LAST_WAKE_REASON, "stat")
+
+    def test_a_stream_on_a_network_mount_rests_as_long(self):
+        import claude_process_identity as identity
+        remote, real = str(self.stream.parent), identity.is_local_path
+        with mock.patch.object(identity, "is_local_path", side_effect=lambda path, **kw:
+                               not str(path).startswith(remote) and real(path, **kw)):
+            self.arm(self.snapshot())
+        self.assertIn(str(self.stream), state._WATCH_STAT)
+        self.assertGreaterEqual(self.rested(lambda: None, 2.5), 2.4)
+        self.assertEqual(state._LAST_WAKE_REASON, "stat")
+
     def test_an_s4_signal_wakes_the_producer(self):
         self.arm(self.snapshot())
         def signal():
@@ -5511,8 +5627,8 @@ class WakeSourceTests(unittest.TestCase):
             passes.append(time.monotonic() - began)
             return original_refresh()
 
-        def sleep(wait, generation, ready_at):
-            return original_sleep(wait if delay is None else delay, generation, ready_at)
+        def sleep(wait, generation, *ready):
+            return original_sleep(wait if delay is None else delay, generation, *ready)
 
         def remember(snap=None):
             original_remember(snapshot if snapshot is not None else snap)

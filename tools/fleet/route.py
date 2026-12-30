@@ -526,11 +526,16 @@ def _outcome_path(route_file):
     return str(p.with_name(p.stem + ".outcome.json"))
 
 
+_UNREAD = object()   # a file that is there and could not be read this once: never kept for its generation
+
+
 def _load_outcome_uncached(path):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except OSError:
+        return _UNREAD
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     if not isinstance(data, dict):
         return None
@@ -591,7 +596,10 @@ def load_outcome(route_file, expect_id=None, expect_hash=None):
             outcome = cached[1]
         else:
             outcome = _load_outcome_uncached(path)
-            _OUTCOME_CACHE[path] = (key, outcome)
+            if outcome is _UNREAD:
+                outcome = None
+            else:
+                _OUTCOME_CACHE[path] = (key, outcome)
     finish_pending = None
     try:
         route_id, artifact_root, pending_route_id = _route_header(route_file)
@@ -697,7 +705,9 @@ def _load_uncached(abspath):
     try:
         with open(abspath, encoding="utf-8") as f:
             record = json.load(f)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except OSError:
+        return _UNREAD
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     if not isinstance(record, dict):
         return None
@@ -799,7 +809,10 @@ def load(path, expect_hash=None, expect_id=None):
     if cached is not None and cached[0] == key:
         record = cached[1]
     else:
-        record = _share_text(_load_uncached(abspath))
+        record = _load_uncached(abspath)
+        if record is _UNREAD:
+            return None
+        record = _share_text(record)
         _CACHE[abspath] = (key, record)
     if record is None:
         return None
