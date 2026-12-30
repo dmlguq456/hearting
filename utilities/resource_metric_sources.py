@@ -459,15 +459,28 @@ def _tensor_scalar(raw):
     return value
 
 
+_TAG_SPLIT = re.compile(r"(validation|valid|val|train|test)[/_](.+)|(.+)/(validation|valid|val|train|test)", re.I | re.S)
+
+
 def _tag_split(tag):
-    lowered = tag.lower()
-    for prefix in ("validation/", "validation_", "valid/", "valid_", "val/", "val_",
-                   "train/", "train_", "test/", "test_"):
-        if lowered.startswith(prefix):
-            return ("valid" if prefix.startswith(("validation", "valid", "val"))
-                    else "train" if prefix.startswith("train") else "test",
-                    tag[len(prefix):])
-    return "", tag
+    """`(split, name)` of a metric name that says its split first (`valid/loss`, `val_loss`) or last after a
+    slash (`Loss/valid`); `("", tag)` when it says none."""
+    found = _TAG_SPLIT.fullmatch(tag)
+    if not found:
+        return "", tag
+    word, name = (found[1], found[2]) if found[1] else (found[4], found[3])
+    return "valid" if word.lower().startswith("val") else word.lower(), name
+
+
+def split_row(row):
+    """The sample as one row per split when its record names none but its metric names do."""
+    if str(row.get("split") or "unknown") != "unknown":
+        return [row]
+    parts = {}
+    for tag, value in row["metrics"].items():
+        split, name = _tag_split(tag)
+        parts.setdefault(split or row.get("split"), {})[name] = value
+    return [{**row, "split": split, "metrics": metrics} for split, metrics in parts.items()]
 
 
 def _event_scalars(payload, path):
@@ -642,6 +655,7 @@ def read_sources(root: str | Path, *, cursor=None):
     warnings.extend(issues)
     event_samples, issues, event_paths, next_events_cursor = decode_tfevents(root, events_cursor)
     warnings.extend(issues)
+    jsonl = [part for row in jsonl for part in split_row(row)]
     sources = []
     if jsonl_paths:
         keys = sorted({key for row in jsonl for key in row["metrics"]})

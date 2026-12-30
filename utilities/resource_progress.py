@@ -898,8 +898,10 @@ def _observation_state_path(run, registry, row_key, *, create=True):
 def _merge_samples(previous, incoming, limit=4096):
     precedence = {"override": 0, "epoch-json-files": 1, "epochs-jsonl": 2, "tfevents": 3}
     by_key = {}
-    for row in [*(previous if isinstance(previous, list) else []),
-                *(incoming if isinstance(incoming, list) else [])]:
+    split_row = __import__("resource_metric_sources").split_row   # a sample kept from before it knew `Loss/valid`
+    kept = [part for row in (previous if isinstance(previous, list) else [])
+            if isinstance(row, dict) and isinstance(row.get("metrics"), dict) for part in split_row(row)]
+    for row in [*kept, *(incoming if isinstance(incoming, list) else [])]:
         if not isinstance(row, dict) or not isinstance(row.get("metrics"), dict):
             continue
         for name, value in row["metrics"].items():
@@ -987,7 +989,7 @@ def _admission_roots(run, registry, metric_root):
     return roots
 
 
-def _progress_signal(progress, samples, metric_root, run, decision_metric, now):
+def _progress_signal(progress, samples, metric_root, run, decision_metric, now, followed=None):
     """Choose one comparable counter or one exact metric stream.
 
     A valid value older than `PROGRESS_FRESH_SECONDS` is still the same stream's last value: it keeps
@@ -1087,7 +1089,9 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now):
     # step counts from unrelated metrics or validation splits.
     chosen = min(streams, key=lambda key:
         (0 if key[1].lower() in {"valid", "validation", "val"} else 1, key))
-    return streams[chosen]
+    # The stream this run is followed by stays while it is as far: another would start the comparison anew.
+    return next((stream for stream in streams.values() if stream["stream_id"] == followed
+                 and stream["completed"] >= streams[chosen]["completed"]), streams[chosen])
 
 
 def _step_seconds(value):
@@ -2316,9 +2320,9 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         plan = planned_seconds if planned_seconds is not None else _declared_plan(run)
         declared = run.get("observation") if isinstance(run.get("observation"), dict) else {}
         decision_metric = run.get("decision_metric", declared.get("decision_metric"))
-        progress_signal = _progress_signal(progress, samples, metric_root, run,
-                                           decision_metric, now)
         old_tracker = previous.get("progress_tracker")
+        progress_signal = _progress_signal(progress, samples, metric_root, run, decision_metric, now,
+                                           old_tracker.get("stream_id") if isinstance(old_tracker, dict) else None)
         progress_tracker, next_progress, tracker_result = _advance_progress_tracker(
             old_tracker, progress_signal, now, plan)
         # A progress source this observer was tracking can no longer be read: progress cannot be
