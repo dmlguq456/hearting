@@ -113,6 +113,18 @@ def original_work_request(text: str) -> str:
     return text or ""
 
 
+def request_subject(text: str) -> str:
+    """The original request's first line as a title: its heading marks and its label (``Intent:``) left out."""
+    for line in original_work_request(text).splitlines():
+        line = re.sub(r"^#{1,6}\s+", "", line.strip())
+        labelled = _HEADER.match(line)
+        if labelled and _label(labelled["label"]):
+            line = (labelled["value"] or "").replace("**", "").strip()
+        if line:
+            return line
+    return ""
+
+
 # How far into a prompt file the header may start: a title or the person's
 # words can precede it, but a label block buried in the body is not a header.
 _HEADER_SEARCH_LINES = 40
