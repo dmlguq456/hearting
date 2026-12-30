@@ -403,6 +403,21 @@ class ModelCatalogTests(unittest.TestCase):
             catalog = model_catalog.read_catalog("claude")
             self.assertEqual((catalog.state, catalog.models, catalog.source), ("unknown", (), None))
 
+    def test_a_file_the_runtime_keeps_beside_the_claude_list_is_never_read_as_the_list(self):
+        records = [("claude-opus-5-5", "opus", "main")]
+        listed = self._claude_cache("account-cc.json", self._claude_v2(
+            records, {"opus": {"default": "claude-opus-5-5"}}), mtime=100_000_000_000)
+        badges = self._claude_v2(records)
+        del badges["catalog"]["config"]["provider_alias_targets"]
+        for name, document in (("account-cc.badges.json", badges),
+                               ("account-cc.headless-failed.json", {"failedAt": 3, "failures": 1})):
+            with self.subTest(name):
+                self._claude_cache(name, document, mtime=200_000_000_000)
+                catalog = model_catalog.read_catalog("claude")
+                self.assertEqual((catalog.state, catalog.models, catalog.source),
+                                 ("available", ("opus", "claude-opus-5-5"), str(listed)))
+                (listed.parent / name).unlink()
+
     def test_claude_empty_catalog_is_empty_but_unrecognized_cache_keeps_profile_choices(self):
         empty_shapes = (self._claude_v2([]), {"models": []})
         unknown_shapes = (

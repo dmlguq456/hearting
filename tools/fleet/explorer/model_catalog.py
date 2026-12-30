@@ -270,8 +270,12 @@ def _candidates(harness):
                       os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude")
         # One cache per account; the names carry no order, so the most recently written
         # snapshot is the runtime's latest observation. An older one never stands in.
+        # Beside a list the runtime keeps companions, its name with one more word between dots:
+        # `….badges.json` (no aliases), `….headless-failed.json` (no models). None of them is the list.
         written = []
         for path in (config / "cache" / "model-catalog").glob("*.json"):
+            if "." in path.stem:
+                continue
             try:
                 written.append((-path.stat().st_mtime_ns, path.name, path))
             except OSError:
