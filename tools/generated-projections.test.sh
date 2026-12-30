@@ -342,7 +342,7 @@ has_entry_confirmation() {
 }
 has_first_report_reference() {
   case "$1" in
-    *'close material work with the §0.5 contract: result in one or two sentences'*) return 0 ;;
+    *'for material work, follow §0.5. give the result in one or two sentences'*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -380,7 +380,7 @@ for bootstrap in \
       ;;
   esac
   without_first_report=$(printf '%s' "$bootstrap_flat" | sed \
-    's/close material work with the §0\.5 contract: result in one or two sentences//g')
+    's/for material work, follow §0\.5\. give the result in one or two sentences//g')
   if has_first_report_reference "$without_first_report"; then
     echo "not ok - adapter check accepts a missing first-report reference in $bootstrap" >&2
     exit 1
@@ -403,19 +403,19 @@ for bootstrap in \
     esac
   done <<'BOOTSTRAP_PARITY_EOF'
 §5.11|OPERATIONS §5.11 same-turn commit/push policy
-a short check or lookup adds `--ephemeral`|unit-route delegation clause
+short checks or lookups add `--ephemeral`|unit-route delegation clause
 genuinely non-obvious, destructive or external-facing choices|what-to-ask clause (non-obvious, destructive, external)
 plain text is the fallback|question fallback clause
 `utilities/artifact-root.sh` resolves the artifact root|artifact root resolver (it prints the primary checkout's root in a linked worktree)
 depth, tests, safety, and validation on fallback|fallback preservation guarantee
 before committing|expose-change-before-committing clause
-person-named stages: `--shape team --capability <kind> --graph <stage,…>`|person-named stage shape clause
+person-named stages use `--shape team --capability <kind> --graph <stage,…>`|person-named stage shape clause
 `required_action` and `next_step` come first|a registered question comes before ending the turn
 are handles, not orders|resume/correction handle clause
-`bounded-wait`: run `parent_next_command` once|parent_next values where no next line is printed
+`bounded-wait`, run `parent_next_command` once|parent_next values where no next line is printed
 BOOTSTRAP_PARITY_EOF
 done
-grep -Fq 'CronCreate, ScheduleWakeup, Monitor, and backgrounded waits' "$ROOT/adapters/claude/CLAUDE.md" || {
+grep -Fq 'No CronCreate, ScheduleWakeup, Monitor, or backgrounded waits' "$ROOT/adapters/claude/CLAUDE.md" || {
   echo "not ok - the waiting rule no longer names Claude's own scheduling tools" >&2
   exit 1
 }

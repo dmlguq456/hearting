@@ -402,7 +402,7 @@ class WiringAndRulesTest(unittest.TestCase):
         self.assertIn("hearting run questions ask", workflow)
         self.assertIn("진행 / 수정 /\n중단", workflow)                         # the card keeps its three choices
         for name in ("adapters/claude/CLAUDE.md", "adapters/codex/AGENTS.md", "adapters/opencode/AGENTS.md"):
-            self.assertIn("진행(권장) /\n  수정 / 중단", (ROOT / name).read_text(encoding="utf-8"), name)
+            self.assertIn("진행(권장) / 수정 / 중단", (ROOT / name).read_text(encoding="utf-8"), name)
 
 
 if __name__ == "__main__":
