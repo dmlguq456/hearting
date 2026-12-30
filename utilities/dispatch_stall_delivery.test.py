@@ -487,6 +487,54 @@ class StallDeliveryLoopTest(unittest.TestCase):
             self.assertEqual(handover.effective_parent(owner, self.jobs), "next-session")
             self.assertEqual(pending.read(self.jobs.parent, self.parent, record["delivery_id"])["state"], "pending")
 
+    def test_an_ended_stall_is_closed_when_the_carrier_that_held_it_is_gone(self):
+        # 12-30: six such notices, the oldest two months old, kept the claim of a runner from
+        # before a reboot; every pass judged them again and was refused the claim to close them.
+        metadata, _carrier, record, duty = self._materialize_stall("claude")
+        store = peer_obligations.ObligationStore(self.jobs.parent)
+        path = pending.record_path(self.jobs.parent, self.parent, record["delivery_id"])
+        running = dispatch_contract.AttemptExecutionObservation("active", "runtime-command-live")
+        with mock.patch.dict(os.environ, {"AGENT_PEER_LEDGER_ROOT": str(self.root / "peer-state"),
+                                          "XDG_STATE_HOME": str(self.root / "xdg-state")}), \
+             mock.patch.object(dispatch_contract, "attempt_execution_observation", return_value=running), \
+             mock.patch.object(supervision, "_attempt_human_wait", return_value=False):
+            supervision.update_attempt_stall_observation(
+                self.jobs, self.attempt, now=200.0, row=("open", metadata), worktree=str(self.root))
+            pending.claim(self.jobs.parent, self.parent, record["delivery_id"], claim_owner="another-carrier",
+                          lease_seconds=300)
+            with self.assertRaises(pending.PendingDeliveryError):
+                peer_steward._resume_registered_obligation(duty, store)
+            held = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual((held["state"], held["claim_owner"]), ("claimed", "another-carrier"))
+            # The claim times of an earlier boot lie ahead of this one's clock.
+            ahead = time.monotonic_ns() + 30 * 86400 * 10**9
+            path.write_text(json.dumps({**held, "claimed_at_ns": ahead, "claim_deadline_ns": ahead + 1}),
+                            encoding="utf-8")
+            peer_steward._resume_registered_obligation(duty, store)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["state"], "rejected")
+        self.assertEqual(store.get(duty["id"])["state"], "complete")
+
+    def test_one_pass_walks_the_process_table_once_for_all_its_stall_notices(self):
+        import dispatch_contract_process as processes
+        from peer_read_context import PeerReadContext
+        _metadata, _carrier, _record, duty = self._materialize_stall("claude")
+        store = peer_obligations.ObligationStore(self.jobs.parent)
+        census = {"result": {"agents": []}}
+        with mock.patch.dict(os.environ, {"AGENT_PEER_LEDGER_ROOT": str(self.root / "peer-state"),
+                                          "XDG_STATE_HOME": str(self.root / "xdg-state")}), \
+             mock.patch.object(supervision, "_attempt_human_wait", return_value=False), \
+             mock.patch.object(peer_steward.subprocess, "run",
+                return_value=SimpleNamespace(stdout=json.dumps(census), returncode=0)), \
+             mock.patch.object(processes, "scan_process_table", wraps=processes.scan_process_table) as walk:
+            context = PeerReadContext(registry_append_only=True)
+            for _notice in range(3):
+                peer_steward._resume_registered_obligation(store.get(duty["id"]), store, read_context=context)
+            self.assertEqual(walk.call_count, 1)
+            peer_steward._resume_registered_obligation(
+                store.get(duty["id"]), store, read_context=PeerReadContext(registry_append_only=True))
+            self.assertEqual(walk.call_count, 2, "the next pass looks again")
+        self.assertEqual(store.get(duty["id"])["state"], "pending")
+
     def test_recovery_after_claim_is_rechecked_before_any_parent_send(self):
         import dispatch_pending_delivery as queue
         metadata, _carrier, record, duty = self._materialize_stall("codex")

@@ -2734,7 +2734,10 @@ def completion_recipient(meta: dict, jobs=None, *, status="done", holder=None, r
         if record is not None and not _still_news(record):
             return sid, harness
     one = seat_supervisor(sid, harness, read_context=read_context, fresh=fresh)
-    return one if one[0] else (sid, harness)
+    if not one[0]:
+        return sid, harness
+    import session_move
+    return (sid, harness) if session_move.left(harness, sid) else one   # its window went on to another server
 
 
 def _handed_supervisor(record: dict, holder: tuple, jobs, meta: Optional[dict] = None, *,

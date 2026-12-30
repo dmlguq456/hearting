@@ -3017,9 +3017,9 @@ def retire_waits_on(duty_id):
     return window_waits_on((duty.get("intent") or {}).get("identity") or {}, _retire_booked_foreground(duty))
 
 
-def window_waits_on(identity, booked=None, blockers=None):
+def window_waits_on(identity, booked=None, blockers=None, stays=None):
     """What a retire of the window ``identity`` names would wait on now (``""``: nothing); it books nothing.
-    ``blockers`` (a list) takes the ``(attempt, route, why)`` of its open work."""
+    ``blockers`` (a list) takes the ``(attempt, route, why)`` of its open work; ``stays`` is ``_pane_readiness``'s."""
     global _HERDR_SESSION
     old_server, server = _HERDR_SESSION, identity.get("server") or "default"
     _HERDR_SESSION = None if server == "default" else server
@@ -3032,7 +3032,7 @@ def window_waits_on(identity, booked=None, blockers=None):
             return "target-identity-changed"
         readiness = _pane_readiness(identity["pane"], state, expected_harness=identity["harness"],
                                     expected_pane=identity["pane"], expected_sid=ident["session_id"],
-                                    purpose="retire", unselected_seat=booked)
+                                    purpose="retire", unselected_seat=booked, stays=stays)
         if readiness.state != "ready":
             if blockers is not None:
                 blockers.extend(readiness.blockers)
@@ -3042,6 +3042,16 @@ def window_waits_on(identity, booked=None, blockers=None):
                 _retire_screen_reason(identity["pane"], identity["harness"], _retire_seat(foreground)))
     finally:
         _HERDR_SESSION = old_server
+
+
+def _window_moves(harness, sid):
+    """Whether this conversation goes on on another server (``session_move.left``), so that its registered work here
+    neither holds its window nor loses the session to tell. What cannot be read moves nothing."""
+    try:
+        import session_move
+        return session_move.left(harness, sid)
+    except (ImportError, OSError, ValueError):
+        return False
 
 
 def _retire_followup_successor_pane(duty):
@@ -3710,13 +3720,15 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
                          expected_phases={"waiting"}, skip_unchanged=True,
                          observation={"phase": "waiting", "reason": reason or "target-identity-changed"})
             return
-        # The same booked pane and seat as the command reads (see cmd_retire).
+        # The same booked pane and seat, and the same work that may stay, as the command reads (see cmd_retire).
+        moves = _window_moves(ident["harness"], observed["session_id"])
         readiness = _pane_readiness(ident["pane"], state,
                                     expected_harness=ident["harness"],
                                     expected_sid=observed["session_id"],
                                     purpose="retire",
                                     read_context=read_context,
-                                    unselected_seat=_retire_booked_foreground(duty))
+                                    unselected_seat=_retire_booked_foreground(duty),
+                                    stays=[] if moves else None)
         if readiness.state != "ready":
             store.update(duty["id"], state="unknown" if readiness.state == "unknown" else "pending",
                          expected_phases={"waiting"}, skip_unchanged=True,
@@ -3949,10 +3961,12 @@ def cmd_retire(args):
         return finish(reason or f"agent-{retire_state}-{state_source}", pending=True)
     # From here the booked pane and its booked attachment are read as themselves: a
     # target's name finds no shell seat, and the framed pane would read as an empty box.
+    stays = [] if _window_moves(harness, ident["session_id"]) else None
+
     def retire_readiness():
         return _pane_readiness(pane, state, expected_harness=harness, expected_pane=pane,
                                expected_sid=ident["session_id"], purpose="retire",
-                               unselected_seat=booked_foreground)
+                               unselected_seat=booked_foreground, stays=stays)
 
     readiness = retire_readiness()
     if readiness.state != "ready":
@@ -3996,6 +4010,11 @@ def cmd_retire(args):
                           pending=True, blockers=readiness.blockers)
         if wait := _handoff_retire_deferral(duty):
             return finish(_retire_send_stopped(store, duty_id, wait, sent), pending=True)
+        for work in stays or ():  # the runner tells the session of its end from now on
+            if (work.told and not peer_obligations.retain_registered_completion(
+                    _watch_selected_jobs_path(), work.answers, ident["session_id"])
+                    and (work.process != "quiescent" or work.delivery)):
+                return finish(_retire_send_stopped(store, duty_id, "registered-delivery-unknown", sent), pending=True)
         sent, stop, unknown = _send_retire_keys(store, duty, pane, harness, identity, seat, seen.get("epoch"))
         if stop == "retire-duty-changed":
             return finish(stop, pending=True)
@@ -4169,6 +4188,9 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
     the window is ambiguous the dialog is closed with a typed 3 (Stay) and
     the reason is returned; the pane is left usable, never stuck open. No
     keys go out unless the live selection UI is certain.
+
+    A window that only goes on on another server keeps what runs in it: there
+    the answer is 3, and the request ends with it.
     """
     lines = _read_screen(target)
     tasks = _retire_background_dialog_lines(lines)
@@ -4190,6 +4212,26 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
     current_tasks, screen_block = observed_dialog()
     if current_tasks is None:
         return finish(screen_block or "agent-still-running", pending=True)
+
+    def stay():
+        """Close the dialog with 3 (Stay); the reason why it could not, or ``""``."""
+        try:
+            _dialog_send(pane, "send-text", "3")
+            tasks, block = observed_dialog()
+            if tasks is None:
+                return block or "agent-still-running"
+            _dialog_send(pane, "send-keys", "enter")
+        except (OSError, subprocess.SubprocessError):
+            return "agent-still-running"
+        return ""
+
+    declined = "retire-declined-background-work" + (stopped or "")
+    if duty and _window_moves(harness, ident.get("session_id")):
+        if block := stay():
+            return finish(block, pending=True)
+        store.update(duty["id"], state="cancelled", cleanup="complete", expected_phases={"exit-requested"},
+                     observation={"phase": "cancelled", "reason": declined})
+        return finish(declined)
     try:
         lock = _retire_source_lock(duty["intent"]["identity"], wait=0) if duty else contextlib.nullcontext()
         with lock:
@@ -4228,15 +4270,7 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
     current_tasks, screen_block = observed_dialog()
     if current_tasks is None:
         return finish(screen_block or "agent-still-running", pending=True)
-    try:
-        _dialog_send(pane, "send-text", "3")
-        current_tasks, screen_block = observed_dialog()
-        if current_tasks is None:
-            return finish(screen_block or "agent-still-running", pending=True)
-        _dialog_send(pane, "send-keys", "enter")
-    except (OSError, subprocess.SubprocessError):
-        return finish("agent-still-running", pending=True)
-    return finish("retire-declined-background-work" + (stopped or ""), pending=True)
+    return finish(stay() or declined, pending=True)
 _WATCH_WAKE_FD = None
 
 
@@ -6391,7 +6425,7 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
                     purpose="completion", target_observation=None, pane_info=None,
                     native_session_id=None, registry_append_only=False, read_context=None,
                     server=None, authority_out=None, selected_authority=None,
-                    unselected_seat=None):
+                    unselected_seat=None, stays=None):
     """Use the shared projection with exact native identity and registered bindings.
 
     Before a harness's first input herdr reports no session, and for a Codex TUI
@@ -6404,7 +6438,11 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
     ``unselected_seat`` is a retire's booked foreground when it booked an unselected
     seat (:func:`_unselected_seat`). Re-read now, that same seat in the same shell
     birth still has had no turn, so its ``unknown`` is no turn here too; a selected
-    seat's ``unknown`` and the bound-work checks stay as they are."""
+    seat's ``unknown`` and the bound-work checks stay as they are.
+
+    ``stays`` (a list), for a window that goes on on another server: it takes the bound
+    work that goes on here without the window (``peer_obligations.without_window``),
+    and that work holds the window no more."""
     try:
         if authority_out is not None:
             authority_out.update(rows=[], handover_keys=[])
@@ -6493,6 +6531,8 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
                     expected_handover_keys=(selected_authority.get("handover_keys")
                                             if isinstance(selected_authority, dict)
                                             else None))
+            if stays is not None:
+                bound, stays[:] = peer_obligations.without_window(bound)
         return peer_obligations.pane_readiness(
             server=server or _HERDR_SESSION or "default", pane=pane or "",
             harness=harness or "", session_id="" if unbound else sid or "", pid_birth=birth,
@@ -7630,8 +7670,13 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             store.update(duty["id"], state="complete", delivery=record["state"], cleanup="complete")
             return
         from dispatch_supervision import notice_is_current
-        if not notice_is_current(record):
+        # A stalled attempt's processes are looked for in the whole process table, twice a notice.
+        with read_context.process_scan() if read_context is not None else contextlib.nullcontext():
+            current = notice_is_current(record)
+        if not current:
             owner = "retained-rewake:" + duty["id"]
+            if record["state"] != "pending":  # a carrier that died with it, before a reboot too
+                pending.reclaim(jobs.parent, storage_recipient, notice_id, now_ns=time.monotonic_ns())
             claimed = pending.claim(jobs.parent, storage_recipient, notice_id,
                 claim_owner=owner, lease_seconds=30, require_generation_proof=False, jobs=jobs)
             keep_claim(jobs.parent, storage_recipient, notice_id, claimed, owner, jobs=jobs)
@@ -7724,6 +7769,9 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         # native process); positive death is still proven by the expiry rule below.
         presence = peer_address.presence(recipient_harness, recipient_sid,
                                          sessions=_pass_native_sessions(read_context))
+        if (presence == "absent" and _window_moves(recipient_harness, recipient_sid)
+                and not (record and peer_obligations.undeliverable_due(pending.made_at(record)))):
+            return  # Its window went on to another server, where the notice process brings this (_follow_moved_windows).
         if presence != "present":
             fresh = fresh_recipient_row()
             if fresh is None:
@@ -9933,6 +9981,90 @@ def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
         stop_event.wait(1.0 if duties else 2.0)
 
 
+def _follow_moved_windows(store, read_context):
+    """Send what registered work of this server has for a window that went on to another one (``session_move.left``):
+    the end of a job, or what a job that still runs asks. Only the notice process does, so no settlement holds it up,
+    and a child makes the call (``peer_servers.follow_window``), so no other notice waits for that server."""
+    left = {}
+    for duty in store.list(kinds={"registered-batch"}, fast_active_only=True):
+        sid = ((duty.get("intent") or {}).get("identity") or {}).get("session_id") or ""
+        if sid not in left:
+            left[sid] = any(_window_moves(harness, sid) for harness in ("claude", "codex"))
+        if not left[sid]:
+            continue
+        try:
+            _follow_moved_window(duty, store, read_context)
+        except Exception as exc:  # noqa: BLE001 - the next round looks again
+            with contextlib.suppress(Exception):
+                store.update(duty["id"], observer_error="observer-unavailable:" + type(exc).__name__)
+
+
+def _follow_moved_window(duty, store, read_context):
+    """One job, one text at a time. Its first words stay on the duty until it is received, so that a try whose answer
+    got lost is followed by the same message, whatever has changed in the language or the report since."""
+    import dispatch_pending_delivery as pending
+    import peer_address
+    import peer_servers
+    from dispatch_completion_join import current_attempt_row
+    from dispatch_notice_state import keep_claim
+    from dispatch_recipient_receipt import claimed_send_current, release_unsubmitted_claim
+    from dispatch_seat_handover import completion_recipient
+    from dispatch_session_sweep import (
+        IDENTITY_KEY, STORAGE_KEY, addressed_records, is_completion_record, is_human_gate_record, moved_delivery_text)
+    from dispatch_supervision import CONTINUED_KEY, continue_for_parent
+    from harness_capabilities import parent_completion
+
+    intent = duty["intent"]
+    identity, notice_id = intent["identity"], intent.get("notice_delivery_id")
+    jobs, attempt = Path(identity["jobs"]), identity["attempt_id"]
+    root = jobs.parent
+    row = current_attempt_row(jobs, attempt, read_context=read_context)
+    if row is None or row.status not in {"open", "running", "done"}:
+        return
+    sid, harness = completion_recipient(row.metadata, jobs, status="" if notice_id else row.status,
+                                        read_context=read_context)
+    harness = harness or identity["harness"]
+    if not _window_moves(harness, sid) or peer_address.presence(harness, sid) != "absent":
+        return
+    storage = row.metadata.get("parent_sid", "")
+    if notice_id:
+        record = pending.read(root, storage, notice_id)
+    else:  # what this session would take at its next prompt, were it still here: a question first, then the end
+        records = [one for one in addressed_records(root, parent_completion(harness)["carrier"], sid)[0]
+                   if attempt in (one.get("attempt_ids") or []) and (one.get("receipt") or {}).get("kind") != "notice"
+                   # (a Codex window's own courier says so as it stops with the window, which only moved)
+                   and (one.get("receipt") or {}).get("reason") != "parent-session-ended"]
+        record = min(records, key=lambda one: (not is_human_gate_record(one), not is_completion_record(one)), default=None)
+    if (record is None or record["state"] not in pending.OPEN_STATES
+            or peer_obligations.undeliverable_due(pending.made_at(record))):
+        return  # (the runner's main thread makes a missing record, and ends what is over)
+    storage, delivery_id = record.get(STORAGE_KEY) or storage, record["delivery_id"]
+    owner = "follows-window:" + duty["id"]
+    try:
+        if record["state"] != "pending":
+            pending.reclaim(root, storage, delivery_id, now_ns=time.monotonic_ns())
+        claimed = pending.claim(root, storage, delivery_id, claim_owner=owner,
+                                lease_seconds=peer_servers.FOLLOW_SECONDS)
+    except pending.PendingDeliveryError:
+        return  # a call is on its way, or it is another carrier's
+    claimed[IDENTITY_KEY] = pending.received_ack_identity(claimed, storage, delivery_id)
+    if not keep_claim(root, storage, delivery_id, claimed, owner, jobs=jobs):
+        return
+    if not claimed_send_current(root, storage, claimed, owner, harness, sid, jobs=jobs):
+        release_unsubmitted_claim(root, storage, claimed, owner, sid)
+        return
+    texts = (duty.get("observation") or {}).get("follows") or {}
+    if delivery_id not in texts:
+        if continued := continue_for_parent(claimed, session_id=sid, recipient_kind=intent["carrier"]):
+            claimed[CONTINUED_KEY] = continued
+        texts = {one: text for one, text in texts.items()
+                 if (pending.read(root, storage, one) or {}).get("state") in pending.OPEN_STATES}
+        texts[delivery_id] = moved_delivery_text(root, {**claimed, STORAGE_KEY: storage}, peer_servers.own_name())
+    store.update(duty["id"], skip_unchanged=True, observation={
+        "reason": "recipient-on-another-server", "session_id": sid, "follows": texts})
+    peer_servers.follow_window(peer_message, (harness, sid), texts[delivery_id], root, storage, claimed[IDENTITY_KEY])
+
+
 def _notice_round(store, selection, tried=None):
     """Try the open notices once; the ids it tried, and the notices still open after it.
 
@@ -9962,6 +10094,8 @@ def _notice_round(store, selection, tried=None):
     if recipients := selection.get("recipients"):
         selection["recipients"] = {duty["id"]: recipients[duty["id"]] for duty in still_open
                                    if duty["id"] in recipients}
+    if tried is None:
+        _follow_moved_windows(store, PeerReadContext(registry_append_only=True))
     return trying, still_open
 
 

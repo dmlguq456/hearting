@@ -720,36 +720,63 @@ def _latest_turn_status(path: Path, thread_id: str, *, timeout: float,
     return status if isinstance(status, str) else None
 
 
+def _turns_page(path: Path, thread_id: str, cursor: str | None, view: str, limit: int, *, timeout: float,
+                session: DeliverySession | None = None) -> tuple[list[Any], str | None]:
+    """``(turns, the next page's cursor)``, newest first."""
+    params: dict[str, Any] = {"threadId": thread_id, "limit": limit, "sortDirection": "desc", "itemsView": view}
+    if cursor:
+        params["cursor"] = cursor
+    response = _rpc(path, "thread/turns/list", params, timeout=timeout, **_session_kwargs(session))
+    turns = response.get("data")
+    if not isinstance(turns, list):
+        raise QueueDeliveryError("queue-turns-response-invalid")
+    return turns, response.get("nextCursor")
+
+
+def _turn_items(path: Path, thread_id: str, turn_id: str, cursor: str | None, index: int, *, timeout: float,
+                session: DeliverySession | None = None) -> list[Any] | None:
+    """The items of the turn at ``index`` of the page that begins at ``cursor``; None when they fit no message."""
+    if index:
+        _, cursor = _turns_page(path, thread_id, cursor, "notLoaded", index, timeout=timeout, session=session)
+    try:
+        turns, _ = _turns_page(path, thread_id, cursor, "full", 1, timeout=timeout, session=session)
+    except QueueDeliveryError as exc:
+        if exc.reason != "queue-websocket-message-oversized":
+            raise
+        return None
+    if not turns or not isinstance(turns[0], dict) or turns[0].get("id") != turn_id:
+        raise QueueDeliveryError("queue-turn-history-changed")
+    return turns[0].get("items")
+
+
 def read_exact_turn(path: Path, thread_id: str, turn_id: str, *, timeout: float = 5.0,
                     session: DeliverySession | None = None) -> dict[str, Any] | None:
-    """Read one exact native turn from the thread history; never use message IDs."""
+    """Read one exact native turn from the thread history; never use message IDs.
+
+    Its ``items`` are read only when it was interrupted: what it was asked is needed to go on with it.
+    What all turns of a long conversation hold does not fit one message."""
     if not isinstance(thread_id, str) or not thread_id or not isinstance(turn_id, str) or not turn_id:
         raise QueueDeliveryError("queue-turn-identity-invalid")
     cursor = None
     matches = []
     for _ in range(MAX_QUEUE_PAGES):
-        params: dict[str, Any] = {"threadId": thread_id, "limit": MAX_PAGE_SIZE,
-                                  "sortDirection": "desc", "itemsView": "full"}
-        if cursor:
-            params["cursor"] = cursor
-        response = _rpc(path, "thread/turns/list", params, timeout=timeout,
-                        **_session_kwargs(session))
-        turns = response.get("data")
-        if not isinstance(turns, list):
-            raise QueueDeliveryError("queue-turns-response-invalid")
-        matches.extend(turn for turn in turns if isinstance(turn, dict)
-                       and turn.get("id") == turn_id)
+        turns, following = _turns_page(path, thread_id, cursor, "notLoaded", MAX_PAGE_SIZE,
+                                       timeout=timeout, session=session)
+        matches.extend((turn, cursor, index) for index, turn in enumerate(turns)
+                       if isinstance(turn, dict) and turn.get("id") == turn_id)
         if len(matches) > 1:
             raise QueueDeliveryError("queue-turn-identity-conflict")
-        cursor = response.get("nextCursor")
+        cursor = following
         if not cursor:
             if not matches:
                 return None
-            status = matches[0].get("status")
+            turn, page, index = matches[0]
+            status = turn.get("status")
             if not isinstance(status, str) or not status:
                 raise QueueDeliveryError("queue-turn-status-unavailable")
-            return {"id": turn_id, "status": status,
-                    "items": matches[0].get("items")}
+            items = (_turn_items(path, thread_id, turn_id, page, index, timeout=timeout, session=session)
+                     if status == "interrupted" else None)
+            return {"id": turn_id, "status": status, "items": items}
     raise QueueDeliveryError("queue-turn-history-page-limit-exceeded")
 
 
@@ -757,7 +784,9 @@ def find_turn_by_client_message_id(
     path: Path, thread_id: str, client_message_id: str, *, timeout: float = 5.0,
     strict_history: bool = False, session: DeliverySession | None = None,
 ) -> dict[str, Any] | None:
-    """Find the turn that consumed an exact queued client message id."""
+    """Find the turn that consumed an exact queued client message id.
+
+    A queued message opens its own turn, and the summary view keeps a turn's first message."""
     if strict_history:
         observation = _observe_peer_message(path, thread_id, client_message_id,
                                             timeout=timeout)
@@ -766,17 +795,8 @@ def find_turn_by_client_message_id(
         return observation.turn if observation.status == "matched" else None
     cursor = None
     for _ in range(MAX_QUEUE_PAGES):
-        params: dict[str, Any] = {
-            "threadId": thread_id, "limit": MAX_PAGE_SIZE,
-            "sortDirection": "desc", "itemsView": "full",
-        }
-        if cursor:
-            params["cursor"] = cursor
-        response = _rpc(path, "thread/turns/list", params, timeout=timeout,
-                        **_session_kwargs(session))
-        turns = response.get("data")
-        if not isinstance(turns, list):
-            raise QueueDeliveryError("queue-turns-response-invalid")
+        turns, cursor = _turns_page(path, thread_id, cursor, "summary", MAX_PAGE_SIZE,
+                                    timeout=timeout, session=session)
         for turn in turns:
             items = turn.get("items") if isinstance(turn, dict) else None
             if isinstance(items, list) and any(
@@ -784,7 +804,6 @@ def find_turn_by_client_message_id(
                 for item in items
             ):
                 return turn
-        cursor = response.get("nextCursor")
         if not cursor:
             return None
     # Completion delivery keeps its existing bounded at-least-once behavior.

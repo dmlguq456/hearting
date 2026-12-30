@@ -161,6 +161,8 @@ elif argv[2] == "start":
     print("started=true agent=%s" % kind + (" ready=false reason=native-trust-wait" if world.get("asks") else ""))
 elif argv[2] == "retire":                         # (here alone: the driver sends the real command's calls to it)
     pane = next(one for one in world["panes"] if one["pane_id"] == argv[3])
+    if world.get("declines"):
+        print("retired=false reason=retire-declined-background-work stopped-background=" + json.dumps(world["declines"]) + " agent=claude"); sys.exit()
     if world.get("stubborn"):
         print("retired=false reason=agent-working pending=true request_id=retire-test"); sys.exit()
     for path in names(pane["sid"]):
@@ -174,7 +176,7 @@ elif argv[2] == "retire":                         # (here alone: the driver send
 
 # The command itself, with what it reads of live processes taken from the world, and a kill at a named step.
 DRIVER = r'''
-import json, os, signal, sys
+import json, os, signal, sys, types
 sys.path.insert(0, "@UTIL@")
 import peer_address, peer_servers, session_move
 home, (cut, *argv) = os.environ["HOME"], sys.argv[1:]
@@ -185,12 +187,17 @@ def seat(pane, *_):
 peer_address.native_sessions, peer_address.window_seat = lambda: [], seat
 peer_address.presence = lambda h, sid, **_: "present" if sid in world().get("alive", []) or any(
     one.get("sid") == sid for one in world()["panes"]) else "absent"
+session_move._programs = lambda window: world().get("programs", {}).get(window.sid, "")
 load = session_move._load_steward
 def steward():
     module = load()
-    def waits(identity, blockers=None):           # ("busy": what each look in turn says, then nothing any more)
+    def waits(identity, blockers=None, stays=None):   # ("busy": what each look in turn says, then nothing any more)
         sid = identity["session_id"]
         blockers += [tuple(one) for one in world().get("work", {}).get(sid, [])]
+        runs = world().get("runs", {}).get(sid, [])
+        blockers += [tuple(one[:3]) for one in runs if stays is None]
+        if stays is not None:
+            stays += [types.SimpleNamespace(attempt_id=one[0], route_id=one[1], process=one[2], delivery=(one + [""])[3]) for one in runs]
         said = world().get("busy", {}).get(sid, [])[looks.count(sid):]
         looks.append(sid)
         return said[0] if said else "bound-registered-work-pending" if blockers else ""
@@ -200,7 +207,7 @@ looks = []
 session_move._load_steward = steward
 session_move.LOOK_AGAIN_SECONDS = 0.1
 session_move._STEWARD = [home + "/.local/bin/hearting", "run", "peer-steward"]
-session_move.CLOSE_SECONDS, session_move.OPEN_SECONDS = 3, 60
+session_move.CLOSE_SECONDS, session_move.OPEN_SECONDS, session_move.EXIT_SECONDS = 3, 60, 2
 peer_servers.FIND_SECONDS = 30                    # (a busy machine is not a server that is away)
 if cut != "-":                                     # "_send:2:before": killed as the second call of that step begins
     step, number, when = cut.split(":")
@@ -669,6 +676,82 @@ class SessionMoveTest(unittest.TestCase):
         self.world(self.here, work={BEN: [["att-1", "rt-77", "open"], ["att-2", "", "open"]]})
         self.refused("[b2] Claude - work it started is still open: att-2, rt-77")
 
+    def test_registered_work_stays_here_and_its_window_moves(self):
+        runs = {BEN: [["att-1", "rt-77", "live"], ["att-2", "rt-77", "quiescent"], ["att-7", "rt-82", "unverifiable"],
+                      ["att-3", "", "live"], ["att-6", "rt-79", "quiescent", "unread"],
+                      *(["att-8%d" % at, "rt-8%d" % at, "quiescent"] for at in range(3, 10))]}
+        self.world(self.here, runs=runs)
+        line = ("  [b2] Claude  %s\n    맡긴 작업은 여기서 마저 돌고, 끝나면 node-c 서버로 옮겨 간 창에 알립니다: att-3, rt-77\n"
+                "    아직 읽지 않은 결과는 node-c 서버로 옮겨 간 창에 전합니다: rt-79\n"
+                "    도는지 알 수 없는 작업도 여기 남습니다. 끝나면 node-c 서버로 옮겨 간 창에 알립니다: rt-82\n"
+                "    멈춰 있는 작업은 여기 그대로 남습니다. 이어 하려면 이 서버에서 다시 시작합니다: rt-83, rt-84, rt-85, rt-86, rt-87 … (7)\n") % self.work
+        for extra in (("--dry-run",), ()):
+            done = self.move("w1:t2", *extra, lang="ko")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn(line, done.stdout)
+            self.assertEqual(done.stdout.count("맡긴 작업"), 1)          # the others started none
+        self.assert_there()
+
+    def test_a_command_nobody_registered_keeps_its_window(self):
+        self.world(self.here, programs={BEN: "python3 (34 min)"})
+        self.refused("[b2] Claude - commands nobody registered still run in this window: python3 (34 min)")
+        # One that only the harness's own question shows as the window closes: it is left open, and says the same.
+        self.world(self.here, programs={}, declines=["The following will stop when you exit:", "shell · until [ -f done ] && true"])
+        done = self.move("b2")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("[b2] Claude - commands nobody registered still run in this window: shell · until [ -f done ] && true", done.stdout)
+        self.assertEqual((self.windows(self.here), self.windows(self.there)), (sorted(FILES), []))
+
+    def test_the_commands_of_a_conversation_are_told_from_what_waits_for_hearting(self):
+        claude = self.root / "claude"                     # (its own name is all that makes a process a harness here)
+        codex = self.root / "codex"
+        for one in (claude, codex):
+            shutil.copy(shutil.which("dash") or "/bin/sh", one)
+        waits = "sh -c 'exec sleep 60 # run-hook.sh dispatch-owner-rewake.py'"
+        tool = "sh -c ': /home/u/.claude/shell-snapshots/snapshot-zsh-1.sh; sleep 60; :'"
+        code = ("import sys, types; sys.path.insert(0, %r); import peer_address, session_move as m\n"
+                "peer_address.native_sessions = lambda: [{'harness': 'claude', 'sid': %r, 'pid': int(sys.argv[2])}]\n"
+                "print(m._programs(types.SimpleNamespace(harness=sys.argv[1], sid=sys.argv[3])))") % (str(HERE), ANN)
+
+        def programs(harness, pid, sid):
+            return subprocess.run([sys.executable, "-c", code, harness, str(pid), sid], capture_output=True, text=True, check=True,
+                                  timeout=60, env={"HOME": str(self.here), "PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}).stdout.strip()
+
+        for harness, exe, below, sid, said in (
+                ("claude", claude, waits, ANN, ""), ("claude", claude, waits + " & " + tool, ANN, "sleep (0 min)"),
+                ("codex", codex, "sleep 60", COD, "sleep (0 min)"), ("codex", codex, "sleep 60", BEN, "")):
+            with self.subTest(harness=harness, said=said), subprocess.Popen(
+                    [str(exe), "-c", below + " & wait"], start_new_session=True, env={**os.environ, "CODEX_THREAD_ID": COD}) as window:
+                try:
+                    time.sleep(0.5)
+                    self.assertEqual(programs(harness, window.pid, sid), said)
+                finally:
+                    os.killpg(window.pid, signal.SIGKILL)
+
+    def test_the_names_say_whether_a_conversation_left(self):
+        def left(harness, sid):
+            code = "import sys; sys.path.insert(0, %r); import session_move; print(session_move.left(%r, %r))" % (str(HERE), harness, sid)
+            return subprocess.run([sys.executable, "-c", code], env={"HOME": str(self.here), "PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"},
+                                  capture_output=True, text=True, check=True, timeout=60).stdout.strip() == "True"
+
+        shelf = self.here / ".codex/archived_sessions"
+        shelf.mkdir(parents=True)
+        for harness, sid, path, kept in (("claude", ANN, self.here / FILES[ANN], self.here / FILES[ANN]),
+                                         ("codex", COD, self.here / FILES[COD], shelf / os.path.basename(FILES[COD]))):
+            with self.subTest(harness):
+                self.assertFalse(left(harness, sid))                       # open here, or ended here
+                closing = Path("%s.closing-node-c-w1.t2.p3.1700000000" % kept)
+                os.symlink(kept.name, closing)
+                self.assertTrue(left(harness, sid))                        # its window is being closed for the move
+                moved = Path("%s.moved-node-c-w1.t2.p3.1700000000" % kept)
+                path.rename(moved)
+                self.assertTrue(left(harness, sid))
+                closing.unlink()
+                self.assertTrue(left(harness, sid))
+                shutil.copy(moved, path)                                   # it came home again
+                self.assertFalse(left(harness, sid))
+        self.assertFalse(left("opencode", "ses_1"))
+
     def test_an_undelivered_message_keeps_it(self):
         env = {"HOME": str(self.here), "PATH": os.environ["PATH"], "HEARTING_TEST_ISOLATED": "1", "PYTHONDONTWRITEBYTECODE": "1"}
         subprocess.run([sys.executable, "-c", (
@@ -721,12 +804,18 @@ class SessionMoveTest(unittest.TestCase):
         def duty(code):
             return subprocess.run([sys.executable, "-c", store + code], env=env, check=True, capture_output=True, text=True, timeout=60).stdout
 
-        duty("store.create('retire-test', 'retire', %r, {'target': 'w1:p3', 'requester': {}})" % identity)
-        done = self.move("74")
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("agent-working", done.stdout)
-        self.assertEqual(self.windows(self.here), sorted(FILES))
-        self.assertEqual(duty("print(store.get('retire-test')['state'])").strip(), "cancelled")
+        create = "store.create('retire-test', 'retire', %r, {'target': 'w1:p3', 'requester': {}})" % identity
+        asked = "\nstore.claim_phase('retire-test', {'waiting'}, 'exit-requested', state='pending')"
+        for code in (create, create + asked):             # also once its exit keys were sent, and nothing came of them
+            with self.subTest(asked=code != create):
+                for path in self.here.rglob("retire-test.json"):
+                    path.unlink()
+                duty(code)
+                done = self.move("74")
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("agent-working", done.stdout)
+                self.assertEqual(self.windows(self.here), sorted(FILES))
+                self.assertEqual(duty("print(store.get('retire-test')['state'])").strip(), "cancelled")
 
     def test_supervision_is_named_and_does_not_keep_it(self):
         marks = self.here / ".local/state/hearting/dispatch/peer-steward/claude"
@@ -790,8 +879,9 @@ class WordsTest(unittest.TestCase):
         with mock.patch.object(steward, "_retire_target", return_value=("idle", identity, 0, None)), \
                 mock.patch.object(steward, "_retire_turn", return_value=("idle", "herdr")), \
                 mock.patch.object(steward, "_pane_readiness", return_value=ready) as readiness:
-            work = []
-            self.assertEqual(steward.window_waits_on(identity, blockers=work), "registered-route-open")
+            work, stays = [], []
+            self.assertEqual(steward.window_waits_on(identity, blockers=work, stays=stays), "registered-route-open")
+        self.assertIs(readiness.call_args.kwargs["stays"], stays)
         self.assertEqual(work, [("att-1", "rt-1", "registered-route-open")])
         self.assertEqual(readiness.call_args.kwargs["purpose"], "retire")
 

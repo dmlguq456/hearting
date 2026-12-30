@@ -1132,6 +1132,11 @@ unresolved attempts and read-only diagnosis command. The recipient explains the
 blockage and asks for a disposition if evidence cannot resolve it; notification
 acceptance never cancels an attempt or authorizes retry. Gate and supervision
 notices share claim/send/acceptance mechanics, with separate semantic validators.
+The Codex completion observer carries those of the batch it waits for and nothing
+else: an ordinary notice has its own duty and only the common runner carries it.
+While every member's registry row, exact process and route journal stay as its last
+whole round saw them, that observer reads only these, for up to a minute; any
+change starts the next whole round at its next interval.
 A recovery receipt binds the work and parent; its courier proves the current
 connection generation at claim time. Claim counts are audit data, not a delivery
 cutoff. Couriers own backoff, one-wake bounds, and transport no-resend evidence.
@@ -1797,11 +1802,11 @@ brief and how to end. Its model grade is the one a team route gives that unit (`
 The launch seals `workflow_completion=runtime-v1` on the leg. When the worker ends, the completion
 controller closes the route and seals the cycle, and the completion notice that returns to the launching
 session carries the route's sealed summary (verdict line, blocking findings, report path); no close or
-finalize command is run by hand. A review that ends FAIL with a readable report that itself opens on a closed
-negative verdict (`Final verdict: changes requested — head <sha>`, as an audit's report does; a unit leg's also without ` — head <sha>` where there is no repository) is a finished audit's
-kind of end: the runtime reads it as a pass whose assessment of the subject is negative, so the route closes
-and the notice carries the same summary (its result line says the review completed with findings). A FAIL
-whose report is empty, says no review was done or declares nothing is not finished work and is offered again. The same
+finalize command is run by hand. A FAIL handoff completes a standalone review when the report opens on a
+negative verdict naming the reviewed commit (`head <sha>`). The established fix and hold verdicts also
+work without a commit. A `## Verdict: FAIL` heading agrees with that judgment. The route closes, the notice
+says the review completed with findings, and `correct` can ask the same review to check a fix. A BLOCKED
+end or a FAIL without a readable, supported negative verdict is offered again. The same
 notice path serves all three harnesses. The launching session need not be an owner: this section does not change which work is direct, solo or team
 (`core/WORKFLOW.md` §0.2.1).
 
@@ -4248,9 +4253,17 @@ person ended, or one that runs outside these windows, is not taken for one it cl
 service keeps a closed window's conversation, so `codex archive` makes it let go and `codex unarchive`
 opens it. What prevents a move is said on one screen before a window is closed: the server or its
 Hearting, Herdr, login and account (compared as hashes), the folder, disk space, a conversation of
-that number already there, a window that is not at rest, open work, an undelivered message, an
-OpenCode window. Supervision does not go with a window yet and is named; a retired steward's own role
-ends as at any retire. The new server watches the runs its windows are told about (`resource-observers`).
+that number already there, a window that is not at rest, an undelivered message, an OpenCode window,
+a command nobody registered that still runs in the window (by name; one that only Claude's own exit
+question shows is answered with Stay). Registered work does not keep a window. It stays on this server,
+and the screen tells what runs from what rests: what rests is started again here, and what runs, or left
+a result nobody read, is told to the window. This server's runner finds the window by its old address, as
+a message does, and brings each notice once: the end of a job, or a question it asks meanwhile. The
+notice counts as received here when that server holds it, waits while that server is away, and names no
+command of this server's registry: what is left to fix is given as new work there. A window that came
+back is told here as before. Three things of registered work still keep the window: work that runs, or
+may, and a result nobody read, where the session is told of neither, and a result that cannot be read. Supervision does not go with a window yet and is named; a retired steward's own role ends as
+at any retire. The new server watches the runs its windows are told about (`resource-observers`).
 Folder trust and logins stay the person's; no login or key is copied. The renamed file here is kept.
 
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes

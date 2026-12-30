@@ -4376,7 +4376,7 @@ def _topic_filter(con, topic):
 
 
 def _print_related_section(info):
-    """The text ``recall`` related section (memory-system D-94): short handles, authored titles."""
+    """The text ``recall`` related section (memory-system D-94): short handles, titles."""
     print("## related — shares an inferred topic with the results above (not evidence, not results)")
     for row in info["rows"]:
         head = f"  [{row['tier']}/{row['scope']}/{row['type']}] {row['handle']} · {row['topic']}"

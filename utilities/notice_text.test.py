@@ -78,6 +78,18 @@ class Catalog(unittest.TestCase):
                 self.assertRegex(messages[key]["ko"], "[가-힣]")
 
 
+class MovedWindow(unittest.TestCase):
+    def test_an_alert_names_its_job_and_server_and_no_command(self):
+        receipt = {"kind": "supervision", "owner_attempt_id": "att-1", "reason": "attempt-stalled"}
+        with mock.patch("dispatch_recipient_receipt.receipt_marker", return_value="HEARTING_RECEIPT_V1 d x"):
+            for continued, said in ((None, "att-1 needs a look on node-b: attempt-stalled."),
+                                    ({"resume_at": "10:00"}, "att-1 stopped on node-b (attempt-stalled) and goes on by itself.")):
+                record = {"receipt": receipt, sweep.STORAGE_KEY: "s", dispatch_supervision.CONTINUED_KEY: continued}
+                head, line, marker, where = sweep.moved_delivery_text(Path("/x"), record, "node-b", lang="en").split("\n")
+                self.assertEqual((head, line, marker), (sweep.NOTICE_DELIVERY_HEADER, "- " + said, "HEARTING_RECEIPT_V1 d x"))
+                self.assertTrue(where.startswith("This work is on node-b, which this window has left"))
+
+
 class Delivery(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

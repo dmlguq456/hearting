@@ -1138,7 +1138,7 @@ def completed_audit_assessment(parsed, worker_type, binding, artifact_path=None)
     Two registered depth-1 ends qualify, each only with a completed FAIL handoff naming a readable
     report file: an exact audit owner, and the one leg that finishes a unit route (its review ends
     FAIL when it found blocking issues, the most common end of a PR review), the latter only when
-    its report itself opens on a closed negative judgment (`_declares_negative_judgment`). Native
+    its report itself opens on a negative judgment (`_declares_negative_judgment`). Native
     success or a readable file alone cannot prove that review work happened: an empty report, one
     that says no review was done, or one that declares a pass stays a failed end. Stage reviews, a
     frame leg and ordinary code work do not qualify.
@@ -1152,7 +1152,7 @@ def completed_audit_assessment(parsed, worker_type, binding, artifact_path=None)
             or parsed.get("artifact_shape") != "file"):
         return False
     if worker_type == REVIEW_WORKER_TYPE:
-        return _is_unit_route_leg(binding) and _declares_negative_judgment(artifact_path)
+        return is_bound_unit_review(binding) and _declares_negative_judgment(artifact_path)
     if parsed.get("disposition"):
         # The owner wrote a closed review disposition (e.g. `수정 후 병합`) as its verdict:
         # a finished review of any capability only when its report opens on a closed
@@ -1168,37 +1168,29 @@ def completed_audit_assessment(parsed, worker_type, binding, artifact_path=None)
 
 
 def _declares_negative_judgment(path) -> bool:
-    """Whether the report opens on a closed negative review verdict (`수정 후 병합`/`changes requested` or
-    `hold`/`보류`). An audit owner's FAIL needs `closed_review_kind` (the verdict line with its `— head <sha>`);
-    a unit leg also takes the same names without the head (no repository), with the dash written `-` or `–`,
-    or the whole line in backticks. A report that declares nothing, a pass or an empty file does not. One
-    that also heads itself `verdict: FAIL`/`BLOCKED` does not either: the completion gates read that
-    heading as evidence that is not a pass, so it keeps the failed end."""
-    if path is None or not _opens_on_negative_verdict(path):
-        return False
-    return artifact_declared_verdict(Path(path)) not in {"FAIL", "BLOCKED"}
+    """A unit review can report findings with FAIL. BLOCKED still means it could not finish."""
+    return _opens_on_negative_verdict(path) and artifact_declared_verdict(Path(path)) != "BLOCKED"
 
 
 def _opens_on_negative_verdict(path) -> bool:
-    if closed_review_kind(path) in {"fix", "hold"}:
-        return True
     line = _opening_line(path)
     if line is None:
         return False
     import work_intent
-    kinds, heads = set(), []
-    for part in _verdict_parts(line.replace("**", "").replace("__", "").strip()):
-        if len(part) > 1 and part.startswith("`") and part.endswith("`"):
-            part = part[1:-1].strip()
-        line_match = work_intent._VERDICT_LINE.match(part)
-        match = line_match and _UNIT_NEGATIVE_VERDICT.fullmatch(line_match["verdict"].strip())
-        if not match:
+    kinds, reviewed_head = set(), False
+    for part in _verdict_parts(line.replace("**", "").replace("__", "").replace("·", " · ")):
+        labeled = work_intent._VERDICT_LINE.match(part.strip("`").strip())
+        if not kinds and not labeled:
+            return closed_review_kind(path) in {"fix", "hold"}
+        verdict = (labeled["verdict"] if labeled else part).strip("` ").strip()
+        statement = _VERDICT_STATEMENT_RE.match(f"Verdict: {verdict}")
+        if statement and (statement["ok"] or (statement["fail"] or "").upper() == "BLOCKED"):
             return False
-        kinds.add(_VERDICT_NAME_KINDS[re.sub(r"\s+", "", match["name"]).lower()])
-        if match["head"] and match["head"] != "<sha>":
-            heads.append(match["head"])
-    # One verdict, read once per form: two verdicts (`fix · hold`) or two heads on one line read as none.
-    return len(kinds) == 1 and _one_head(heads)
+        head = _UNIT_REVIEW_HEAD.search(verdict)
+        reviewed_head |= bool(head and any(c.isalnum() for c in verdict[:head.start()]))
+        closed = labeled and _UNIT_NEGATIVE_VERDICT.fullmatch(verdict)
+        kinds.add(_VERDICT_NAME_KINDS[re.sub(r"\s+", "", closed["name"]).lower()] if closed else None)
+    return reviewed_head or kinds in ({"fix"}, {"hold"})
 
 
 def _one_head(heads):
@@ -1227,14 +1219,17 @@ def _sealed_route(binding):
     return route, rid
 
 
-def _is_unit_route_leg(binding) -> bool:
-    """Whether the registered row is the one leg that finishes a unit route, read from the sealed route."""
+def is_unit_review_leg(route, node) -> bool:
+    return (route.get("capability") == "unit" and is_depth0_leg(node) and node.get("terminal") is True
+            and node.get("worker_type") == REVIEW_WORKER_TYPE)
+
+
+def is_bound_unit_review(binding) -> bool:
+    """Whether the registered row is the review leg of its sealed unit route."""
     try:
         route, rid = _sealed_route(binding)
-        from route_plan import is_depth0_leg
         leg = next((n for n in route.get("nodes") or [] if isinstance(n, dict) and n.get("id") == binding.get("route_node")), None)
-        return bool(route.get("capability") == "unit" and route.get("route_id") == rid
-                    and is_depth0_leg(leg) and leg.get("terminal") is True)
+        return route.get("route_id") == rid and is_unit_review_leg(route, leg)
     except (OSError, ValueError, TypeError):
         return False
 
@@ -1269,13 +1264,16 @@ _AUDIT_KINDS = {re.sub(r"\s+", "", label).replace("：", ":").lower(): kind
 _VERDICT_JOINER = re.compile(r"\s+·\s+")
 
 
-# A unit leg's closed negative verdict, with or without the commit it reviewed: a read-only unit also
-# runs where there is no repository to take a head from. The names are the closed ones above; the verdict
-# line is the one the summary reads (`work_intent._VERDICT_LINE`).
+def _closed_names(*kinds):
+    return "|".join(_audit_form_pattern(label.split(":", 1)[-1].strip())
+                    for kind, label in _AUDIT_VERDICT_FORMS if kind in kinds)
+
+
+# A verdict on a concrete head can use the reviewer's own words. Without that evidence, keep
+# the existing closed names (including their legacy placeholder).
+_UNIT_REVIEW_HEAD = re.compile(r"\bhead\s+`?[0-9a-f]{7,40}\b", re.I)
 _UNIT_NEGATIVE_VERDICT = re.compile(
-    r"(?P<name>" + "|".join(_audit_form_pattern(label.split(":", 1)[-1].strip())
-                            for kind, label in _AUDIT_VERDICT_FORMS if kind != "merge")
-    + r")(?:\s+[—–-]\s+head\s+`?(?P<head>[0-9a-f]{7,40}|<sha>)`?)?", re.I)
+    r"(?P<name>" + _closed_names("fix", "hold") + r")(?:\s+[—–-]\s+head\s+`?<sha>`?)?", re.I)
 # The kind of a verdict name without its label (`changes requested` -> fix).
 _VERDICT_NAME_KINDS = {re.sub(r"\s+", "", label.split(":", 1)[-1]).lower(): kind for kind, label in _AUDIT_VERDICT_FORMS}
 
@@ -1362,11 +1360,6 @@ _ROUND_LABEL_RE = re.compile(
     r"\bround[ _-]*(\d{1,3})|라운드[ ]*(\d{1,3})|(?<!\d)(\d{1,3})[ ]*(?:회차|라운드|차(?![가-힣]))", re.IGNORECASE)
 _REVIEW_TITLE_RE = re.compile(r"review|검토|리뷰|\U0001F4CB", re.IGNORECASE)
 _ATTEMPT_LINE_RE = re.compile(r"^[ \t*_>-]*(?:attempt|시도)\b[^\n]*", re.IGNORECASE | re.MULTILINE)
-
-
-def _closed_names(*kinds):
-    return "|".join(_audit_form_pattern(label.split(":", 1)[-1].strip())
-                    for kind, label in _AUDIT_VERDICT_FORMS if kind in kinds)
 
 
 # Every way a report states its verdict: the heading, the unit's token line, a closed review verdict. Only

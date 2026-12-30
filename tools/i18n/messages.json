@@ -6222,6 +6222,22 @@
    "en": "Hearting supervision needs attention. This is not workflow completion. ",
    "ko": "Hearting 감독에 확인이 필요합니다. 워크플로가 끝난 것은 아닙니다. "
   },
+  "notice.moved.attention": {
+   "en": "{attempt} needs a look on {server}: {reason}.",
+   "ko": "{server} 서버에서 {attempt} 작업을 살펴봐야 합니다: {reason}."
+  },
+  "notice.moved.gate": {
+   "en": "It waits for the person's answer on {server}: in the panel or Fleet there, or with `hearting run questions`.",
+   "ko": "{server} 서버에서 사람의 답을 기다립니다. 그 서버의 패널이나 Fleet, `hearting run questions`에서 답합니다."
+  },
+  "notice.moved.goes_on": {
+   "en": "{attempt} stopped on {server} ({reason}) and goes on by itself.",
+   "ko": "{server} 서버에서 {attempt} 작업이 멈췄다가({reason}) 스스로 이어집니다."
+  },
+  "notice.moved.where": {
+   "en": "This work is on {server}, which this window has left: commands that name it work only there. Give what is left to fix or to do as new work.",
+   "ko": "이 작업은 이 창이 떠나온 {server} 서버의 것이라, 이 작업을 가리키는 명령은 그 서버에서만 됩니다. 고칠 것이나 이어 할 것은 새 작업으로 맡기세요."
+  },
   "notice.needs_attention": {
    "en": "Needs attention ({count}), shown first:",
    "ko": "확인 필요({count}건), 먼저 표시:"
@@ -7486,6 +7502,10 @@
    "en": "{window}: OpenCode windows cannot be moved yet",
    "ko": "{window}: OpenCode 창은 아직 옮기지 못합니다"
   },
+  "session_move.no.programs": {
+   "en": "commands nobody registered still run in this window: {programs}",
+   "ko": "등록 없이 도는 명령이 창 안에 있습니다: {programs}"
+  },
   "session_move.no.twice": {
    "en": "{server} already has a conversation with this number",
    "ko": "{server} 서버에 같은 번호의 대화가 이미 있습니다"
@@ -7510,6 +7530,14 @@
    "en": "Not moved. The windows here are as they were.",
    "ko": "옮기지 않았습니다. 이쪽 창은 그대로입니다."
   },
+  "session_move.rests": {
+   "en": "Work that rests stays here as it is; to go on, start it again on this server: {work}",
+   "ko": "멈춰 있는 작업은 여기 그대로 남습니다. 이어 하려면 이 서버에서 다시 시작합니다: {work}"
+  },
+  "session_move.stays": {
+   "en": "The work it started goes on here and ends here; the window is told on {server} when it ends: {work}",
+   "ko": "맡긴 작업은 여기서 마저 돌고, 끝나면 {server} 서버로 옮겨 간 창에 알립니다: {work}"
+  },
   "session_move.stopped": {
    "en": "it was told to stop",
    "ko": "멈추라는 신호를 받음"
@@ -7529,6 +7557,14 @@
   "session_move.unopened": {
    "en": "The conversations are on {server}, but these windows are not open yet: {windows}. Run the same command to open them.",
    "ko": "대화는 {server} 서버에 있지만 아직 열리지 않은 창이 있습니다: {windows}. 같은 명령을 다시 치면 마저 엽니다."
+  },
+  "session_move.unread": {
+   "en": "Results it has not read yet are brought to the window on {server}: {work}",
+   "ko": "아직 읽지 않은 결과는 {server} 서버로 옮겨 간 창에 전합니다: {work}"
+  },
+  "session_move.unsure": {
+   "en": "Nobody can say whether this work still runs. It stays here too; the window is told on {server} when it ends: {work}",
+   "ko": "도는지 알 수 없는 작업도 여기 남습니다. 끝나면 {server} 서버로 옮겨 간 창에 알립니다: {work}"
   },
   "session_move.watching": {
    "en": "{server} did not start watching the runs these windows wait for. There, run: hearting run resource-observers",

@@ -1877,6 +1877,60 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(world.actions(), [])
         self.assertIn("reason=bound-registered-work-pending", line)
 
+    def test_a_window_that_goes_to_another_server_leaves_its_running_work_here(self):
+        from dispatch_contract import ObservedAttemptLiveness
+        import session_move
+        row = ("2026-12-30T00:00:00Z\topen\trepo\t-\tslug\tattempt_schema_version=2,dispatch_depth=1,transport=headless,"
+               "execution_surface=registered-headless,registered_worker=1,fallback_hop=same-harness-headless,harness=opencode,"
+               "worker_type=stage,attempt_id=att-goes-on,parent_sid=old-sid,parent_harness=codex,parent_completion_delivery=%s\n")
+        liveness = ObservedAttemptLiveness("alive", "fixture", "live", "fixture")
+        for moves, carrier, closes in ((True, "codex-native-queue", True), (False, "codex-native-queue", False),
+                                       (True, "poll-fallback", False)):
+            with self.subTest(moves=moves, carrier=carrier), \
+                    mock.patch.object(session_move, "left", return_value=moves), \
+                    split_patch("dispatch_contract.observed_attempt_liveness", return_value=liveness):
+                self.jobs_path.write_text(row % carrier)
+                world = _RetireWorld()
+                rc, line = self.retire(world)
+                self.assertEqual(rc, 0, line)
+                self.assertIn("retired=true" if closes else "reason=bound-registered-work-pending", line)
+                self.assertEqual(bool(world.actions()), closes)
+                duties = peer_steward.peer_obligations.ObligationStore().list(kinds={"registered-batch"})
+                self.assertEqual([duty["intent"]["identity"]["attempt_id"] for duty in duties],
+                                 ["att-goes-on"] if closes else [])          # the runner tells of its end from now on
+                for path in peer_steward.peer_obligations.ObligationStore().root.glob("registered-batch-*.json"):
+                    path.unlink()
+
+    def test_a_window_that_goes_to_another_server_keeps_what_runs_in_it(self):
+        import session_move
+        dialog = ("Background work is running\nThe following will stop when you exit:\nshell · local monitor\n"
+                  "❯ 1. Exit and stop tasks\n2. Move to background and exit\n3. Stay\nEnter to confirm · Esc to cancel\n")
+        store = peer_steward.peer_obligations.ObligationStore()
+        for late in (False, True):               # the command sees the question itself, or its runner does later
+            with self.subTest(late=late), mock.patch.object(session_move, "left", return_value=True):
+                world = _RetireWorld(harness="claude", exits=False)
+                normal_run = world.run
+
+                def asks(argv, **kwargs):
+                    result = normal_run(argv, **kwargs)
+                    if argv[:3] == ["herdr", "pane", "send-keys"]:
+                        world.screen = dialog
+                    return result
+
+                world.run = normal_run if late else asks
+                rc, line = self.retire(world)
+                duty, = store.list(states={"pending", "unknown", "cancelled"}, kinds={"retire"})
+                if late:
+                    self.assertIn("reason=agent-still-running", line)
+                    world.screen = dialog
+                    self._run_retire_runner(world, once=True)
+                else:
+                    self.assertIn("retired=false reason=retire-declined-background-work", line)
+                self.assertEqual([call[-1] for call in world.actions()], ["/exit", "enter", "3", "enter"])
+                duty = store.get(duty["id"])
+                self.assertEqual(duty["state"], "cancelled")     # nor does it close by itself later
+                self.assertRegex(duty["observation"]["reason"], "^retire-declined-background-work .*local monitor")
+
     def host_retire(self, world, answer):
         """Retire with a shell seat whose host answers `retire-keys` with `answer`."""
         import session_shell
@@ -6460,6 +6514,7 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=Path("/tmp/fixture.sock")), \
              mock.patch.object(codex_queue_delivery, "read_exact_turn",
                                side_effect=[native_turn, native_turn]) as read_turn, \
+             mock.patch("peer_steward_native._turn_stopped", return_value=False), \
              mock.patch.object(codex_queue_delivery, "_latest_turn", return_value={"id": "turn-exact",
                                                                                   "status": "interrupted"}), \
              mock.patch.object(codex_queue_delivery, "_known_consumed", return_value=None), \
@@ -6759,6 +6814,7 @@ class NativeReceivingTurnSettlementTests(unittest.TestCase):
                                                                          "text": "original exact request"}]}]}), \
                  mock.patch.object(codex_queue_delivery, "_latest_turn",
                                    return_value={"id": "turn-exact", "status": "interrupted"}), \
+                 mock.patch("peer_steward_native._turn_stopped", return_value=False), \
                  mock.patch.object(codex_queue_delivery, "find_turn_by_client_message_id",
                                    return_value=None), \
                  mock.patch.object(codex_queue_delivery, "list_queue", return_value=[]), \
@@ -6777,6 +6833,66 @@ class NativeReceivingTurnSettlementTests(unittest.TestCase):
             self.assertEqual(send.call_args.kwargs["client_message_id"], continuation_id)
             self.assertEqual(duty["state"], "pending")
             self.assertEqual(duty["observation"]["continuation_source_turn"], "turn-exact")
+
+    def _look(self, turn, *, latest="turn-exact", recipient="native-parent", transcript=()):
+        """One look at the delivery ``native-parent`` received in ``turn-exact``: its duty after it, and the send."""
+        import dispatch_completion_join as join
+        import codex_queue_delivery
+        import codex_queue_dispatch
+        import tidy_transcripts
+
+        with tempfile.TemporaryDirectory() as temporary:
+            pending, _jobs, row, duty, exact, *_rest = self._fixture(Path(temporary))
+            kept = Path(temporary) / "rollout-native-parent.jsonl"
+            if transcript is not None:
+                kept.write_text("".join(json.dumps(line) + "\n" for line in transcript), encoding="utf-8")
+
+            class Store:
+                def update(_self, _duty_id, **changes):
+                    duty.update(changes)
+                    return duty
+
+                def prepare_native_continuation(_self, _duty_id, *, continuation_id, message, **_more):
+                    return duty, {"id": continuation_id, "message": message}
+
+            with mock.patch.object(pending, "read", return_value=exact), \
+                 mock.patch.object(join, "pending_record_identity", return_value=("rt-native-receive", "execute", "-")), \
+                 mock.patch.object(pending, "received_ack_identity", return_value={
+                     "route_id": "rt-native-receive", "route_node": "execute", "parent_attempt_id": "-"}), \
+                 mock.patch.object(join, "completion_followup_text", return_value="approved follow-through"), \
+                 mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=Path(temporary) / "s"), \
+                 mock.patch.object(tidy_transcripts, "locate_transcript", return_value=kept), \
+                 mock.patch.object(codex_queue_delivery, "read_exact_turn", return_value=turn) as read, \
+                 mock.patch.object(codex_queue_delivery, "_latest_turn", return_value={"id": latest}), \
+                 mock.patch.object(codex_queue_delivery, "send_at_least_once", return_value={"status": "queued"}) as send:
+                self.assertTrue(peer_steward._resume_native_receiving_turn(
+                    duty, Store(), row, exact, recipient, "native-parent"))
+            self.assertEqual({call.args[1] for call in read.call_args_list}, {"native-parent"})
+        return duty, send
+
+    def test_a_seat_that_went_on_does_not_keep_what_the_session_before_it_received(self):
+        duty, send = self._look({"id": "turn-exact", "status": "completed", "items": None}, recipient="took-the-seat")
+        self.assertEqual((duty["state"], duty["delivery"]), ("complete", "accepted"))
+        send.assert_not_called()
+
+    def test_an_interrupted_turn_goes_on_only_while_it_is_the_last_and_nobody_stopped_it(self):
+        cut = {"id": "turn-exact", "status": "interrupted", "items": None}
+        stop = {"type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "turn-exact", "reason": "interrupted"}}
+        started = {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-exact"}}
+        for reason, look in (("native-receiving-turn-no-longer-current", {"latest": "turn-later"}),
+                             ("native-receiving-seat-went-on", {"recipient": "took-the-seat"}),
+                             ("native-receiving-turn-stopped", {"transcript": [started, stop]})):
+            with self.subTest(reason=reason):
+                duty, send = self._look(cut, **look)
+                self.assertEqual((duty["state"], duty["observation"]["reason"]), ("complete", reason))
+                send.assert_not_called()
+        duty, send = self._look(cut, transcript=[started])
+        self.assertEqual(duty["state"], "pending")
+        send.assert_called_once()
+        # A conversation that cannot be read does not say that nobody stopped it.
+        duty, send = self._look(cut, transcript=None)
+        self.assertEqual((duty["state"], duty["delivery"]), ("unknown", "pending"))
+        send.assert_not_called()
 
 
 class NativeDispatchReceiptTest(unittest.TestCase):
@@ -9545,6 +9661,20 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
             with mock.patch.object(peer_steward, "_pass_native_sessions", return_value=None):
                 again, _open = peer_steward._notice_round(self.store, selection, tried | {new})
             self.assertEqual(again, {here, away, new}, "without the table nobody is known to be away")
+
+    def test_only_a_round_for_everything_looks_for_windows_that_went_on_elsewhere(self):
+        self._notice_for("gone-Z", "waiting")
+        selection = {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture",
+                     "last_group": None}
+        with self.transport("terminal-A"), mock.patch.object(peer_steward, "_follow_moved_windows") as follow:
+            tried, _open = peer_steward._notice_round(self.store, selection)
+            self.assertEqual(follow.call_count, 1)
+            peer_steward._notice_round(self.store, selection, tried)
+            self.assertEqual(follow.call_count, 1, "a wake or a new notice does not")
+            for duty in self.store.list():
+                self.store.update(duty["id"], state="complete", delivery="not-required", cleanup="complete")
+            peer_steward._notice_round(self.store, selection)
+            self.assertEqual(follow.call_count, 2, "with no notice open too")
 
     @contextlib.contextmanager
     def _notice_loop(self):
