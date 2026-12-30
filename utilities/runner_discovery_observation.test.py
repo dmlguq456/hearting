@@ -799,15 +799,16 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
         self.assertIsNotNone(join.materialize_after_terminal_close(self.jobs_path, "att-" + name))
 
     def run_loop(self, *, took, on_rest, during_pass=None, on_duty=None, watch_waits=False,
-                 watched=None, rest_cap=4.0, wake_every=None):
+                 watched=None, rest_cap=4.0, wake_every=None, real_messages=False):
         """Run the real loop until a hook raises `Stop`. ``took``: how long each pass is, or a
         function of its number.
 
         ``watched``: the native agent every armed watch reads; its publishing and waiting are
         then the real ones. ``wake_every``: a wake comes each so many seconds (`math.inf`: none
-        does), and the runner's clock goes on by them instead of the test waiting."""
+        does), and the runner's clock goes on by them instead of the test waiting.
+        ``real_messages``: messages go to their own consumer, and the time of day goes on too."""
         clock = self.clock = SimpleNamespace(offset=0.0)
-        real_select = steward.select.select
+        real_select, consumer = steward.select.select, steward._resume_message_obligation
 
         class Clock:
             def __getattr__(self, name):
@@ -815,6 +816,17 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
 
             def monotonic(self):
                 return time.monotonic() + clock.offset
+
+            def time(self):
+                return time.time() + (clock.offset if real_messages else 0.0)
+
+            def time_ns(self):
+                return int(self.time() * 1e9)
+
+        def message(duty, store, **kwargs):
+            said = consumer(duty, store, **kwargs)
+            resume(duty, store)
+            return said
 
         def discover(_store, **_kw):
             self.passes.append(time.monotonic())
@@ -856,7 +868,9 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 mock.patch.object(steward, "_steward_check_module"),
                 mock.patch.object(steward, "_discover_session_notice_duties", side_effect=discover),
                 mock.patch.object(steward, "_pass_native_sessions", side_effect=lambda _context: self.running),
-                mock.patch.object(steward, "_resume_message_obligation", side_effect=resume),
+                mock.patch.object(steward, "_resume_message_obligation",
+                                  side_effect=message if real_messages else resume),
+                *((mock.patch.object(steward.peer_obligations, "time", Clock()),) if real_messages else ()),
                 mock.patch.object(steward, "_resume_registered_obligation", side_effect=resume),
                 mock.patch.object(steward, "_publish_run_states"),
                 mock.patch.object(steward, "_resume_session_notice_obligations", side_effect=notices),
@@ -1106,6 +1120,55 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 self.assertLessEqual(max(apart), 60.1)
                 self.assertGreater(max(apart), 30.0, "and not much sooner")
 
+    def test_an_hour_and_thirty_days_have_their_moment_however_long_a_pass_becomes(self):
+        """The sender is told, and the letter closes, by the first pass after the moment: as when every
+        pass looked at every letter. The moments here come right after a look (at 0.5 and 6.6 seconds of short passes, at 22.6
+        of long ones), when the next minute of looks is the furthest away."""
+        self.enterContext(mock.patch.object(steward.peer_obligations, "ensure_normal_runner", return_value=True))
+        self.enterContext(mock.patch("peer_steward_native.native_gone", return_value=True))
+        question, peer_message = self.completion("asks", "claude"), steward.peer_message
+        self.running = [{"harness": "claude", "sid": "sid-parent-asks"}]
+        passes = (("eleven seconds", lambda _number: 11.0),
+                  ("three, and once twenty-two", lambda number: 22.0 if number == 8 else 3.0),
+                  ("three, and every fourth twenty-nine", lambda number: 3.0 if number % 4 else 29.0))
+        for (name, took), in_seconds, month in (
+                (one, seconds, month) for one in passes for seconds in (0.5, 6.6, 22.6, 42.5) for month in (False, True)):
+            with self.subTest(passes=name, in_seconds=in_seconds, month=month):
+                forget_recipients()
+                _text, ref = peer_message.prepare_peer_message(
+                    f"a letter {name} {in_seconds} {month}", {"harness": "claude", "session_id": "sid-sender", "name": "s"},
+                    {"harness": "claude", "session_id": "sid-gone", "name": "gone"}, defer=True)
+                message = steward._schedule_message_obligation(peer_message._read_pending(ref), "gone")["id"]
+                moment = time.time() + in_seconds
+                age = 30 * 86400.0 if month else 3600.0
+                peer_message._save_pending(dict(peer_message._read_pending(ref), created=moment - age))
+                if month:
+                    self.store._write_record(self.store._record_path(message), dict(
+                        self.store.get(message), accepted_at=moment - age))
+                happened = []
+
+                def look(*_args):
+                    done = (self.store.get(message)["state"] == "cancelled" if month
+                            else self.store.get("delay-" + ref) is not None)
+                    if done and not happened:
+                        happened.append(time.time() + self.clock.offset)
+
+                def on_duty(ran, _at):
+                    look()
+                    return steward._HELD_HERE if ran == question else None
+
+                def at_rest(_passes, _seconds):
+                    look()
+                    if happened or time.time() + self.clock.offset > moment + 200.0:
+                        raise self.Stop
+
+                self.pass_gaps(100, took=took, on_duty=on_duty, at_rest=at_rest, real_messages=True)
+                self.assertTrue(happened)
+                self.assertGreaterEqual(happened[0], moment)
+                self.assertLess(happened[0] - moment, 60.0)
+                for open_one in self.store.list(kinds={"message"}):
+                    self.store.update(open_one["id"], state="complete", delivery="not-required", cleanup="complete")
+
     def test_only_what_is_still_open_ends_a_rest(self):
         """A message found unknown is tried again after a second, then two; its receipt may close it first."""
         unknown = self.duty("message-unknown", "message", {"ref": "4" * 32})["id"]
@@ -1233,6 +1296,24 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 self.run_loop(took=40.0, on_rest=on_rest, on_duty=lambda _ran, at: seen.append(at))
                 self.assertEqual(sorted(self.ran), sorted(expected))
                 self.assertLess(seen[-1] - made[0], 1.0)
+
+    def test_a_watched_seat_that_could_not_be_read_is_asked_again(self):
+        import dispatch_seat_handover as handover
+        from peer_read_context import PeerReadContext
+        arm, paths, target = self.armed_watch()
+        snapshot = {"watch_root": steward._watch_root(), "watches": ((arm["watch_id"], arm),)}
+        unread = SimpleNamespace(state="unreadable", harness="", session_id="")
+        gone_on = SimpleNamespace(state="confirmed", harness="claude", session_id="sid-onward")
+        seats = {}
+        with mock.patch.object(handover, "resolve_recipient", side_effect=[unread, gone_on]) as asked, \
+             mock.patch.object(steward, "native_agent", return_value={"result": {"agent": target}}):
+            for _ in range(3):
+                steward._publish_watch_readiness(
+                    self.store, snapshot, read_context=PeerReadContext(registry_append_only=True),
+                    incarnation="fixture", seats=seats)
+        self.assertEqual(asked.call_count, 2)
+        native = steward._read_json(paths.observation)["native_wait"]
+        self.assertEqual((native["terminal_reason"], native["successor_session_id"]), ("session-replaced", "sid-onward"))
 
     def test_a_wake_publishes_an_armed_watch_again_only_when_what_it_reads_changed(self):
         arm, paths, target = self.armed_watch()
@@ -1442,6 +1523,36 @@ class AwayRecipientTest(peer._TmpRootMixin, unittest.TestCase):
                 self.assertEqual((wake(), len(reads)), ([], 0))
             self.running = [*self.running, {"harness": "claude", "sid": "sid-7"}]
             self.assertEqual((wake(), len(reads)), ([duties[7]], 0))
+
+    def test_a_wake_takes_a_message_as_soon_as_what_kept_it_unread_is_back(self):
+        import dispatch_seat_handover as handover
+        import dispatch_recipient_inbox as inbox
+        from peer_read_context import PeerReadContext
+        sealed, moved = self.message("sid-here"), self.message(
+            "sid-before", refs=["peer-request:rq-000001:1:request"])
+        seal = next(self.tmp_root.rglob("transfers/**/*%s*" % self.store.get(sealed)["intent"]["ref"]))
+        peer.SessionNoticeIntegrationCorrectionTest.edge(self, "claude", "sid-before", "sid-after")
+        inbox.bump_edge_generation(self.tmp_root)
+        self.running = [{"harness": "claude", "sid": "sid-here"}, {"harness": "claude", "sid": "sid-after"}]
+        both = {sealed, moved}
+
+        def wake():
+            handover._LINEAGE_GRAPH_CACHE.clear()
+            return {duty["id"] for duty in steward._woken_duties(
+                self.store, both, 0.0, PeerReadContext(registry_append_only=True))}
+
+        aside = seal.with_name("aside")
+        seal.rename(aside)
+        self.assertEqual((wake(), wake()), ({moved}, {moved}))
+        aside.rename(seal)
+        self.assertEqual((wake(), wake()), (both, both), "no word of the message itself was written")
+        for after in (7.0, 1.0):   # the seats cannot be read for a moment, also once the sessions have stood
+            self.now += after
+            steward._MESSAGE_RECIPIENTS["rows"].clear()
+            with mock.patch.object(handover, "_pass_lineage_graph", side_effect=OSError("unreadable for a moment")):
+                self.assertEqual(wake(), {sealed})
+                self.look()   # nor is anything put off by it
+            self.assertEqual(wake(), both)
 
     def test_a_message_to_a_name_goes_when_a_session_of_that_name_opens(self):
         import peer_address

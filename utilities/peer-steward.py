@@ -7100,9 +7100,14 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False, closed=()):
         return None
 
 
-def _sender_delay_notice_due(row):
+def _sender_delay_s(row):
+    """How long after it was made this message's sender is told that it still waits."""
     from peer_request import codex_queue_hold
-    seconds = 5 * 60 if codex_queue_hold(row) else _FLUSH_STUCK_HOURS * 3600
+    return 5 * 60 if codex_queue_hold(row) else _FLUSH_STUCK_HOURS * 3600
+
+
+def _sender_delay_notice_due(row):
+    seconds = _sender_delay_s(row)
     try:
         return time.time() - float(row.get("created") or time.time()) >= seconds
     except (TypeError, ValueError):
@@ -8507,10 +8512,11 @@ def _session_changed_in_place(harness, sid, expected, pane=None, *, census=None,
     return None, None
 
 
-def _publish_watch_readiness(store, snapshot, *, read_context, incarnation, seats=None):
+def _publish_watch_readiness(store, snapshot, *, read_context, incarnation, seats=None, agents=None):
     """Read each armed native target once per runner pass and wake its observer.
 
-    ``seats`` keeps where each target's seat went on to, for a caller that knows nothing moved since."""
+    ``seats`` keeps where each target's seat went on to, for a caller that knows nothing moved since;
+    ``agents`` holds the targets a caller has just read, by watch id."""
     root = snapshot.get("watch_root") if isinstance(snapshot, dict) else None
     entries = snapshot.get("watches") if isinstance(snapshot, dict) else None
     if root is None or entries is None:
@@ -8548,15 +8554,19 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation, seat
     seats = {} if seats is None else seats
 
     def current_target(harness, sid, exact):
-        if (harness, sid, exact) not in seats:
-            seats[harness, sid, exact] = handover.resolve_recipient(
+        found = seats.get((harness, sid, exact))
+        if found is None:
+            found = handover.resolve_recipient(
                 "cross-harness-successor" if exact else "watch-target",
                 harness=harness, session=sid, read_context=read_context)
-        return seats[harness, sid, exact]
+            if found.state in {"confirmed", "no-handover"}:
+                seats[harness, sid, exact] = found
+        return found
 
     for (server, harness, sid, pane), watches in groups.items():
         try:
-            payload = native_agent(harness, sid, pane=pane, server=server, census=census)
+            payload = (agents or {}).get(watches[0][0]) or native_agent(
+                harness, sid, pane=pane, server=server, census=census)
             observed = (payload or {}).get("result", {}).get("agent") if isinstance(payload, dict) else None
         except Exception:
             observed = None
@@ -8959,17 +8969,14 @@ def _facts_stand(facts):
 
 
 def _message_record(ref, facts):
-    """``(writing, row)`` of an open message, opened again only when it was written since; the row is
-    None for a record that is gone or cannot be used."""
+    """``(writing, row)`` of an open message, opened again only when it was written since; the row is None
+    for a record that is gone. One that cannot be read raises and is read again the next time: what it is
+    checked against (its seal, its body) can come back without a new writing."""
     folder = facts.messages if facts is not None else peer_message._pending_dir()
     stamp, kept = _file_stamp(folder / (ref + ".json")), _MESSAGE_RECIPIENTS["records"]
     held = kept.get(ref)
     if held is None or held[0] != stamp:
-        try:
-            held = stamp, peer_message._read_pending(ref) if stamp is not None else None
-        except ValueError:
-            held = stamp, None
-        kept[ref] = held
+        held = kept[ref] = stamp, peer_message._read_pending(ref) if stamp is not None else None
     return held
 
 
@@ -8989,7 +8996,7 @@ def _message_recipient(duty, facts, read_context):
     except Exception:  # noqa: BLE001 - a row that cannot be read waits for the next pass
         return None, None
     found = (to.get("harness"), to.get("session_id")) if to.get("session_id") else None, row.get("state")
-    if stand:
+    if stand and found[0] is not None and _seats_read(read_context):
         kept["rows"][ref] = stamp, found
     return found
 
@@ -9023,10 +9030,44 @@ def _away_look(duty, facts, read_context):
     return fingerprint, tuple(records), facts
 
 
+def _until_its_time(duty, facts, read_context):
+    """Seconds until time alone brings this duty on: its sender is told that it waits, or its thirty
+    days are over and it may close. ``inf`` when neither is still to come."""
+    intent, month = duty.get("intent") or {}, peer_obligations._UNDELIVERABLE_NS / 1e9
+    if intent.get("kind") == "registered-batch":
+        import dispatch_pending_delivery as pending
+        jobs = Path(intent["identity"]["jobs"])
+        row = read_context.registry_view(jobs).completion_attempt(intent["identity"]["attempt_id"])[0]
+        job = row.completion_metadata()
+        delivery_id = intent.get("notice_delivery_id") or job.get("delivery_id")
+        record = pending.read(jobs.parent, job.get("parent_sid", ""), delivery_id) if delivery_id else None
+        ends = [since + month for since in (duty["accepted_at"], pending.made_at(record or {})) if since is not None]
+    else:
+        _stamp, row = _message_record(_duty_transfer(duty), facts)
+        ends = [duty["accepted_at"] + month, row["created"] + _sender_delay_s(row)]
+    now = time.time()
+    return min((end - now for end in ends if end > now), default=math.inf)
+
+
+def _seats_read(read_context):
+    """Whether the seats can be read in this look: whose recipient is asked while they cannot be
+    stays with the session it names, which says nothing of where it goes."""
+    import dispatch_seat_handover as handover
+
+    def read():
+        try:
+            handover._pass_lineage_graph(read_context)
+            return True
+        except Exception:  # noqa: BLE001 - whatever keeps them from being read
+            return False
+    return read_context.recipient_census("listing:seats-read", read)
+
+
 def _waits_for_one_away(duty, away, facts, read_context):
     """Whether this duty, just tried, waits only for a session that does not run here now.
     ``away``: whom the consumer of a registered duty found so."""
-    if not _facts_stand(facts) or duty.get("state") not in {"pending", "unknown"}:
+    if (not _facts_stand(facts) or duty.get("state") not in {"pending", "unknown"}
+            or not _seats_read(read_context)):
         return False
     intent = duty.get("intent") or {}
     if intent.get("kind") == "registered-batch":
@@ -9138,16 +9179,22 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
                 # Put off only as the try itself saw it: what was written meanwhile, by it or by
                 # another carrier, is for the next pass to look at.
                 look = tried if _away_look(latest, facts, read_context) == tried else None
+        moment = math.inf
+        if look is not None and kind in {"message", "registered-batch"}:
+            try:
+                moment = _until_its_time(latest, facts, read_context)
+            except Exception:  # noqa: BLE001 - an away one whose time cannot be told is every pass's
+                look = look if retryable else None
         if away == _HELD_HERE:
             retry_state[duty_id] = None, time.monotonic(), 0   # its next try is due at once
         elif look is None:
             retry_state.pop(duty_id, None)
         else:
-            # A look at one whose recipient is away names all that could change its answer: only what
-            # time brings (its hour, its thirty days) is left for the longest wait to find.
+            # A look at one whose recipient is away names all that could change its answer, and what time
+            # brings (its hour, its thirty days) has its moment: the first pass after it tries again.
             attempts = prior[2] if prior is not None and prior[0] == look else (0 if retryable else 6)
-            retry_state[duty_id] = (
-                look, time.monotonic() + min(60.0, 2.0 ** min(attempts, 6)), attempts + 1)
+            wait = min(60.0, 2.0 ** min(attempts, 6), moment)
+            retry_state[duty_id] = look, time.monotonic() + wait, attempts + 1
     if undeliverable:
         try:
             _close_undeliverable(undeliverable, store, read_context=read_context)
@@ -10851,9 +10898,9 @@ def _run_obligations(args, helpers):
     facts_read, watches_read, watch_seats, state_roots = [None], [None], {}, [()]
     new_work = [False]   # whether an answer found work that no pass has seen
 
-    def publish_watches(snapshot, sessions=None):
-        """One complete readiness pass over the armed watches; ``sessions`` is a wake's own table.
-        Whether it went through."""
+    def publish_watches(snapshot, sessions=None, agents=None):
+        """One complete readiness pass over the armed watches; ``sessions`` is a wake's own table and
+        ``agents`` the targets it has read. Whether it went through."""
         if not runner_incarnation:
             return False
         try:
@@ -10874,7 +10921,7 @@ def _run_obligations(args, helpers):
                     _observation_process_scope():
                 _publish_watch_readiness(
                     store, snapshot, read_context=readiness_context,
-                    incarnation=runner_incarnation, seats=watch_seats)
+                    incarnation=runner_incarnation, seats=watch_seats, agents=agents)
             return True
         except Exception:  # noqa: BLE001 - the next wake or pass asks again
             return False
@@ -10907,7 +10954,8 @@ def _run_obligations(args, helpers):
             read = _watches_as_read(snapshot, facts_read[0], read_context)
             if read is None or read != watches_read[0]:
                 watches_read[0] = None
-                if publish_watches(snapshot, _pass_native_sessions(read_context)):
+                agents = {watch_id: observed for watch_id, _arm, _written, observed in (read or (None, ()))[1]}
+                if publish_watches(snapshot, _pass_native_sessions(read_context), agents):
                     watches_read[0] = read
             return _watch_readiness_pending(snapshot)
         return False
