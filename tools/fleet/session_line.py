@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import suppress
 import math
 import re
+import sys
 import time
 from .explorer.grid import cell_width, clip_cells
 from .model import project_of
@@ -238,6 +239,20 @@ def line_segments(values, columns, *, complete=False, reported_only=False, field
     if jobs and values.get("jobs"):
         words("jobs", values["jobs"], "loc_repo", 48 if complete else 24, 0, before=[(">_ ", "lvl_g")], minimum=4)
 
+    # Only the panel backend keeps a draw. Compare the words after observing
+    # this window, including the freshly calculated quota countdowns and Git
+    # labels. An unrelated file event need not fit the same words again.
+    observation = sys.modules.get("runtime_observation")
+    if observation is not None and observation.current_draw() is not None:
+        key = ("line-segments", columns, complete, reported_only,
+               frozenset(fields) if fields is not None else None, branch_room, jobs)
+        signature = tuple(tuple(group.values()) for group in groups)
+        return list(observation.kept_read(
+            key, (), lambda: tuple(_fit_line_groups(groups, columns)), also=signature))
+    return _fit_line_groups(groups, columns)
+
+
+def _fit_line_groups(groups, columns):
     separator = SEPARATOR
 
     def render():
@@ -265,7 +280,9 @@ def line_segments(values, columns, *, complete=False, reported_only=False, field
         for group in groups:
             group["budget"] = group["room"]
         for group in sorted(groups, key=lambda group: group["priority"]):
-            extra = max(0, size() - columns)
+            extra = size() - columns
+            if extra <= 0:
+                break
             group["budget"] -= min(extra, group["budget"] - group["minimum"])
         if size() > columns:
             separator = " "
