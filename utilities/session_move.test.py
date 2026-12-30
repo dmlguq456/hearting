@@ -574,11 +574,11 @@ class SessionMoveTest(unittest.TestCase):
         self.world(self.here, answers=[ANN], work={ANN: [["att-1", "rt-77", "open"]]})       # its own turn hides it
         self.refused("[74] Claude - work it started is still open: rt-77", **self.IN_ANN)
         self.world(self.here, work={}, answers=[ANN, BEN])
-        self.refused("[b2] Claude - not at rest, or something waits in the window (agent-working", **self.IN_ANN)
+        self.refused("[b2] Claude - not at rest, or something waits in the window (the session is still in a turn or waiting for an answer)", **self.IN_ANN)
         for turn in ("working", "blocked"):               # a form or a draft in it is no part of the turn
-            for shows in ("form-open", "draft"):
+            for shows, words in (("form-open", "a choice or confirmation dialog is open"), ("draft", "the input box holds unsent text")):
                 self.world(self.here, answers=[ANN], turn=turn, screen={"w1:p3": shows})
-                self.refused("[74] Claude - not at rest, or something waits in the window (%s)" % shows, **self.IN_ANN)
+                self.refused("[74] Claude - not at rest, or something waits in the window (%s)" % words, **self.IN_ANN)
         self.world(self.here, answers=[ANN], screen={}, runs={ANN: [["att-3", "", "live"]]})
         done = self.move("--dry-run", **self.IN_ANN)
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -598,7 +598,7 @@ class SessionMoveTest(unittest.TestCase):
             test.assertEqual((test.windows(test.here), test.windows(test.there)), (sorted(FILES), []))
 
         self.each(check, [
-            (lambda test: None, "[74] Claude - not at rest, or something waits in the window (agent-working"),  # it goes on
+            (lambda test: None, "[74] Claude - not at rest, or something waits in the window (the session is still in a turn"),  # it goes on
             (lambda test: test.world(test.here, answers=[], programs={BEN: "make (1 min)"}),
              "[b2] Claude - commands nobody registered still run in this window: make (1 min)"),
             (lambda test: (test.ways(how="before", needle="rsync --server"), test.world(test.here, answers=[])),
@@ -887,16 +887,21 @@ class SessionMoveTest(unittest.TestCase):
         self.refused("Claude on node-c is logged in with another account. Run `claude auth login` there",
                      "Codex is not logged in on node-c. Run `codex login` there", "Herdr is not running on node-c",
                      "Not enough free space on node-c (0.0 GB left)", "%s is missing on node-c, or it is another" % self.work,
-                     "[74] Claude - not at rest, or something waits in the window (agent-working-herdr)",
+                     "[74] Claude - not at rest, or something waits in the window (the session is still in a turn or waiting for an answer)",
                      "OpenCode windows cannot be moved yet", "[b2] Claude: no conversation to move was found")
 
     def test_a_state_that_could_not_be_seen_is_looked_at_again(self):
         unseen = "registered-bindings-unavailable"
         self.world(self.here, busy={ANN: [unseen] * 3})   # still so at the third look
-        self.refused("[74] Claude - not at rest, or something waits in the window (%s)" % unseen, argv=("74",))
-        for known in ("draft", "agent-working-herdr", "bound-registered-work-pending"):
+        self.refused("[74] Claude - not at rest, or something waits in the window (the work assigned to this session could not be read)",
+                     argv=("74",))
+        for known, words in (("draft", "the input box holds unsent text"), ("bound-registered-work-pending", "work registered on that window is still open"),
+                             ("agent-working-herdr", "the session is still in a turn or waiting for an answer"),
+                             ("target-identity-changed", "target-identity-changed")):      # (nobody has words for this one)
             self.world(self.here, busy={ANN: [known]})    # what is known is said at once
-            self.refused("(%s)" % known, argv=("74",))
+            self.refused("(%s)\n" % words, argv=("74",))
+        self.world(self.here, busy={ANN: ["draft"]})
+        self.assertIn("  [74] Claude - 쉬는 중이 아니거나 창에서 기다리는 것이 있습니다(입력창에 쓰던 글이 있습니다)\n", self.move("74", lang="ko").stdout)
         self.world(self.here, busy={ANN: [unseen] * 2})
         self.assertEqual(self.move("74").returncode, 0)
         self.assert_there((ANN,))

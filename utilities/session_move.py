@@ -539,6 +539,13 @@ def _letters(steward, window):
     return count
 
 
+def _in_words(steward, reason):
+    """What a window waits on, in the words its retire has for that, without what those say to do about a retire. A
+    reason that has no words stays as it is."""
+    words = re.split("[.;] ", steward._retire_wait_detail(reason))[0]
+    return reason if words.endswith(reason) else words
+
+
 def _busy(steward, window, t):
     """What an open window still has to do here, each a line."""
     programs = _programs(window)
@@ -548,7 +555,7 @@ def _busy(steward, window, t):
     if work:
         yield t("session_move.no.work", work=", ".join(sorted({route or attempt for attempt, route, _why in work})))
     elif waits:
-        yield t("session_move.no.busy", reason=waits)
+        yield t("session_move.no.busy", reason=_in_words(steward, waits))
     letters = _letters(steward, window)
     if letters:
         yield t("session_move.no.letters", count=letters)
