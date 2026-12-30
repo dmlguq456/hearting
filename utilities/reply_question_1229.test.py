@@ -239,6 +239,85 @@ class RaisedTest(Base):
                     self.assertEqual(self.rows(harness, None), [])
 
 
+# 12-30: every question raised in a real window in its first fifteen hours had one of these shapes, and none was
+# one to answer. (reply, the lines and choices the light model pointed at)
+TOLD = (
+    ("돌담을 셋 그릴지는 [ab]에 물어 두었습니다. 지금 정해 주실 것은 앞서 여쭌 다리 색(12번) 하나입니다.", [1], []),
+    ("둘 다 끝냈습니다.\n\n- 시안은 [ab]가 건네 드리고, 답을 주시기 전에는 만들지 않습니다.\n\n"
+     "**정해 주실 것:** 울타리 시안 넷, 새 문 시안(「이대로」 한마디면 됩니다), 앞뒤 그림입니다.", [3, 5], ["이대로"]),
+    ("앞으로 마무리 글에는 고르실 것을 다시 적지 않겠습니다. 시안의 답을 기다립니다.", [1], []),
+    ("**새 모양**\n1. 쓰지 않는 사본은 폴더만 없앱니다.\n2. 켜기 전에 「어느 폴더를 없애는지」 목록을 한 번 보여 드립니다. "
+     "그것만 확인해 주시면 됩니다.", [2, 3], []),
+    ("네, 그렇게 하겠습니다.\n\n| 지움 | 헌 울타리 |\n| 안 지움 | 다리 |\n\n1. **지우기:** 목록을 견줘 보여 드립니다. "
+     "확인해 주시면 비웁니다.", [1, 3, 4, 6], []),
+    ("**이상한 표시:** 지금은 없습니다. 보신 문구를 한 구절만 알려 주시면 찾아서 넘기겠습니다.", [1], []),
+    ("앞서 여쭌 울타리는 돌담과 나무 가운데 무엇으로 할까요?", [1], ["돌담", "나무"]),
+    ("**정해 주실 것 (패널에 있습니다):** 다리를 어디까지 이을지입니다. 그대로 좋으시면 1번을 골라 주시면 됩니다.", [1], []),
+)
+# Asked without a question mark, and still asked.
+CARRIED = (
+    ("임시 사본 하나가 남았습니다. 지워도 되는지 말씀해 주시면 지우겠습니다.", [1], []),
+    ("띄울지 말씀해 주시면 진행하고, 말씀이 없으면 백로그에 둡니다.", [1], []),
+    ("**정해 주실 것 둘**\n1. 연못을 지금 치울지입니다.", [1, 2], []),
+    ("다리는 자리를 골라 주시면 이어서 만듭니다. 왼쪽 둑과 오른쪽 둑 가운데 하나입니다.", [1], ["왼쪽 둑", "오른쪽 둑"]),
+    ("앞의 둘은 정하실 것이 없습니다. 셋째 울타리는 지울까요?", [1], []),
+    ("울타리를 지울까요? 이것 말고 정하실 것은 없습니다.", [1], []),
+)
+
+
+def decide(lines, choices):
+    return {"items": [{"kind": "decide", "lines": lines, "choices": choices, "recommended": None}]}
+
+
+class ToldTest(Base):
+    def test_words_that_only_tell_of_an_answer_raise_nothing_whatever_the_model_says(self):
+        for harness in HARNESSES:
+            for reply, lines, choices in TOLD:
+                with self.subTest(harness=harness, reply=reply[-40:]):
+                    self.end_turn(harness, reply, decide(lines, choices))
+                    self.assertEqual(self.rows(harness, None), [])
+
+    def test_a_question_a_sentence_carries_is_raised(self):
+        for harness in HARNESSES:
+            for reply, lines, choices in CARRIED:
+                with self.subTest(harness=harness, reply=reply[:30]):
+                    self.prompt(harness, "다음")
+                    self.end_turn(harness, reply, decide(lines, choices))
+                    self.assertEqual([row["detail"]["questions"][0]["choices"] for row in self.rows(harness)], [choices])
+
+    def test_a_reply_whose_last_word_is_that_nothing_is_left_never_reaches_the_model(self):
+        for harness in HARNESSES:
+            for last in ("지금 답하실 것은 없습니다.", "정하실 것은 없습니다.", "지금 고르실 것은 따로 없습니다."):
+                with self.subTest(harness=harness, last=last):
+                    self.end_turn(harness, "목록을 보여 드립니다. 확인해 주시면 비웁니다. 색은 나중에 골라 주세요.\n\n" + last, DELETE_ANSWER)
+                    self.assertEqual(self.rows(harness, None), [])
+        self.assertEqual(self.seen, [])
+
+    def test_a_question_another_window_has_open_is_shown_to_the_model(self):
+        """A window closes its report with what its supervisor's window has already asked."""
+        self.f.ask("claude", "supervising-window", "SUPERVISOR-FENCE 시안 넷을 이대로 할까요?", choices=("이대로", "3번 빼고"))
+        view = observation.read_answer_waits(jobs_paths=())
+        self.assertTrue(waits.publish_cache(view))
+        for harness in HARNESSES:
+            with self.subTest(harness=harness):
+                self.end_turn(harness, "시안 넷은 「3번 빼고」처럼 답해 주세요.", {"items": [{"kind": "open"}]})
+                listed = self.seen[-1].split("=== OPEN QUESTIONS (DATA) ===\n")[-1].split("=== END OPEN")[0]
+                self.assertIn("SUPERVISOR-FENCE", listed)
+        # What the board folds away is no longer before the person.
+        for item in view["items"]:
+            item["fold"] = "older"
+        self.assertTrue(waits.publish_cache(view))
+        self.end_turn("claude", "시안 넷은 「3번 빼고」처럼 답해 주세요.", {"items": [{"kind": "open"}]})
+        self.assertNotIn("SUPERVISOR-FENCE", self.seen[-1])
+
+    def test_a_piece_of_a_table_is_left_out_of_the_question(self):
+        reply = "| 지움 | 헌 울타리 |\n|---|---|\n| 안 지움 | 다리 |\n\n이대로 지울까요?"
+        for harness in HARNESSES:
+            with self.subTest(harness=harness):
+                self.end_turn(harness, reply, decide([1, 2, 3, 5], []))
+                self.assertEqual([row["question"] for row in self.rows(harness)], ["이대로 지울까요?"])
+
+
 class LeftAloneTest(Base):
     def test_nothing_that_hands_nothing_over_reaches_the_model(self):
         for reply in ("다 끝났습니다. 지금 정해 주실 것은 없습니다.",
