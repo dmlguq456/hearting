@@ -3995,7 +3995,9 @@ observed on the next pass, and a deferred unfinished settlement stays in the
 runner's outer signature. The attempt's own
 writes become the generation baseline after it finishes; later input changes
 remain visible to the next consumer. Pending records and current recipient,
-claim, and acknowledgement checks are still read on every pass. This is a
+claim, and acknowledgement checks are still read on every pass, but for a duty
+whose recipient does not run on this server (**Detached watch** names what has
+it looked at again). This is a
 scheduling optimization: it does not
 satisfy delivery, inspection, claim, mutation, or completion authority.
 Missing, unreadable, unstable, or untracked dependencies require a fresh
@@ -4506,7 +4508,17 @@ The obligation runner reads native session status once per existing pass, and wh
 between passes, and wakes matching observers. After a pass it rests as long as that pass took,
 at most 30 seconds (5 from when an armed watch's result waits on bound work); a new duty or
 completion record wakes it, and a wake inside that rest runs the new duty, the completions
-recorded since the pass, notices and the messages of running sessions without a whole pass. A meaningful idle/done, blocked, confirmed end, or confirmed successor result
+recorded since the pass, notices and the messages of running sessions without a whole pass.
+After a pass that changed nothing it goes on answering wakes for three times as long as it
+worked, still at most 30 seconds. Past the pass's own length it then looks every two seconds, woken or
+not, for what only a pass starts, and starts one when it comes up: an execution, a watcher, a
+completion courier or a job's wait hook that ended, a registry row or a question written, a session
+opened or closed, a seat that went on, a new duty, or a new release. An open retire, a first input,
+a message kept behind an interrupted Codex turn, or a question or job's end that its session could
+not take yet keeps the shorter rest, and no rest goes past the time something is to be tried again.
+A message or a job's end whose recipient does not run on this server is tried again when a session
+opens or closes, a seat goes on, a supervisor is named or its own records change, by the first pass
+after its hour or its thirty days, else within a minute. A meaningful idle/done, blocked, confirmed end, or confirmed successor result
 writes one receipt; working, unreadable, and unknown states write none. `join`/`status`/`ack`
 report the stored duty and observation; a fulfilled duty allows a new watch. A pane is only a
 location hint, not identity. Shared readiness remains target-bound and cannot settle a watch
