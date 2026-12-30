@@ -482,6 +482,57 @@ class RecallRelatedTest(ReadingCase):
         self.assertIn(r2, found.split(RELATED_HEAD)[0])
         self.assertIn(r1, after.split(RELATED_HEAD)[0])
 
+    def rows_about(self, *members):
+        """``{id: what its related line says after the topic}`` of ``members``, found from one result."""
+        finder = self.seed(f"폐점일을 뺀 합계의 기준 {self.counter}: 찾는말{self.counter}.")
+        topic, query = f"closing-days-{self.counter}", f"찾는말{self.counter}"
+        for rid in (finder, *members):
+            self.infer(rid, topic)
+        tail = self.recall(self.mem, query, "--no-touch").split(RELATED_HEAD, 1)[1].splitlines()
+        said = {line.split("…_")[1][:6]: line.split(f" · {topic}", 1)[1] for line in tail if line.startswith("  [")}
+        self.assertEqual(set(said), {rid[-6:] for rid in members}, tail)
+        self.counter += 1
+        return {rid: said[rid[-6:]] for rid in members}
+
+    def give_short(self, titles):
+        doc = {**self.input_doc(records=list(titles), mode="structure"), "fill": "titles"}
+        result, _batch = self.apply([{"kind": "classify", "record_id": rid, "short_title": title}
+                                     for rid, title in titles.items()], doc)
+        self.assertEqual(result["titles"], len(titles), result)
+
+    @staticmethod
+    def choice(question, answers):
+        import tidy_decisions
+        return tidy_decisions.decision_body(tidy_decisions.make_payload(question, answers, cwd="/synthetic"))
+
+    def test_a_line_says_the_answer_then_the_written_title_then_the_short_one(self):
+        question = "매출표의 휴무일 칸을 어떻게 둘까요? 지금은 모든 휴무일이 매출 0원으로 적혀서 하루 평균이 실제보다 낮게 나옵니다"
+        answered = self.seed(self.choice(question, ["빈칸으로 둔다"]), "--headline", "결정: 휴무일 칸 → 빈칸으로 둔다")
+        written = self.seed(R1_BODY, "--headline", R1_TITLE)
+        short = self.seed("tools/ledger/closing.py 는 폐점일 행을 건너뛴다.")
+        bare = self.seed("tools/ledger/header.py 는 머리 행을 두 번 읽는다.")
+        self.give_short({answered: "휴무일 칸의 모양", written: "환불 표기", short: "폐점일을 합계에서 빼는 곳"})
+        self.assertEqual(self.rows_about(answered, written), {
+            answered: f": [결정] 고른 답: 빈칸으로 둔다 — 질문: {question[:40].rstrip()}", written: f": {R1_TITLE}"})
+        self.assertEqual(self.rows_about(short, bare), {
+            short: ": 폐점일을 합계에서 빼는 곳 (inferred title)", bare: " (title from the body; not shown)"})
+
+    def test_a_decision_without_a_chosen_answer_takes_the_other_titles(self):
+        plain = self.seed("[결정] 매출표의 글꼴은 말로 정했다\n\n출처: 대화", "--headline", "매출표 글꼴 정한 것")
+        none = self.seed(self.choice("매출표의 색을 정할까요?", []))
+        bare = self.seed(self.choice("매출표의 너비를 정할까요?", []))
+        self.give_short({none: "매출표 색은 아직"})
+        self.assertEqual(self.rows_about(plain, none, bare), {
+            plain: ": 매출표 글꼴 정한 것", none: ": 매출표 색은 아직 (inferred title)",
+            bare: " (title from the body; not shown)"})
+
+    def test_a_short_title_of_an_earlier_text_is_not_shown(self):
+        rid = self.seed("tools/ledger/total.py 는 합계를 두 번 센다.")
+        self.give_short({rid: "합계를 두 번 세는 곳"})
+        self.assertEqual(self.rows_about(rid), {rid: ": 합계를 두 번 세는 곳 (inferred title)"})
+        self.sql("UPDATE records SET body=body||' (고침)' WHERE id=?", (rid,))
+        self.assertEqual(self.rows_about(rid), {rid: " (title from the body; not shown)"})
+
     def test_json_topic_all_and_global_scope_are_unchanged(self):
         self.approved_case()
         for args in (("휴무일", "--json", "--no-touch"), ("휴무일", "--topic", TOPIC, "--no-touch"),
@@ -662,7 +713,9 @@ class CostGuardTest(ReadingCase):
                     mock.patch.object(structure, "history_visible_ids", side_effect=AssertionError("project scan")):
                 found = structure.notes(mem, con, project, ids)
                 n_notes = len(count)
-                rel = structure.related(mem, con, project, ids, exclude=ids)
+                with mock.patch.object(structure, "short_titles", wraps=structure.short_titles) as short:
+                    rel = structure.related(mem, con, project, ids, exclude=ids)
+                self.assertEqual([len(call.args[1]) for call in short.call_args_list], [3])   # the rows' alone
         finally:
             con.close()
         return n_notes, len(count) - n_notes, found, rel
