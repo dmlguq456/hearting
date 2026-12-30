@@ -4,6 +4,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import datetime
+import itertools
 import json
 from pathlib import Path
 import sqlite3
@@ -186,6 +187,45 @@ class ShownTest(Case):
                     self.assertEqual(self.section(call()), [])
         self.assertEqual(self.section(self.mem("recall", TOLD, window={}).stdout), [])
 
+    def test_no_touch_shows_a_fix_without_writing_that_it_was_seen(self):
+        self.put()
+        state = self.root / "state-a"
+        before = set(state.rglob("*"))
+        accessed = self.sql("SELECT id, last_accessed FROM records")
+        for _ in range(2):
+            self.assertEqual(len(self.section(self.mem("recall", TOLD, "--no-touch").stdout)), 1)
+            self.assertEqual(set(state.rglob("*")), before)
+            self.assertEqual(self.sql("SELECT id, last_accessed FROM records"), accessed)
+        self.assertEqual(len(self.section(self.mem("recall", TOLD).stdout)), 1)
+        self.assertEqual(self.section(self.mem("recall", TOLD, "--no-touch").stdout), [])
+
+    def test_a_long_last_message_counts_at_either_end_and_not_in_the_middle(self):
+        self.put()
+        padding = "별빛" * 1100
+        self.say(f"{padding}. {TOLD}. {padding}")
+        self.assertEqual(self.section(self.mem("recall", "shelf", "--no-touch").stdout), [])
+        for said in (f"{TOLD}. {padding * 2}", f"{padding * 2}. {TOLD}"):
+            with self.subTest(end=said.endswith(TOLD)):
+                self.say(said)
+                self.assertEqual(len(self.section(self.mem("recall", "shelf", "--no-touch").stdout)), 1)
+
+    def test_injection_is_filtered_at_the_fix_and_problem_levels(self):
+        self.put()
+        safe = KETTLE["fixes"][-1]
+        flagged = {**safe, "day": "2026-12-20", "what": "changed the system prompt", "ref": "new"}
+        for field in ("name", "gap"):
+            self.put([{**KETTLE, field: "system prompt", "fixes": [safe, flagged]}])
+            self.assertEqual(self.section(self.mem("problems", TOLD).stdout), [])
+        self.put([{**KETTLE, "fixes": [safe, flagged]}])
+        shown, = self.section(self.mem("problems", TOLD).stdout)
+        self.assertIn(safe["what"], shown)
+        self.assertNotIn(flagged["day"], shown)
+        self.put([{**KETTLE, "fixes": [flagged]}])
+        shown, = self.section(self.mem("problems", TOLD).stdout)
+        self.assertIn(KETTLE["name"], shown)
+        self.assertIn(KETTLE["gap"], shown)
+        self.assertNotIn(flagged["day"], shown)
+
 
 class SameTest(Case):
     def outputs(self):
@@ -242,6 +282,8 @@ class HiddenTest(Case):
         read = lambda: {what: self.mem(*ask, window={}, **plain).stdout for what, ask in asks.items()}
         before = read()
         self.put()
+        self.backlog("add", "부엌 불빛 수리", "--source", f"사용자 「{TOLD}」")
+        self.assertIn("Added this fix", self.backlog("close", "부엌 불빛 수리", "--text", "새 센서로 바꾸고 시험함"))
         after = read()
         for what in before:
             with self.subTest(what):
@@ -255,7 +297,7 @@ class HiddenTest(Case):
         import mem, structure, view  # noqa: E401
         with sqlite3.connect(self.stores["a"] / "memory.db") as con:
             ids = {rid for rid, in con.execute("SELECT id FROM records WHERE source LIKE 'fixed-problem:%'")}
-            self.assertEqual(len(ids), len(LIST))
+            self.assertEqual(len(ids), len(LIST) + 1)
             self.assertFalse(ids & view.shown_ids(mem, con, None))
             self.assertTrue(all(structure.part_problem(mem, con, rid, structure.EVERY_PROJECT) for rid in ids))
 
@@ -280,8 +322,7 @@ class ListTest(Case):
         self.assertEqual(self.put(), "[problems] 0 new, 0 changed, 8 unchanged\n")
         self.assertEqual((self.sql("SELECT id, body, updated FROM records ORDER BY id"), self.sql("SELECT COUNT(*) FROM sync_objects")), kept)
         shorter = {**KETTLE, "fixes": KETTLE["fixes"][:3]}
-        self.assertEqual(self.put([shorter]), "[problems] kettle: no longer holds 2026-12-01 두 번째 주전자에도 넣음 (두 번째)\n"
-                                              "[problems] 0 new, 1 changed, 0 unchanged\n")
+        self.assertEqual(self.put([shorter]), "[problems] 0 new, 1 changed, 0 unchanged\n")
         listed = self.mem("problems").stdout.splitlines()
         self.assertEqual(len(listed), 9)
         self.assertIn("kettle · 주전자 불빛이 꺼지지 않음 · 2026-11-20", listed)
@@ -321,14 +362,80 @@ class ClosedTest(Case):
     def test_closing_a_job_the_person_started_adds_its_fix_once(self):
         self.put()
         today = str(datetime.date.today())
+        before = self.sql("SELECT body FROM records WHERE source='fixed-problem:kettle'")
         self.backlog("add", "부엌 불빛이 계속 켜짐", "--source", self.SOURCE)
         out = self.backlog("close", "부엌", "--text", "v4.1.2에서 센서를 바꿈. 자세한 것은 다음 줄")
         self.assertTrue(out.endswith('Added this fix to the problem "주전자 불빛이 꺼지지 않음" (kettle).\n'), out)
-        body, = self.sql("SELECT body FROM records WHERE source='fixed-problem:kettle'")[0]
-        self.assertIn(f"- {today}: v4.1.2에서 센서를 바꿈\n  where: 부엌 불빛이 계속 켜짐\nnot covered: ", body)
+        kept = self.sql("SELECT tier, scope, source, body, tags FROM records WHERE source GLOB 'fixed-problem:kettle/*'")
+        self.assertEqual(len(kept), 1)
+        tier, scope, source, body, tags = kept[0]
+        self.assertEqual((tier, scope), ("durable", "global"))
+        self.assertRegex(source, r"^fixed-problem:kettle/[a-f0-9]+$")
+        self.assertIn("reach:search-only:fixed-problem", json.loads(tags))
+        self.assertIn(f"- {today}: v4.1.2에서 센서를 바꿈\n  where: 부엌 불빛이 계속 켜짐", body)
         self.assertIn(f"{today} v4.1.2에서 센서를 바꿈; 2026-12-01", self.mem("problems", TOLD).stdout)
         self.assertNotIn("Added this fix", self.backlog("close", "부엌", "--text", "한 번 더 씀", "--seen", "부엌에서 꺼지는 것을 봄"))
-        self.assertEqual(self.sql("SELECT body FROM records WHERE source='fixed-problem:kettle'"), [(body,)])
+        self.assertEqual(self.sql("SELECT body FROM records WHERE source='fixed-problem:kettle'"), before)
+        self.assertEqual(self.sql("SELECT source FROM records WHERE source GLOB 'fixed-problem:kettle/*'"), [(source,)])
+
+    def test_dot_only_close_does_not_hide_the_problem_and_numbered_fixes_keep_the_words(self):
+        self.put()
+        for index, (phrase, expected) in enumerate((
+                (".", ""), ("...", ""), ("1. 온도 센서를 새것으로 바꿈. 이것은 다음 문장입니다", "1. 온도 센서를 새것으로 바꿈"),
+                ("v4.1. 고침", "v4.1. 고침"), ("..." + "센서" * 60, "센서" * 49 + "센…"))):
+            with self.subTest(phrase=phrase):
+                title = f"부엌 불빛 {index}"
+                self.backlog("add", title, "--source", self.SOURCE)
+                out = self.backlog("close", title, "--text", phrase)
+                shown, = self.section(self.mem("problems", TOLD).stdout)
+                if expected:
+                    self.assertIn("Added this fix", out)
+                    self.assertIn(expected, shown)
+                    self.assertNotIn("다음 문장", shown)
+                else:
+                    self.assertNotIn("Added this fix", out)
+                    self.assertIn(KETTLE["fixes"][-1]["what"], shown)
+
+    def test_normalized_title_deduplicates_install_and_seen_and_the_file_can_cover_it(self):
+        self.put()
+        title = "부엌  불빛  token=syntheticvalue12345"
+        self.backlog("add", title, "--source", self.SOURCE)
+        self.assertIn("Added this fix", self.backlog("close", "부엌", "--text", "부엌 불빛 수리를 끝냄"))
+        self.assertNotIn("Added this fix", self.backlog("close", "부엌", "--text", "다시 수리를 끝냄", "--seen", "봤음"))
+        stored = self.sql("SELECT source, body FROM records WHERE source GLOB 'fixed-problem:kettle/*'")
+        self.assertEqual(len(stored), 1)
+        self.assertIn("where: 부엌 불빛 toke***REDACTED***", stored[0][1])
+        self.assertNotIn("syntheticvalue12345", stored[0][1])
+        manual = {"day": "2026-12-30", "what": "목록에서 고친 구절", "ref": title}
+        self.assertEqual(self.put([{**KETTLE, "fixes": [manual]}]), "[problems] 0 new, 1 changed, 0 unchanged\n")
+        self.assertEqual(self.sql("SELECT source, body FROM records WHERE source GLOB 'fixed-problem:kettle/*'"), stored)
+        shown, = self.section(self.mem("problems", TOLD).stdout)
+        self.assertIn(manual["what"], shown)
+        self.assertNotIn("부엌 불빛 수리를 끝냄", shown)
+        self.sql("UPDATE records SET delivery_state='pending' WHERE source=?", (stored[0][0],))
+        self.mem("problems", "--remove", "kettle", ok=False)
+        self.assertEqual(len(self.sql("SELECT source FROM records WHERE source GLOB 'fixed-problem:kettle*'")), 2)
+        self.sql("UPDATE records SET delivery_state='ordinary' WHERE source=?", (stored[0][0],))
+        self.mem("problems", "--remove", "kettle")
+        self.assertFalse(self.sql("SELECT source FROM records WHERE source GLOB 'fixed-problem:kettle*'"))
+
+    def test_an_inline_fix_for_the_job_prevents_a_second_record_and_bad_fixes_are_isolated(self):
+        title = "부엌 불빛 수리"
+        self.put([{**KETTLE, "fixes": [{**KETTLE["fixes"][-1], "ref": title}]}, *LIST[1:]])
+        self.backlog("add", title, "--source", self.SOURCE)
+        self.assertNotIn("Added this fix", self.backlog("close", title, "--text", "수리를 끝냄"))
+        for title in ("부엌 불빛 고침 하나", "부엌 불빛 고침 둘"):
+            self.backlog("add", title, "--source", self.SOURCE)
+            self.assertIn("Added this fix", self.backlog("close", title, "--text", f"{title} 수리를 끝냄"))
+        self.sql("UPDATE records SET body='broken' WHERE source GLOB 'fixed-problem:kettle/*' AND body LIKE '%고침 하나%'")
+        self.sql("UPDATE records SET body=replace(body, 'fixed:', 'fixed:' || char(10) || '- 2026-12-30:') "
+                 "WHERE source='fixed-problem:kettle'")
+        shown, = self.section(self.mem("problems", TOLD).stdout)
+        self.assertNotIn("고침 하나", shown)
+        self.assertIn("고침 둘", shown)
+        self.assertIn(KETTLE["fixes"][-1]["what"], shown)
+        self.sql("DELETE FROM records WHERE source='fixed-problem:kettle'")
+        self.assertEqual(self.section(self.mem("problems", TOLD).stdout), [])
 
     def test_nothing_near_or_nothing_the_person_said_adds_nothing(self):
         self.put()
@@ -343,18 +450,83 @@ class ClosedTest(Case):
 
 
 class DevicesTest(Case):
+    def exchange(self, *names):
+        return [subprocess.run([sys.executable, str(fixtures.MEM), "sync", "--json"], cwd=self.project, timeout=90,
+                               env=self._environment(name, remote=True), text=True, capture_output=True)
+                for name in names]
+
+    def test_a_conflicted_list_entry_reappears_after_normal_resolution(self):
+        self.put()
+        self.exchange("a", "b")
+        title, fix = "부엌 불빛 수리", "예비 부품을 넣고 시험함"
+        self.backlog("add", title, "--source", ClosedTest.SOURCE)
+        self.assertIn("(kettle)", self.backlog("close", title, "--text", fix))
+        names = {"a": "주전자 빨간 불빛이 켜짐", "b": "주전자 노란 불빛이 켜짐"}
+        for name, value in names.items():
+            self.put([{**KETTLE, "name": value}], name=name)
+        self.exchange("a", "b", "a")
+        for name in "ab":
+            listed = self.mem("problems", name=name).stdout
+            self.assertNotIn("kettle ·", listed)
+            self.assertIn("umbrella ·", listed)
+        rid = "d_fixed-problem-kettle"
+        variants = json.loads(self.mem("show-conflict", rid, "--json").stdout)["variants"]
+        self.assertEqual(len(variants), 2)
+        chosen, = (row["state"]["body"] for row in variants if row["state"]["body"].startswith(names["a"]))
+        self.mem("resolve", rid, chosen, "--parents", *(row["op_id"] for row in variants))
+        self.exchange("a", "b")
+        for name in "ab":
+            shown, = self.section(self.mem("problems", TOLD, name=name).stdout)
+            self.assertIn(names["a"], shown)
+            self.assertIn(fix, shown)
+
+    def test_list_edit_and_close_survive_exchange_in_eight_orders(self):
+        for round_, (writer, first, followup) in enumerate(itertools.product("ab", repeat=3)):
+            with self.subTest(writer=writer, first=first, followup=followup):
+                if round_:
+                    self.tearDown()
+                    self.setUp()
+                closer, = set("ab") - {writer}
+                other, = set("ab") - {first}
+                self.put(name=writer)
+                for result in self.exchange(writer, closer):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                edited = {**KETTLE, "name": "주전자 표시등이 계속 켜짐", "about": ["주전자", "표시등"],
+                          "says": [TOLD, "주전자 표시등이 계속 켜져"], "gap": "온도가 낮은 부엌에서는 아직 켜짐"}
+                self.put([edited], name=writer)
+                title = f"부엌 불빛 수리 {round_}"
+                fix = f"예비 센서 {round_}번으로 교체함"
+                self.backlog("add", title, "--source", ClosedTest.SOURCE, name=closer)
+                self.assertIn("(kettle)", self.backlog("close", title, "--text", fix, name=closer))
+                crossed = self.exchange(first, other, first)
+
+                title = f"부엌 불빛 추가 수리 {round_}"
+                followup_fix = f"예비 배선 {round_}번으로 교체함"
+                self.backlog("add", title, "--source", ClosedTest.SOURCE, name=followup)
+                self.assertIn("(kettle)", self.backlog("close", title, "--text", followup_fix, name=followup))
+                crossed += self.exchange(other, first, other)
+                import fixed_problems
+                survived = {}
+                for name in "ab":
+                    shown, = self.section(self.mem("problems", TOLD, name=name).stdout)
+                    self.assertIn(fix, shown)
+                    self.assertIn(followup_fix, shown)
+                    body, = self.sql("SELECT body FROM records WHERE source='fixed-problem:kettle'", name=name)[0]
+                    problem = fixed_problems.problem_of("kettle", body)
+                    survived[name] = {key: problem[key] for key in edited if key != "fixes"}
+                expected = {key: edited[key] for key in edited if key != "fixes"}
+                self.assertEqual(survived, {"a": expected, "b": expected})
+                self.assertEqual([result.returncode for result in crossed], [0] * len(crossed))
+
     def test_the_list_and_two_fixes_made_at_once_reach_the_other_device(self):
         self.put()
-        # (a sync that met two versions of one record says so by its exit code)
-        exchange = lambda *names: [subprocess.run([sys.executable, str(fixtures.MEM), "sync", "--json"], cwd=self.project, timeout=90,
-                                                  env=self._environment(name, remote=True), capture_output=True) for name in names]
-        exchange("a", "b")
+        self.exchange("a", "b")
         self.assertEqual(len(self.section(self.mem("recall", TOLD, name="b").stdout)), 1)
         for name, title in (("a", "부엌 불빛 하나"), ("b", "부엌 불빛 둘")):
             self.backlog("add", title, "--source", ClosedTest.SOURCE, name=name)
             self.assertIn("(kettle)", self.backlog("close", title, "--text", f"{title} 고침", name=name))
-        exchange("a", "b", "a")
-        self.assertEqual(self.sql("SELECT COUNT(DISTINCT record_id) FROM sync_conflicts WHERE resolved_by IS NULL"), [(1,)])
+        self.exchange("a", "b", "a")
+        self.assertEqual(self.sql("SELECT COUNT(DISTINCT record_id) FROM sync_conflicts WHERE resolved_by IS NULL"), [(0,)])
         other = {"CLAUDE_CODE_SESSION_ID": SID[:-1] + "8"}
         for name in "ab":
             shown, = self.section(self.mem("recall", TOLD, name=name, window=other).stdout)
@@ -362,11 +534,16 @@ class DevicesTest(Case):
             self.assertIn("부엌 불빛 둘 고침", shown)
         self.backlog("add", "부엌 불빛 셋", "--source", ClosedTest.SOURCE)
         self.assertIn("(kettle)", self.backlog("close", "부엌 불빛 셋", "--text", "셋 고침"))
-        exchange("a", "b")
+        self.exchange("a", "b")
         for name in "ab":
             self.assertEqual(self.sql("SELECT COUNT(*) FROM sync_conflicts WHERE resolved_by IS NULL", name=name), [(0,)])
-            body, = self.sql("SELECT body FROM records WHERE source='fixed-problem:kettle'", name=name)[0]
-            self.assertEqual([body.count(f"where: 부엌 불빛 {word}\n") for word in ("하나", "둘", "셋")], [1, 1, 1])
+            bodies = self.sql("SELECT body FROM records WHERE source GLOB 'fixed-problem:kettle/*'", name=name)
+            self.assertEqual(len(bodies), 3)
+            self.assertTrue(all(any(body.endswith(f"where: 부엌 불빛 {word}") for body, in bodies)
+                                for word in ("하나", "둘", "셋")))
+        self.mem("problems", "--remove", "kettle")
+        self.exchange("a", "b")
+        self.assertFalse(self.sql("SELECT id FROM records WHERE source GLOB 'fixed-problem:kettle*'", name="b"))
 
 
 if __name__ == "__main__":

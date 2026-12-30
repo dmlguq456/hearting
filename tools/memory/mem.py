@@ -4954,13 +4954,13 @@ def _known_problems(con):
         return []
 
 
-def _fixed_before(stream, *, quoted="", asked="", problems=None):
+def _fixed_before(stream, *, quoted="", asked="", problems=None, touch=True):
     """After a command's own output, what was fixed before of a problem its text tells of (memory-system D-119): the
     person's words quoted in ``quoted``, the whole of the search ``asked``."""
     try:
         import fixed_problems as fixed
-        fixed.show(stream, fixed.notice(_this_module(), [*((text, fixed.SAID) for text in fixed.quotes(quoted)),
-                                                         (asked, fixed.ASKED)], problems))
+        texts = [(text, fixed.SAID) for text in fixed.quotes(quoted)]
+        stream.write(fixed.notice(_this_module(), [*texts, (asked, fixed.ASKED)], problems, touch=touch))
     except Exception:  # noqa: BLE001 - the command's outcome never depends on it
         pass
 
@@ -13442,7 +13442,7 @@ def _cli_main():
             sys.stderr.write(f"[recall] read-only lookup failed: {exc}\n")
             sys.exit(2)
         if problems:
-            _fixed_before(sys.stdout, asked=args.query, problems=problems)
+            _fixed_before(sys.stdout, asked=args.query, problems=problems, touch=not args.no_touch)
     elif args.cmd == "candidates":
         if _PROBE_PROJECT is not None:  # None: git did not answer in time, no candidates
             candidates(args.query, limit=args.limit, max_bytes=args.max_bytes,

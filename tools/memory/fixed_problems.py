@@ -1,8 +1,7 @@
 """What was fixed before, shown where the person tells of the same problem again (memory-system D-119).
 
-One problem is one record (``mem_base.PROBLEM_SOURCE`` + its id; durable, global): its name, what it is ``about``,
-short things a person would ``say`` of it, each fix (day, what, where) and the case they do not cover. The body is a
-text to read, and ``problem_of`` reads it back. Exchange carries it to every device; no reader of memories shows it.
+Each problem has a list record. Closing a backlog job adds a separate fix record. Both are durable and global,
+share the ``mem_base.PROBLEM_SOURCE`` prefix, and travel through ordinary memory exchange.
 
 ``notice`` is the one section a person's own window gets after ``mem add``, ``mem note``, ``mem recall`` and
 ``hearting run backlog add``. It compares letters only (``Problems``), so a line is a candidate the window judges.
@@ -13,6 +12,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import datetime
+import hashlib
 import json
 import math
 import re
@@ -21,10 +21,10 @@ import sys
 import time
 from pathlib import Path
 
-from mem_base import INJECTION_PAT, PROBLEM_SOURCE, PROBLEM_TAG, PROBLEM_TYPE
+from mem_base import INJECTION_PAT, PROBLEM_SOURCE, PROBLEM_TAG, PROBLEM_TYPE, sanitize
 
 SAID, ASKED, CLOSED = .22, .25, .30     # how near the person's words, a search and a closed job must be
-LAST_WORDS_SECONDS = 15 * 60
+LAST_WORDS_SECONDS, LAST_WORDS_EDGE = 15 * 60, 2000
 SHOWN_PROBLEMS = SHOWN_FIXES = 3
 LINE, NAME, GAP, WHAT = 300, 60, 100, 100
 HEAD = ("[fixed before] If this is a problem the person is telling of, say first when it was fixed and what was "
@@ -36,8 +36,10 @@ _SESSION = re.compile(r"\[[0-9a-z]{2}\]")       # how a window is called: "[fe] 
 _UNKNOWN, _ENOUGH = .6, 14                      # the share of a rare piece no problem has; the weight that is enough
 _QUOTE = re.compile(r"「([^」]+)」|“([^”]+)”")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-_FIX = re.compile(r"(\d{4}-\d{2}-\d{2}): (.+)")
+_FIX = re.compile(r"^- (\d{4}-\d{2}-\d{2}): ([^\n]+)(?:\n  where: ([^\n]+))?$", re.MULTILINE)
 _INTRO = "A problem the person told of, with what was fixed and when. `mem problems` keeps this record."
+_RECORD = ("durable", "global", PROBLEM_TYPE)
+_HELD = "tier='durable' AND scope='global' AND type=?"
 
 
 def _pieces(text):
@@ -95,11 +97,14 @@ def quotes(*texts):
 
 
 # ---------- the record ----------
+def _fix_body(fix):
+    day, what, ref = (fix[key] for key in ("day", "what", "ref"))
+    return f"- {day}: {what}" + (f"\n  where: {ref}" if ref else "")
+
+
 def body_of(problem):
     lines = [problem["name"], _INTRO, "", "about:", *(f"- {name}" for name in problem["about"]),
-             "says:", *(f"- {say}" for say in problem["says"]), "fixed:"]
-    for fix in problem["fixes"]:
-        lines += [f"- {fix['day']}: {fix['what']}", *([f"  where: {fix['ref']}"] if fix["ref"] else [])]
+             "says:", *(f"- {say}" for say in problem["says"]), "fixed:", *map(_fix_body, problem["fixes"])]
     return "\n".join([*lines, *([f"not covered: {problem['gap']}"] if problem["gap"] else [])])
 
 
@@ -107,43 +112,36 @@ def problem_of(key, body):
     """The problem a record's text holds, None where it does not read as one."""
     lines = str(body or "").splitlines()
     found = {"id": key, "name": lines[0].strip() if lines else "", "about": [], "says": [], "fixes": [], "gap": ""}
-    part, parts = None, {"about:": "about", "says:": "says", "fixed:": "fixes"}
+    part, parts, fix_lines = None, {"about:": "about", "says:": "says", "fixed:": "fixes"}, []
     for line in lines[1:]:
         if line in parts:
             part = parts.pop(line)
         elif line.startswith("not covered: ") and part == "fixes":
             found["gap"] = line[len("not covered: "):]
-        elif line.startswith("  where: ") and part == "fixes" and found["fixes"]:
-            found["fixes"][-1]["ref"] = line[len("  where: "):]
-        elif line.startswith("- ") and part == "fixes":
-            if not (fix := _FIX.fullmatch(line[2:])):
-                return None
-            found["fixes"].append({"day": fix.group(1), "what": fix.group(2), "ref": ""})
+        elif part == "fixes":
+            fix_lines.append(line)
         elif line.startswith("- ") and part:
             found[part].append(line[2:])
+    found["fixes"] = [{"day": day, "what": what, "ref": ref}
+                      for day, what, ref in _FIX.findall("\n".join(fix_lines)) if what.strip()]
     return found if found["name"] and not parts else None
 
 
-def _joined(one, other):
-    """Two devices' versions of a problem: the fixes of both."""
-    return {**other, "fixes": one["fixes"] + [fix for fix in other["fixes"] if fix not in one["fixes"]]}
-
-
 def load(con):
-    """The problems the store holds, in one order on every device; a record that cannot be read is left out."""
-    held = "type=? AND status='active' AND substr(source, 1, ?)=?"
-    named = (PROBLEM_TYPE, len(PROBLEM_SOURCE), PROBLEM_SOURCE)
-    rows = con.execute(f"SELECT source, body FROM records WHERE {held} ORDER BY source, id", named).fetchall()
-    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_conflicts'").fetchone():
-        fields = ", ".join(f"json_extract(version, '$.{name}') AS {name}" for name in ("source", "body", "type", "status"))
-        rows += con.execute(f"SELECT source, body FROM (SELECT {fields}, op_id FROM (SELECT op_id, CAST(variant_bytes AS TEXT) AS "
-                            f"version FROM sync_conflicts WHERE resolved_by IS NULL)) WHERE {held} ORDER BY source, op_id", named)
+    """Read each list record before its fixes; ordinary memory conflicts have no active row."""
     problems = {}
+    rows = con.execute(f"SELECT source, body FROM records WHERE {_HELD} AND status='active' AND source GLOB ?"
+                       " ORDER BY source, id", (PROBLEM_TYPE, PROBLEM_SOURCE + "*"))
     for source, body in rows:
-        key = source[len(PROBLEM_SOURCE):]
-        if problem := problem_of(key, body):
-            problems[key] = _joined(problems[key], problem) if key in problems else problem
-    return [problems[key] for key in sorted(problems)]
+        key, child, _ = source[len(PROBLEM_SOURCE):].partition("/")
+        if not child and (problem := problem_of(key, body)) is not None:
+            problems[key] = problem
+        elif child and key in problems and isinstance(body, str) and (fix := _FIX.fullmatch(body)):
+            day, what, ref = fix.groups()
+            held = problems[key]["fixes"]
+            if what.strip() and ref and all(f["ref"] != ref for f in held):
+                held.append({"day": day, "what": what, "ref": ref})
+    return list(problems.values())
 
 
 def read(mem):
@@ -166,16 +164,20 @@ def _newest(problem):
 
 def line(problem):
     """One problem on one line: its fixes, the newest first, and the case they do not cover."""
-    start = f"  - {_cut(problem['name'], NAME)}: "
+    start = f"  - {_cut(problem['name'], NAME)}"
     left = f". Not covered: {_cut(problem['gap'], GAP)}" if problem["gap"] else ""
-    said = [f"{fix['day']} {fix['what']}" for fix in _newest(problem)[:SHOWN_FIXES]]
+    said = [f"{fix['day']} {fix['what']}" for fix in _newest(problem) if not INJECTION_PAT.search(fix["what"])][:SHOWN_FIXES]
+    if not said:
+        return start + left
+    start += ": "
     while len(said) > 1 and len(start + "; ".join(said) + left) > LINE:
         said.pop()
     return start + _cut("; ".join(said), LINE - len(start) - len(left)) + left
 
 
 def _section(problems):
-    lines = [text for text in map(line, problems) if not INJECTION_PAT.search(text)]
+    lines = [line(problem) for problem in problems
+             if not any(INJECTION_PAT.search(problem[key]) for key in ("name", "gap"))]
     return "\n".join([HEAD, *lines]) + "\n" if lines else ""
 
 
@@ -199,11 +201,11 @@ def _last_words(harness, sid):
         return ""
 
 
-def _unshown(mem, sid, problems):
+def _unshown(mem, sid, problems, *, touch):
     """Those this window was not shown today, now counted as shown; beside what prompt candidates keep of it."""
     digest, name = mem._seen_names(sid, "fixed-problems")
     now, today = time.time(), datetime.date.today()
-    with mem._seen_lock(name) as held:
+    with (mem._seen_lock(name) if touch else contextlib.nullcontext(False)) as held:
         state = mem._seen_load(name, now)
         new = [problem for problem in problems
                if datetime.date.fromtimestamp(state["ids"].get(problem["id"], 0)) != today]
@@ -213,7 +215,7 @@ def _unshown(mem, sid, problems):
     return new
 
 
-def notice(mem, texts, problems=None):
+def notice(mem, texts, problems=None, *, touch=True):
     """The section for a command whose own ``(text, least score)`` pairs are ``texts``, '' for none. ``problems``: what
     the command has already read of the store."""
     try:
@@ -221,76 +223,70 @@ def notice(mem, texts, problems=None):
         window = _window(mem) if problems else None
         if window is None:
             return ""
-        near = nearest(problems, [*texts, (_last_words(*window), SAID)])
-        return _section(_unshown(mem, window[1], [problem for problem in near if problem["fixes"]][:SHOWN_PROBLEMS]))
+        said = _last_words(*window)
+        if len(said) > 2 * LAST_WORDS_EDGE:
+            said = said[:LAST_WORDS_EDGE] + "\n" + said[-LAST_WORDS_EDGE:]
+        near = nearest(problems, [*texts, (said, SAID)])
+        return _section(_unshown(mem, window[1], [p for p in near if p["fixes"]][:SHOWN_PROBLEMS], touch=touch))
     except (Exception, SystemExit):  # noqa: BLE001 - see the module's last sentence
         return ""
 
 
-def show(stream, text):
-    with contextlib.suppress(OSError, ValueError):
-        stream.write(text)
-
-
 # ---------- writing ----------
-def _settle(mem):
-    """Write one text for each problem that two devices changed at once: the fixes of both."""
-    versions = {}
-    con = mem.get_con()
-    try:
-        for rid, op_id, version in con.execute("SELECT record_id, op_id, CAST(variant_bytes AS TEXT) FROM sync_conflicts "
-                                               "WHERE resolved_by IS NULL ORDER BY op_id"):
-            state = json.loads(version)
-            if mem.own_list(state.get("type"), state.get("source")) and state["source"].startswith(PROBLEM_SOURCE):
-                versions.setdefault((rid, state["source"][len(PROBLEM_SOURCE):]), []).append(op_id)
-        joined = {problem["id"]: body_of(problem) for problem in load(con)} if versions else {}
-    finally:
-        con.close()
-    for (rid, key), parents in versions.items():
-        with contextlib.redirect_stdout(sys.stderr):
-            mem.resolve_conflict(rid, joined.get(key), parents=parents)
+def _put(mem, problem):
+    key, body, status = problem["id"], sanitize(body_of(problem))[0], "new"
+
+    def replace(previous, tags, links):
+        nonlocal status
+        status = "same" if previous == body else "changed"
+        return (body, tags or [PROBLEM_TAG], links) if status == "changed" else None
+
+    kept = mem.write_record(*_RECORD, body, tags=[PROBLEM_TAG], source=PROBLEM_SOURCE + key, quiet=True,
+                            headline=problem["name"], record_id=f"d_fixed-problem-{key}", dedup_body=False, upsert=replace)
+    return status if kept else None
 
 
-def _write(mem, key, change, *, start=None):
-    """Keep what ``change(problem)`` makes of the problem ``key``, or begin it with ``start`` →
-    ``"new"``, ``"changed"``, ``"same"``, or None for no such record."""
-    source, operation = PROBLEM_SOURCE + key, []
-
-    def text(problem):
-        return mem.sanitize(body_of(problem))[0]
-
-    def changed(body, tags, links):
-        new = change(problem_of(key, body))
-        return None if new is None or text(new) == body else (text(new), tags or [PROBLEM_TAG], links)
-
-    def missing(con):
-        known.append(mem.find_by_source("durable", "global", PROBLEM_TYPE, source, "global", con))
-        return start is None and known[0] is None
-
-    known = []
-    first = start or {"id": key, "name": "a problem that is already kept", "about": [], "says": [], "fixes": [], "gap": ""}
-    kept = mem.write_record("durable", "global", PROBLEM_TYPE, text(first), tags=[PROBLEM_TAG], source=source, quiet=True,
-                            headline=start and start["name"], record_id=f"d_fixed-problem-{key}", dedup_body=False,
-                            upsert=changed, guard=missing, retry_guard=False,
-                            before_commit=lambda _con, op_id: operation.append(op_id))
-    return None if kept is None else "same" if not operation else "changed" if known[0] else "new"
+def _summary(what):
+    text = sanitize(_one_line(what))[0].lstrip(".!?。… ")
+    for end in re.finditer(r"[.!?。]+(?=\s|$)", text):
+        if end.start() >= WHAT:
+            break
+        if sum(ch.isalnum() for ch in text[:end.start()]) > 10:
+            text = text[:end.end()]
+            break
+    text = _cut(text.rstrip(".。"), WHAT)
+    return text if any(ch.isalnum() for ch in text) else ""
 
 
 def fixed(mem, *, title, words, what, day):
     """A job the person's words started is installed or closed: one line under the one problem nearest to its title and
     those ``words`` → that problem, None when there is none or the job stands under one already."""
+    ref, what = sanitize(_one_line(title))[0], _summary(what)
+    if not what:
+        return None
     problems = read(mem)
-    if any(fix["ref"] == title for problem in problems for fix in problem["fixes"]):
+    if any(fix["ref"] == ref for problem in problems for fix in problem["fixes"]):
         return None
     near = nearest(problems, [("\n".join([title, *words]), CLOSED)])
     if not near:
         return None
-    new = {"day": day, "what": _cut(re.split(r"(?<=[.!?。])\s+", _one_line(what))[0].rstrip(".。"), WHAT), "ref": _one_line(title)}
+    key = near[0]["id"]
+    suffix = hashlib.sha256(ref.encode()).hexdigest()[:16]
+    parent = PROBLEM_SOURCE + key
+    source = f"{parent}/{suffix}"
 
-    def add(problem):
-        return problem and {**problem, "fixes": [*problem["fixes"], new]}
-    _settle(mem)
-    return near[0] if _write(mem, near[0]["id"], add) == "changed" else None
+    def blocked(con):
+        if mem.find_by_source(*_RECORD, source, "global", con):
+            return True
+        row = con.execute(f"SELECT body FROM records WHERE {_HELD} AND status='active' AND source=?",
+                          (PROBLEM_TYPE, parent)).fetchone()
+        problem = row and problem_of(key, row[0])
+        return not problem or any(fix["ref"] == ref for fix in problem["fixes"])
+
+    kept = mem.write_record(*_RECORD, _fix_body({"day": day, "what": what, "ref": ref}),
+                            tags=[PROBLEM_TAG], source=source, quiet=True, record_id=f"d_fixed-job-{key}-{suffix}",
+                            dedup_body=False, guard=blocked)
+    return near[0] if kept else None
 
 
 def _one_line(text):
@@ -337,32 +333,30 @@ def _put_file(mem, path):
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"[problems] {exc}; nothing written\n")
         return 2
-    counts = collections.Counter()
-    _settle(mem)
-    for problem in given:
-        gone = []
-
-        def replaced(old, problem=problem, gone=gone):
-            gone[:] = [fix for fix in (old or {"fixes": []})["fixes"] if fix not in problem["fixes"]]
-            return problem
-        counts[_write(mem, problem["id"], replaced, start=problem)] += 1
-        for fix in gone:        # a job closed since may have added it: said, so that it can be put back
-            print(f"[problems] {problem['id']}: no longer holds {fix['day']} {fix['what']}"
-                  + (f" ({fix['ref']})" if fix["ref"] else ""))
+    counts = collections.Counter(_put(mem, problem) for problem in given)
     print(f"[problems] {counts['new']} new, {counts['changed']} changed, {counts['same']} unchanged")
     return 0
 
 
 def _remove(mem, key):
-    _settle(mem)
-    con = mem.get_con()
-    try:
-        ids = [rid for rid, in con.execute("SELECT id FROM records WHERE type=? AND source=?", (PROBLEM_TYPE, PROBLEM_SOURCE + key))]
-    finally:
-        con.close()
-    removed = [rid for rid in ids if mem.delete_record(rid, quiet=True, journal=False)]
-    print(f"[problems] removed {key}" if removed else f"[problems] no such problem: {key}")
-    return 0 if removed else 1
+    source = PROBLEM_SOURCE + key
+    with contextlib.closing(mem.get_con()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        rows = con.execute(f"SELECT id, delivery_state FROM records WHERE {_HELD} AND (source=? OR source GLOB ?)",
+                           (PROBLEM_TYPE, source, source + "/*")).fetchall() if _ID.fullmatch(key) else []
+        graveyard = [mem._graveyard_prepare(con, rid, action="delete") if delivery != "pending" else None
+                     for rid, delivery in rows]
+        if None in graveyard:
+            print(f"[problems] could not remove {key}")
+            return 1
+        prior = {rid: mem._record_state(con, rid) for rid, _delivery in rows}
+        for rid in prior:
+            mem._delete_rows(con, rid)
+        mem._capture_tombstone_groups(con, "tombstone", prior, action="delete", reason="delete")
+        con.commit()
+    mem._graveyard_flush(graveyard)
+    print(f"[problems] removed {key}" if rows else f"[problems] no such problem: {key}")
+    return 0 if rows else 1
 
 
 def run(mem, args):
