@@ -8884,7 +8884,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                 # SessionEnd can be followed by a resume of the same session, so its notices stay
                 # parked for the existing undeliverable grace period.
                 if (peer_obligations.undeliverable_due(duty.get("accepted_at")) and left_behind(*pair)
-                        and _close_left_behind(store, duty, record, recipient_sid)):
+                        and _close_left_behind(store, duty, record, *pair)):
                     continue
                 if look:
                     looks[duty["id"]] = look
@@ -9035,8 +9035,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
 def _left_behind(harness, sid, read_context):
     """Whether this session is proven ended with no successor to take its notices on.
 
-    The record of an end can outlive it: a session opened again keeps its id. Whether a window
-    or a process holds the session now is therefore read last, right before the notice closes."""
+    The record of an end can outlive it: a session opened again keeps its id."""
     from dispatch_seat_handover import seat_way
     from peer_address import presence
     from peer_steward_native import native_lifetime
@@ -9049,13 +9048,17 @@ def _left_behind(harness, sid, read_context):
         return False
 
 
-def _close_left_behind(store, duty, record, sid):
-    """Close the duty of a notice nobody is left to take; False when its receipt is there to settle it."""
+def _close_left_behind(store, duty, record, harness, sid):
+    """Close the duty of a notice nobody is left to take; False when its receipt is there to settle it,
+    or when a window or a process holds the session now, read last and for each notice by itself."""
+    from peer_address import presence
     observation = duty.get("observation") or {}
     root, ref = store.root.parent.parent.resolve(), observation.get("transfer_ref")
     if ref and (peer_message._read_pending(ref, roots=[root], state_root=root) or {}).get("state") == "received":
         return False
     answer = (record.get("receipt") or {}).get("answer_binding")
+    if presence(harness, sid) != "absent":
+        return False
     store.update(duty["id"], state="complete", delivery="not-required", cleanup="complete",
         expected_phases={observation.get("phase", "waiting")},
         observation={**observation, "recipient_sid": sid,
@@ -9067,7 +9070,8 @@ def _close_left_behind(store, duty, record, sid):
 def _send_notice_group(store, root, jobs, group_key, group, read_context, looks, *, runner_gone=bool):
     """Try one recipient's group; True once a transfer was prepared or handed to its courier.
 
-    ``runner_gone`` is asked before each transfer: none is begun once the runner has ended."""
+    ``runner_gone`` is asked before each transfer and each question to a native queue: none is
+    begun once the runner has ended."""
     import dispatch_pending_delivery as pending
     from dispatch_notice_state import keep_claim
     from dispatch_seat_handover import record_recipient_binding
@@ -9093,6 +9097,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks,
     # and one not told yet (``waiting``) steps aside the same way but keeps its duty.
     transfers, awaiting = {}, {}
     for item in group:
+        if runner_gone():
+            return
         obs = item[0].get("observation") or {}
         ref = obs.get("transfer_ref")
         if not ref or looks.get(item[0]["id"]) == "again":
@@ -9132,7 +9138,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks,
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
             pass
     batch = [item for item in group if item[0]["id"] not in awaiting][:NOTICE_BATCH_LIMIT]
-    if not batch:
+    if not batch or runner_gone():
         return
     # Resume needs idle/empty; ordinary notices keep their existing steering
     # policy. An obsolete resume must not hold a useful completion behind it.
