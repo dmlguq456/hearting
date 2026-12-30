@@ -4591,8 +4591,8 @@
    "ko": "그만둠"
   },
   "fleet.session_panel.goal_worked": {
-   "en": "WORKED BY",
-   "ko": "일한 창"
+   "en": "Also worked on it in the last day",
+   "ko": "지난 하루에 함께 일한 창"
   },
   "fleet.session_panel.height": {
    "en": "Bottom rows",
