@@ -7,6 +7,8 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import datetime
+import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,7 +23,7 @@ from unittest import mock
 
 from helpers import (
     MEMORY_DIR, canonical_bytes, commit_bare_tree, git, init_bare, load_module,
-    make_operation, operation_path,
+    make_operation, operation_path, payload, record_post_state,
 )
 
 
@@ -1311,6 +1313,62 @@ assert calls[0] >= 2, calls
         with self.assertRaises(subprocess.CalledProcessError):
             git(self.remote, "show-ref", "--verify", REF)
 
+    def test_cached_readiness_refuses_an_unrecorded_change(self):
+        rid, = self._add_lessons("a", "covered")
+        self._sync("a")
+        with contextlib.closing(sqlite3.connect(self.stores["a"] / "memory.db")) as con, con:
+            con.execute("UPDATE records SET body='unrecorded change' WHERE id=?", (rid,))
+        code, status, read = self._measured_sync(
+            "a", before="mem.protocol_v2.fold_once = lambda *a: sys.exit(99)")
+        self.assertEqual((code, status["reason"], read),
+                         (2, "semantic-state-without-v2-objects", 0))
+
+    def test_daily_replay_repairs_a_saved_head_and_doctor_reports_it(self):
+        rid, = self._add_lessons("a", "audited")
+        self._sync("a")
+        digest = self._digests("a")
+        with contextlib.closing(sqlite3.connect(self.stores["a"] / "memory.db")) as con, con:
+            con.execute("UPDATE sync_fold_records SET heads=?,row_digest=x'00' WHERE record_id=?",
+                        ("0" * 64, rid))
+            con.execute("UPDATE sync_fold_checkpoint SET audited_at=0")
+        self.assertEqual(self._counted_exchange("a")["result"], [True, None])
+        self.assertEqual(self._digests("a"), digest)
+        with contextlib.closing(sqlite3.connect(self.stores["a"] / "memory.db")) as con:
+            self.assertEqual(con.execute("SELECT heads FROM sync_fold_records").fetchone(),
+                             tuple(self._stored("a")))
+            self.assertGreater(con.execute("SELECT repaired_at FROM sync_fold_checkpoint").fetchone()[0], 0)
+        output = self._mem("a", "doctor", remote=True).stdout
+        self.assertEqual(sum("exchange-fold-audit: full replay repaired" in line
+                             for line in output.splitlines()), 1)
+        self.assertEqual(self._counted_exchange("a")["folds"], 0)
+
+    def test_daily_replay_checks_an_old_body_without_touching_its_record(self):
+        self._add_lessons("a", "body to verify")
+        self._sync("a")
+        with contextlib.closing(sqlite3.connect(self.stores["a"] / "memory.db")) as con, con:
+            op_id, raw = con.execute("SELECT op_id,payload_bytes FROM sync_objects").fetchone()
+            con.execute("UPDATE sync_objects SET payload_bytes=? WHERE op_id=?",
+                        (raw.replace(b"body to verify", b"body is broken"), op_id))
+        self.assertEqual(self._counted_exchange("a")["result"], [True, None])
+        with contextlib.closing(sqlite3.connect(self.stores["a"] / "memory.db")) as con, con:
+            con.execute("UPDATE sync_fold_checkpoint SET audited_at=0")
+        counted = self._counted_exchange("a")
+        self.assertFalse(counted["result"][0], counted)
+
+    def test_reading_a_parent_checks_its_stored_body_before_the_audit_is_due(self):
+        rid, = self._add_lessons("a", "body of a referenced head")
+        for name in "ab":
+            self._sync(name)
+        prior = self._digests("b")
+        with contextlib.closing(sqlite3.connect(self.stores["b"] / "memory.db")) as con, con:
+            op_id, raw = con.execute("SELECT op_id,payload_bytes FROM sync_objects").fetchone()
+            con.execute("UPDATE sync_objects SET payload_bytes=? WHERE op_id=?",
+                        (raw.replace(b"referenced head", b"corrupted head "), op_id))
+        self.assertEqual(self._mem("a", "reinforce", rid).returncode, 0)
+        self._sync("a")
+        self.assertEqual(self._counted_exchange("b")["result"], [False, "sync-invariant-failure"])
+        self.assertEqual(self._digests("b"), prior)
+
     def test_an_exchange_that_stopped_before_its_fold_is_finished_by_the_next(self):
         kept = self._written_id(self._mem("a", "add", "durable", "lesson", "both servers hold this"))
         for name in "ab":
@@ -1321,7 +1379,12 @@ assert calls[0] >= 2, calls
         stopped = subprocess.run(
             [sys.executable, "-c",
              f"import os, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem\n"
-             "mem._apply_fold = lambda *args, **kwargs: os._exit(9)\nmem.sync(json_output=True)\n"],
+             "save = mem._save_fold_checkpoint\n"
+             "def interrupted(*args, **kwargs):\n"
+             "    save(*args, **kwargs)\n"
+             "    os._exit(9)\n"
+             "mem._save_fold_checkpoint = interrupted\n"
+             "mem.sync(json_output=True)\n"],
             cwd=self.project, env=self._environment("b", remote=True),
             text=True, capture_output=True, timeout=60)
         self.assertEqual(stopped.returncode, 9, stopped.stderr + stopped.stdout)
@@ -1333,6 +1396,49 @@ assert calls[0] >= 2, calls
             self.assertEqual(self._sync(name)["status"], "remote-confirmed")
             self.assertEqual([row[0] for row in self._rows(name)], sorted((received, written)))
         self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_a_stopped_local_write_never_leaves_a_half_applied_operation(self):
+        self._add_lessons("a", "prior to interrupted write")
+        self._sync("a")
+        ids, rows, digest = self._stored("a"), self._rows("a"), self._digests("a")
+        stopped = subprocess.run(
+            [sys.executable, "-c",
+             f"import os, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem\n"
+             "mem.write_record('durable', 'project', 'lesson', 'record to retry',\n"
+             "                 record_id='retried', before_commit=lambda *_: os._exit(9))\n"],
+            cwd=self.project, env=self._environment("a", remote=True),
+            text=True, capture_output=True, timeout=60)
+        self.assertEqual(stopped.returncode, 9, stopped.stderr + stopped.stdout)
+        self.assertEqual((self._stored("a"), self._rows("a"), self._digests("a")), (ids, rows, digest))
+        retried, = self._add_lessons("a", "record to retry")
+        for name in "ab":
+            self._sync(name)
+        self.assertIn(retried, dict(self._rows("b")))
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_local_and_received_operations_share_one_append_round(self):
+        self._add_lessons("a", "shared base")
+        for name in "ab":
+            self._sync(name)
+        local, = self._add_lessons("a", "local addition")
+        incoming, = self._add_lessons("b", "received addition")
+        self._sync("b")
+        counted = self._counted_exchange("a")
+        self.assertEqual((counted["result"], counted["folds"], counted["operations"]),
+                         ([True, None], 0, 2))
+        self.assertTrue({local, incoming}.issubset(dict(self._rows("a"))))
+        self._sync("b")
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_retrying_an_already_judged_pending_operation_never_revalidates_it(self):
+        self._add_lessons("a", "shared before retry")
+        self._sync("a")
+        self._add_lessons("a", "operation waiting for publish")
+        before = "mem.git_exchange_v2.GitExchange.publish_operations = lambda *a, **k: os._exit(9)"
+        self.assertEqual(self._measured_sync("a", before=before)[0], 9)
+        counted = self._counted_exchange("a")
+        self.assertEqual((counted["result"], counted["folds"], counted["operations"]),
+                         ([True, None], 0, 0))
 
     def test_a_write_during_the_readiness_check_does_not_refuse_the_exchange(self):
         self._written_id(self._mem("a", "add", "durable", "lesson", "held before the check"))
@@ -1369,7 +1475,7 @@ assert calls[0] >= 2, calls
              "p._fold_operations_unchecked, p._validate_payload = counted_fold, counted_check\n"
              "result = mem._exchange_run_once(True)\n"
              "out = {'result': result, 'folds': len(folded), 'sets': len(set(folded)),\n"
-             "       'checks': max(checked.values()), 'operations': len(checked)}\n"
+             "       'checks': max(checked.values(), default=0), 'operations': len(checked)}\n"
              "last, p._LAST_FOLD = getattr(p, '_LAST_FOLD', None), None\n"
              "raw = [op.raw for op in last.classification.operations.values()] if last else []\n"
              "out['unchanged'] = bool(last) and p.fold_operations(raw).as_dict() == last.as_dict()\n"
@@ -1672,6 +1778,196 @@ assert calls[0] >= 2, calls
                 self.assertRegex(restored_by[0], r"^[0-9a-f]{64}$")
             finally:
                 connection.close()
+
+
+class MemFoldCarryTest(unittest.TestCase):
+    replicas = ("1" * 32, "2" * 32, "3" * 32)
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.mem = load_module("mem")
+        self.protocol = self.mem.protocol_v2
+
+    @contextlib.contextmanager
+    def store(self, name):
+        directory = self.root / name
+        with mock.patch.multiple(self.mem, STORE=directory, DB=directory / "memory.db"), \
+                mock.patch.dict(os.environ, {"MEM_STORE": str(directory), "MEM_EXCHANGE_AUTO": "0"}):
+            yield
+
+    def operation(self, replica, counter, rid, body, heads=(), **kwargs):
+        return make_operation(replica_id=self.replicas[replica], counter=counter,
+                              record_id=rid, body=body, parents=heads, frontier=heads, **kwargs)
+
+    def batch(self, operations):
+        snapshot = SimpleNamespace(operations={item["op_id"]: item for item in operations},
+                                   tip="1" * 40)
+        return self.mem._ingest_and_fold_snapshot(snapshot, REF)
+
+    def state(self, con):
+        queries = (
+            "SELECT * FROM records ORDER BY id",
+            "SELECT project_key,record_id,op_id,source FROM sync_frontier ORDER BY 1,2,3",
+            "SELECT op_id,result,diagnostic_id FROM sync_applied ORDER BY 1",
+            "SELECT op_id,replica_id,counter,project_key,kind,object_path,payload_bytes,classification "
+            "FROM sync_objects ORDER BY 1",
+            "SELECT * FROM sync_parents ORDER BY 1,2",
+            "SELECT * FROM sync_outbox ORDER BY 1",
+            "SELECT project_key,record_id,op_id,diagnostic_id,provisional,variant_bytes,resolved_by "
+            "FROM sync_conflicts ORDER BY 1,2,3",
+            "SELECT op_id,classification,diagnostic_id,detail_code,payload_bytes,cleared_by "
+            "FROM sync_quarantine ORDER BY 1",
+            "SELECT destructive_op_id,record_id,tombstone_bytes,effective,restored_by "
+            "FROM sync_graveyard ORDER BY 1,2",
+            "SELECT * FROM sync_transactional_graveyard ORDER BY 1,2",
+            "SELECT remote_ref,fetched_tip,folded_tip,object_set_digest,materialized_digest,status "
+            "FROM sync_peer_state",
+        )
+        return [con.execute(query).fetchall() for query in queries]
+
+    def compare_round(self, name, seen, incoming):
+        seen.extend(incoming)
+        with self.store(name):
+            result = self.batch(incoming)
+            with contextlib.closing(self.mem.get_con()) as con:
+                actual = self.state(con)
+                checkpoint = self.mem._checkpoint_rows(con)
+        with self.store(name + "-oracle"):
+            self.mem._store_operations({item["op_id"]: item for item in incoming})
+            folded = self.protocol.fold_operations(seen)
+            with contextlib.closing(self.mem.get_con()) as con, con:
+                con.execute("BEGIN IMMEDIATE")
+                self.mem._apply_fold(con, folded, "1" * 40, REF)
+                expected = self.state(con)
+        self.assertEqual(actual, expected)
+        self.assertEqual(checkpoint, self.mem._full_fold_rows(folded))
+        self.assertEqual(result.accepted_set_digest, folded.accepted_set_digest)
+        self.assertEqual(result.materialized_digest, folded.materialized_digest)
+        # Compare against the original single canonical object encoding too.
+        materialized = {
+            "frontiers": {rid: list(heads) for rid, heads in folded.frontiers.items()},
+            "records": folded.records,
+            "conflicts": {rid: conflict.as_dict() for rid, conflict in folded.conflicts.items()},
+            "blocked": {op_id: diagnostic.code for op_id, diagnostic in folded.blocked.items()},
+            "tombstones": folded.tombstones,
+            "supersession_graph": folded.supersession_graph,
+        }
+        self.assertEqual(result.materialized_digest,
+                         hashlib.sha256(self.protocol._canonical_unbounded(materialized)).hexdigest())
+        return isinstance(result, self.mem._CarriedFold)
+
+    def test_three_replicas_match_full_replay_after_each_arrival(self):
+        left = record_post_state("left", "first left record")
+        right = record_post_state("right", "first right record")
+        multi = self.protocol.build_operation({
+            **payload(replica_id=self.replicas[0], counter=1, record_id="left", body=""),
+            "frontiers": {"left": (), "right": ()},
+            "mutations": [{"record_id": state["id"], "mutation_ordinal": 0, "post_state": state}
+                          for state in (left, right)],
+        })
+        edit = self.operation(1, 1, "left", "edited left record", (multi["op_id"],))
+        edited = edit["payload"]["mutations"][0]["post_state"]
+        rename = self.protocol.build_operation({
+            **multi["payload"], "counter": 2, "schema_minor": 1, "kind": "rekey",
+            "namespace_parents": [], "parents": [edit["op_id"], multi["op_id"]],
+            "frontiers": {"left": [edit["op_id"]], "right": [multi["op_id"]]},
+            "provenance": {"source": "project-new"},
+            "mutations": [{"record_id": state["id"], "mutation_ordinal": 0,
+                           "post_state": {**state, "cwd_origin": "project-new"}}
+                          for state in (edited, right)],
+        })
+        # Only the right record still has the older multi-record operation as a head.
+        seed = self.operation(2, 2, "removed", "prior to deletion")
+        delete = self.operation(2, 3, "removed", None, (seed["op_id"],), kind="tombstone",
+                                prior_state=seed["payload"]["mutations"][0]["post_state"])
+        edit2 = self.operation(1, 2, "timeline", "second version")
+        edit3 = self.operation(1, 3, "timeline", "third version", (edit2["op_id"],))
+        edit4 = self.operation(1, 4, "timeline", "fourth version", (edit3["op_id"],))
+        via_alias = self.protocol.build_operation({
+            **payload(replica_id=self.replicas[2], counter=4, record_id="right",
+                      body="updated under the linked name", project_key="project-new",
+                      frontier=[rename["op_id"]]),
+            "schema_minor": 1, "namespace_parents": [rename["op_id"]],
+            "provenance": {"source": "project-new"},
+        })
+        orders = (
+            ([multi, seed, edit2], [edit], [rename], [edit4, delete, edit3], [via_alias]),
+            ([rename, edit4], [edit, seed], [multi, edit3], [via_alias], [delete, edit2]),
+            ([seed, multi], [delete, edit], [edit2, rename], [edit3, via_alias], [edit4]),
+        )
+        paths = []
+        for device, batches in enumerate(orders):
+            seen = []
+            paths.append([self.compare_round(str(device), seen, batch) for batch in batches])
+        self.assertEqual(paths[0], [False, True, True, True, True])
+        self.assertEqual(paths[1], [False, False, False, False, False])
+        self.assertEqual(paths[2], [False, True, True, True, True])
+
+    def test_fallbacks_and_a_new_record_while_conflict_stays_open(self):
+        base = self.operation(0, 1, "shared", "before")
+        alternative = self.operation(1, 1, "shared", "branch one", (base["op_id"],))
+        concurrent = self.operation(2, 1, "shared", "branch two", (base["op_id"],))
+        child = self.operation(1, 2, "shared", "child on a non-unique frontier", (alternative["op_id"],))
+        independent = self.operation(0, 2, "other", "independent")
+        unavailable = self.operation(0, 3, "missing", "child first", ("f" * 64,))
+        unsupported = self.protocol.build_operation({
+            **payload(replica_id=self.replicas[2], counter=2, record_id="future", body="unknown"),
+            "kind": "future-kind",
+        })
+        seen = []
+        for batch, fast in (([base], False), ([alternative], True), ([concurrent], False),
+                            ([child], False), ([independent], True), ([unavailable], False)):
+            self.assertEqual(self.compare_round("branches", seen, batch), fast)
+        seen = []
+        self.assertFalse(self.compare_round("unsupported", seen, [base]))
+        self.assertFalse(self.compare_round("unsupported", seen, [unsupported]))
+        seen = []
+        self.assertFalse(self.compare_round("version", seen, [base]))
+        with self.store("version"), contextlib.closing(self.mem.get_con()) as con, con:
+            con.execute("UPDATE sync_fold_checkpoint SET version=-1")
+        self.assertFalse(self.compare_round("version", seen, [alternative]))
+        self.assertTrue(self.compare_round("version", seen, [independent]))
+
+    def test_restore_and_overlapping_supersession_replay(self):
+        first, second, third = (
+            self.operation(0, index, rid, rid)
+            for index, rid in enumerate(("first", "second", "third"), 1)
+        )
+
+        def supersede(source, target, counter):
+            left = source["payload"]["mutations"][0]["post_state"]
+            right = target["payload"]["mutations"][0]["post_state"]
+            src, dst = left["id"], right["id"]
+            return self.protocol.build_operation({
+                **source["payload"], "counter": counter, "kind": "supersede",
+                "parents": [source["op_id"], target["op_id"]],
+                "frontiers": {src: [source["op_id"]], dst: [target["op_id"]]},
+                "mutations": [
+                    {"record_id": src, "mutation_ordinal": 0,
+                     "edge": {"source": src, "target": dst, "scope": "project-alpha"},
+                     "post_state": {**left, "status": "superseded", "canonical_id": dst,
+                                    "superseded_by": dst}},
+                    {"record_id": dst, "mutation_ordinal": 0, "post_state": right},
+                ],
+            })
+
+        first_edge = supersede(first, second, 4)
+        kept = {**first_edge, "payload": {**first_edge["payload"],
+                "mutations": [item for item in first_edge["payload"]["mutations"]
+                              if item["record_id"] == "second"]}}
+        second_edge = supersede(kept, third, 5)
+        state = third["payload"]["mutations"][0]["post_state"]
+        deleted = self.operation(0, 6, "third", None, (second_edge["op_id"],),
+                                 kind="tombstone", prior_state=state)
+        restored = self.protocol.build_operation({
+            **third["payload"], "counter": 7, "kind": "restore",
+            "parents": [deleted["op_id"]], "frontiers": {"third": (deleted["op_id"],)},
+            "mutations": [{**third["payload"]["mutations"][0], "target_op_id": deleted["op_id"]}],
+        })
+        seen = []
+        for batch, fast in (([first, second, third], False), ([first_edge], True),
+                            ([second_edge], False), ([deleted], True), ([restored], False)):
+            self.assertEqual(self.compare_round("edges", seen, batch), fast)
 
 
 if __name__ == "__main__":

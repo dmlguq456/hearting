@@ -2217,16 +2217,19 @@ def _inject_block(entries, max_chars):
 
 
 # ---------- sync ----------
-def _sync_envelopes(con, held=None):
+def _sync_envelopes(con, held=None, *, verify_hashes=False, folded_only=False):
     """Every stored operation as its envelope's bytes; whoever folds them parses and checks each once.
 
     ``held`` maps IDs to operations already checked: one with exactly the stored bytes stands for them.
     """
     held = held or {}
     envelopes = []
+    where = " WHERE fold_blobs IS NOT NULL" if folded_only else ""
     for op_id, payload in con.execute(
-            "SELECT op_id,payload_bytes FROM sync_objects ORDER BY op_id"):
-        raw = protocol_v2.envelope_bytes(op_id, bytes(payload))
+            f"SELECT op_id,payload_bytes FROM sync_objects{where} ORDER BY op_id"):
+        raw = sync_v2.stored_envelope(op_id, payload)
+        if verify_hashes and hashlib.sha256(payload).hexdigest() != op_id:
+            raise sync_v2.SyncInvariantError(f"stored operation hash mismatch: {op_id}")
         checked = held.get(op_id)
         envelopes.append(checked if getattr(checked, "raw", None) == raw else raw)
     return envelopes

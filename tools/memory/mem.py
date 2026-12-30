@@ -31,6 +31,7 @@ callers that go through this module. `split_module_fixture.patch_split` and
 """
 import argparse, contextlib, datetime, fcntl, functools, hashlib, io, json, math, os, re, select, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, types
 from collections import Counter, namedtuple
+from dataclasses import dataclass
 from pathlib import Path
 
 # Before the package imports below: under load their time counts toward the
@@ -9264,6 +9265,14 @@ def doctor(json_output=False):
         stale_line = _exchange_stale_line(con)
         waiting_note = (_exchange_waiting_note(con)
                         if sync_snapshot.get("reason") == "unconfirmed-outbox" else "")
+        if "sync_fold_checkpoint" in sync_v2._table_names(con):
+            repaired = con.execute(
+                "SELECT repaired_at FROM sync_fold_checkpoint WHERE singleton=1"
+            ).fetchone()
+            if repaired and repaired[0] is not None:
+                when = datetime.datetime.fromtimestamp(repaired[0], datetime.timezone.utc).isoformat()
+                _doctor_check(results, "exchange-fold-audit", "WARN",
+                              f"full replay repaired the saved exchange fold at {when}")
         # ① PRAGMA integrity_check
         rows = con.execute("PRAGMA integrity_check").fetchall()
         verdict = rows[0][0] if rows else "unknown"
@@ -9807,6 +9816,9 @@ def _materialize_fold_state(con, rid, source):
 
 
 def _apply_fold(con, result, remote_tip, remote_ref, *, record_peer=True):
+    if isinstance(result, _CarriedFold):
+        _apply_carried_fold(con, result, remote_tip, remote_ref, record_peer=record_peer)
+        return
     if result.classification.hard_failures:
         raise sync_v2.SyncInvariantError(
             "protocol hard failure: " + ",".join(
@@ -9849,9 +9861,27 @@ def _apply_fold(con, result, remote_tip, remote_ref, *, record_peer=True):
     for op_id, disposition in sorted(result.classification.dispositions.items()):
         con.execute("UPDATE sync_objects SET classification=? WHERE op_id=?",
                     (disposition, op_id))
-    resolved_blocked = _resolved_blocked_map(result)
-    for op_id in result.accepted:
-        diagnostic = result.blocked.get(op_id)
+    _apply_fold_operations(
+        con, {op_id: result.classification.operations[op_id] for op_id in result.accepted},
+        result.blocked, _resolved_blocked_map(result),
+    )
+    for op_id, diagnostic in sorted(result.quarantined.items()):
+        raw = con.execute(
+            "SELECT payload_bytes FROM sync_objects WHERE op_id=?", (op_id,)
+        ).fetchone()
+        con.execute(
+            "INSERT INTO sync_quarantine(op_id,classification,diagnostic_id,detail_code,"
+            "payload_bytes) VALUES(?,?,?,?,?)",
+            (op_id, "quarantined-unsupported", diagnostic.diagnostic_id,
+             diagnostic.code, sqlite3.Binary(bytes(raw[0])) if raw else None),
+        )
+    if record_peer:
+        _record_fold_peer(con, result, remote_tip, remote_ref)
+
+
+def _apply_fold_operations(con, operations, blocked, resolved_blocked):
+    for op_id in operations:
+        diagnostic = blocked.get(op_id)
         resolved_by = resolved_blocked.get(op_id) if diagnostic else None
         applied_result = (
             f"blocked-resolved:{diagnostic.code}:{resolved_by}"
@@ -9865,9 +9895,8 @@ def _apply_fold(con, result, remote_tip, remote_ref, *, record_peer=True):
             (op_id, applied_result,
              diagnostic.diagnostic_id if diagnostic else None),
         )
-    for op_id in result.accepted:
-        op = result.classification.operations[op_id]
-        effective = int(op_id not in result.blocked)
+    for op_id, op in operations.items():
+        effective = int(op_id not in blocked)
         for mutation in op.payload["mutations"]:
             tombstone = mutation.get("tombstone")
             if tombstone is None:
@@ -9881,10 +9910,9 @@ def _apply_fold(con, result, remote_tip, remote_ref, *, record_peer=True):
                 (op_id, mutation["record_id"],
                  sqlite3.Binary(protocol_v2.canonical_bytes(tombstone)), effective),
             )
-    for op_id in result.accepted:
-        if op_id in result.blocked:
+    for op_id, op in operations.items():
+        if op_id in blocked:
             continue
-        op = result.classification.operations[op_id]
         if op.payload["kind"] != "restore":
             continue
         for mutation in op.payload["mutations"]:
@@ -9893,33 +9921,182 @@ def _apply_fold(con, result, remote_tip, remote_ref, *, record_peer=True):
                 "WHERE destructive_op_id=? AND record_id=?",
                 (op_id, mutation["target_op_id"], mutation["record_id"]),
             )
-    for op_id, diagnostic in sorted(result.quarantined.items()):
-        raw = con.execute(
-            "SELECT payload_bytes FROM sync_objects WHERE op_id=?", (op_id,)
+
+def _record_fold_peer(con, result, remote_tip, remote_ref):
+    state = "quarantined" if result.quarantined else (
+        "deferred" if result.deferred else (
+            "conflict" if result.conflicts else "folded"))
+    con.execute(
+        "INSERT INTO sync_peer_state(peer_id,remote_ref,fetched_tip,folded_tip,"
+        "object_set_digest,materialized_digest,status,fetched_at,folded_at) "
+        "VALUES('origin',?,?,?,?,?,?,datetime('now'),datetime('now')) "
+        "ON CONFLICT(peer_id) DO UPDATE SET remote_ref=excluded.remote_ref,"
+        "fetched_tip=excluded.fetched_tip,folded_tip=excluded.folded_tip,"
+        "object_set_digest=excluded.object_set_digest,"
+        "materialized_digest=excluded.materialized_digest,status=excluded.status,"
+        "fetched_at=excluded.fetched_at,folded_at=excluded.folded_at,"
+        "updated_at=datetime('now')",
+        (remote_ref, remote_tip, remote_tip, result.accepted_set_digest,
+         result.materialized_digest, state),
+    )
+
+
+def _fold_record_row(rid, heads, project, state, tombstone, edge, blocked):
+    return (rid, " ".join(heads), project,
+            sync_v2.record_fingerprint(state) if state is not None else None,
+            state["last_accessed"] if state is not None else None, tombstone, edge, int(blocked))
+
+
+def _full_fold_rows(result):
+    operations = result.classification.operations
+    blocked_records = {mutation["record_id"] for op_id in result.blocked
+                       for mutation in operations[op_id].payload["mutations"]}
+    return {
+        rid: _fold_record_row(
+            rid, heads, operations[heads[0]].payload["project_key"],
+            None if rid in result.conflicts else result.records.get(rid),
+            result.tombstones.get(rid), result.supersession_graph.get(rid), rid in blocked_records,
+        )
+        for rid, heads in result.frontiers.items()
+    }
+
+
+def _fold_blob_ids(raw):
+    return git_exchange_v2.GitExchange._blob_id(raw, 40) + git_exchange_v2.GitExchange._blob_id(raw, 64)
+
+
+def _save_fold_checkpoint(con, checkpoint, rows, operations, *, replace=False):
+    if replace:
+        con.execute("DELETE FROM sync_fold_records")
+    con.executemany("INSERT OR REPLACE INTO sync_fold_records VALUES(?,?,?,?,?,?,?,?)", rows.values())
+    con.executemany(
+        "UPDATE sync_objects SET fold_blobs=? WHERE op_id=?",
+        ((_fold_blob_ids(op.raw), op_id) for op_id, op in operations.items()),
+    )
+    con.execute(
+        "INSERT OR REPLACE INTO sync_fold_checkpoint VALUES(1,?,?,?,?,?,?,?,?)",
+        (sync_v2.FOLD_CHECKPOINT_VERSION, checkpoint.object_count,
+         checkpoint.dependencies_complete, checkpoint.aliases, checkpoint.accepted_set_digest,
+         checkpoint.materialized_digest, checkpoint.audited_at, checkpoint.repaired_at),
+    )
+
+
+@dataclass(frozen=True)
+class _CarriedFold:
+    checkpoint: sync_v2.FoldCheckpoint
+    operations: dict
+    heads: dict
+    rows: dict
+    conflicts: bool
+    deferred = ()
+    quarantined = ()
+
+    @property
+    def accepted_set_digest(self):
+        return self.checkpoint.accepted_set_digest
+
+    @property
+    def materialized_digest(self):
+        return self.checkpoint.materialized_digest
+
+
+def _checkpoint_rows(con):
+    return {row[0]: row for row in con.execute(
+        "SELECT record_id,heads,project_key,row_digest,wire_last_accessed,tombstone,edge_target,"
+        "has_blocked_history FROM sync_fold_records"
+    )}
+
+
+def _carry_fold(con, checkpoint, checked, *, verify=False):
+    classified = sync_v2.classify_fold_append(con, checked)
+    if classified is None:
+        return None
+    operations, aliases = classified
+    if not operations and not verify:
+        conflicted = con.execute(
+            "SELECT 1 FROM sync_conflicts WHERE resolved_by IS NULL LIMIT 1"
         ).fetchone()
+        return _CarriedFold(checkpoint, {}, {}, {}, bool(conflicted))
+    graph = sync_v2.fold_graph(con)
+    extension = sync_v2.append_fold(con, operations, graph)
+    if extension is None:
+        return None
+    heads, edges = extension
+    graph.update(edges)
+    changed = {}
+    records = {state["id"]: state for state in sync_v2.serving_records(con, RECORD_COLS)
+               if state["id"] not in heads}
+    previous = _checkpoint_rows(con)
+    for rid, head in heads.items():
+        state = protocol_v2._state(head, rid)
+        tombstone = head.op_id if protocol_v2._has_tombstone(head, rid) else None
+        changed[rid] = _fold_record_row(rid, (head.op_id,), head.payload["project_key"],
+                                        state, tombstone, graph.get(rid), False)
+    # Untouched records have already been verified by readiness. Check their
+    # row fingerprints here as well before using them for the canonical digest.
+    if records.keys() != {rid for rid, row in previous.items() if row[3] is not None and rid not in heads}:
+        return None
+    for rid, state in records.items():
+        if sync_v2.record_fingerprint(state) != previous[rid][3]:
+            return None
+        state["last_accessed"] = previous[rid][4]
+    for rid, head in heads.items():
+        state = protocol_v2._state(head, rid)
+        if state is not None:
+            records[rid] = state
+    projected = previous | changed
+    frontiers = {rid: tuple(row[1].split()) for rid, row in projected.items()}
+    tombstones = {rid: row[5] for rid, row in projected.items() if row[5] is not None}
+    variants: dict[str, dict] = {}
+    provisional = {}
+    for rid, op_id, selected, variant in con.execute(
+        "SELECT record_id,op_id,provisional,variant_bytes FROM sync_conflicts WHERE resolved_by IS NULL"
+    ):
+        variants.setdefault(rid, {})[op_id] = json.loads(variant)
+        if selected:
+            provisional[rid] = op_id
+    if variants.keys() != provisional.keys():
+        return None
+    conflicts = {rid: protocol_v2.Conflict(rid, options, provisional[rid])
+                 for rid, options in variants.items()}
+    for rid, conflict in conflicts.items():
+        records[rid] = conflict.variants[conflict.provisional_op_id]
+    blocked_codes = dict(con.execute(
+        "SELECT op_id,result FROM sync_applied WHERE result LIKE 'blocked:%' "
+        "OR result LIKE 'blocked-resolved:%'"
+    ))
+    blocked_codes = {op_id: result.split(":", 2)[1] for op_id, result in blocked_codes.items()}
+    accepted = (op_id for (op_id,) in con.execute("SELECT op_id FROM sync_objects"))
+    accepted_digest = protocol_v2._canonical_string_array_digest(accepted)
+    materialized = protocol_v2.materialized_digest(
+        frontiers, records, conflicts, blocked_codes, tombstones, graph,
+    )
+    after = sync_v2.FoldCheckpoint(
+        checkpoint.object_count + len(operations), True, json.dumps(aliases, sort_keys=True),
+        accepted_digest, materialized, checkpoint.audited_at, checkpoint.repaired_at,
+    )
+    return _CarriedFold(after, operations, heads, changed, bool(conflicts))
+
+
+def _apply_carried_fold(con, carried, remote_tip, remote_ref, *, record_peer):
+    for rid, head in sorted(carried.heads.items()):
+        con.execute("DELETE FROM sync_frontier WHERE record_id=?", (rid,))
         con.execute(
-            "INSERT INTO sync_quarantine(op_id,classification,diagnostic_id,detail_code,"
-            "payload_bytes) VALUES(?,?,?,?,?)",
-            (op_id, "quarantined-unsupported", diagnostic.diagnostic_id,
-             diagnostic.code, sqlite3.Binary(bytes(raw[0])) if raw else None),
+            "INSERT INTO sync_frontier(project_key,record_id,op_id,source) VALUES(?,?,?,'folded')",
+            (protocol_v2.serving_project(head.payload), rid, head.op_id),
         )
+        state = protocol_v2._state(head, rid)
+        if state is not None:
+            _materialize_fold_state(con, rid, state)
+        elif con.execute("SELECT 1 FROM records WHERE id=?", (rid,)).fetchone():
+            _delete_rows(con, rid)
+    if carried.operations:
+        con.executemany("UPDATE sync_objects SET classification='accepted' WHERE op_id=?",
+                        ((op_id,) for op_id in carried.operations))
+        _apply_fold_operations(con, carried.operations, {}, {})
+        _save_fold_checkpoint(con, carried.checkpoint, carried.rows, carried.operations)
     if record_peer:
-        state = "quarantined" if result.quarantined else (
-            "deferred" if result.deferred else (
-                "conflict" if result.conflicts else "folded"))
-        con.execute(
-            "INSERT INTO sync_peer_state(peer_id,remote_ref,fetched_tip,folded_tip,"
-            "object_set_digest,materialized_digest,status,fetched_at,folded_at) "
-            "VALUES('origin',?,?,?,?,?,?,datetime('now'),datetime('now')) "
-            "ON CONFLICT(peer_id) DO UPDATE SET remote_ref=excluded.remote_ref,"
-            "fetched_tip=excluded.fetched_tip,folded_tip=excluded.folded_tip,"
-            "object_set_digest=excluded.object_set_digest,"
-            "materialized_digest=excluded.materialized_digest,status=excluded.status,"
-            "fetched_at=excluded.fetched_at,folded_at=excluded.folded_at,"
-            "updated_at=datetime('now')",
-            (remote_ref, remote_tip, remote_tip, result.accepted_set_digest,
-             result.materialized_digest, state),
-        )
+        _record_fold_peer(con, carried, remote_tip, remote_ref)
 
 
 def _store_operations(operations, *, cutover_authority=False):
@@ -9930,6 +10107,8 @@ def _store_operations(operations, *, cutover_authority=False):
                                           cutover_authority=True)
     try:
         con.execute("BEGIN IMMEDIATE")
+        if "sync_fold_checkpoint" not in sync_v2._table_names(con):
+            sync_v2.ensure_sync_schema(con)
         _ingest_remote_objects(con, operations)
         con.commit()
     finally:
@@ -9940,30 +10119,109 @@ def _stored_envelopes():
     """The envelope of every operation this device's store holds, by ID."""
     con = get_con()
     try:
-        return {op_id: protocol_v2.envelope_bytes(op_id, bytes(payload)) for op_id, payload
+        return {op_id: sync_v2.stored_envelope(op_id, payload) for op_id, payload
                 in con.execute("SELECT op_id,payload_bytes FROM sync_objects")}
     finally:
         con.close()
 
 
+def _stored_blob_index():
+    with contextlib.closing(get_con()) as con:
+        con.execute("BEGIN")
+        if sync_v2.fold_checkpoint(con) is None:
+            return None
+        blobs = dict(con.execute(
+            "SELECT op_id,fold_blobs FROM sync_objects WHERE fold_blobs IS NOT NULL"
+        ))
+        for op_id, payload in con.execute(
+            "SELECT op_id,payload_bytes FROM sync_objects WHERE fold_blobs IS NULL"
+        ):
+            blobs[op_id] = _fold_blob_ids(sync_v2.stored_envelope(op_id, payload))
+        return blobs
+
+
+def _classify_exchange_append(operations, *, included=None):
+    with contextlib.closing(get_con()) as con:
+        con.execute("BEGIN")
+        classified = sync_v2.classify_fold_append(con, operations, included=included)
+        return classified[0] if classified is not None else None
+
+
 def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
-                              cutover_authority=False):
+                              cutover_authority=False, audit=False):
     """Ingest briefly, fold without a writer lock, then apply optimistically."""
 
     _store_operations(snapshot.operations, cutover_authority=cutover_authority)
     # Validated already, by the exchange that read or judged them.
     judged = getattr(snapshot, "classification", None)
-    checked = judged.operations if judged else snapshot.operations
+    checked = judged.operations if judged else {
+        op_id: op for op_id, op in snapshot.operations.items()
+        if isinstance(op, protocol_v2.ValidatedOperation)
+    }
     for _attempt in range(3):
+        now = int(time.time())
         con = get_con()
         if cutover_authority:
             sync_v2.register_writer_functions(con, protocol_major=2,
                                               cutover_authority=True)
         try:
-            envelopes = _sync_envelopes(con, checked)
+            con.execute("BEGIN")
+            count = con.execute("SELECT COUNT(*) FROM sync_objects").fetchone()[0]
+            checkpoint = sync_v2.fold_checkpoint(con)
+            verify = bool(audit and checkpoint and checkpoint.audit_due(now))
+            carried = (_carry_fold(con, checkpoint, checked, verify=verify)
+                       if checkpoint and not cutover_authority else None)
+            if carried is None or verify:
+                envelopes = _sync_envelopes(con, checked, verify_hashes=verify)
+            if verify:
+                audited_rows = _checkpoint_rows(con)
+                touched = carried.heads if carried else {}
+                actual_heads = set(con.execute(
+                    "SELECT record_id,op_id FROM sync_frontier WHERE source='folded'"
+                ))
+                projected_heads = {(rid, head) for rid, row in audited_rows.items()
+                                   if rid not in touched for head in row[1].split()}
+                frontier_drift = ({pair for pair in actual_heads if pair[0] not in touched}
+                                  != projected_heads) if carried else False
+                # A divergent addition can change old decisions. Compare the
+                # previous prefix itself when its extension could not be proven.
+                prefix = (_sync_envelopes(con, checked, folded_only=True)
+                          if carried is None and count != checkpoint.object_count else None)
         finally:
             con.close()
-        result = protocol_v2.fold_once(envelopes)
+        full = carried is None or verify
+        if full:
+            result = (protocol_v2.fold_operations(envelopes) if verify
+                      else protocol_v2.fold_once(envelopes))
+            operations = result.classification.operations
+            rows = _full_fold_rows(result)
+            aliases = {}
+            protocol_v2.extend_project_aliases(aliases, operations)
+            repaired_at = checkpoint.repaired_at if checkpoint else None
+            if verify:
+                expected = protocol_v2.fold_operations(prefix) if prefix is not None else result
+                prior = carried.checkpoint if carried else checkpoint
+                expected_aliases = aliases
+                if expected is not result:
+                    expected_aliases = {}
+                    protocol_v2.extend_project_aliases(expected_aliases, expected.classification.operations)
+                if carried:
+                    audited_rows.update(carried.rows)
+                if (frontier_drift or (carried is None and prefix is None and checkpoint.dependencies_complete)
+                        or prior.aliases != json.dumps(expected_aliases, sort_keys=True)
+                        or prior.object_count != len(expected.classification.operations)
+                        or prior.accepted_set_digest != expected.accepted_set_digest
+                        or prior.materialized_digest != expected.materialized_digest
+                        or audited_rows != (rows if expected is result else _full_fold_rows(expected))):
+                    repaired_at = now
+            after = sync_v2.FoldCheckpoint(
+                len(operations), not (result.deferred or result.quarantined),
+                json.dumps(aliases, sort_keys=True), result.accepted_set_digest,
+                result.materialized_digest, now if verify or checkpoint is None else checkpoint.audited_at,
+                repaired_at,
+            )
+        else:
+            result = carried
         con = get_con()
         if cutover_authority:
             sync_v2.register_writer_functions(con, protocol_major=2,
@@ -9973,16 +10231,12 @@ def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
             current_count = int(
                 con.execute("SELECT COUNT(*) FROM sync_objects").fetchone()[0]
             )
-            if current_count != len(envelopes):
+            if current_count != count:
                 con.rollback()
                 continue
-            _apply_fold(
-                con,
-                result,
-                snapshot.tip,
-                remote_ref,
-                record_peer=record_peer,
-            )
+            _apply_fold(con, result, snapshot.tip, remote_ref, record_peer=record_peer)
+            if full:
+                _save_fold_checkpoint(con, after, rows, operations, replace=True)
             con.commit()
             return result
         finally:
@@ -10251,6 +10505,8 @@ def _exchange_client(root, remote, ref, dump_repo, guard_tip=None):
         guard_tip=guard_tip,
         stored=_stored_envelopes,
         receive=_store_operations,
+        stored_blobs=_stored_blob_index,
+        classify_append=_classify_exchange_append,
     )
 
 
@@ -10412,11 +10668,14 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         def pending_operations():
             con = get_con()
             try:
+                con.execute("BEGIN")
+                checkpoint = sync_v2.fold_checkpoint(con)
                 return [
-                    {"op_id": op_id,
-                     "payload": protocol_v2.canonical_loads(bytes(payload))}
-                    for op_id, payload in con.execute(
-                        "SELECT o.op_id,o.payload_bytes FROM sync_outbox b "
+                    (sync_v2.read_folded_operation(op_id, bytes(payload))
+                     if checkpoint and blobs is not None and classification == "accepted"
+                     else protocol_v2.validate_operation(sync_v2.stored_envelope(op_id, payload)))
+                    for op_id, payload, blobs, classification in con.execute(
+                        "SELECT o.op_id,o.payload_bytes,o.fold_blobs,o.classification FROM sync_outbox b "
                         "JOIN sync_objects o ON o.op_id=b.op_id "
                         "WHERE b.state<>'confirmed' ORDER BY b.queued_at,o.op_id")
                 ]
@@ -10437,7 +10696,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
             phases["remote-commit"] = "not-applicable"
         snapshot = exchange.fetch_validate()
         phases["remote-fetch-validate"] = "ok"
-        result = _ingest_and_fold_snapshot(snapshot, ref)
+        result = _ingest_and_fold_snapshot(snapshot, ref, audit=routine)
         phases["remote-fold"] = "ok"
         expire_working()
         if phases["lifecycle"] == "failed":
@@ -10509,8 +10768,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
             )
         phases["remote-fetch-validate"] = "ok"
         confirmed = {
-            envelope["op_id"] for envelope in pending
-            if protocol_v2.operation_path(envelope["op_id"]) in final_snapshot.files
+            op.op_id for op in pending if op.path in final_snapshot.files
         }
         if pending:
             # Publish returns the same fresh authoritative snapshot used for
@@ -10541,8 +10799,8 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         con = get_con()
         try:
             con.execute("BEGIN IMMEDIATE")
-            for envelope in pending:
-                op_id = envelope["op_id"]
+            for op in pending:
+                op_id = op.op_id
                 row = con.execute(
                     "SELECT state FROM sync_outbox WHERE op_id=?", (op_id,)
                 ).fetchone()

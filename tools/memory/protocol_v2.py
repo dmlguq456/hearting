@@ -14,7 +14,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 PROTOCOL_MAJOR = 2
 SUPPORTED_SCHEMA_MINORS = frozenset({0, 1})
@@ -899,6 +899,29 @@ def _input(item: Any) -> tuple[Any, str | None]:
     return item, None
 
 
+def logical_project(aliases: dict[str, str], project: str) -> str:
+    path = []
+    while project in aliases and aliases[project] != project:
+        path.append(project)
+        project = aliases[project]
+    for name in path:
+        aliases[name] = project
+    return project
+
+
+def extend_project_aliases(aliases: dict[str, str], operations: Mapping[str, ValidatedOperation]) -> None:
+    # A rekey unifies serving addresses without changing immutable namespaces.
+    for op_id in sorted(operations):
+        op = operations[op_id]
+        if op.supported and op.payload.get("kind") == "rekey":
+            source = logical_project(aliases, str(op.payload["project_key"]))
+            target = logical_project(aliases, serving_project(op.payload))
+            if source != target:
+                aliases[max(source, target)] = min(source, target)
+    for name in aliases:
+        logical_project(aliases, name)
+
+
 def classify_operations(operations: Iterable[Any] | Mapping[str, Any]) -> Classification:
     """Validate and causally classify a complete candidate operation set."""
     iterable = operations.items() if isinstance(operations, Mapping) else operations
@@ -935,30 +958,11 @@ def classify_operations(operations: Iterable[Any] | Mapping[str, Any]) -> Classi
             add_hard(Diagnostic("duplicate-dot-equivocation", op.op_id, (prior_id,)))
         else:
             dots[op.dot] = op.op_id
-    # A rekey unifies serving addresses without rewriting immutable logical
-    # namespaces. Separate cross-namespace dependencies in minor 1 let older
-    # readers quarantine the operation without mistaking it for corruption.
     aliases: dict[str, str] = {}
-
-    def logical_project(project):
-        path = []
-        while project in aliases and aliases[project] != project:
-            path.append(project)
-            project = aliases[project]
-        for name in path:
-            aliases[name] = project
-        return project
-
-    for op_id in sorted(validated):
-        op = validated[op_id]
-        if op.supported and op.payload.get("kind") == "rekey":
-            source = logical_project(str(op.payload["project_key"]))
-            target = logical_project(str(op.payload["provenance"]["source"]))
-            if source != target:
-                aliases[max(source, target)] = min(source, target)
+    extend_project_aliases(aliases, validated)
     record_projects: dict[str, dict[str, set[str]]] = {}
     for op_id, op in validated.items():
-        project = logical_project(str(op.payload["project_key"]))
+        project = logical_project(aliases, str(op.payload["project_key"]))
         if op.supported:
             for mutation in op.payload["mutations"]:
                 record_projects.setdefault(mutation["record_id"], {}).setdefault(
@@ -966,7 +970,7 @@ def classify_operations(operations: Iterable[Any] | Mapping[str, Any]) -> Classi
                 ).add(op_id)
         for parent in op.parents:
             parent_op = validated.get(parent)
-            if parent_op is not None and logical_project(str(parent_op.payload["project_key"])) != project:
+            if parent_op is not None and logical_project(aliases, str(parent_op.payload["project_key"])) != project:
                 add_hard(Diagnostic("cross-project-parent", op_id, (parent,)))
     for projects in record_projects.values():
         if len(hard) >= MAX_HARD_DIAGNOSTICS:
@@ -1384,6 +1388,273 @@ def _graph_endpoint_allowed(state: Mapping[str, Any] | None) -> bool:
     )
 
 
+def _causal_preconditions(
+    op: ValidatedOperation,
+    ops: Mapping[str, ValidatedOperation],
+    is_blocked: Callable[[str], bool],
+    frontier_matches: Callable[[str, tuple[str, ...]], tuple[bool, tuple[str, ...]]],
+    observe: Callable[[str], tuple[Mapping[str, Any] | None, str | None]],
+    restorable: Callable[[str, str], bool],
+):
+    """Check the preconditions shared by a full fold and a proven append."""
+    op_id, kind, problem = op.op_id, op.payload["kind"], None
+    if op.payload["schema_minor"] == 1:
+        frontier_union = {head for item in op.payload["frontiers"] for head in item["heads"]}
+        identity_heads = set(op.payload["namespace_parents"]) - frontier_union
+        matching = [head for head in op.payload["namespace_parents"]
+                    if ops[head].payload["kind"] == "rekey"
+                    and serving_project(ops[head].payload) == serving_project(op.payload)
+                    and not is_blocked(head)]
+        if (any(head not in matching for head in identity_heads)
+                or (kind != "rekey" and serving_project(op.payload) != op.payload["project_key"]
+                    and not matching)):
+            problem = Diagnostic("blocked-rekey-precondition", op_id, tuple(sorted(identity_heads)))
+    observed_states: dict[str, Mapping[str, Any] | None] = {}
+    observed_projections: dict[
+        str, tuple[Mapping[str, Any] | None, str | None]
+    ] = {}
+    for mutation in op.payload["mutations"]:
+        if problem is not None:
+            break
+        rid = mutation["record_id"]
+        declared = _frontier_heads(op, rid)
+        matches, related = frontier_matches(rid, declared)
+        if not matches:
+            problem = Diagnostic("blocked-frontier-precondition", op_id,
+                                 related)
+            break
+        prior_projection = observe(rid)
+        prior_state = prior_projection[0]
+        observed_projections[rid] = prior_projection
+        observed_states[rid] = prior_state
+        post_state = _state(op, rid)
+        if kind == "rekey":
+            expected_state = dict(prior_state or {})
+            expected_state["cwd_origin"] = op.payload["provenance"]["source"]
+            if (prior_state is None or prior_state.get("scope") != "project"
+                    or post_state != expected_state
+                    or prior_state.get("cwd_origin") == expected_state["cwd_origin"]):
+                problem = Diagnostic("blocked-rekey-precondition", op_id, declared)
+                break
+        elif (prior_state is not None and post_state is not None
+              and _record_namespace(prior_state) != _record_namespace(post_state)
+              and not (kind == "resolve" and op.payload["schema_minor"] == 1 and matching)):
+            problem = Diagnostic("blocked-project-transition", op_id, declared)
+            break
+        if kind == "consume" and (
+            prior_state is None or prior_state.get("delivery_state") != "pending"
+        ):
+            problem = Diagnostic("blocked-consume-precondition", op_id, declared)
+            break
+        if (
+            _pending_state(prior_state)
+            and post_state is not None
+            and post_state.get("delivery_state") != "pending"
+            and not (
+                kind == "consume"
+                and post_state.get("delivery_state") == "consumed"
+            )
+        ):
+            problem = Diagnostic("blocked-pending-transition", op_id, declared)
+            break
+        if kind in DESTRUCTIVE_KINDS and kind != "force-tombstone":
+            pending = tuple(
+                head for head in declared if _pending_state(_state(ops[head], rid))
+            )
+            if _pending_state(prior_state):
+                problem = Diagnostic("blocked-pending", op_id, pending or declared)
+                break
+        if "tombstone" in mutation:
+            evidence = mutation["tombstone"]
+            if prior_state is None:
+                problem = Diagnostic("blocked-prior-evidence", op_id, declared)
+                break
+            prior_digest = hashlib.sha256(canonical_bytes(prior_state)).hexdigest()
+            if (
+                evidence["prior_digest"] != prior_digest
+                or evidence["pending"] != _pending_state(prior_state)
+            ):
+                problem = Diagnostic("blocked-prior-evidence", op_id, declared)
+                break
+        if kind == "restore":
+            target = mutation.get("target_op_id")
+            target_op = ops.get(target) if isinstance(target, str) else None
+            if (
+                target_op is None
+                or not restorable(target, rid)
+                or target not in declared
+                or target_op.payload["kind"] not in RESTORABLE_KINDS
+                or not _has_tombstone(target_op, rid)
+            ):
+                problem = Diagnostic("blocked-stale-restore", op_id,
+                                     (target,) if isinstance(target, str) else ())
+                break
+            target_mutation = target_op.mutation_for(rid)
+            assert target_mutation is not None
+            restore_digest = hashlib.sha256(canonical_bytes(post_state)).hexdigest()
+            if target_mutation["tombstone"]["prior_digest"] != restore_digest:
+                problem = Diagnostic("blocked-restore-content", op_id, (target,))
+                break
+    if problem is None and kind == "supersede":
+        source_mutation = next(
+            mutation for mutation in op.payload["mutations"] if "edge" in mutation
+        )
+        edge = source_mutation["edge"]
+        source_id, target_id = edge["source"], edge["target"]
+        source_prior = observed_states.get(source_id)
+        target_prior = observed_states.get(target_id)
+        source_post = source_mutation["post_state"]
+        target_post = op.mutation_for(target_id)["post_state"]
+        expected_source = dict(source_prior or {})
+        expected_source.update(
+            {
+                "canonical_id": target_id,
+                "status": "superseded",
+                "superseded_by": target_id,
+                "updated": source_post["updated"],
+            }
+        )
+        if (
+            not _graph_endpoint_allowed(source_prior)
+            or not _graph_endpoint_allowed(target_prior)
+            or source_prior.get("canonical_id") != source_id
+            or source_prior.get("superseded_by") is not None
+            or target_prior.get("canonical_id") != target_id
+            or target_prior.get("superseded_by") is not None
+            or source_post != expected_source
+            or target_post != target_prior
+        ):
+            problem = Diagnostic("blocked-supersession", op_id)
+    return problem, observed_projections
+
+
+def _supersession_edges(op: ValidatedOperation) -> list[Mapping[str, str]]:
+    edges = {(edge["source"], edge["target"], edge["scope"]): edge
+             for mutation in op.payload["mutations"] if (edge := mutation.get("edge"))}
+    return [edges[key] for key in sorted(edges)]
+
+
+def _extend_supersession(edges, graph, prior_state):
+    trial = dict(graph)
+    if len({edge["scope"] for edge in edges}) != 1:
+        return None
+    for edge in edges:
+        source, target = edge["source"], edge["target"]
+        left, right = prior_state(source), prior_state(target)
+        if (not _graph_endpoint_allowed(left) or not _graph_endpoint_allowed(right)
+                or _record_namespace(left) != edge["scope"]
+                or _record_namespace(right) != edge["scope"]
+                or source in trial or _cycle(trial, source, target)):
+            return None
+        trial[source] = target
+    return trial
+
+
+def append_operations(
+    operations: Mapping[str, ValidatedOperation],
+    heads_for: Callable[[str], tuple[str, ...] | None],
+    read_parent: Callable[[str], ValidatedOperation | None],
+    graph: Mapping[str, str],
+) -> tuple[dict[str, ValidatedOperation], dict[str, str]] | None:
+    """Return changed heads and new edges, or ask for full replay.
+
+    With a single, unblocked head per affected record, naming that head
+    makes every older mutation of the record an ancestor. No old causal or
+    concurrency decision can then change. Look up heads per record: a
+    multi-record parent can still be a head on just one of its records.
+    """
+    latest: dict[str, ValidatedOperation] = {}
+    edges_added: dict[str, str] = {}
+    parents = dict(operations)
+    graph_nodes = set(graph) | set(graph.values())
+    budget = _WorkBudget()
+    for op_id in _ancestry(operations, budget).order:
+        op = operations[op_id]
+        if op.payload["kind"] == "restore":
+            return None
+        observed = {}
+        for rid, declared in ((f["record_id"], tuple(f["heads"]))
+                              for f in op.payload["frontiers"]):
+            head = latest.get(rid)
+            heads = (head.op_id,) if head else heads_for(rid)
+            if heads is None or len(heads) > 1 or heads != declared:
+                return None
+            observed[rid] = (None, None)
+            if heads:
+                if heads[0] not in parents:
+                    parent = read_parent(heads[0])
+                    if parent is None:
+                        return None
+                    parents[heads[0]] = parent
+                parent = parents[heads[0]]
+                mutation = parent.mutation_for(rid)
+                if mutation is None:
+                    return None
+                observed[rid] = (
+                    _state(parent, rid), parent.op_id if "tombstone" in mutation else None
+                )
+        if len(observed) != len(op.payload["mutations"]):
+            return None
+        # Namespace parents can belong to records outside this operation.
+        for parent_id in op.parents:
+            if parent_id not in parents:
+                parent = read_parent(parent_id)
+                if parent is None:
+                    return None
+                parents[parent_id] = parent
+        budget.spend(len(observed) + len(op.parents))
+        problem, _ = _causal_preconditions(
+            op, parents, lambda _op_id: False, lambda _rid, _heads: (True, ()),
+            observed.__getitem__, lambda _op_id, _rid: False,
+        )
+        if problem:
+            return None
+        edges = _supersession_edges(op)
+        if edges:
+            endpoints = {edge[key] for edge in edges for key in ("source", "target")}
+            if graph_nodes & endpoints:
+                return None
+            trial = _extend_supersession(edges, {}, lambda rid: observed[rid][0])
+            if trial is None:
+                return None
+            graph_nodes.update(endpoints)
+            edges_added.update(trial)
+        latest.update(dict.fromkeys(observed, op))
+    return latest, edges_added
+
+
+def materialized_digest(frontiers, records, conflicts, blocked_codes, tombstones, graph):
+    """Hash the canonical projection in key order, one entry at a time."""
+    materialized = {
+        "blocked": blocked_codes,
+        "conflicts": conflicts,
+        "frontiers": frontiers,
+        "records": records,
+        "supersession_graph": graph,
+        "tombstones": tombstones,
+    }
+    digest = hashlib.sha256()
+    digest.update(b"{")
+    for field_index, (field, entries) in enumerate(materialized.items()):
+        if field_index:
+            digest.update(b",")
+        digest.update(b'"' + field.encode("ascii") + b'":{')
+        for index, key in enumerate(sorted(entries)):
+            if index:
+                digest.update(b",")
+            digest.update(canonical_bytes(key)[:-1])
+            digest.update(b":")
+            value = entries[key]
+            if isinstance(value, Conflict):
+                value = value.as_dict()
+            elif isinstance(value, tuple):
+                value = list(value)
+            digest.update(_canonical_unbounded(value)[:-1])
+        digest.update(b"}")
+    digest.update(b"}\n")
+    return digest.hexdigest()
+
+
 def _fold_operations_unchecked(operations: Iterable[Any] | Mapping[str, Any] |
                                Classification) -> FoldResult:
     """Pure full fold preserving concurrent variants and blocked deletions."""
@@ -1442,153 +1713,22 @@ def _fold_operations_unchecked(operations: Iterable[Any] | Mapping[str, Any] |
 
     for op_id in ancestry.order:
         op = ops[op_id]
-        kind, problem = op.payload["kind"], None
-        if op.payload["schema_minor"] == 1:
-            frontier_union = {head for item in op.payload["frontiers"] for head in item["heads"]}
-            identity_heads = set(op.payload["namespace_parents"]) - frontier_union
-            matching = [head for head in op.payload["namespace_parents"]
-                        if ops[head].payload["kind"] == "rekey"
-                        and serving_project(ops[head].payload) == serving_project(op.payload)
-                        and head not in blocked]
-            if (any(head not in matching for head in identity_heads)
-                    or (kind != "rekey" and serving_project(op.payload) != op.payload["project_key"]
-                        and not matching)):
-                problem = Diagnostic("blocked-rekey-precondition", op_id, tuple(sorted(identity_heads)))
-        observed_states: dict[str, Mapping[str, Any] | None] = {}
-        observed_projections: dict[
-            str, tuple[Mapping[str, Any] | None, str | None]
-        ] = {}
-        for mutation in op.payload["mutations"]:
-            if problem is not None:
-                break
-            rid = mutation["record_id"]
-            declared = _frontier_heads(op, rid)
-            linear_parent = (
-                len(op.payload["mutations"]) == 1
-                and tuple(op.parents) == declared
-                and (
-                    not declared
-                    or (
-                        len(declared) == 1
-                        and (declared[0], rid) in linear_projection
-                    )
-                )
-            )
-            if linear_parent:
-                matches, related = True, ()
-            else:
-                matches, related = ancestry.frontier_matches(
-                    op_id, record_masks[rid], declared, budget
-                )
-            if not matches:
-                problem = Diagnostic("blocked-frontier-precondition", op_id,
-                                     related)
-                break
-            expected = declared
-            prior_projection = observed_prior_projection(op, rid)
-            prior_state = prior_projection[0]
-            observed_projections[rid] = prior_projection
-            observed_states[rid] = prior_state
-            post_state = _state(op, rid)
-            if kind == "rekey":
-                expected_state = dict(prior_state or {})
-                expected_state["cwd_origin"] = op.payload["provenance"]["source"]
-                if (prior_state is None or prior_state.get("scope") != "project"
-                        or post_state != expected_state
-                        or prior_state.get("cwd_origin") == expected_state["cwd_origin"]):
-                    problem = Diagnostic("blocked-rekey-precondition", op_id, declared)
-                    break
-            elif (prior_state is not None and post_state is not None
-                  and _record_namespace(prior_state) != _record_namespace(post_state)
-                  and not (kind == "resolve" and op.payload["schema_minor"] == 1 and matching)):
-                problem = Diagnostic("blocked-project-transition", op_id, declared)
-                break
-            if kind == "consume" and (
-                prior_state is None or prior_state.get("delivery_state") != "pending"
-            ):
-                problem = Diagnostic("blocked-consume-precondition", op_id, declared)
-                break
-            if (
-                _pending_state(prior_state)
-                and post_state is not None
-                and post_state.get("delivery_state") != "pending"
-                and not (
-                    kind == "consume"
-                    and post_state.get("delivery_state") == "consumed"
-                )
-            ):
-                problem = Diagnostic("blocked-pending-transition", op_id, declared)
-                break
-            if kind in DESTRUCTIVE_KINDS and kind != "force-tombstone":
-                pending = tuple(
-                    head for head in expected if _pending_state(_state(ops[head], rid))
-                )
-                if _pending_state(prior_state):
-                    problem = Diagnostic("blocked-pending", op_id, pending or declared)
-                    break
-            if "tombstone" in mutation:
-                evidence = mutation["tombstone"]
-                if prior_state is None:
-                    problem = Diagnostic("blocked-prior-evidence", op_id, declared)
-                    break
-                prior_digest = hashlib.sha256(canonical_bytes(prior_state)).hexdigest()
-                if (
-                    evidence["prior_digest"] != prior_digest
-                    or evidence["pending"] != _pending_state(prior_state)
-                ):
-                    problem = Diagnostic("blocked-prior-evidence", op_id, declared)
-                    break
-            if kind == "restore":
-                target = mutation.get("target_op_id")
-                target_op = ops.get(target) if isinstance(target, str) else None
-                if (
-                    target_op is None
-                    or not ancestry.is_ancestor(target, op_id)
-                    or target not in expected
-                    or target_op.payload["kind"] not in RESTORABLE_KINDS
-                    or not _has_tombstone(target_op, rid)
-                    or (target, rid) not in effective_tombstones
-                    or target in blocked
-                ):
-                    problem = Diagnostic("blocked-stale-restore", op_id,
-                                         (target,) if isinstance(target, str) else ())
-                    break
-                target_mutation = target_op.mutation_for(rid)
-                assert target_mutation is not None
-                restore_digest = hashlib.sha256(canonical_bytes(post_state)).hexdigest()
-                if target_mutation["tombstone"]["prior_digest"] != restore_digest:
-                    problem = Diagnostic("blocked-restore-content", op_id, (target,))
-                    break
-        if problem is None and kind == "supersede":
-            source_mutation = next(
-                mutation for mutation in op.payload["mutations"] if "edge" in mutation
-            )
-            edge = source_mutation["edge"]
-            source_id, target_id = edge["source"], edge["target"]
-            source_prior = observed_states.get(source_id)
-            target_prior = observed_states.get(target_id)
-            source_post = source_mutation["post_state"]
-            target_post = op.mutation_for(target_id)["post_state"]
-            expected_source = dict(source_prior or {})
-            expected_source.update(
-                {
-                    "canonical_id": target_id,
-                    "status": "superseded",
-                    "superseded_by": target_id,
-                    "updated": source_post["updated"],
-                }
-            )
-            if (
-                not _graph_endpoint_allowed(source_prior)
-                or not _graph_endpoint_allowed(target_prior)
-                or source_prior.get("canonical_id") != source_id
-                or source_prior.get("superseded_by") is not None
-                or target_prior.get("canonical_id") != target_id
-                or target_prior.get("superseded_by") is not None
-                or source_post != expected_source
-                or target_post != target_prior
-            ):
-                problem = Diagnostic("blocked-supersession", op_id)
+        kind = op.payload["kind"]
+
+        def frontier_matches(rid, declared):
+            if (len(op.payload["mutations"]) == 1 and tuple(op.parents) == declared
+                    and (not declared or (len(declared) == 1
+                                         and (declared[0], rid) in linear_projection))):
+                return True, ()
+            return ancestry.frontier_matches(op_id, record_masks[rid], declared, budget)
+
+        problem, observed_projections = _causal_preconditions(
+            op, ops, blocked.__contains__, frontier_matches,
+            lambda rid: observed_prior_projection(op, rid),
+            lambda target, rid: (ancestry.is_ancestor(target, op_id)
+                                 and (target, rid) in effective_tombstones
+                                 and target not in blocked),
+        )
         if problem is None and kind in COVERAGE_SENSITIVE_KINDS:
             concurrent: set[str] = set()
             for mutation in op.payload["mutations"]:
@@ -1661,25 +1801,8 @@ def _fold_operations_unchecked(operations: Iterable[Any] | Mapping[str, Any] |
     for op in sorted(edge_ops, key=lambda item: item.key, reverse=True):
         if op.op_id in blocked:
             continue
-        edges_by_key = {
-            (m["edge"]["source"], m["edge"]["target"], m["edge"]["scope"]): m["edge"]
-            for m in op.payload["mutations"]
-            if "edge" in m
-        }
-        edges = [edges_by_key[key] for key in sorted(edges_by_key)]
-        trial, valid = dict(graph), len({edge["scope"] for edge in edges}) == 1
-        for edge in edges:
-            source, target = edge["source"], edge["target"]
-            left, right = prior_state(op, source), prior_state(op, target)
-            if (not _graph_endpoint_allowed(left) or
-                    not _graph_endpoint_allowed(right) or
-                    _record_namespace(left) != edge["scope"] or
-                    _record_namespace(right) != edge["scope"] or
-                    source in trial or _cycle(trial, source, target)):
-                valid = False
-                break
-            trial[source] = target
-        if valid:
+        trial = _extend_supersession(_supersession_edges(op), graph, lambda rid: prior_state(op, rid))
+        if trial is not None:
             graph = trial
         else:
             blocked[op.op_id] = Diagnostic("blocked-supersession", op.op_id)
@@ -1720,17 +1843,10 @@ def _fold_operations_unchecked(operations: Iterable[Any] | Mapping[str, Any] |
         conflicts.update(remaining_conflicts)
         tombstones.update(remaining_tombstones)
     accepted_digest = _canonical_string_array_digest(ops)
-    materialized = {
-        "frontiers": {key: list(value) for key, value in sorted(frontiers.items())},
-        "records": {key: records[key] for key in sorted(records)},
-        "conflicts": {key: conflicts[key].as_dict() for key in sorted(conflicts)},
-        "blocked": {key: blocked[key].code for key in sorted(blocked)},
-        "tombstones": dict(sorted(tombstones.items())),
-        "supersession_graph": dict(sorted(graph.items())),
-    }
+    blocked_codes = {key: value.code for key, value in blocked.items()}
     return FoldResult(classified, frontiers, records, conflicts, blocked, tombstones,
                       graph, accepted_digest,
-                      hashlib.sha256(_canonical_unbounded(materialized)).hexdigest())
+                      materialized_digest(frontiers, records, conflicts, blocked_codes, tombstones, graph))
 
 
 def fold_operations(operations: Iterable[Any] | Mapping[str, Any] |
