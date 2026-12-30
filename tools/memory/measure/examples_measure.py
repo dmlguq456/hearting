@@ -144,6 +144,8 @@ def result_type(raw, command):
     if (body.startswith('Warning: truncated output (original token count:')
             or re.search(r'(?:…|\.\.\.)\s*\d+\s+tokens truncated\s*(?:…|\.\.\.)', body)):
         return 'unknown'
+    if raw.get('status') == 'failed' and code == 0:
+        return 'unknown'
     if code != 0:
         return 'failed'
     if not body:
@@ -342,9 +344,12 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
                         kind = command_kind(args.get('cmd', args.get('command', '')))
                     except (ValueError, TypeError, AttributeError):
                         kind = None
-                    if isinstance(p.get('call_id'), str):
+                    if isinstance(p.get('call_id'), str) and p['call_id']:
                         calls[p['call_id']].append(('call', kind))
-                elif p.get('type') == 'function_call_output' and isinstance(p.get('call_id'), str):
+                    elif kind:
+                        totals[kind[0] + '_commands'] += 1
+                        totals[kind[0] + '_unknown'] += 1
+                elif p.get('type') == 'function_call_output' and isinstance(p.get('call_id'), str) and p['call_id']:
                     calls[p['call_id']].append(('output', p.get('output')))
         for entries in calls.values():
             kinds = [value for event, value in entries if event == 'call' and value]

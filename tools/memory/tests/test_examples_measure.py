@@ -323,6 +323,11 @@ class ExampleMeasureTest(ReadingCase):
         pair(8, 'mem show ' + rid, show.rstrip('\n'))
         pair(9, 'echo "mem show ' + rid + '"', show)
         pair(10, 'mem show ' + rid + ' | head', show)
+        pair(11, 'mem show ' + rid, show)
+        rows[-1]['payload']['output']['status'] = 'failed'
+        pair(12, 'mem show ' + rid, show, 1)
+        rows[-1]['payload']['output']['status'] = 'failed'
+        pair('', 'mem show ' + rid, show)
         import shlex
         command = '/usr/bin/zsh -lc ' + shlex.quote('mem show ' + rid + ' --no-touch')
         rows.extend([{'type': 'item.started', 'item': {'type': 'command_execution', 'id': 'worker',
@@ -334,7 +339,7 @@ class ExampleMeasureTest(ReadingCase):
         out = self.run_measure('inspect', '--codex-transcript', str(transcript))
         self.assertEqual(0, out.returncode, out.stderr)
         data = json.loads(out.stdout)
-        self.assertEqual((8, 4, 1, 2, 1), tuple(data['open_' + k] for k in
+        self.assertEqual((11, 4, 2, 2, 3), tuple(data['open_' + k] for k in
                          ('commands', 'success', 'failed', 'empty_or_unrecognized', 'unknown')))
         self.assertEqual((1, 1), (data['lookup_commands'], data['lookup_success']))
         for private in (rid, normal, str(transcript), 'Fictional orchard baskets.'):

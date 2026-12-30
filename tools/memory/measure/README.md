@@ -125,10 +125,10 @@ string encoding, or the supported completed textual envelope with `Output:` or
 `Final output:` after the exit status. It also reads registered Codex worker
 `item.started` / `item.completed` command-execution events, accepting a direct
 command inside one literal `/usr/bin/zsh -lc` wrapper without executing it.
-The matching ID, command and terminal state must agree; missing starts, duplicate
+The nonempty matching ID, command and terminal state must agree; missing starts, duplicate
 or conflicting events remain unknown, and a start without completion is unpaired.
 A `failed` terminal state counts as failure only with a valid nonzero exit code;
-contradictory or missing exit evidence remains unknown.
+contradictory or missing exit evidence remains unknown, including a failed status with zero exit.
 Running, explicitly truncated and unknown formats are unknown. The original-token-count
 field alone does not indicate truncation; explicit truncation markers and flags do.
 A literal copy of a tool cut marker in an example is indistinguishable from a cut
