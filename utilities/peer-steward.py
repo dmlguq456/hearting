@@ -2723,14 +2723,17 @@ def _wrapped_foreground(pane, harness, info, *, allow_unselected=False):
         binding, reason = _pane_shell_binding_result(pane, harness, info=info,
             **({"allow_unselected": True} if allow_unselected else {}))
         reopened = ""
-        if binding is None and not reason and harness == "codex":
-            # A reopened Codex before its first turn: the seat names no thread, Codex does.
-            binding, reason = _pane_shell_binding_result(pane, harness, info=info, allow_unselected=True)
-            reopened = session_shell.codex_reopened_thread(binding) if binding else ""
-            if reopened and not session_shell.codex_reopened_shown(binding, reopened):
+        if (harness == "codex" and not reason and not allow_unselected
+                and (binding is None or binding["sid"] == _UNSELECTED_SEAT)):
+            # A reopened Codex before its first turn: the seat names no thread, Codex does. The
+            # join returns the seat itself when Codex proved no thread for it: its footer may.
+            seat, reason = (binding, reason) if binding is not None else _pane_shell_binding_result(
+                pane, harness, info=info, allow_unselected=True)
+            reopened = session_shell.codex_reopened_thread(seat) if seat else ""
+            if reopened and not session_shell.codex_reopened_shown(seat, reopened):
                 reopened = ""
-            if not reopened:
-                binding = None
+            if reopened:
+                binding = seat
         if binding is None:
             return None, bool(reason)
         observed = True
