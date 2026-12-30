@@ -7391,20 +7391,14 @@ def mark_steward(harness, session_id, to, kind, ts, source=None):
 _SEAT_UNRESOLVED = object()
 
 
-def _first_to_leave(targets, added):
-    """The entries of a marker over its limit other than ``added``, the first to drop in front: sessions that run
-    here no more, then the rest, oldest first (12-30: a day of short windows pushed out the two a steward still had)."""
-    import peer_address
-    try:
-        sessions = peer_address.native_sessions()
-    except Exception:  # noqa: BLE001 - nobody is known to have ended: the oldest goes
-        sessions = None
-
-    def there(entry):
-        return sessions is None or peer_address.presence(
-            entry.get("harness"), entry.get("session_id"), sessions=sessions) != "absent"
-
-    return sorted((k for k in targets if k != added), key=lambda k: (there(targets[k]), targets[k].get("ts") or ""))
+def _first_to_leave(targets):
+    """The entries of a marker over its limit, the first to drop in front: sessions proved to have ended, then the
+    rest, oldest first. (12-30: a day of short windows pushed out the two that a steward still had. One that went on
+    to another server is not known to have ended, though nothing holds it here.)"""
+    from human_gate_observation import _session_liveness_probe
+    state = _session_liveness_probe()
+    return sorted(targets, key=lambda k: (state(targets[k].get("harness"), targets[k].get("session_id")) != "ended",
+                                          targets[k].get("ts") or ""))
 
 
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
@@ -7518,7 +7512,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                              if entry.get(field) and not (entry.get("session_id") and to.get("pane")
                                                           and entry.get("pane") != to["pane"])})
         if len(targets) > _STEWARD_TARGETS_MAX:
-            for k in _first_to_leave(targets, key)[: len(targets) - _STEWARD_TARGETS_MAX]:
+            for k in _first_to_leave(targets)[: len(targets) - _STEWARD_TARGETS_MAX]:
                 targets.pop(k, None)
         data["targets"] = targets
         data["updated"] = ts
