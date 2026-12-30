@@ -132,6 +132,18 @@ def _claude_shaped_argv(argv: list[str]) -> bool:
                 and ("claude-code" in argv[1] or "@anthropic-ai/claude-code" in argv[1])))
 
 
+def _read_whole(path: str) -> bytes:
+    """One small ``/proc`` file; a census opens three for every process of the host."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        parts = []
+        while part := os.read(fd, 1 << 16):
+            parts.append(part)
+        return b"".join(parts)
+    finally:
+        os.close(fd)
+
+
 def _runtime_identity(proc: Path):
     """Read process ownership and argv; disappeared processes are not candidates."""
     if _macos(proc.parent):
@@ -142,19 +154,19 @@ def _runtime_identity(proc: Path):
             process_row.executable(process["pid"]))
     process_path = os.fspath(proc)
     try:
-        process_uid = proc.stat().st_uid
-        with open(process_path + "/stat", encoding="ascii") as source:
-            stat_text = source.read()
-        start = _proc_start(stat_text)
+        process_uid = os.stat(process_path).st_uid
+        start = _proc_start(_read_whole(process_path + "/stat").decode("ascii"))
     except FileNotFoundError:
         return None
     try:
-        with open(process_path + "/cmdline", "rb") as source:
-            argv = [item.decode("utf-8", "replace") for item in source.read().split(b"\0") if item]
+        argv = [item.decode("utf-8", "replace")
+                for item in _read_whole(process_path + "/cmdline").split(b"\0") if item]
     except FileNotFoundError:
         return None
+    if process_uid != os.getuid():
+        return process_uid, start, argv, None   # another user's is judged by its argv alone
     try:
-        executable = os.readlink(proc / "exe")
+        executable = os.readlink(process_path + "/exe")
     except FileNotFoundError:
         return None
     except OSError:

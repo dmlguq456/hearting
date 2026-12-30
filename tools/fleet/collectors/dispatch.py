@@ -1708,8 +1708,10 @@ def _stat_info_stamp(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _stat_memo(cache, path, read):
-    """Reuse ``read(path)`` while the file's stat stamp is unchanged; any change rereads."""
+def _stat_memo(cache, path, read, *, keep_none=True):
+    """Reuse ``read(path)`` while the file's stat stamp is unchanged; any change rereads.
+
+    ``keep_none=False``: the reader says None for a read that failed too, so None is not kept."""
     try:
         stamp = _stat_stamp(path)
     except (OSError, TypeError, ValueError):
@@ -1719,6 +1721,9 @@ def _stat_memo(cache, path, read):
     if cached is not None and cached[0] == stamp:
         return cached[1]
     value = read(path)
+    if value is None and not keep_none:
+        cache.pop(path, None)
+        return None
     cache[path] = (stamp, value)
     if len(cache) > _STAT_MEMO_LIMIT:
         cache.pop(next(iter(cache)))
@@ -6217,9 +6222,9 @@ def _read_cycle_hints(path):
     try:
         import directory_record_index
         held = directory_record_index._load(Path(path))
-        return held if held is not None else {}
+        return held
     except (ImportError, OSError, TypeError, ValueError):
-        return {}
+        return None
 
 
 _CYCLE_LABEL_INVENTORIES = {}  # root -> (directory stamp, names, next offset)
@@ -6302,10 +6307,10 @@ def _campaign_labels_read(jobs):
     for path in list(_CYCLE_RECORD_CACHE):
         if os.fspath(path).endswith(os.path.join(".runtime", "artifact-admission", "v1", "index.json")):
             _CYCLE_RECORD_CACHE.pop(path, None)
-    observed, campaign_members = {}, {}
+    observed, campaign_checks = {}, {}
     def read_json(path):
         if path not in observed:
-            observed[path] = _stat_memo(_CYCLE_RECORD_CACHE, path, _read_cycle_record)
+            observed[path] = _stat_memo(_CYCLE_RECORD_CACHE, path, _read_cycle_record, keep_none=False)
         return observed[path]
     by_root = {}
     for job in jobs:
@@ -6317,22 +6322,22 @@ def _campaign_labels_read(jobs):
         cycles_dir = os.path.join(root, ".runtime", "artifact-producer", "v1", "cycles")
         remaining = set(route_ids)
         hint_path = os.path.join(cycles_dir, ".cycle-routes-index.json")
-        projection = _stat_memo(_CYCLE_RECORD_CACHE, hint_path, _read_cycle_hints) or {}
+        projection = _stat_memo(_CYCLE_RECORD_CACHE, hint_path, _read_cycle_hints, keep_none=False) or {}
         hints = projection.get("groups", projection)
         for rid in route_ids:
             for name in hints.get(rid, ()):
                 path = os.path.join(cycles_dir, name)
-                rec = _stat_memo(_CYCLE_RECORD_CACHE, path, _read_cycle_record)
+                rec = _stat_memo(_CYCLE_RECORD_CACHE, path, _read_cycle_record, keep_none=False)
                 if isinstance(rec, dict) and rec.get("route_id") == rid:
                     _CYCLE_ROUTE_PATHS[(root, rid)] = path
                     break
             path = _CYCLE_ROUTE_PATHS.get((root, rid))
             if path:
-                rec = _stat_memo(_CYCLE_RECORD_CACHE, path, _read_cycle_record)
+                rec = _stat_memo(_CYCLE_RECORD_CACHE, path, _read_cycle_record, keep_none=False)
                 if isinstance(rec, dict) and rec.get("route_id") == rid:
                     titles[(root, rid)] = cycle_title(root, rec, read_json,
                                                     validation_cache=_TITLE_VALIDATION_CACHE,
-                                                    campaign_members=campaign_members)
+                                                    campaign_checks=campaign_checks)
                     remaining.discard(rid)
                 else:
                     _CYCLE_ROUTE_PATHS.pop((root, rid), None)
@@ -6354,7 +6359,7 @@ def _campaign_labels_read(jobs):
                 _CYCLE_ROUTE_PATHS[(root, rid)] = path
                 titles[(root, rid)] = cycle_title(root, rec, read_json,
                                                 validation_cache=_TITLE_VALIDATION_CACHE,
-                                                    campaign_members=campaign_members)
+                                                    campaign_checks=campaign_checks)
         except (OSError, TypeError, ValueError):
             continue
     for job in jobs:

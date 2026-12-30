@@ -1409,6 +1409,8 @@ def _rollout_fd_paths(pid):
         except OSError:
             partial = True
             continue
+        if not path.startswith("/"):
+            continue        # a socket, a pipe: no file
         real = os.path.realpath(path)
         if sessions_marker in real and _sid(real):
             paths.append(real)
@@ -1476,7 +1478,15 @@ def open_rollout_sessions(pids=None):
 
 def _open_rollout_paths(pids=None):
     """``(complete, realpaths)`` of the rollouts live same-UID Codex processes hold open,
-    or None when the process table cannot be listed (see ``open_rollout_sessions``)."""
+    or None when the process table cannot be listed (see ``open_rollout_sessions``).
+
+    One pass walks the whole table once: who still runs and who waits for an answer both ask."""
+    from ..pass_scope import cached
+    walk = lambda: _open_rollout_paths_walk(pids)  # noqa: E731
+    return walk() if pids is not None else cached("codex:open-rollouts", walk, keep=lambda read: read and read[0])
+
+
+def _open_rollout_paths_walk(pids):
     from . import procscan
     if sys.platform == "darwin":
         return _macos_open_rollout_paths(pids)
@@ -2543,6 +2553,32 @@ def _tail_token_count(path, chunk=65536, *, raise_unread=False):
     return last
 
 
+# {rollout: (generation, offset)}: the last answers, for a rollout nothing was written to since.
+_USER_MESSAGE_OFFSETS = OrderedDict()
+
+
+def _kept_user_message_offset(path):
+    """``_latest_user_message_offset``, read again once the file's generation differs."""
+    def generation():
+        info = os.stat(path)
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    try:
+        before = generation()
+        held = _USER_MESSAGE_OFFSETS.get(path)
+        if held is not None and held[0] == before:
+            return held[1]
+        offset = _latest_user_message_offset(path)
+        # No message and a read that failed look the same: only a found one is kept.
+        if offset is not None and generation() == before:
+            _USER_MESSAGE_OFFSETS[path] = (before, offset)
+            _USER_MESSAGE_OFFSETS.move_to_end(path)
+            while len(_USER_MESSAGE_OFFSETS) > 256:
+                _USER_MESSAGE_OFFSETS.popitem(last=False)
+        return offset
+    except (OSError, TypeError):
+        return _latest_user_message_offset(path)
+
+
 def _latest_user_message_offset(path, chunk=_SUMMARY_BOUNDARY_SCAN):
     """Return the byte offset of the newest durable Codex user message.
 
@@ -3062,7 +3098,7 @@ def enrich(sess, tick=None):
             sess.runtime_name = None
         sess.summary, sess.summary_ts = titles.fresh_summary_with_ts(
             sess.session_id, harness="codex",
-            after_offset=_latest_user_message_offset(path),
+            after_offset=_kept_user_message_offset(path),
         )
         runtime_home = _rollout_home(path) or home
         subagent_index = (
