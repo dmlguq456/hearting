@@ -688,7 +688,8 @@ class AnswerBundleTest(unittest.TestCase):
                 self.assertEqual(record["delivery_id"], key_id(self.signals["A"]))
                 bodies, calls, row = self.carry()
                 from dispatch_recipient_receipt import receipt_marker
-                self.assertEqual(bodies, [sweep.NOTICE_DELIVERY_HEADER + "\n- Question answer (request=%s):\nDogwood\n%s"
+                self.assertEqual(bodies, ["Hearting notice — Answered: Dogwood (Question A?)\n"
+                                          + sweep.NOTICE_DELIVERY_HEADER + "\n- Question answer (request=%s):\nDogwood\n%s"
                                           % (self.signals["A"]["id"], receipt_marker(record, SID))])
                 self.consume(calls, row)
                 self.assertEqual(self.states()["A"], "acked/applied/answered")
