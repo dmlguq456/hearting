@@ -1315,6 +1315,10 @@ class PersonalExampleAtUseTest(LegacyExamplesFixture):
         self.assertTrue(set(ordinary) & set(both.replace(":", " ").split()))
         self.assertIn(self.BODY, self.ok("show", rid).stdout)
 
+    def run_displayed_command(self, command, env):
+        shell = 'mem() { python3 "$AGENT_HOME/tools/memory/mem.py" "$@"; }; ' + command
+        return self.iso.run(["sh", "-c", shell], cwd=self.proj, extra=env)
+
     def test_printed_command_opens_only_the_shown_case_and_rechecks_visibility(self):
         rid = self.case("재고 주문 시점 " + "긴제목" * 20)
         other = self.case("Stock reorder delivery backup")
@@ -1325,13 +1329,13 @@ class PersonalExampleAtUseTest(LegacyExamplesFixture):
         self.assertIn("재고 주문 시점", line)
         self.assertNotIn(self.BODY, text)
         self.assertNotIn(other, line)
-        shell = 'mem() { python3 "$MEM_TEST_SCRIPT" "$@"; }; ' + command
-        env = {"MEM_TEST_SCRIPT": str(ROOT / "tools/memory/mem.py")}
-        opened = self.iso.run(["sh", "-c", shell], cwd=self.proj, extra=env)
+        env = self.hook_env()
+        opened = self.run_displayed_command(command, env)
         self.assertEqual(opened.returncode, 0, opened.stderr)
         self.assertIn(self.BODY, opened.stdout)
         self.sql("UPDATE records SET status='superseded' WHERE id=?", (rid,))
-        hidden = self.iso.run(["sh", "-c", shell], cwd=self.proj, extra=env)
+        hidden = self.run_displayed_command(command, env)
+        self.assertEqual(hidden.returncode, 1, hidden.stderr)
         self.assertNotIn(self.BODY, hidden.stdout)
 
     def test_limit_and_recorded_ids_follow_complete_visible_lines(self):
@@ -1405,8 +1409,7 @@ class PersonalExampleAtUseTest(LegacyExamplesFixture):
         print("synthetic-before:", old_lines[1])
         print("synthetic-after:", new_lines[1])
         command = re.search(r"`(mem show .*?)`:", new_lines[1]).group(1)
-        opened = self.iso.run(["sh", "-c", 'mem() { python3 "$MEM_TEST_SCRIPT" "$@"; }; ' + command],
-                              extra={"MEM_TEST_SCRIPT": str(ROOT / "tools/memory/mem.py")}, cwd=self.proj)
+        opened = self.run_displayed_command(command, env)
         self.assertEqual(opened.returncode, 0, opened.stderr)
         self.assertIn(self.BODY, opened.stdout)
         self.assertLessEqual(len(new[new.index("# Memory candidates"):].rstrip().encode()), 600)
