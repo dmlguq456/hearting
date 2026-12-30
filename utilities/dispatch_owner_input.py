@@ -570,6 +570,8 @@ def session_owner(jobs, harness, session):
 
     Read from the index and, for an owner that runs under an earlier release's supervisor, its own input record. Only
     without any index are the ended owners' records read here: nothing else says whose a session of theirs was."""
+    if not session:
+        return None   # (an index row without a session is an owner that never had one)
     rows = _indexed(_session_index(jobs))
     if rows is None:
         rows = index_owner_sessions(jobs)

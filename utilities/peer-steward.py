@@ -12155,7 +12155,8 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         if first_input_send and request is None:
             import peer_servers
             table = None
-            if identity is not None and not reason and peer_servers.names_session(args.target):
+            if (identity is not None and not reason and identity.get("session_id")
+                    and peer_servers.names_session(args.target)):
                 # A session address alone does not say whether a window here holds it. An owner's session has none.
                 window = _current_shell_binding(identity["harness"], identity["session_id"])
                 if window[0] is None:

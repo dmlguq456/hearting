@@ -550,6 +550,26 @@ class StartNameTest(_Home):
         self.assertEqual((row["to"]["pane_id"], row["original_target"]), (self.pane, self.pane))
 
 
+    def test_a_window_started_under_a_name_like_a_number_takes_its_first_input_beside_ended_owners(self):
+        """`ab` reads like a session's number, and this window has no session yet: it is no owner's (12-31, review D3)."""
+        import dispatch_owner_input
+        jobs = Path(self.home.name) / "dispatch" / "jobs.log"
+        (jobs.parent / "supervisor-state").mkdir(parents=True)
+        jobs.write_text("2026-12-31T00:00:00Z\tdone\t/repo\t/wt\towner\tattempt_schema_version=2,dispatch_depth=1,"
+                        "worker_type=owner,harness=opencode,attempt_id=att-never-had-a-session\n")
+        self.assertEqual(dispatch_owner_input.index_owner_sessions(jobs), [("att-never-had-a-session", None)])
+        self.window["empty"] = False
+        exact = session_shell.exact_binding
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs)}), \
+             mock.patch.object(session_shell, "exact_binding", side_effect=lambda harness, sid: (    # two shells are open
+                 exact(harness, sid) if sid else (None, "attachment-ambiguous"))), \
+             mock.patch.object(peer, "_own_start_entries", return_value=[self.start_entry(name="ab")]):
+            code, line = self.prompt("first look", target="ab")
+        self.assertEqual((code, line.split()[0]), (0, "prompted=queued"), line)
+        (row,) = self.rows()
+        self.assertEqual((row["to"]["pane_id"], row["first_input_process"]), (self.pane, self.proof()))
+
+
 class SecondHomeRoundTest(_Home):
     """After `/new` the same native is on its home route again: that round has its own first input."""
 
