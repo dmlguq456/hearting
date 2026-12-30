@@ -1352,14 +1352,24 @@ A legacy hash collision is diagnostic
 3. **Merge belongs to main or the orchestrator, cleanup to the runtime:** merge only after an explicit user signal or while harvesting a background job that main dispatched. Do not self-merge the current turn's substantive branch; finish with the branch and a concise report while preserving main unless the user has already authorized integration. Review `git diff main...<branch>`, skip regressions or duplicated work, resolve conflicts by interpreting both intents rather than choosing a side automatically, stop when ambiguity would revert an established result, and verify the integrated build. “Merge everything” means merge all valid work selectively, not blindly accept every diff.
    - **Worktrees are removed without anyone remembering to.** Once a day the
      peer obligation runner's maintenance pass removes, one at a time and in
-     its own low-priority process, the worktrees Hearting made that nothing has
-     changed for three days and that pass the checks below, merged or not.
-     Hearting made it when a job in this host's dispatch registry, live or
-     archived, names the folder and it is `<repo>-wt/<name>`; each host looks
-     only at its own. A folder that a running experiment uses, on any server,
-     stays. Branches, commits, PRs and reports stay in the repository, and
-     nothing is pushed: a commit that only this repository has does not hold the
-     folder, one that no branch holds (a detached HEAD) does.
+     its own low-priority process, the worktrees nothing has changed for three
+     days that pass the checks below, merged or not. It looks at every
+     repository a job in this host's dispatch registry, live or archived, ran in,
+     and there at each worktree git lists in `<repo>-wt/<name>`: that is where
+     Hearting puts them, so one a session made there with a git command counts
+     too. A worktree anywhere else is not looked at. Branches, commits, PRs and
+     reports stay in the repository, and nothing is pushed: a commit that only
+     this repository has does not hold the folder, one that no branch holds (a
+     detached HEAD) does.
+   - **What still uses a folder keeps it, on any server.** Besides this host's
+     processes and registry: a run on the `compute-hosts` run root that is
+     unfinished or ended less than three days ago (`active-run`); a GPU process on
+     a configured server that runs in the folder or names it, asked once a pass,
+     where a server that does not answer says nothing (`active-gpu-process`); a
+     route record of the project that names the folder and has no end record
+     (`open-project-route`); a project run record that names it and has not ended
+     (`unfinished-run-record`); and an ignored file written in the last three days
+     (`written-lately`). A record that cannot be read keeps the folder.
    - **What git ignores there moves; it is not deleted.** Anything that is not a
      rebuildable cache goes to `<raw_data_root>/<project>/worktrees/<name>/` at
      the path it had: renamed on one file system, otherwise copied and compared
@@ -1379,7 +1389,7 @@ A legacy hash collision is diagnostic
    - The same checks serve one folder on request
      (`utilities/worktree-cleanup.py --check|--apply --worktree <path>`). They
      block the primary worktree, dirty/untracked state, Git operations, locks,
-     and, for a folder Hearting did not make or that changed in the last three
+     and, for a folder outside `<repo>-wt/` or that changed in the last three
      days, ignored files other than rebuildable caches and HEADs absent from a
      freshly fetched remote default branch. A merged folder also waits for local
      integration commits not present in that remote tip (a local branch merely
@@ -1407,7 +1417,7 @@ A legacy hash collision is diagnostic
      names that can hold results (`build/`, `dist/`, `node_modules/`, `.venv/`,
      checkpoints) are never on it, and nothing selects or extends the list. Any
      other ignored file that does not move blocks with `ignored-files`,
-     `artifact_harvest_required=1`, the reason it stays (`results_stay`), and the
+     `artifact_harvest_required=1`, the reason it stays (`stays`), and the
      count, total size and largest paths (control characters in a name
      are escaped); move or delete them, then run `--check` again. The final
      recheck before removal reads them again. A tracked file marked
@@ -1421,7 +1431,7 @@ A legacy hash collision is diagnostic
      cannot tell users apart (the checkout is then protected by candidate
      selection, not by this check). The process scan looks only at this host's
      `/proc`: use of the same worktree from another host sharing the storage is
-     not seen. In the process scan, a same-user process whose cwd the kernel
+     seen only through the records and the GPU look above. In the process scan, a same-user process whose cwd the kernel
      refuses to show although its uid and gid (real, effective and saved) all
      equal the running user's (a non-dumpable login-session process or the user
      service manager) is counted as `unreadable_pids=N` instead of making the

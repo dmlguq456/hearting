@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Fail-closed cleanup for inactive linked worktrees.
 
-A worktree Hearting made goes once nothing has used it for three days, merged or not: its branch and commits
-stay in the repository, and what git ignores there moves to the raw data folder (`worktree_results.py`). Any
-other worktree goes only when it is merged, pushed and holds nothing but rebuildable caches."""
+A worktree in the place Hearting puts them, `<repository>-wt/<name>`, goes once nothing has used it for three
+days, merged or not: its branch and commits stay in the repository, and what git ignores there moves to the raw
+data folder (`worktree_results.py`). Any other worktree goes only when it is merged, pushed and holds nothing but rebuildable caches."""
 
 from __future__ import annotations
 
@@ -110,7 +110,7 @@ class Verdict:
         self.integration_symbols = {}
         self.merged = None    # whether the integration branch holds HEAD; None until that is known
         self.plan = None      # worktree_results.Plan: what moves to the raw data folder first
-        self.stays = ""       # why what git ignores here cannot move
+        self.stays = ""       # what exactly keeps the folder: the file that cannot move, the record, the process
 
 
 _OBSERVATION_LIFECYCLE = None
@@ -292,46 +292,125 @@ def known_exists(path):
         return False
 
 
+def names_folder(target: Path, text: str) -> bool:
+    """Whether `text` names this folder or something in it. The whole path only: `<repo>-wt/a` is not
+    named by `<repo>-wt/ab`."""
+    return re.search(re.escape(str(target)) + r"""(?![^/\\\s"'`:;,=&|<>()\[\]{}])""", text) is not None
+
+
+def record_text(path: Path) -> str:
+    return json.dumps(json.loads(path.read_text(encoding="utf-8")), ensure_ascii=False)
+
+
 class RunRecords:
     """meta.json of every run on the shared compute-hosts run root (any server) that is unfinished or
     ended less than UNUSED_AFTER_SECONDS ago. A later call reads only the runs that appeared since."""
 
     def __init__(self):
         self.seen, self.held = set(), []
+        self.gpu = self.servers = None
 
-    def uses(self, target: Path) -> bool:
-        """Raises when this host is set up with a run root that cannot be read."""
-        observers = importlib.import_module("resource-observers")
-        compute = observers.load_tool("compute-hosts")
+    def compute_hosts(self):
+        """(compute-hosts, its config); the config is None on a host that is not set up with servers."""
+        if self.servers is None:
+            self.servers = self._load_compute_hosts()
+        return self.servers
+
+    @staticmethod
+    def _load_compute_hosts():
+        compute = importlib.import_module("resource-observers").load_tool("compute-hosts")
         try:
             config = compute.load_config()
             compute._refuse_namespace_self(config, "worktree-cleanup")
         except compute.ConfigError as exc:
             if exc.status == "template" or not os.path.lexists(compute.config_path()):
-                return False  # this host uses no run root
+                return compute, None
             raise
+        return compute, config
+
+    def uses(self, target: Path) -> bool:
+        """Raises when this host is set up with a run root that cannot be read."""
+        _compute, config = self.compute_hosts()
+        if config is None:
+            return False
+        observers = importlib.import_module("resource-observers")
         for run_dir in observers.run_directories(config["run_root"], skip=self.seen):
             try:
                 held = time.time() - (run_dir / "exit_code").stat().st_mtime < UNUSED_AFTER_SECONDS
             except FileNotFoundError:
                 held = True
             if held:
-                text = (run_dir / "meta.json").read_text(encoding="utf-8")
-                self.held.append(json.dumps(json.loads(text), ensure_ascii=False))
+                self.held.append(record_text(run_dir / "meta.json"))
             self.seen.add(run_dir.name)
-        # The whole path only: `<repo>-wt/a` is not named by `<repo>-wt/ab`.
-        named = re.compile(re.escape(str(target)) + r"""(?![^/\\\s"'`:;,=&|<>()\[\]{}])""")
-        return any(named.search(meta) for meta in self.held)
+        return any(names_folder(target, meta) for meta in self.held)
+
+    def gpu_user(self, target: Path) -> str:
+        """`<host> pid <n>` of a GPU process, on any configured server, that runs in this folder or names it in
+        its command. The servers are asked once a pass; one that does not answer says nothing here."""
+        if self.gpu is None:
+            from resource_progress import _reverse_namespace_path
+            compute, config = self.compute_hosts()
+            found = []
+            for row in compute._probe_selected(list(config["hosts"].items())) if config else ():
+                mapping = config["hosts"][row["host"]].get("path_namespace")
+                for process in [*(process for gpu in row.get("gpus") or () for process in gpu.get("processes") or ()),
+                                *(row.get("unmatched_processes") or ())]:
+                    cwd = process.get("cwd") or ""  # and as this host names it, when that one mounts it elsewhere
+                    found.append((f"{row['host']} pid {process.get('pid')}", "\n".join(
+                        (cwd, str(_reverse_namespace_path(cwd, mapping)[0]), process.get("command") or ""))))
+            self.gpu = found
+        return next((where for where, text in self.gpu if names_folder(target, text)), "")
+
+
+class ProjectRecords:
+    """What the project's own records say still uses a folder, whichever server wrote them: a route with no
+    end record, and a run record whose run has not ended. Each file is read once a pass."""
+
+    ROUTE = re.compile(r"(rt-[0-9a-f]+)\.json\Z")
+    ENDED = frozenset({"finished", "succeeded", "failed", "exited", "error", "crashed", "completed", "done",
+                       "stopped", "killed", "cancelled"})
+
+    def __init__(self, primary: Path):
+        self.primary, self.seen, self.held = primary, None, []
+
+    def _files(self, *below):
+        from artifact_root_selection import select_artifact_root
+        root = select_artifact_root(self.primary)
+        if os.path.lexists(root) and not root.is_dir():
+            raise RuntimeError(f"the project's records cannot be read: {root}")
+        try:
+            return root.joinpath(*below), set(os.listdir(root.joinpath(*below)))
+        except FileNotFoundError:
+            return root, set()
+
+    def user(self, target: Path, *, again: bool = False) -> tuple[str, str] | None:
+        """(reason, record name). `again` also reads the records that appeared since."""
+        if self.seen is None or again:
+            self.seen = self.seen or set()
+            folder, names = self._files(".runtime", "routes")
+            for name in sorted(names - self.seen):
+                route = self.ROUTE.match(name)
+                if route and f"{route[1]}.outcome.json" not in names:
+                    self.held.append(("open-project-route", route[1], record_text(folder / name)))
+                    self.seen.add(name)
+            folder, names = self._files("resource-runs")
+            for name in sorted(names - self.seen):
+                if name.endswith(".json") and not name.startswith("."):
+                    text = record_text(folder / name)
+                    if json.loads(text).get("status") not in self.ENDED:
+                        self.held.append(("unfinished-run-record", name[:-len(".json")], text))
+                    self.seen.add(name)
+        return next(((reason, name) for reason, name, text in self.held if names_folder(target, text)), None)
 
 
 class CleanupPass:
     """Stable observations for one check/apply call, never removal authority."""
 
     def __init__(self, repo: Path, jobs: Path, runs: RunRecords | None = None, *, told: bool = True,
-                 made: set[Path] | None = None, read_only: bool = False):
+                 repositories: set[Path] | None = None, read_only: bool = False):
         self.runs = runs or RunRecords()
         self.told = told  # whether a person reads the verdicts
-        self.jobs, self.made = jobs, made
+        self.jobs, self.repositories = jobs, repositories
         # A check leaves the repository as it is: what it has to fetch lands in this folder instead.
         self.scratch = tempfile.TemporaryDirectory(prefix="cleanup-objects-") if read_only else None
         self.entries = worktree_entries(repo)
@@ -339,6 +418,7 @@ class CleanupPass:
             raise RuntimeError("git reported no registered worktrees")
         self.primary = self.entries[0].path
         self.common = common_git_dir(repo)
+        self.records = ProjectRecords(self.primary)
         self.rows = registry_rows(jobs)
         self.processes = process_snapshot()
         self.remote_defaults = {}
@@ -361,11 +441,15 @@ class CleanupPass:
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(self.common / "objects")}
 
     def may_go_unmerged(self, target, gitdir) -> bool:
-        """Hearting made this folder and nothing has changed it for UNUSED_AFTER_SECONDS. Only such a
-        folder goes without being merged, or has its results moved away."""
-        if self.made is None:
-            self.made = {path for found in made_worktrees(self.jobs).values() for path, _gitdir in found}
-        return target in self.made and unused(target, gitdir, time.time())
+        """The folder is where Hearting puts a repository's worktrees, Hearting has worked in that repository,
+        and nothing has changed the folder for UNUSED_AFTER_SECONDS. Only such a folder goes without being
+        merged, or has its results moved away."""
+        if target.parent != worktree_place(self.primary) or not unused(target, gitdir, time.time()):
+            return False
+        if self.repositories is None:
+            self.repositories = {normalize(path) for path in named_repositories(self.jobs)
+                                 if path.name == self.primary.name}
+        return self.primary in self.repositories
 
     def without_origin(self) -> bool:
         return "origin" not in run(["git", "-C", str(self.primary), "remote"]).stdout.split()
@@ -1099,10 +1183,18 @@ def evaluate(
         verdict.reasons.append("retained-work")
     runs = context.runs if context else RunRecords()
 
-    def check_runs():
-        try:  # the process scan below sees only this host
+    records = context.records if context else ProjectRecords(primary)
+
+    def check_runs(again=False):
+        try:  # the process scan sees only this host
             if runs.uses(target):
                 verdict.reasons.append("active-run")
+            if where := runs.gpu_user(target):
+                verdict.reasons.append("active-gpu-process")
+                verdict.stays = where
+            if held := records.user(target, again=again):
+                verdict.reasons.append(held[0])
+                verdict.stays = held[1]
         except (OSError, RuntimeError, ValueError):
             verdict.reasons.append("run-scan-unavailable")
 
@@ -1298,7 +1390,8 @@ def evaluate(
             context is not None and context.scratch is not None and may_go_unmerged()
             and worktree_results.unfinished(target, primary))):
         try:
-            verdict.plan = worktree_results.plan(target, primary, blocking)
+            verdict.plan = worktree_results.plan(target, primary, blocking,
+                                                 unused_since=time.time() - UNUSED_AFTER_SECONDS)
         except worktree_results.StaysError as exc:
             verdict.reasons.append("ignored-files")
             verdict.stays = str(exc)
@@ -1325,7 +1418,7 @@ def evaluate(
             verdict.reasons.append("locked")
         if git_operation(target) != "none":
             verdict.reasons.append("git-operation-changed")
-        check_runs()  # a run started during the Git checks still keeps the folder
+        check_runs(again=True)  # a run started during the Git checks still keeps the folder
     verdict.eligible = not verdict.reasons
     return verdict
 
@@ -1433,7 +1526,7 @@ def emit(verdict: Verdict, status: str, reconciled: int = 0) -> None:
         print(f"results_move={verdict.plan.method}")
         print(f"results_to={printable(str(verdict.plan.place))}")
     if verdict.stays:
-        print(f"results_stay={printable(verdict.stays)}")
+        print(f"stays={printable(verdict.stays)}")
     harvest = "ignored-files" in verdict.reasons
     print(f"artifact_harvest_required={int(harvest)}")
     if harvest:
@@ -1571,37 +1664,60 @@ def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
     return failed, verdict.primary
 
 
-def made_worktrees(jobs: Path) -> dict[Path, list[tuple[Path, Path]]]:
-    """{shared git directory: [(folder, its git directory)]} for the linked worktrees Hearting made:
-    a job in this host's registry, live or archived, names the folder, and it sits where Hearting
-    puts its worktrees, `<repository>-wt/<name>`."""
+def worktree_place(primary: Path) -> Path:
+    return primary.with_name(f"{primary.name}-wt")
+
+
+def named_repositories(jobs: Path) -> set[Path]:
+    """The folder of every job in this host's registry, live or archived, or the repository beside it when that
+    folder is a `<repository>-wt/<name>`. Names only: nothing is opened."""
     from dispatch_registry_archive import archived_rows
-    named = [(fields[3], metadata) for fields, metadata in registry_rows(jobs)]
-    for raw in archived_rows(jobs):
-        fields = raw.split("\t")
-        if len(fields) == 6:
-            named.append((fields[3], parse_registry_metadata(fields[5])))
-    found: dict[Path, list[tuple[Path, Path]]] = {}
-    seen = set()
-    for path, metadata in named:
-        target = lexical(path)
-        if target in seen or not metadata.get("attempt_id"):
+    rows = [fields for fields, _meta in registry_rows(jobs)]
+    rows += [fields for fields in (raw.split("\t") for raw in archived_rows(jobs)) if len(fields) == 6]
+    found = set()
+    for name in {fields[3] for fields in rows}:
+        if not os.path.isabs(name):
+            continue
+        path = lexical(name)
+        for above in path.parents:
+            if above.name.endswith("-wt") and above.name != "-wt" and above != path:
+                path = above.with_name(above.name[:-len("-wt")])
+                break
+        if path.name:
+            found.add(path)
+    return found
+
+
+def made_worktrees(jobs: Path) -> dict[Path, list[tuple[Path, Path]] | Exception]:
+    """{shared git directory: [(folder, its git directory)]} for every linked worktree in the place Hearting puts
+    them, `<repository>-wt/<name>`, of each repository this host's registry names. git lists them, so one that
+    another server or a person made there is found too. A repository git cannot list holds its error instead."""
+    found: dict[Path, list[tuple[Path, Path]] | Exception] = {}
+    for named in sorted(named_repositories(jobs)):
+        if not os.path.isdir(worktree_place(named)) or not os.path.isdir(named / ".git"):
+            continue
+        primary = normalize(named)
+        common = primary / ".git"
+        if common in found:
             continue
         try:
-            validate_attempt_metadata(metadata)
-            link = (target / ".git").read_text(encoding="utf-8")
-        except (DispatchContractError, OSError, UnicodeError):
-            continue  # not a current attempt, not a linked worktree, or already gone
-        if not link.startswith("gitdir: "):
+            entries = worktree_entries(primary)
+        except (OSError, RuntimeError) as exc:
+            if isinstance(exc, UnsettledObservation):
+                raise
+            found[common] = exc
             continue
-        gitdir = Path(os.path.normpath(target / link[len("gitdir: "):].strip()))
-        common = gitdir.parent.parent
-        primary = common.parent
-        if (gitdir.parent.name != "worktrees" or common.name != ".git"
-                or target.parent != primary.parent / f"{primary.name}-wt"):
-            continue
-        seen.add(target)
-        found.setdefault(common, []).append((target, gitdir))
+        here = found[common] = []
+        for entry in entries:
+            if entry.path.parent != worktree_place(primary):
+                continue
+            try:
+                link = (entry.path / ".git").read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue  # not on this host, or already gone
+            gitdir = Path(os.path.normpath(entry.path / link.removeprefix("gitdir: ").strip()))
+            if gitdir.parent == common / "worktrees":
+                here.append((entry.path, gitdir))
     return found
 
 
@@ -1617,7 +1733,7 @@ def unused(target: Path, gitdir: Path, now: float) -> bool:
 
 
 def sweep(jobs: Path) -> None:
-    """The daily pass: remove, one at a time, the unused worktrees Hearting made that pass every
+    """The daily pass: remove, one at a time, the unused folders of `made_worktrees` that pass every
     check `--apply` makes. Branches stay, and nothing is pruned: `git worktree remove` drops its own
     registration, and a prune would also drop folders that this host merely cannot see. What a folder
     that stays still holds is not measured: that reads every file of a `node_modules` on a network drive."""
@@ -1634,13 +1750,14 @@ def sweep(jobs: Path) -> None:
 
 
 def daily_folders(jobs: Path, *, read_only: bool):
-    """(folder, its repository's pass, why it stays without a closer look) for every worktree Hearting made;
+    """(folder, its repository's pass, why it stays without a closer look) for all of `made_worktrees`;
     the pass is None for one that stays. One look at the remote serves all of a repository's unmerged folders."""
     import worktree_results
     runs = RunRecords()
-    found_here = made_worktrees(jobs)
-    made = {target for found in found_here.values() for target, _gitdir in found}
-    for common, found in found_here.items():
+    for common, found in made_worktrees(jobs).items():
+        if isinstance(found, Exception):
+            yield worktree_place(common.parent), None, f"evidence-error: {found}"
+            continue
         context = None
         for target, gitdir in found:
             try:
@@ -1650,7 +1767,8 @@ def daily_folders(jobs: Path, *, read_only: bool):
                     yield target, None, "recently-changed"
                     continue
                 if context is None:
-                    context = CleanupPass(target, jobs, runs, told=False, made=made, read_only=read_only)
+                    context = CleanupPass(target, jobs, runs, told=False,
+                                          repositories={common.parent}, read_only=read_only)
                     heads = {entry.path: entry.head for entry in context.entries}
                 merged = context.holds(heads.get(target, ""))
             except (OSError, RuntimeError, ValueError) as exc:

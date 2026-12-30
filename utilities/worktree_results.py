@@ -1,6 +1,6 @@
 """The results a removed worktree leaves: where they go, how they get there, how they are found again.
 
-`worktree-cleanup.py` removes a worktree Hearting made once nothing uses it. What git ignores there and no
+`worktree-cleanup.py` removes a `<repository>-wt/<name>` once nothing uses it. What git ignores there and no
 tool can rebuild (trained weights, logs) moves to `<raw_data_root>/<project>/worktrees/<name>/`, each file at
 the path it had in the worktree, and one record beside it (`moved-worktree.json`) says where it came from.
 
@@ -141,8 +141,9 @@ def _existing(path: Path) -> Path:
     return path
 
 
-def plan(worktree: Path, primary: Path, entries: list[str]) -> Plan:
-    """Reads only. Raises StaysError with the reason the results, and so the folder, stay."""
+def plan(worktree: Path, primary: Path, entries: list[str], *, unused_since: float) -> Plan:
+    """Reads only. Raises StaysError with the reason the results, and so the folder, stay: also when one was
+    written after `unused_since`, which is all that shows of a training on another server."""
     place = place_for(worktree, primary)
     entries = [entry.rstrip("/") for entry in entries]
     left = unfinished(worktree, primary)  # only a check sees one: a removal puts it back first
@@ -153,6 +154,9 @@ def plan(worktree: Path, primary: Path, entries: list[str]) -> Plan:
     if RECORD in entries:
         raise StaysError(f"name-taken: {RECORD}")
     files = _walk(worktree, entries)
+    newest = max(files, key=lambda row: row["mtime_ns"], default=None)
+    if newest is not None and newest["mtime_ns"] > unused_since * 1e9:
+        raise StaysError(f"written-lately: {newest['path']}")
     if left is not None:
         here = {row["path"] for row in files}
         files += [row for row in left[1]["files"] if row["path"] not in here]

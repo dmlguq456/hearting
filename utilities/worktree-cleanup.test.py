@@ -2220,8 +2220,8 @@ class DailySweepTests(unittest.TestCase):
         (dirty / "notes.txt").write_text("unfinished\n")
         (results / "results").mkdir()
         (results / "results" / "run.json").write_text("{}\n")
-        removed = [done, torn, archived, other, unmerged]
-        kept = [recent, dirty, results, busy, unnamed, outside]
+        removed = [done, torn, archived, other, unmerged, unnamed]
+        kept = [recent, dirty, results, busy, outside]
         self.age(*[path for path in removed + kept + [unseen] if path != recent])
         # A folder this host cannot see keeps its registration.
         unseen.rename(self.fx.root / "moved-away")

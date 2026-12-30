@@ -85,7 +85,7 @@ class Case(unittest.TestCase):
     def place(self, name):
         return self.raw / "project" / "worktrees" / name
 
-    def tree(self, name, *, results=True, merged=False, made=True, days=4):
+    def tree(self, name, *, results=True, merged=False, named=True, days=4):
         path = self.fx.add_worktree(name, with_commit=True)
         if merged:
             self.fx.merge_and_push(name)
@@ -94,11 +94,17 @@ class Case(unittest.TestCase):
             (path / "model" / "log" / "run1" / "best.pth").write_bytes(os.urandom(70_000))
             (path / "model" / "log" / "run1" / "epochs.jsonl").write_text('{"epoch": 1}\n')
             (path / "top.pth").write_bytes(b"top " + name.encode())
-        if made:
+            self.age_results(path, days)
+        if named:
             with self.jobs.open("a") as jobs:
                 jobs.write(BASE.DailySweepTests.row(self, path) + "\n")
         self.age(path, days)
         return path
+
+    def age_results(self, path, days=4):
+        then = time.time() - days * 86400
+        for item in [path / "top.pth", *(path / "model").rglob("*")]:
+            os.utime(item, (then, then), follow_symlinks=False)
 
     def age(self, path, days=4):
         then = time.time() - days * 86400
@@ -133,6 +139,7 @@ class Goes(Case):
     def test_an_unmerged_worktree_with_weights_goes_and_loses_nothing(self):
         path = self.tree("exp")
         (path / "model" / "log" / "latest").symlink_to("run1")
+        self.age_results(path)
         self.age(path)
         before, head = self.hashes(path), run(["git", "-C", str(path), "rev-parse", "HEAD"]).stdout.strip()
         remote = run(["git", "--git-dir", str(self.fx.remote), "for-each-ref"]).stdout
@@ -157,6 +164,20 @@ class Goes(Case):
         self.assertEqual(run(["git", "-C", str(path), "rev-parse", "HEAD"]).stdout.strip(), head)
         self.sweep()
         self.assertEqual((path.exists(), self.hashes(place)), (True, before))
+
+    def test_a_folder_no_job_names_goes_from_the_usual_place_only(self):
+        path, outside = self.tree("by-command", named=False), self.root / "elsewhere" / "by-command-2"
+        run(["git", "-C", str(self.fx.repo), "worktree", "add", "-q", "-b", "by-command-2", str(outside), "main"])
+        self.age(outside)
+        self.sweep()
+        self.assertTrue(path.exists())  # no job of this host ever ran in this repository
+        with self.jobs.open("a") as jobs:
+            jobs.write(BASE.DailySweepTests.row(self, self.fx.repo) + "\n")
+        before = self.hashes(path)
+        self.assertEqual([row[:2] for row in self.preview()[:-1]], [["remove", str(path)]])
+        self.sweep()
+        self.assertEqual((path.exists(), outside.exists()), (False, True))
+        self.assertEqual(self.hashes(self.place("by-command")), before)
 
     def test_a_merged_worktree_with_weights_goes_the_same_way(self):
         path = self.tree("merged", merged=True)
@@ -183,6 +204,8 @@ class Goes(Case):
             (path / "node_modules" / "pkg").mkdir(parents=True)
             (path / "node_modules" / "pkg" / "index.js").write_text("x\n")
             (path / "node_modules" / ".package-lock.json").write_text("{}\n")
+            for item in (path / "node_modules").rglob("*"):
+                os.utime(item, (0, 0))
         (with_lock / "package-lock.json").write_text("{}\n")
         run(["git", "-C", str(with_lock), "add", "package-lock.json"])
         run(["git", "-C", str(with_lock), "commit", "-qm", "lock"])
@@ -213,8 +236,8 @@ class Stays(Case):
         runs = self.root / "runs"
         runs.mkdir()
         self.configure(runs)
-        names = ("busy", "running", "open-route", "dirty", "recent", "by-hand")
-        trees = {name: self.tree(name, made=name != "by-hand", days=1 if name == "recent" else 4) for name in names}
+        names = ("busy", "running", "open-route", "dirty", "recent")
+        trees = {name: self.tree(name, days=1 if name == "recent" else 4) for name in names}
         actor = subprocess.Popen(["sleep", "300"], cwd=trees["busy"])
         self.addCleanup(actor.wait)
         self.addCleanup(actor.kill)
@@ -231,12 +254,78 @@ class Stays(Case):
         with mock.patch.object(worker_home_retention, "_route_evidence", side_effect=evidence):
             out = self.sweep()
         for name, reason in (("busy", "active-process"), ("running", "active-run"),
-                             ("open-route", "retained-work"), ("dirty", "dirty"), ("recent", None), ("by-hand", None)):
+                             ("open-route", "retained-work"), ("dirty", "dirty"), ("recent", None)):
             with self.subTest(name):
                 self.assert_kept(trees[name], before[name], reason and f"reasons={reason}\n", out=out)
-        # By hand, the same rule: an unmerged folder Hearting did not make, or one changed lately, is refused.
-        for name in ("recent", "by-hand"):
-            self.assertIn("reasons=ignored-files,unmerged\n", self.fx.cleanup(trees[name], apply=True).stdout)
+        # By hand, the same rule: an unmerged folder changed lately is refused.
+        self.assertIn("reasons=ignored-files,unmerged\n", self.fx.cleanup(trees["recent"], apply=True).stdout)
+
+    def far_gpu(self, *processes):
+        """An `ssh` that answers the real probe of the configured server with these GPU processes."""
+        payload = {"hostname": "far", "observed_at": time.time(), "unmatched_processes": [], "gpus": [
+            {"index": 0, "uuid": "GPU-1", "name": "GPU", "processes": list(processes)}]}
+        (self.root / "bin").mkdir()
+        ssh = self.root / "bin" / "ssh"
+        ssh.write_text(f"#!/bin/sh\ncat > /dev/null\necho asked >> {self.root}/asked\n"
+                       f"cat {self.root}/payload\n")
+        ssh.chmod(0o755)
+        (self.root / "payload").write_text(json.dumps(payload) + "\n")
+        os.environ["PATH"] = str(ssh.parent) + os.pathsep + os.environ["PATH"]
+
+    def test_what_another_server_still_uses_stays_and_the_preview_says_which(self):
+        """The folder, HEAD and index are four days old in each, and no job of this host names a run there."""
+        runs = self.root / "runs"
+        runs.mkdir()
+        self.configure(runs)
+        pairs = {name: (self.tree(name), self.tree(name + "-longer")) for name in ("written", "route", "record", "gpu", "gpu-arg")}
+        os.utime(pairs["written"][0] / "model" / "log" / "run1" / "best.pth")
+        records = self.fx.repo / ".agent_reports"
+        (records / ".runtime" / "routes").mkdir(parents=True)
+        (records / "resource-runs").mkdir()
+        with (self.fx.repo / ".git" / "info" / "exclude").open("a") as handle:
+            handle.write(".agent_reports/\n")
+
+        def route(route_id, cwd, *, ended):
+            (records / ".runtime" / "routes" / f"{route_id}.json").write_text(json.dumps({"cwd": str(cwd)}))
+            if ended:
+                (records / ".runtime" / "routes" / f"{route_id}.outcome.json").write_text("{}")
+
+        route("rt-aa", pairs["route"][0], ended=False)
+        route("rt-bb", pairs["written"][1], ended=True)
+        for run_id, tree, status in (("run-a", pairs["record"][0], "working"), ("run-b", pairs["gpu"][1], "finished")):
+            (records / "resource-runs" / f"{run_id}.json").write_text(json.dumps(
+                {"run_id": run_id, "status": status, "output_dir": str(tree / "model" / "log")}))
+        self.far_gpu({"pid": 41, "cwd": str(pairs["gpu"][0] / "model"), "command": "python train.py"},
+                     {"pid": 42, "cwd": "/", "command": f"python {pairs['gpu-arg'][0]}/train.py --epochs 3"})
+        why = {"written": "ignored-files (written-lately: model/log/run1/best.pth)", "route": "open-project-route (rt-aa)",
+               "record": "unfinished-run-record (run-a)", "gpu": "active-gpu-process (far pid 41)",
+               "gpu-arg": "active-gpu-process (far pid 42)"}
+
+        said = {Path(row[1]).name: row for row in self.preview()[:-1]}
+        self.assertEqual({name: said[name][:1] + said[name][2:] for name in why},
+                         {name: ["keep", reason] for name, reason in why.items()})
+        self.assertEqual({said[name + "-longer"][0] for name in why}, {"remove"})
+        self.assertEqual((self.root / "asked").read_text().split(), ["asked"])  # once for all ten folders
+        before = {name: self.hashes(pairs[name][0]) for name in why}
+        self.sweep()
+        self.assertEqual({name: self.hashes(pairs[name][0]) for name in why}, before)
+        self.assertEqual([name for name in why if pairs[name][1].exists()], [])
+
+    def test_records_that_cannot_be_read_keep_the_folder_and_a_silent_server_does_not(self):
+        runs = self.root / "runs"
+        runs.mkdir()
+        self.configure(runs)
+        self.far_gpu()
+        (self.root / "payload").unlink()  # the server answers nothing
+        path = self.tree("exp")
+        routes = self.fx.repo / ".agent_reports" / ".runtime" / "routes"
+        routes.mkdir(parents=True)
+        (routes / "rt-cc.json").write_text('{"cwd": ')
+        before = self.hashes(path)
+        self.assert_kept(path, before, "reasons=run-scan-unavailable\n", out=self.sweep())
+        (routes / "rt-cc.outcome.json").write_text("{}")
+        self.sweep()
+        self.assertFalse(path.exists())
 
     def test_a_taken_place_and_a_file_that_looks_secret_keep_the_folder(self):
         taken, secret, nested = self.tree("taken"), self.tree("secret"), self.tree("nested")
@@ -251,7 +340,7 @@ class Stays(Case):
         self.assertEqual([item.name for item in self.place("taken").iterdir()], ["mine.txt"])
         for why in ("place-taken: ", "secret-looking-file: model/log/hf_token.txt",
                     "nested-repository: model/log/clone/.git"):
-            self.assertIn(f"results_stay={why}", out)
+            self.assertIn(f"stays={why}", out)
 
     def test_names_that_look_secret(self):
         for name in (".env", ".env.local", "prod.env", "id_rsa", "server.pem", "api_key.json", "token",
@@ -266,7 +355,7 @@ class Stays(Case):
         before = self.hashes(path)
         with mock.patch.object(RESULTS, "FILE_LIMIT", 2):
             out = self.sweep()
-        self.assert_kept(path, before, "results_stay=more-than-2-files", out=out)
+        self.assert_kept(path, before, "stays=more-than-2-files", out=out)
 
     def test_a_failure_while_moving_puts_everything_back(self):
         path = self.tree("exp")
@@ -325,10 +414,10 @@ class WithoutRawDataFolder(Case):
         path, bare = self.tree("exp"), self.tree("bare", results=False)
         before = self.hashes(path)
         out = self.sweep()
-        self.assert_kept(path, before, "results_stay=raw-data-root-not-configured", out=out)
+        self.assert_kept(path, before, "stays=raw-data-root-not-configured", out=out)
         self.assertFalse(bare.exists())  # nothing to move, nothing to wait for
         self.configure()  # named, but not there
-        self.assertIn("results_stay=raw-data-root-root-unusable", self.sweep())
+        self.assertIn("stays=raw-data-root-root-unusable", self.sweep())
         self.assert_kept(path, before)
 
 
@@ -351,6 +440,7 @@ class OtherFileSystem(Case):
     def test_results_are_copied_and_compared_before_the_originals_go(self):
         path = self.tree("exp")
         (path / "model" / "log" / "latest").symlink_to("run1")
+        self.age_results(path)
         self.age(path)
         before, mtime = self.hashes(path), os.stat(path / "top.pth").st_mtime_ns
         out = self.sweep()
@@ -382,7 +472,7 @@ class OtherFileSystem(Case):
             out = self.sweep()
         self.assertEqual((path / "top.pth").read_bytes(), b"trained on")
         self.assertFalse(self.place("exp").exists())
-        self.assertIn("results_stay=changed-while-moving", out)
+        self.assertIn("stays=changed-while-moving", out)
 
     def test_a_full_disk_is_not_filled(self):
         path = self.tree("exp")
