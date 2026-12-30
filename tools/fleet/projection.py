@@ -28,6 +28,7 @@ from .model import (
     Session,
     WorkProjection,
 )
+from .refresh import failures_settled
 from .token_budget import policy_band
 
 
@@ -1881,32 +1882,39 @@ def terminal_route_entities(node_evidence, degradations=None, *,
 attach_work_projections = attach_projections
 
 
+def _required_details_read(entity):
+    """Whether one first-screen row has its details and, when route-bound, the exact current route record."""
+    if getattr(entity, "_required_detail_error", False):
+        return False
+    if not (_field(entity, "route_id") or _field(entity, "owner_route_id")):
+        return True
+    work = _field(entity, "work_projection")
+    if work is None or getattr(work, "ambiguity", None):
+        return False
+    if getattr(entity, "_continuation_validated", False):
+        return (getattr(work, "route_id", None) == (_field(entity, "owner_route_id") or _field(entity, "route_id"))
+                and getattr(work, "route_hash", None)
+                == (_field(entity, "owner_route_hash") or _field(entity, "route_hash")))
+    view = getattr(work, "_route_view", None)
+    record = view.get("record") if isinstance(view, dict) else None
+    return bool(getattr(work, "route_id", None) and isinstance(record, dict)
+                and record.get("route_id") == work.route_id
+                and record.get("route_hash") == work.route_hash)
+
+
 def required_projection_details_complete(entities):
-    """Require an exact current route record for every route-bound first-screen row."""
-    for entity in entities:
-        if (getattr(entity, "_details_pending", False)
-                or getattr(entity, "_required_detail_error", False)):
-            return False
-        if not (_field(entity, "route_id") or _field(entity, "owner_route_id")):
-            continue
-        work = _field(entity, "work_projection")
-        if getattr(entity, "_continuation_validated", False):
-            route_id = _field(entity, "owner_route_id") or _field(entity, "route_id")
-            route_hash = _field(entity, "owner_route_hash") or _field(entity, "route_hash")
-            if (work is None or getattr(work, "ambiguity", None)
-                    or getattr(work, "route_id", None) != route_id
-                    or getattr(work, "route_hash", None) != route_hash):
-                return False
-            continue
-        view = getattr(work, "_route_view", None) if work is not None else None
-        record = view.get("record") if isinstance(view, dict) else None
-        if (work is None or getattr(work, "ambiguity", None)
-                or not getattr(work, "route_id", None)
-                or not isinstance(record, dict)
-                or record.get("route_id") != work.route_id
-                or record.get("route_hash") != work.route_hash):
-            return False
-    return True
+    """Every first-screen row was tried, and no row failed that the last pass could read."""
+    entities = list(entities)
+    unread = [entity for entity in entities if not _required_details_read(entity)]
+    if any(getattr(entity, "_details_pending", False) for entity in entities):
+        return False                                    # not tried yet
+    if any(getattr(entity, "_continuation_validated", False) for entity in entities) and any(
+            getattr(entity, "_continuation_validated", False) or getattr(entity, "_required_detail_error", False)
+            for entity in unread):
+        return False                                    # rows of an earlier run are here: the next pass reads all
+    return failures_settled("required-details", {
+        tuple(_field(entity, name) for name in ("attempt_id", "session_id", "route_id", "owner_route_id"))
+        for entity in unread})
 
 
 def _verified_route_summary_item(item):

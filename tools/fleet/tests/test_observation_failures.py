@@ -16,13 +16,34 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from fleet import collectors, details, herdr_projection, projection, render, session_tags
+from fleet import collectors, details, herdr_projection, projection, refresh, render, session_tags
 from fleet.collectors import dispatch, herdr, procscan, resource_runs, usage_cache
 from fleet.model import DispatchJob, ResourceJob, Session
 from fleet.refresh import LiveSnapshot
 sys.path.append(str(Path(__file__).resolve().parents[3] / "utilities"))  # split_module_fixture
 from split_module_fixture import patch_split  # noqa: E402
 import human_wait_state  # noqa: E402
+
+
+def _quiet_sources(stack):
+    """Every source but the resource runs is present and empty."""
+    for target, result in (
+        ("fleet.collectors.procscan.scan", []),
+        ("fleet.collectors.herdr.list_agents", []),
+        ("fleet.collectors.herdr.enrich", None),
+        ("fleet.collectors.usage_cache.account_usage", {}),
+        ("fleet.projection.attach_projections", None),
+        ("fleet.session_tags.assign", []),
+        ("fleet.herdr_projection._report", None),
+        ("fleet.route_chain.enrich", None),
+        ("fleet.collectors.peer_messages.collect", None),
+    ):
+        stack.enter_context(mock.patch(target, return_value=result))
+    dispatch_reader = stack.enter_context(mock.patch.object(dispatch, "collect", return_value=[]))
+    dispatch_reader.last_malformed = 0
+    dispatch_reader.last_route_nodes = {}
+    dispatch_reader.last_degradations = {}
+    dispatch_reader.last_pending_delivery = None
 
 
 class PaneFailures(unittest.TestCase):
@@ -261,29 +282,35 @@ class JobFailures(unittest.TestCase):
         self.assertEqual(recovered.jobs, [])
         self.assertEqual(recovered.observations["jobs"]["state"], "idle")
 
+    def test_one_unreadable_run_record_holds_the_screen_once_and_the_whole_list_always(self):
+        def record(name):
+            return {"kind": "malformed-registry", "path": name, "error": "registry-link-unverifiable:/moved"}
+
+        whole = {"kind": "malformed-index", "path": "index", "error": "bad"}
+        gone = {"kind": "missing-registry", "path": "x", "reason": "registered-path-absent", "blocking": False}
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            _quiet_sources(stack)
+            stack.enter_context(mock.patch.dict(refresh._LAST_FAILED, clear=True))
+            reader = stack.enter_context(mock.patch.object(resource_runs, "collect", return_value=[]))
+
+            def state(*diagnostics):
+                reader.last_diagnostics = list(diagnostics)
+                return collectors.collect_all(
+                    harness_filter={"codex"}, jobs_path=str(Path(td) / "jobs.log"),
+                    fast_first=True).observations["resource-runs"]["state"]
+
+            self.assertEqual([state(gone, record("a")), state(gone, record("a")),
+                              state(record("a"), record("b")), state(record("a"), record("b")),
+                              state(gone), state(whole), state(whole)],
+                             ["ok", "ok", "failed", "ok", "absent", "failed", "failed"])
+
     def test_resource_census_failure_blocks_cache_and_recovers_without_dropping_rows(self):
         from fleet.explorer.runtime import ExplorerRuntime
         from fleet.explorer.view_model import ExplorerViewModel
 
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
             jobs_path = Path(td) / "jobs.log"
-            for target, result in (
-                ("fleet.collectors.procscan.scan", []),
-                ("fleet.collectors.herdr.list_agents", []),
-                ("fleet.collectors.herdr.enrich", None),
-                ("fleet.collectors.usage_cache.account_usage", {}),
-                ("fleet.projection.attach_projections", None),
-                ("fleet.session_tags.assign", []),
-                ("fleet.herdr_projection._report", None),
-                ("fleet.route_chain.enrich", None),
-                ("fleet.collectors.peer_messages.collect", None),
-            ):
-                stack.enter_context(mock.patch(target, return_value=result))
-            dispatch_reader = stack.enter_context(mock.patch.object(dispatch, "collect", return_value=[]))
-            dispatch_reader.last_malformed = 0
-            dispatch_reader.last_route_nodes = {}
-            dispatch_reader.last_degradations = {}
-            dispatch_reader.last_pending_delivery = None
+            _quiet_sources(stack)
             resource_reader = stack.enter_context(mock.patch.object(
                 resource_runs, "collect",
                 side_effect=[OSError("first resource read failed"), [],

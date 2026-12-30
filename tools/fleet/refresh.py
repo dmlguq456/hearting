@@ -75,6 +75,20 @@ _BASIC_COMPLETE_STATES = frozenset(("ok", "complete", "success"))
 _DETAIL_COMPLETE_STATES = _BASIC_COMPLETE_STATES | {"continued"}
 
 
+_LAST_FAILED = {}
+
+
+def failures_settled(source, failed):
+    """Whether the items one pass could not read may stop holding the screen back.
+
+    An item that fails for the first time waits one pass, so a short read error does not blink a row out.
+    One that failed in the last pass too would hold every later screen, and Fleet would show an old one for
+    good. The first pass has no screen of its own to protect.
+    """
+    last, _LAST_FAILED[source] = _LAST_FAILED.get(source), frozenset(failed)
+    return last is None or _LAST_FAILED[source] <= last
+
+
 def _observation_identity(item):
     if not isinstance(item, dict):
         return None

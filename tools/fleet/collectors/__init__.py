@@ -1351,16 +1351,18 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
     resource_skipped = (getattr(resource_collector.collect, "last_skipped", 0)
                         if route_sessions is not None and resource_collector is not None else 0)
     resource_skipped = resource_skipped if isinstance(resource_skipped, int) else 0
-    resource_source_failed = (resource_collection_error is not None or any(
-        not (isinstance(item, dict)
-             and item.get("kind") == "missing-registry"
-             and item.get("reason") == "registered-path-absent"
-             and item.get("blocking") is False)
-        for item in resource_diagnostics
-    ))
+    from ..refresh import failures_settled
+    unread = [item for item in resource_diagnostics if not (
+        isinstance(item, dict) and item.get("kind") == "missing-registry"
+        and item.get("reason") == "registered-path-absent" and item.get("blocking") is False)]
+    # The list of runs itself, against one record on it.
+    resource_source_failed = resource_collection_error is not None or any(
+        not isinstance(item, dict) or item.get("kind") in (None, "resource-collector", "malformed-index")
+        for item in unread) or not failures_settled("resource-runs", {
+            tuple(str(item.get(name)) for name in ("kind", "path", "run_id", "entry")) for item in unread})
     observations["resource-runs"] = {
         "state": ("failed" if resource_source_failed else
-                  "ok" if resource_jobs or resource_skipped else "absent"),
+                  "ok" if resource_jobs or resource_skipped or unread else "absent"),
         "attempted": True,
         "all_new": not resource_source_failed,
         "generation_identity": basic_identity,
