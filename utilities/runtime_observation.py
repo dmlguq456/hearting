@@ -204,6 +204,7 @@ class KeptReads:
 
     def __init__(self):
         self._held, self._asked, self._once, self.lineage = {}, {}, {}, None
+        self.failed = 0     # reads that failed (``failed_read``)
 
     @contextmanager
     def draw(self):
@@ -225,7 +226,7 @@ class KeptReads:
         return self._once[key]
 
     def read(self, key, paths, loader, also=None, keep=None):
-        began = time.time_ns()
+        began, failed = time.time_ns(), self.failed
         try:
             before = tuple(map(path_generation, paths))
         except OSError:
@@ -238,7 +239,7 @@ class KeptReads:
         self._held.pop(key, None)
         value = loader()
         # A reader that answers a failed read with nothing is asked again, though its file stands unchanged.
-        if not (keep(value) if keep is not None else value is not None or not any(before)):
+        if self.failed != failed or not (keep(value) if keep is not None else value is not None or not any(before)):
             return value
         try:
             settled = (before == tuple(map(path_generation, paths))
@@ -253,6 +254,13 @@ class KeptReads:
 def current_draw():
     """The ``KeptReads`` whose draw is under way here, or None."""
     return _DRAW.get()
+
+
+def failed_read():
+    """Said by a reader that answers a read that failed as if nothing were there: no answer made from it is kept."""
+    draw = _DRAW.get()
+    if draw is not None:
+        draw.failed += 1
 
 
 def kept_read(key, paths, loader, *, also=None, keep=None):

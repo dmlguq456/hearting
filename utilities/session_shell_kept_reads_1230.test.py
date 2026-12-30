@@ -8,7 +8,8 @@ last one whose files are the same (``runtime_observation.KeptReads``). Missing a
 2. what the panel shows after each change, one draw later and equal to what a panel that starts now shows: a new request, its delivery,
    its answer, a deleted or replaced record; the steward mark on and off; a seat handed on; the person's words; a memory; a question
    asked and answered;
-3. an unchanged panel reads none of the request, delivery and ledger files again, holds no record it does not show, and leaves what it
+3. each file or folder a draw opens, failing once, is read again at the next draw: nothing made from a failed read is kept;
+4. an unchanged panel reads none of the request, delivery and ledger files again, holds no record it does not show, and leaves what it
    holds as it was read.
 
 Everything is synthetic in a private state root; no real window, state or session is touched.
@@ -16,7 +17,9 @@ Everything is synthetic in a private state root; no real window, state or sessio
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import builtins
 import importlib.util
+import io
 import json
 import sqlite3
 import tempfile
@@ -196,6 +199,45 @@ class Panel:
         self.assertEqual(json.dumps(shown, sort_keys=True, default=str), json.dumps(anew, sort_keys=True, default=str))
         return shown
 
+    def each_open_fails_once(self, once=None, forget=None):
+        """Every file and folder one draw opens fails once, each in its own panel: the next draw shows what a new panel does."""
+        once, forget, now, marks = once or self.once, forget or self.forget, time.time(), []
+        flag, opened, fail_at = steward.role_flag, [], [None]
+
+        def mark(*args, **kwargs):
+            marks.append(flag(*args, **kwargs))
+            return marks[-1]
+
+        def counted(real):
+            def opening(path=".", *args, **kwargs):
+                if not isinstance(path, int) and not str(path).endswith((".py", ".pyc")) and "/proc/" not in str(path):
+                    opened.append(str(path))
+                    if len(opened) - 1 == fail_at[0]:
+                        raise OSError(24, "too many open files", str(path))
+                return real(path, *args, **kwargs)
+            return opening
+
+        def look(failing=None):
+            marks.clear(), opened.clear()
+            fail_at[0] = failing
+            return json.dumps([once(), sorted(set(map(str, marks)))], sort_keys=True, default=str)
+        with mock.patch("time.time", lambda: now), mock.patch.object(steward, "role_flag", mark), \
+                mock.patch.object(os, "open", counted(os.open)), mock.patch.object(os, "scandir", counted(os.scandir)), \
+                mock.patch.object(os, "listdir", counted(os.listdir)), mock.patch.object(io, "open", counted(io.open)), \
+                mock.patch.object(builtins, "open", counted(builtins.open)):
+            look()                                          # (what is written at a first look is there from here)
+            forget()
+            anew = look()
+            paths = list(opened)
+            self.assertTrue(paths)
+            for index, path in enumerate(paths):
+                forget()
+                try:
+                    look(index)
+                except OSError:
+                    pass
+                self.assertEqual(look(), anew, "still wrong after one failed open of " + path)
+
 
 class Requests(Panel, requests.Fixture):
     def setUp(self):
@@ -259,6 +301,13 @@ class Requests(Panel, requests.Fixture):
         self.rows()
         record.unlink()
         self.assertEqual(self.rows(), {})
+
+    def test_each_open_that_fails_once_is_made_good_at_the_next_draw(self):
+        self.new_request("first", title="첫 요청")
+        second, _ = self.new_request("second", title="둘째 요청")
+        self.ack(peer_request.load(second)["revisions"][0]["transfer_ref"])
+        aged()
+        self.each_open_fails_once()
 
     def test_a_window_request_takes_its_session_at_the_draw_after_it_was_received(self):
         rid, _ = self.new_request("body", title="창 요청")
@@ -376,6 +425,36 @@ class Seats(Panel, idle.Isolated):
         self.assertEqual((failed["requests"], failed.get("said")), ([], None))
         panel = self.draw()["panel"]
         self.assertEqual(([row["id"] for row in panel["requests"]], panel["said"]["text"]), ([rid], "한 말"))
+
+    def test_each_open_that_fails_once_is_made_good_at_the_next_draw(self):
+        self.request_of("claude-c")
+        titles.append_timeline("claude-c", {"kind": "prompt", "at": time.time() - 9, "text": "한 말", "said": True})
+        marker = Path(steward._peer_message_module().steward_marker_path("claude", "claude-c"))
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"harness": "claude", "session_id": "claude-c", "generation": "g1", "targets": {"self": {
+            "source": "explicit", "kind": "explicit", "harness": "unknown", "name": "-", "ts": "2026-12-30T00:00:00Z"}}}))
+        folder = self.root / "repo"
+        (folder / ".git").mkdir(parents=True)
+        (folder / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        self.write_ledger(session_tidy._pane_seat_of("w1:p1").key, [
+            {"ts": 1, "harness": "claude", "sid": "old", "event": "start", "source": "startup", "cwd": str(folder), "pane": "w1:p1"},
+            {"ts": 2, "harness": "claude", "sid": "new", "event": "start", "source": "clear", "cwd": str(folder), "pane": "w1:p1"}])
+        aged()
+        self.each_open_fails_once()
+        kept = [None]
+
+        def ids():
+            with kept[0].draw():
+                return steward._drawn_pane_ids("claude", "new", "w1:p1", str(folder))
+        renew = lambda: kept.__setitem__(0, observation.KeptReads())  # noqa: E731
+        renew()
+        self.assertEqual(ids(), (["old"], []))
+        self.each_open_fails_once(ids, renew)
+
+    def test_the_notice_of_a_native_seat_is_read_in_a_draw(self):
+        seat = session_tidy.Seat("native", "native-seat", harness="claude", native={"pid": 1}, sid="claude-n")
+        with observation.KeptReads().draw():
+            self.assertEqual(session_tidy._notice_groups(seat, "claude", "claude-n", now=time.time())[1], [])
 
     def test_the_steward_mark_on_and_off(self):
         seen = []
@@ -516,6 +595,12 @@ class Questions(Panel, unittest.TestCase):
         self.f = fixture.__enter__()
         self.addCleanup(fixture.__exit__, None, None, None)
         self.quiet()
+
+    def test_each_open_that_fails_once_is_made_good_at_the_next_draw(self):
+        self.f.ask(sid=self.who[1], text="어느 쪽?", choices=["가", "나"])
+        self.assertTrue(waits._refresh_cache())
+        aged()
+        self.each_open_fails_once()
 
     def test_a_question_asked_answered_and_an_answer_store_that_broke(self):
         open_ones = lambda: [row["id"] for row in self.draw()["questions"] if row["answerable"]]  # noqa: E731

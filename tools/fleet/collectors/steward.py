@@ -57,8 +57,7 @@ def read_markers():
         return mod.read_steward_markers(roots or None) or {}
     try:
         return read() if current_draw() is None or not roots else kept_read(
-            "steward-markers", _marker_files(roots), read, also=mod.read_steward_markers,
-            keep=lambda _found: all(data is not None for root in roots for _h, _path, data in mod._iter_marker_files(root)))
+            "steward-markers", _marker_files(roots), read, also=mod.read_steward_markers)
     except Exception:
         return {}
 
@@ -661,10 +660,9 @@ def _drawn_pane_ids(harness, sid, pane, cwd):
 
         def read():
             asked.clear()
-            aliases, earlier, whole = tidy.pane_display_ids(harness, sid, pane, cwd, resolve_gitdir=resolve)
-            return aliases, earlier, dict(asked), whole
+            return (*tidy.pane_display_ids(harness, sid, pane, cwd, resolve_gitdir=resolve), dict(asked))
         found = kept_read(('pane-ids', harness, sid, pane, cwd), tidy.pane_display_paths(pane), read,
-                          also=(tidy._read_ledger_lines, resolve_gitdir), keep=lambda value: value[3])
+                          also=(tidy._read_ledger_lines, resolve_gitdir))
         if any(repository(folder) != value for folder, value in found[2].items()):
             found = read()
         return list(found[0]), list(found[1])

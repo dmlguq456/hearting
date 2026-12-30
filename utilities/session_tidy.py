@@ -205,12 +205,14 @@ def atomic_write_json(path: Path, value) -> None:
 def read_bytes(path: Path) -> Optional[bytes]:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return None
-    try:
         with os.fdopen(fd, "rb") as handle:
             return handle.read()
+    except FileNotFoundError:
+        return None
     except OSError:
+        observation = sys.modules.get("runtime_observation")    # (only a drawing panel keeps what it read)
+        if observation is not None:
+            observation.failed_read()
         return None
 
 
@@ -2117,13 +2119,10 @@ def pane_display_paths(pane: str, *, endpoint=None) -> list:
 
 
 def pane_display_ids(harness: str, sid: str, pane: str, cwd: str, *, endpoint=None, resolve_gitdir=None):
-    """``(pane_session_aliases, confirmed_pane_predecessors, whole)`` of this pane from one read of its ledgers;
-    ``whole``: each of its files that is there could be read."""
+    """``(pane_session_aliases, confirmed_pane_predecessors)`` of this pane from one read of its ledgers."""
     state = _pane_lineage_inputs(harness, sid, pane, cwd, endpoint=endpoint, resolve_gitdir=resolve_gitdir)
-    found = (_aliases_from(state, harness, sid), _confirmed_predecessors_from(
+    return (_aliases_from(state, harness, sid), _confirmed_predecessors_from(
         state[1], harness, sid, state[0], state[2])) if state is not None else ([], [])
-    return (*found, all(read_bytes(path) is not None or not os.path.lexists(path)
-                        for path in pane_display_paths(pane, endpoint=endpoint)))
 
 
 def confirmed_pane_predecessors(harness: str, sid: str, pane: str, cwd: str, *, endpoint=None) -> list[str]:
@@ -4257,7 +4256,7 @@ def _notice_groups(seat: Seat, harness: str, sid: str, *, now: float,
     observation = sys.modules.get("runtime_observation")    # (only a drawing panel has it keep these)
     own = session_seat(seat, harness, sid)
     predecessor, sessions = (facts() if observation is None or summary is not None else observation.kept_read(
-        ("notice-facts", seat, harness, sid),
+        ("notice-facts", repr(seat), harness, sid),     # (a native seat holds a dict: it is no key itself)
         [path for one in (seat, own) for path in (_native_ledger_path(one), _physical_ledger_path(one))],
         facts, also=_read_ledger_lines, keep=lambda found: bool(found[1])))
     if predecessor:
