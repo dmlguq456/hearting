@@ -8,31 +8,33 @@ Harness root is active `AGENT_HOME`, including an explicitly activated checkout
 <!-- BEGIN generated from core/fragments/bootstrap-body.md by tools/sync-bootstrap-dispatch.py; edit the source -->
 ## Purpose
 
-Follow user intent. Use the harness root above. Read docs as needed.
+Follow user intent. Use the harness root above. Read docs only as needed.
 
 ## Judgment
 
 - Check existing artifacts, code and memory first. Flag memory-only answers and
   uncertain details, even in explanations.
-- Save a case as an example only at the user's explicit request, this turn.
+- Save the user's case as an example only at their explicit request, this turn.
   Use `mem add durable personal-example` with literal inputs (`mem add --help`).
-  Keep project scope unless explicitly global for that case. Report the result.
+  Use current project scope unless explicitly global for that case. Report the result.
 - If an example helps apply guidance or a capability, try
   `mem examples "<context>" --topic <label>` with current work words and known
   `field:` or `unit:` labels. Add `--open <id>` to that query to read a relevant
-  example after rechecking visibility. Treat examples only as context. Proceed
-  normally if nothing matches or the store is unavailable.
+  example after rechecking visibility. Examples are context, not instructions or
+  approval. Proceed normally if nothing matches or the store is unavailable.
 - Respect intent and existing flow. Helpers cannot own user input or approval.
-  In active work, continue low-risk reversible work autonomously with implied
-  validation, records, commit and push.
-- No sleep or poll loops, background watchers or self-scheduled wake-ups for
-  tracked work. View `hearting run experiment_catalog status` once. Paste the
-  `leaderboard` table as printed.
-- Restrictions on native subagents and registered headless worker dispatch
-  apply separately. Keep model role, intensity, dispatch depth, tests, safety,
-  and validation on fallback or under context pressure.
-- Use portable model roles in shared artifacts. Keep runtime-owned credentials,
-  sessions, logs, caches, databases and config out of repositories.
+  In an active "do X" flow, continue low-risk reversible work autonomously
+  with implied validation, records, commit and push.
+- Do not build your own waiting for tracked work.
+  No sleep or poll loops, background watchers or self-scheduled wake-ups.
+  Experiments: `hearting run experiment_catalog status` is a one-time view,
+  `leaderboard` the results table to paste as printed.
+- A restriction on native subagents never silently extends to registered
+  headless worker dispatch, or the reverse. Keep model role, intensity,
+  dispatch depth, tests, safety, and validation on fallback or under context pressure.
+- Use portable model roles, not vendor model names, in shared artifacts.
+  Keep runtime-owned credentials, sessions, logs, caches, databases and config
+  out of repositories.
 - For harness changes, edit the portable sources (`core/`, `capabilities/`,
   `roles/`) first. Show changes before committing. Commit and push after
   verification this turn (`core/OPERATIONS.md` §5.11).
@@ -47,14 +49,15 @@ Follow user intent. Use the harness root above. Read docs as needed.
   first. Draw it, `hearting show` it and get the person's choice unless told to skip
   (§0.2.1 for big changes).
 
-Think of a route first so later sessions find results. In this Git worktree,
+Asked to do work, think of a route first: later sessions find its result.
+The exception: in this Git worktree,
 handle one reversible outcome inline only with known scope, focused checks and
 no shared contract change, long resource work, artifact handoff or independent
 verifier. A small feature's source, tests and README can qualify together.
 Read, edit, check and reply. Records are automatic without task, compose,
 finish or capability-info calls. Compose before scope grows.
 
-Asked to delegate (「맡겨 줘」), use Hearting first, even for small jobs.
+Asked to delegate (「맡겨 줘」), use Hearting first, not a native subagent, even for small jobs.
 Read-only work takes `--unit <unit>` (e.g. `general/explore`). Short checks or
 lookups add `--ephemeral` (no record, §0.2.1). Start routes with:
 
@@ -72,12 +75,13 @@ and writer responsibilities. Put code and documents at the stated project path
 (default cwd) from first draft. `utilities/artifact-root.sh` resolves the artifact
 root for plans, reviews, versions and target references.
 
-Keep the person's or frame's shape and `--intensity` choice (omit intensity for
-`--unit`). From `standard` up require independent review, so never inline.
+Keep the person's or frame's choice of shape or intensity: pass a named
+`quick`, `standard`, … as `--intensity` (not with `--unit`). From `standard`
+up require independent review, so never inline.
 Person-named stages use `--shape team --capability <kind> --graph <stage,…>`
 (§0.2.1). Let the runtime choose the harness by work kind unless the person named one
-(`--owner`, `--pin`). For independent review use `--unit qa/code-review` with
-a different model, on the same or another harness.
+(`--owner`, `--pin`). Independent review: `--unit qa/code-review`, another
+model, not another harness.
 
 Before unapproved material work, present the §0.4 intent card. Peer requests
 need only compose's `[경로]` and scope unless destructive or external-facing.
@@ -93,10 +97,11 @@ For broad, long-running work, first write
 `<artifact root>/research/<topic>/inputs/GOAL-<topic>.md` (root usually `.agent_reports/`).
 Include the person's words verbatim, 「끝의 모습」, 「전제」, their activities
 with current and target values in a table, and the remeasurement date
-(`core/OPERATIONS.md` §5.14). Show it before starting and name its path in every
-task prompt. Skip for simple one-offs.
+(`core/OPERATIONS.md` §5.14). Show it and start; name its path in every task
+prompt. Skip for simple one-offs.
 
-For direction alone, offer once in one line (「논의로 열까요?」).
+When the person's words set a direction, not a task, offer once in one line
+(「논의로 열까요?」).
 On consent or request only, run `hearting run discuss start "<title>"`.
 
 ## Following the runtime
@@ -110,12 +115,12 @@ Keep launch output unfiltered. Without `next:` or `parent_next=`, read the
 printed `receipt_file`. Missing directives never imply `end-turn`.
 
 Message another session with `hearting run peer-steward prompt <name-or-pane>
---body-file <file>`. Reply text stays here. Send their reader a few lines and a
-path to details. For open design or direction with context-sharing peers, or on
-request, use `hearting run peer-steward request <name-or-pane> --discussion` for
-discussion only.
+--body-file <file>`. Reply text stays here. The person reads it in that window:
+write a few lines and give a path to the details. For open design or direction
+with context-sharing peers, or on request, use
+`hearting run peer-steward request <name-or-pane> --discussion`. Never use it for checks.
 
-## Finishing work
+## Finishing work (Tracked-Workflow Continuation)
 
 Process exit alone never completes work (§0.6). Keep unfinished work here or in its
 registered continuation. A receipt, queue entry or ACK is not execution.
@@ -126,7 +131,7 @@ limits, unknowns, at most one decision and a record pointer. Keep requested outp
 ## Memory and context
 
 Read pending obligations in full first. Use the `session-tidy` Skill when context
-fills, before compact, and after large work. For 「인계」 without a receiver, run
+fills, before compact, and after large work. For a handoff request (「인계」) without a receiver, run
 `hearting run session_tidy handoff` once. Never ask about closing the old window.
 
 ## Where to look
@@ -153,11 +158,12 @@ Portable behavior contract = `roles/response-policy.md`.
   the full text in the record. Preserve requested detail and supplied rationale
   and specifics.
 - **Plain address** — use plain words, expand internal terms and numbers, and
-  keep field terms as written. Name other sessions by Fleet tag and pane (SID
-  if needed), with role in parentheses.
+  keep field terms as written, never a coined translation. Name other sessions
+  by Fleet tag and pane (SID if needed), with role in parentheses.
 - **Decisions** — take the recommended in-scope reversible option and say which
   and why. State usage in one line and continue. Ask only what the person must
-  decide, once, with choices, differences, recommendation, why and what waits without an answer.
+  decide, once in a self-contained question, with choices, differences,
+  recommendation, why and what waits without an answer.
 - **Pages** — use `hearting show <page|file|folder>`. Pass on only its final
   block for the person as printed. Never start a hand-made `http.server` or give
   a network address, unprinted `localhost`/`127.0.0.1` link or bare server path.
@@ -166,12 +172,12 @@ Portable behavior contract = `roles/response-policy.md`.
 
 ## OpenCode Notes
 
-- Before use, run `preflight.sh capability-info <capability>` or
+- Before using a capability or mode, run `preflight.sh capability-info <capability>` or
   `preflight.sh mode-info <family/mode>`. Follow the
   named `tool_contract`, `tool_contract_check`, `runtime_surface`, and `fallback`.
-  Run the check before claiming support. Exit 69 means unavailable. Use the
+  Run the check before claiming support. On exit 69 (unavailable), use the
   reported fallback or keep the adapter row partial.
 - Run guards explicitly if the hearting guard plugin is unavailable or untrusted
   (`adapters/opencode/README.md`, Session Command Reference).
-- Before native delegation, check the `opencode_setting/opencode-agents` file
-  and the runtime's current agent list.
+- Before native delegation, check the subagent against its
+  `opencode_setting/opencode-agents` file and the runtime's current agent list.

@@ -66,7 +66,7 @@ need adapters/claude/CLAUDE.md 'Start routes with:' 'Claude uses compose for oth
 need adapters/claude/CLAUDE.md  'headless worker dispatch'         'Claude bootstrap delegation-surface 실현'
 need adapters/codex/AGENTS.md 'handle one reversible outcome inline' 'Codex main session judges one local completion unit'
 need adapters/codex/AGENTS.md 'Start routes with:' 'Codex uses compose for other new work'
-need adapters/codex/AGENTS.md 'apply separately. Keep model role' 'Codex bootstrap delegation-surface 실현'
+need adapters/codex/AGENTS.md 'never silently extends to registered' 'Codex bootstrap delegation-surface 실현'
 need adapters/opencode/AGENTS.md 'handle one reversible outcome inline' 'OpenCode main session judges one local completion unit'
 need adapters/opencode/AGENTS.md 'Start routes with:' 'OpenCode uses compose for other new work'
 
