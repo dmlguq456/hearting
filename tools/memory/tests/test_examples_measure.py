@@ -257,7 +257,7 @@ class ExampleMeasureTest(ReadingCase):
         for private in (SECRET, rid, str(transcript), 'synthetic work'):
             self.assertNotIn(private, out.stdout + out.stderr)
         data = json.loads(out.stdout)
-        self.assertEqual((11, 1, 1, 2, 6, 1), tuple(data['open_' + k] for k in
+        self.assertEqual((11, 2, 1, 2, 5, 1), tuple(data['open_' + k] for k in
                          ('commands', 'success', 'failed', 'empty_or_unrecognized', 'unknown', 'unpaired')))
         self.assertEqual((1, 1), (data['lookup_commands'], data['lookup_success']))
 
@@ -295,7 +295,63 @@ class ExampleMeasureTest(ReadingCase):
         data = json.loads(out.stdout)
         self.assertEqual((5, 1, 1, 1, 2), tuple(data['open_' + k] for k in
                          ('commands', 'success', 'failed', 'empty_or_unrecognized', 'unknown')))
-        self.assertEqual(0, data['lookup_commands'])
+        self.assertEqual(1, data['lookup_commands'])
+
+    def test_show_and_topicless_real_results_and_manual_sources(self):
+        rid = self.seed('Fictional orchard baskets.', '--headline', 'Orchard basket packing', '--topic', 'field:code',
+                        rtype='personal-example')
+        normal = self.seed('Fictional general note.', rtype='lesson')
+        show = self.ok('show', rid, '--no-touch').stdout
+        ordinary = self.ok('show', normal, '--no-touch').stdout
+        lookup = self.ok('examples', 'orchard basket packing').stdout
+        opened = self.ok('examples', 'orchard basket packing', '--open', rid).stdout
+        self.assertIn('Fictional orchard baskets.', show)
+        rows = []
+        def pair(n, command, result, code=0):
+            rows.extend([{'type': 'response_item', 'payload': {'type': 'function_call',
+                         'name': 'exec_command', 'call_id': str(n),
+                         'arguments': json.dumps({'cmd': command})}},
+                         {'type': 'response_item', 'payload': {'type': 'function_call_output',
+                         'call_id': str(n), 'output': {'exit_code': code, 'output': result}}}])
+        pair(1, 'mem show ' + rid, show)
+        pair(2, 'mem show ' + rid + ' --no-touch', show)
+        pair(3, 'mem show ' + normal, ordinary)
+        pair(4, 'mem show another_record_abcdef', show)
+        pair(5, 'mem examples "orchard basket packing"', lookup)
+        pair(6, 'mem examples "orchard basket packing" --open ' + rid, opened)
+        pair(7, 'mem show ' + rid, show, 1)
+        pair(8, 'mem show ' + rid, show.rstrip('\n'))
+        pair(9, 'echo "mem show ' + rid + '"', show)
+        pair(10, 'mem show ' + rid + ' | head', show)
+        import shlex
+        command = '/usr/bin/zsh -lc ' + shlex.quote('mem show ' + rid + ' --no-touch')
+        rows.extend([{'type': 'item.started', 'item': {'type': 'command_execution', 'id': 'worker',
+                     'status': 'in_progress', 'command': command}},
+                     {'type': 'item.completed', 'item': {'type': 'command_execution', 'id': 'worker',
+                     'status': 'completed', 'command': command, 'exit_code': 0, 'aggregated_output': show}}])
+        transcript = self.iso.root / 'fictional.jsonl'
+        transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        out = self.run_measure('inspect', '--codex-transcript', str(transcript))
+        self.assertEqual(0, out.returncode, out.stderr)
+        data = json.loads(out.stdout)
+        self.assertEqual((8, 4, 1, 2, 1), tuple(data['open_' + k] for k in
+                         ('commands', 'success', 'failed', 'empty_or_unrecognized', 'unknown')))
+        self.assertEqual((1, 1), (data['lookup_commands'], data['lookup_success']))
+        for private in (rid, normal, str(transcript), 'Fictional orchard baskets.'):
+            self.assertNotIn(private, out.stdout + out.stderr)
+        rows = [dict(inventory='relevant', reach='title', source='automatic_main',
+                     coverage='complete', lookup_source='none', lookup_initiative='not_looked_up',
+                     open_initiative='not_opened', use_evidence='insufficient'),
+                dict(inventory='relevant', reach='opened', source='main_lookup',
+                     coverage='complete', lookup_source='none', lookup_initiative='not_looked_up',
+                     open_initiative='unknown', use_evidence='insufficient')]
+        judgment = self.iso.root / 'judgment.json'
+        judgment.write_text(json.dumps({'samples': rows}))
+        scored = self.run_measure('score', str(judgment))
+        self.assertEqual(0, scored.returncode, scored.stderr)
+        data = json.loads(scored.stdout)
+        self.assertEqual(1, data['source']['automatic_main'])
+        self.assertEqual(1, data['open_by_outcome_source_initiative']['opened']['main_lookup']['unknown'])
 
     def test_incomplete_evidence_and_quoted_preference_block(self):
         prompt = self.iso.root / 'first'

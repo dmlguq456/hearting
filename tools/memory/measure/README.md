@@ -117,8 +117,9 @@ file, but its delivery is always unknown: a request can quote any heading.
 Existing `reach_measure.py count` finds registered worker inputs and reports
 unreadable ones, but its preference-block extraction cannot measure these titles.
 
-The Codex reader counts direct, single `mem examples ... --topic ...` commands
-in `response_item` `function_call` rows for `exec_command`, paired by call ID
+The Codex reader counts direct, single `mem show <id> [--no-touch]` and
+`mem examples <context> [--topic ...] [--open <id>]` commands in
+`response_item` `function_call` rows for `exec_command`, paired by call ID
 with `function_call_output`. The parser accepts a native result object, its JSON
 string encoding, or the supported completed textual envelope with `Output:` or
 `Final output:` after the exit status. It also reads registered Codex worker
@@ -128,23 +129,24 @@ The matching ID, command and terminal state must agree; missing starts, duplicat
 or conflicting events remain unknown, and a start without completion is unpaired.
 A `failed` terminal state counts as failure only with a valid nonzero exit code;
 contradictory or missing exit evidence remains unknown.
-An explicit open without a topic counts as an attempt, but a nonempty zero-exit
-result cannot establish success; topicless lookups remain excluded.
-Running, explicitly truncated and unknown
-formats are unknown. The original-token-count field alone does not indicate
-truncation; explicit truncation markers and flags do. A literal copy of a tool
-cut marker in an example is indistinguishable from a cut and remains unknown.
-A successful open requires a zero exit, the exact requested
-ID in the heading and a nonempty complete-line body. Empty, nonzero, incomplete,
-unknown or unpaired results are separate. These are command events, not distinct people,
+Running, explicitly truncated and unknown formats are unknown. The original-token-count
+field alone does not indicate truncation; explicit truncation markers and flags do.
+A literal copy of a tool cut marker in an example is indistinguishable from a cut
+and remains unknown. A successful open requires zero exit, the exact requested ID
+in the personal-example heading and a nonempty complete-line body. An ordinary
+memory show cannot establish example access. Empty, nonzero, incomplete, unknown
+or unpaired results are separate. These are command events, not distinct people,
 examples, tasks, or applications. Manually check the command's origin, context,
 result and chronology: tests, documents, measurement, quoted shell commands,
 resumes and repeated calls are not independent voluntary use. A result header
-alone is not a relevance or application judgment. Pipelines, scripts, aliases,
-other tool names, asynchronous outputs, truncated logs and unsupported formats
-may be missed. Claude and OpenCode have worker-prompt evidence in the existing
-measure, but their command/result transcripts are not parsed here; no data is
-not a zero rate. Do not infer that this Codex reader covers all Codex tool forms.
+alone is not a relevance or application judgment. Pipelines, compound commands,
+scripts, aliases, other tool names, asynchronous outputs, truncated logs and
+unsupported formats may be missed. When inspecting a synthetic compound-command
+sample separately, report matched call/result, exact ID, example header and body
+traces as observations, not direct-command successes; a pipeline can hide failure
+or truncate output. Claude and OpenCode command/result transcripts are not parsed
+here. No supported command evidence is not a zero rate, and no data is not a
+zero rate. Do not infer that this reader covers all Codex tool forms.
 
 For a reproducible sample, define the time window, eligible work and selection
 rule in advance; count unreadable and excluded inputs separately. Sample work
@@ -184,9 +186,11 @@ The example is entirely synthetic:
   or `unknown`. Only use `not_found` with confirmed relevant historical
   inventory and complete observation of the eligible work; otherwise use
   `unknown`. `none` and unknown inventory always have unknown reach.
-- `source`: `automatic_worker`, `main_lookup`, `worker_lookup`, `none`, or
+- `source`: `automatic_main`, `automatic_worker`, `main_lookup`, `worker_lookup`, `none`, or
   `unknown`; for a reached outcome choose the source of that outcome. This is a
-  judgment of origin, not something the transcript parser proves.
+  judgment of origin, not something the transcript parser proves. A direct `show`
+  opening is `main_lookup` or `worker_lookup` for its actor even when no search
+  occurred; set `lookup_source=none` and `lookup_initiative=not_looked_up`.
 - `coverage`: `complete` or `incomplete` for the observation window. A missing
   transcript, inaccessible result or unknown window is incomplete.
 - `lookup_source`: `main_lookup`, `worker_lookup`, `none`, or `unknown` for
